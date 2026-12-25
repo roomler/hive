@@ -8829,6 +8829,333 @@ fn an_answer_to_a_session_whose_stream_is_read_no_more_is_not_sent() {
     assert_eq!(verdicts(&kit), [""; 0]);
 }
 
+/// The writer of the test, which panics at as many of the next jobs of the part as it is told to, as a
+/// fault in the code of the thread that asks it does.
+struct Faulty {
+    memory: Arc<Memory>,
+    faults: AtomicUsize,
+}
+
+/// Every job from now on, for [`Faulty`].
+const EACH: usize = usize::MAX;
+
+impl Write for Faulty {
+    fn write(&self, job: PartJob) -> Result<(), NotWritten> {
+        let left = self
+            .faults
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(usize::from(left != EACH))
+            });
+        assert!(left.is_err(), "the fault of the test");
+        self.memory.write(job)
+    }
+
+    fn hand(&self, handing: Handing) -> Result<Observed, NotWritten> {
+        self.memory.hand(handing)
+    }
+
+    fn ask_shadow(&self) {}
+
+    fn flight(&self) -> Arc<Flight> {
+        self.memory.flight()
+    }
+}
+
+/// How often the log of the daemon says that a fault ended the thread of a session.
+fn faults_said(daemon: &Daemon) -> usize {
+    let words = "a fault ended the thread that does the commands of the session";
+    daemon.diagnosed().matches(words).count()
+}
+
+/// Where a fault ends the thread of a session, the log says so, and the next command of the session
+/// takes with it the prompts that the thread left, before it and in their order. One at which a second
+/// thread ends too holds up no other from then on, and the next start of the part sends it.
+#[test]
+fn what_a_faulted_thread_of_a_session_left_is_taken_with_its_next_command() {
+    let home = Home::new("launched-part-faulted").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (mut daemon, launched, session, folder) = one_session(&home, &kit, turns(7));
+    drop(launched);
+    let writer = Arc::new(Faulty {
+        memory: Arc::clone(&daemon.memory),
+        faults: AtomicUsize::new(0),
+    });
+    daemon.writer = Arc::clone(&writer) as Arc<dyn Write>;
+    let taken = Arc::new(Taken::default());
+    let mut again = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut again);
+    daemon.within("the stream is read again", || {
+        taken.count(session) == stream_lines(&folder).len()
+    });
+    let prompt = |words: &str| {
+        daemon
+            .ask(&again, "sessions.prompt", Some(session), &text(words))
+            .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    };
+    let faulted = |words: &str, times: usize| {
+        writer.faults.store(EACH, Ordering::SeqCst);
+        prompt(words);
+        daemon.within("the log says that the thread ended", || {
+            faults_said(&daemon) == times
+        });
+    };
+    faulted(CARRY, 1);
+    assert_eq!(left_pending(&folder), 1, "{}", daemon.diagnosed());
+    writer.faults.store(0, Ordering::SeqCst);
+    prompt("Go on.");
+    daemon.within("both prompts are done", || {
+        left_pending(&folder) == 0 && replayed(&folder, "Go on.")
+    });
+
+    faulted("Stack them.", 2);
+    faulted("Count them.", 3);
+    writer.faults.store(0, Ordering::SeqCst);
+    prompt("Weigh them.");
+    daemon.within("the prompts but the first are done", || {
+        left_pending(&folder) == 1 && replayed(&folder, "Weigh them.")
+    });
+    let sent = |all: &[&str]| {
+        let taken = prompts_taken(&folder);
+        assert!(
+            taken.ends_with(&all.iter().map(ToString::to_string).collect::<Vec<_>>()),
+            "Hands::left_in in crates/hive/src/daemon/launched/part.rs: {taken:?}"
+        );
+    };
+    sent(&[CARRY, "Go on.", "Count them.", "Weigh them."]);
+    drop(again);
+    let mut next = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut next);
+    daemon.within("the next start sends the one left", || {
+        left_pending(&folder) == 0 && replayed(&folder, "Stack them.")
+    });
+    sent(&["Count them.", "Weigh them.", "Stack them."]);
+}
+
+/// Where the next command after a fault stops the session or interrupts its turn, no prompt that the
+/// ended thread left is sent, and each is said as not sent.
+#[test]
+fn a_stop_and_an_interrupt_let_go_of_what_a_faulted_thread_left() {
+    for (route, why) in [
+        ("sessions.interrupt", "its turn is interrupted first"),
+        ("sessions.stop", "the session is stopped first"),
+    ] {
+        let home = Home::new("launched-part-fault-stop").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (mut daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+        drop(launched);
+        let writer = Arc::new(Faulty {
+            memory: Arc::clone(&daemon.memory),
+            faults: AtomicUsize::new(0),
+        });
+        daemon.writer = Arc::clone(&writer) as Arc<dyn Write>;
+        let taken = Arc::new(Taken::default());
+        let mut again = part(every_seam(home.folder()), &kit, &taken);
+        daemon.start(&mut again);
+        daemon.within("the stream is read again", || {
+            taken.count(session) == stream_lines(&folder).len()
+        });
+        let ask = |route: &str, body: serde_json::Value| {
+            daemon
+                .ask(&again, route, Some(session), &body)
+                .unwrap_or_else(|answer| panic!("{route} is refused: {}", answer.status));
+        };
+        writer.faults.store(EACH, Ordering::SeqCst);
+        ask("sessions.prompt", text(CARRY));
+        daemon.within("the log says that the thread ended", || {
+            faults_said(&daemon) == 1
+        });
+        writer.faults.store(0, Ordering::SeqCst);
+        ask(route, serde_json::json!({}));
+        daemon.within("the prompt is said as not sent", || {
+            daemon.diagnosed().contains(&format!("is not sent: {why}"))
+        });
+        if route == "sessions.interrupt" {
+            ask("sessions.prompt", text("Go on."));
+            daemon.within("the next prompt is sent", || replayed(&folder, "Go on."));
+        }
+        daemon.within("nothing is kept", || left_pending(&folder) == 0);
+        assert!(!replayed(&folder, CARRY), "{route}: the prompt was sent");
+    }
+}
+
+/// A session whose thread a fault ends once it was given two commands: the first waits for its record as
+/// the second is given, and both are left. A launch is given to a thread of its own after them, so that its
+/// ask of the writer shows that they were, and that thread ends by the fault too.
+struct Faulted {
+    daemon: Daemon,
+    part: Launched,
+    session: SessionId,
+    folder: PathBuf,
+}
+
+impl Faulted {
+    fn by(home: &Home, kit: &Path, commands: [(&str, serde_json::Value); 2]) -> Self {
+        let (mut daemon, launched, session, folder) = one_session(home, kit, turns(6));
+        drop(launched);
+        let writer = Holding::before(&daemon.writer);
+        daemon.writer = Arc::clone(&writer) as Arc<dyn Write>;
+        let taken = Arc::new(Taken::default());
+        let mut part = part(every_seam(home.folder()), kit, &taken);
+        daemon.start(&mut part);
+        daemon.within("the stream is read again", || {
+            taken.count(session) == stream_lines(&folder).len()
+        });
+        writer.faults.store(true, Ordering::SeqCst);
+        writer.holds.store(true, Ordering::SeqCst);
+        let faulted = Self {
+            daemon,
+            part,
+            session,
+            folder,
+        };
+        let asks = |route: &str, session, body: &serde_json::Value| {
+            let asked = writer.waits.load(Ordering::SeqCst);
+            (faulted.daemon.ask(&faulted.part, route, session, body))
+                .unwrap_or_else(|answer| panic!("{route} is refused: {}", answer.status));
+            asked
+        };
+        let waits = |asked: usize| {
+            faulted.daemon.within("the thread asks the writer", || {
+                writer.waits.load(Ordering::SeqCst) > asked
+            });
+        };
+        let [first, second] = commands;
+        waits(asks(first.0, Some(session), &first.1));
+        asks(second.0, Some(session), &second.1);
+        waits(asks("sessions.launch", None, &launch_body("Sort them.")));
+        writer.holds.store(false, Ordering::SeqCst);
+        faulted
+            .daemon
+            .within("both threads ended", || faults_said(&faulted.daemon) == 2);
+        faulted
+    }
+
+    fn ask(&self, route: &str, body: &serde_json::Value) {
+        (self.daemon.ask(&self.part, route, Some(self.session), body))
+            .unwrap_or_else(|answer| panic!("{route} is refused: {}", answer.status));
+    }
+}
+
+/// Where an ended thread left a stop and a later prompt of the person, the prompt took the stop back. An
+/// interrupt after them reaches the session, lets go of the prompt, and takes the stop away with it, so that
+/// no later start ends the session.
+#[test]
+fn an_interrupt_lets_go_of_a_prompt_that_was_left_and_of_the_stop_that_it_took_back() {
+    let home = Home::new("launched-part-fault-both").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let nothing = serde_json::json!({});
+    let left = [
+        ("sessions.stop", nothing.clone()),
+        ("sessions.prompt", text(CARRY)),
+    ];
+    let faulted = Faulted::by(&home, &kit, left);
+    let folder = &faulted.folder;
+    assert_eq!(left_pending(folder), 2, "{}", faulted.daemon.diagnosed());
+    faulted.ask("sessions.interrupt", &nothing);
+    faulted.daemon.within(
+        "the interrupt reaches the session and nothing is kept: look at Hands::start and Worker::interrupted in crates/hive/src/daemon/launched/part.rs",
+        || answered_interrupt(folder) && left_pending(folder) == 0,
+    );
+    faulted.ask("sessions.prompt", &text("Go on."));
+    faulted.daemon.within("the next prompt is sent", || {
+        replayed(folder, "Go on.") && left_pending(folder) == 0
+    });
+    assert!(!replayed(folder, CARRY), "the prompt left was sent");
+    let said = faulted.daemon.diagnosed();
+    assert!(!said.contains("the interrupt of the session"), "{said}");
+    assert!(said.contains("is given up: the person prompted"), "{said}");
+    assert!(
+        faulted.part.held().contains(&faulted.session),
+        "the session is stopped"
+    );
+}
+
+/// A stop that waits behind a prompt as a fault ends the thread is done at once, with no other command of the
+/// session, and the prompt is not sent.
+#[test]
+fn a_stop_that_a_faulted_thread_left_is_done_at_once() {
+    let home = Home::new("launched-part-fault-behind").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let left = [
+        ("sessions.prompt", text(CARRY)),
+        ("sessions.stop", serde_json::json!({})),
+    ];
+    let faulted = Faulted::by(&home, &kit, left);
+    faulted.daemon.within(
+        "the stop is done: look at Hands::stop_left in crates/hive/src/daemon/launched/part.rs",
+        || !faulted.folder.join(REACH).exists() && faulted.part.held().is_empty(),
+    );
+    assert!(!replayed(&faulted.folder, CARRY), "the prompt was sent");
+    let said = faulted.daemon.diagnosed();
+    assert!(said.contains("the session is stopped first"), "{said}");
+}
+
+/// A stop at which a second thread ends too waits for the next start of the part, and holds up no other
+/// session. A prompt at which two ended goes out by no later command and by no later start once the person
+/// interrupted the session.
+#[test]
+fn what_two_faulted_threads_left_waits_for_the_next_start_and_a_prompt_goes_with_an_interrupt() {
+    for route in ["sessions.stop", "sessions.prompt"] {
+        let home = Home::new("launched-part-fault-twice").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (mut daemon, launched, session, folder) = one_session(&home, &kit, turns(6));
+        drop(launched);
+        let writer = Arc::new(Faulty {
+            memory: Arc::clone(&daemon.memory),
+            faults: AtomicUsize::new(0),
+        });
+        daemon.writer = Arc::clone(&writer) as Arc<dyn Write>;
+        let taken = Arc::new(Taken::default());
+        let mut again = part(every_seam(home.folder()), &kit, &taken);
+        daemon.start(&mut again);
+        daemon.within("the stream is read again", || {
+            taken.count(session) == stream_lines(&folder).len()
+        });
+        let ask = |route: &str, body: &serde_json::Value| {
+            (daemon.ask(&again, route, Some(session), body))
+                .unwrap_or_else(|answer| panic!("{route} is refused: {}", answer.status));
+        };
+        let nothing = serde_json::json!({});
+        writer.faults.store(2, Ordering::SeqCst);
+        if route == "sessions.stop" {
+            ask(route, &nothing);
+        } else {
+            ask(route, &text(CARRY));
+            daemon.within("the first thread ended", || faults_said(&daemon) == 1);
+            ask(route, &text("Stack them."));
+        }
+        daemon.within("the second thread ended", || faults_said(&daemon) == 2);
+        let kept = if route == "sessions.stop" { 1 } else { 2 };
+        assert_eq!(left_pending(&folder), kept, "{}", daemon.diagnosed());
+        if route == "sessions.prompt" {
+            ask("sessions.interrupt", &nothing);
+            daemon.within(
+                "nothing is kept: look at Worker::interrupted in crates/hive/src/daemon/launched/part.rs",
+                || left_pending(&folder) == 0,
+            );
+            ask(route, &text("Go on."));
+            daemon.within("the next prompt is sent", || replayed(&folder, "Go on."));
+        }
+        drop(again);
+        let mut next = part(every_seam(home.folder()), &kit, &taken);
+        daemon.start(&mut next);
+        if route == "sessions.stop" {
+            daemon.within("the next start stops the session", || {
+                !folder.join(REACH).exists() && next.held().is_empty()
+            });
+        }
+        daemon.within("nothing is kept", || left_pending(&folder) == 0);
+        for words in [CARRY, "Stack them."] {
+            assert!(!replayed(&folder, words), "{route}: {words} was sent");
+        }
+    }
+}
+
 /// Where the thread of a session is gone, another takes its place for the next answer.
 #[test]
 fn an_answer_after_the_thread_of_its_session_ended_is_told_too() {
@@ -9412,10 +9739,12 @@ fn an_answer_to_a_request_that_was_answered_by_no_record_is_not_known() {
     );
 }
 
-/// A writer that holds each job while the test says so.
+/// A writer that holds each job while the test says so, and panics at each that it held where the test asks
+/// for a fault.
 struct Holding {
     inner: Arc<dyn Write>,
     holds: AtomicBool,
+    faults: AtomicBool,
     waits: AtomicUsize,
 }
 
@@ -9424,6 +9753,7 @@ impl Holding {
         Arc::new(Self {
             inner: Arc::clone(inner),
             holds: AtomicBool::new(false),
+            faults: AtomicBool::new(false),
             waits: AtomicUsize::new(0),
         })
     }
@@ -9432,10 +9762,15 @@ impl Holding {
 impl Write for Holding {
     fn write(&self, job: PartJob) -> Result<(), NotWritten> {
         self.waits.fetch_add(1, Ordering::SeqCst);
+        let held = self.holds.load(Ordering::SeqCst);
         let (_open, pause) = mpsc::channel::<()>();
         while self.holds.load(Ordering::SeqCst) {
             let _ = pause.recv_timeout(Duration::from_millis(10));
         }
+        assert!(
+            !(held && self.faults.load(Ordering::SeqCst)),
+            "the fault of the test"
+        );
         self.inner.write(job)
     }
 
