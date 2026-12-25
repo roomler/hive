@@ -127,7 +127,7 @@ fn the_three_sketches_of_the_docs_load_with_what_they_say() {
             arguments: vec!["rig-status".to_owned(), "--json".to_owned()],
         })]
     );
-    assert_eq!(rig.limits.time.as_millis(), 30_000);
+    assert_eq!(rig.limits.time.map(Duration::as_millis), Some(30_000));
     assert_eq!(rig.limits.on_fail, Some(OnFail::NeedsYou));
     assert_eq!(rig.limits.budget, None);
     assert_eq!(rig.setting, Setting::Default);
@@ -148,7 +148,7 @@ fn the_three_sketches_of_the_docs_load_with_what_they_say() {
     assert_eq!(reviewer.tier, Some(Tier::Deep));
     assert_eq!(reviewer.tools, None);
     assert_eq!(second.limits.budget.map(Money::micros), Some(3_000_000));
-    assert_eq!(second.limits.time, minutes(20));
+    assert_eq!(second.limits.time, Some(minutes(20)));
     assert_eq!(
         second.limits.on_fail_at(Some(&second.at[0])),
         OnFail::Refuse
@@ -171,7 +171,8 @@ fn the_three_sketches_of_the_docs_load_with_what_they_say() {
     assert!(matches!(&tools[2], Tool::Toolbelt(name) if name.as_str() == "ask_person"));
     assert_eq!(planner.limits.questions, Some(7));
     // No use is without a limit of time, whatever the file leaves out.
-    assert_eq!(planner.limits.time, minutes(60));
+    assert_eq!(planner.limits.time, None);
+    assert_eq!(planner.time_at(planner.at.first()), minutes(60));
 }
 
 /// What a point may run, for every point: an agent on a point of minutes alone, a script on no
@@ -334,6 +335,16 @@ fn a_script_has_no_shell_unless_the_file_asks_for_one() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].2, Code::WrongValue);
     assert!(found[0].3.contains("`&&`"), "{}", found[0].3);
+    // It would run an empty first line, and end well.
+    for ends in ["\\n", "\\r"] {
+        let text = format!("ladder: [{{ shell: cmd, script: \"{ends}build\" }}]\n");
+        assert_eq!(wrong(&text), [(1, Code::WrongValue)], "{ends}");
+    }
+    // `pwsh` would read its command from an input that is empty.
+    for (shell, none) in [("pwsh", true), ("sh", false)] {
+        let text = format!("ladder: [{{ shell: {shell}, script: \" - \" }}]\n");
+        assert_eq!(wrong(&text).is_empty(), !none, "{shell}");
+    }
     let one = "ladder:\n  - shell: cmd\n    script: |\n      build && test\n";
     template("check.yaml", one);
     assert_eq!(
@@ -401,20 +412,41 @@ fn the_agent_of_a_rung_is_read_whole() {
 
 #[test]
 fn every_use_has_a_time_that_its_point_can_wait() {
-    let time = |text: &str| template("check.yaml", text).limits.time.as_millis();
+    let point = |text: &str| Point::try_from(text.to_owned()).expect("a point");
+    let at = |at: Option<&str>, text: &str| {
+        let at = at.map(point);
+        template("check.yaml", text)
+            .time_at(at.as_ref())
+            .as_millis()
+    };
+    // At the point that the file names first, or at none.
+    let time = |text: &str| {
+        let template = template("check.yaml", text);
+        template.time_at(template.at.first()).as_millis()
+    };
     let code = "ladder: [{ code: a.b }]\n";
     let script = "ladder: [{ script: x }]\n";
     assert_eq!(time(&format!("at: prompt.before_send\n{code}")), 30);
     assert_eq!(time(&format!("at: worker.before_start\n{script}")), 30_000);
     assert_eq!(time(script), 600_000);
     assert_eq!(time(code), 60_000);
-    // The shortest wait of several points holds.
+    // Each use has the time of its own point, whether the file names both or a rule adds one.
+    let (done, start) = (Some("agent.says_done"), Some("worker.before_start"));
+    let both = format!("at: [agent.says_done, worker.before_start]\n{script}");
+    let alone = format!("at: worker.before_start\n{script}");
+    for text in [&both, &alone, script] {
+        assert_eq!(at(done, text), 600_000, "{text}");
+        assert_eq!(at(start, text), 30_000, "{text}");
+        assert_eq!(at(None, text), 600_000, "{text}");
+    }
+    let long = format!("at: agent.says_done\n{script}limits: {{ timeout: 20m }}\n");
+    assert_eq!(at(done, &long), 1_200_000);
     assert_eq!(
-        time(&format!(
-            "at: [agent.says_done, worker.before_start]\n{script}"
-        )),
-        30_000
+        at(start, &long),
+        60_000,
+        "a point of seconds waits no longer"
     );
+    assert_eq!(at(Some("prompt.before_send"), code), 30);
     assert_eq!(
         time(&format!(
             "at: worker.before_start\n{script}limits: {{ timeout: 60s }}\n"
@@ -585,15 +617,55 @@ fn a_rule_of_a_script_runs_no_agent_and_one_of_the_past_refuses_nothing() {
 #[test]
 fn a_rule_that_names_no_template_is_warned_of() {
     let code = "ladder: [{ code: a.b }]\n";
-    let mut said = Vec::new();
-    for (file, text) in [("other.yaml", code), ("check.yaml", "ladder: []\n")] {
-        let found = of_rule("run.after_end", "script", &[(home(), file, text)]);
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!((found[0].0, found[0].1), (5, false));
-        said.push(found[0].2.clone());
+    let broken = "ladder: []\n";
+    for (root, file, text, says) in [
+        (home(), "other.yaml", code, "no file declares"),
+        (home(), "check.yaml", broken, "does not load"),
+        // One of a project alone is there too.
+        (repository(), "check.yaml", broken, "does not load"),
+        // Another one that does not load is not it.
+        (home(), "other.yaml", broken, "no file declares"),
+    ] {
+        let files = [(root, file, text)];
+        for (runs, then) in [
+            ("script\"\nunreachable = \"open", "goes on"),
+            ("script\"\nunreachable = \"closed", "refuses"),
+        ] {
+            let found = of_rule("run.after_end", runs, &files);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!((found[0].0, found[0].1), (5, false));
+            assert!(found[0].2.contains(says), "{says}: {}", found[0].2);
+            assert!(found[0].2.contains(then), "{then}: {}", found[0].2);
+        }
     }
-    assert!(said[0].contains("no file declares"), "{said:?}");
-    assert!(said[1].contains("does not load"), "{said:?}");
+}
+
+/// The verifier that ships runs an agent. A home that puts a script in its place has a rule that says so, and
+/// that rule is no error.
+#[test]
+fn what_ships_is_not_held_against_a_rule_where_the_home_replaces_it() {
+    let script = "ladder: [{ script: just check }]\n";
+    let rule = "[[rule]]\nname = \"checks\"\nat = [\"agent.says_done\"]\ndo = \"template\"\ntemplate = \"verifier\"\nruns = \"script\"\nlimit = \"30s\"\n";
+    let errors = |files: &[(Root, &str)]| {
+        let memory = Memory::new();
+        for (root, text) in files {
+            let file = root.folder().join("templates/verifier.yaml");
+            memory.write(&file, text.as_bytes());
+        }
+        memory.write(&home().folder().join("rules.toml"), rule.as_bytes());
+        let kinds = Kinds::new().with(TemplateKind).with(RulesKind);
+        let snapshot = load(&kinds, &[home(), repository()], &memory);
+        let of_the_rule = |one: &&Problem| one.file.ends_with("rules.toml");
+        let lines = snapshot.problems().iter().filter(of_the_rule);
+        lines.map(|one| one.line).collect::<Vec<_>>()
+    };
+    assert_eq!(errors(&[]), [6], "the one that ships is in force");
+    assert_eq!(errors(&[(home(), script)]), [0; 0]);
+    // One of a project replaces it there alone.
+    assert_eq!(errors(&[(repository(), script)]), [6]);
+    // What a project declares is held all the same.
+    let agent = "ladder: [{ agent: { role: reviewer } }]\nlimits: { budget_usd: 1 }\n";
+    assert_eq!(errors(&[(home(), script), (repository(), agent)]), [6]);
 }
 
 /// A file with thousands of entries costs one problem for each list, and none for each entry.
@@ -741,6 +813,15 @@ fn a_nearer_file_replaces_a_default_and_no_limit() {
         (repository(), "guard.yaml", &limit),
     ]);
     assert_eq!(below.problems(), &[]);
+    // Of two limits of one name the one of the home holds, and the nearer one is refused.
+    let two = loaded(&[
+        (home(), "guard.yaml", &limit),
+        (repository(), "guard.yaml", &limit),
+    ]);
+    let files: Vec<bool> = (two.problems().iter())
+        .map(|problem| Path::new(&problem.file).starts_with("app"))
+        .collect();
+    assert_eq!(files, [true]);
     // What Hive ships lies further out than the home, so its limit holds there too.
     let sanitizer = loaded(&[(home(), "sanitizer.yaml", code)]);
     let codes: Vec<Code> = (sanitizer.problems().iter())
@@ -814,7 +895,9 @@ fn what_hive_ships_loads_and_stands_where_the_page_says() {
                 one.definition.name.as_str(),
                 limits.on_fail,
                 limits.budget.map(Money::micros),
-                limits.time.as_millis(),
+                one.definition
+                    .time_at(one.definition.at.first())
+                    .as_millis(),
                 agent
                     .and_then(|agent| agent.harness.as_ref())
                     .map(HarnessName::as_str),
