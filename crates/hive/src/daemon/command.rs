@@ -1516,6 +1516,40 @@ mod tests {
         assert_eq!(pauses, 705);
     }
 
+    /// A daemon that moves its store to a newer schema says one word for as long as that takes. A command
+    /// waits for it beyond the bound of a silent one, here for two minutes, also where the system started
+    /// that daemon, and says what it does.
+    #[test]
+    fn a_daemon_that_moves_its_store_for_two_minutes_is_waited_for() {
+        let two_minutes = looks_within(Duration::from_secs(120));
+        assert!(two_minutes > looks());
+        let word = Word {
+            process: Process { id: 41, made: 7 },
+            step: Step::Migrates,
+        };
+        let (ended, pauses, seen) = waited_for_another(
+            &|look| (look < two_minutes).then_some(word),
+            &|_, _| false,
+            &|look| {
+                if look < two_minutes {
+                    Asked::No
+                } else {
+                    Asked::Answered(())
+                }
+            },
+        );
+        assert!(matches!(ended, Waited::Answered(())), "{ended:?}");
+        assert_eq!(pauses, two_minutes);
+        assert!(!seen.said_still, "two minutes are no standstill");
+        let mut output = Vec::new();
+        say_that_it_starts(&mut output, Path::new("home"), Said::Starts, &word);
+        let said = String::from_utf8(output).expect("words");
+        assert!(
+            said.contains("it moves its store to a newer schema") && said.contains("waits for it"),
+            "{said}"
+        );
+    }
+
     /// No wait is longer than an hour, also for a daemon whose word moves all the time, and what the
     /// command says then is that the daemon still starts.
     #[test]

@@ -26,6 +26,13 @@
 //! it only while that very process runs: the word of a daemon that is gone says nothing, also where
 //! the system gave its id to another program.
 //!
+//! # A store of an older schema
+//!
+//! The opening moves such a store to the schema of this build, and copies its file before. That takes
+//! minutes for a large store on a slow disk, and nothing of the opening says how far it is. So the
+//! daemon says before it that it moves the store ([`moves`]), and that word stands until it reads its
+//! events. A command waits for a word that stands still as for one that moves.
+//!
 //! The word is a help to a person who waits, and no start fails for it: one that cannot be written
 //! or removed is passed over. It is not synced to the disk, as nobody reads it after a crash of the
 //! system.
@@ -33,7 +40,7 @@
 use std::cell::Cell;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -44,11 +51,13 @@ use hive_store::contract::{
     Counts, Difference, Earlier, Page, Position, ReadError, Reader, Scope, StoreError, StoreId,
     Stored,
 };
+use hive_store::sqlite::{FILE, schema};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::home::{create_own, read_own};
 use super::sources::{Process, Seen, process, seen};
+use crate::doctor::checks::store::{HEADER, header};
 
 /// The name of the file in the home that says that its daemon starts, there while it does.
 pub const STARTING_FILE: &str = "starting.json";
@@ -59,8 +68,10 @@ const STARTING_MOST: usize = 4 * 1024;
 /// How far a start is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
-    /// It opens the store of the home, which a migration or a check after a crash holds longer.
+    /// It opens the store of the home, which a check after a crash holds longer.
     Opens,
+    /// It opens a store of an older schema, and moves it to the schema of this build.
+    Migrates,
     /// It reads the events of the store into its projections.
     Reads {
         /// The events that it has read.
@@ -78,6 +89,9 @@ impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Opens => f.write_str("it opens its store"),
+            Self::Migrates => f.write_str(
+                "it moves its store to a newer schema, which can take minutes where the store is large",
+            ),
             Self::Reads { read, of } => write!(f, "it has read {read} of its {of} events"),
             Self::Readies => f.write_str("it has read its events, and is almost ready"),
             Self::Other => f.write_str("it is in its start"),
@@ -124,6 +138,7 @@ fn word_of(home: &Path, seen: impl FnOnce(u32) -> Seen) -> Option<Word> {
     }
     let step = match value.get("step").and_then(Value::as_str) {
         Some("opens") => Step::Opens,
+        Some("migrates") => Step::Migrates,
         Some("reads") => match (number("read"), number("of")) {
             (Some(read), Some(of)) => Step::Reads { read, of },
             _ => Step::Other,
@@ -143,6 +158,7 @@ pub fn write_word(home: &Path, word: &Word) -> io::Result<()> {
     });
     text["step"] = match word.step {
         Step::Opens => "opens",
+        Step::Migrates => "migrates",
         Step::Reads { read, of } => {
             text["read"] = read.into();
             text["of"] = of.into();
@@ -159,6 +175,20 @@ pub fn write_word(home: &Path, word: &Word) -> io::Result<()> {
     }
     create_own(&beside)?.write_all(&serde_json::to_vec(&text).map_err(io::Error::other)?)?;
     fs::rename(&beside, home.join(STARTING_FILE))
+}
+
+/// Whether the opening of the store of `home` moves it to a newer schema, by the header of its file.
+/// The header holds the version of the last checkpoint: after a stop that was not clean the journal
+/// beside the file may hold a newer one, and then the word is wrong for the length of one opening. A
+/// file that does not read, or that is none of Hive, moves nowhere, and the opening says why.
+pub fn moves(home: &Path) -> bool {
+    let mut bytes = [0_u8; HEADER];
+    fs::File::open(home.join(FILE))
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok()
+        && header(&bytes).is_ok_and(|header| {
+            header.application == schema::APPLICATION_ID && header.schema < schema::known()
+        })
 }
 
 /// Where the words of a start go.
@@ -347,6 +377,7 @@ mod tests {
         assert_eq!(word_of(home.folder(), runs), None, "a home with no word");
         for step in [
             Step::Opens,
+            Step::Migrates,
             Step::Reads { read: 3, of: 10 },
             Step::Readies,
             Step::Other,
@@ -379,6 +410,28 @@ mod tests {
             .and_then(|mut file| file.write_all(b"{"))
             .expect("half a word");
         assert_eq!(word_of(home.folder(), runs), None, "half a word");
+    }
+
+    /// Only a store of Hive of a schema before that of this build is moved, by the header of its file.
+    #[test]
+    fn a_store_of_an_older_schema_is_moved_and_no_other() {
+        let home = Home::new("starting-moves").expect("a home of the test");
+        assert!(!moves(home.folder()), "a home with no store");
+        let of = |schema: u32, application: i32| {
+            let mut bytes = [0_u8; HEADER];
+            bytes[..16].copy_from_slice(b"SQLite format 3\0");
+            bytes[60..64].copy_from_slice(&schema.to_be_bytes());
+            bytes[68..72].copy_from_slice(&application.to_be_bytes());
+            fs::write(home.folder().join(FILE), bytes).expect("the header is written");
+            moves(home.folder())
+        };
+        let (known, hive) = (schema::known(), schema::APPLICATION_ID);
+        assert!(of(known - 1, hive) && of(1, hive), "an older schema");
+        assert!(!of(known, hive), "the schema of this build");
+        assert!(!of(known + 1, hive), "a newer schema, which is refused");
+        assert!(!of(known - 1, 0), "a database that is none of Hive");
+        fs::write(home.folder().join(FILE), b"SQLite").expect("half a header");
+        assert!(!moves(home.folder()), "half a header");
     }
 
     /// The word of this process stands from the begin of its start until the start is over, or
