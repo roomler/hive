@@ -839,6 +839,9 @@ fn start_from(
     }
     let made = || draw(clock.as_ref(), entropy.as_ref()).map_err(io::Error::other);
     let home_ids = ids::kept(&config.home, made)?;
+    if starting::moves(&config.home) {
+        begun.starting().says(Step::Migrates);
+    }
     let opened = SqliteStore::open(
         &config.home,
         made()?,
@@ -12638,12 +12641,61 @@ mod tests {
                 "the start says {step:?}, beside no api.json: {seen:?}"
             );
         }
+        assert!(
+            !seen.contains(&(Some(Step::Migrates), false)),
+            "the store has the schema of this build: {seen:?}"
+        );
         assert_eq!(
             at_api_json,
             Some(None),
             "the word is gone once the api.json is there"
         );
         stop(started).expect("the daemon stops");
+    }
+
+    /// A start on a store of an older schema says that it moves it, and says so before it opens it: the
+    /// opening draws an id by the clock first. The header of the test's store alone is older, so what the
+    /// opening then makes of the file is not looked at.
+    #[test]
+    fn a_start_says_that_it_moves_a_store_of_an_older_schema_before_it_opens_it() {
+        let home = TestHome::new("says-moves").expect("a home of the test");
+        stop(started(&home)).expect("the daemon before stops");
+        let file = home.folder().join(hive_store::sqlite::FILE);
+        let mut bytes = std::fs::read(&file).expect("the store reads");
+        let older = hive_store::sqlite::schema::known() - 1;
+        bytes[60..64].copy_from_slice(&older.to_be_bytes());
+        std::fs::write(&file, bytes).expect("the header of an older schema");
+        let clock = Arc::new(Looks {
+            at: Timestamp::from_unix_millis(1_893_456_000_000).expect("a time"),
+            home: home.folder().to_owned(),
+            seen: Mutex::default(),
+        });
+        let start = start_from(
+            &Config {
+                home: home.folder().to_owned(),
+                until_stdin_ends: false,
+                detached: false,
+                dev: None,
+            },
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(SeededEntropy::new(7)),
+            Diagnostics::new().0,
+            |folder: &Path| read_api_file(folder),
+            None,
+            NEVER,
+        );
+        if let Ok(started) = start {
+            stop(started).expect("the daemon stops");
+        }
+        let seen = clock
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(
+            seen.contains(&(Some(Step::Migrates), false)),
+            "the start says that it moves the store: {seen:?}"
+        );
     }
 
     /// A start removes the files of the last readings of the status line that were written more
