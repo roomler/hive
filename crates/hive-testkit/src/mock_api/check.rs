@@ -186,14 +186,14 @@
 //! takes. The test of the mock holds what a run sends to it ([`Asked::sent`]) to this bound, as it
 //! holds what a run opens to the next. Against a server that keeps a connection wherever a request
 //! lets it, as the mock does, it opens at most [`KEPT_RUN_CONNECTIONS_MOST`], and one more for each
-//! stream that it asks again. Against the mock it opens 2,154, and 2,157 against a server that names
+//! stream that it asks again. Against the mock it opens 2,234, and 2,237 against a server that names
 //! the conversations.
 //!
 //! Each bound stands a route above the count of a server that names the conversations. The first,
-//! 12,105, stands 126 above 11,979: a list that pages and narrows asks about as many as the route
+//! 12,350, stands 126 above 12,224: a list that pages and narrows asks about as many as the route
 //! of the router, which asks 126 by a count of the requests of a run on its path and on the paths
-//! near it, 21 of them pages of the walks of its narrowed lists. The second, 2,283, stands the same
-//! 126 above 2,157: a route opens at most one connection for each request that it asks, where each
+//! near it, 21 of them pages of the walks of its narrowed lists. The second, 2,363, stands the same
+//! 126 above 2,237: a route opens at most one connection for each request that it asks, where each
 //! of its answers ends its connection, though the route of the router opens 1 against the mock. The
 //! route of the findings asks 111 and opens 1, and the route of the tasks asks 149 and opens 1, by
 //! what each adds to the counts of a run, on a seed log that holds no finding and no task, so that
@@ -211,7 +211,8 @@
 //! projects that moved, of which the mock serves nothing, raised the first by 148, the two of the
 //! templates, of which it serves nothing either, by 150, the two of the order of the accounts, of
 //! which it serves nothing either, by 148 again, and the six of the tasks that Hive keeps and of the
-//! messages, of which it serves nothing either, by 451.
+//! messages, of which it serves nothing either, by 451. The two events of the question of a session
+//! raised the two bounds by 245 and 80.
 //!
 //! # The place of an ended stream
 //!
@@ -309,14 +310,14 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 12_105;
+pub const RUN_CONNECTIONS_MOST: u64 = 12_350;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
 /// besides those that ask for a stream again (the module doc, "The connections of a run"). It
 /// stands a route above what a run opens against the mock, and each route that the check gains
 /// raises it by what that route opens.
-pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_283;
+pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_363;
 
 /// How long one run of [`run`] or [`run_asking`] asks: ten minutes, where a run against the mock
 /// takes seconds. When it runs out, the check asks nothing more and stops with what it found and a

@@ -15,12 +15,15 @@
 //! runs where no wait is priced: each item that waits by its raise, oldest first, and then each
 //! item put aside by the time at which it waits again, each then by its id. An item that waits
 //! blocks its agent. An answer goes back to the hook that holds a permission, into the session of
-//! any other item that a session raised, and to Hive for the rest.
+//! any other item that a session raised, a question of it among them, and to Hive for the rest.
 //!
 //! A log names the texts of an item as bodies that no store of the kit holds, so the mock gives words
 //! of its own, made from the kind of the item and the place of each option ([`said`]), and none for
 //! an answer whose log names no words. The question of an account that is used up is longer than the
-//! list gives, so a client meets a text that is cut there and whole in `inbox.words` ([`whole`]).
+//! list gives, so a client meets a text that is cut there and whole in `inbox.words` ([`whole`]). The
+//! texts of a question of a session stand in the kit and are given as they are: the item is a permission
+//! whose first option says `answer` ([`asks`]), and that option takes the person's words and nothing
+//! without them.
 //!
 //! The mock writes no event. It takes a command that no rule refuses and answers it `202` with
 //! the id of the command as the id of its event and the cursor of what it released, and what it
@@ -40,11 +43,15 @@ use hive_api::contract::inbox::{
 };
 use hive_api::contract::views::ProjectView;
 use hive_core::actor::Actor;
+use hive_core::body::BodyRef;
 use hive_core::decider::Decider;
 use hive_core::event::tool::ToolClass;
 use hive_core::event::{Data, EventId};
-use hive_core::needs::{NeedsYouId, NeedsYouKind};
+use hive_core::id::is_hidden;
+use hive_core::needs::{NeedsYouId, NeedsYouKind, NeedsYouOption};
 use hive_core::time::{Duration, Timestamp};
+
+use crate::mock_api::seed::{ASKED, ASKED_OPTIONS, words_body};
 
 /// Every needs-you item that the first `after` texts of a log hold, waiting or closed, as
 /// `inbox.get` gives each at `at`, in the order of their raises. Of the texts of an id, the one
@@ -75,7 +82,7 @@ pub fn items(
                         .map(|view| view.run.project)
                 });
                 let way = match (&raised.kind, event.session) {
-                    (NeedsYouKind::Permission { .. }, _) => WayView::Hook,
+                    (NeedsYouKind::Permission { .. }, _) if !asks(&raised.options) => WayView::Hook,
                     (_, Some(_)) => WayView::Session,
                     (_, None) => WayView::Hive,
                 };
@@ -110,7 +117,12 @@ pub fn items(
                     unpriced: false,
                     way,
                     rule_takes: None,
-                    said: Some(said(&raised.kind, raised.options.len(), Words::of)),
+                    said: Some(said(
+                        &raised.kind,
+                        &raised.question,
+                        &raised.options,
+                        Words::of,
+                    )),
                 });
                 continue;
             }
@@ -167,7 +179,7 @@ const ANSWERED: &str = "The mock's words of the answer.";
 /// The words of `view` as `inbox.words` gives them: the texts of [`InboxItemView::said`], each
 /// whole.
 pub(super) fn whole(view: &InboxItemView) -> ItemWords {
-    let mut said = said(&view.kind, view.options.len(), Words::whole);
+    let mut said = said(&view.kind, &view.question, &view.options, Words::whole);
     let answered = view.said.as_ref().and_then(|said| said.answer.as_ref());
     said.answer = answered.map(|_| Words::whole(ANSWERED));
     ItemWords {
@@ -186,11 +198,32 @@ fn used_up() -> String {
     text
 }
 
-/// The words that the mock gives an item of `kind` with `options` options, which no answer has yet,
+/// The words of the body `text` where it is one of the question that a session of the kit asks.
+fn held(text: &BodyRef) -> Option<&'static str> {
+    (ASKED_OPTIONS.iter())
+        .flat_map(|(text, then)| [*text, *then])
+        .chain([ASKED])
+        .find(|words| words_body(words) == *text)
+}
+
+/// Whether an item with `options` is a question of a session, which the person answers in words: the words
+/// of its first option say `answer`, where those of a permission say `allow`.
+fn asks(options: &[NeedsYouOption]) -> bool {
+    let [(answer, _), _] = ASKED_OPTIONS;
+    (options.first()).is_some_and(|first| held(&first.text) == Some(answer))
+}
+
+/// The words that the mock gives an item of `kind` with `question` and `options`, which no answer has yet,
 /// each as `words` gives a text.
-fn said(kind: &NeedsYouKind, options: usize, words: fn(&str) -> Words) -> Said {
+fn said(
+    kind: &NeedsYouKind,
+    question: &BodyRef,
+    options: &[NeedsYouOption],
+    words: fn(&str) -> Words,
+) -> Said {
+    let own = held(question);
     let used_up = used_up();
-    let question = match kind {
+    let made = match kind {
         NeedsYouKind::Permission { .. } => "May the tool run?",
         NeedsYouKind::Question {} => "Which way shall the agent go?",
         NeedsYouKind::Plan {} => "Shall the plan start?",
@@ -204,12 +237,13 @@ fn said(kind: &NeedsYouKind, options: usize, words: fn(&str) -> Words) -> Said {
         NeedsYouKind::Firing { .. } => "A firing was held. Shall it run?",
         NeedsYouKind::Handle { .. } => "May the secret be used?",
     };
+    let says = |text: &BodyRef, made: String| Some(words(held(text).unwrap_or(&made)));
     Said {
-        question: Some(words(question)),
-        options: (1..=options)
-            .map(|place| OptionSaid {
-                text: Some(words(&format!("Option {place}"))),
-                then: Some(words(&format!("The agent takes option {place}."))),
+        question: Some(words(own.unwrap_or(made))),
+        options: (options.iter().zip(1..))
+            .map(|(option, place)| OptionSaid {
+                text: says(&option.text, format!("Option {place}")),
+                then: says(&option.then, format!("The agent takes option {place}.")),
             })
             .collect(),
         answer: None,
@@ -411,8 +445,9 @@ pub(super) fn refused(
                     "The answer in force is not the one that this answer saw: read the item again.",
                 ));
             }
-            let words = answer.text.as_deref().map(str::trim);
-            let in_words = words.is_some_and(|words| !words.is_empty());
+            // Blanks and characters that no screen shows are no words.
+            let shows = |text: &str| text.chars().any(|sign| sign != ' ' && !is_hidden(sign));
+            let in_words = answer.text.as_deref().is_some_and(shows);
             if answer.choice.is_none() && !in_words {
                 return refuse("An answer chooses an option, says something in words, or both.");
             }
@@ -420,6 +455,18 @@ pub(super) fn refused(
                 |choice: u32| usize::try_from(choice).is_ok_and(|k| k < item.options.len());
             if answer.choice.is_some_and(|choice| !offered(choice)) {
                 return refuse("The answer chooses an option that the item does not offer.");
+            }
+            if asks(&item.options) {
+                let answers = answer.choice == Some(0);
+                return match (answers, in_words) {
+                    (true, false) => refuse(
+                        "A question of a session is answered in words: write them beside the option that answers it.",
+                    ),
+                    (false, true) => refuse(
+                        "A question of a session takes words beside the option that answers it alone: without it they reach no session.",
+                    ),
+                    _ => None,
+                };
             }
             if in_words && matches!(item.kind, NeedsYouKind::Permission { .. }) {
                 return refuse(
@@ -442,7 +489,7 @@ mod tests {
     use hive_api::contract::error::ErrorCode;
     use hive_api::contract::inbox::{
         AnswerRequest, ConfirmRulesRequest, DeclaredRule, DeclaredRules, FallingFolder,
-        PlacedProject, RuleReach, RulesRefused, WORDS_MOST, Words,
+        PlacedProject, RuleReach, RulesRefused, WORDS_MOST, WayView, Words,
     };
     use hive_core::actor::Actor;
     use hive_core::event::EventId;
@@ -452,7 +499,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        ANSWERED, Command, ItemState, declared, items, not_confirmed, refused, waits, whole,
+        ANSWERED, Command, ItemState, asks, declared, items, not_confirmed, refused, waits, whole,
     };
     use crate::mock_api::golden::GoldenLog;
     use crate::mock_api::{check, seed};
@@ -683,6 +730,77 @@ mod tests {
             Some(Words::whole(ANSWERED)),
             "the words of the answer in force"
         );
+    }
+
+    /// A question of a session says `answer` first, and its call with each choice in the last line of its
+    /// words. The person's words go beside that option alone: the option without words, or with blanks
+    /// alone, and words anywhere else are `422 command_refused` with a sentence that says how to answer. No
+    /// other item of the log is one.
+    #[test]
+    fn a_question_of_a_session_is_answered_in_words() {
+        let log = GoldenLog::read(&seed::folder()).expect("the seed log reads");
+        let items = check::seed_items(&log);
+        let asked: Vec<_> = (items.iter().filter(|item| asks(&item.options))).collect();
+        let [item] = asked[..] else {
+            panic!(
+                "the seed log holds one question of a session, and not {}",
+                asked.len()
+            );
+        };
+        assert!(
+            waits(item) && matches!(item.kind, NeedsYouKind::Permission { .. }),
+            "the question waits, as the permission of the tool that asks it: {item:?}"
+        );
+        assert_eq!(
+            item.way,
+            WayView::Session,
+            "its answer goes into the session"
+        );
+        let said = item.said.as_ref().expect("words");
+        let option = |place: usize| {
+            let text = said.options[place].text.as_ref();
+            text.expect("the words of an option").text.as_str()
+        };
+        assert_eq!(
+            (option(0), option(1), said.options.len()),
+            ("answer", "deny", 2)
+        );
+        let question = said.question.as_ref().expect("the words of the question");
+        let call = question.text.lines().last().expect("a line");
+        let call: Value = serde_json::from_str(call).expect("the call as it was asked");
+        assert_eq!(call["questions"][0]["options"][1]["label"], "The guest");
+
+        let person = Actor::Person {
+            person: PersonId::new(item.raised_at, [1; RANDOM_BYTES]),
+        };
+        for (choice, text, taken) in [
+            (Some(0), Some("The guest"), true),
+            (Some(0), None, false),
+            (Some(0), Some(" \n"), false),
+            (Some(0), Some("\u{200b} \u{feff}"), false),
+            (Some(1), None, true),
+            (Some(1), Some(" "), true),
+            (Some(1), Some("The guest"), false),
+            (None, Some("The guest"), false),
+            (None, None, false),
+            (Some(2), Some("The guest"), false),
+        ] {
+            let answer = Command::Answer(AnswerRequest {
+                choice,
+                text: text.map(str::to_owned),
+                seen: None,
+            });
+            let refused = refused(item, &answer, Some(&person), item.raised_at);
+            assert_eq!(
+                refused.as_ref().map(|problem| &problem.error),
+                (!taken).then_some(&ErrorCode::CommandRefused),
+                "{choice:?} with {text:?}"
+            );
+            if choice == Some(0) && !taken {
+                let says = refused.expect("a refusal").message;
+                assert!(says.contains("answered in words"), "{says}");
+            }
+        }
     }
 
     /// A permission is answered with an option alone, since the harness takes a yes or a no: words, alone or
