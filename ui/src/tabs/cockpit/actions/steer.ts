@@ -129,7 +129,7 @@ const WORDS: Record<Deed, { of: string; sending: string; taken: string; done: st
     done: "interrupted",
     on: "session",
   },
-  answer: { of: "answer to", sending: "Sending the answer.", taken: "The answer is recorded.", done: "answered", on: "item" },
+  answer: { of: "answer to", sending: "Sending the answer.", taken: "The answer is sent.", done: "answered", on: "item" },
   aside: { of: "putting aside of", sending: "Putting the item aside.", taken: "The item is put aside.", done: "put aside", on: "item" },
 };
 

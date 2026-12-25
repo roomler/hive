@@ -27,14 +27,16 @@ import { doesOf } from "./keys.ts";
 import { promptsOf } from "./prompts.ts";
 import { useStartedBy } from "./session.ts";
 import Steers from "./Steers.vue";
-import { closedOf, NOT_KNOWN } from "./takes.ts";
-import { EMPTY, notSent, STILL_RUNS, waitsOf } from "./words.ts";
+import { closedOf, inTurn, NOT_KNOWN } from "./takes.ts";
+import { useAsks } from "./useAsks.ts";
+import { ASKED, EMPTY, IN_TURN, notSent, STILL_RUNS, waitsOf } from "./words.ts";
 
 const props = defineProps<{ whose: Whose; known: Known | null; behind: boolean; talk: TalkGiven["talk"] }>();
 const shell = useShell();
 const prompts = promptsOf(shell);
 const commands = commandsOf(shell);
 const by = useStartedBy(shell, () => props);
+const { items } = useAsks(shell, () => props);
 
 const id = useId();
 const form = ref<HTMLFormElement | null>(null);
@@ -56,7 +58,8 @@ const HOW = touch ? "Enter begins a line, and the button sends." : "Enter sends.
 const line = computed(() => {
   if (refused.value !== null) return { words: notSent(refused.value), alarm: true };
   if (waits.value !== null && waits.value !== EMPTY) return { words: waits.value, alarm: false };
-  return { words: HOW, alarm: false };
+  if (items.value.some((item) => item.state === "open")) return { words: ASKED, alarm: false };
+  return { words: props.known !== null && inTurn(props.known.session) ? `${HOW} ${IN_TURN}` : HOW, alarm: false };
 });
 /** What the button is about: whose session takes the prompt. What the person writes is no part of it. */
 const about = computed(() => `a prompt to the session ${session.value}`);

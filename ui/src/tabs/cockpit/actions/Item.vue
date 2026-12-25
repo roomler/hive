@@ -1,6 +1,9 @@
 <!-- The item of the inbox that is open (`answering.ts`), as a dialog over the page. It stands outside the
 list, so that no move, change or leaving of a row touches it. Where its focus goes stands in `dialog.ts`.
 
+A question that the session asks (`asked.ts`) stands with its choices, each with a button that takes it into the
+field, and the person's words answer it. It has no yes of its own.
+
 The words of the item are an agent's, so they stand in boxes beside the buttons and never on one, and a
 button says the number of its option alone. The body of the dialog scrolls and its foot stands still, so
 the foot always says what the person has not had in sight yet, and why the item takes no answer. Until
@@ -20,6 +23,7 @@ import { NO_QUESTION, NO_TEXT, NO_THEN, type Text } from "../model/rows.ts";
 import Words from "../panels/Words.vue";
 import { aboutOf, itemNames, itemSaid, offerOf, refuses, TIMES, wordsWait } from "./answer.ts";
 import type { Opened, Read } from "./answering.ts";
+import { askSaid, draftOf, picked, type Picks } from "./asked.ts";
 import { useDialog } from "./dialog.ts";
 import { type Lies, Sight } from "./sight.ts";
 import type { Where } from "./steer.ts";
@@ -43,6 +47,21 @@ const offer = computed(() => (item.value !== null && answers.value ? offerOf(ite
 const attach = computed(() => (item.value?.way.kind === "attach" ? (item.value.way.command ?? null) : null));
 const about = computed(() => (item.value === null ? "" : aboutOf(item.value)));
 /** What Hive says of the words before the answers: that some are missing or were cut. */
+const asks = computed(() => offer.value?.asks ?? null);
+const questions = computed(() => asks.value?.read?.questions ?? []);
+/** Whether the question of the item stands as its text: where it is no question of the session, where that does not
+ * read, and where it holds more than is drawn. */
+const asText = computed(() => asks.value === null || asks.value.read === null || asks.value.read.more);
+/** The choices that the person picked. */
+const picks = ref<Picks>([]);
+function pick(question: number, choice: number): void {
+  const read = asks.value?.read ?? null;
+  if (read === null) return;
+  const before = picks.value;
+  picks.value = picked(read, before, question, choice);
+  emit("draft", draftOf(read, before, picks.value, props.draft));
+}
+const isPicked = (question: number, choice: number): boolean => picks.value.some(([q, c]) => q === question && c === choice);
 const unseen = computed(() => (item.value === null ? [] : unseenOf(item.value)));
 
 /** What of the item did not rest in sight yet, by its name and where it lies, or `null` until it was
@@ -81,7 +100,10 @@ async function reads(): Promise<void> {
   for (const text of dialog.value.querySelectorAll("[data-of] .words > p")) observer.observe(text);
   look();
 }
-watch([about, answers], reads);
+watch([about, answers], () => {
+  picks.value = [];
+  void reads();
+});
 onMounted(() => {
   window.addEventListener("resize", anew);
   window.visualViewport?.addEventListener("resize", anew);
@@ -125,8 +147,11 @@ const rooms = computed(() => {
   const { options, answer } = offer.value;
   const last = options.at(-1);
   const longest = last !== undefined ? `what follows option ${last.number}` : answer !== null ? "the answer in force" : "the question";
-  const others = 2 * options.length + (answer === null ? 0 : 1);
-  return (Object.keys(HOW) as Lies[]).map((lies) => `${unseenYet(longest, others, lies)}${refusal.value}`);
+  const choices = questions.value.map((one) => one.choices.length);
+  const most = Math.max(0, ...choices);
+  const named = most > 0 ? `choice ${most} of question ${questions.value.length}` : longest;
+  const others = 2 * options.length + (answer === null ? 0 : 1) + choices.reduce((sum, count) => sum + 1 + 2 * count, 0);
+  return (Object.keys(HOW) as Lies[]).map((lies) => `${unseenYet(named.length > longest.length ? named : longest, others, lies)}${refusal.value}`);
 });
 /** What a reader of the screen is told once nothing is left to be done. */
 const whole = computed(() => (takes.value && !unread.value ? "The whole item was in sight." : ""));
@@ -153,15 +178,29 @@ const textsOf = (number: number, text: Text | null, then: Text | null) => [
         <p v-if="unseen.length > 0" class="alarm unseen">{{ unseen.join(" ") }}</p>
         <p v-if="offer.only" class="alarm only">{{ offer.only }}<template v-if="attach"> This command attaches to it: <code>{{ attach }}</code></template></p>
         <div class="said">
-          <div data-of="the question"><Words v-if="offer.question !== null" :text="offer.question" of="the question" /><p v-else class="missing">{{ NO_QUESTION }}</p></div>
+          <p v-if="asks !== null" class="asks-you">{{ askSaid(asks.read) }}</p>
+          <template v-for="(one, q) in questions" :key="q">
+            <p class="label">{{ questions.length > 1 ? `Question ${q + 1}` : "The question" }}{{ one.several ? ", more than one may be chosen" : "" }}</p>
+            <div v-if="one.header !== null" :data-of="`the name of question ${q + 1}`"><Words :text="one.header" :of="`the name of question ${q + 1}`" /></div>
+            <div :data-of="`question ${q + 1}`"><Words :text="one.question" :of="`question ${q + 1}`" /></div>
+            <ol v-if="one.choices.length > 0" class="options choices">
+              <li v-for="(choice, c) in one.choices" :key="c">
+                <p class="label">{{ c + 1 }}.</p>
+                <div :data-of="`choice ${c + 1} of question ${q + 1}`"><Words :text="choice.label" :of="`choice ${c + 1} of question ${q + 1}`" /><Words v-if="choice.description !== null" :text="choice.description" :of="`what choice ${c + 1} of question ${q + 1} means`" /></div>
+                <div class="does"><button type="button" :aria-pressed="isPicked(q, c)" :aria-label="`Choose ${c + 1} of question ${q + 1}`" @click="pick(q, c)">{{ isPicked(q, c) ? "Chosen" : "Choose" }} {{ c + 1 }}</button></div>
+              </li>
+            </ol>
+          </template>
+          <p v-if="asks !== null && asText" class="label">{{ asks.read === null ? "The call" : "The call holds more than stands above" }}</p>
+          <div v-if="asText" data-of="the question"><Words v-if="offer.question !== null" :text="offer.question" of="the question" /><p v-else class="missing">{{ NO_QUESTION }}</p></div>
           <ol v-if="offer.options.length > 0" class="options">
             <li v-for="option in offer.options" :key="option.number">
               <template v-for="part in textsOf(option.number, option.text, option.then)" :key="part.of">
-                <p class="label">{{ part.label ?? `${option.number}.${option.recommended ? " recommended" : ""}` }}</p>
+                <p class="label">{{ part.label ?? (asks !== null ? "Or give no answer" : `${option.number}.${option.recommended ? " recommended" : ""}`) }}</p>
                 <div :data-of="part.of"><Words v-if="part.text !== null" :text="part.text" :of="part.of" /><p v-else class="missing">{{ part.missing }}</p></div>
               </template>
               <div class="does">
-                <Send :about="about" :aria-describedby="`${id}-${option.number}`" :waits="why(refuses(stand.item, option)) !== ''" @send="(press) => emit('answer', press, option.number - 1)">Answer {{ option.number }}</Send>
+                <Send :about="about" :aria-describedby="`${id}-${option.number}`" :waits="why(refuses(stand.item, option)) !== ''" @send="(press) => emit('answer', press, option.number - 1)">{{ asks === null ? `Answer ${option.number}` : "Give no answer" }}</Send>
                 <p :id="`${id}-${option.number}`" class="why">{{ why(refuses(stand.item, option)) }}</p>
               </div>
             </li>
@@ -169,7 +208,7 @@ const textsOf = (number: number, text: Text | null, then: Text | null) => [
           <template v-if="offer.answered !== null"><p class="label">{{ offer.answered }}</p><div v-if="offer.answer !== null" data-of="the answer in force"><Words :text="offer.answer" of="the answer in force" /></div></template>
         </div>
         <div v-if="offer.words" class="own">
-          <label>In your own words <textarea :value="draft" rows="3" autocomplete="off" @input="(event) => emit('draft', (event.target as HTMLTextAreaElement).value)" /></label>
+          <label>{{ asks === null ? "In your own words" : "Your answer" }} <textarea :value="draft" rows="3" autocomplete="off" @input="(event) => emit('draft', (event.target as HTMLTextAreaElement).value)" /></label>
           <div class="does">
             <Send :about="about" :aria-describedby="`${id}-own`" :waits="(why(false) || wordsWait(stand.item, draft)) !== null" @send="(press) => emit('answer', press, null)">Send</Send>
             <p :id="`${id}-own`" class="why">{{ why(false) || wordsWait(stand.item, draft) }}</p>

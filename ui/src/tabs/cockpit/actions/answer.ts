@@ -11,6 +11,7 @@
 import type { InboxItemView, ItemState, Words } from "../../../api/generated.ts";
 import { plain } from "../model/page.ts";
 import type { OptionRow, Text } from "../model/rows.ts";
+import { ANSWER, type Asks, asksOf } from "./asked.ts";
 import type { Order } from "./commands.ts";
 import { agentSaid, namesOf, type Row, type Where, whoSaid } from "./steer.ts";
 
@@ -62,6 +63,9 @@ export interface Offer {
   words: boolean;
   /** What is said before the options where not all of them may be chosen here. */
   only: string | null;
+  /** Whether the session asks the person a question, which their words answer, and what it asks where that reads
+   * (`asked.ts`). */
+  asks: { read: Asks | null } | null;
 }
 
 /** What stands before the refusal of a permission that cannot be given here. */
@@ -89,19 +93,29 @@ function isLast(options: readonly OptionRow[], option: OptionRow): boolean {
 /** What an item offers, decided here alone and from the whole of it. Nobody allows a call that they were
  * not shown: a permission of which any part is missing or was cut by the API, be it the question, an
  * option or what follows one, offers its refusal alone. It takes no words of the person's own, which
- * grant nothing, so the daemon refuses them. */
+ * grant nothing, so the daemon refuses them.
+ *
+ * A question of the session comes as a permission too (`asked.ts`). The person's words answer it, and a yes would
+ * answer nothing, so its one option is the refusal. */
 export function offerOf(item: InboxItemView): Offer {
   const options = optionsOf(item);
   const question = textOf(item.said?.question);
-  const given = { question, answered: answeredOf(item), answer: textOf(item.said?.answer), words: false, only: null };
+  const given = { question, answered: answeredOf(item), answer: textOf(item.said?.answer), words: false, only: null, asks: null };
   if (item.way.kind === "attach") return { ...given, options: [], only: TERMINAL };
   if (item.kind.kind !== "permission") return { ...given, options, words: true };
+  if (isAsked(item)) return { ...given, options: options.filter((option) => refuses(item, option)), words: true, asks: { read: item.said?.question?.cut === false ? asksOf(item.said.question.text) : null } };
   if (options.some((option) => option.text !== null && !option.text.cut && !says(option, ALLOW) && !says(option, DENY))) return { ...given, options: [], only: NOT_KNOWN };
   const parts = [question, ...options.flatMap(({ text, then }) => [text, then])];
   if (parts.every((part) => part !== null && !part.cut) && options.some((option) => says(option, ALLOW))) return { ...given, options };
   const refusals = options.filter((option) => refuses(item, option));
   if (refusals.length === 0) return { ...given, options: [], only: NO_REFUSAL };
   return { ...given, options: refusals, only: refusals.some((option) => option.text === null) ? `${REFUSAL_ALONE} ${BY_PLACE}` : REFUSAL_ALONE };
+}
+
+/** Whether an item is a question of the session, by the words of its first option alone. */
+export function isAsked(item: InboxItemView): boolean {
+  const first = item.said?.options[0]?.text;
+  return item.kind.kind === "permission" && item.way.kind !== "attach" && first?.cut === false && first.text === ANSWER;
 }
 
 /** What Hive says of the answer in force, or `null` where there is none. */
@@ -168,6 +182,8 @@ export const NOT_SENT = "Your own words were not sent with it. They still stand 
 export function wordsWait(item: InboxItemView, words: string): string | null {
   const text = words.trim();
   if (text === "") return "It waits for your words.";
+  // The words that answer a question of the session go with its first option, so a number is no other one.
+  if (isAsked(item)) return null;
   return item.options.length > 0 && /^[0-9]+$/.test(text) ? "A number alone reads as an option. Press the button of that option, or say it in more words." : null;
 }
 
@@ -177,6 +193,7 @@ export function answerOf(item: InboxItemView, choice: number | null, words: stri
   const offer = offerOf(item);
   const text = words.trim();
   if (choice === null ? !offer.words || wordsWait(item, words) !== null : !offer.options.some((option) => option.number === choice + 1)) return null;
+  if (choice === null && offer.asks !== null) return { action: "answer", on: item.item, body: { choice: 0, text, seen: item.answer?.event ?? null } };
   return { action: "answer", on: item.item, body: { choice, text: choice === null ? text : null, seen: item.answer?.event ?? null } };
 }
 

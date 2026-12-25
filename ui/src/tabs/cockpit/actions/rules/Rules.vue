@@ -1,12 +1,14 @@
 <!-- The standing rules at the foot of Needs you: whether any wait for the person's yes, the button that opens
 them (`List.vue`), and what became of the last yes. Where no file declares a rule there is nothing here. -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted } from "vue";
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted } from "vue";
 
 import { useShell } from "../../../../shell/context.ts";
 import { confirmingOf, NOT_YET } from "./confirming.ts";
-import List from "./List.vue";
 import { UNSENT } from "./says.ts";
+
+/** It is loaded as the person opens the rules, so that the Cockpit shows without it. */
+const List = defineAsyncComponent(() => import("./List.vue"));
 
 const confirming = confirmingOf(useShell());
 const { now, open, became, over } = confirming;

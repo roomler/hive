@@ -2,6 +2,7 @@
 // did. Nothing here says that a prompt was received: only the line of the conversation shows that.
 
 import type { SessionView } from "../../../../api/generated.ts";
+import { fits } from "../words.ts";
 import type { PromptStand } from "./prompts.ts";
 import { inTurn, isOver } from "./takes.ts";
 
@@ -25,17 +26,18 @@ export const notSent = (why: string): string => `Not sent. ${why}`;
 
 export const EMPTY = "The prompt is empty.";
 export const TOO_LONG = "The prompt is longer than 15 KiB, the most that is sent at once. Put it into a file of the folder of the session, and name that file in the prompt.";
+export const ASKED = "The session waits for your answer above. A prompt goes to it after that.";
+/** Where a prompt goes that is sent while a turn runs: into that turn, once the tool that runs gave its result, and
+ * where the agent calls none any more, into a turn after it. */
+export const IN_TURN = "A turn runs: a prompt goes to the session after the tool that runs now, or after the turn.";
 /** What is said beside an interrupt that was sent, where the conversation does not hold a prompt yet. */
 export const STILL_RUNS = "A prompt that you sent and that waits begins after it.";
 export const BUSY = "Another command of this session is on its way.";
-
-/** The most that a prompt takes, in bytes of its JSON: a body of the API is no longer than 16 KiB. */
-export const PROMPT_MOST = 15 * 1024;
 
 /** Why what the person wrote is not sent now, or `null` where it may be. `busy`: whether a command of the session is
  * on its way. */
 export function waitsOf(text: string, busy: boolean): string | null {
   if (text.trim() === "") return EMPTY;
-  if (new TextEncoder().encode(JSON.stringify(text)).length > PROMPT_MOST) return TOO_LONG;
+  if (!fits(text)) return TOO_LONG;
   return busy ? BUSY : null;
 }

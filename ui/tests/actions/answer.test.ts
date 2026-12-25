@@ -132,7 +132,7 @@ test("an answer is read first, and sent with an option by its place", async () =
   await open();
   await answer(1);
   assert.deepEqual(bodies, [sent({ choice: 1, text: null, seen: null })]);
-  assert.equal(said(), `Answer to ${WHO}: The answer is recorded.`);
+  assert.equal(said(), `Answer to ${WHO}: The answer is sent.`);
   assert.equal(answering.asked.value, null, "the item closes with the press");
 });
 
@@ -163,7 +163,7 @@ test("an option that is chosen while the field holds words sends the option alon
   answering.writes("Not on Friday.");
   await answer(0);
   assert.deepEqual(bodies, [sent({ choice: 0, text: null, seen: null })]);
-  assert.equal(said(), `Answer to ${WHO}: The answer is recorded. ${NOT_SENT}`);
+  assert.equal(said(), `Answer to ${WHO}: The answer is sent. ${NOT_SENT}`);
   await open();
   assert.equal(answering.draft(), "Not on Friday.");
   // The words of one item are not those of another.
@@ -326,7 +326,7 @@ test("an answer waits until the page knows the node of the item's session, and n
   assert.deepEqual([answering.waits(), answering.where.value], [null, "lost"]);
   await answer(0);
   assert.equal(bodies.length, 1);
-  assert.match(said() ?? "", /on a node that this page does not know: The answer is recorded\./);
+  assert.match(said() ?? "", /on a node that this page does not know: The answer is sent\./);
   answering.open("answer", { item: ITEM, id: null });
   assert.equal(answering.waits(), null);
 });
@@ -624,7 +624,7 @@ test("neither markup nor a control character in the words of an option is acted 
 
 test("a row draws the answer where it has an item and stop and pause where it has a session, under one element", async () => {
   const { part } = await renderer.module<typeof import("../../src/tabs/cockpit/actions/part.ts")>("/src/tabs/cockpit/actions/part.ts");
-  assert.deepEqual((part as { name: string }[]).map((one) => one.name), ["actions/needs", "actions/needs-became", "actions/rules", "actions/runs", "actions/runs-became"]);
+  assert.deepEqual((part as { name: string }[]).map((one) => one.name), ["actions/needs", "actions/needs-became", "actions/rules", "actions/runs", "actions/runs-became", "actions/launch"]);
   const row = async (id: string | null, of: string | null, state: string | null = of === null ? null : "open"): Promise<string[]> => {
     const html = await under(renderer, "/src/tabs/cockpit/actions/Needs.vue", { id, item: of, state, name: "reviewer", run: "shop/export-214", node: null });
     assert.match(html, /^<div class="actions"/);

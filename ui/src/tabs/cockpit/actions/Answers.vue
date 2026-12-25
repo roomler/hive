@@ -11,12 +11,12 @@ import type { ItemState } from "../../../api/generated.ts";
 import { useShell } from "../../../shell/context.ts";
 import { type ItemDeed, itemSaid, takesOf } from "./answer.ts";
 import { answeringOf } from "./answering.ts";
-import { commandsOf, wordsOf } from "./commands.ts";
+import { commandsOf, type Place, wordsOf } from "./commands.ts";
 import { leaves } from "./focus.ts";
 import { ALARMS, nameOf } from "./steer.ts";
 
-/** The row (`ItemRow`), with the state of its item. */
-const props = defineProps<{ item: string; state?: ItemState | null; id: string | null; name?: string; run?: string; node?: string | null }>();
+/** The row (`ItemRow`), with the state of its item. `place`: where it stands, Needs you unless it says another. */
+const props = defineProps<{ place?: Place; item: string; state?: ItemState | null; id: string | null; name?: string; run?: string; node?: string | null }>();
 const shell = useShell();
 const commands = commandsOf(shell);
 const answering = answeringOf(shell);
@@ -36,7 +36,7 @@ watch(takes, (still) => {
 });
 
 let leave: (() => void) | null = null;
-onMounted(() => (leave = commands.beside("needs", props.item)));
+onMounted(() => (leave = commands.beside(props.place ?? "needs", props.item)));
 onBeforeUnmount(() => {
   leaves(root.value);
   leave?.();
@@ -45,8 +45,8 @@ onBeforeUnmount(() => {
 function open(deed: ItemDeed, event: Event): void {
   // A press of the mouse gives a button no focus in WebKit, and the dialog gives it back to the button.
   (event.currentTarget as HTMLElement).focus();
-  const { state: _, ...row } = props;
-  answering.open(deed, row);
+  const { state: _, place, ...row } = props;
+  answering.open(deed, row, place);
 }
 
 /** The focus goes to the answer, or to its place where the item takes none. */

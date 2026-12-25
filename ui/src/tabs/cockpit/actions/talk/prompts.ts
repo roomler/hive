@@ -15,13 +15,13 @@
 
 import { type ShallowRef, shallowRef } from "vue";
 
-import { type Api, Refused, Unreached } from "../../../../api/client.ts";
+import { type Api, Unreached } from "../../../../api/client.ts";
 import type { Press } from "../../../../api/press.ts";
 import type { Shell } from "../../../../shell/context.ts";
 import type { Held } from "../../../../transcript/read/held.ts";
 import { SEND_MS } from "../commands.ts";
 import type { Given } from "../follow.ts";
-import { nothingDone } from "../steer.ts";
+import { type Failed, standOf } from "../words.ts";
 import { cameAfter, isPrompt } from "./held.ts";
 
 /** Where a prompt stands. */
@@ -29,10 +29,7 @@ export type PromptStand =
   | { at: "sending" }
   /** The daemon recorded it. */
   | { at: "sent" }
-  /** Nothing was sent, as `why` says. */
-  | { at: "refused"; why: string }
-  /** Whether it was sent is not known, as `why` says. */
-  | { at: "unknown"; why: string };
+  | Failed;
 
 /** A prompt that the person sent and that the conversation does not hold yet. */
 export interface Sent {
@@ -61,14 +58,6 @@ function withAt<T>(map: ReadonlyMap<string, T>, key: string, value: T | null): R
   if (value === null) next.delete(key);
   else next.set(key, value);
   return next;
-}
-
-/** Of an error, where the prompt stands. */
-export function standOf(error: unknown): PromptStand {
-  if (!(error instanceof Refused)) return { at: "unknown", why: "The daemon did not answer." };
-  const why = error.problem?.message ?? `The daemon answered ${error.status}.`;
-  if (nothingDone(error)) return { at: "refused", why };
-  return { at: "unknown", why: error.again ? `${why} It was sent before that and brought no answer.` : why };
 }
 
 /** The prompts of a page. */

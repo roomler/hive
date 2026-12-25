@@ -15,7 +15,7 @@ export async function drawn(renderer: Renderer, path: string, props: Record<stri
   const { default: component } = await renderer.module<{ default: Component }>(path);
   const app = createSSRApp({
     setup() {
-      provide(context.SHELL, { clock: new HandClock(), api, live: { subscribe: () => () => undefined } } as unknown as Shell);
+      provide(context.SHELL, { clock: new HandClock(), api, installation: { value: { serves: ["inbox"] } }, live: { subscribe: () => () => undefined } } as unknown as Shell);
       return () => h(component, props);
     },
   });

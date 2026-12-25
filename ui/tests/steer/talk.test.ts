@@ -12,9 +12,10 @@ import { Press } from "../../src/api/press.ts";
 import { SEND_MS } from "../../src/tabs/cockpit/actions/commands.ts";
 import { isPrompt, sameWords } from "../../src/tabs/cockpit/actions/talk/held.ts";
 import { doesOf } from "../../src/tabs/cockpit/actions/talk/keys.ts";
-import { type Items, Prompts, standOf } from "../../src/tabs/cockpit/actions/talk/prompts.ts";
+import { type Items, Prompts } from "../../src/tabs/cockpit/actions/talk/prompts.ts";
 import { BY_HAND, closedOf, ENDED, LOST, NOT_KNOWN, startedBy, WORKER } from "../../src/tabs/cockpit/actions/talk/takes.ts";
-import { BUSY, EMPTY, PROMPT_MOST, saidOfPrompt, TOO_LONG, waitsOf } from "../../src/tabs/cockpit/actions/talk/words.ts";
+import { BUSY, EMPTY, saidOfPrompt, TOO_LONG, waitsOf } from "../../src/tabs/cockpit/actions/talk/words.ts";
+import { standOf, TEXT_MOST } from "../../src/tabs/cockpit/actions/words.ts";
 import type { Known } from "../../src/transcript/now/follow.ts";
 import { drawn } from "../actions/within.ts";
 import { HandClock } from "../kit/clock.ts";
@@ -242,9 +243,9 @@ test("a prompt waits while it is empty, longer than the API takes, or another co
   assert.equal(waitsOf(" \n", true), EMPTY);
   assert.equal(waitsOf("go", true), BUSY);
   // Its length is that of its JSON, in bytes.
-  assert.equal(waitsOf("x".repeat(PROMPT_MOST - 2), false), null);
-  assert.equal(waitsOf("x".repeat(PROMPT_MOST - 1), false), TOO_LONG);
-  assert.equal(waitsOf("\n".repeat(PROMPT_MOST / 2) + "x", false), TOO_LONG);
+  assert.equal(waitsOf("x".repeat(TEXT_MOST - 2), false), null);
+  assert.equal(waitsOf("x".repeat(TEXT_MOST - 1), false), TOO_LONG);
+  assert.equal(waitsOf("\n".repeat(TEXT_MOST / 2) + "x", false), TOO_LONG);
 });
 
 let renderer: Renderer;
@@ -270,6 +271,7 @@ test("the field stands where the session takes a prompt, and where it takes none
   const open = await drawn(renderer, FIELD, given("idle"), api);
   assert.match(open, /<label for="([^"]+)">Prompt<\/label><textarea id="\1" rows="2"/);
   assert.match(open, /role="status">Enter sends\. Shift and Enter begin a line\.<\/p>/);
+  assert.ok((await drawn(renderer, FIELD, given("running"))).includes("begin a line. A turn runs: a prompt goes to the session after the tool that runs now, or after the turn.</p>"));
   assert.match(open, /<button type="submit" aria-disabled="true">Send<\/button>/, "there is nothing to send yet");
   assert.match(open, /aria-label="Interrupt &quot;lead&quot;, &quot;shop\/export&quot;, session s1" type="button" aria-disabled="true">Interrupt</, "no turn runs");
   promptsOf({ api } as never).writes("s1", "</textarea><b>x");

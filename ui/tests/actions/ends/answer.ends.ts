@@ -210,9 +210,9 @@ test("the person answers an item with an option and in words, and puts it aside,
     const second = await tab.focused();
     assert.equal(second.name, "Answer 2");
     await meant(tab, option(2), () => tab.press("Enter"));
-    await says(tab, "The answer is recorded.");
+    await says(tab, "The answer is sent.");
     const told = await tab.texts(".cockpit .panel.needs .became-of > [role=status]");
-    assert.equal(told[0], `${who.replace("Answer", "Answer to")}: The answer is recorded.`, "a reader of the screen is told, with the item that it was for");
+    assert.equal(told[0], `${who.replace("Answer", "Answer to")}: The answer is sent.`, "a reader of the screen is told, with the item that it was for");
     assert.deepEqual(sentOf(tab), [`/v1/inbox/${item.id}/answer`]);
 
     // Words of the person's own, which stand where an option is chosen, and are sent with their lines.
@@ -227,7 +227,7 @@ test("the person answers an item with an option and in words, and puts it aside,
     await tab.press("n");
     await tab.press("o");
     await meant(tab, option(1), () => tab.click(option(1)));
-    await says(tab, "The answer is recorded. Your own words were not sent with it. They still stand in the field of the item.");
+    await says(tab, "The answer is sent. Your own words were not sent with it. They still stand in the field of the item.");
     await opens();
     assert.equal(await written(), "no", "no word is lost");
     // A number alone reads as an option, and Enter begins a line of the words.
@@ -240,7 +240,7 @@ test("the person answers an item with an option and in words, and puts it aside,
     for (const key of ["Backspace", "n", "Enter", "o", "Tab"]) await tab.press(key);
     assert.equal((await tab.focused()).name, "Send");
     await meant(tab, own, () => tab.press("Enter"));
-    await says(tab, "The answer is recorded.");
+    await says(tab, "The answer is sent.");
     assert.equal(commands(tab).length, 3, "the words were sent");
     await opens();
     assert.equal(await written(), "", "the words that were taken are gone from the field");
@@ -344,7 +344,7 @@ test("what is open stands where its row moves in the list, a permission whose wo
     assert.equal(await stands(), true);
 
     await meant(tab, option(1), () => tab.click(option(1)));
-    await says(tab, "The answer is recorded.");
+    await says(tab, "The answer is sent.");
     assert.deepEqual(await tab.run("globalThis.bodies"), [1], "the refusal by its own place, and not by that among those offered");
     // With the mouse, which gives a button no focus in every engine.
     await tab.click(`${row} > .became + button`);
@@ -411,7 +411,7 @@ test("what became of an answer is put away once its item takes no other, and the
     await tab.wait(`${OPEN} .options li`);
     await reads(tab);
     await meant(tab, option(1), () => tab.click(option(1)));
-    await says(tab, "The answer is recorded.");
+    await says(tab, "The answer is sent.");
     await item.turns("answered");
     await tab.wait(`${place}:has(.answer > .gone)`);
     const put = `${row} > button:not(.gone)`;

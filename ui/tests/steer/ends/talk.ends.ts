@@ -1,6 +1,6 @@
-// The browser flows of a prompt, an interrupt and a stop from the conversation of a session, run by
-// `just ui-ends <engine>` against the mock (`../../kit/ends/servers.ts`). No server of this build turns the setting
-// steer on, so the mock refuses each command of a session at the door: the flows hold what the person does, what the
+// The browser flows of a prompt, of an interrupt, a stop and an answer from the conversation of a session, and of a
+// launch from the Cockpit, run by `just ui-ends <engine>` against the mock (`../../kit/ends/servers.ts`). No server of
+// this build turns the setting steer on, so the mock refuses each command of a session at the door: the flows hold what the person does, what the
 // page sends for it, and that the words of the refusal are what it shows. What the page does with a prompt that the
 // daemon took is held here with an answer that the page is given in the place of the refusal, and by
 // `../talk.test.ts`.
@@ -8,16 +8,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { TranscriptPage } from "../../../src/api/generated.ts";
+import type { InboxItemViewPage, TranscriptPage } from "../../../src/api/generated.ts";
 import { engineOf, type Sent, type Tab } from "../../kit/ends/driver.ts";
 import { launch } from "../../kit/ends/playwright.ts";
 import { mock, opening, type Server } from "../../kit/ends/servers.ts";
 
 const ENGINE = engineOf(process.env.HIVE_ENGINE);
 
-/** The golden log, its session, which Hive launched, and the events up to a point at which a turn of it runs. */
+/** The golden log, its session that Hive launched, the one that asks the person for a permission, and the events up to
+ * the point in which it asks. */
 const LOG = "permission";
 const SESSION = "01b8fb63-5000-7f9b-adae-6f4c57a82ac2";
+const ASKS = "29b4d07a-4aec-8a94-8749-7e4d612211c5";
 const RELEASED = 21;
 /** The sentence with which the daemon refuses a command of a session while steer is off. */
 const OFF = "The setting steer of the installation is off, so this server launches, prompts, interrupts and stops no session.";
@@ -30,8 +32,11 @@ const SEND = ".conversation .talk button[type=submit]";
 const ON_THE_WAY = ".conversation .on-the-way article";
 const DIALOG = ".over-talk dialog";
 
-/** A mock whose conversations hold `lines` lines, and the conversation of the session open in a tab. */
-async function within(lines: number, body: (running: Server, tab: Tab) => Promise<void>): Promise<void> {
+/** A question of the session with the tool of its harness, as the text of its item holds it. */
+const QUESTION = `A session asks the person a question:\n${JSON.stringify({ questions: [{ question: "Which basket?", header: "Basket", options: [{ label: "Red", description: "The large one" }, { label: "Green" }], multiSelect: false }] })}`;
+
+/** A mock whose conversations hold `lines` lines, and the conversation of a session open in a tab. */
+async function within(lines: number, body: (running: Server, tab: Tab) => Promise<void>, session = SESSION): Promise<void> {
   const running = await mock(LOG, undefined, ["--transcripts", String(lines)]);
   try {
     await running.release?.(RELEASED);
@@ -39,8 +44,8 @@ async function within(lines: number, body: (running: Server, tab: Tab) => Promis
     try {
       const tab = await browser.tab(running.origin);
       await tab.size(1280, 800);
-      await tab.goto(opening(`transcript/${SESSION}`, await running.code()));
-      await tab.wait(".conversation .talk");
+      await tab.goto(opening(`transcript/${session}`, await running.code()));
+      await tab.wait(".conversation .talk-asks");
       await body(running, tab);
       assert.deepEqual(tab.refused(), [], "the page asked another origin");
       assert.deepEqual(tab.violations(), [], "the page broke its policy");
@@ -73,6 +78,20 @@ async function meant(tab: Tab, path: string, press: () => Promise<void>): Promis
     await press();
     await tab.waitFor(([path, before]) => document.querySelector(".send > [role]") !== null || performance.getEntriesByType("resource").filter((one) => one.name.endsWith(String(path))).length > Number(before), [path, before]);
   } while ((await answered()) === before);
+}
+
+/** The items of the inbox say these words in the page from its next read on, in the place of those of the mock, which
+ * holds no question of a session. */
+async function saying(tab: Tab, question: string, first: string): Promise<void> {
+  await tab.run(`{
+    const json = Response.prototype.json, write = JSON.stringify;
+    globalThis.bodies = [];
+    JSON.stringify = (value, ...rest) => { if (value !== null && typeof value === "object" && "choice" in value) globalThis.bodies.push(write(value)); return write(value, ...rest); };
+    const text = (words) => ({ text: words, cut: false });
+    const other = (item) => { if (item?.said) item.said = { ...item.said, question: text(${JSON.stringify(question)}), options: [{ text: text(${JSON.stringify(first)}), then: text("It goes on.") }, { text: text("deny"), then: text("It is told so.") }] }; };
+    Response.prototype.json = async function () { const body = await json.call(this); if (new URL(this.url).pathname.startsWith("/v1/inbox")) { other(body.item); (body.items ?? []).forEach(other); } return body; };
+    null
+  }`);
 }
 
 test("Enter sends a prompt of several lines once, a refusal gives the words back with its reason, and the keys of the field are its own", async () => {
@@ -162,6 +181,73 @@ test("a stop asks first, an interrupt does not, and the refusal of each is said 
   });
 });
 
+/** The one permission that the session asks for, as the mock holds it. */
+async function asks(running: Server): Promise<string> {
+  const items = ((await running.ask("/v1/inbox")) as InboxItemViewPage).items.filter((item) => item.session === ASKS && item.kind.kind === "permission");
+  assert.equal(items.length, 1, "the session asks for one permission");
+  return items[0]!.item;
+}
+const bodies = async (tab: Tab): Promise<unknown[]> => (await tab.run<string[]>("globalThis.bodies")).map((body) => JSON.parse(body));
+
+test("a permission of the session is answered in its conversation, as the item of the inbox that it is", async () => {
+  await within(20, async (running, tab) => {
+    const item = await asks(running);
+    const card = `.conversation .talk-asks [data-ask="${item}"]`;
+    await tab.wait(card);
+    await saying(tab, "May it run <b>the export</b>?", "allow");
+    assert.deepEqual(await tab.texts(`${card} .who`), ["The session asks for your permission."]);
+    await tab.click(`${card} .steer > button:first-of-type`);
+    const option = `${DIALOG}.item .options > li:nth-child(1) .send > button`;
+    await tab.wait(`${option}:not([aria-disabled=true])`);
+    assert.equal(await tab.run("document.querySelector('.over-talk textarea, .over-talk b')"), null, "it takes no words, and its text is no HTML");
+    assert.deepEqual(await tab.contrast(), [], "the dialog holds its contrast");
+    await meant(tab, "/answer", () => tab.click(option));
+    assert.deepEqual(commands(tab), [`/v1/inbox/${item}/answer`]);
+    assert.deepEqual(await bodies(tab), [{ choice: 0, text: null, seen: null }]);
+    await tab.waitFor((selector) => (document.querySelector(selector)?.textContent ?? "").includes("The answer is sent."), ".conversation .talk-asks");
+  }, ASKS);
+});
+
+test("a question of the session is answered with a choice as text, from the keyboard and at the width of a phone", async () => {
+  await within(20, async (running, tab) => {
+    const item = await asks(running);
+    const answer = `.conversation .talk-asks [data-ask="${item}"] .steer > button:first-of-type`;
+    await tab.wait(answer);
+    await saying(tab, QUESTION, "answer");
+    await tab.size(320, 700);
+    await tab.focus(answer);
+    await tab.press("Enter");
+    const choose = `${DIALOG}.item .choices button`;
+    await tab.wait(choose);
+    assert.deepEqual(await tab.texts(`${DIALOG}.item button`), ["Choose 1", "Choose 2", "Give no answer", "Send", "Close"], "a question takes no plain yes");
+    assert.deepEqual(await tab.contrast(), []);
+    assert.deepEqual(await tab.overflow(`${DIALOG}.item`, `${DIALOG}.item button`), []);
+    const pictures = process.env.HIVE_PICTURES;
+    if (pictures !== undefined && pictures !== "") await tab.picture(`${pictures}/talk-question.png`);
+    const reaches = async (name: string): Promise<void> => {
+      for (let step = 0; step < 20 && (await tab.focused()).name !== name; step += 1) await tab.press("Tab");
+      assert.equal((await tab.focused()).name, name);
+    };
+    await reaches("Choose 1 of question 1");
+    await tab.press("Enter");
+    assert.equal(await tab.run(`document.querySelector("${DIALOG}.item textarea").value`), "Red");
+    // Every line rests in sight before an answer.
+    await tab.run(`(async () => {
+      const body = document.querySelector("${DIALOG} > .body");
+      for (let top = 0; ; top += body.clientHeight / 2) {
+        body.scrollTop = top;
+        await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 400)));
+        if (top >= body.scrollHeight - body.clientHeight) return null;
+      }
+    })()`);
+    await reaches("Send");
+    await tab.wait(`${DIALOG}.item .own .send > button:not([aria-disabled=true])`);
+    await meant(tab, "/answer", () => tab.press("Enter"));
+    assert.deepEqual(await bodies(tab), [{ choice: 0, text: "Red", seen: null }]);
+    assert.deepEqual(commands(tab), [`/v1/inbox/${item}/answer`]);
+  }, ASKS);
+});
+
 test("the field and what stands over it hold their contrast and stay in the window of a phone, and a reader finds each by its name", async () => {
   await within(60, async (_running, tab) => {
     await writes(tab, "A prompt of one word that is longer than the window: " + "x".repeat(200));
@@ -173,7 +259,7 @@ test("the field and what stands over it hold their contrast and stay in the wind
         await tab.scheme(scheme);
         assert.deepEqual(await tab.contrast(), [], `${width} pixels, ${scheme}`);
       }
-      assert.deepEqual(await tab.overflow(".conversation .foot", ".talk .send button"), [], `${width} pixels`);
+      assert.deepEqual(await tab.overflow(".conversation .foot, .talk-asks", ".talk .send button"), [], `${width} pixels`);
       const inSight = await tab.run<boolean>(`[${JSON.stringify(FIELD)}, ${JSON.stringify(SEND)}].every((one) => { const box = document.querySelector(one).getBoundingClientRect(); return box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth; })`);
       assert.ok(inSight, `the field and its button at ${width} pixels`);
       const pictures = process.env.HIVE_PICTURES;
@@ -181,5 +267,38 @@ test("the field and what stands over it hold their contrast and stay in the wind
     }
     const tree = await tab.aria(".conversation .talk");
     for (const name of ['textbox "Prompt"', 'button "Send"', 'button "Interrupt ', 'button "Stop ']) assert.ok(tree.includes(name), tree);
+  });
+});
+
+test("a new session is asked for from the Cockpit with its project and its brief, and a refusal keeps both", async () => {
+  await within(20, async (_running, tab) => {
+    await tab.click('nav a[href^="/ui/cockpit"]');
+    const button = ".cockpit .new-session > button";
+    await tab.wait(button);
+    await tab.size(320, 700);
+    await tab.focus(button);
+    await tab.press("Enter");
+    const form = "dialog.launches";
+    await tab.wait(`${form}[open] textarea`);
+    const chosen = await tab.run<string>(`{ const select = document.querySelector("${form} select"); select.value = select.options[1].value; select.dispatchEvent(new Event("change", { bubbles: true })); select.value }`);
+    await tab.click(`${form} textarea`);
+    for (const key of ["a", "Enter", "b"]) await tab.press(key);
+    assert.deepEqual(commands(tab), [], "Enter begins a line of the brief");
+    assert.deepEqual(await tab.contrast(), []);
+    assert.deepEqual(await tab.overflow(form, `${form} button`), []);
+    const pictures = process.env.HIVE_PICTURES;
+    if (pictures !== undefined && pictures !== "") await tab.picture(`${pictures}/launch.png`);
+    const launches = `${form} .send > button`;
+    await tab.wait(`${launches}:not([aria-disabled])`);
+    await meant(tab, "/v1/sessions", () => tab.click(launches));
+    await says(tab, `${form} .stand`, `Not launched. ${OFF}`);
+    assert.deepEqual(commands(tab), ["/v1/sessions"]);
+    await tab.press("Escape");
+    await tab.waitFor((selector) => document.querySelector(selector) === null, form);
+    assert.equal((await tab.focused()).name, "New session");
+    await says(tab, ".cockpit .new-session > p > span", `Not launched. ${OFF}`);
+    await tab.press("Enter");
+    await tab.wait(`${form}[open] textarea`);
+    assert.deepEqual(await tab.run(`[document.querySelector("${form} select").value, document.querySelector("${form} textarea").value]`), [chosen, "a\nb"]);
   });
 });
