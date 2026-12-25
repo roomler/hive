@@ -18,6 +18,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use hive_core::cost::Money;
 use hive_core::id::ExternalId;
 use hive_core::name::RoleName;
 use hive_core::placement::DialSetting;
@@ -115,6 +116,11 @@ pub enum Arg {
     Model(DialSetting),
     /// `--effort`, from the placement. It is the one place where a launch sets the effort.
     Effort(DialSetting),
+    /// `--max-budget-usd`: the most that the session spends from this start on, its sub-agents with it, by the
+    /// harness's own estimate at list prices. The harness has it for a session with `-p` alone, which each
+    /// launch is. It ends the turn after the request that reaches the amount, and every later one of the
+    /// session at once ([`super::stream::SPENT`]), and starts no sub-agent more.
+    MaxBudget(Money),
     /// `--permission-mode`.
     PermissionMode(Mode),
     /// `--permission-prompt-tool stdio`: a call that asks waits for Hive's answer on standard
@@ -163,6 +169,7 @@ impl Arg {
             | Self::PermissionPromptStdio
             | Self::Agent(_) => Effect::Neutral,
             Self::PermissionMode(Mode::Default | Mode::Plan | Mode::DontAsk)
+            | Self::MaxBudget(_)
             | Self::Settings(_)
             | Self::StrictMcpConfig => Effect::Narrows,
             Self::PermissionMode(mode) => Effect::Widens(Widening::Mode(*mode)),
@@ -185,6 +192,7 @@ impl Arg {
             Self::ForkSession => "--fork-session",
             Self::Model(_) => "--model",
             Self::Effort(_) => "--effort",
+            Self::MaxBudget(_) => "--max-budget-usd",
             Self::PermissionMode(_) => "--permission-mode",
             Self::PermissionPromptStdio => "--permission-prompt-tool",
             Self::Agents(_) => "--agents",
@@ -210,6 +218,7 @@ impl Arg {
             Self::PermissionMode(mode) => text(mode.word()),
             Self::SessionId(id) | Self::Resume(id) => Some(Value::Text(id.reported())),
             Self::Model(setting) | Self::Effort(setting) => Some(Value::Text(setting.reported())),
+            Self::MaxBudget(most) => Some(Value::Text(Cow::Owned(dollars(*most)))),
             Self::Agent(role) => Some(Value::Text(Cow::Borrowed(role.as_str()))),
             Self::Agents(json) => Some(Value::Text(Cow::Borrowed(json))),
             Self::AddDir(path) | Self::McpConfig(path) | Self::Settings(path) => {
@@ -235,6 +244,13 @@ impl Arg {
         }
         Ok(vec![flag.to_owned(), value])
     }
+}
+
+/// An amount as a decimal number of dollars with each place of a micro-dollar, as `1.250000`, so that the
+/// harness reads the whole of it and never a power of ten.
+fn dollars(amount: Money) -> String {
+    let micros = amount.micros();
+    format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000)
 }
 
 /// What of the person's definitions a launch follows, as the daemon read them from the registry.

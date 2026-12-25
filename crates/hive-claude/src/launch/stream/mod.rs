@@ -13,7 +13,8 @@
 //! | `rate_limit_event` | `account.limit_observed` of the account that Hive gave the session, where the declaration names the stream as the writer of that kind, by the rules of [`limits`] | made |
 //!
 //! Every other line gives no event, and is named as not read ([`passed`]): the calls and their
-//! ends, the turns and their ends are the hooks'. A model request is not written yet: no line of the stream names the
+//! ends, the turns and their ends are the hooks'. One of them says that the session has reached its cap
+//! ([`spent`]). A model request is not written yet: no line of the stream names the
 //! prompt of its turn as the hooks name it, which the live sitting confirms.
 //!
 //! A request names no session and no turn. The session is the launch's, which the reader of the
@@ -588,6 +589,18 @@ fn passed(bytes: &[u8]) -> Skipped {
             ReportedName::from_reported(&name)
         });
     name.map_or(NO_TYPE, |point| Skipped::PointNotRead { point })
+}
+
+/// How the skip of a line names the end of a turn that the harness ended because the session has reached the
+/// most that it may spend ([`super::args::Arg::MaxBudget`]).
+pub const SPENT: &str = "result/error_max_budget_usd";
+
+/// Whether a line said that the session has reached the most that it may spend. The session still runs then, and
+/// the harness ends each later turn of it in the same way: only a new start gives it more.
+pub fn spent(observed: &Observed) -> bool {
+    observed.skipped.iter().any(
+        |skipped| matches!(skipped, Skipped::PointNotRead { point } if point.as_str() == SPENT),
+    )
 }
 
 /// The token of a tested version, or the warning of an untested one or of none.
