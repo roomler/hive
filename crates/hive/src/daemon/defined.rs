@@ -710,6 +710,8 @@ pub struct Watching {
     since: kept::Since,
     /// Whether the file that keeps the checkouts cannot be read.
     unread: Arc<AtomicBool>,
+    /// Whether the home at the path is the daemon's still, which each write into it asks ([`kept`]).
+    stands: crate::daemon::parts::Stands,
 }
 
 impl Watching {
@@ -745,7 +747,14 @@ impl Watching {
             gone: Arc::default(),
             since: kept::Since::default(),
             unread: Arc::default(),
+            stands: crate::daemon::parts::stays(),
         }
+    }
+
+    /// Writes into the home only while `stands` says that the one at the path is the daemon's still.
+    pub fn while_stands(mut self, stands: crate::daemon::parts::Stands) -> Self {
+        self.stands = stands;
+        self
     }
 
     /// The registry, its lock taken. A scan or a checkout that panicked leaves the registry as

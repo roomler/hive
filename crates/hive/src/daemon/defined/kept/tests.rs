@@ -57,11 +57,14 @@ struct World {
 
 impl World {
     fn new(name: &str) -> Self {
-        Self {
+        let world = Self {
             home: TestHome::new(name).expect("a home of the test"),
             clock: Arc::new(SimulatedClock::new(at(0))),
             store: MemoryStore::new(StoreId::from_uuid(uuid::Uuid::nil())),
-        }
+        };
+        // The start of a daemon makes its home, and a scan makes none.
+        std::fs::create_dir(world.hive()).expect("the home of the daemon");
+        world
     }
 
     fn hive(&self) -> PathBuf {
@@ -149,7 +152,7 @@ impl World {
     /// Writes a file that names `checkouts`, each one since the first minute and of no project that is known.
     fn keep(&self, checkouts: &[&Path]) {
         let checkouts = checkouts.iter().map(|one| ((*one).to_owned(), first(None)));
-        super::write(&self.hive(), &checkouts.collect()).expect("the file is written");
+        super::write(&self.hive(), &checkouts.collect(), &|| true).expect("the file is written");
     }
 
     fn scan(&self, watching: &mut Watching) -> Option<String> {
@@ -563,7 +566,8 @@ fn a_file_larger_than_a_start_reads_is_not_written() {
     let name = "x".repeat(200);
     let many =
         (0..FILE_MOST / 200).map(|number| (one.join(format!("{name}{number}")), first(None)));
-    let refused = super::write(&world.hive(), &many.collect()).expect_err("it is too large");
+    let refused =
+        super::write(&world.hive(), &many.collect(), &|| true).expect_err("it is too large");
     assert!(
         refused.to_string().contains("more than the file takes"),
         "{refused}"
@@ -725,6 +729,70 @@ fn a_broken_file_that_cannot_be_set_aside_stays_as_it_is() {
     assert_eq!(world.kept(), Vec::<PathBuf>::new());
 }
 
+/// What another daemon wrote into its own file.
+const OF_ANOTHER: &str = "the checkouts of another daemon";
+
+/// A home that goes under the daemon at each look that the scan takes at it, where `another` with another home at its
+/// path by then: before a broken file is set aside, before the file is written beside its place, and before it is
+/// moved onto it. Nothing of the daemon is at the path after it.
+fn a_home_goes_at_each_look(another: bool) {
+    use std::sync::atomic::AtomicUsize;
+    for broken in [false, true] {
+        let looks = 2 + usize::from(broken);
+        for stood in 0..=looks {
+            let case = format!("broken: {broken}, it stood at {stood} looks");
+            let world = World::new("kept-gone");
+            let (home, away) = (world.hive(), world.home.folder().join("away"));
+            if broken {
+                std::fs::write(world.file(), "{").expect("a file that was cut");
+            }
+            let (watching, said) = world.start_on_disk();
+            drop(said.taken());
+            let looked = Arc::new(AtomicUsize::new(0));
+            let (seen, at) = (Arc::clone(&looked), home.clone());
+            let mut watching = watching.while_stands(Arc::new(move || {
+                let look = seen.fetch_add(1, Ordering::SeqCst);
+                if look == stood {
+                    std::fs::rename(&at, &away).expect("the home goes");
+                    if another {
+                        std::fs::create_dir(&at).expect("another home");
+                        std::fs::write(at.join(CHECKOUTS_FILE), OF_ANOTHER).expect("its file");
+                    }
+                }
+                look < stood
+            }));
+            world.scan(&mut watching);
+            let looked = looked.load(Ordering::SeqCst);
+            assert_eq!(said.taken(), "", "{case}: its end is said elsewhere");
+            if stood == looks {
+                assert_eq!(looked, looks, "{case}");
+                assert_eq!(world.kept(), Vec::<PathBuf>::new(), "{case}");
+                continue;
+            }
+            assert!(looked > stood, "{case}");
+            if another {
+                let left = std::fs::read_dir(&home).expect("the home of another");
+                let left: Vec<_> = left.flatten().map(|one| one.file_name()).collect();
+                assert_eq!(left, [CHECKOUTS_FILE], "{case}");
+                let text = std::fs::read_to_string(world.file()).expect("its file");
+                assert_eq!(text, OF_ANOTHER, "{case}");
+            } else {
+                assert!(!home.exists(), "{case}: nothing is made at the path");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_home_that_is_gone_is_not_made_again_for_the_checkouts() {
+    a_home_goes_at_each_look(false);
+}
+
+#[test]
+fn the_checkouts_of_another_home_at_the_path_stay_as_they_are() {
+    a_home_goes_at_each_look(true);
+}
+
 /// A file that goes while the daemon runs is written again, with what it held.
 #[test]
 fn a_file_that_goes_while_the_daemon_runs_is_written_again() {
@@ -814,7 +882,7 @@ fn a_kept_checkout_that_went_without_a_daemon_leaves_the_file() {
     let near = world.declare("near", (CLIENTS, "clients"), None);
     let kept = [(&near, id(CLIENTS)), (&far, id(SHOP))];
     let kept = kept.map(|(checkout, project)| (checkout.clone(), first(Some(project))));
-    super::write(&world.hive(), &BTreeMap::from(kept)).expect("the file is written");
+    super::write(&world.hive(), &BTreeMap::from(kept), &|| true).expect("the file is written");
     std::fs::remove_dir_all(&near).expect("the checkout goes");
     let drive = far.parent().expect("the drive").to_owned();
     std::fs::remove_dir_all(&drive).expect("the drive goes");

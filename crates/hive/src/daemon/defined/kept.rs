@@ -22,7 +22,8 @@
 //! says, whole beside its place and then moved onto it. So a checkout is kept from the scan after its first
 //! session on, and a write that failed is tried again by each scan and said once. A daemon that ends before
 //! that scan keeps the checkout by its next session, and does not know that its file had not loaded. A file that
-//! goes while the daemon runs is written again by the next scan.
+//! goes while the daemon runs is written again by the next scan. Where the home itself went, or another stands at its
+//! path, nothing is written: the daemon stops then (`listen/standing.rs`), and the file there is another daemon's.
 //!
 //! A checkout leaves the file only where its folder is surely gone: nothing stands there, and the folder above
 //! it is there. A drive that is away, a folder that nobody may read and any other fault keep it. A mount whose
@@ -109,7 +110,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Watching;
 use crate::daemon::diagnostics::Diagnostics;
-use crate::daemon::home::{NotOwn, held_by_none, read_own, write_own_file};
+use crate::daemon::home::{NotOwn, held_by_none, read_own, write_in_its_home};
 
 /// The name of the file of the home that keeps the checkouts.
 pub const CHECKOUTS_FILE: &str = "checkouts.json";
@@ -881,17 +882,20 @@ impl Watching {
         if keeping.written.as_ref() == Some(&held) && !missing {
             return;
         }
+        let stands = self.stands.as_ref();
         let aside = if keeping.broken {
-            set_aside(&self.home)
+            set_aside(&self.home, stands)
         } else {
             Ok(())
         };
         keeping.broken = aside.is_err();
-        match aside.and_then(|()| write(&self.home, &held)) {
+        match aside.and_then(|()| write(&self.home, &held, stands)) {
             Ok(()) => {
                 keeping.written = Some(held);
                 keeping.failed = false;
             }
+            // The daemon says that its home went, and stops.
+            Err(_) if !stands() => {}
             Err(error) if !std::mem::replace(&mut keeping.failed, true) => {
                 keeping.said.say(format!(
                     "hive daemon: the checkouts are not kept in {CHECKOUTS_FILE}, and each scan tries again: {error}"
@@ -910,10 +914,14 @@ fn broken_line(place: &Path, why: &str) -> String {
     )
 }
 
-/// Sets a file aside that names no checkouts, where it is still there.
-fn set_aside(home: &Path) -> io::Result<()> {
+/// Sets a file aside that names no checkouts, where it is still there and `stands` says that the home is the
+/// daemon's.
+fn set_aside(home: &Path, stands: &dyn Fn() -> bool) -> io::Result<()> {
     let (place, aside) = (home.join(CHECKOUTS_FILE), home.join(ASIDE_FILE));
     held_by_none(&place)?;
+    if !stands() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     match std::fs::rename(place, aside) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
@@ -924,7 +932,7 @@ fn folder(checkout: &Path) -> Option<Folder> {
     Folder::new(checkout.to_str()?).ok()
 }
 
-fn write(home: &Path, held: &BTreeMap<PathBuf, Kept>) -> io::Result<()> {
+fn write(home: &Path, held: &BTreeMap<PathBuf, Kept>, stands: &dyn Fn() -> bool) -> io::Result<()> {
     let kept = KeptCheckouts {
         version: VERSION,
         checkouts: (held.iter())
@@ -946,7 +954,7 @@ fn write(home: &Path, held: &BTreeMap<PathBuf, Kept>) -> io::Result<()> {
     }
     // On Windows a move onto a file waits for a program that holds it, and the scans with it.
     held_by_none(&home.join(CHECKOUTS_FILE))?;
-    write_own_file(home, CHECKOUTS_FILE, &text).map(|_| ())
+    write_in_its_home(home, CHECKOUTS_FILE, &text, stands).map(|_| ())
 }
 
 #[cfg(test)]

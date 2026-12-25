@@ -517,6 +517,7 @@ use super::hub::{
     step_apart, with_the_turn,
 };
 use super::ids;
+use super::inbox::confirmed::Declares;
 use super::keep::QUEUE_OF_JOBS;
 use super::kept::{self, KEPT_FILE, Kept, Took, read_kept, write_kept};
 use super::launching::OfThisHome;
@@ -1479,6 +1480,7 @@ pub fn serve_within(
     };
     let stopping = Arc::new(Stopping::default());
     let of_the_ends = Arc::clone(&stands);
+    let of_the_scans = Arc::clone(&stands);
     let doors = (hub.lock().unwrap_or_else(PoisonError::into_inner)).doors();
     let drain = Arc::new(Drain {
         home: home.clone(),
@@ -1533,7 +1535,8 @@ pub fn serve_within(
             runtime.spawn(decide_on_notice(Arc::clone(&hub)));
             if let Some(watching) = watching {
                 runtime.spawn(scan_on_the_clock(
-                    watching,
+                    watching.while_stands(Arc::clone(&of_the_scans)),
+                    of_the_scans,
                     rules,
                     Arc::clone(&hub),
                     diagnostics.clone(),
@@ -3085,8 +3088,10 @@ async fn asked(hub: Arc<Mutex<Hub<SqliteStore>>>, firing: Outside, seams: Arc<dy
 /// neither. `rules` take their file again on the same thread, with no lock of the hub held, as they write
 /// their table, and what they say of it is said ([`scanned`]). It runs until the runtime of the serving ends;
 /// a scan that panicked ends it, and the panic is said as every panic is.
+/// A home that is not the daemon's any more, as `stands` says, ends it as well ([`scanned_at_home`]).
 async fn scan_on_the_clock(
     mut watching: Watching,
+    stands: Stands,
     rules: Option<Arc<Rules>>,
     hub: Arc<Mutex<Hub<SqliteStore>>>,
     diagnostics: Diagnostics,
@@ -3107,19 +3112,21 @@ async fn scan_on_the_clock(
         let folders = on_the_hub(&hub, |hub| hub.folders_to_load())
             .await
             .flatten();
-        let rules = rules.clone();
-        let Ok((back, defined, looked, said)) = tokio::task::spawn_blocking(move || {
-            watching.read_folders(folders.as_deref().unwrap_or_default());
-            let (defined, said) = scanned(watching.scan(), rules.as_deref());
-            let looks = folders.is_some() && defined.is_none();
-            let looked = looks.then(|| watching.look()).flatten();
-            (watching, defined, looked, said)
-        })
-        .await
-        else {
+        let (rules, stands) = (rules.clone(), Arc::clone(&stands));
+        let job = move || {
+            let scan =
+                scanned_at_home(&mut watching, folders.as_deref(), rules.as_deref(), &stands)?;
+            Some((watching, scan))
+        };
+        let Ok(Some((back, scan))) = tokio::task::spawn_blocking(job).await else {
             return;
         };
         watching = back;
+        let Scan {
+            defined,
+            looked,
+            said,
+        } = scan;
         if let Some(standing) = looked {
             let _ = on_the_hub(&hub, move |hub| hub.define_standing(standing)).await;
             settle_rules(&hub).await;
@@ -3134,6 +3141,44 @@ async fn scan_on_the_clock(
             let _ = on_the_hub(&hub, Hub::folders_were_read).await;
         }
     }
+}
+
+/// What a scan gives the hub.
+struct Scan {
+    /// What the files define, where one changed.
+    defined: Option<Defined>,
+    /// What they declare of the standing rules, where that is something else though no file changed.
+    looked: Option<Arc<Declares>>,
+    /// What the daemon says of it.
+    said: Vec<String>,
+}
+
+/// A scan of `watching`, once it read the confirmed `folders` that do not load, with another look at the folders of
+/// the projects where the person confirmed the rules and no file changed. `stands` says before all of it and after
+/// it that the home at the path is the daemon's. Else nothing is taken: what was read may be another home's, and the
+/// rules would write their table there (`listen/standing.rs`).
+fn scanned_at_home(
+    watching: &mut Watching,
+    folders: Option<&[PathBuf]>,
+    rules: Option<&Rules>,
+    stands: &Stands,
+) -> Option<Scan> {
+    if !stands() {
+        return None;
+    }
+    watching.read_folders(folders.unwrap_or_default());
+    let changed = watching.scan();
+    let looks = folders.is_some() && changed.is_none();
+    let looked = looks.then(|| watching.look()).flatten();
+    if !stands() {
+        return None;
+    }
+    let (defined, said) = scanned(changed, rules);
+    Some(Scan {
+        defined,
+        looked,
+        said,
+    })
 }
 
 /// What a scan changed of the definition files, with the lines to say of it, once `rules` took
@@ -5481,6 +5526,7 @@ mod tests {
     mod aside;
     mod came;
     mod once;
+    mod scans;
 
     /// The wait of each step of a request of a test, a socket timeout: far past what a step takes.
     const WAIT: Duration = Duration::from_secs(30);
