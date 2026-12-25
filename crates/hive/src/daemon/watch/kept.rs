@@ -155,7 +155,14 @@
 //! ([`Watched::by_the_file_alone`]): from the start until a hook or a record of the harness names the
 //! process that the file names, or another one. Such a hold counts where it refuses a request, and
 //! never where it would let one through: there the session is one whose process is not known, as in
-//! a home with no file. A file can so only add refusals. The first hook of the session after the
+//! a home with no file. There is one exception. A command that starts a session, which any live
+//! session may have sent, is not held up by one that the file holds under a process that runs
+//! ([`Watched::runs_by_the_file`]), or every start of the daemon would refuse each launch until every
+//! session had its next hook. What comes from the process that the file names is found by the climb and
+//! refused, and who writes the file by hand gets a page by it already (`inbox/sender.rs`). But no page
+//! starts a session, so this is new with the exception: a session that wrote another process into the file for
+//! its own may launch one after the next start of the daemon, until its next hook. In everything else a
+//! file can only add refusals. The first hook of the session after the
 //! start that names its process takes the session back from whatever process the file named, since a
 //! time of the file that lies after the start counts as the start; what comes from the process that
 //! the file named is refused as the session's still, for as long as that process runs (`watch.rs`,
@@ -333,7 +340,7 @@ impl Watched {
     }
 
     /// [`Watched::of_home`], which asks `processes` what runs, in the boot `boot` of the system.
-    pub(super) fn kept_in(
+    pub(in crate::daemon) fn kept_in(
         home: &Path,
         (processes, boot): (Arc<dyn Processes>, Option<Uuid>),
         clock: &dyn Clock,
@@ -350,6 +357,9 @@ impl Watched {
             behind: false,
             failed: false,
         });
+        // Asked now, since a pause of the system or another time of its clock from here on would make its
+        // start a later one.
+        watched.system_started(now);
         watched.take_up();
         let until = now.unix_millis().saturating_add(ASK_FOR_MS);
         watched.ask_of_the_untold(&mut AskedOnce::default(), || {

@@ -23,11 +23,18 @@
 //!   said that another harness, which names no process, acts in the session. A launch
 //!   is about no session that runs: any live one may have sent it, so it is refused while the watch
 //!   knows no process of any one of them. A rotation and the return to a session that ended start one
-//!   as well and can give it a prompt, so they are judged as a launch is. An interrupt and a stop are not refused for that, so a session
+//!   as well and can give it a prompt, so they are judged as a launch is. Two kinds do not count for that. The one is a session that
+//!   the file of the home holds under a process that runs (`Watched::runs_by_the_file`), since what
+//!   comes from there is found by the climb and refused, and who writes that file by hand gets a page
+//!   by it already. The other is one whose last event lies before the start of the system, and which
+//!   no hook named since the daemon started. Such a command comes after every hook that the spool holds
+//!   (`listen.rs`, The serving), so a session whose start waits there counts.
+//!   An interrupt and a stop are not refused for that, so a session
 //!   that the watch does not know can interrupt and stop one that Hive launched, as every program of
 //!   the person's user can end it without Hive: a stop is the brake of the person. A
 //!   confirmation of the standing rules is about no session either: every live one may have written the
-//!   file that declares them. So it is refused as a launch is;
+//!   file that declares them. So it is refused while the watch knows no process of any one of them, and the
+//!   two kinds that do not count for a launch count for it;
 //! - the climb from the sender broke off, the system does not give its environment, and a session
 //!   runs whose own process the system does not show the daemon either (`Watched::closed`), as one
 //!   that the person started in the terminal of an administrator. What such a session starts has more
@@ -141,6 +148,11 @@ impl Persons {
             Self::Command(_) | Self::Code | Self::Page => true,
             Self::Item(_) | Self::Rules | Self::Prompt(_) | Self::Conversation => false,
         }
+    }
+
+    /// Whether it is a command that starts a session, which any live session may have sent.
+    pub fn starts_a_session(self) -> bool {
+        matches!(self, Self::Command(command) if command.starts())
     }
 }
 
@@ -433,7 +445,7 @@ pub fn start_unheld(command: Commanded, sessions: &[SessionId], learns: Learns) 
             "It started a short time ago and still learns which sessions run: as a rule it knows within two minutes, so {again} then."
         ),
         Learns::ByUse => format!(
-            "After each start of the daemon a session makes itself known by its next hook: use it once, and then {again}. End one that is still named after that: it went on while the daemon was down, or it runs as a program that Hive does not know. One that is open nowhere any more goes by itself an hour, or at the latest a day, after its last event, and at once where you take it up again."
+            "A session makes itself known by its next hook: use it once, and then {again}. End one that is still named after that: it went on while the daemon was down, or it runs as a program that Hive does not know. One that is open nowhere any more goes by itself an hour, or at the latest a day, after its last event, and at once where you take it up again."
         ),
     };
     Problem::new(
