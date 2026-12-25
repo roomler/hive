@@ -162,6 +162,22 @@ pub fn come_back(standing: &Standing, large: u64) -> Decision {
     }
 }
 
+/// How the work goes on where somebody speaks to an agent whose last session policy ended while it rested:
+/// that session ended to rotate, and no generation came after it.
+/// Its rotation goes on now, whatever its cache, from the handoff that it wrote. The next generation names
+/// what policy rotated it for: its account where that has no turn left, and its context otherwise.
+pub fn go_on(standing: &Standing) -> Decision {
+    let cause = if standing.turn_left {
+        RotationCause::Context
+    } else {
+        RotationCause::Account
+    };
+    Decision {
+        way: with_what_is_kept(Way::Pack, standing.handoff),
+        cause: Some(cause),
+    }
+}
+
 /// The way that a person names for a rotation by hand.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Word {

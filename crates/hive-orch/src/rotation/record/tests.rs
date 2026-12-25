@@ -188,21 +188,38 @@ fn ids() -> [EventId; 2] {
 #[test]
 fn a_rotation_writes_one_end_and_one_launch() {
     let (_, first) = Log::new();
-    for (end, cause, written) in [
-        (None, RotationCause::Context, RotationCause::Context),
+    for (end, cause, how, written) in [
+        (
+            None,
+            RotationCause::Context,
+            CarryHow::Handoff,
+            RotationCause::Context,
+        ),
         (
             Some(EndCause::Closed {}),
             RotationCause::Cache,
+            CarryHow::Pack,
             RotationCause::Cache,
+        ),
+        (
+            Some(EndCause::Rotated {}),
+            RotationCause::Context,
+            CarryHow::Handoff,
+            RotationCause::Context,
         ),
         (
             Some(EndCause::Lost {}),
             RotationCause::Cache,
+            CarryHow::Pack,
             RotationCause::Loss,
         ),
     ] {
         let before = Before { end, ..first };
-        let events = rotated(&before, next(2, cause), &person(), at(9), ids())
+        let next = Next {
+            how,
+            ..next(2, cause)
+        };
+        let events = rotated(&before, next, &person(), at(9), ids())
             .unwrap_or_else(|error| panic!("{error:?}"));
         let launched = events.last().expect("a launch");
         assert_eq!(launched.session, Some(Log::session(2).0));
@@ -211,10 +228,7 @@ fn a_rotation_writes_one_end_and_one_launch() {
             launched.data,
             Data::from(Launched {
                 rotation: Some(written),
-                carry: Some(Carry {
-                    how: CarryHow::Pack,
-                    body: body(2),
-                }),
+                carry: Some(Carry { how, body: body(2) }),
                 continues: Some(first.session),
             })
         );
@@ -238,6 +252,22 @@ fn a_rotation_writes_one_end_and_one_launch() {
             );
         }
     }
+}
+
+/// The end of a session that waits for a word is the end that a rotation writes, and nothing beside it.
+#[test]
+fn a_session_that_rests_ends_as_rotated_and_starts_nothing() {
+    let (_, first) = Log::new();
+    let events = rotated(
+        &first,
+        next(2, RotationCause::Context),
+        &person(),
+        at(9),
+        ids(),
+    )
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    let end = rests(&first, &person(), at(9), ids()[0]);
+    assert_eq!(end.unwrap_or_else(|error| panic!("{error:?}")), events[0]);
 }
 
 /// A session is no generation after itself.

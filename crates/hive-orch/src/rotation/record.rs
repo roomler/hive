@@ -1,8 +1,9 @@
 //! The record of a rotation: the events that say that one session ended and the next generation of
 //! the same agent began.
 //!
-//! [`rotated`] gives the events of a rotation, which the daemon appends together, so that no reader
-//! sees an agent whose session was rotated and that has no next one. The session that lives ends as
+//! [`rotated`] gives the events of a rotation, which the daemon appends together, so that a reader sees an
+//! agent whose session was rotated and that has no next one only where that waits for somebody to speak.
+//! Then [`rests`] gave the end alone, and the launch comes with the next word. The session that lives ends as
 //! `rotated`, and the launch of the next names the cause, how the state was carried, and the
 //! session that it continues. Both name who asked, since one command writes both. A session that
 //! had ended keeps the end that it has.
@@ -67,13 +68,11 @@ pub fn rotated(
     at: Timestamp,
     [end, launch]: [EventId; 2],
 ) -> Result<Vec<Event>, EventError> {
-    let ends = before.end.is_none().then(|| {
-        let data = Ended {
-            cause: EndCause::Rotated {},
-            harness_id: None,
-        };
-        event(before, (end, at), Some(actor), data.into())
-    });
+    let ends = before
+        .end
+        .is_none()
+        .then(|| rests(before, actor, at, end))
+        .transpose()?;
     let launched = Launched {
         rotation: Some(named(next.cause, before.end)),
         carry: Some(Carry {
@@ -87,9 +86,27 @@ pub fn rotated(
         node: next.node,
         ..*before
     };
-    ends.into_iter()
-        .chain([event(&place, (launch, at), Some(actor), launched.into())])
-        .collect()
+    let launched = event(&place, (launch, at), Some(actor), launched.into())?;
+    Ok(ends.into_iter().chain([launched]).collect())
+}
+
+/// The end of a session that rested and was rotated at `at`, under a fresh id. Its next generation starts once
+/// somebody speaks to the agent.
+///
+/// # Errors
+///
+/// The rule of the core that the event breaks.
+pub fn rests(
+    before: &Before,
+    actor: &Actor,
+    at: Timestamp,
+    id: EventId,
+) -> Result<Event, EventError> {
+    let data = Ended {
+        cause: EndCause::Rotated {},
+        harness_id: None,
+    };
+    event(before, (id, at), Some(actor), data.into())
 }
 
 /// The event of a session that goes on in place at `at`, under a fresh id. `cause` is what led to it,

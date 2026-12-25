@@ -323,6 +323,31 @@ fn a_return_to_a_session_never_writes_a_large_context_again() {
     }
 }
 
+/// A session that policy ended goes on in the next generation and never in itself, from its handoff where that
+/// is current.
+#[test]
+fn a_rotation_that_waited_for_a_word_goes_on_in_the_next_generation() {
+    let mut seen = 0;
+    for standing in standings() {
+        if standing.end != Some(EndCause::Rotated {}) {
+            continue;
+        }
+        seen += 1;
+        let expected = Decision {
+            way: match standing.handoff {
+                Kept::Current => Way::Latest,
+                Kept::None | Kept::Behind => Way::Pack,
+            },
+            cause: Some(match standing.turn_left {
+                true => RotationCause::Context,
+                false => RotationCause::Account,
+            }),
+        };
+        assert_eq!(go_on(&standing), expected, "{standing:?}");
+    }
+    assert!(seen > 0);
+}
+
 /// A return on another account or with another model finds no cache there, so a warm one does not
 /// save it.
 #[test]

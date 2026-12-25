@@ -6,7 +6,7 @@
 //! A file that does not read says why and leaves policy off; it never stops the daemon.
 //!
 //! ```toml
-//! large = 100000        # the tokens from which a context is large
+//! large = 100000        # the tokens from which a context is large, 50000 or more while policy is on
 //!
 //! [policy]
 //! on = true
@@ -25,6 +25,10 @@ use super::decide::LARGE;
 
 /// The name of the file in the home.
 pub const FILE: &str = "rotation.toml";
+
+/// The least tokens of a large context while policy is on. A session starts with some tens of thousands of
+/// tokens and its handoff, so with a lower bound the next one would be due as soon as it rests.
+pub const LEAST: u64 = 50_000;
 
 /// The share of the window from which a session rotates, in percent, where the file names none.
 pub const CONTEXT: u32 = 60;
@@ -77,6 +81,8 @@ pub enum Unread {
     Share(String),
     /// A bound of no tokens, which would make each context a large one.
     NoTokens,
+    /// A bound below [`LEAST`] while policy is on.
+    Few(u64),
 }
 
 impl fmt::Display for Unread {
@@ -90,6 +96,10 @@ impl fmt::Display for Unread {
             Self::NoTokens => write!(
                 f,
                 "{FILE} gives 0 tokens for a large context, where 1 is the least"
+            )?,
+            Self::Few(large) => write!(
+                f,
+                "{FILE} gives {large} tokens for a large context while policy is on, where {LEAST} is the least: a session starts with some tens of thousands, so the next one would rotate again at once"
             )?,
         }
         f.write_str(". No session rotates by policy until it reads")
@@ -105,6 +115,12 @@ impl Settings {
             toml::from_str(text).map_err(|error| Unread::Text(error.message().to_owned()))?;
         if written.large == Some(0) {
             return Err(Unread::NoTokens);
+        }
+        if let Some(large) = written
+            .large
+            .filter(|large| written.policy.on && *large < LEAST)
+        {
+            return Err(Unread::Few(large));
         }
         let otherwise = Self::default();
         Ok(Self {
