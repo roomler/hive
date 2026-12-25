@@ -19,7 +19,7 @@ Row `kind`. The current version of each kind of the ledger of kinds, by its gold
 | `agent.started` | agent, version 1 | [crates/hive-core/golden/agent.started/v1.jsonl](../../crates/hive-core/golden/agent.started/v1.jsonl) | tested |
 | `analysis.finding_recorded` | analysis, version 2 | [crates/hive-core/golden/analysis.finding_recorded/v2.jsonl](../../crates/hive-core/golden/analysis.finding_recorded/v2.jsonl) | tested |
 | `analysis.proposal_decided` | analysis, version 1 | [crates/hive-core/golden/analysis.proposal_decided/v1.jsonl](../../crates/hive-core/golden/analysis.proposal_decided/v1.jsonl) | tested |
-| `analysis.proposal_made` | analysis, version 1 | [crates/hive-core/golden/analysis.proposal_made/v1.jsonl](../../crates/hive-core/golden/analysis.proposal_made/v1.jsonl) | tested |
+| `analysis.proposal_made` | analysis, version 2 | [crates/hive-core/golden/analysis.proposal_made/v2.jsonl](../../crates/hive-core/golden/analysis.proposal_made/v2.jsonl) | tested |
 | `artifact.produced` | artifact, version 1 | [crates/hive-core/golden/artifact.produced/v1.jsonl](../../crates/hive-core/golden/artifact.produced/v1.jsonl) | tested |
 | `budget.reached` | budget, version 1 | [crates/hive-core/golden/budget.reached/v1.jsonl](../../crates/hive-core/golden/budget.reached/v1.jsonl) | tested |
 | `budget.refused` | budget, version 2 | [crates/hive-core/golden/budget.refused/v2.jsonl](../../crates/hive-core/golden/budget.refused/v2.jsonl) | tested |

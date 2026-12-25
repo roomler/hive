@@ -593,6 +593,8 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
     ("analysis.finding_recorded", "/subject", Label),
     ("analysis.proposal_made", "/diff", Label),
     ("analysis.proposal_made", "/effect", Label),
+    // The first commit of the repository, by which two checkouts of it are one.
+    ("analysis.proposal_made", "/repository", Label),
     (
         "analysis.proposal_made",
         "/target(step)/step",

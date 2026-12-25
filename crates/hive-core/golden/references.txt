@@ -292,6 +292,7 @@ analysis.proposal_made /effect BodyRef label
 analysis.proposal_made /findings/# FindingId
 analysis.proposal_made /id ProposalId
 analysis.proposal_made /project ProjectId
+analysis.proposal_made /repository ExternalId label
 analysis.proposal_made /reverts ProposalId
 analysis.proposal_made /target(step)/step WorkflowStepName definition of a step of a workflow
 analysis.proposal_made /target(step)/workflow WorkflowName definition of a workflow

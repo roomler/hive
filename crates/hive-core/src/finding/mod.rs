@@ -321,7 +321,8 @@ checked_by! {
     /// itself. A proposal for the person's own instruction file belongs to no project, and is seen
     /// by nobody else, so only a detector of the installation's own makes one
     /// ([`ProposedChangeFields::made_by`]). Serialised as its fields,
-    /// `{"id":"<id>","project":"<id>","target":{"kind":"beyond"},"findings":["<id>"],"diff":"sha256:...","effect":"sha256:...","saving_per_day":null,"reverts":null}`.
+    /// `{"id":"<id>","project":"<id>","target":{"kind":"beyond"},"findings":["<id>"],"diff":"sha256:...","effect":"sha256:...","saving_per_day":null,"reverts":null}`,
+    /// and with `"repository":"..."` at its end where it names one.
     ProposedChange(ProposedChangeFields) = "ProposedChangeFields", FindingError
 }
 
@@ -350,6 +351,14 @@ pub struct ProposedChangeFields {
     pub saving_per_day: Option<Money>,
     /// The accepted proposal it undoes, for a revert proposed after no effect appeared.
     pub reverts: Option<ProposalId>,
+    /// The repository in which the file of the diff lies, by the full id of its first commit: the one
+    /// at which the first parents of the commit that is checked out end. Every clone and every worktree
+    /// that has the same history checked out gives the same one, and a history that was merged in does
+    /// not change it. It is left out, and never `null`, where nobody can say: for a file in no
+    /// repository, and in a shallow clone, whose oldest commit only looks like a first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ExternalId")]
+    pub repository: Option<ExternalId>,
 }
 
 impl ProposedChangeFields {
