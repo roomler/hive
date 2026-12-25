@@ -235,11 +235,13 @@ fn after_the_turn_off_no_standing_rule_answers() {
 type Jobs = Vec<Box<dyn FnOnce(&mut MemoryStore) + Send>>;
 
 /// A keeper of a test that holds its jobs until the test runs them, and that takes none while it is full.
+/// Once it holds none any more ([`Queue::holds_no_more`]), it runs each as it comes.
 #[derive(Clone)]
 pub(super) struct Queue {
     store: Arc<Mutex<MemoryStore>>,
     waits: Arc<Mutex<Jobs>>,
     full: Arc<AtomicBool>,
+    open: Arc<AtomicBool>,
 }
 
 thread_local! {
@@ -255,6 +257,7 @@ impl Queue {
                 store: Arc::new(Mutex::new(store)),
                 waits: Arc::default(),
                 full: Arc::default(),
+                open: Arc::default(),
             };
             Ok((queue.clone(), queue))
         });
@@ -269,6 +272,13 @@ impl Queue {
             job(&mut store);
         }
     }
+
+    /// Runs what waits, and from now on each job as it comes, so that a request which waits for its job in
+    /// the thread of the test ends.
+    pub(super) fn holds_no_more(&self) {
+        self.run();
+        self.open.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Keeper for Queue {
@@ -282,6 +292,11 @@ impl Keeper for Queue {
     {
         if self.full.load(Ordering::SeqCst) {
             return Err(Busy::Full);
+        }
+        if self.open.load(Ordering::SeqCst) {
+            let result = job(&mut self.store.lock().expect("the store"));
+            done(result);
+            return Ok(());
         }
         let mut waits = self.waits.lock().expect("the queue");
         waits.push(Box::new(move |store: &mut MemoryStore| done(job(store))));
@@ -298,6 +313,16 @@ impl Keeper for Queue {
 
 /// A `POST` of the person to `path`, as the command `n` where it is one: its wait, or the answer at once.
 pub(super) fn posts(hubbed: &mut Hubbed, path: &str, n: u8) -> Result<Waiting, Answer> {
+    posts_what(hubbed, path, n, br#"{"choice":1}"#)
+}
+
+/// [`posts`], of the command `what`.
+pub(super) fn posts_what(
+    hubbed: &mut Hubbed,
+    path: &str,
+    n: u8,
+    what: &[u8],
+) -> Result<Waiting, Answer> {
     let host = format!("127.0.0.1:{PORT}");
     let id = format!("019af463-8f9b-7000-8000-0000000000{n:02}");
     let token = hubbed.token.clone();
@@ -305,7 +330,7 @@ pub(super) fn posts(hubbed: &mut Hubbed, path: &str, n: u8) -> Result<Waiting, A
     let mut body: &[u8] = b"";
     if path.starts_with("/v1/") {
         headers.push(("Hive-Command", id.as_str()));
-        body = br#"{"choice":1}"#;
+        body = what;
     }
     let served = hubbed.hub.serve(&Request {
         method: "POST",
@@ -531,6 +556,7 @@ fn after_a_turn_off_no_prompt_that_waits_goes_into_a_session() {
                     store: Arc::new(Mutex::new(store)),
                     waits: Arc::default(),
                     full: Arc::default(),
+                    open: Arc::default(),
                 };
                 Ok((queue.clone(), queue))
             })

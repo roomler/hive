@@ -89,11 +89,12 @@ use hive_core::event::{Data, Event};
 use hive_core::id::{SessionId, is_hidden};
 use hive_core::needs::NeedsYouId;
 use hive_core::time::{Duration, Timestamp};
-use hive_orch::inbox::answer::{Asked, Refusal, answer, defer};
+use hive_orch::inbox::answer::{Asked, Refusal, change, defer_with};
 use hive_orch::inbox::confirm::given::Counts;
 use hive_orch::inbox::facts::StoreFacts;
+use hive_orch::inbox::give::to_be_given;
 use hive_orch::inbox::item::{Entry, Number, State};
-use hive_orch::inbox::rank::{Facts as _, Pressure, Ranked, Tier, pressure, rank};
+use hive_orch::inbox::rank::{Facts as _, Pressure, Ranked, Tier, pressure, rank_with, waits_on};
 use hive_orch::inbox::record::Inbox;
 use hive_orch::inbox::source::is_question;
 use hive_orch::inbox::way::{Way, way};
@@ -103,6 +104,7 @@ use hive_store::projections::tree::Tree;
 use uuid::Uuid;
 
 use super::confirmed::Confirming;
+use super::send::{Looked, Sends};
 use super::{Around, Standing, Unwritten, Words, event};
 use crate::daemon::parts::Serve;
 use crate::daemon::served::{Aside, Beside, Command, Decided, Deciding, Reading, Reply, Serving};
@@ -132,6 +134,8 @@ pub struct Shown<'a> {
     pub sanitizer: &'a Arc<dyn Sanitizer>,
     /// The entropy of the hub, for the made ids.
     pub entropy: &'a Arc<dyn Entropy>,
+    /// The answers on their way into the sessions, where a part takes them.
+    pub sends: Option<&'a Sends>,
 }
 
 /// The routes of the inbox.
@@ -211,9 +215,18 @@ fn answered(
             read::<NoQuery>(route, query)?;
             no_body(body)?;
             let entry = shown.inbox.entry(item).ok_or_else(not_found)?;
-            let pressure = pressed(shown, &entry, state.at);
             let number = shown.inbox.number(item).ok_or_else(not_found)?;
-            let items = vec![view(state, shown, &entry, number, &pressure)];
+            let sends = shown.sends.map(Sends::look);
+            let pressure = pressed(shown, sends.as_ref(), &entry, state.at);
+            let items = vec![view(
+                state,
+                shown,
+                sends.as_ref(),
+                &entry,
+                number,
+                &pressure,
+            )];
+            drop(sends);
             let (cursor, at) = (state.cursor.clone(), state.at);
             let reading: Box<dyn Reading> = if route.id == "inbox.words" {
                 spoken(items, SaidWords::whole, move |mut items| {
@@ -342,7 +355,10 @@ fn listed(state: &Answering<'_>, shown: &Shown<'_>, query: &InboxQuery) -> Resul
     let set = expanded(query.project.as_ref(), state.views.projects())?;
     let after = after(&query.paging)?;
     let most = usize::try_from(query.paging.limit).unwrap_or(usize::MAX);
-    let mut page: Vec<(Spot, Entry, Ranked)> = rank(shown.inbox, &shown.facts, state.at)
+    let sends = shown.sends.map(Sends::look);
+    let under_way = |entry: &Entry| (sends.as_ref()).is_some_and(|sends| sends.under_way(entry));
+    let ranked = rank_with(shown.inbox, &shown.facts, &under_way, state.at);
+    let mut page: Vec<(Spot, Entry, Ranked)> = ranked
         .into_iter()
         .filter_map(|ranked| {
             let entry = shown.inbox.entry(ranked.item)?;
@@ -370,8 +386,12 @@ fn listed(state: &Answering<'_>, shown: &Shown<'_>, query: &InboxQuery) -> Resul
     };
     let items = page
         .iter()
-        .map(|(_, entry, ranked)| view(state, shown, entry, ranked.number, &ranked.pressure))
+        .map(|(_, entry, ranked)| {
+            let sends = sends.as_ref();
+            view(state, shown, sends, entry, ranked.number, &ranked.pressure)
+        })
         .collect();
+    drop(sends);
     let (cursor, at) = (state.cursor.clone(), state.at);
     let narrowed = set.map(|set| set.into_iter().collect());
     Ok(Reply::Reading(spoken(items, SaidWords::of, move |items| {
@@ -481,9 +501,21 @@ fn after(paging: &Paging) -> Result<Option<Spot>, Problem> {
     paging.next.as_ref().map(named).transpose()
 }
 
-/// What the wait of an item costs at `at`: nothing for one that no longer waits.
-fn pressed(shown: &Shown<'_>, entry: &Entry, at: Timestamp) -> Pressure {
-    if entry.state().waits() {
+/// Whether the list of the inbox gives an item: it waits for the person, or its session may not have the
+/// answer and waits on ([`waits_on`]).
+fn stands_in_the_list(shown: &Shown<'_>, sends: Option<&Looked<'_>>, entry: &Entry) -> bool {
+    let under_way = |entry: &Entry| sends.is_some_and(|sends| sends.under_way(entry));
+    entry.state().waits() || waits_on(shown.inbox, entry, &under_way)
+}
+
+/// What the wait of an item costs at `at`: nothing for one that the list does not give.
+fn pressed(
+    shown: &Shown<'_>,
+    sends: Option<&Looked<'_>>,
+    entry: &Entry,
+    at: Timestamp,
+) -> Pressure {
+    if stands_in_the_list(shown, sends, entry) {
         pressure(entry, &shown.facts, at)
     } else {
         Pressure::default()
@@ -491,10 +523,11 @@ fn pressed(shown: &Shown<'_>, entry: &Entry, at: Timestamp) -> Pressure {
 }
 
 /// An item as the API shows it at the `at` of the answer, of the number `number` and whose wait costs
-/// `pressure`, without its words ([`spoken`]).
+/// `pressure`, without its words ([`spoken`]). `sends` are the answers on their way as the read found them.
 fn view(
     state: &Answering<'_>,
     shown: &Shown<'_>,
+    sends: Option<&Looked<'_>>,
     entry: &Entry,
     number: Number,
     pressure: &Pressure,
@@ -502,7 +535,7 @@ fn view(
     let at = state.at;
     let raised = &entry.raised;
     let standing = entry.state();
-    let waits = standing.waits();
+    let is_listed = stands_in_the_list(shown, sends, entry);
     let rule_takes = (shown.standing)
         .take_of(shown.inbox, entry, shown.facts.tree, at)
         .map(|(at, take)| RuleTakes {
@@ -532,11 +565,15 @@ fn view(
         },
         answer: entry.answer().map(|given| {
             let answer = &given.answer;
-            AnswerInForce::new(given.event, answer.by.clone(), answer.at, answer.choice)
+            let by = answer.by.clone();
+            let mut view = AnswerInForce::new(given.event, by, answer.at, answer.choice);
+            let waits = to_be_given(shown.inbox, entry);
+            view.went = sends.and_then(|sends| sends.of(entry, waits));
+            view
         }),
         aside_until: entry
             .deferred
-            .filter(|_| waits && entry.deferred_at(at))
+            .filter(|_| is_listed && entry.deferred_at(at))
             .map(|deferral| deferral.until),
         blocked: u32::try_from(pressure.blocked.len()).unwrap_or(u32::MAX),
         cold_at: pressure
@@ -663,6 +700,17 @@ impl Clock for At {
     }
 }
 
+/// The time of what the person says at `now` in place of what was recorded for `last`: now, or the
+/// millisecond after `last` where that is later. What is of the latest time is in force, and the clock of a
+/// machine can be set back, as after a sleep. `None` where there is no later time.
+fn later_than(last: Option<Timestamp>, now: Timestamp) -> Option<Timestamp> {
+    let Some(last) = last else {
+        return Some(now);
+    };
+    let next = last.checked_add(Duration::from_millis(1).ok()?)?;
+    Some(next.max(now))
+}
+
 /// The command `asks` on `item`, whose job judges it and writes its event.
 fn command(serving: &Serving<'_>, item: NeedsYouId, asks: Asks) -> Result<Reply, Problem> {
     let (state, shown) = (serving.state, &serving.inbox);
@@ -677,25 +725,43 @@ fn command(serving: &Serving<'_>, item: NeedsYouId, asks: Asks) -> Result<Reply,
     };
     let (node, at) = (state.installation.node, state.at);
     let (sanitizer, entropy) = (Arc::clone(shown.sanitizer), Arc::clone(shown.entropy));
+    let sends = shown.sends.cloned();
     let conflict = problem(&Problem::new(ErrorCode::CommandConflict, CONFLICT), &[]);
     Ok(Reply::Command(Command::deciding(
         move |deciding| {
+            // Asked in the job, since the answer may arrive while the command waits for the writer.
+            let under_way =
+                |entry: &Entry| (sends.as_ref()).is_some_and(|sends| sends.look().under_way(entry));
             let mut judged = Err(Refusal::Unknown);
-            deciding.inbox(&mut |inbox| judged = judge(inbox, item, &asks, at))?;
+            deciding.inbox(&mut |inbox| judged = judge(inbox, item, &asks, &under_way, at))?;
             let entry = match judged {
                 Ok(entry) => entry,
                 Err(refusal) => return Ok(Decided::Refused(problem(&refused(&refusal), &[]))),
             };
+            let is_answer = matches!(asks, Asks::Answer(_));
+            let last = match asks {
+                Asks::Answer(_) => entry.answer().map(|given| given.answer.at),
+                Asks::Defer(_) => entry.deferred.map(|deferral| deferral.at),
+            };
+            let at = later_than(last, at).ok_or_else(|| {
+                StoreError::new("what the command replaces is of the last time that there is")
+            })?;
             let around = Around {
                 node,
                 clock: &At(at),
                 entropy: entropy.as_ref(),
                 sanitizer: sanitizer.as_ref(),
             };
-            match recorded(deciding, &entry, asks, actor, &around)? {
-                Ok(decided) => Ok(decided),
-                Err(refusal) => Ok(Decided::Refused(problem(&refusal, &[]))),
+            let decided = match recorded(deciding, &entry, asks, actor, &around)? {
+                Ok(decided) => decided,
+                Err(refusal) => return Ok(Decided::Refused(problem(&refusal, &[]))),
+            };
+            if let (Decided::Recorded { event, .. }, Some(sends), true) =
+                (&decided, &sends, is_answer)
+            {
+                sends.recorded(*event);
             }
+            Ok(decided)
         },
         conflict,
     )))
@@ -786,17 +852,15 @@ fn confirm(serving: &Serving<'_>, request: &ConfirmRulesRequest) -> Result<Reply
                 let other = Problem::new(ErrorCode::CommandConflict, FALLS_ELSEWHERE);
                 return Ok(Decided::Refused(problem(&other, &[])));
             }
-            let one = Duration::from_millis(1).ok();
-            let after = match counts {
+            let at = match counts {
                 Counts::Always => Some(at),
-                Counts::After(last) => one.and_then(|one| last.checked_add(one)),
+                Counts::After(last) => later_than(Some(last), at),
                 Counts::Never => None,
             };
-            let Some(after) = after else {
+            let Some(at) = at else {
                 let never = Problem::new(ErrorCode::CommandRefused, NEVER_COUNTS);
                 return Ok(Decided::Refused(problem(&never, &[])));
             };
-            let at = after.max(at);
             let around = Around {
                 node,
                 clock: &At(at),
@@ -835,9 +899,16 @@ fn confirm(serving: &Serving<'_>, request: &ConfirmRulesRequest) -> Result<Reply
 }
 
 /// Whether the inbox takes what a command asks (`hive_orch::inbox::answer`).
-fn judge(inbox: &Inbox, item: NeedsYouId, asks: &Asks, at: Timestamp) -> Result<Entry, Refusal> {
+/// `under_way` says of an answered item whether its session may not have the answer.
+fn judge(
+    inbox: &Inbox,
+    item: NeedsYouId,
+    asks: &Asks,
+    under_way: &dyn Fn(&Entry) -> bool,
+    at: Timestamp,
+) -> Result<Entry, Refusal> {
     match asks {
-        Asks::Answer(body) => answer(
+        Asks::Answer(body) => change(
             inbox,
             item,
             &Asked {
@@ -845,9 +916,10 @@ fn judge(inbox: &Inbox, item: NeedsYouId, asks: &Asks, at: Timestamp) -> Result<
                 words: words_of(body).is_some(),
                 seen: body.seen,
             },
+            under_way,
             at,
         ),
-        Asks::Defer(until) => defer(inbox, item, *until, at),
+        Asks::Defer(until) => defer_with(inbox, item, *until, under_way, at),
     }
 }
 
