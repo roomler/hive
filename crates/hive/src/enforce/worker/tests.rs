@@ -1822,6 +1822,17 @@ fn a_worker_whose_routes_nobody_knows_waits_at_enforce_and_reads_the_file() {
         words(&unknown.some()),
         "Hive starts no worker here yet: Hive reads no declaration of the project of this work in tree/.hive/project.toml, so nobody knows which rule holds this work. Tell the person, who mends it: the same call starts the worker then. Where that file reads and declares another project now, a new session there is placed by it."
     );
+    // Two clones disagree. The words name both files and what the one says otherwise than the other, once.
+    const OTHER: &str =
+        "the project file one/.hive/project.toml declares this id with another parent";
+    unknown.left_out = &[
+        ("two/.hive/project.toml", Code::DuplicateId, OTHER),
+        ("two/.hive/project.toml", Code::DuplicateId, OTHER),
+    ];
+    let says = format!(
+        "Hive starts no worker here yet: Hive reads no declaration of the project of this work in tree/.hive/project.toml, so nobody knows which rule holds this work. The project file two/.hive/project.toml is left out of the tree of the projects: {OTHER}. Tell the person, who mends it: the same call starts the worker then. Where this session began while the files stood so, a new session there is needed."
+    );
+    assert_eq!(words(&unknown.some()), says);
     assert_eq!(refused.record, Some(Record::NoRoutes));
     // Nothing is held for it, and no money is waited for.
     assert_eq!((refused.hold, refused.since), (None, None));
