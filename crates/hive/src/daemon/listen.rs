@@ -23,22 +23,23 @@
 //!    says once what the opening did: the migrations that ran, the check after a writer that did
 //!    not stop cleanly, and the events read again for a build that reads other kinds. A store that
 //!    another program writes ends the start with an error that names its file. It loads the
-//!    registry of the definition files over the home (`defined.rs`), asks for the checkouts that the home
-//!    kept (`defined/kept.rs`), and binds the port of step 3 before it waits for them, for two seconds at the
-//!    most. It says how many problems the files have where they have any. It makes the list of rules in
-//!    force from the file of rules, publishes its table for the shim, and says why where it refuses that file
-//!    (`crate::rules::start`). The hub is built over the store with what the files
-//!    define, and its projections follow the log from its beginning. A fold of the log into them
-//!    that fails, as where a read of the store fails, is asked for again, `FOLDS` folds at most
-//!    a tenth of a second apart, and where none passes the start ends with the error of the last,
-//!    so that no client finds a daemon that answers its views as over an empty log (the module doc
-//!    of `hub.rs`, A fold that fails). Where that takes longer than three seconds, the port of step 3
-//!    answers from then on that the daemon starts, and `api.json` is there for the clients that ask
-//!    it (`listen/front.rs`). The store goes to its writer thread (`keep.rs`). The hub
-//!    takes the record of the hooks that the daemons of the home took (`taken.rs`), and that of
-//!    the inputs of the ends of turns of the sessions that stand (`ends.rs`), and the start says
-//!    where one does not read. It takes up the watch of the harnesses that the home kept, once the
-//!    system said which of them still run (`watch/kept.rs`).
+//!    registry of the definition files over the home (`defined.rs`), asks for the checkouts that
+//!    the home kept (`defined/kept.rs`), and binds the port of step 3 before it waits for them, for
+//!    two seconds at the most. No test holds that order. It says how many problems the files have
+//!    where they have any. It makes the list of rules in force from the file of rules, publishes
+//!    its table for the shim, and says why where it refuses that file (`crate::rules::start`). The
+//!    hub is built over the store with what the files define, and its projections follow the log
+//!    from its beginning. A fold of the log into them that fails, as where a read of the store
+//!    fails, is asked for again, `FOLDS` folds at most a tenth of a second apart, and where none
+//!    passes the start ends with the error of the last, so that no client finds a daemon that
+//!    answers its views as over an empty log (the module doc of `hub.rs`, A fold that fails). Where
+//!    that takes longer than three seconds, the port of step 3 answers from then on that the daemon
+//!    starts, and `api.json` is there for the clients that ask it (`listen/front.rs`). The store
+//!    goes to its writer thread (`keep.rs`). The hub takes the record of the hooks that the daemons
+//!    of the home took (`taken.rs`), and that of the inputs of the ends of turns of the sessions
+//!    that stand (`ends.rs`), and the start says where one does not read. It takes up the watch of
+//!    the harnesses that the home kept, once the system said which of them still run
+//!    (`watch/kept.rs`).
 //! 3. It binds `127.0.0.1` on the port that the hooks of the form `http` name where the home holds
 //!    their key (`hook_key.rs`), else on the port of the start before, or on a drawn port, or on
 //!    one that the system picks (`kept.rs`), and says which and why.
