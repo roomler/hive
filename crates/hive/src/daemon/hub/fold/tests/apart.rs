@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread;
 
 use hive_api::contract::door::Token;
+use hive_api::server::Answer;
 use hive_core::clock::Clock as _;
 use hive_core::event::placement::Level;
 use hive_core::id::{RunId, SessionId};
@@ -58,13 +59,13 @@ use crate::rules::order::Settings;
 
 /// The steps of the week whose one session has a prompt and an end: the cases `prompt`, `logout` and
 /// `web-search`.
-const PROMPTED: [u32; 3] = [0, 6, 24];
+pub(super) const PROMPTED: [u32; 3] = [0, 6, 24];
 
 /// `count` events of the session and the turn of `text`, the start of a turn, at its time and with
 /// ids of their own: requests of a model, calls of a tool and their ends in turn, each of which the
 /// projections keep for as long as the session stands. None is later than the end of the session,
 /// which it would take back.
-fn busy(text: &str, count: usize) -> Vec<String> {
+pub(super) fn busy(text: &str, count: usize) -> Vec<String> {
     let mut event: Value = serde_json::from_str(text).expect("an event");
     (0..count)
         .map(|n| {
@@ -311,7 +312,7 @@ fn the_sums_of_a_hub_that_starts_hold_what_folded() {
 
 /// Closes the runs of `hub` that are due, and has its writer search the groups that ended past the
 /// hold, so that the next step of the fold takes them.
-fn searched(hub: &mut Hub<SqliteStore>) {
+pub(super) fn searched(hub: &mut Hub<SqliteStore>) {
     if let Some(waiting) = hub.close_runs() {
         let kept = waiting.kept_now();
         hub.closed(kept);
@@ -481,7 +482,8 @@ fn the_hub_is_free_while_an_answer_brings_its_session_back() {
     let waiting = step_apart(&hub).expect("the step hands the rows of the session");
     assert!(waiting.kept_now().0.is_ok(), "the job of the rows ends");
     let answer = lock(&answers).take().expect("the hook came");
-    answer.join().expect("the hook is answered");
+    let status = answer.join().expect("the hook is answered");
+    assert_eq!(status, 200, "the hook is taken");
     assert_eq!(
         *lock(&seen),
         [
@@ -543,7 +545,10 @@ fn the_answer_of_a_hook_folds_nothing_where_the_writer_runs_apart() {
 }
 
 /// Has the steps of the fold of `hub` do `between` at each place between their holds of the hub.
-fn comes(hub: &Arc<Mutex<Hub<SqliteStore>>>, between: impl Fn(Place) + Send + Sync + 'static) {
+pub(super) fn comes(
+    hub: &Arc<Mutex<Hub<SqliteStore>>>,
+    between: impl Fn(Place) + Send + Sync + 'static,
+) {
     let mut hub = lock(hub);
     let fold = hub.fold.as_mut().expect("the hub folds");
     fold.between = Some(Arc::new(between));
@@ -573,17 +578,22 @@ const COMES: [Comes; 4] = [
 /// The places of a step, in their order.
 const PLACES: [Place; 3] = [Place::Begun, Place::Made, Place::Gone];
 
-/// What comes at each place of the step of the order `n`, and the place at which the daemon stops,
-/// where it does, after which nothing comes. Each kind comes at each place within twelve orders, and
-/// what comes beside it is drawn.
-fn drawn(n: usize) -> (Vec<(Place, Comes)>, Option<Place>) {
+/// The draws of the order `n`, each a number under the most that it is given.
+pub(super) fn draws(n: usize) -> impl FnMut(usize) -> usize {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(n as u64 + 1);
-    let mut draw = |most: usize| {
+    move |most| {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
         usize::try_from(state % most as u64).expect("a small number")
-    };
+    }
+}
+
+/// What comes at each place of the step of the order `n`, and the place at which the daemon stops,
+/// where it does, after which nothing comes. Each kind comes at each place within twelve orders, and
+/// what comes beside it is drawn.
+fn drawn(n: usize) -> (Vec<(Place, Comes)>, Option<Place>) {
+    let mut draw = draws(n);
     let sure = (PLACES[n % 3], COMES[n / 3 % 4]);
     let mut comes = Vec::new();
     for place in PLACES {
@@ -606,7 +616,16 @@ fn drawn(n: usize) -> (Vec<(Place, Comes)>, Option<Place>) {
 
 /// The wait for the job of the hook `input` with the stamp `stamp`, handed to the writer of `hub` as the
 /// socket hands it, with no projections.
-fn waits_for(hub: &Mutex<Hub<SqliteStore>>, stamp: &Stamp, input: &str) -> Waiting {
+pub(super) fn waits_for(hub: &Mutex<Hub<SqliteStore>>, stamp: &Stamp, input: &str) -> Waiting {
+    at_the_door(hub, stamp, input).unwrap_or_else(|answer| panic!("the hook waits: {answer:?}"))
+}
+
+/// [`waits_for`], or the answer to a hook that the hub refuses at once.
+pub(super) fn at_the_door(
+    hub: &Mutex<Hub<SqliteStore>>,
+    stamp: &Stamp,
+    input: &str,
+) -> Result<Waiting, Answer> {
     let host = format!("127.0.0.1:{PORT}");
     let bearer = format!("Bearer {}", Token::from_bytes([7; 32]).as_str());
     let text = stamp.text();
@@ -627,29 +646,52 @@ fn waits_for(hub: &Mutex<Hub<SqliteStore>>, stamp: &Stamp, input: &str) -> Waiti
             })
         },
     );
-    let Served::Waits(waiting) = served else {
-        panic!("the hook waits for its job");
-    };
-    waiting
+    match served {
+        Served::Waits(waiting) => Ok(waiting),
+        Served::Whole(answer) => Err(answer),
+        _ => panic!("the hook waits for its job, or is refused"),
+    }
 }
 
 /// The hook `input` with the stamp `stamp`, handed as [`waits_for`] hands it, and its answer taken on a
-/// thread of its own once the job is kept: the thread, and the channel that says that the job is kept.
+/// thread of its own once the job is kept: the thread, which gives the status, and the channel that says
+/// that the job is kept.
 fn handed(
     hub: &Arc<Mutex<Hub<SqliteStore>>>,
     stamp: &Stamp,
     input: &str,
-) -> (thread::JoinHandle<()>, mpsc::Receiver<()>) {
+) -> (thread::JoinHandle<u16>, mpsc::Receiver<()>) {
     let waiting = waits_for(hub, stamp, input);
     let (told, keeps) = mpsc::channel();
     let hub = Arc::clone(hub);
     let answers = thread::spawn(move || {
         let kept = waiting.kept_now();
         let _ = told.send(());
-        let answer = with_the_log_followed(&hub, kept, Hub::answer_kept);
-        assert_eq!(answer.status, 200, "the hook is taken");
+        with_the_log_followed(&hub, kept, Hub::answer_kept).status
     });
     (answers, keeps)
+}
+
+/// Hands hooks one after another, each once the one before it is answered.
+fn takes(hub: Hub<SqliteStore>, hooks: &[(Stamp, String)]) -> Hub<SqliteStore> {
+    let hub = Arc::new(Mutex::new(hub));
+    for (stamp, input) in hooks {
+        let status = handed(&hub, stamp, input).0.join();
+        assert_eq!(status.expect("the hook is answered"), 200, "it is taken");
+    }
+    (Arc::into_inner(hub).expect("the test holds the hub alone"))
+        .into_inner()
+        .expect("the hub")
+}
+
+/// The late hooks ([`late`]) in the order in which `log` took them.
+pub(super) fn order_of(log: &[String]) -> Vec<usize> {
+    let of = |text: &String| {
+        let (_, id) = text.split_once("01b9f000-0000-4000-8000-")?;
+        let is_start = text.contains(r#""kind":"turn.started""#);
+        id.get(..12)?.parse().ok().filter(|_| is_start)
+    };
+    log.iter().filter_map(of).collect()
 }
 
 /// The runs that the list of the runs gives, in the order of their ids.
@@ -668,7 +710,7 @@ fn runs_of(hub: &mut Hub<SqliteStore>) -> Vec<RunId> {
 
 /// The late hook of the session of `hooks`, a prompt with an id of its own, as a prompt that came
 /// before writes no event, with its stamp `n` milliseconds after the time of the clock.
-fn late(bench: &Bench, hooks: &[(Stamp, String)], n: usize) -> (Stamp, String) {
+pub(super) fn late(bench: &Bench, hooks: &[(Stamp, String)], n: usize) -> (Stamp, String) {
     let (_, input) = (hooks.iter())
         .find(|(_, input)| input.contains("UserPromptSubmit"))
         .expect("the session has a prompt");
@@ -683,7 +725,7 @@ fn late(bench: &Bench, hooks: &[(Stamp, String)], n: usize) -> (Stamp, String) {
 
 /// Holds the writer of `hub` with a job: the channel that lets it go on, and the one that says that the
 /// jobs before this one ran.
-fn stands(hub: &Mutex<Hub<SqliteStore>>) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
+pub(super) fn stands(hub: &Mutex<Hub<SqliteStore>>) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
     let ((go, goes), (ran, runs)) = (mpsc::channel::<()>(), mpsc::channel());
     let holds = move |_: &mut dyn Writing| {
         let _ = ran.send(());
@@ -1165,7 +1207,10 @@ fn a_session_that_folds_while_a_body_that_names_it_waits_is_not_started_again() 
 struct Beside {
     hub: Weak<Mutex<Hub<SqliteStore>>>,
     running: Mutex<Option<Running>>,
+    /// The reads.
     waits: Mutex<Vec<thread::JoinHandle<()>>>,
+    /// The hooks, each with the thread that gives the status of its answer.
+    answers: Mutex<Vec<(Late, thread::JoinHandle<u16>)>>,
     /// The writer, where it stopped, on the thread that waits for its last job.
     stopped: Mutex<Option<thread::JoinHandle<SqliteStore>>>,
 }
@@ -1174,6 +1219,10 @@ struct Beside {
 /// step, and wherever a stop of the daemon cuts it, after which another starts over its store: the
 /// log takes what a hub that never folded takes of the same hooks, every answer is the same, a read
 /// that came meanwhile gives each run once, and no group stands both in memory and in the rows.
+///
+/// The hooks of a session that comes back wait in its line (`fold/line.rs`), so those of other sessions
+/// pass them, and a stop may leave them to the spool. The hub that never folds takes the hooks in the order
+/// in which the log of the other holds them, which keeps that of each session.
 #[test]
 fn what_comes_while_a_step_works_changes_no_answer() {
     for n in 0..24 {
@@ -1182,8 +1231,8 @@ fn what_comes_while_a_step_works_changes_no_answer() {
         let sessions = PROMPTED.map(of_the_step);
         let first = sessions[0][0].0.at;
         let hours = |hours: i64| after(first, hours * 3_600_000);
-        let (mut logs, mut answers, mut asks) = (Vec::new(), Vec::new(), Vec::new());
-        for folds in [false, true] {
+        let mut hubs: Vec<(Hub<SqliteStore>, Option<Running>, Bench)> = Vec::new();
+        for folds in [true, false] {
             let mut bench = Bench::new("fold-beside", first);
             let mut hub = bench.hub(folds);
             let running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
@@ -1215,7 +1264,7 @@ fn what_comes_while_a_step_works_changes_no_answer() {
             bench.clock.set(hours(35));
             tick(&mut hub);
             bench.clock.set(hours(40));
-            let hooks: Vec<(Comes, Stamp, String)> = (comes.iter().enumerate())
+            let hooks: Vec<(usize, Comes, Late)> = (comes.iter().enumerate())
                 .filter_map(|(n, (_, comes))| {
                     let of = match comes {
                         Comes::OfTheGroup => &sessions[1],
@@ -1223,8 +1272,7 @@ fn what_comes_while_a_step_works_changes_no_answer() {
                         Comes::OfAFolded => &sessions[0],
                         Comes::ARead => return None,
                     };
-                    let (stamp, input) = late(&bench, of, n);
-                    Some((*comes, stamp, input))
+                    Some((n, *comes, late(&bench, of, n)))
                 })
                 .collect();
             let (mut hub, running) = if folds {
@@ -1235,11 +1283,13 @@ fn what_comes_while_a_step_works_changes_no_answer() {
                     hub: Arc::downgrade(&hub),
                     running: Mutex::new(Some(running)),
                     waits: Mutex::default(),
+                    answers: Mutex::default(),
                     stopped: Mutex::default(),
                 });
                 self::comes(&hub, {
                     let (beside, comes, runs) = (Arc::clone(&beside), comes.clone(), runs.clone());
-                    let hooks = Mutex::new((hooks.into_iter(), false));
+                    let hooks = (hooks.iter()).map(|(_, _, hook)| hook.clone());
+                    let hooks = Mutex::new(hooks.collect::<Vec<_>>().into_iter());
                     move |place| play(&beside, (&comes, stops), &hooks, &runs, place)
                 });
                 if let Some(waiting) = step_apart(&hub) {
@@ -1248,6 +1298,19 @@ fn what_comes_while_a_step_works_changes_no_answer() {
                 }
                 for waits in core::mem::take(&mut *lock(&beside.waits)) {
                     waits.join().expect("what waited for the step ends");
+                }
+                let mut again = Vec::new();
+                for (hook, answer) in core::mem::take(&mut *lock(&beside.answers)) {
+                    let status = answer.join().expect("the hook is answered");
+                    if status != 200 {
+                        let is_of_a_folded = (hooks.iter())
+                            .any(|(_, comes, one)| *comes == Comes::OfAFolded && *one == hook);
+                        assert!(
+                            stops.is_some() && is_of_a_folded,
+                            "{what}: a hook is not taken: {status}"
+                        );
+                        again.push(hook);
+                    }
                 }
                 let store = (lock(&beside.stopped).take())
                     .map(|stopped| stopped.join().expect("the writer stops"));
@@ -1265,7 +1328,8 @@ fn what_comes_while_a_step_works_changes_no_answer() {
                         let mut hub = bench.hub(true);
                         let running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
                             .expect("the writer of the store starts again");
-                        (hub, Some(running))
+                        // As the spool brings them.
+                        (takes(hub, &again), Some(running))
                     }
                 }
             } else {
@@ -1273,15 +1337,20 @@ fn what_comes_while_a_step_works_changes_no_answer() {
                     let kept = waiting.kept_now();
                     hub.closed(kept);
                 }
-                let hub = Arc::new(Mutex::new(hub));
-                for (_, stamp, input) in &hooks {
-                    (handed(&hub, stamp, input).0.join()).expect("the hook is answered");
+                let order = order_of(&texts(&hubs[0].0));
+                let mut arrived: Vec<_> = hooks.iter().collect();
+                arrived.sort_by_key(|(n, _, _)| order.iter().position(|one| one == n));
+                let ordered: Vec<usize> = arrived.iter().map(|(n, _, _)| *n).collect();
+                assert_eq!(order, ordered, "{what}: each hook is taken once");
+                for kind in COMES {
+                    let of: Vec<usize> = (arrived.iter())
+                        .filter(|(_, comes, _)| *comes == kind)
+                        .map(|(n, _, _)| *n)
+                        .collect();
+                    assert!(of.is_sorted(), "{what}: {kind:?} in the order {of:?}");
                 }
-                let hub = (Arc::into_inner(hub)
-                    .expect("the test holds the hub alone")
-                    .into_inner())
-                .expect("the hub");
-                (hub, Some(running))
+                let arrived: Vec<Late> = arrived.iter().map(|(_, _, hook)| hook.clone()).collect();
+                (takes(hub, &arrived), Some(running))
             };
             // The jobs that remove the rows of a group that came back stand before this one.
             tick(&mut hub);
@@ -1300,16 +1369,19 @@ fn what_comes_while_a_step_works_changes_no_answer() {
                     );
                 }
             }
-            if asks.is_empty() {
-                asks = targets(&mut hub);
-            }
+            hubs.push((hub, running, bench));
+        }
+        let asks = targets(&mut hubs[1].0);
+        let (mut logs, mut answers) = (Vec::new(), Vec::new());
+        for (mut hub, running, mut bench) in hubs {
             answers.push(answered(&mut hub, &asks));
             logs.push(texts(&hub));
             drop(hub);
             bench.store = running.map(|running| running.stop().expect("the writer stops"));
+            drop(bench);
         }
         assert_eq!(logs[0], logs[1], "{what}: the log");
-        same(&answers[1], &answers[0], &format!("{what}: every answer"));
+        same(&answers[0], &answers[1], &format!("{what}: every answer"));
     }
 }
 
@@ -1550,16 +1622,16 @@ fn what_comes_between_a_job_and_its_answer_changes_no_answer() {
     }
 }
 
-/// The hooks that are still to come, in their order, and whether one of a folded session came.
-type Hooks = (std::vec::IntoIter<(Comes, Stamp, String)>, bool);
+/// A late hook: its stamp and its input.
+type Late = (Stamp, String);
 
-/// Plays what comes at `place` of a step: hands each hook to the writer and waits for its job where
-/// no job before it waits for the step, asks for each read on a thread of its own, and stops the
-/// writer where the daemon stops there.
+/// Plays what comes at `place` of a step: hands each hook to the writer and waits for its job, but for
+/// that of a folded session, asks for each read on a thread of its own, and stops the writer where the
+/// daemon stops there.
 fn play(
     beside: &Arc<Beside>,
     (comes, stops): (&[(Place, Comes)], Option<Place>),
-    hooks: &Mutex<Hooks>,
+    hooks: &Mutex<std::vec::IntoIter<Late>>,
     runs: &[RunId],
     place: Place,
 ) {
@@ -1574,14 +1646,15 @@ fn play(
             }));
             continue;
         }
-        let (_, stamp, input) = hooks.0.next().expect("a hook for each that comes");
-        let (answers, keeps) = handed(&hub, &stamp, &input);
-        // The job of a hook of a folded session waits for the projections, and so for the step.
-        hooks.1 |= *comes == Comes::OfAFolded;
-        if !hooks.1 {
-            keeps.recv().expect("the job is kept beside the step");
+        let hook = hooks.next().expect("a hook for each that comes");
+        let (answers, keeps) = handed(&hub, &hook.0, &hook.1);
+        // The job of a hook of a folded session waits for the projections, and so for the step. No hook
+        // of another session waits with it.
+        if *comes != Comes::OfAFolded {
+            (keeps.recv_timeout(core::time::Duration::from_secs(60)))
+                .expect("the job is kept beside the step");
         }
-        lock(&beside.waits).push(answers);
+        lock(&beside.answers).push((hook, answers));
     }
     if stops == Some(place)
         && let Some(running) = lock(&beside.running).take()

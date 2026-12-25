@@ -258,6 +258,7 @@ use hive_store::sqlite::Durability;
 use hive_store::sqlite::SqliteReader;
 use tokio::sync::{Notify, oneshot};
 
+use self::fold::line::{self, Done};
 pub use self::fold::step_apart;
 use self::fold::{Call, Fold, RowsOf, RowsOfCall};
 pub use self::fold::{Ready, Wanted, lend};
@@ -676,6 +677,15 @@ trait Hands<S>: Send + Sync {
     /// asks. A full queue is [`Busy::Full`] at once.
     fn hand(&self, write: Write<S>, written: Written, durability: Durability) -> Result<(), Busy>;
 
+    /// Queues `write` as [`Hands::hand`] does, and waits for room where the queue is full
+    /// ([`Keeper::run_as`]). No write calls it.
+    fn hand_in_turn(
+        &self,
+        write: Write<S>,
+        written: Written,
+        durability: Durability,
+    ) -> Result<(), Busy>;
+
     /// Calls `then` once the store is synced through every write that was answered before.
     fn once_synced(&self, then: Box<dyn FnOnce() + Send>);
 }
@@ -688,6 +698,19 @@ impl<K: Keeper> Hands<K::Writer> for K {
         durability: Durability,
     ) -> Result<(), Busy> {
         self.try_run_as(
+            durability,
+            move |writer| write(writer, K::own_view),
+            written,
+        )
+    }
+
+    fn hand_in_turn(
+        &self,
+        write: Write<K::Writer>,
+        written: Written,
+        durability: Durability,
+    ) -> Result<(), Busy> {
+        self.run_as(
             durability,
             move |writer| write(writer, K::own_view),
             written,
@@ -2456,6 +2479,20 @@ where
         durability: Durability,
         counted: bool,
     ) -> Result<Waiting, NotWritten> {
+        self.hand_off_looked(None, job, settle, durability, counted)
+    }
+
+    /// [`Hub::hand_off_counted`], with the look that the job takes at its session before it begins, where
+    /// the hub hands its jobs to a keeper: a job whose session folded waits in a line while its events are
+    /// read, and so does a later one that may not pass it (`fold/line.rs`).
+    fn hand_off_looked(
+        &mut self,
+        look: Option<line::Look<S>>,
+        job: impl FnOnce(&mut S, Viewing<S>) -> Result<Took, StoreError> + Send + 'static,
+        settle: impl FnOnce(bool) + Send + 'static,
+        durability: Durability,
+        counted: bool,
+    ) -> Result<Waiting, NotWritten> {
         let (answer, answered) = oneshot::channel();
         let flying = (counted && matches!(self.writes, Writes::Kept(_)))
             .then(|| self.flight.flying(self.clock.now()));
@@ -2466,35 +2503,13 @@ where
                 let _ = answer.send(took);
             }
             Writes::Kept(keeper) => {
-                // A `done` that the keeper drops without a call settles the job as not kept.
-                let settling = Settling(Some(Box::new(settle)));
-                let gave = Arc::new(Mutex::new(None));
-                let given = Arc::clone(&gave);
-                keeper
-                    .hand(
-                        Box::new(move |writer: &mut S, view| {
-                            let took = job(writer, view)?;
-                            *given.lock().unwrap_or_else(PoisonError::into_inner) = Some(took);
-                            Ok(())
-                        }),
-                        // It completes the channel and never blocks (`keep.rs`).
-                        Box::new(move |kept| {
-                            settling.settle(kept.is_ok());
-                            let took = kept.and_then(|()| {
-                                gave.lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .take()
-                                    .ok_or_else(|| {
-                                        StoreError::new("the job of the hub gave nothing")
-                                    })
-                            });
-                            let _ = answer.send(took);
-                            // The job is no longer in flight once it is answered, or once the
-                            // keeper drops this unanswered.
-                            drop(flying);
-                        }),
-                        durability,
-                    )
+                // What the keeper drops without a call settles the job as not kept.
+                let done = Done {
+                    settling: Settling(Some(Box::new(settle))),
+                    answer,
+                    flying,
+                };
+                line::hand(keeper, look, (Box::new(job), done), durability)
                     .map_err(NotWritten::Busy)?;
             }
             Writes::Gone => return Err(NotWritten::Lost),
@@ -4810,9 +4825,10 @@ where
         let fired = stamp.map_or_else(|| self.clock.now(), |stamp| stamp.at);
         let declarations = Arc::clone(&self.declarations);
         let checkouts = self.checkouts.clone();
-        let (source, body) = (source.clone(), request.body.to_vec());
+        let (source, body) = (source.clone(), Arc::new(request.body.to_vec()));
         let (node, person) = (self.installation.node, self.installation.person);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
+        let back = self.back();
         let harness = harness.to_owned();
         // A stamp that the daemon drew is that of an input that the key of the hooks admitted.
         let door = if drawn.is_some() {
@@ -4825,7 +4841,6 @@ where
         let answers = Arc::clone(&self.ruled);
         let ends = Arc::clone(&self.ends);
         let (hub_clock, hub_entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
-        let back = self.back();
         // The stamp that the job took, which the answer of the writer settles.
         let recorded: Arc<Mutex<Option<Stamp>>> = Arc::default();
         let settle = {
@@ -4881,6 +4896,31 @@ where
         #[cfg(test)]
         let pauses = self.pauses.clone();
         let launches = self.launches.clone();
+        // Whether the input gives an event or a question, with ids that nobody keeps: one that gives neither
+        // brings no session back.
+        let gives = {
+            let (adapter, harness) = (Arc::clone(&adapter), harness.clone());
+            let (source, body) = (source.clone(), Arc::clone(&body));
+            let (framed, launches) = (framed.clone(), launches.clone());
+            let seed = stamp.map_or([0; 16], |stamp| stamp.seed);
+            let sources = Drawn::of(Some(Stamp { at: fired, seed }), &hub_clock, &hub_entropy);
+            move |viewed: &Viewed| {
+                let stated = ruled::known(&harness, &body, framed.as_ref(), launches.as_deref());
+                let input = Input::new(&source, &body).with_stated(stated.as_ref());
+                observed_beside(
+                    (adapter.as_ref(), input),
+                    &sources,
+                    viewed,
+                    (node, person),
+                    launches.as_deref(),
+                )
+                .is_ok_and(|seen| !seen.events.is_empty() || seen.ask.is_some())
+            }
+        };
+        let look = back.as_ref().and_then(|back| {
+            let harness = &adapter.declaration().harness;
+            self.look_at(back, harness, &body, Box::new(gives))
+        });
         let job = move |writer: &mut S, view: Viewing<S>| {
             let stated = ruled::known(&harness, &body, framed.as_ref(), launches.as_deref());
             let mut taking = taking;
@@ -5402,7 +5442,7 @@ where
         // and waits for no sync of the disk. Whether a rule decides is known in the job alone, so
         // the wait for the sync of a decision comes after it ([`Kept::ruled`], the module doc,
         // The rules).
-        match self.hand_off_settled(job, settle, Durability::Written) {
+        match self.hand_off_looked(look, job, settle, Durability::Written, true) {
             Ok(waiting) => Served::Waits(waiting),
             Err(not) => {
                 let is_full = matches!(not, NotWritten::Busy(Busy::Full));
@@ -7252,6 +7292,21 @@ fn as_it_came(
     (node, person): (NodeId, PersonId),
     launches: Option<&dyn Launches>,
 ) {
+    let read = observed_beside((adapter, came), sources, viewed, (node, person), launches);
+    if let Ok(came) = read {
+        taking.through.as_it_came(observed, came);
+    }
+}
+
+/// What the adapter reads of `input` beside the take of it, over the view of the writer, with ids and
+/// times of `sources`.
+fn observed_beside(
+    (adapter, input): (&dyn Adapter, Input<'_>),
+    sources: &Drawn,
+    viewed: &Viewed,
+    (node, person): (NodeId, PersonId),
+    launches: Option<&dyn Launches>,
+) -> Result<Observed, ObserveError> {
     let (clock, entropy) = sources.sources();
     let known = KnownSessions {
         tree: &viewed.tree,
@@ -7262,9 +7317,7 @@ fn as_it_came(
         launched: Some(LaunchedOf::new(&adapter.declaration().harness, launches)),
     };
     let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
-    if let Ok(came) = adapter.observe(came, &cx) {
-        taking.through.as_it_came(observed, came);
-    }
+    adapter.observe(input, &cx)
 }
 
 /// The ends of turns that `events` write, each with its session, as the hub keeps them for an

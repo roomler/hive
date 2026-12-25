@@ -11,6 +11,11 @@
 //!   last committed, on a connection of their own. The projections never stand past what was
 //!   committed, and take no event past where they stand. The log has one writer, and the job runs
 //!   on its thread, so nothing is committed between the read and the lock.
+//! - **What a line read** (`fold/line.rs`) may be older than that, since the writer goes on while a thread
+//!   reads for the hooks of a session. What the log took of the group since is no loss where the
+//!   projections took it too, as their net brought the group back then. But a step may have folded it
+//!   again, with that event among its rows. So the job lets go of each run and each session of which
+//!   the log holds more than was read ([`Before::still`]), and reads it anew.
 //! - **What may change meanwhile** is what memory holds and which groups are folded: the hub takes
 //!   what earlier jobs wrote, brings a group back by its own net, folds another, or takes
 //!   projections that it rebuilt. So which events a bring-back needs is asked under the lock again
@@ -68,6 +73,8 @@ pub(super) struct Before {
 /// The pages of a run or of a session, from its first event.
 #[derive(Default)]
 struct Read {
+    /// Whether the most bytes stopped the read before its end.
+    cut: bool,
     /// The pages by the change that each was read after, `None` for the first.
     pages: BTreeMap<Option<u64>, Kept>,
     /// The runs, the agents and the sessions that the events name.
@@ -186,25 +193,19 @@ impl Before {
     /// Reads the events of a run or of a session from its first to its last, or until the texts
     /// reach the most bytes.
     pub(super) fn read(&mut self, reader: &dyn Reader, scope: Key) -> Result<(), StoreError> {
-        let of = match &scope {
-            Key::Run(run) => Scope::Run(*run),
-            Key::Session(session) => Scope::Session(*session),
-            Key::Agent(_) | Key::Harness(..) | Key::Event(_) => return Ok(()),
+        let Some(of) = scope_of(&scope) else {
+            return Ok(());
         };
         let mut read = Read::default();
         let mut after: Option<Position> = None;
         loop {
-            let page = (reader.read(&of, after.as_ref(), PAGE)).map_err(|error| match error {
-                ReadError::Store(error) => error,
-                ReadError::Stale(stale) => StoreError::new(format!(
-                    "a read of the events of a folded group was stale: {stale}"
-                )),
-            })?;
+            let page = (reader.read(&of, after.as_ref(), PAGE)).map_err(not_read)?;
             let waits = |event: &Stored| {
                 let change = event.position.change().get();
                 self.events.contains_key(&change)
             };
             if self.bytes >= self.most && !page.entries.iter().filter_map(Entry::event).all(waits) {
+                read.cut = true;
                 break;
             }
             let (until, more) = (page.until, page.more);
@@ -235,6 +236,37 @@ impl Before {
         }
         self.scopes.insert(scope, read);
         Ok(())
+    }
+
+    /// What was read while the writer went on, as the log on `reader` still gives it: a run or a session of
+    /// which anything was written since its read is let go, to be read again, and so is one whose read the
+    /// most bytes stopped, since what it did not read says nothing of what came.
+    ///
+    /// # Errors
+    ///
+    /// Where a read of the store fails.
+    pub(super) fn still(mut self, reader: &dyn Reader) -> Result<Self, StoreError> {
+        for scope in self.scopes.keys().cloned().collect::<Vec<_>>() {
+            let of = scope_of(&scope).zip(self.scopes.get(&scope));
+            let is_whole = match of {
+                Some((of, read)) if !read.cut => {
+                    let after = (read.pages.values().next_back()).and_then(|last| last.until);
+                    let since = reader.read(&of, after.as_ref(), NonZeroUsize::MIN);
+                    since.map_err(not_read)?.entries.is_empty()
+                }
+                _ => false,
+            };
+            if !is_whole {
+                self.scopes.remove(&scope);
+            }
+        }
+        Ok(self)
+    }
+
+    /// Whether a run or a session was read.
+    #[cfg(test)]
+    pub(super) fn has(&self, scope: &Key) -> bool {
+        self.scopes.contains_key(scope)
     }
 
     /// Keeps an event, or gives the one that stands at its change already.
@@ -287,6 +319,25 @@ impl Before {
             before: self,
             reader,
         }
+    }
+}
+
+/// The events of a run or of a session, as the log is asked for them.
+fn scope_of(key: &Key) -> Option<Scope> {
+    match key {
+        Key::Run(run) => Some(Scope::Run(*run)),
+        Key::Session(session) => Some(Scope::Session(*session)),
+        Key::Agent(_) | Key::Harness(..) | Key::Event(_) => None,
+    }
+}
+
+/// Why events were not read.
+fn not_read(error: ReadError) -> StoreError {
+    match error {
+        ReadError::Store(error) => error,
+        ReadError::Stale(stale) => StoreError::new(format!(
+            "a read of the events of a folded group was stale: {stale}"
+        )),
     }
 }
 

@@ -93,6 +93,18 @@ pub trait Keeper: Clone + Send + Sync + 'static {
         self.try_run(job, done)
     }
 
+    /// Queues `job` as [`Keeper::try_run_as`] does, and waits for room where the queue is full: it is
+    /// refused only where the keeper stopped. The thread of the keeper never calls it, which would wait
+    /// for itself. A keeper that cannot wait refuses a job for a full queue here too.
+    fn run_as<R, J, D>(&self, durability: Durability, job: J, done: D) -> Result<(), Busy>
+    where
+        R: Send + 'static,
+        J: FnOnce(&mut Self::Writer) -> Result<R, StoreError> + Send + 'static,
+        D: FnOnce(Result<R, StoreError>) + Send + 'static,
+    {
+        self.try_run_as(durability, job, done)
+    }
+
     /// Calls `then` once the store is synced through every job that was answered before this call,
     /// on the thread that synced, or at once where it is already: `then` must not block. The
     /// close of the store syncs it and calls what waits, and only a sync that failed, or a call
@@ -165,6 +177,16 @@ impl Keeper for InMemory {
         }
     }
 
+    fn run_as<R, J, D>(&self, _durability: Durability, job: J, done: D) -> Result<(), Busy>
+    where
+        R: Send + 'static,
+        J: FnOnce(&mut MemoryStore) -> Result<R, StoreError> + Send + 'static,
+        D: FnOnce(Result<R, StoreError>) + Send + 'static,
+    {
+        let job: Job = Box::new(move |store| done(job(store)));
+        self.queue.send(Order::Job(job)).map_err(|_| Busy::Stopped)
+    }
+
     /// The store in memory keeps each append at once, and a reader of it sees every one.
     fn own_view(writer: &MemoryStore, read: &mut dyn FnMut(&dyn Reader)) {
         read(&writer.reader());
@@ -198,6 +220,15 @@ impl Keeper for Log {
             Refused::Full => Busy::Full,
             Refused::Stopped => Busy::Stopped,
         })
+    }
+
+    fn run_as<R, J, D>(&self, durability: Durability, job: J, done: D) -> Result<(), Busy>
+    where
+        R: Send + 'static,
+        J: FnOnce(&mut SqliteStore) -> Result<R, StoreError> + Send + 'static,
+        D: FnOnce(Result<R, StoreError>) + Send + 'static,
+    {
+        Self::run_as(self, durability, job, done).map_err(|_| Busy::Stopped)
     }
 
     /// The syncs of the store say when it is synced through the commits that ended
@@ -238,6 +269,7 @@ fn work(mut store: MemoryStore, queue: &Receiver<Order>) -> MemoryStore {
 /// A keeper of the tests whose store holds its syncs until the test lets them go.
 #[cfg(test)]
 pub(crate) mod testing {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
 
     use super::*;
@@ -255,6 +287,8 @@ pub(crate) mod testing {
         keeper: K,
         asked: Arc<Mutex<Vec<Durability>>>,
         waiting: Arc<Mutex<Vec<Then>>>,
+        /// Whether the next job that waits for room is not run.
+        loses: Arc<AtomicBool>,
     }
 
     impl Holding<InMemory> {
@@ -272,6 +306,7 @@ pub(crate) mod testing {
                 keeper,
                 asked: Arc::default(),
                 waiting: Arc::default(),
+                loses: Arc::default(),
             }
         }
 
@@ -299,6 +334,12 @@ pub(crate) mod testing {
             for then in due {
                 self.keeper.once_synced(then);
             }
+        }
+
+        /// Has the next job that waits for room in the queue end without a run, as where the store opens no
+        /// transaction for its group.
+        pub(crate) fn loses_the_next(&self) {
+            self.loses.store(true, Ordering::SeqCst);
         }
 
         /// Fails the sync of the store: drops what waits for it without a call.
@@ -332,6 +373,23 @@ pub(crate) mod testing {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(durability);
             self.keeper.try_run_as(durability, job, done)
+        }
+
+        fn run_as<R, J, D>(&self, durability: Durability, job: J, done: D) -> Result<(), Busy>
+        where
+            R: Send + 'static,
+            J: FnOnce(&mut K::Writer) -> Result<R, StoreError> + Send + 'static,
+            D: FnOnce(Result<R, StoreError>) + Send + 'static,
+        {
+            self.asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(durability);
+            if self.loses.swap(false, Ordering::SeqCst) {
+                done(Err(StoreError::new("the store opened no transaction")));
+                return Ok(());
+            }
+            self.keeper.run_as(durability, job, done)
         }
 
         fn once_synced(&self, then: Box<dyn FnOnce() + Send>) {

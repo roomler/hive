@@ -2,9 +2,10 @@
 //! and the lock (`fold/before.rs`).
 
 use core::num::NonZeroUsize;
+use core::time::Duration;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, TryLockError, mpsc};
 
 use hive_core::id::{ProjectId, RunId, SessionId};
 use hive_core::name::RunName;
@@ -22,6 +23,7 @@ use uuid::Uuid;
 
 use super::super::super::{Hub, Request, Served, Writes, lock, read_own, tree_of};
 use super::super::before::Before;
+use super::super::line::THREAD;
 use super::{
     Asked, Bench, DAY_MS, PORT, Stamp, after, answered, asked, ends_of, folded, latest, logs, post,
     same, session_of_the_week, sessions_of, targets, texts, tick, unended_of,
@@ -44,20 +46,24 @@ struct Watched {
 
 /// What a [`Watched`] noted.
 #[derive(Default)]
-struct Noted {
+pub(super) struct Noted {
+    /// The events that a job of the writer read, and no thread of a line (`fold/line.rs`).
+    pub(super) by_jobs: AtomicUsize,
     /// The events that it gave while nobody held the projections.
     free: AtomicUsize,
     /// Those that it gave under the lock of the projections.
     under: AtomicUsize,
     /// Whether every read of events fails.
-    fails: AtomicBool,
+    pub(super) fails: AtomicBool,
+    /// Whether the next read of events by a job of the writer fails.
+    pub(super) fails_a_job: AtomicBool,
     /// What runs once, after the first read that nobody held the projections in.
     between: Mutex<Option<Between>>,
 }
 
 impl Noted {
     /// Has the jobs of `hub` read the log for a bring-back through a [`Watched`] from now on.
-    fn of(hub: &mut Hub<SqliteStore>) -> Arc<Self> {
+    pub(super) fn of(hub: &mut Hub<SqliteStore>) -> Arc<Self> {
         let noted = Arc::<Self>::default();
         let projections = Arc::clone(&hub.followers);
         let fold = hub.fold.as_mut().expect("the hub folds");
@@ -70,12 +76,21 @@ impl Noted {
     }
 
     /// The events read with no lock, and those read under the lock of the projections.
-    fn read(&self) -> (usize, usize) {
+    pub(super) fn read(&self) -> (usize, usize) {
         (
             self.free.load(Ordering::SeqCst),
             self.under.load(Ordering::SeqCst),
         )
     }
+}
+
+/// Whether what another thread holds is let go, within the most that a test waits for one.
+fn ends(is_held: impl Fn() -> bool) -> bool {
+    let (_never, pause) = mpsc::channel::<()>();
+    (0..30_000).any(|_| {
+        let _ = pause.recv_timeout(Duration::from_millis(1));
+        !is_held()
+    })
 }
 
 impl Reader for Watched {
@@ -89,12 +104,20 @@ impl Reader for Watched {
         after: Option<&Position>,
         limit: NonZeroUsize,
     ) -> Result<Page, ReadError> {
-        if self.noted.fails.load(Ordering::SeqCst) {
+        let is_a_job = std::thread::current().name() != Some(THREAD);
+        if self.noted.fails.load(Ordering::SeqCst)
+            || is_a_job && self.noted.fails_a_job.swap(false, Ordering::SeqCst)
+        {
             return Err(ReadError::Store(StoreError::new("the disk failed")));
         }
         let page = self.log.read(scope, after, limit)?;
-        // Whoever holds the lock here is this job: nothing else runs beside it in these tests.
-        let held = matches!(self.projections.try_lock(), Err(TryLockError::WouldBlock));
+        if is_a_job {
+            (self.noted.by_jobs).fetch_add(page.entries.len(), Ordering::SeqCst);
+        }
+        // Whoever holds the lock here is this job: nothing else runs beside it in these tests. A thread of a line
+        // reads beside the thread of the test, which has the lock for moments, and its own hold would not end here.
+        let is_held = || matches!(self.projections.try_lock(), Err(TryLockError::WouldBlock));
+        let held = is_held() && (is_a_job || !ends(is_held));
         if held {
             (self.noted.under).fetch_add(page.entries.len(), Ordering::SeqCst);
         } else {
@@ -139,7 +162,7 @@ impl Reader for Watched {
 
 /// `count` events of the session of `text`, an event of the log, of a kind that this build does not
 /// know, with ids of their own.
-fn more_of(text: &str, count: usize) -> Vec<String> {
+pub(super) fn more_of(text: &str, count: usize) -> Vec<String> {
     let mut event: Value = serde_json::from_str(text).expect("an event");
     event["kind"] = Value::String("later.thing".to_owned());
     (0..count)

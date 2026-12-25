@@ -446,7 +446,9 @@
 //! of the runtime of the serving from threads outside it, end before that runtime shuts down
 //! (`Stopping`), and the handings and the drain leave the rest of the spool to the next start.
 //! The drain is told to end then, and waited for within what is left of the grace alone. It
-//! stops its parts in the reverse order of their starts, ends the writer thread of the store once
+//! stops its parts in the reverse order of their starts, and has the hooks that wait for the events of a
+//! session that comes back go to the writer without them (`hub/fold/line.rs`), since one of the form
+//! `http` has no spool. It ends the writer thread of the store once
 //! the jobs that wait in its queue are kept, and closes the store, so that the next opening needs
 //! no check. It then writes the count of the asks that no rule answered since the last tick
 //! (`ruled/late.rs`), and closes the file of the record of the hooks taken (`taken.rs`), which a
@@ -1451,14 +1453,16 @@ pub fn serve_within(
         watching,
         places,
     } = started;
-    // The record of the hooks taken, which the stop closes before it lets go of the lock, the count
+    // The record of the hooks taken, which the stop closes before it lets go of the lock, what has the
+    // hooks go to the writer that wait for the events of a folded session, the count
     // of the asks that no rule answered, which it writes before that, the end of the live streams and
     // the jobs in flight, which the stop sends without the lock of the hub, and the door of the stop,
     // which judges and answers a stop asked through it without that lock.
-    let (takes, late, ending, flight, door_of_the_stop, door_of_the_hooks, rules, clock) = {
+    let (takes, line_goes, late, ending, flight, door_of_the_stop, door_of_the_hooks, rules, clock) = {
         let hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
         (
             hub.takes(),
+            hub.lets_its_line_go(),
             hub.write_late(),
             hub.ending(),
             hub.flight(),
@@ -1603,6 +1607,9 @@ pub fn serve_within(
     for part in parts.iter_mut().rev() {
         part.stop();
     }
+    // Nobody hands a hook any more but a call that the stop did not wait for. The writer ends below once it
+    // ran what waits in its queue, and a hook that waits for the events of its session is not in it.
+    line_goes();
     let stored = if standing.stands() {
         closed(running)
     } else {
@@ -13642,18 +13649,23 @@ mod tests {
 
     impl OverHttp {
         fn started(word: &str) -> Self {
-            Self::serving(word, |_| ())
+            Self::started_within(word, Bounds::DAEMON)
+        }
+
+        /// [`OverHttp::started`] within `bounds`.
+        fn started_within(word: &str, bounds: Bounds) -> Self {
+            Self::serving(word, bounds, |_| ())
         }
 
         /// One that never scans the files. A scan comes every two seconds of real time, however the clock of
         /// the test stands, and after it the places of the runs are read that nobody asked: a test that counts
         /// those reads finds one more wherever it takes as long.
         fn without_scans(word: &str) -> Self {
-            Self::serving(word, |started| started.watching = None)
+            Self::serving(word, Bounds::DAEMON, |started| started.watching = None)
         }
 
-        /// One that serves as `set` leaves what the start gave.
-        fn serving(word: &str, set: impl FnOnce(&mut Started)) -> Self {
+        /// One that serves within `bounds`, as `set` leaves what the start gave.
+        fn serving(word: &str, bounds: Bounds, set: impl FnOnce(&mut Started)) -> Self {
             let home = TestHome::new(word).expect("a home of the test");
             let at = Timestamp::from_unix_millis(FIRED).expect("a time");
             let clock = Arc::new(SimulatedClock::new(at));
@@ -13667,7 +13679,7 @@ mod tests {
                 started.token.clone(),
             );
             let key = key_of_the_hooks(&started);
-            let (stop, served) = serving(started);
+            let (stop, served) = serving_within(started, bounds);
             taken(&home);
             Self {
                 home,
@@ -14439,6 +14451,76 @@ mod tests {
         let (_, page) = asked(&again, "GET", "/v1/events?limit=1000", b"");
         let page = String::from_utf8_lossy(&page).into_owned();
         assert_eq!(page.matches("\"session.started\"").count(), HOOKS, "{page}");
+        stop(again).expect("the daemon stops");
+    }
+
+    /// The stop has the hooks with the key go to the writer that wait for the events of a folded session,
+    /// though those are read still as its grace ends and their clients went: the next start finds them in
+    /// the log, in the order in which they came.
+    #[test]
+    fn the_stop_takes_the_hooks_with_the_key_that_wait_for_a_folded_session() {
+        const DAY_MS: u64 = 86_400_000;
+        let bounds = Bounds {
+            grace: SHORT,
+            ..Bounds::DAEMON
+        };
+        let over = OverHttp::started_within("http-line", bounds);
+        for body in [session_start("s"), session_end("s")] {
+            rest_of(&over.hook(&over.token, &body, "")).expect("the hook is answered");
+        }
+        for _ in 0..3 {
+            (over.clock).advance(hive_core::time::Duration::from_millis(DAY_MS).expect("a time"));
+        }
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime of the test");
+        for _ in 0..2 {
+            let _ = runtime.block_on(tick_of_the_ends(&over.hub));
+        }
+        let (opens, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let line = || {
+            let hub = over.hub.lock().unwrap_or_else(PoisonError::into_inner);
+            hub.its_line()
+        };
+        (over.hub.lock().unwrap_or_else(PoisonError::into_inner)).once_read(move || {
+            // Until the test lets the read end.
+            let _ = (held.lock().unwrap_or_else(PoisonError::into_inner)).recv();
+        });
+        let worker = |name: &str| {
+            format!(
+                r#"{{"hook_event_name":"SubagentStart","session_id":"s","agent_id":"{name}","agent_type":"{name}"}}"#
+            )
+        };
+        let bodies = [worker("late-0"), session_start("new"), worker("late-1")];
+        for (n, body) in bodies.iter().enumerate() {
+            let hook = over.hook(&over.key, body, "");
+            assert!(
+                comes(|| line() == n + 1),
+                "the hook {n} waits in the line: {:?}",
+                line()
+            );
+            drop(hook);
+        }
+        over.stop.send(()).expect("the serving waits for its stop");
+        (over.served.recv_timeout(WAIT).expect("the stop ends")).expect("the daemon stops cleanly");
+        drop(opens);
+        drop(over.hub);
+        let again = started_at(&over.home, Diagnostics::new().0, 8, over.clock);
+        let (_, page) = asked(&again, "GET", "/v1/events?limit=1000", b"");
+        let page: serde_json::Value = serde_json::from_slice(&page).expect("a page");
+        let came: Vec<&str> = (page["items"].as_array().expect("items").iter())
+            .map(|item| &item["event"])
+            .filter_map(|event| match event["kind"].as_str()? {
+                "session.started" => Some("a session"),
+                "agent.started" => event["data"]["name"].as_str(),
+                _ => None,
+            })
+            .filter(|name| *name == "a session" || name.starts_with("late-"))
+            .collect();
+        assert_eq!(
+            came,
+            ["a session", "late-0", "a session", "late-1"],
+            "the stop has the line go before the writer ends: serve_within in crates/hive/src/daemon/listen.rs"
+        );
         stop(again).expect("the daemon stops");
     }
 

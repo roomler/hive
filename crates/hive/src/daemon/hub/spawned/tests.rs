@@ -3,11 +3,12 @@
 //! and what the harness reads and what the log holds are compared with what the desk decided.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
-use hive_adapter::Tree as SessionTree;
+use hive_adapter::{HarnessVersion, Tree as SessionTree};
 use hive_claude::adapter::{HARNESS, declaration};
 use hive_core::clock::SimulatedClock;
 use hive_core::cost::Money;
@@ -44,7 +45,7 @@ use crate::daemon::placing::laid::{Ahead, Call, Reading, SoFar};
 use crate::daemon::placing::types::{self, Types};
 use crate::daemon::placing::world::{self, World as Homely, model, project_id};
 use crate::daemon::ruled::stated_in;
-use crate::daemon::ruled::{AskedBefore, late};
+use crate::daemon::ruled::{AskedBefore, Launches, late};
 use crate::daemon::spool::Note;
 use crate::daemon::stamp::{STAMP, Stamp};
 use crate::daemon::through::Says;
@@ -462,23 +463,30 @@ impl Played {
     /// million tokens of output of a deep model, as its transcript would tell it. The projections of the hub
     /// take it with the next hook.
     fn requested(&mut self, worker: &str) {
+        self.requested_by(worker, None, 1);
+    }
+
+    /// [`Self::requested`], as the request `n`, in the session that made the call `call` where one is named.
+    fn requested_by(&mut self, worker: &str, call: Option<&str>, n: u8) {
         let seed = GoldenLog::read(&hive_testkit::mock_api::seed::folder());
         let seed = seed.unwrap_or_else(|why| panic!("{why}"));
         let read = |text: &String| -> Value { serde_json::from_str(text).expect("a line of JSON") };
         let texts = self.hubbed.texts();
-        let of_kind = |texts: &[String], kind: &str| {
-            let one = texts.iter().map(read).rfind(|event| event["kind"] == kind);
+        let of_kind = |texts: &[String], kind: &str, id: Option<&str>| {
+            let one = texts.iter().map(read).rfind(|event| {
+                event["kind"] == kind && id.is_none_or(|id| event["data"]["harness_id"] == id)
+            });
             one.unwrap_or_else(|| panic!("an event {kind}"))
         };
-        let called = of_kind(&texts, "tool.called");
-        let mut request = of_kind(&seed.texts, "model_request.completed");
+        let called = of_kind(&texts, "tool.called", call);
+        let mut request = of_kind(&seed.texts, "model_request.completed", None);
         for field in ["at", "node", "run", "session", "turn"] {
             request[field] = called[field].clone();
         }
         let session: SessionId = serde_json::from_value(called["session"].clone()).expect("an id");
         let worker = ExternalId::from_reported(worker).expect("an id");
         request["agent"] = json!(AgentId::worker(session, &worker));
-        request["id"] = json!("01a24aff-0000-700e-80ff-000000000001");
+        request["id"] = json!(format!("01a24aff-0000-700e-80ff-{n:012x}"));
         request["data"]["harness_id"] = Value::Null;
         request["data"]["model"] = json!(model("opus"));
         request["data"]["tokens"]["output"] = json!(10_000_000);
@@ -725,6 +733,97 @@ fn what_a_worker_spent_reaches_the_budget_and_ends_its_hold() {
     played.stamped -= 86_400_000;
     let told = played.spawns("toolu_3");
     assert_eq!(told["permissionDecision"], "deny", "{RULES}: {told}");
+}
+
+/// A home that launched every session that posts.
+struct Every;
+
+impl Launches for Every {
+    fn version(&self, _: &str, _: &str) -> Option<HarnessVersion> {
+        HarnessVersion::from_reported(VERSION).ok()
+    }
+}
+
+/// Two runs share the budget of a day, and each calls a worker that spends. The log may hold the hooks of
+/// different runs in another order than that in which they came, since those of a run that comes back wait
+/// while the others go on (`fold/line.rs`). So whichever run comes first, the same is held for the two, a
+/// third worker is refused with the same words while nothing is spent, and the log names the budget reached
+/// once and by the same sum.
+#[test]
+fn the_sum_of_a_budget_that_two_runs_share_is_the_same_whichever_comes_first() {
+    let told = [["s1", "s2"], ["s2", "s1"]].map(|order| {
+        let case = format!("{order:?}: {RULES}");
+        let home = Homely::new("hub-shared");
+        let cap = home.price("opus") * 2 + 1;
+        let (whole, micros) = (cap / 1_000_000, cap % 1_000_000);
+        home.limits(&format!(
+            "[limits]\nbudget_per_day_usd = {whole}.{micros:06}\n"
+        ));
+        let mut played = played(home, Some(Level::Enforce));
+        played.hubbed.hub.launched_by(Arc::new(Every));
+        played.session = "s2";
+        played.posts(json!({
+            "hook_event_name": "SessionStart",
+            "cwd": "/work/shop",
+            "source": "startup",
+            "model": model("opus").as_str(),
+        }));
+        let of = |session: &str| match session {
+            "s1" => ("toolu_1", "a1", 1),
+            _ => ("toolu_2", "a2", 2),
+        };
+        for session in order {
+            played.session = session;
+            let told = played.spawns(of(session).0);
+            assert_eq!(told["updatedInput"]["model"], "opus", "{case}: {told}");
+        }
+        let held = played.desk.stands();
+        assert_eq!(held, (2, 2), "{case}");
+        played.session = "s1";
+        let refused = played.spawns("toolu_3");
+        assert_eq!(refused["permissionDecision"], "deny", "{case}: {refused}");
+        for session in order {
+            let (call, worker, n) = of(session);
+            played.requested_by(worker, Some(call), n);
+        }
+        for session in order {
+            let (call, worker, _) = of(session);
+            played.session = session;
+            played.posts(result(call, worker, model("opus").as_str()));
+        }
+        played.session = "s1";
+        let over = played.spawns("toolu_4");
+        assert_eq!(over["permissionDecision"], "deny", "{case}: {over}");
+        assert_eq!(played.desk.stands(), (0, 0), "both are counted: {case}");
+        let events = played.events();
+        let runs: BTreeSet<_> = events.iter().filter_map(|event| event.run).collect();
+        assert_eq!(runs.len(), 2, "two runs: {case}");
+        let reached: Vec<_> = (events.iter())
+            .filter_map(|event| match &event.data {
+                Data::BudgetReached(reached) => Some(reached.clone()),
+                _ => None,
+            })
+            .collect();
+        let bounds: Vec<_> = (events.iter())
+            .filter_map(|event| match &event.data {
+                Data::BudgetRefused(refused) => Some(refused.bound.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!((reached.len(), bounds.len()), (1, 1), "{case}");
+        // The words name the project by its folder, which lies in the home of each case.
+        let home = format!("{}", played.home.home.folder().display());
+        let words = [refused, over].map(|told| {
+            let why = told["permissionDecisionReason"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(why.contains("the budget of the day"), "{case}: {why}");
+            why.replace(&home, "")
+        });
+        (words, reached, bounds)
+    });
+    let [first, second] = &told;
+    assert_eq!(first, second, "{RULES}");
 }
 
 /// A rule of the person is asked after the router. It reads the model of the tier where the router gave
