@@ -10,7 +10,9 @@
 //!   it launched, so no rule, no router and no budget holds a worker there; a `claude` that is not
 //!   on the path is a `warn`, and so is no `claude` at all, since the hooks wait for the day it is
 //!   installed; a `claude` that does not answer is a `fail`, and so is one whose answer names no
-//!   version. `skip` where this build names no tested version.
+//!   version. `skip` where this build names no tested version. Whatever its version, a `warn` says how often a hook
+//!   said that Claude Code does not name its process, for [`SAID_FOR_MS`] after the last of them: Hive does not know
+//!   such a session, and refuses what a terminal sends to it.
 //! - `hooks`: what turns Hive's hooks off, then each profile. `disableAllHooks` that is `true` in
 //!   the managed settings that the doctor can read, in a profile's `settings.json`, or in the
 //!   project's `.claude/settings.json` and `.claude/settings.local.json` of the folder that the
@@ -42,6 +44,7 @@ use hive_core::place::System;
 use serde_json::Value;
 
 use super::{Given, is_the, on_path, runnable};
+use crate::daemon::watch::{Nameless, nameless};
 use crate::doctor::machine::{CHILD_MOST, Machine};
 use crate::doctor::report::{Check, Findings, Id, State};
 use crate::setup::harness::{
@@ -51,6 +54,10 @@ use crate::setup::harness::{
 // The points of the hooks and the tests of a handler and of a status line are read as setup reads
 // them.
 use crate::setup::joins::read_points;
+
+/// How long after the last hook that said that Claude Code does not name its process the check `harness` says so: a
+/// week, so that one such session is not said for ever.
+pub const SAID_FOR_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// The program of Claude Code on the path.
 pub const CLAUDE: &str = "claude";
@@ -178,6 +185,16 @@ pub fn harness(given: &Given<'_>, done: &[Check]) -> Check {
                 names.join(", ")
             ),
             "nothing is to be done for the sessions that you start yourself; for those that Hive launches, install a tested version, and stop one by hand that is to spend no more",
+        );
+    }
+    let Nameless { hooks, last } = nameless(&given.home);
+    let since = (given.machine.clock().now().unix_millis()).saturating_sub(SAID_FOR_MS);
+    if let Some(last) = last.filter(|last| last.unix_millis() > since) {
+        findings.warn(
+            format!(
+                "hooks said {hooks} times that Claude Code does not name its process, the last time at {last}: Hive does not know such a session, and refuses an answer and a prompt that a terminal sends to it"
+            ),
+            "answer such a session in the web UI, which hive open opens; where each new session does so, install a tested version of Claude Code",
         );
     }
     if !found_by_path {
@@ -602,9 +619,13 @@ fn names_home(given: &Given<'_>, named: Option<&Path>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use hive_core::id::{RANDOM_BYTES, SessionId};
+    use hive_core::time::Timestamp;
     use serde_json::json;
 
     use super::*;
+    use crate::daemon::diagnostics::Diagnostics;
+    use crate::daemon::watch::{Start, Watched};
     use crate::doctor::testing::Fake;
 
     /// A folder of one test, removed at its end.
@@ -943,11 +964,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_version_of_claude_is_held_to_the_tested_ranges() {
-        let folder = Folder::new("versions");
-        let mut machine = Fake::in_folder(&folder.0);
-        let bin = folder.0.join("bin");
+    /// A machine of `folder` with a `claude` on its path, and the name under which a test says what it answers.
+    fn with_claude(folder: &Path) -> (Fake, String) {
+        let mut machine = Fake::in_folder(folder);
+        let bin = folder.join("bin");
         fs::create_dir_all(&bin).expect("a folder");
         let claude = bin.join(format!("{CLAUDE}{}", std::env::consts::EXE_SUFFIX));
         fs::write(&claude, b"claude").expect("a program");
@@ -965,6 +985,55 @@ mod tests {
             .expect("a name")
             .to_string_lossy()
             .into_owned();
+        (machine, name)
+    }
+
+    /// Where hooks said that Claude Code does not name its process, the check says how often and when last, for a
+    /// week after the last one. A home of which none said so passes.
+    #[test]
+    fn a_harness_that_does_not_name_its_process_is_said_for_a_week() {
+        let folder = Folder::new("nameless");
+        let (mut machine, name) = with_claude(&folder.0);
+        let said = format!("{} (Claude Code)", tested()[0].first);
+        machine.children.insert(name, (Some(0), said));
+        let at = |ms: i64| Timestamp::from_unix_millis(1_893_484_800_000 + ms).expect("a time");
+        machine.clock.set(at(0));
+        let state = |machine: &Fake| harness(&machine.given(&folder.0), &[]);
+        assert_eq!(state(&machine).state, State::Pass);
+        let home = machine.given(&folder.0).home;
+        let session = SessionId::new(at(0), [1; RANDOM_BYTES]);
+        let start = Start {
+            session,
+            resumed: true,
+        };
+        let (said, _lines) = Diagnostics::new();
+        let mut watched = Watched::of_home(&home, &machine.clock, &said);
+        for ms in [0, 1_000] {
+            watched.none_named(at(ms));
+            watched.started(&[start], None, at(ms));
+        }
+        let week = SAID_FOR_MS;
+        for (now, expected) in [
+            (1_000, State::Warn),
+            (week + 999, State::Warn),
+            (week + 1_000, State::Pass),
+        ] {
+            machine.clock.set(at(now));
+            let check = state(&machine);
+            assert_eq!(check.state, expected, "{now}: {check:?}");
+            let words = format!("{check:?}");
+            let says = format!(
+                "2 times that Claude Code does not name its process, the last time at {}",
+                at(1_000)
+            );
+            assert_eq!(words.contains(&says), expected == State::Warn, "{words}");
+        }
+    }
+
+    #[test]
+    fn the_version_of_claude_is_held_to_the_tested_ranges() {
+        let folder = Folder::new("versions");
+        let (mut machine, name) = with_claude(&folder.0);
         let tested_version = tested()[0].first.to_string();
         for (said, state) in [
             (format!("{tested_version} (Claude Code)"), State::Pass),
