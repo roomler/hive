@@ -278,7 +278,8 @@ fn is_tagged(line: &str) -> bool {
 /// What each line of a file is, where the file is plain.
 fn plain(lines: &[&str]) -> Result<Vec<Is>, Doubt> {
     let mut found: Vec<Is> = Vec::with_capacity(lines.len());
-    let mut open: Option<(usize, char, usize)> = None;
+    // The opening fence: its line, its sign, how often it stands, and the blanks before it.
+    let mut open: Option<(usize, char, usize, usize)> = None;
     let mut front = false;
     for (at, line) in lines.iter().enumerate() {
         let doubt = |why| Err(Doubt { line: at, why });
@@ -301,7 +302,11 @@ fn plain(lines: &[&str]) -> Result<Vec<Is>, Doubt> {
         }
         let (text, nested) = unnested(line);
         let at_margin = !nested && indent(line) < 4;
-        if let Some((_, sign, long)) = open {
+        if let Some((_, sign, long, blanks)) = open {
+            // The block may belong to an item, which ends with it at a line that stands further out.
+            if indent(line) < blanks && !is_blank(line) {
+                return doubt(Why::Fence);
+            }
             if let Some((with, times, behind)) = fence(text)
                 && with == sign
                 && times >= long
@@ -323,7 +328,7 @@ fn plain(lines: &[&str]) -> Result<Vec<Is>, Doubt> {
             if !at_margin || behind.contains(sign) {
                 return doubt(Why::Fence);
             }
-            open = Some((at, sign, long));
+            open = Some((at, sign, long, indent(line)));
             found.push(Is::Block);
             continue;
         }
@@ -574,7 +579,9 @@ mod tests {
         for (text, line, why) in [
             ("1. ```sh\n   x\n   ```\n", 1, Why::Fence),
             ("> ```\n> x\n> ```\n", 1, Why::Fence),
-            ("- a\n  ```\n", 2, Why::Fence),
+            ("- a\n  ```\n", 4, Why::Fence),
+            ("1. a\n   ```sh\n# b\n   ```\n", 3, Why::Fence),
+            ("1. a\n   ```sh\n   b\n```\n", 4, Why::Fence),
             ("    ```\n    x\n    ```\n", 1, Why::Fence),
             ("````md\n```\n    ````\n````\n", 3, Why::Fence),
             ("```\n- ```\n```\n", 2, Why::Fence),
@@ -602,6 +609,7 @@ mod tests {
     fn what_is_plain_does_not_grow_the_pin() {
         for text in [
             "```sh\n# a\n~~~\n```\n",
+            "1. a\n   ```sh\n   # b\n\n     c\n   ```\n",
             "````md\n```\n````\n",
             "---\nname: a\n---\n",
             "a\n\n---\n\nb\n",
