@@ -13526,11 +13526,24 @@ mod tests {
 
     impl OverHttp {
         fn started(word: &str) -> Self {
+            Self::serving(word, |_| ())
+        }
+
+        /// One that never scans the files. A scan comes every two seconds of real time, however the clock of
+        /// the test stands, and after it the places of the runs are read that nobody asked: a test that counts
+        /// those reads finds one more wherever it takes as long.
+        fn without_scans(word: &str) -> Self {
+            Self::serving(word, |started| started.watching = None)
+        }
+
+        /// One that serves as `set` leaves what the start gave.
+        fn serving(word: &str, set: impl FnOnce(&mut Started)) -> Self {
             let home = TestHome::new(word).expect("a home of the test");
             let at = Timestamp::from_unix_millis(FIRED).expect("a time");
             let clock = Arc::new(SimulatedClock::new(at));
             let (diagnostics, said) = Diagnostics::new();
-            let started = started_at(&home, diagnostics, 7, Arc::clone(&clock));
+            let mut started = started_at(&home, diagnostics, 7, Arc::clone(&clock));
+            set(&mut started);
             let places = started.places.clone();
             let (hub, port, token) = (
                 Arc::clone(&started.hub),
@@ -13863,7 +13876,7 @@ mod tests {
         use hive_rules::contract::Unreachable;
         use hive_rules::list::defined::{Act, Definition, When};
 
-        let over = OverHttp::started("http-files");
+        let over = OverHttp::without_scans("http-files");
         let files = Homely::new("http-files-of");
         let desk = Arc::new(Desk::default());
         let ahead = super::super::sources::Hand::default();
