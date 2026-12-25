@@ -490,6 +490,9 @@ struct Hold {
     /// The time at which the system made the process, as the record that named it last says, where
     /// a record and not a hook did ([`Watched::ended`], [`Watched::moved_on`]).
     record: Option<u64>,
+    /// Whether a hook named this very process for the session since the start, whatever named it last
+    /// ([`Watched::hooked`]).
+    by_a_hook: bool,
     /// Whether the daemon before kept it, and the system has not answered of its process since the
     /// start (`watch/kept.rs`, The start).
     untold: bool,
@@ -1221,6 +1224,7 @@ impl Watched {
                 (Seen::Refused, None) => continue,
             };
             let found_gone = was.is_some_and(|was| was.found_gone && was.held.same_process(held));
+            let hooked = was.is_some_and(|was| was.by_a_hook && was.held == held);
             changed |= was.and_then(|was| was.held.process()) != held.process();
             self.sessions.insert(
                 *session,
@@ -1229,6 +1233,7 @@ impl Watched {
                     fired,
                     found_gone,
                     record,
+                    by_a_hook: hooked || record.is_none(),
                     // The harness ran since the start, so its end is one as any other.
                     untold: false,
                     // The system did not say that the process it named is the one of the file.
@@ -1493,6 +1498,28 @@ impl Watched {
                     .is_none_or(|hold| hold.held != *held)
             });
         watched.chain(named).collect()
+    }
+
+    /// The sessions that the process `id` runs now, by the word of a hook or of a record of the harness since the
+    /// start of the daemon. The file of the home alone names nobody (`watch/kept.rs`, What the file is worth). A
+    /// process that went on in another session, as after `/clear`, stands here for both until a tick lets go of
+    /// the one that ended.
+    pub fn run_by(&self, id: u32) -> Vec<SessionId> {
+        (self.sessions.iter())
+            .filter(|(_, hold)| {
+                !hold.by_the_file
+                    && matches!(hold.held, Held::Under(process) if process.id == id)
+                    && self.runs(hold.held)
+            })
+            .map(|(session, _)| *session)
+            .collect()
+    }
+
+    /// Whether a hook since the start of the daemon named the process under which it holds `session`. A record of
+    /// the harness alone is read a while after the harness went on in another session, and names the one before
+    /// until then. One that is read after the hook takes nothing from its word.
+    pub fn hooked(&self, session: SessionId) -> bool {
+        (self.sessions.get(&session)).is_some_and(|hold| hold.by_a_hook)
     }
 
     /// How many sessions it watches.

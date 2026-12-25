@@ -249,11 +249,12 @@
 //! nothing costs a read the listing of its folders. A page of the web UI, a hook and the other
 //! paths of the daemon's own are no such read.
 //!
-//! A command that starts a session comes after every hook that the spool holds in the same way
-//! (`Hub::comes_after_the_spool`), before the question whose it is. That one looks at the live sessions,
+//! A command that starts a session, and a request to a route that asks who sent it, comes after every hook
+//! that the spool holds in the same way (`Hub::comes_after_the_spool`), before the question whose it is.
+//! That one looks at the live sessions,
 //! and one whose start waits in the spool is none of them, so what it sends would be taken for the
-//! person's. Such a command is not served with less: where its budget runs out, where a hook
-//! stays for a pass, and where the spool does not read, it is answered `503 busy`, and starts nothing.
+//! person's. Such a request is not served with less: where its budget runs out, where a hook
+//! stays for a pass, and where the spool does not read, it is answered `503 busy`, and nothing is done.
 //! Two hooks do not hold it, as they hold no end of a turn, and a session whose start stands in one of them
 //! is none that may have sent it: the hook of a file that the passes marked, as above, and one that its
 //! writer left half written.
@@ -528,6 +529,7 @@ use super::hub::{
 };
 use super::ids;
 use super::inbox::confirmed::Declares;
+use super::inbox::sender::{Sender, UNASKED};
 use super::keep::QUEUE_OF_JOBS;
 use super::kept::{self, KEPT_FILE, Kept, Took, read_kept, write_kept};
 use super::launching::OfThisHome;
@@ -2592,8 +2594,8 @@ type HandAhead = Arc<dyn Fn(&End, &mut Deadline) -> Option<Ahead> + Send + Sync>
 
 /// What the drain hands the hooks of the spool ahead of (the module doc, The serving): a hook of
 /// Claude Code with a stamp at a point that ends a turn or a session, or at a start that takes up a
-/// session again ([`ends`]), or a read of the API or a command that starts a session
-/// ([`End::read`]).
+/// session again ([`ends`]), or a read of the API or another request that comes after every hook
+/// ([`End::read`], `Hub::comes_after_the_spool`).
 struct End {
     /// Its stamp: the hooks of the spool whose stamps are not later than it come before it.
     stamp: Stamp,
@@ -2610,7 +2612,7 @@ enum Whose {
     /// a hook that ends a turn or a session, or takes one up again, names one.
     Session(Option<String>),
     /// Every hook of the spool, of every harness and every session: those that a read of the API
-    /// and a command that starts a session come after.
+    /// and what else needs them all come after (`Hub::comes_after_the_spool`).
     Every,
 }
 
@@ -2622,8 +2624,8 @@ enum Whose {
 const READ_BUDGET: Duration = Duration::from_secs(5);
 
 impl End {
-    /// A read of the API or a command that starts a session, which comes after every hook that the
-    /// spool holds: its stamp is the latest that a stamp can be, and its budget is [`READ_BUDGET`].
+    /// A read of the API or another request that comes after every hook that the
+    /// spool holds (`Hub::comes_after_the_spool`): its stamp is the latest that a stamp can be, and its budget is [`READ_BUDGET`].
     fn read() -> Self {
         Self {
             stamp: Stamp {
@@ -2639,7 +2641,7 @@ impl End {
     fn what(&self) -> &'static str {
         match self.whose {
             Whose::Session(_) => "a hook that ends a turn or a session or takes one up again",
-            Whose::Every => "a read of the API or a command that starts a session",
+            Whose::Every => "a read of the API or a request that needs every hook",
         }
     }
 
@@ -3993,6 +3995,8 @@ struct Posted {
     reading: Option<AsRead>,
     /// What was read of the disk for it.
     laid: Option<Arc<Laid>>,
+    /// Who sent it, where its route asks ([`sent_by`]).
+    sender: Sender,
 }
 
 impl Posted {
@@ -4030,7 +4034,13 @@ impl Posted {
             body: &self.body,
         };
         let (reading, laid) = (self.reading.as_ref(), self.laid.as_ref());
-        hub.serve_laid(&request, self.since, reading, (laid, asks), ready)
+        hub.serve_laid(
+            &request,
+            self.since,
+            reading,
+            (laid, asks),
+            (ready, &self.sender),
+        )
     }
 
     /// What became of the job of this hook, for which `waiting` waits. Where the list gave no answer to a call
@@ -4238,7 +4248,7 @@ async fn served<S>(
     owned: Arc<Owned>,
     body: Vec<u8>,
     ending: Option<(HandAhead, End)>,
-    (ruled, since): (Ruling, Since),
+    (ruled, since, sender): (Ruling, Since, Sender),
 ) -> Option<Handed>
 where
     S: Store + Send + 'static,
@@ -4272,6 +4282,7 @@ where
         since,
         reading: None,
         laid,
+        sender,
     };
     let mut ready = Ready::default();
     loop {
@@ -4374,19 +4385,45 @@ fn before_the_lock(doors: &Doors, asking: &Owned, body: &[u8]) -> Option<AsRead>
     None
 }
 
-/// The refusal of a request for what only the person does or reads (`Hub::for_the_person`) that does
-/// not come from the person (`inbox/sender.rs`), or `None` for one that does, given its body `body`. A
-/// connection whose ends the listener does not know is one that the system does not tell of, and so is
-/// one whose question panicked.
-async fn not_the_persons<S>(
+/// Who sent a request that the system is asked about (`Hub::for_the_person`, `Hub::asks_sender`), given
+/// its body `body`, or the refusal of one for what only the person does or reads that does not come
+/// from the person (`inbox/sender.rs`). A connection whose ends the listener does not know is one that
+/// the system does not tell of, and so is one whose question panicked.
+async fn sent_by<S>(
     hub: &Arc<Mutex<Hub<S>>>,
     owned: &Arc<Owned>,
     body: &[u8],
     accepted: Option<Accepted>,
-) -> Option<Answer>
+) -> Result<Sender, Answer>
 where
     S: Store + Send + 'static,
     S::Reader: Reader + Send + Sync,
+{
+    judged(hub, owned, body, move |harnesses| {
+        let accepted = accepted.clone();
+        async move {
+            match accepted {
+                Some(accepted) => {
+                    asked_till_told(move || holder::whose(&accepted, harnesses.clone())).await
+                }
+                None => holder::Whose::Untold(holder::Untold::Unanswered),
+            }
+        }
+    })
+    .await
+}
+
+/// [`sent_by`], where `asks` is asked whose the connection is, against the harnesses that it is given.
+async fn judged<S, F>(
+    hub: &Arc<Mutex<Hub<S>>>,
+    owned: &Arc<Owned>,
+    body: &[u8],
+    asks: impl Fn(Vec<(hive_core::id::SessionId, super::watch::Held)>) -> F,
+) -> Result<Sender, Answer>
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+    F: Future<Output = holder::Whose>,
 {
     for _ in 0..ASKS_MOST {
         let (asking, given) = (Arc::clone(owned), body.to_vec());
@@ -4401,37 +4438,35 @@ where
             )
         });
         let harnesses = match asked.await {
-            Some(harnesses) => harnesses?,
-            None => return Some(server::refuse(ErrorCode::Internal)),
+            Some(Some(harnesses)) => harnesses,
+            Some(None) => return Ok(UNASKED.clone()),
+            None => return Err(server::refuse(ErrorCode::Internal)),
         };
         let against = harnesses.clone();
-        let whose = match accepted.clone() {
-            Some(accepted) => {
-                asked_till_told(move || holder::whose(&accepted, harnesses.clone())).await
-            }
-            None => holder::Whose::Untold(holder::Untold::Unanswered),
-        };
+        let whose = asks(harnesses).await;
         let judging = Arc::clone(owned);
         let judged = on_the_hub(hub, move |hub| {
             // A hook named a harness that the system was not asked about: what it said is old.
             (!hub.named_since(&against)).then(|| {
-                hub.not_the_persons(
-                    &Asked {
-                        method: &judging.method,
-                        path: &judging.path,
-                        headers: &judging.headers(),
-                    },
-                    whose,
-                )
+                let headers = judging.headers();
+                let asked = Asked {
+                    method: &judging.method,
+                    path: &judging.path,
+                    headers: &headers,
+                };
+                match hub.not_the_persons(&asked, whose) {
+                    Some(refused) => Err(refused),
+                    None => Ok(hub.sender(&asked, whose)),
+                }
             })
         });
         match judged.await {
-            Some(Some(refused)) => return refused,
+            Some(Some(sent_by)) => return sent_by,
             Some(None) => {}
-            None => return Some(server::refuse(ErrorCode::Internal)),
+            None => return Err(server::refuse(ErrorCode::Internal)),
         }
     }
-    Some(server::refuse(ErrorCode::Busy))
+    Err(server::refuse(ErrorCode::Busy))
 }
 
 /// How often the system is asked whose one request is, where a hook names another harness each time
@@ -4529,10 +4564,12 @@ async fn read_body(headers: &HeaderMap, body: Body, most: usize) -> Vec<u8> {
 struct Admitted {
     /// Whether its connection is closed after its answer.
     closes: bool,
-    /// Whether it is for what only the person does or reads (`Hub::for_the_person`).
-    for_the_person: bool,
-    /// Whether it is a command that starts a session (`Hub::comes_after_the_spool`).
-    starts_a_session: bool,
+    /// Whether the system is asked whose it is: it is for what only the person does or reads
+    /// (`Hub::for_the_person`), or its answer depends on who sent it (`Hub::asks_sender`).
+    asks_whose: bool,
+    /// Whether it is served by no less than every hook that the spool holds
+    /// (`Hub::comes_after_the_spool`).
+    needs_every_hook: bool,
 }
 
 /// The answer to one request without its proof, which [`answer`] adds: the refusal of the door, or
@@ -4638,8 +4675,8 @@ where
                 let reached = passed.reach();
                 Ok(Admitted {
                     closes: matches!(reached, Reached::Code { .. }),
-                    for_the_person: hub.for_the_person(&reached),
-                    starts_a_session: hub.comes_after_the_spool(&reached),
+                    asks_whose: hub.for_the_person(&reached) || hub.asks_sender(&reached),
+                    needs_every_hook: hub.comes_after_the_spool(&reached),
                 })
             }
             Err(ErrorCode::TokenRefused)
@@ -4662,8 +4699,8 @@ where
     };
     let Admitted {
         closes,
-        for_the_person,
-        starts_a_session,
+        asks_whose,
+        needs_every_hook,
     } = match admitted {
         Some(Ok(admitted)) => admitted,
         Some(Err(code)) => {
@@ -4678,27 +4715,33 @@ where
     pace.begin(Phase::Body);
     let body = read_body(&head.headers, body, most).await;
     let answering = pace.begin(Phase::Answer);
-    // A read of the API and a command that starts a session come after every hook that the spool holds,
-    // which the drain hands to the hub ahead of them within the budget of a read (the module doc, The
+    // A read of the API comes after every hook that the spool holds, and so do a command that starts a
+    // session and a request to a route that asks who sent it, which are served by no less. The drain
+    // hands the hooks to the hub ahead of them within the budget of a read (the module doc, The
     // serving). The handing runs as a task of its own, which the request awaits, as the handing ahead
     // of a hook does.
     if let Some(before) = before
         .as_ref()
-        .filter(|_| starts_a_session || reads(own.as_ref(), &owned.method))
+        .filter(|_| needs_every_hook || reads(own.as_ref(), &owned.method))
     {
         let handing = tokio::runtime::Handle::current()
             .spawn(after_every_hook(Arc::clone(hub), Arc::clone(before)));
         let holds_all = handing.await.unwrap_or(false);
-        if starts_a_session && !holds_all {
-            let says = "The daemon did not take every hook yet that waits in its spool, so it does not know every session that runs, and one of those may have sent this. It started nothing. Ask again in a moment. Where it says so each time, it cannot read the folder spool of Hive's home: the log of the daemon says why.";
+        if needs_every_hook && !holds_all {
+            let says = "The daemon did not take every hook yet that waits in its spool, so it does not know every session that runs, and one of those may have sent this. Nothing was done. Ask again in a moment. Where it says so each time, it cannot read the folder spool of Hive's home: the log of the daemon says why.";
             let problem = Problem::new(ErrorCode::Busy, says);
             return response(server::problem(&problem, &[]), closes);
         }
     }
     // What only the person does or reads is never for the processes of a session, which the system is
-    // asked of outside the lock of the hub (`inbox/sender.rs`). The door told it by the route.
-    if for_the_person && let Some(refused) = not_the_persons(hub, &owned, &body, accepted).await {
-        return response(refused, closes);
+    // asked of outside the lock of the hub (`inbox/sender.rs`), and a route may ask who sent it. The
+    // door told both by the route.
+    let mut sender = UNASKED.clone();
+    if asks_whose {
+        sender = match sent_by(hub, &owned, &body, accepted).await {
+            Ok(sender) => sender,
+            Err(refused) => return response(refused, closes),
+        };
     }
     // A hook that ends a turn or a session, or takes one up again, comes after the hooks of the
     // spool of its session from before it, which the drain hands to the hub ahead of it within the
@@ -4713,7 +4756,7 @@ where
         Arc::clone(&owned),
         body,
         ending,
-        (ruled, since),
+        (ruled, since, sender),
     );
     // The handing ahead of such a hook and its serving run as a task of their own, which the
     // request awaits: a client that goes ends the request and not the task, so what was handed
@@ -4909,7 +4952,7 @@ where
         };
         (
             answering,
-            served(hub, owned, body, None, (ruled, since)).await,
+            served(hub, owned, body, None, (ruled, since, UNASKED.clone())).await,
         )
     });
     let Ok((answering, handed)) = task.await else {
@@ -7178,7 +7221,7 @@ mod tests {
                 Arc::new(owned),
                 Vec::new(),
                 None,
-                (ruled, since),
+                (ruled, since, UNASKED.clone()),
             );
             assert!(runtime.block_on(serving).is_some(), "{path} is answered");
             hub.lock()

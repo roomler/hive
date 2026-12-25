@@ -5,23 +5,27 @@
 
 use std::collections::VecDeque;
 use std::process::{Child, Command as Program, Stdio};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use hive_api::contract::door::Asked;
 use hive_api::contract::resource::Resource;
 use hive_api::contract::routes::{Method, ROUTES};
 use hive_api::contract::transcripts::VIEWERS_MOST;
 use hive_api::server::Asking;
+use hive_api::server::read::Keep;
 use hive_core::event::EventId;
+use hive_store::projections::tasks::Narrowed;
 
 use super::*;
 use crate::daemon::harness::{Around, Role};
 use crate::daemon::holder::{Untold, Whose};
 use crate::daemon::hub::testing::{Hubbed, code, hub_with};
+use crate::daemon::inbox::sender::{Learns, Unsure};
 use crate::daemon::live::{Place, WORKS_MOST};
 use crate::daemon::parts::Serve;
 use crate::daemon::served::{Aside, Command, Decided, Frames, Next, Reply, Serving};
 use crate::daemon::sources::{Process, Seen, Shown, seen};
-use crate::daemon::watch::{HARNESS_PROCESS, Processes};
+use crate::daemon::watch::{HARNESS_PROCESS, Processes, Watched};
 
 /// The route that the stand answers.
 const ROUTE: &str = "/v1/findings";
@@ -49,6 +53,48 @@ impl Serve for Stand {
     fn the_persons(&self, route: &str) -> bool {
         self.the_persons && route == "findings.list"
     }
+}
+
+/// The route of a command that [`Tells`] answers.
+const COMMAND: &str = "/v1/project-moves";
+
+/// Served resources of a test that ask who sent a request, a read or a command, and answer with what they
+/// are told.
+#[derive(Default)]
+struct Tells {
+    /// Whether its read is the person's as well.
+    the_persons: bool,
+    /// Whether it reads a page of the sessions first, whose rows are read between two calls.
+    reads_rows: bool,
+    /// How often it was called.
+    called: Arc<AtomicUsize>,
+}
+
+impl Serve for Tells {
+    fn resources(&self) -> &'static [Resource] {
+        &[Resource::Findings, Resource::ProjectMoves]
+    }
+
+    fn answer(&self, _asking: Asking<'_>, serving: &Serving<'_>) -> Reply {
+        self.called.fetch_add(1, Ordering::SeqCst);
+        if self.reads_rows {
+            let _ = serving.state.views.sessions(&Keep::default(), None, 1);
+        }
+        Reply::Whole(server::json(200, &format!("{:?}", serving.sender)))
+    }
+
+    fn the_persons(&self, route: &str) -> bool {
+        self.the_persons && route == "findings.list"
+    }
+
+    fn asks_sender(&self, route: &str) -> bool {
+        ["findings.list", "project-moves.confirm"].contains(&route)
+    }
+}
+
+/// What a request that `sender` sent is answered by it.
+fn told(sender: &Sender) -> String {
+    serde_json::to_string(&format!("{sender:?}")).expect("a text is written")
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -147,18 +193,30 @@ struct Daemon {
     file: ApiFile,
     stop: oneshot::Sender<()>,
     served: mpsc::Receiver<io::Result<()>>,
-    _home: TestHome,
+    home: TestHome,
 }
 
 impl Daemon {
     fn start(bounds: Bounds, the_persons: bool) -> Self {
-        let home = TestHome::new("aside").expect("a home of the test");
-        let started = started(&home);
-        let (port, hub, replies) = (started.port, Arc::clone(&started.hub), Replies::default());
-        lock(&hub).serving_in_place_of_the_server(Box::new(Stand {
+        let replies = Replies::default();
+        let stand = Stand {
             replies: Arc::clone(&replies),
             the_persons,
-        }));
+        };
+        Self::start_with(bounds, Box::new(stand), replies)
+    }
+
+    /// A daemon whose findings `serve` answers.
+    fn start_with(bounds: Bounds, serve: Box<dyn Serve>, replies: Replies) -> Self {
+        let home = TestHome::new("aside").expect("a home of the test");
+        Self::start_in(home, bounds, serve, replies)
+    }
+
+    /// Such a daemon in `home`.
+    fn start_in(home: TestHome, bounds: Bounds, serve: Box<dyn Serve>, replies: Replies) -> Self {
+        let started = started(&home);
+        let (port, hub) = (started.port, Arc::clone(&started.hub));
+        lock(&hub).serving_in_place_of_the_server(serve);
         let (stop, served) = serving_within(started, bounds);
         let file = read_api_file(home.folder()).expect("api.json is written at the start");
         let token = file.token.as_str();
@@ -170,7 +228,7 @@ impl Daemon {
             file,
             stop,
             served,
-            _home: home,
+            home,
         }
     }
 
@@ -742,10 +800,578 @@ fn each_answer_of_the_work_carries_its_proof() {
     daemon.stops();
 }
 
+/// A daemon whose findings and commands on moves `serve` answers, on which each process that is named is a
+/// harness.
+fn of_harnesses(serve: Box<dyn Serve>) -> Daemon {
+    let daemon = Daemon::start_with(Bounds::DAEMON, serve, Replies::default());
+    lock(&daemon.hub).watch_with(Arc::new(Mine(Shown::Open)));
+    daemon
+}
+
+/// Posts the hook `input`, which names this process as its harness.
+fn hooked(daemon: &Daemon, input: &str) {
+    let named = format!(
+        "{HARNESS_PROCESS}: {}\r\nContent-Type: application/json\r\n",
+        std::process::id()
+    );
+    let (status, body) = daemon.ask("POST", "/hooks/claude-code", &named, input);
+    assert_eq!(status, 200, "{body}");
+}
+
+/// The end of the session `session`, whose harness goes on.
+fn cleared(session: &str) -> String {
+    format!(
+        r#"{{"hook_event_name":"SessionEnd","session_id":"{session}","cwd":"/work/shop","reason":"clear"}}"#
+    )
+}
+
+/// The sessions that the watch of `daemon` was ever told a harness of that runs.
+fn watched(daemon: &Daemon) -> Vec<SessionId> {
+    let harnesses = lock(&daemon.hub).watched().harnesses();
+    harnesses.into_iter().map(|(session, _)| session).collect()
+}
+
+/// Over the socket a route that asks is told who sent the request, a read or a command: the person, and
+/// once a session runs whose harness is the process that asks, the agent of that session, with the token
+/// of the person. A request whose rows are read between two calls is told so at each of them.
+#[test]
+fn a_route_that_asks_is_told_who_sent_the_request() {
+    for reads_rows in [false, true] {
+        let called = Arc::new(AtomicUsize::new(0));
+        let daemon = of_harnesses(Box::new(Tells {
+            reads_rows,
+            called: Arc::clone(&called),
+            ..Tells::default()
+        }));
+        let asks = |sender: &Sender| {
+            for (method, route) in [("GET", ROUTE), ("POST", COMMAND)] {
+                let case = format!("{method}, reads rows {reads_rows}");
+                assert_eq!(
+                    daemon.ask(method, route, "", ""),
+                    (200, told(sender)),
+                    "{case}"
+                );
+                let twice = reads_rows && method == "GET";
+                let times = called.swap(0, Ordering::SeqCst);
+                assert_eq!(times, 1 + usize::from(twice), "{case}");
+            }
+        };
+        asks(&Sender::Person);
+        hooked(&daemon, &session_start("sends"));
+        let session = watched(&daemon)[0];
+        asks(&Sender::Agent { session });
+        daemon.stops();
+    }
+}
+
+/// One process of a harness goes on in another session, as after `/clear`: from the start of the next one on
+/// the agent is that of the next. Once the session ended it is nobody's, and where the end of the last one
+/// was not told nobody says which of the two it is.
+#[test]
+fn an_agent_is_that_of_the_session_that_its_process_runs_now() {
+    let daemon = of_harnesses(Box::<Tells>::default());
+    let asks = || daemon.ask("GET", ROUTE, "", "");
+    let unsure = |named_for, runs| {
+        told(&Sender::Unknown(Unsure::OfAProcess {
+            process: std::process::id(),
+            named_for,
+            runs,
+        }))
+    };
+    let mut known: Vec<SessionId> = Vec::new();
+    let new = |known: &[SessionId]| {
+        let new = watched(&daemon)
+            .into_iter()
+            .find(|one| !known.contains(one));
+        new.expect("the hook names the process for the session")
+    };
+    // The ids of sessions are in no order of time, so one pair alone would pass by chance.
+    for n in 0..8 {
+        hooked(&daemon, &session_start_from(&format!("one-{n}"), "clear"));
+        let session = new(&known);
+        assert_eq!(asks(), (200, told(&Sender::Agent { session })), "{n}");
+        known.push(session);
+        hooked(&daemon, &cleared(&format!("one-{n}")));
+        let (status, body) = asks();
+        let nobody = known.iter().any(|one| body == unsure(*one, Vec::new()));
+        assert!(status == 200 && nobody, "{n} ended: {body}");
+    }
+    let mut both = Vec::new();
+    for name in ["not-ended", "next"] {
+        hooked(&daemon, &session_start_from(name, "clear"));
+        let session = new(&known);
+        known.push(session);
+        both.push(session);
+    }
+    both.sort_unstable();
+    let (_, body) = asks();
+    let either = known.iter().any(|one| body == unsure(*one, both.clone()));
+    assert!(either, "two that stand: {body}");
+    daemon.stops();
+}
+
+/// A session that a hook named the process for, and whose start the tree does not hold yet, is not named, and
+/// the one that stands beside it is not named in its place: which of the two sent a request is not known.
+#[test]
+fn a_session_whose_start_did_not_come_yet_lets_no_other_be_named() {
+    let (hubbed, session) = with_a_session(true, 41, Shown::Open, Box::<Tells>::default());
+    let host = format!("127.0.0.1:{PORT}");
+    let headers = [("Host", host.as_str()), ("Authorization", &*hubbed.token)];
+    let asked = read(ROUTE, &headers);
+    let sender = || hubbed.hub.sender(&asked, Whose::Session(session, 41));
+    assert_eq!(sender(), Sender::Agent { session });
+    let next = SessionId::new(Timestamp::MIN, [9; hive_core::id::RANDOM_BYTES]);
+    hubbed.hub.watched().watch(&[next], 41, Timestamp::MIN);
+    let runs = |sender| match sender {
+        Sender::Unknown(Unsure::OfAProcess { runs, .. }) => runs,
+        other => panic!("nobody is named: {other:?}"),
+    };
+    let mut both = vec![session, next];
+    both.sort_unstable();
+    assert_eq!(runs(sender()), both);
+    hubbed.hub.watched().let_go(session);
+    assert_eq!(runs(sender()), Vec::<SessionId>::new(), "alone");
+}
+
+/// While the file that the daemon before left does not read, it may say that a session goes on in a process
+/// that nobody named, so the agent of that session is not named by the process that a hook named.
+#[test]
+fn a_session_that_may_go_on_elsewhere_by_an_unread_file_is_not_named() {
+    let (hubbed, session) = with_a_session(true, 41, Shown::Open, Box::<Tells>::default());
+    let home = TestHome::new("asks-unread").expect("a home of the test");
+    let host = format!("127.0.0.1:{PORT}");
+    let headers = [("Host", host.as_str()), ("Authorization", &*hubbed.token)];
+    let asked = read(ROUTE, &headers);
+    let sender = || hubbed.hub.sender(&asked, Whose::Session(session, 41));
+    assert_eq!(sender(), Sender::Agent { session });
+    // The hook that named the process came before that start.
+    (hubbed.hub.watched()).could_not_read(home.folder(), Timestamp::MAX);
+    let nobody = Unsure::OfAProcess {
+        process: 41,
+        named_for: session,
+        runs: Vec::new(),
+    };
+    assert_eq!(sender(), Sender::Unknown(nobody));
+}
+
+/// After a new start of the daemon a session that the file of the home holds under a process that runs stands
+/// in the way of no sender, as of no launch: what comes from there is found by the climb. The file names nobody,
+/// so such a session has no agent until its next hook.
+#[test]
+fn a_session_that_the_home_holds_leaves_the_person_a_sender() {
+    let (hubbed, session) = with_a_session(true, 41, Shown::Open, Box::<Tells>::default());
+    let home = TestHome::new("asks-held").expect("a home of the test");
+    let host = format!("127.0.0.1:{PORT}");
+    let headers = [("Host", host.as_str()), ("Authorization", &*hubbed.token)];
+    let asked = read(ROUTE, &headers);
+    let starts = || {
+        let (said, _lines) = Diagnostics::new();
+        let system: Arc<dyn Processes> = Arc::new(Mine(Shown::Open));
+        let boot = Some(uuid::Uuid::from_u128(0x5a));
+        let clock = SimulatedClock::new(Timestamp::MIN);
+        *hubbed.hub.watched() = Watched::kept_in(home.folder(), (system, boot), &clock, &said);
+    };
+    starts();
+    let unheld = hubbed.hub.sender(&asked, Whose::NoSession);
+    assert!(matches!(unheld, Sender::Unknown(Unsure::Unheld(..))));
+    (hubbed.hub.watched()).watch(&[session], 41, Timestamp::MIN);
+    starts();
+    assert_eq!(hubbed.hub.watched().harnesses()[0].0, session);
+    let sender = |whose| hubbed.hub.sender(&asked, whose);
+    assert_eq!(sender(Whose::NoSession), Sender::Person);
+    let nobody = Unsure::OfAProcess {
+        process: 41,
+        named_for: session,
+        runs: Vec::new(),
+    };
+    let sent = sender(Whose::Session(session, 41));
+    assert_eq!(sent, Sender::Unknown(nobody.clone()));
+    // A record of the harness that is read after the start names nobody either.
+    let record = record_of("asks", 41);
+    (hubbed.hub.watched()).watch_record(session, &record, Timestamp::MIN);
+    assert!(!hubbed.hub.watched().by_the_file_alone(session));
+    let sent = sender(Whose::Session(session, 41));
+    assert_eq!(sent, Sender::Unknown(nobody));
+}
+
+/// A record of the harness, which names the process `pid` for `session`, later than every hook of the tests.
+fn record_of(session: &str, pid: u32) -> hive_claude::sessions::Record {
+    hive_claude::sessions::Record {
+        pid,
+        session: hive_core::id::ExternalId::from_reported(session).expect("an id"),
+        proc_start: 1,
+        domain: format!("{}:sample-node", hive_claude::sessions::SYSTEM),
+        folder: None,
+        version: None,
+        updated_ms: Some(1_900_000_000_000),
+    }
+}
+
+/// Gives `hubbed` what a look of the importer hands, a record that names the process `pid` for `session`, and
+/// then the tick of the ends that takes it in.
+fn looks(hubbed: &mut Hubbed, session: &str, pid: u32) {
+    hubbed.hub.looked(crate::daemon::quiet::Look {
+        harness: "claude-code".to_owned(),
+        grown: std::collections::BTreeSet::new(),
+        found: std::collections::BTreeSet::new(),
+        began: Timestamp::MIN,
+        ended: Timestamp::MIN,
+        whole: true,
+        records: hive_claude::sessions::Read {
+            records: vec![record_of(session, pid)],
+            ..hive_claude::sessions::Read::default()
+        },
+    });
+    drop(hubbed.hub.lose_gone());
+}
+
+/// A hook named a process for one session, the end of which nobody told, and a record of the harness says that
+/// the process runs the next one, whose hooks named none. Nobody says which of the two sent a request, so
+/// neither is named and both are listed.
+#[test]
+fn a_session_that_a_record_names_beside_the_one_of_a_hook_lets_neither_be_named() {
+    let (mut hubbed, hooked) = with_a_session(true, 41, Shown::Open, Box::<Tells>::default());
+    let token = hubbed.token.clone();
+    let host = format!("127.0.0.1:{PORT}");
+    let headers = [("Host", host.as_str()), ("Authorization", token.as_str())];
+    let start = session_start_from("next", "clear");
+    let started = hubbed.ask("POST", "/hooks/claude-code", &token, &[], start.as_bytes());
+    assert_eq!(started.status, 200);
+    let sender = |hubbed: &Hubbed| {
+        let asked = read(ROUTE, &headers);
+        hubbed.hub.sender(&asked, Whose::Session(hooked, 41))
+    };
+    assert_eq!(sender(&hubbed), Sender::Agent { session: hooked });
+    looks(&mut hubbed, "next", 41);
+    let harnesses = hubbed.hub.watched().harnesses();
+    let mut both: Vec<_> = harnesses.into_iter().map(|(session, _)| session).collect();
+    both.sort_unstable();
+    assert_eq!(both.len(), 2, "the record names the process for the next");
+    let nobody = Unsure::OfAProcess {
+        process: 41,
+        named_for: hooked,
+        runs: both,
+    };
+    assert_eq!(sender(&hubbed), Sender::Unknown(nobody));
+}
+
+/// A record of the harness is read a while after the harness went on in another session. So a session that a
+/// record alone names has no agent, neither before the harness goes on nor while the record is old, and one that
+/// a hook named keeps its agent whatever a later record says of it.
+#[test]
+fn a_session_that_a_record_alone_names_has_no_agent() {
+    let (mut hubbed, hooked) = with_a_session(true, 41, Shown::Open, Box::<Tells>::default());
+    let token = hubbed.token.clone();
+    let host = format!("127.0.0.1:{PORT}");
+    let headers = [("Host", host.as_str()), ("Authorization", token.as_str())];
+    let sender = |hubbed: &Hubbed, session, process| {
+        let asked = read(ROUTE, &headers);
+        hubbed.hub.sender(&asked, Whose::Session(session, process))
+    };
+    let agent = Sender::Agent { session: hooked };
+    looks(&mut hubbed, "asks", 41);
+    assert_eq!(sender(&hubbed, hooked, 41), agent, "a hook named it");
+    let starts = |hubbed: &mut Hubbed, name| {
+        let start = session_start_from(name, "clear");
+        let started = hubbed.ask("POST", "/hooks/claude-code", &token, &[], start.as_bytes());
+        assert_eq!(started.status, 200);
+    };
+    starts(&mut hubbed, "one");
+    looks(&mut hubbed, "one", 43);
+    let harnesses = hubbed.hub.watched().harnesses();
+    let mut under_43 = harnesses.into_iter().filter(
+        |(_, held)| matches!(held, crate::daemon::watch::Held::Under(process) if process.id == 43),
+    );
+    let (one, _) = under_43.next().expect("the record names its process");
+    let nobody = Sender::Unknown(Unsure::OfAProcess {
+        process: 43,
+        named_for: one,
+        runs: Vec::new(),
+    });
+    assert_eq!(sender(&hubbed, one, 43), nobody, "a record alone names it");
+    starts(&mut hubbed, "two");
+    assert_eq!(sender(&hubbed, one, 43), nobody, "the record is old");
+    looks(&mut hubbed, "two", 43);
+    assert_eq!(sender(&hubbed, one, 43), nobody, "the record says it");
+    // The first session goes on in another process, by a record alone: the hook named the one before.
+    looks(&mut hubbed, "asks", 45);
+    let nobody = Sender::Unknown(Unsure::OfAProcess {
+        process: 45,
+        named_for: hooked,
+        runs: Vec::new(),
+    });
+    assert_eq!(
+        sender(&hubbed, hooked, 45),
+        nobody,
+        "no hook named that one"
+    );
+}
+
+/// Processes of a test that all run the program of a harness and were made at the time that the test sets, so
+/// that another one runs under each id once it sets a later one.
+struct MadeAt(AtomicU64);
+
+impl Processes for MadeAt {
+    fn process(&self, id: u32) -> Seen {
+        let made = self.0.load(Ordering::SeqCst);
+        Seen::Runs(Process { id, made })
+    }
+
+    fn role(&self, _: Process) -> Role {
+        Role::Harness
+    }
+
+    fn shown(&self, _: Process) -> Shown {
+        Shown::Open
+    }
+}
+
+/// A session whose harness ended, and whose id the system gave to the harness of another session, leaves
+/// that one its name, also before a tick let go of the first.
+#[test]
+fn a_harness_that_ended_leaves_its_id_to_the_next_one() {
+    let (mut hubbed, _) = with_a_session(true, 41, Shown::Open, Box::<Tells>::default());
+    let processes = Arc::new(MadeAt(AtomicU64::new(1)));
+    let watches: Arc<MadeAt> = Arc::clone(&processes);
+    hubbed.hub.watch_with(watches);
+    let token = hubbed.token.clone();
+    let host = format!("127.0.0.1:{PORT}");
+    let mut known = Vec::new();
+    // The ids of sessions are in no order of time, so one pair alone would pass by chance.
+    for n in 1..=4 {
+        processes.0.store(n, Ordering::SeqCst);
+        let start = session_start(&format!("under-41-{n}"));
+        let named = [(HARNESS_PROCESS, "41")];
+        let started = hubbed.ask(
+            "POST",
+            "/hooks/claude-code",
+            &token,
+            &named,
+            start.as_bytes(),
+        );
+        assert_eq!(started.status, 200);
+        let mut named = (hubbed.hub.watched().harnesses().into_iter()).map(|(session, _)| session);
+        let session = (named.find(|one| !known.contains(one))).expect("the hook names it");
+        known.push(session);
+        let headers = [("Host", host.as_str()), ("Authorization", &*token)];
+        let asked = read(ROUTE, &headers);
+        let sent = hubbed.hub.sender(&asked, Whose::Session(session, 41));
+        assert_eq!(sent, Sender::Agent { session }, "{n}");
+    }
+}
+
+/// A request to a route that asks who sent it, a read or a command, comes after every hook that the spool holds,
+/// though no pass of the drain came: a program of a session whose start waits there is not taken for the
+/// person. Where the hub cannot have them all, the request is answered `503 busy` and the route is not
+/// called, while any other read is answered with what the hub holds.
+#[test]
+fn a_route_that_asks_comes_after_the_hooks_that_the_spool_holds() {
+    for (method, path) in [("GET", ROUTE), ("POST", COMMAND)] {
+        let home = TestHome::new("asks-spool").expect("a home of the test");
+        // A hook spooled before the start shows when the first pass ran, and no tick follows it. Its session
+        // ended, so it stands in nobody's way.
+        spooled_at(&home, &stamp_of(1), &session_start("early"));
+        spooled_at(&home, &stamp_of(2), &cleared("early"));
+        let called = Arc::new(AtomicUsize::new(0));
+        let tells = Tells {
+            called: Arc::clone(&called),
+            ..Tells::default()
+        };
+        let bounds = Bounds {
+            spool: NEVER,
+            ..Bounds::DAEMON
+        };
+        let daemon = Daemon::start_in(home, bounds, Box::new(tells), Replies::default());
+        let empty = || spool::waiting(daemon.home.folder()).is_ok_and(|hooks| hooks.is_empty());
+        assert!(comes(empty), "the first pass did not drain the spool");
+        let ask = || daemon.ask(method, path, "", "");
+        assert_eq!(ask(), (200, told(&Sender::Person)), "{method}: nobody runs");
+        spooled_at(&daemon.home, &stamp_of(3), &session_start("late"));
+        let (status, body) = ask();
+        assert_eq!(status, 200, "{method}: {body}");
+        assert!(body.contains("Unknown(Unheld("), "{method}: {body}");
+        assert!(
+            comes(empty),
+            "the file of a hook taken ahead of the request goes once it is settled"
+        );
+        assert_eq!(called.swap(0, Ordering::SeqCst), 2, "{method}");
+        let folder = daemon.home.folder().join("spool");
+        fs::remove_dir_all(&folder).expect("the spool goes");
+        fs::write(&folder, "a file and no folder").expect("a file");
+        let (status, body) = ask();
+        assert_eq!(status, 503, "{method}: {body}");
+        assert!(body.contains("did not take every hook"), "{method}: {body}");
+        assert_eq!(called.load(Ordering::SeqCst), 0, "{method}");
+        let (status, body) = daemon.ask("GET", "/v1/runs", "", "");
+        assert_eq!(status, 200, "a read that does not ask: {body}");
+        daemon.stops();
+    }
+}
+
+/// A session of which no hook named a harness, and that Hive launched, is known by the record of its keeper,
+/// for a route that asks as for a launch: the person is the person then. The record alone makes no agent,
+/// since it tells no session that the process runs now. So it is for a route that is the person's to read as
+/// well.
+#[test]
+fn the_record_of_a_keeper_is_read_for_a_route_that_asks() {
+    for the_persons in [false, true] {
+        the_record_of_a_keeper_is_read_for(Tells {
+            the_persons,
+            ..Tells::default()
+        });
+    }
+}
+
+fn the_record_of_a_keeper_is_read_for(tells: Tells) {
+    let mine = std::process::id();
+    let home = TestHome::new("asks-keeper").expect("a home of the test");
+    let (mut hubbed, session, _) =
+        crate::daemon::hub::inboxed::asked_in_a_home(None, home.folder());
+    (hubbed.hub).serving_in_place_of_the_server(Box::new(tells));
+    let host = format!("127.0.0.1:{PORT}");
+    let headers = [("Host", host.as_str()), ("Authorization", &*hubbed.token)];
+    let asked = read(ROUTE, &headers);
+    let sender = |whose| {
+        hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
+        hubbed.hub.sender(&asked, whose)
+    };
+    let Sender::Unknown(Unsure::Unheld(unheld, _)) = sender(Whose::NoSession) else {
+        panic!("a session that is not known stands in the way");
+    };
+    assert_eq!(unheld, [session]);
+    let start = crate::daemon::launched::keeper::start_of(mine);
+    let record = crate::daemon::watch::record_of(mine, Some(start.expect("it runs")));
+    crate::daemon::watch::write_record(home.folder(), session, &record);
+    assert_eq!(sender(Whose::NoSession), Sender::Person);
+    let nobody = Unsure::OfAProcess {
+        process: mine,
+        named_for: session,
+        runs: Vec::new(),
+    };
+    let sent = sender(Whose::Session(session, mine));
+    assert_eq!(sent, Sender::Unknown(nobody));
+}
+
+/// A hook that names a harness while the system is asked whose a request is makes what the system said old: it
+/// is asked again, against the harness as well. Where one comes at every question, the request is refused.
+#[test]
+fn what_the_system_said_before_a_hook_named_a_harness_makes_nobody_the_person() {
+    let daemon = of_harnesses(Box::<Tells>::default());
+    let headers = (daemon.head.lines())
+        .filter_map(|line| line.split_once(": "))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    let owned = Arc::new(Owned {
+        method: "POST".to_owned(),
+        path: COMMAND.to_owned(),
+        query: String::new(),
+        headers,
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime of the test");
+    let asked = AtomicUsize::new(0);
+    let judges = |hooks: usize| {
+        asked.store(0, Ordering::SeqCst);
+        runtime.block_on(judged(&daemon.hub, &owned, b"", |harnesses| {
+            let n = asked.fetch_add(1, Ordering::SeqCst);
+            // No lock of the hub is held here, so the hook is taken.
+            if n < hooks {
+                hooked(&daemon, &session_start(&format!("between-{hooks}-{n}")));
+            }
+            let mine = harnesses.last().map(|(session, _)| *session);
+            let id = std::process::id();
+            std::future::ready(mine.map_or(Whose::NoSession, |one| Whose::Session(one, id)))
+        }))
+    };
+    let sent = judges(1).expect("it is judged");
+    let session = watched(&daemon)[0];
+    assert_eq!(sent, Sender::Agent { session });
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    let refused = judges(ASKS_MOST).expect_err("a hook at each question");
+    assert_eq!(code(&refused), Some(ErrorCode::Busy));
+    assert_eq!(asked.load(Ordering::SeqCst), ASKS_MOST);
+    daemon.stops();
+}
+
+/// A route that is the person's to read and asks who sent the request as well is asked about with either
+/// credential. That of a page is refused by nobody, as on a route that does not ask, and names nobody where
+/// a process of a session holds it.
+#[test]
+fn a_route_of_the_person_that_asks_is_told_of_a_page() {
+    let tells = Tells {
+        the_persons: true,
+        ..Tells::default()
+    };
+    let (hubbed, session) = with_a_session(true, 41, Shown::Open, Box::new(tells));
+    let host = format!("127.0.0.1:{PORT}");
+    let of_a_session = Whose::Session(session, 41);
+    let page = Sender::Unknown(Unsure::PageOfASession(session, 41));
+    for (credential, whose, refused, sender) in [
+        (&hubbed.token, Whose::NoSession, false, Some(Sender::Person)),
+        (&hubbed.token, of_a_session, true, None),
+        (&hubbed.page, Whose::NoSession, false, Some(Sender::Person)),
+        (&hubbed.page, of_a_session, false, Some(page)),
+    ] {
+        let headers = [("Host", host.as_str()), ("Authorization", &**credential)];
+        let asked = read(ROUTE, &headers);
+        assert!(hubbed.hub.asks_whose(&asked, b"").is_some(), "{whose:?}");
+        let not = hubbed.hub.not_the_persons(&asked, whose);
+        assert_eq!(not.is_some(), refused, "{whose:?}");
+        if let Some(sender) = sender {
+            assert_eq!(hubbed.hub.sender(&asked, whose), sender, "{whose:?}");
+        }
+    }
+}
+
+/// A served resource of a test that answers with how many tasks it is given.
+struct Counts;
+
+impl Serve for Counts {
+    fn resources(&self) -> &'static [Resource] {
+        &[Resource::Findings]
+    }
+
+    fn answer(&self, _asking: Asking<'_>, serving: &Serving<'_>) -> Reply {
+        let tasks = serving.tasks.tasks(&Narrowed::default());
+        Reply::Whole(server::json(200, &tasks.len()))
+    }
+}
+
+/// A served resource is given the tasks as the hub holds them.
+#[test]
+fn a_served_resource_is_given_the_tasks() {
+    let daemon = Daemon::start_with(Bounds::DAEMON, Box::new(Counts), Replies::default());
+    let asks = || daemon.ask("GET", ROUTE, "", "");
+    assert_eq!(asks(), (200, "0".to_owned()));
+    let text = r#"{"id":"019af463-8f9b-7000-8203-040506070801","at":"2026-12-06T09:00:00.000Z","node":"019af463-8f9b-7000-8203-040506070900","source":"hive","run":"019af463-8f9b-7000-8203-040506070803","agent":null,"session":null,"turn":null,"actor":null,"kind":"task.created","version":1,"data":{"id":"019af463-8f9b-7000-8203-040506070802","title":"sha256:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a","description":null,"owner":null,"checklist":[],"ticket":null}}"#;
+    let grown = lock(&daemon.hub).grow(vec![text.to_owned()]);
+    assert!(grown.is_ok(), "the log takes the task");
+    assert_eq!(asks(), (200, "1".to_owned()));
+    daemon.stops();
+}
+
 /// A hub whose findings are the person's to read, with the setting steer as `steer`, where the hooks
 /// of a session name the process `process`, which shows its environment as `shown` says, and the
 /// session.
 fn of_a_session(steer: bool, process: u32, shown: Shown) -> (Hubbed, Replies, SessionId) {
+    let replies = Replies::default();
+    let stand = Stand {
+        replies: Arc::clone(&replies),
+        the_persons: true,
+    };
+    let (hubbed, session) = with_a_session(steer, process, shown, Box::new(stand));
+    (hubbed, replies, session)
+}
+
+/// Such a hub whose findings `serve` answers, and the session.
+fn with_a_session(
+    steer: bool,
+    process: u32,
+    shown: Shown,
+    serve: Box<dyn Serve>,
+) -> (Hubbed, SessionId) {
     let mut hubbed = hub_with(7, move |mut parts, token| {
         parts.door.steer = steer;
         Hub::with(
@@ -756,11 +1382,7 @@ fn of_a_session(steer: bool, process: u32, shown: Shown) -> (Hubbed, Replies, Se
             },
         )
     });
-    let replies = Replies::default();
-    hubbed.hub.serving_in_place_of_the_server(Box::new(Stand {
-        replies: Arc::clone(&replies),
-        the_persons: true,
-    }));
+    hubbed.hub.serving_in_place_of_the_server(serve);
     hubbed.hub.watch_with(Arc::new(Mine(shown)));
     let (token, named) = (hubbed.token.clone(), process.to_string());
     let named = [(HARNESS_PROCESS, named.as_str())];
@@ -774,7 +1396,7 @@ fn of_a_session(steer: bool, process: u32, shown: Shown) -> (Hubbed, Replies, Se
     );
     assert_eq!(started.status, 200);
     let (session, _) = hubbed.hub.watched().harnesses()[0];
-    (hubbed, replies, session)
+    (hubbed, session)
 }
 
 /// The request that reads `path` with `headers`.
@@ -870,6 +1492,126 @@ fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
     }
 }
 
+/// Who sent a request to a route that asks, with either credential and whatever the setting steer says:
+/// nobody is refused, the agent of a session is known by its process, and the person where no session
+/// can have sent it. While a live session is not known the person is not, and an agent still is. A page that
+/// a process of a session holds makes neither. Every other route is told nothing, and nobody asks the system
+/// about it.
+#[test]
+fn a_route_that_asks_is_told_the_person_from_an_agent_and_from_nobody() {
+    let host = format!("127.0.0.1:{PORT}");
+    for (steer, shown) in [
+        (false, Shown::Open),
+        (true, Shown::Open),
+        (false, Shown::Closed),
+    ] {
+        let (mut hubbed, session) = with_a_session(steer, 41, shown, Box::<Tells>::default());
+        let (token, page) = (hubbed.token.clone(), hubbed.page.clone());
+        let of_the_token = [("Host", host.as_str()), ("Authorization", token.as_str())];
+        let of_the_page = [("Host", host.as_str()), ("Authorization", page.as_str())];
+        let agent = Sender::Agent { session };
+        let person = Sender::Person;
+        let of_a_page = Sender::Unknown(Unsure::PageOfASession(session, 41));
+        let untold = Sender::Unknown(Unsure::Untold);
+        let may_be = if shown == Shown::Closed {
+            Sender::Unknown(Unsure::MayBeOfASession(session, 41))
+        } else {
+            Sender::Person
+        };
+        let why = Untold::Gone;
+        for known in [true, false] {
+            let mut in_the_way = None;
+            if !known {
+                // The hooks of these two name no process.
+                for name in ["not-known", "nor-this"] {
+                    let start = session_start(name);
+                    let started =
+                        hubbed.ask("POST", "/hooks/claude-code", &token, &[], start.as_bytes());
+                    assert_eq!(started.status, 200);
+                }
+                let asked = read(ROUTE, &of_the_token);
+                let sent = hubbed.hub.sender(&asked, Whose::NoSession);
+                let Sender::Unknown(Unsure::Unheld(sessions, learns)) = &sent else {
+                    panic!("a session that is not known stands in the way: {sent:?}");
+                };
+                assert_eq!(*learns, Learns::ByUse);
+                // The records of an importer that runs tell of a process on Windows alone.
+                hubbed.hub.importing("claude-code", true);
+                let soon = if cfg!(windows) {
+                    Learns::Soon
+                } else {
+                    Learns::ByUse
+                };
+                let still = Sender::Unknown(Unsure::Unheld(sessions.clone(), soon));
+                assert_eq!(hubbed.hub.sender(&asked, Whose::NoSession), still);
+                hubbed.hub.importing("claude-code", false);
+                assert!(
+                    sessions.len() == 2 && !sessions.contains(&session),
+                    "each of them is named: {sessions:?}"
+                );
+                in_the_way = Some(sent);
+            }
+            // While a session is not known, it is said before anything else.
+            let or = |sender: &Sender| in_the_way.clone().unwrap_or_else(|| sender.clone());
+            let silent = Whose::Unplaced(why, Around::Silent);
+            let unread = Whose::Unplaced(why, Around::Unread);
+            let rows = [
+                (
+                    Whose::Session(session, 41),
+                    agent.clone(),
+                    of_a_page.clone(),
+                ),
+                (Whose::NoSession, or(&person), or(&person)),
+                (Whose::Untold(why), untold.clone(), person.clone()),
+                (silent, or(&person), or(&person)),
+                (unread, or(&may_be), or(&may_be)),
+            ];
+            let hub = &hubbed.hub;
+            for (whose, by_the_token, by_a_page) in rows {
+                let case = format!("{whose:?}, known {known}, steer {steer}, {shown:?}");
+                let (token, page) = (&of_the_token, &of_the_page);
+                for (method, path, headers, expected) in [
+                    ("GET", ROUTE, token, &by_the_token),
+                    ("GET", ROUTE, page, &by_a_page),
+                    ("POST", COMMAND, token, &by_the_token),
+                    ("POST", COMMAND, page, &by_a_page),
+                ] {
+                    let asked = Asked {
+                        method,
+                        path,
+                        headers,
+                    };
+                    let harnesses = hub.asks_whose(&asked, b"").expect("it is asked about");
+                    assert_eq!(harnesses[0].0, session, "{case}");
+                    assert!(hub.not_the_persons(&asked, whose).is_none(), "{case}");
+                    assert_eq!(&hub.sender(&asked, whose), expected, "{case}");
+                }
+            }
+            for path in ["/v1/runs", "/v1/installation"] {
+                let asked = read(path, &of_the_token);
+                assert!(hub.asks_whose(&asked, b"").is_none(), "{path}");
+                assert_eq!(hub.sender(&asked, Whose::NoSession), UNASKED, "{path}");
+            }
+        }
+        let request = Request {
+            method: "GET",
+            path: ROUTE,
+            query: "",
+            headers: &of_the_token,
+            body: b"",
+        };
+        for sender in [&person, &agent, &untold] {
+            let answer = hubbed.hub.handle_of(&request, sender);
+            assert_eq!(answer.body, told(sender).into_bytes());
+        }
+        assert_eq!(
+            hubbed.hub.handle(&request).body,
+            told(&UNASKED).into_bytes(),
+            "nobody is the person unasked"
+        );
+    }
+}
+
 /// The requests that the socket asks about are those for what only the person does or reads, told by
 /// their route alone: the way to a page and what a resource names as the person's to read whatever the
 /// setting steer says, and an answer, a confirmation and the commands on a session where they do something.
@@ -928,6 +1670,8 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
     // daemon serves them yet, so each is `501 not_built`, that of a message refused while steer is off, and all
     // are done in nobody's name. The request that has a daemon serve them has their routes ask who sent each
     // (`Serve::asks_sender`), and says so here.
+    // None may before a session can no more be told as the person
+    // (`no_route_asks_who_sent_a_request_while_a_session_can_be_told_as_the_person`).
     let not_asked_about = [
         "account-order.set",
         "account-order.skip",
@@ -965,6 +1709,53 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
     for id in of_a_session {
         assert!(steered.contains(id), "{id} is the person's");
     }
+}
+
+/// No part of a started daemon has a route that asks who sent a request, with the setting steer off and on,
+/// while a process of a session can be told as the person. The parts are started as the daemon starts them, as
+/// some hand the hub what serves their commands. The changes that close the gaps of `Serve::asks_sender` take
+/// this test out.
+#[test]
+fn no_route_asks_who_sent_a_request_while_a_session_can_be_told_as_the_person() {
+    let home = TestHome::new("asks-nobody").expect("a home of the test");
+    let started = started(&home);
+    let (diagnostics, _said) = Diagnostics::new();
+    let stands: Stands = Arc::new(|| true);
+    let mut parts = started_parts(home.folder(), &stands, &diagnostics, 9, &started.hub, WAIT)
+        .expect("the parts start");
+    let host = format!("127.0.0.1:{}", started.port);
+    let bearer = format!("Bearer {}", started.token.as_str());
+    let headers = [("Host", host.as_str()), ("Authorization", bearer.as_str())];
+    for steer in [false, true] {
+        let mut passed = 0;
+        let mut hub = lock(&started.hub);
+        if steer {
+            hub.steered();
+        }
+        for route in ROUTES {
+            let path = route.example_path();
+            let asked = Asked {
+                method: route.method.name(),
+                path: &path,
+                headers: &headers,
+            };
+            let Ok(reached) = admit(hub.door(), &asked) else {
+                continue;
+            };
+            passed += 1;
+            assert!(
+                !hub.asks_sender(&reached.reach()),
+                "{} asks who sent a request. No route may before a process of a session is never told as the person: where the system names no process for the connection of a page that it holds, and where a harness that no hook named started it (`Serve::asks_sender`)",
+                route.id
+            );
+        }
+        assert!(passed > ROUTES.len() / 2, "the door lets {passed} through");
+    }
+    for part in parts.iter_mut().rev() {
+        part.stop();
+    }
+    drop(parts);
+    closed(started.running).expect("the store closes");
 }
 
 /// The program of the tests of `holder.rs` that connects to the port `port` of the loopback address,

@@ -35,7 +35,7 @@ use super::super::asked::{Launched, WITHIN};
 use super::super::testing::{Hubbed, PORT, ReadsFail, hub_over};
 use super::super::{
     Hub, Kept, Parts, PriceTable, PriceTableFields, Ready, Request, Served, SessionId, Since,
-    Viewed, Writes, first_world, read_own,
+    UNASKED, Viewed, Writes, first_world, read_own,
 };
 use super::*;
 use crate::cli::hook::HARNESS_VERSION;
@@ -402,7 +402,8 @@ impl Played {
             Some(note) => hub.serve_spooled(&request, &note, None, laid.as_ref()),
             None => {
                 let before = (laid.as_ref(), asks);
-                let served = hub.serve_laid(&request, since, None, before, Ready::default());
+                let ready = (Ready::default(), &UNASKED);
+                let served = hub.serve_laid(&request, since, None, before, ready);
                 served.unwrap_or_else(|_| panic!("a hook wants no rows"))
             }
         };

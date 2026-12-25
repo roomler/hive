@@ -2220,31 +2220,56 @@ fn a_pause_of_the_system_takes_no_session_for_one_that_ended_with_it() {
 
 /// A session that Hive launched is told by the record of its keeper where the log takes it for one that
 /// ended with the system, as after a pause that the daemon was not told of: what comes from there is
-/// refused as the session's.
+/// refused as the session's. So it is for a route that asks who sent a request.
 #[test]
 fn a_launched_session_that_counts_as_ended_with_the_system_is_told_by_its_keeper() {
     use hive_api::contract::door::Asked;
+    use hive_api::contract::resource::Resource;
+    use hive_api::server::Asking;
 
-    let (mut hubbed, clock) = hubbed(true, None);
-    let home = Home::new("launch-by-a-keeper").expect("a home of the test");
-    hubbed.hub.home = Some(home.folder().to_path_buf());
-    asks_by(&mut hubbed, None);
-    clock.set(at(600_000));
-    hubbed.hub.watch_with(StartedAgo::of(Some(10)));
-    let session = of_kind(&hubbed, "session.started")[0]["session"].clone();
-    let session = serde_json::from_value(session).expect("the session");
-    let record = crate::daemon::watch::record_of(41, Some(1));
-    crate::daemon::watch::write_record(home.folder(), session, &record);
-    let host = format!("127.0.0.1:{PORT}");
-    let headers = [("Host", host.as_str()), ("Authorization", &hubbed.token)];
-    let asked = Asked {
-        method: "POST",
-        path: "/v1/sessions",
-        headers: &headers,
-    };
-    let harnesses = hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
-    let named: Vec<_> = harnesses.iter().map(|(session, _)| *session).collect();
-    assert_eq!(named, [session], "the climb looks for its process");
+    use crate::daemon::parts::Serve;
+    use crate::daemon::served::{Reply, Serving};
+
+    /// Answers the routes of the findings by who sent the request.
+    struct Asks;
+
+    impl Serve for Asks {
+        fn resources(&self) -> &'static [Resource] {
+            &[Resource::Findings]
+        }
+
+        fn answer(&self, _: Asking<'_>, _: &Serving<'_>) -> Reply {
+            unreachable!("the test sends no request")
+        }
+
+        fn asks_sender(&self, _: &str) -> bool {
+            true
+        }
+    }
+
+    for (method, path) in [("POST", "/v1/sessions"), ("GET", "/v1/findings")] {
+        let (mut hubbed, clock) = hubbed(true, None);
+        let home = Home::new("launch-by-a-keeper").expect("a home of the test");
+        hubbed.hub.home = Some(home.folder().to_path_buf());
+        asks_by(&mut hubbed, None);
+        clock.set(at(600_000));
+        hubbed.hub.watch_with(StartedAgo::of(Some(10)));
+        let session = of_kind(&hubbed, "session.started")[0]["session"].clone();
+        let session = serde_json::from_value(session).expect("the session");
+        let record = crate::daemon::watch::record_of(41, Some(1));
+        crate::daemon::watch::write_record(home.folder(), session, &record);
+        let host = format!("127.0.0.1:{PORT}");
+        let headers = [("Host", host.as_str()), ("Authorization", &hubbed.token)];
+        let asked = Asked {
+            method,
+            path,
+            headers: &headers,
+        };
+        (hubbed.hub).serving_in_place_of_the_server(Box::new(Asks));
+        let harnesses = hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
+        let named: Vec<_> = harnesses.iter().map(|(session, _)| *session).collect();
+        assert_eq!(named, [session], "{path}: the climb looks for its process");
+    }
 }
 
 /// After a start of the daemon a session that the file of the home holds under a process that runs

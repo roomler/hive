@@ -1627,6 +1627,8 @@ fn a_file_that_names_another_process_for_a_session_is_its_only_word() {
     };
     assert_eq!(whose(&watched), Whose::NoSession);
     assert!(!watched.knows(session));
+    let nobody = Vec::<SessionId>::new();
+    assert_eq!(watched.run_by(another.id()), nobody, "a file names nobody");
     let own = record(harness.id(), made(&harness), "one", minute(-1));
     watched.watch_record(session, &own, minute(-1));
     assert!(watched.holds(session));
@@ -1643,6 +1645,8 @@ fn a_file_that_names_another_process_for_a_session_is_its_only_word() {
     assert_eq!(whose(&watched), Whose::Session(session, harness.id()));
     assert!(!watched.by_the_file_alone(session));
     assert_eq!(watched.harnesses().len(), 2, "both count while they run");
+    assert_eq!(watched.run_by(harness.id()), [session]);
+    assert_eq!(watched.run_by(another.id()), nobody);
 }
 
 /// A hook that names a process of which the system has not told since the start shows that the

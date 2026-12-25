@@ -278,7 +278,9 @@ use super::inbox::called::{Called, CalledIn};
 use super::inbox::confirmed::{self, Confirming, Declares};
 use super::inbox::held::Holds;
 use super::inbox::refused::{self, Settled};
-use super::inbox::sender::{self, Commanded, Learns, NotThePersons, Persons};
+use super::inbox::sender::{
+    self, Commanded, Learns, NotThePersons, Persons, Sender, Sessions, UNASKED,
+};
 use super::inbox::serve::Shown;
 use super::inbox::{self as items, Unwritten};
 use super::keep::{Busy, Keeper};
@@ -1155,12 +1157,14 @@ enum Origin<'a> {
     /// Its sender posted it, in a request that came then, and may wait for an answer of the rules. Beside it
     /// stand its input as the sanitizer read it and the files of its place, where either was read before the
     /// hub was asked ([`Hub::reads_ahead`]), and how often the list was asked of it before, where whoever
-    /// waits for its answer hands it in again.
+    /// waits for its answer hands it in again. The socket says who its sender is where the route of the
+    /// request asks (`inbox/sender.rs`).
     Posted(
         Since,
         Option<&'a AsRead>,
         Option<&'a Arc<Laid>>,
         Option<AskedBefore>,
+        &'a Sender,
     ),
     /// The drain handed it from the spool, with what its frame says of it, and with its input and the files of
     /// its place as they stand beside a hook that was posted.
@@ -1178,7 +1182,7 @@ impl<'a> Origin<'a> {
     /// The files of its place, where they were read before the hub was asked.
     fn laid(self) -> Option<&'a Arc<Laid>> {
         match self {
-            Self::Posted(_, _, laid, _) | Self::Spooled(_, _, laid) => laid,
+            Self::Posted(_, _, laid, ..) | Self::Spooled(_, _, laid) => laid,
         }
     }
 }
@@ -2565,10 +2569,15 @@ where
     /// does (`fold/ready.rs`). Of a stream it gives the frames up to its first wait. Nobody else may call
     /// the hub meanwhile, as the job may wait for one who does (`hub/turn.rs`).
     pub fn handle(&mut self, request: &Request<'_>) -> Answer {
+        self.handle_of(request, &UNASKED)
+    }
+
+    /// Answers one request as [`Hub::handle`] does, sent by `sender`.
+    pub fn handle_of(&mut self, request: &Request<'_>, sender: &Sender) -> Answer {
         let since = self.since_now();
         let mut ready = Ready::default();
         let served = loop {
-            match self.serve_ready(request, since, None, ready) {
+            match self.serve_ready(request, since, None, (ready, sender)) {
                 Ok(served) => break served,
                 Err(wanted) => ready = wanted.read(),
             }
@@ -3367,20 +3376,23 @@ where
         since: Since,
         reading: Option<&AsRead>,
     ) -> Served {
-        self.serve_from(request, Origin::Posted(since, reading, None, None), None)
+        let origin = Origin::Posted(since, reading, None, None, &UNASKED);
+        self.serve_from(request, origin, None)
     }
 
     /// Serves `request` as [`Hub::serve_since`] does, with the rows of the folded groups that were read
     /// before the call (`fold/ready.rs`), or gives what is to be read before the next where the
-    /// answer to a request that only reads asked for others. The first call has read none.
+    /// answer to a request that only reads asked for others. The first call has read none. `sender` is
+    /// what [`Hub::sender`] said of it.
     pub fn serve_ready(
         &mut self,
         request: &Request<'_>,
         since: Since,
         reading: Option<&AsRead>,
-        ready: Ready,
+        (ready, sender): (Ready, &Sender),
     ) -> Result<Served, Box<Wanted>> {
-        self.serve_looking(request, Origin::Posted(since, reading, None, None), ready)
+        let origin = Origin::Posted(since, reading, None, None, sender);
+        self.serve_looking(request, origin, ready)
     }
 
     /// [`Hub::serve_ready`], with what was read of the disk for the hook in `request`
@@ -3393,9 +3405,9 @@ where
         since: Since,
         reading: Option<&AsRead>,
         (laid, asks): (Option<&Arc<Laid>>, AskedBefore),
-        ready: Ready,
+        (ready, sender): (Ready, &Sender),
     ) -> Result<Served, Box<Wanted>> {
-        let origin = Origin::Posted(since, reading, laid, Some(asks));
+        let origin = Origin::Posted(since, reading, laid, Some(asks), sender);
         self.serve_looking(request, origin, ready)
     }
 
@@ -3665,6 +3677,11 @@ where
                 &Serving {
                     state: &state,
                     actor,
+                    sender: match origin {
+                        Origin::Posted(.., sender) => sender,
+                        Origin::Spooled(..) => &UNASKED,
+                    },
+                    tasks: projected.tasks,
                     inbox: Shown {
                         inbox: one_of(&followers),
                         facts: StoreFacts {
@@ -4310,7 +4327,7 @@ where
     #[cfg(test)]
     pub(crate) fn serving_in_place_of_the_server(&mut self, serve: Box<dyn Serve>) {
         self.handed.extend_from_slice(serve.resources());
-        self.serves.push(serve);
+        self.serves.insert(0, serve);
     }
 
     /// What looks at the file of the commands that act and drops the old ones from it (`once.rs`), for the
@@ -4343,14 +4360,18 @@ where
     /// the request is for what only the person does or reads and does not carry the credential of a
     /// page, or is asked about with that credential too (`Persons::asked_of_a_page`), or `None` for any
     /// other request (`inbox/sender.rs`), and for one that hands in a code that does not wait to be
-    /// used, which its route refuses. The socket asks the system outside the lock of the hub, and hands
-    /// what it said to [`Hub::not_the_persons`].
+    /// used, which its route refuses. A request to a route that asks who sent it is asked about with
+    /// either credential ([`Hub::asks_sender`]). The socket asks the system outside the lock of the hub,
+    /// and hands what it said to [`Hub::not_the_persons`] and to [`Hub::sender`].
     pub fn asks_whose(&self, asked: &Asked<'_>, body: &[u8]) -> Option<Vec<(SessionId, Held)>> {
-        let persons = self.persons(&admit(&self.door, asked).ok()?.reach())?;
-        if !persons.asked_of_a_page() {
+        let passed = admit(&self.door, asked).ok()?;
+        let reached = passed.reach();
+        let persons = self.persons(&reached);
+        let asks_sender = self.asks_sender(&reached);
+        if !asks_sender && !persons?.asked_of_a_page() {
             self.token_of_api_json(asked.headers).ok()?;
         }
-        if persons == Persons::Page {
+        if persons == Some(Persons::Page) {
             // Read as its route reads it, so no body is a code there and none here.
             let given: OpenRequest = read_body(body).ok()?;
             // It is used on a copy, so the code still waits for the request that may use it.
@@ -4359,11 +4380,12 @@ where
         }
         // The record of a keeper may name the process of any session that Hive launched, so for a
         // command that starts one they are asked of every live session, also of one that counts as
-        // ended with the system: what comes from there is then found by the climb all the same.
-        let about = if persons.starts_a_session() {
+        // ended with the system: what comes from there is then found by the climb all the same. A
+        // sender is judged as that of a launch.
+        let about = if asks_sender || persons.is_some_and(Persons::starts_a_session) {
             self.live()
         } else {
-            self.about(persons)
+            self.about(persons?)
         };
         let mut watch = lock(&self.watch);
         // One look at the records of the keepers tells of every session that Hive launched.
@@ -4380,10 +4402,14 @@ where
     /// does not hold as well.
     pub fn not_the_persons(&self, asked: &Asked<'_>, whose: Whose) -> Option<Answer> {
         let persons = self.persons(&admit(&self.door, asked).ok()?.reach())?;
+        let by_a_page = self.token_of_api_json(asked.headers).is_err();
+        if by_a_page && !persons.asked_of_a_page() {
+            // It is the person's by its credential, and was asked about for its sender alone.
+            return None;
+        }
         let unheld = self.unheld(persons);
         let closed = lock(&self.watch).closed();
         let first = unheld.first().copied();
-        let by_a_page = persons.asked_of_a_page() && self.token_of_api_json(asked.headers).is_err();
         let not = if by_a_page {
             sender::not_the_persons_by_a_page(whose, persons, first, closed)
         } else {
@@ -4436,6 +4462,51 @@ where
             watch.knows(about) || (persons.starts_a_session() && watch.runs_by_the_file(about))
         };
         about.into_iter().filter(|about| !held(*about)).collect()
+    }
+
+    /// Who sent a request that passed the door to a route that asks it ([`Hub::asks_sender`]), given
+    /// `whose` the system said that its connection is. Unknown for any other request.
+    pub fn sender(&self, asked: &Asked<'_>, whose: Whose) -> Sender {
+        let asks = admit(&self.door, asked).is_ok_and(|passed| self.asks_sender(&passed.reach()));
+        if !asks {
+            return UNASKED.clone();
+        }
+        let unheld = self.unheld(Persons::Command(Commanded::Launch));
+        let closed = lock(&self.watch).closed();
+        let known = Sessions {
+            runs: match whose {
+                Whose::Session(_, process) => self.live_in(process),
+                _ => Vec::new(),
+            },
+            unheld,
+            learns: self.learns(),
+            closed,
+        };
+        sender::sender_of(whose, self.token_of_api_json(asked.headers).is_err(), known)
+    }
+
+    /// The live sessions that the process `process` of a harness runs now ([`Watched::run_by`]). One whose
+    /// start the tree does not hold yet, or that no hook named ([`Watched::hooked`]), is none that could be
+    /// named: where it is the only one there is none, and beside another it leaves both, so that the other is not
+    /// named in its place.
+    fn live_in(&self, process: u32) -> Vec<SessionId> {
+        let (run_by, known): (Vec<_>, Vec<_>) = {
+            let watch = lock(&self.watch);
+            let run_by = watch.run_by(process);
+            let known =
+                (run_by.iter().copied()).filter(|one| watch.told_of(*one) && watch.hooked(*one));
+            let known = known.collect();
+            (run_by, known)
+        };
+        let followers = self.projections();
+        let tree = tree_of(&followers);
+        let runs: Vec<_> = (run_by.into_iter())
+            .filter(|session| end_of(tree, *session).is_none())
+            .collect();
+        match *runs.as_slice() {
+            [one] if done(tree, one) || !known.contains(&one) => Vec::new(),
+            _ => runs,
+        }
     }
 
     /// The live sessions that `persons` is about: the one that asked the item, where the view holds
@@ -4494,11 +4565,11 @@ where
             .collect()
     }
 
-    /// Whether `reached` is a command that starts a session, which comes after every hook that the spool
-    /// holds (`listen.rs`, The serving): the question whose it is looks at the live sessions, and one whose
-    /// start waits there is none of them.
+    /// Whether `reached` is a command that starts a session, or a route that asks who sent it, which come
+    /// after every hook that the spool holds (`listen.rs`, The serving): the question whose it is looks at
+    /// the live sessions, and one whose start waits there is none of them.
     pub fn comes_after_the_spool(&self, reached: &Reached<'_>) -> bool {
-        self.persons(reached).is_some_and(Persons::starts_a_session)
+        self.asks_sender(reached) || (self.persons(reached)).is_some_and(Persons::starts_a_session)
     }
 
     /// Whether the socket asks the system whose a request is that the door passed and that reached
@@ -4507,6 +4578,16 @@ where
     /// and no other.
     pub fn for_the_person(&self, reached: &Reached<'_>) -> bool {
         self.persons(reached).is_some()
+    }
+
+    /// Whether `reached` is a route whose answer depends on who sent the request, by the word of the
+    /// `Serve` that answers it (`parts.rs`, `Serve::asks_sender`). The socket asks the system about it
+    /// as about what only the person does.
+    pub fn asks_sender(&self, reached: &Reached<'_>) -> bool {
+        matches!(reached, Reached::Credential { .. })
+            && self
+                .served_by(reached)
+                .is_some_and(|(serve, route)| serve.asks_sender(route.id))
     }
 
     /// What of that which only the person does or reads `reached` is, or `None` for any other route.
@@ -4860,7 +4941,7 @@ where
         let watch = Arc::clone(&self.watch);
         let (framed, since, before) = match origin {
             Origin::Spooled(note, ..) => (Some(ruled::stated_in(note)), None, None),
-            Origin::Posted(since, _, _, before) => (None, Some(since), before),
+            Origin::Posted(since, _, _, before, _) => (None, Some(since), before),
         };
         let laid = origin.laid().cloned();
         let is_live = matches!(origin, Origin::Posted(..));

@@ -147,10 +147,12 @@ use hive_store::contract::{
     Blobs, Position, Projection, Reader, Store, StoreError, Writer, catch_up,
 };
 use hive_store::ingest::door::Open;
+use hive_store::projections::tasks::Tasks;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
 use super::hub::{Hub, NotWritten, with_the_log_followed, with_the_turn};
+use super::inbox::sender::Sender;
 use super::inbox::serve::Shown;
 use super::live::OwnReader;
 use super::parts::Serve;
@@ -168,6 +170,24 @@ pub struct Serving<'a> {
     pub state: &'a State<'a>,
     /// The actor of the credential of the request: the actor of a command, which no body names.
     pub actor: Option<&'a Actor>,
+    /// Who sent the request, where its route asks (`parts::Serve::asks_sender`). An agent reads the
+    /// credential of the person, so on such a route this says whose the request is, and not `actor`.
+    ///
+    /// What it does not say:
+    ///
+    /// - A worker inside a session runs in the process of the session, so its request is that of the
+    ///   session's own agent, and a verifier that runs there cannot be told from the one who did the work.
+    /// - What the person types in a session after `!`, or in a terminal that a session opened, is told as that
+    ///   agent's, and what a program sends that the session before `/clear` left running as that of the next.
+    /// - The tree held the session when the sender was judged. That of `state` is a later one, so a part takes
+    ///   an agent that it does not find there for unknown.
+    /// - Between the question and the write the session may end, or its agent be joined to another. Nothing
+    ///   asks again: a command to which that matters looks the session up in its job, by the tree of the
+    ///   writer.
+    pub sender: &'a Sender,
+    /// The tasks, as the projections of the hub hold them, to read alone: a command on one is judged in
+    /// its job, against what the writer holds.
+    pub tasks: &'a Tasks,
     /// What the routes of the inbox read beside that state (`inbox/serve.rs`).
     pub inbox: Shown<'a>,
 }
