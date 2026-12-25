@@ -64,7 +64,15 @@
 //! one: every process is started with an environment, and one that is empty is that of a process
 //! whose program the system still puts in place, or one that the system does not give. A process that
 //! ended since it was named, whose id the system gave to another, is not asked for it: each answer
-//! counts only where the process still runs after it, made at its time.
+//! counts only where the process still runs after it, made at its time. Where it does not, the answer
+//! is that it ended ([`Variable::Ended`]) and not that its environment does not read, as that of a
+//! process with more rights.
+//!
+//! On Windows a program may go by more than the environment that Windows holds of it. The runtime of Git
+//! Bash, of Cygwin and of MSYS2 hands the variables of a program to the next by itself where both are
+//! its own, and leaves to Windows a few names alone, as `PATH` and `WINDIR`. So what lacks a variable that
+//! every program is given by the way in which Windows starts it (`USERPROFILE`) says nothing of any
+//! other ([`Variable::Bare`]): the program may hold the one that is asked for.
 //!
 //! A process with more rights than the daemon runs as the person all the same, as a terminal that
 //! the person opened as an administrator, and the daemon has the least rights always. The system
@@ -344,16 +352,28 @@ pub enum Variable {
     Set(String),
     /// It is not set.
     Unset,
-    /// The environment does not read: the process runs no more, the system refuses it, or the
-    /// question failed.
+    /// It is not set in what Windows holds, which is not all that the program goes by, as of a program of
+    /// Git Bash's own (the module doc, Its program and its environment).
+    Bare,
+    /// The process runs no more.
+    Ended,
+    /// The environment does not read, and the system does not say that the process ended: it refuses
+    /// it, or the question failed.
     Unread,
 }
 
 /// What the environment of `process` says of the variable `name`.
 pub fn variable(process: Process, name: &str) -> Variable {
-    match system::environment(process.id, |block| system::value_in(block, name)) {
-        Ok(value) if runs(process) => value.map_or(Variable::Unset, Variable::Set),
-        _ => Variable::Unread,
+    let read = system::environment(process.id, |block| {
+        (system::value_in(block, name), system::is_whole(block))
+    });
+    match (read, seen(process.id)) {
+        (Ok((Some(value), _)), Seen::Runs(now)) if now == process => Variable::Set(value),
+        (Ok((None, true)), Seen::Runs(now)) if now == process => Variable::Unset,
+        (Ok((None, false)), Seen::Runs(now)) if now == process => Variable::Bare,
+        (Err(_), Seen::Runs(now)) if now == process => Variable::Unread,
+        (_, Seen::Runs(_) | Seen::Gone) => Variable::Ended,
+        (_, Seen::Refused | Seen::Unanswered) => Variable::Unread,
     }
 }
 
@@ -483,6 +503,21 @@ fn in_words(block: &[u16], name: &str) -> Option<String> {
         })
 }
 
+/// Whether a block of an environment of Windows is all that its program goes by: it holds the folder of
+/// the user, as that of every program does that Windows starts in the ordinary way (the module doc, Its
+/// program and its environment).
+#[cfg(any(windows, test))]
+fn whole_in_words(block: &[u16]) -> bool {
+    in_words(block, "USERPROFILE").is_some()
+}
+
+/// Whether a block of an environment of Linux or macOS is all that its program goes by: each is, since
+/// every program starts with what the one that started it gave to the system.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn whole_in_bytes(_block: &[u8]) -> bool {
+    true
+}
+
 /// Overwrites `block`, which held an environment.
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 fn wipe<T: Default + Copy>(block: &mut [T]) {
@@ -526,7 +561,8 @@ mod system {
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, QueryFullProcessImageNameW,
     };
 
-    pub(super) use super::in_words as value_in;
+    use super::{ENVIRONMENT_MOST, Made, NotRead, Program, wipe};
+    pub(super) use super::{in_words as value_in, whole_in_words as is_whole};
 
     /// The milliseconds that Windows counts since it started, those of its sleep with them.
     #[allow(
@@ -537,7 +573,6 @@ mod system {
         // SAFETY: the call takes nothing and gives a number.
         Some(Duration::from_millis(unsafe { GetTickCount64() }))
     }
-    use super::{ENVIRONMENT_MOST, Made, NotRead, Program, wipe};
 
     /// The most words of a path that Windows gives.
     const PATH_MOST: usize = 32_768;
@@ -718,6 +753,10 @@ mod system {
         if read == 0 {
             return Made::Unanswered;
         }
+        // A program may end with the code of one that runs. Of one that runs Windows gives no time of an end.
+        if ended.dwHighDateTime != 0 || ended.dwLowDateTime != 0 {
+            return Made::Gone;
+        }
         Made::At((u64::from(made.dwHighDateTime) << 32) | u64::from(made.dwLowDateTime))
     }
 
@@ -747,8 +786,8 @@ mod system {
 mod system {
     use std::time::Duration;
 
-    pub(super) use super::in_bytes as value_in;
     use super::{ENVIRONMENT_MOST, Made, NotRead, Program, refused_or_failed, to_the_end, wipe};
+    pub(super) use super::{in_bytes as value_in, whole_in_bytes as is_whole};
 
     /// The program that the process `id` runs: the second field of its line in `/proc`, which stands
     /// in brackets, and the link to its file, which another user does not read.
@@ -857,8 +896,8 @@ mod system {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    pub(super) use super::in_bytes as value_in;
     use super::{Made, NotRead, Program, refused_or_failed, started_with, wipe};
+    pub(super) use super::{in_bytes as value_in, whole_in_bytes as is_whole};
 
     /// The program that the process `id` runs: by the path that started it, and its file, which the
     /// system does not name once the file is gone.
@@ -1034,6 +1073,11 @@ mod system {
     }
 
     /// Nothing.
+    pub(super) fn is_whole(_block: &[u8]) -> bool {
+        false
+    }
+
+    /// Nothing.
     pub(super) fn unix_millis(_made: u64) -> Option<i64> {
         None
     }
@@ -1166,6 +1210,25 @@ mod tests {
         assert_eq!(in_words(&block, "PI"), None);
     }
 
+    /// What every program is given that Windows starts in the ordinary way tells a whole environment from the
+    /// part that the runtime of Git Bash leaves to Windows.
+    #[test]
+    fn an_environment_of_windows_without_the_folder_of_the_user_is_no_whole_one() {
+        let whole = |names: &[&str]| {
+            let mut block: Vec<u16> = Vec::new();
+            for name in names {
+                block.extend(format!("{name}=x\0").encode_utf16());
+            }
+            block.push(0);
+            whole_in_words(&block)
+        };
+        assert!(whole(&["PATH", "UserProfile", "WINDIR"]));
+        let left = ["MSYSTEM", "PATH", "SYSTEMDRIVE", "SYSTEMROOT", "WINDIR"];
+        assert!(!whole(&left));
+        assert!(!whole(&["USERPROFILES", "MYUSERPROFILE"]));
+        assert!(!whole(&[]));
+    }
+
     /// A harness that replaces its program while it runs still goes by the name that started it: on
     /// Windows the file of the old program gets another name, and elsewhere it may go.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -1212,13 +1275,34 @@ mod tests {
             ..process
         };
         assert_eq!(program(later), None, "another process of the id");
-        assert_eq!(variable(later, "HIVE_TEST_PROCESS"), Variable::Unread);
+        assert_eq!(variable(later, "HIVE_TEST_PROCESS"), Variable::Ended);
         assert_eq!(shown(later), Shown::Unsaid);
         drop(child.stdin.take());
         child.wait().expect("the child ends");
         assert_eq!(program(process), None, "it ended");
-        assert_eq!(variable(process, "HIVE_TEST_PROCESS"), Variable::Unread);
+        assert_eq!(variable(process, "HIVE_TEST_PROCESS"), Variable::Ended);
         assert_eq!(shown(process), Shown::Unsaid, "gone, and not refused");
+    }
+
+    /// A program that Windows was given a few variables for, as the runtime of Git Bash leaves them to it, says
+    /// nothing of any other, and one that is set there counts all the same.
+    #[cfg(windows)]
+    #[test]
+    fn a_process_that_shows_a_part_of_its_environment_says_nothing_of_the_rest() {
+        let left = ["PATH", "SYSTEMDRIVE", "SYSTEMROOT", "WINDIR"];
+        let left = left.map(|name| (name, std::env::var_os(name).unwrap_or_default()));
+        let own = std::env::current_exe().expect("this program");
+        let mut command = std::process::Command::new(own);
+        command.env_clear().envs(left).env("MSYSTEM", "MINGW64");
+        let mut child = waiting(&mut command);
+        let process = process(child.id()).expect("the child runs");
+        assert_eq!(variable(process, "HIVE_TEST_PROCESS"), Variable::Bare);
+        let set = Variable::Set("MINGW64".to_owned());
+        assert_eq!(variable(process, "MSYSTEM"), set);
+        assert_eq!(shown(process), Shown::Open);
+        drop(child.stdin.take());
+        child.wait().expect("the child ends");
+        assert_eq!(variable(process, "HIVE_TEST_PROCESS"), Variable::Ended);
     }
 
     /// The program of this test as a child that waits for the end of its input, with `given` in its
@@ -1237,9 +1321,14 @@ mod tests {
         program: &std::path::Path,
         given: impl IntoIterator<Item = (&'static str, String)>,
     ) -> std::process::Child {
-        let mut child = std::process::Command::new(program)
+        waiting(std::process::Command::new(program).envs(given))
+    }
+
+    /// The program of this test as `command` starts it, as [`child_of`] says.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn waiting(command: &mut std::process::Command) -> std::process::Child {
+        let mut child = command
             .args(["daemon::sources::tests::waits", "--exact", "--ignored"])
-            .envs(given)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -1499,6 +1588,29 @@ mod tests {
             decreasing.len(),
             decreasing.iter().take(5).collect::<Vec<_>>()
         );
+    }
+
+    /// A program may end with the code that Windows gives for one that still runs. It is gone all the same
+    /// while a handle keeps it, as that of this test does, and what it was given is not unread.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_ends_with_the_code_of_one_that_runs_is_gone() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/d", "/c", "sort > nul & exit 259"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("the command line of Windows starts");
+        let id = child.id();
+        let running = process(id).expect("the child runs");
+        drop(child.stdin.take());
+        let ended = child.wait().expect("the child ends");
+        let runs = windows_sys::Win32::Foundation::STILL_ACTIVE;
+        assert_eq!(ended.code(), Some(runs));
+        assert_eq!(seen(id), Seen::Gone);
+        assert_eq!(process(id), None);
+        assert_eq!(variable(running, "PATH"), Variable::Ended);
     }
 
     /// An id that names no process is gone, as the system says it, and not a question that failed:

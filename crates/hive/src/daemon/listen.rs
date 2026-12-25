@@ -4375,7 +4375,7 @@ where
         let against = harnesses.clone();
         let whose = match accepted.clone() {
             Some(accepted) => {
-                asked_of_the_system(move || holder::whose(&accepted, harnesses)).await
+                asked_till_told(move || holder::whose(&accepted, harnesses.clone())).await
             }
             None => holder::Whose::Untold(holder::Untold::Unanswered),
         };
@@ -4405,6 +4405,26 @@ where
 /// How often the system is asked whose one request is, where a hook names another harness each time
 /// between the question and the judgement. After that the request is refused as one of a busy daemon.
 const ASKS_MOST: usize = 4;
+
+/// What `asks` says of whose a connection is, asked a second time at once where the first answer named nobody
+/// and another may do so (`Whose::asks_again`), so that a question that failed once refuses nobody. A program
+/// that ended sent the request all the same where its connection is gone by the second.
+async fn asked_till_told(
+    asks: impl Fn() -> holder::Whose + Send + Sync + 'static,
+) -> holder::Whose {
+    use holder::{Untold, Whose};
+
+    let asks = Arc::new(asks);
+    let first = Arc::clone(&asks);
+    let told = asked_of_the_system(move || first()).await;
+    if !told.asks_again() {
+        return told;
+    }
+    match (told, asked_of_the_system(move || asks()).await) {
+        (Whose::Untold(Untold::Ended), Whose::Untold(Untold::Gone)) => told,
+        (_, again) => again,
+    }
+}
 
 /// What `asks` says of whose a connection is, asked off the workers of the runtime: unanswered where
 /// it panicked, so that a question that failed lets nobody through as the person.
@@ -5040,6 +5060,9 @@ struct Slot {
     /// looks at under this lock, and which the drop of the connection takes away under it before
     /// it closes the socket (the module doc, The serving).
     socket: Mutex<Option<Raw>>,
+    /// How often whose it is was asked of the system, each time with one look at the daemon's own end.
+    #[cfg(test)]
+    looks: AtomicU64,
 }
 
 /// The socket of a connection, as the system names it.
@@ -5202,6 +5225,8 @@ impl OwnEnd for Accepted {
         reason = "the socket of the connection is looked at where the connection owns it, which the standard library does not give"
     )]
     fn stands(&self) -> bool {
+        #[cfg(test)]
+        self.slot.looks.fetch_add(1, Ordering::SeqCst);
         let socket = self
             .slot
             .socket
@@ -15150,6 +15175,46 @@ mod tests {
         assert_eq!(told, (holder::Whose::NoSession, unanswered));
     }
 
+    /// The system is asked a second time where the first answer names nobody and another may name one, and no
+    /// third time. A program that ended sent the request also where its connection is gone by the second.
+    #[test]
+    fn a_question_that_named_nobody_is_asked_once_more() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use holder::Untold::{Bare, Ended, Gone, Refused, Unanswered};
+        use holder::Whose::{NoSession, Unplaced, Untold};
+
+        use crate::daemon::harness::Around;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime of the test");
+        let unread = Unplaced(Gone, Around::Unread);
+        for (answers, times, told) in [
+            ([Untold(Gone), NoSession], 2, NoSession),
+            ([Untold(Gone), Untold(Ended)], 2, Untold(Ended)),
+            ([Untold(Gone), Untold(Gone)], 2, Untold(Gone)),
+            ([Untold(Ended), NoSession], 2, NoSession),
+            ([Untold(Ended), Untold(Ended)], 2, Untold(Ended)),
+            ([Untold(Ended), Untold(Gone)], 2, Untold(Ended)),
+            ([Untold(Unanswered), unread], 2, unread),
+            ([Untold(Refused), NoSession], 1, Untold(Refused)),
+            ([Untold(Bare), NoSession], 1, Untold(Bare)),
+            ([unread, NoSession], 1, unread),
+            ([NoSession, unread], 1, NoSession),
+        ] {
+            let asked = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&asked);
+            let asks = move || {
+                let nth = count.fetch_add(1, Ordering::SeqCst);
+                *answers.get(nth).expect("no third time")
+            };
+            let case = format!("{answers:?}");
+            assert_eq!(runtime.block_on(asked_till_told(asks)), told, "{case}");
+            assert_eq!(asked.load(Ordering::SeqCst), times, "{case}");
+        }
+    }
+
     /// A prompt into a session gets the question that an answer to its item gets: with the token it
     /// is refused to the processes of a session, to nobody that the system names, and where the
     /// process of the session is not known. The record of its keeper makes that known, and so
@@ -15609,6 +15674,66 @@ mod tests {
             .extensions_mut()
             .insert(ConnectInfo(taken.pace.clone()));
         connection(&request).expect("the connection of the request")
+    }
+
+    /// The daemon asks the system once whose a request is where it names the program that sent it, and once
+    /// more where it names nobody, as of a program that left its connection to a child under the look.
+    #[test]
+    fn a_request_that_nobody_is_seen_to_send_is_looked_at_twice() {
+        let home = TestHome::new("looked-at-twice").expect("a home of the test");
+        let started = started_reading(&home, Arc::new(ClaudeCode::observing()));
+        let runtime = runtime_of_the_test();
+        for (goes, status, looks) in [
+            (false, StatusCode::CREATED, 1),
+            (true, StatusCode::CREATED, 2),
+        ] {
+            let (client, taken) = runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
+                let mut listening = Listening {
+                    listener: Some(listener.await.expect("a port that the system gives")),
+                    next: None,
+                    bounds: Bounds::DAEMON,
+                    connections: Arc::default(),
+                };
+                let address = listening.local_addr().expect("the address of the listener");
+                let client = bound(0);
+                client.connect(&address.into()).expect("the test listens");
+                (client, listening.accept().await.0)
+            });
+            let accepted = accepted(&taken);
+            let mut client = Some(client);
+            if let Some(client) = client.take_if(|_| goes) {
+                // It resets its end, so no row of the system names this process for it any more.
+                client
+                    .set_linger(Some(Duration::ZERO))
+                    .expect("a linger of no time");
+                drop(client);
+                let gone = || held_ids(accepted.connection()).is_none();
+                assert!(comes(gone), "nobody holds the end of the client");
+            }
+            let mut request = axum::extract::Request::builder()
+                .method("POST")
+                .uri("/v1/codes")
+                .header("Host", format!("127.0.0.1:{}", started.port))
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", started.token.as_str()),
+                )
+                .body(Body::empty())
+                .expect("a request of the test");
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(taken.pace.clone()));
+            let (said, body) = ruled_answer(&runtime, &started, &None, ruling(), request)
+                .recv_timeout(WAIT)
+                .expect("the request is answered");
+            assert_eq!(said, status, "the client went: {goes}: {body}");
+            let looked = accepted.slot.looks.load(Ordering::SeqCst);
+            assert_eq!(looked, looks, "the client went: {goes}");
+            drop((client, taken));
+        }
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
     }
 
     /// The ids of the processes that hold the client's end of `connection`, where the system names

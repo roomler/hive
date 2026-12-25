@@ -81,10 +81,11 @@
 //!   session: every process above it was made earlier still, so none of them is a harness. The
 //!   second keeps the climb away from the processes of the system that a user may not ask about,
 //!   as the protected processes of Windows.
-//! - The holder itself has to be one that the system names. Where it is gone, where the system
-//!   refuses it or the question fails, or where it was made after the client's end, so that it is a
-//!   later process under the id of the one that made the end (Windows says when it made the end),
-//!   the system named nobody, and the connection is untold ([`Whose::Untold`]).
+//! - The holder itself has to be one that the system names. Where it is gone, or was made after the
+//!   client's end, so that it is a later process under the id of the one that made the end (Windows
+//!   says when it made the end), the process that held it ended ([`Untold::Ended`]). Where the system
+//!   refuses it or the question fails, it named nobody. The connection is untold in each
+//!   ([`Whose::Untold`]).
 //! - Above the holder the climb can break off, and the connection is then not placed
 //!   ([`Whose::Unplaced`]): no session's harness was met, and what stood further up is not known.
 //!   So it is at a parent that is gone, and at one made after its child, which is a later process
@@ -128,7 +129,24 @@
 //! asked. An environment that does not read, and one that names no such process, change nothing: the
 //! connection is what the climb made of it, and one that is not placed says what the environment of
 //! its holder was ([`Whose::Unplaced`]), which holds what everything above it handed down. So a
-//! failed read makes nothing a session's. The system refuses the environment of a process with more
+//! failed read makes nothing a session's.
+//!
+//! Two answers are none of these, and leave the connection untold:
+//!
+//! - The holder ended before its environment was asked for ([`Untold::Ended`]). A program can send a
+//!   request, leave the connection to a child and end, and the child reads the answer. Windows goes on
+//!   naming the program as the holder. Where it ends after the snapshot of the processes was taken, the
+//!   climb begins there, and below a program such as `timeout` it ends there too: nothing is left
+//!   that says what started it.
+//! - The climb broke off, and neither the holder nor any process that it passed shows all that it goes by
+//!   ([`Untold::Bare`], Windows). So it is with a program of Git Bash's own, a script of `bash` or `perl`
+//!   among them, and with every program of Cygwin and MSYS2: their runtime ends the process that starts
+//!   the next, and keeps the variables to itself (`sources.rs`, Its program and its environment). One
+//!   process of the climb that shows an environment is enough to place it as above, since each hands
+//!   its own to the next. So the person's `hive`, `curl` and browser are placed, which are no programs of that
+//!   runtime, also where one of them stands in between.
+//!
+//! The system refuses the environment of a process with more
 //! rights than the daemon, and so of everything that a session with more rights starts. What a
 //! sender that does not read counts for while such a session runs is decided where the answer is
 //! judged (`inbox/sender.rs`).
@@ -279,6 +297,11 @@ pub enum Untold {
     /// No process holds the connection, the daemon's end of it stands no more, or a process on the
     /// climb is gone.
     Gone,
+    /// The process that the system named as the holder ended (the module doc, The environment).
+    Ended,
+    /// Neither the holder nor any process that the climb passed shows all that it goes by, as programs of
+    /// Git Bash's own (the module doc, The environment).
+    Bare,
     /// The system refused a question.
     Refused,
     /// A question failed, or what the system said is no tree.
@@ -301,6 +324,21 @@ pub enum Whose {
     Unplaced(Untold, Around),
     /// The system names no process that holds it, for this reason.
     Untold(Untold),
+}
+
+impl Whose {
+    /// Whether the same question may get another answer: the connection or its holder went away under the
+    /// question, or the question failed. A process that went may have left the connection to another, which
+    /// the system names from then on.
+    pub fn asks_again(self) -> bool {
+        match self {
+            Self::Untold(Untold::Gone | Untold::Ended | Untold::Unanswered) => true,
+            Self::Untold(Untold::Bare | Untold::Refused)
+            | Self::Session(..)
+            | Self::NoSession
+            | Self::Unplaced(..) => false,
+        }
+    }
 }
 
 /// What the system says of the process of an id: one step of the climb.
@@ -577,10 +615,14 @@ fn placed(holder: Holder, harnesses: &[(SessionId, Held)], tree: &mut dyn Tree) 
         if process.id == holder.id {
             said = around;
         }
+        // One that shows its environment above one that shows a part of it says what was handed down.
+        if said == Around::Bare && around == Around::Silent {
+            said = around;
+        }
         let Around::Names(id) = around else {
             continue;
         };
-        if said == Around::Silent {
+        if matches!(said, Around::Silent | Around::Bare) {
             said = around;
         }
         if is_a_harness(id, process, harnesses, tree) {
@@ -593,9 +635,11 @@ fn placed(holder: Holder, harnesses: &[(SessionId, Held)], tree: &mut dyn Tree) 
             }
         }
     }
-    match end {
-        Whose::Unplaced(why, _) => Whose::Unplaced(why, said),
-        end => end,
+    match (end, said) {
+        (_, Around::Ended) => Whose::Untold(Untold::Ended),
+        (Whose::Unplaced(..), Around::Bare) => Whose::Untold(Untold::Bare),
+        (Whose::Unplaced(why, _), said) => Whose::Unplaced(why, said),
+        (end, _) => end,
     }
 }
 
@@ -681,7 +725,10 @@ fn climb(
         }
         // The system has to name the holder itself, and may break off further up.
         let breaks_off: fn(Untold) -> Whose = if met.len() == 1 {
-            Whose::Untold
+            |why| match why {
+                Untold::Gone => Whose::Untold(Untold::Ended),
+                why => Whose::Untold(why),
+            }
         } else {
             |why| Whose::Unplaced(why, Around::Silent)
         };
