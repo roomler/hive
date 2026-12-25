@@ -192,6 +192,37 @@ impl<'a> Known<'a> {
     }
 }
 
+/// The projection as one [`Known`] names its accounts ([`Limits::seen`]).
+///
+/// To name them it walks the readings of the statuses of every session once, when it is made. What it is
+/// asked after that walks none of them again, however many accounts and windows it is asked about. So a
+/// reader that holds others up, as one under a lock does, makes one and asks it everything.
+#[derive(Debug)]
+pub struct Seen<'a> {
+    limits: &'a Limits,
+    mapped: Mapped<'a>,
+    accounts: &'a [Account],
+}
+
+impl Seen<'_> {
+    /// The windows of an account at `at`, by window.
+    pub fn of(&self, account: &AccountRef, at: Timestamp) -> Vec<LimitState> {
+        let filed = Limits::of_account_in(&self.mapped, account, self.accounts);
+        let windows: BTreeSet<&LimitWindow> =
+            filed.into_iter().map(|((_, window), _)| window).collect();
+        let state = |window| (self.limits).state(&self.mapped, account, self.accounts, window, at);
+        windows.into_iter().filter_map(state).collect()
+    }
+
+    /// The readings of one window of an account, by their point.
+    pub fn readings(&self, account: &AccountRef, window: &LimitWindow) -> Vec<(Point, Reading)> {
+        Limits::readings_in(&self.mapped, account, self.accounts, window)
+            .into_iter()
+            .map(|(point, reading)| (point, reading.clone()))
+            .collect()
+    }
+}
+
 /// A reading of a window by the status of a session that folded while it waited for an account,
 /// as it waits with the world for the map of profiles to name its account.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -271,15 +302,17 @@ impl Limits {
         known: Known<'_>,
         at: Timestamp,
     ) -> Vec<LimitState> {
-        let mapped = self.mapped(known);
-        let windows: BTreeSet<&LimitWindow> = Self::of_account_in(&mapped, account, known.accounts)
-            .into_iter()
-            .map(|((_, window), _)| window)
-            .collect();
-        windows
-            .into_iter()
-            .filter_map(|window| self.state(&mapped, account, known.accounts, window, at))
-            .collect()
+        self.seen(known).of(account, at)
+    }
+
+    /// The projection as `known` names its accounts, for a reader that asks about several accounts or
+    /// windows at once ([`Seen`]).
+    pub fn seen<'a>(&'a self, known: Known<'a>) -> Seen<'a> {
+        Seen {
+            limits: self,
+            mapped: self.mapped(known),
+            accounts: known.accounts,
+        }
     }
 
     /// The readings of one window of an account as listed, by their point, with no profile known.
@@ -299,11 +332,7 @@ impl Limits {
         known: Known<'_>,
         window: &LimitWindow,
     ) -> Vec<(Point, Reading)> {
-        let mapped = self.mapped(known);
-        Self::readings_in(&mapped, account, known.accounts, window)
-            .into_iter()
-            .map(|(point, reading)| (point, reading.clone()))
-            .collect()
+        self.seen(known).readings(account, window)
     }
 
     /// The accounts that a reading names, as listed, with no profile known: those of the list in
@@ -1041,6 +1070,7 @@ fn held(window: &LimitWindow, times: &mut dyn Iterator<Item = Timestamp>) -> Opt
 /// The readings of the windows as a reader with its [`Known`] sees them: the readings filed under
 /// an account, and the readings of statuses that wait for one and that the map of profiles names.
 /// A reading of a status is in one of the two: a session that waits has none filed.
+#[derive(Debug)]
 struct Mapped<'a> {
     /// The readings filed under an account, by window.
     filed: &'a BTreeMap<WindowKey, BTreeMap<Point, Reading>>,
@@ -2159,6 +2189,18 @@ pub(crate) mod tests {
         let readings = limits.readings_known(&c, known, &five);
         assert_eq!(readings.len(), 1);
         assert_eq!(readings[0].1.limit.account, c);
+        // One reader that asks about every account gets the same of each.
+        let seen = limits.seen(known);
+        let each = [&a, &b, &c, &d].map(|account| {
+            let states = seen.of(account, at(10 * MINUTE));
+            let read = seen.readings(account, &five).len();
+            (states.iter().map(|state| state.limit.used).collect(), read)
+        });
+        let one = |used: u32| (vec![share(used)], 1);
+        assert_eq!(
+            each,
+            [one(300_000), one(200_000), one(100_000), (vec![], 0)]
+        );
         check_order_of_arrival(store, Limits::default, Limits::clone, &log.texts);
     }
 
