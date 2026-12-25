@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { plan as loadPlan, before, current, gateOf, laterProblems, postponedProblems, schedule } from "./lib.mjs";
+import { plan as loadPlan, before, current, earlier, gateOf, laterProblems, noPhaseGateProblems, postponedProblems, schedule } from "./lib.mjs";
 import { DAY_HOURS, PHASES, PROFILE, WIDTHS } from "./rates.mjs";
 import { blockOfPull, readiness, ticketState, touched } from "./ready.mjs";
 
@@ -267,9 +267,10 @@ test("a block that joins the plan later takes the next free number and belongs t
   const late = p.blocks.filter((b, i) => p.blocks.slice(0, i).some((x) => x.phase > b.phase));
   assert.deepEqual(late.map((b) => [b.id, b.phase]), [["B69", 2], ["B70", 3], ["B71", 3]]);
   for (const b of late) {
-    // It starts by the gate of its phase, and the acceptance of that phase waits for it as for any other,
-    // unless it leaves the block to the next one, as that of phase 3 leaves B70 and B71.
-    assert.equal(gateOf(p, b), b.phase === 2 ? p.freeze.id : p.accept[b.phase - 2].id);
+    // It starts by the gate of its phase, unless the person took that gate away, as from B70 and B71. The
+    // acceptance of that phase waits for it as for any other, unless it leaves the block to the next one, as
+    // that of phase 3 leaves B70 and B71.
+    assert.equal(gateOf(p, b), b.phase === 2 || b.noPhaseGate ? p.freeze.id : p.accept[b.phase - 2].id);
     const left = p.accept[b.phase].accept.later || [];
     assert.equal(left.includes(b.id), b.phase === 3);
     assert.equal(before(p, p.accept[b.phase]).includes(b.id), b.phase !== 3);
@@ -278,5 +279,32 @@ test("a block that joins the plan later takes the next free number and belongs t
     const next = p.accept[b.phase + 1];
     assert.equal(before(p, next).includes(b.id), left.includes(b.id) || Boolean(next.accept.inside));
     assert.ok(p.blocks.every((x) => x.accept || x.phase >= b.phase || !before(p, x).includes(b.id)));
+  }
+});
+
+test("a block with the mark waits for the acceptance of no phase, and every other for its gate", () => {
+  const p = loadPlan("ahead");
+  assert.deepEqual(p.blocks.filter((b) => b.noPhaseGate).map((b) => b.id), ["B70", "B71"]);
+  const accepted = p.blocks.filter((b) => b.accept).map((b) => b.id);
+  for (const id of ["B70", "B71"]) {
+    assert.equal(gateOf(p, p.byId[id]), p.freeze.id);
+    // Neither what it starts after nor what it joins brings an acceptance back in.
+    assert.deepEqual([...earlier(p, id, true)].filter((x) => accepted.includes(x)), []);
+    // The orders for comparison know no exception, but that without gates.
+    assert.equal(gateOf(p, p.byId[id], "strict"), "B40");
+    assert.equal(gateOf(p, p.byId[id], "free"), p.freeze.id);
+    const r = readiness(p, id, numberOf, null);
+    assert.doesNotMatch(text(r), /B26/);
+    // They need the simple conversation and not the whole of B32 and B38, so neither is waited for.
+    assert.deepEqual(before(p, p.byId[id]), ["B69", p.freeze.id]);
+    assert.ok(p.byId[id].after.includes("B32") && p.byId[id].after.includes("B38"));
+  }
+  assert.equal(gateOf(p, p.byId.B50), "B26");
+
+  assert.deepEqual(noPhaseGateProblems(p.blocks), []);
+  const day = "2026-12-25";
+  assert.deepEqual(noPhaseGateProblems([{ id: "B01", phase: 3, noPhaseGate: day }, { id: "B02", phase: 3 }]), []);
+  for (const wrong of [{ phase: 2, noPhaseGate: day }, { phase: 3, noPhaseGate: true }, { phase: 3, noPhaseGate: day, accept: { days: 3 } }]) {
+    assert.equal(noPhaseGateProblems([{ id: "B01", ...wrong }]).length, 1, JSON.stringify(wrong));
   }
 });

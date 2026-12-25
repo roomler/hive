@@ -115,7 +115,7 @@ export function load() {
   const accept = {};
   for (const b of blocks) if (b.accept) accept[b.phase] = b;
   for (const p of PHASES) if (p.n >= 1 && !accept[p.n]) problems.push(`phase ${p.n}: no acceptance block`);
-  problems.push(...laterProblems(blocks), ...postponedProblems(PHASES));
+  problems.push(...laterProblems(blocks), ...postponedProblems(PHASES), ...noPhaseGateProblems(blocks));
   for (const b of blocks) {
     b.depsOwn = [...b.deps];
     if (!b.accept) continue;
@@ -173,13 +173,21 @@ export function estimate(plan) {
   return plan;
 }
 
+// What is wrong with the marks of the blocks that wait for the acceptance of no phase, as sentences. The mark
+// `noPhaseGate` stands on the block and holds the day on which the person said so. A block of a phase before
+// the third waits for no acceptance anyway, and an acceptance waits for the one before it.
+export const noPhaseGateProblems = (blocks) => blocks.filter((b) => b.noPhaseGate && (b.accept || b.phase < 3 || !/^\d{4}-\d{2}-\d{2}$/.test(b.noPhaseGate)))
+  .map((b) => `${b.id}: the mark noPhaseGate is the day of a decision, on a block that would wait for the acceptance of a phase`);
+
 // The block that has to be done before a block of this phase may be built.
 // "ahead": a block may be built while the phase before its own is still being accepted, and no earlier. Decision D25.
 // "strict": a phase is built only when the one before it is accepted.
 // "free": a block is built as soon as what it starts after is merged. For comparison only.
+// A block with the mark `noPhaseGate` waits for the freeze alone in the order that was decided. The two orders
+// for comparison are computed without the exception.
 export function gateOf(plan, b, rule = "ahead") {
   if (b.accept || b.phase === 0) return null;
-  if (rule === "free") return plan.freeze.id;
+  if (rule === "free" || (rule === "ahead" && b.noPhaseGate)) return plan.freeze.id;
   const need = rule === "strict" ? b.phase - 1 : b.phase - 2;
   if (need >= 1) return plan.accept[need].id;
   return plan.freeze.id;

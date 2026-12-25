@@ -179,7 +179,7 @@ A dedicated editor extension is possible later. Nothing depends on it.
 ## What the cockpit is not
 
 - Not a terminal multiplexer. It does not host sessions. It shows them and can attach to them.
-- Not a chat client of its own. It has no conversation with a model. Prompts are sent where the session lives, and the cockpit sends the short answers the inbox needs. With block B70 of the [build plan](../plan.md#3--launch) the person also prompts a session that Hive launched from its conversation in the web UI, and with B71 they attach to it there.
+- Not a harness with a chat of its own. The cockpit calls no model. The person does talk with a live session in it: every conversation is that of a session in its harness, and what the person writes goes there. For a session that Hive launched, the blocks B32, B38 and B69 of the [build plan](../plan.md#the-dates-held-to) give the simple conversation, in the terminal UI and in the web UI: launch, prompt, whole replies, answers, interrupt and stop. B70 adds the commands, the skills and the keys of the harness in both, and with B71 the person attaches to the harness's own screen in the web UI. A session that the person started is prompted where it lives, and the cockpit shows it.
 - Not a general telemetry dashboard. For arbitrary charts, the same data is exported in a standard format. See [Observability](observability.md).
 
 ## Reused, and what Hive adds

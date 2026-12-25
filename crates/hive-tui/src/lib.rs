@@ -11,6 +11,7 @@
 
 pub mod actions;
 pub mod cockpit;
+pub mod converse;
 pub mod draw;
 pub mod extend;
 pub mod launch;
