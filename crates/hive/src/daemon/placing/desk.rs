@@ -17,7 +17,8 @@
 //!    nobody knows that. The router decided nothing of it.
 //!
 //! The rule that says what nobody could hold the worker to asks right after it, in the same ask
-//! ([`Spawns::unasked`]), and the desk answers from what it gave the first one.
+//! ([`Spawns::unasked`]), and the desk answers from what it gave the first one. So it does where a rule
+//! of the file reads what the worker starts on after the rewrite ([`Spawns::starts_on`]).
 //!
 //! What is held is taken before the next job asks, so of two workers that are spawned at once at the
 //! last of a budget the second reads what is held for the first.
@@ -80,7 +81,7 @@ use hive_core::event::placement::{Decided, Level};
 use hive_core::id::{AgentId, ExternalId, SessionId};
 use hive_core::placement::DialSetting;
 use hive_core::time::Timestamp;
-use hive_rules::contract::{Ask, Rule, StartsOn};
+use hive_rules::contract::{Ask, Rule, SaidBy, StartsOn};
 
 use super::spent::Holds;
 use super::worker::Facts;
@@ -557,13 +558,32 @@ impl Spawns for Desk {
         outcome.unasked.clone().filter(|_| placed == *spawn)
     }
 
+    /// The model of the tier that the desk answered for this spawn, by its id. Of any other spawn, and of
+    /// one whose call it left as it was, the desk rewrote nothing and knows nothing. The level of the spawn is
+    /// kept for [`Desk::level_of`].
     fn starts_on(&self, spawn: &Spawn) -> StartsOn {
-        if let Some((of, level)) = &mut self.state().level
+        let mut state = self.state();
+        if let Some((of, level)) = &mut state.level
             && *of == (spawn.session, spawn.at)
         {
             *level = Some(spawn.level);
         }
-        StartsOn::NotKnown
+        let answered = state.open.as_ref().and_then(|open| open.answered.as_ref());
+        let Some((_, outcome)) = answered.filter(|(asked, _)| asked == spawn) else {
+            return StartsOn::NotKnown;
+        };
+        let by = match &outcome.becomes {
+            Becomes::Dial { .. } => SaidBy::Call,
+            Becomes::Defined => SaidBy::Definition,
+            Becomes::Advised(_) | Becomes::Refused(_) => return StartsOn::NotKnown,
+        };
+        match &outcome.record {
+            Some(Record::Decided(decided)) => StartsOn::Model {
+                model: decided.placement.model.clone(),
+                by,
+            },
+            _ => StartsOn::NotKnown,
+        }
     }
 }
 
@@ -577,7 +597,8 @@ mod tests {
     use super::super::prices::Prices;
     use super::super::spent::{Spends, Weighed};
     use super::super::world::{
-        World, account_id, agent_id, at, fingerprint, id_of, project_id, run_id, session_id, spawn,
+        World, account_id, agent_id, at, fingerprint, id_of, model as model_of, project_id, run_id,
+        session_id, spawn,
     };
     use super::*;
     use crate::enforce::WorkerType;
@@ -833,6 +854,7 @@ mod tests {
         opened(&desk, &world, 10, None);
         let call = spawn(at(10), Some("reviewer"), None);
         assert_eq!(desk.unasked(&call), None, "nothing is placed yet: {RULES}");
+        assert_eq!(desk.starts_on(&call), StartsOn::NotKnown, "{RULES}");
         let becomes = desk.becomes(&call).expect("the desk answers");
         let Becomes::Dial { model, effort } = becomes else {
             panic!("the worker is placed: {becomes:?}");
@@ -842,6 +864,13 @@ mod tests {
             effort,
             ..call.clone()
         };
+        // The rules after the one of the router are told the model by its id, for the call as it was asked.
+        let tier = StartsOn::Model {
+            model: model_of("opus"),
+            by: SaidBy::Call,
+        };
+        assert_eq!(desk.starts_on(&call), tier, "{RULES}");
+        assert_eq!(desk.starts_on(&placed), StartsOn::NotKnown, "{RULES}");
         let said = desk.unasked(&placed).expect("the account is not known");
         assert!(
             said.contains("not held to the budgets of the accounts"),
