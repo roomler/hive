@@ -1,5 +1,5 @@
 //! The points at which the kill test stops a child process: every point of an append, of a group of
-//! the writer, of a copy of the journal, of the opening and of a roll-up. Each is a call of
+//! the writer, of a copy of the journal, of the opening, of a roll-up and of a write of rows. Each is a call of
 //! [`reached`] in the code of the store, compiled in its tests alone.
 //!
 //! A child of the kill test is the test executable of this crate, started again with the test
@@ -70,6 +70,8 @@ pub enum Point {
     SummaryWritten,
     /// The steps of a roll-up are removed.
     StepsRemoved,
+    /// The rows of folded groups that one call gave are written, and not committed.
+    RowsWritten,
     /// The opening after an unclean stop sweeps the folder of the bodies.
     Swept,
     /// A pass of the checkpointer copied frames of the journal into the database file, and did
@@ -83,8 +85,8 @@ pub enum Point {
 }
 
 impl Point {
-    /// Every point: those of an append, then those of a claim, a put, the opening and a roll-up,
-    /// and the sweep of the bodies.
+    /// Every point: those of an append, then those of a claim, a put, the opening, a roll-up and a
+    /// write of rows, and the sweep of the bodies.
     pub const ALL: &[Self] = &[
         Self::GroupBegun,
         Self::BatchMarked,
@@ -108,6 +110,7 @@ impl Point {
         Self::Reread,
         Self::SummaryWritten,
         Self::StepsRemoved,
+        Self::RowsWritten,
         Self::Swept,
         Self::JournalCopied,
         Self::FileSynced,

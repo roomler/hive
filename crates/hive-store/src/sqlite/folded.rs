@@ -28,7 +28,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use uuid::Uuid;
 
-use super::{Pinned, Reads, SqliteReader, SqliteStore, Temporary, savepoint};
+use super::{Durability, Pinned, Reads, SqliteReader, SqliteStore, Temporary, savepoint};
 use crate::contract::StoreError;
 use crate::log::fold::{
     FoldedAt, FoldedRead, FoldedWrite, Group, KEYS, Key, Mark, Narrow, Order, Place, Row,
@@ -965,18 +965,26 @@ pub(super) fn deflate_plain(connection: &Connection) -> Result<(), StoreError> {
     }
 }
 
+/// How durable the rows are outside a job, as at the start of the daemon: written and not synced. The
+/// rows are made from the log, and their commit follows in the journal those of the events that they
+/// hold. So a loss of power leaves rows that are behind the log and never ahead of it, and the next
+/// start makes again what is gone.
+const BEHIND: Durability = Durability::Written;
+
 impl FoldedWrite for SqliteStore {
     fn fold(&mut self, folded: &[crate::log::fold::Folded]) -> Result<(), StoreError> {
-        self.unit(core::convert::identity, |connection, _| {
+        self.unit_as(BEHIND, core::convert::identity, |connection, _| {
             savepoint(connection, "fold", |connection| {
                 let mut writing = Writing::new(connection)?;
-                folded.iter().try_for_each(|folded| writing.write(folded))
+                folded.iter().try_for_each(|folded| writing.write(folded))?;
+                point!(RowsWritten);
+                Ok(())
             })
         })
     }
 
     fn unfold(&mut self, groups: &[RunId]) -> Result<(), StoreError> {
-        self.unit(core::convert::identity, |connection, _| {
+        self.unit_as(BEHIND, core::convert::identity, |connection, _| {
             savepoint(connection, "unfold", |connection| {
                 let mut writing = Writing::new(connection)?;
                 groups
@@ -987,7 +995,7 @@ impl FoldedWrite for SqliteStore {
     }
 
     fn unfold_under(&mut self, mark: &Mark, groups: &[RunId]) -> Result<(), StoreError> {
-        self.unit(core::convert::identity, |connection, _| {
+        self.unit_as(BEHIND, core::convert::identity, |connection, _| {
             savepoint(connection, "unfold", |connection| {
                 let Some(mark) = number_of(connection, mark)? else {
                     return Ok(());
@@ -1019,7 +1027,7 @@ impl FoldedWrite for SqliteStore {
                 .set(&self.connection)
                 .map_err(StoreError::new)?;
         }
-        let dropped = self.unit(core::convert::identity, |connection, _| {
+        let dropped = self.unit_as(BEHIND, core::convert::identity, |connection, _| {
             savepoint(connection, "unmark", |connection| {
                 let Some(number) = number_of(connection, mark)? else {
                     return Ok(());

@@ -8,7 +8,8 @@
 //!    answers ([`Stop::Loose`]). The point says what the child does: a point of an append, or a
 //!    loose round, appends the batches through the writer thread; a point of the opening opens a
 //!    store that lacks a migration; a point of a put puts a body; the point of a claim claims a
-//!    name; a point of a roll-up rolls the steps of a turn up ([`rolled`]). For all but an append,
+//!    name; a point of a roll-up rolls the steps of a turn up ([`rolled`]); the point of a write of
+//!    rows appends each batch and then writes rows after it ([`page_of_rows`]). For all but an append,
 //!    the round first writes the store that the child opens, from the first batches, or for a
 //!    roll-up from the first texts of the sample `ep-7`, and closes it;
 //! 2. starts the child, this test executable with the test [`child`], in a home of the kit and in
@@ -39,7 +40,8 @@
 //!    positions that the store in memory gives; the batch in flight is there whole or not at all;
 //!    the counts are those of the store in memory after the same batches. Of a round of the
 //!    opening, the put, the claim or the roll-up, it holds what that work leaves, and of the
-//!    opening the copy before the migration too, whole under its name;
+//!    opening the copy before the migration too, whole under its name; of a write of rows, that
+//!    they are behind the log and never ahead of it;
 //! 6. appends every batch again, the answered ones among them, and holds the store to the store
 //!    in memory given every batch: nothing is there twice.
 //!
@@ -48,7 +50,7 @@
 //! round then holds that, after the end of the child, the name holds one of the two copies whole.
 //!
 //! On every change, one parked round for each point of an append, and one for each point of the
-//! opening, a put, a claim and a roll-up, and of the copy over a copy of another state, on the
+//! opening, a put, a claim, a roll-up and a write of rows, and of the copy over a copy of another state, on the
 //! three systems. Every night, a thousand rounds,
 //! parked and loose.
 
@@ -89,6 +91,8 @@ use crate::blobs::{FOLDER, clean};
 use crate::contract::{
     BlobError, Blobs, Claim, Counts, MemoryStore, Position, Reader, Scope, Store, StoreId, Writer,
 };
+use crate::log::fold::tests::{every, group, mark, run_row};
+use crate::log::fold::{Folded, FoldedRead, FoldedWrite as _, MemoryFolds, Order};
 use crate::log::writer::Log;
 
 /// How long a round waits for a line of its child, a timeout of a channel: far past what it
@@ -141,6 +145,8 @@ enum Work {
     Claim,
     /// Rolls the steps of a turn up into a summary.
     RollUp,
+    /// Appends the batches, and writes a page of rows after each.
+    Fold,
 }
 
 impl Work {
@@ -153,6 +159,7 @@ impl Work {
             Some(Point::BodyWritten | Point::BodyMoved) => Self::Put,
             Some(Point::ClaimWritten) => Self::Claim,
             Some(Point::SummaryWritten | Point::StepsRemoved) => Self::RollUp,
+            Some(Point::RowsWritten) => Self::Fold,
             _ => Self::Append,
         }
     }
@@ -271,6 +278,7 @@ pub fn round_with(seed: u64, stop: Stop, before: Before) -> Result<(), String> {
         Work::Put => held_after_a_put(home.folder(), seed, &batches),
         Work::Claim => held_after_a_claim(home.folder(), seed, &batches),
         Work::RollUp => held_after_a_roll_up(home.folder()),
+        Work::Fold => held_after_a_fold(home.folder(), &batches, stop),
     }
 }
 
@@ -1168,7 +1176,95 @@ fn work(seed: u64, home: &Path) -> Result<Option<SqliteStore>, String> {
                 .map(|_| None)
                 .map_err(|error| format!("the roll-up: {error}"))
         }
+        Work::Fold => {
+            let mut store = opened(home, schema::MIGRATIONS)?;
+            say("ready");
+            for (n, batch) in batches(seed).into_iter().enumerate().skip(WRITTEN_BEFORE) {
+                Writer::append(&mut store, batch)
+                    .map_err(|error| format!("the batch {n}: {error}"))?;
+                let at = state(&store)?.0.last().map(|(at, _)| *at);
+                let page = page_of_rows(n, at.ok_or("the log holds an event")?);
+                (store.fold(&page)).map_err(|error| format!("the rows after {n}: {error}"))?;
+            }
+            Ok(None)
+        }
     }
+}
+
+/// The rows that the child of a round of a write of rows writes in one call after the batch `n`, whose
+/// last event stands at `at`: three groups, each with the row of its run.
+fn page_of_rows(n: usize, at: Position) -> Vec<Folded> {
+    let first = 3 * u64::try_from(n).unwrap_or_default();
+    (first..first + 3)
+        .map(|run| Folded {
+            group: group(run),
+            mark: mark("a build"),
+            at,
+            rows: vec![run_row(run, 1, 1, true, "a row")],
+        })
+        .collect()
+}
+
+/// Of a write of rows: the log holds every batch up to the one before the rows that were written and
+/// not committed, and the rows of each batch before that one are there whole, at a position that the
+/// log knows. Nothing of the rows that were not committed is there. Written again, they are.
+fn held_after_a_fold(home: &Path, batches: &[Vec<String>], stop: Stop) -> Result<(), String> {
+    let Stop::Parked { visit, .. } = stop else {
+        return Err("a round of a write of rows parks".to_owned());
+    };
+    let (mut store, checked) = opened_again(home, schema::MIGRATIONS)?;
+    if !checked {
+        return Err(NOT_CHECKED.to_owned());
+    }
+    let mut memory = MemoryStore::new(Writer::store(&store));
+    let mut rows = MemoryFolds::default();
+    for batch in &batches[..WRITTEN_BEFORE] {
+        append(&mut memory, batch)?;
+    }
+    let last = WRITTEN_BEFORE + usize::try_from(visit).unwrap_or_default() - 1;
+    for (n, batch) in batches
+        .iter()
+        .enumerate()
+        .take(last + 1)
+        .skip(WRITTEN_BEFORE)
+    {
+        append(&mut memory, batch)?;
+        let at = state(&memory)?.0.last().map(|(at, _)| *at);
+        let page = page_of_rows(n, at.ok_or("the log holds an event")?);
+        if n < last {
+            (rows.fold(&page)).map_err(|error| format!("the rows in memory: {error}"))?;
+            continue;
+        }
+        if state(&store)? != state(&memory)? {
+            return Err(format!("the log is not that of the batches up to {last}"));
+        }
+        rows_are(&store, &rows, "after the end of the child")?;
+        (store.fold(&page)).map_err(|error| format!("the rows again: {error}"))?;
+        (rows.fold(&page)).map_err(|error| format!("the rows in memory: {error}"))?;
+        rows_are(&store, &rows, "once they are written again")?;
+    }
+    store
+        .close()
+        .map_err(|error| format!("the store does not close: {error}"))
+}
+
+/// Holds the groups and the rows of the runs of a store to those in memory.
+fn rows_are(store: &SqliteStore, memory: &MemoryFolds, when: &str) -> Result<(), String> {
+    let of = |rows: &dyn FoldedRead| {
+        let mut groups = rows
+            .folded()
+            .map_err(|error| format!("the groups: {error}"))?;
+        groups.sort_by_key(|at| at.group);
+        let runs = every(rows, &mark("a build"), "runs", Order::NewestFirst, 100);
+        Ok::<_, String>((groups, runs))
+    };
+    let (found, expected) = (of(&store.reader())?, of(memory)?);
+    if found != expected {
+        return Err(format!(
+            "{when}, the store holds {found:?}, and not {expected:?}"
+        ));
+    }
+    Ok(())
 }
 
 /// Appends the batches of a round through the writer thread, in waves of one to four jobs in
@@ -1327,6 +1423,22 @@ fn a_process_ended_at_any_point_of_an_opening_a_put_or_a_roll_up_leaves_a_store_
             visit: 1,
         };
         if let Err(why) = round(100 + at as u64, stop) {
+            panic!("the round of {stop:?}: {why}");
+        }
+    }
+}
+
+/// A process ended before the commit of a page of rows, at its first and at its third page, leaves the
+/// rows of the pages before it whole, nothing of that page, and the whole log: the rows are behind
+/// the log and never ahead of it.
+#[test]
+fn a_process_ended_before_a_page_of_rows_is_kept_leaves_the_rows_behind_the_log() {
+    for visit in [1, 3] {
+        let stop = Stop::Parked {
+            point: Point::RowsWritten,
+            visit,
+        };
+        if let Err(why) = round(400 + visit, stop) {
             panic!("the round of {stop:?}: {why}");
         }
     }

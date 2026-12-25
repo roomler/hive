@@ -25,7 +25,8 @@
 //! keeps a model of the disk where a test asks ([`Disk`]): the database file and its journal, each
 //! as it stood at the start of its last sync, through the layer or through the syncer of the store.
 //! What a loss of power leaves of a store is that, or that with any part of what was written since
-//! ([`torn`]).
+//! ([`torn`]). The rows of folded groups that are written outside a job, which no commit syncs, are
+//! held against it: none is ever ahead of the log.
 //!
 //! The layer fails the sync of a folder of the bodies as well (D22.6), which a put on Linux and
 //! macOS runs after the move of its file onto its name. The blob store asks the layer before it
@@ -54,7 +55,11 @@ use super::checkpoint::{After, Awaits, Bounds};
 use super::local::Roots;
 use super::{Durability, FILE, Opened, SqliteStore, Syncs, Temporary, moving, set_up};
 use crate::blobs::{FOLDER, clean};
-use crate::contract::{BlobError, Blobs, Reader as _, Store as _, StoreError, Writer as _};
+use crate::contract::{
+    BlobError, Blobs, Position, Reader as _, Scope, Store as _, StoreError, Writer as _,
+};
+use crate::log::fold::tests::{group, mark, run_row};
+use crate::log::fold::{Folded, FoldedRead as _, FoldedWrite as _, Key};
 use crate::log::writer::{Log, Running};
 
 /// The layer of files, the one place of the tests of the crate that calls SQLite through its
@@ -1236,6 +1241,154 @@ fn a_put_whose_folder_was_not_synced_leaves_no_file_without_its_row() {
         "the close after a put whose folder was not synced left the store to be swept"
     );
     again.store.close().expect("the store closes");
+}
+
+/// The position of the last event of a store.
+fn last_of(store: &SqliteStore) -> Position {
+    let limit = NonZeroUsize::new(1_000).expect("a limit");
+    let page = store.reader().read(&Scope::All, None, limit);
+    let page = page.expect("the log reads");
+    assert!(!page.more, "the log of the test is short");
+    page.until.expect("the log holds an event")
+}
+
+/// Two groups of rows made at `at`, the page `n` of a test.
+fn page_of_rows(n: u32, at: Position) -> [Folded; 2] {
+    [2 * n, 2 * n + 1].map(|run| Folded {
+        group: group(u64::from(run)),
+        mark: mark("a build"),
+        at,
+        rows: vec![run_row(u64::from(run), 1, 1, true, "a row")],
+    })
+}
+
+/// A page of rows outside a job is one commit, which syncs nothing, and so is the removal of rows
+/// there, while an append outside a job syncs the journal as before.
+#[test]
+fn a_page_of_rows_outside_a_job_is_one_commit_without_a_sync() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-rows").expect("a home of the kit");
+    let mut store = opened(&home);
+    let journal = journal_of(&home);
+    let counts = |store: &SqliteStore| (store.syncs().committed(), layer::syncs_of(&journal));
+    let (commits, syncs) = counts(&store);
+    store.append(vec![ended(1).1]).expect("the store appends");
+    let after = counts(&store);
+    assert_eq!(after.0, commits + 1, "an append is one commit");
+    assert!(after.1 > syncs, "an append outside a job is synced");
+    let page = page_of_rows(1, last_of(&store));
+    store.fold(&page).expect("the rows are written");
+    assert_eq!(counts(&store), (after.0 + 1, after.1), "a page of rows");
+    let runs = page.map(|folded| folded.group.run);
+    store.unfold(&runs).expect("the rows go");
+    assert_eq!(counts(&store), (after.0 + 2, after.1), "a removal");
+    store.append(vec![ended(2).1]).expect("the store appends");
+    assert!(
+        counts(&store).1 > after.1,
+        "the append after the rows is synced again"
+    );
+    store.close().expect("the store closes");
+}
+
+/// A loss of power after rows that were written and not synced leaves them behind the log and never
+/// ahead of it: each copy that the model of the disk leaves holds the pages of rows up to one of
+/// them, each whole, and each page at a position that the log of that copy knows. Every other append
+/// is written and not synced as well, so a loss may take events, and it takes the rows after them
+/// too. The journal is copied into the file between pages, which syncs it first.
+#[test]
+fn a_loss_of_power_leaves_no_row_ahead_of_the_log() {
+    let _one = one_at_a_time();
+    let (mut behind, mut shorter, mut copied) = (0, 0, 0);
+    for seed in 1..=3_u64 {
+        let home = Home::new(&format!("unsynced-rows-{seed}")).expect("a home of the kit");
+        let mut store = opened(&home);
+        store.checkpoints.alone();
+        store.checkpoints.bound(Bounds {
+            after: u32::MAX,
+            most: 60,
+        });
+        let disk = Disk::of(&home);
+        let _kept = layer::keep(Arc::clone(&disk));
+        let mut tearing = Draws(seed);
+        let mut pages: Vec<(Uuid, [Folded; 2])> = Vec::new();
+        // The file of the database changes by a copy of the journal alone.
+        let mut file = disk.now()[0].clone();
+        for n in 1..=16_u32 {
+            let (id, text) = ended(n);
+            if n % 2 == 0 {
+                store.begin_group(Durability::Written).expect("a group");
+                store.mark_job().expect("a job");
+                store.append(vec![text]).expect("the store appends");
+                store.keep_job().expect("the job is kept");
+                store.commit_group().expect("the group commits");
+                store.after_group();
+            } else {
+                store.append(vec![text]).expect("the store appends");
+            }
+            let page = page_of_rows(n, last_of(&store));
+            store.fold(&page).expect("the rows are written");
+            pages.push((id, page));
+            let [now, _] = disk.now();
+            copied += u32::from(now != file);
+            file = now;
+            for variant in 0..5 {
+                let left = match variant {
+                    0 => disk.left(None),
+                    4 => disk.now(),
+                    _ => disk.left(Some(&mut tearing)),
+                };
+                let after = Home::new(&format!("unsynced-rows-lost-{seed}-{n}-{variant}"))
+                    .expect("a home of the kit");
+                std::fs::write(after.folder().join(FILE), &left[0]).expect("the file is written");
+                if !left[1].is_empty() {
+                    std::fs::write(journal_of(&after), &left[1]).expect("the journal is written");
+                }
+                let copy = open(&after).store;
+                let reader = copy.reader();
+                let why = format!("the round {seed}, page {n}, variant {variant}");
+                let there = |id: &Uuid| reader.get(*id).expect("a read").is_some();
+                let events = pages.iter().take_while(|(id, _)| there(id)).count();
+                let rows = reader.folded().expect("the rows read");
+                assert_eq!(
+                    rows.len() % 2,
+                    0,
+                    "{why}: a page is there in part: {rows:?}"
+                );
+                let whole = rows.len() / 2;
+                assert!(
+                    whole <= events,
+                    "{why}: {whole} pages of rows over {events} events"
+                );
+                for (_, page) in &pages[..whole] {
+                    for folded in page {
+                        let run = folded.group.run;
+                        let at = rows.iter().find(|at| at.group == run);
+                        let at = at.unwrap_or_else(|| panic!("{why}: the rows of {run} are gone"));
+                        let made = (folded.at.change(), folded.at.check());
+                        assert_eq!((at.change, at.check), made, "{why}: {run}");
+                        let key = Key::Run(run).text();
+                        let row = reader.row(&folded.mark, "runs", &key).expect("a read");
+                        assert_eq!(row.as_ref(), folded.rows.first(), "{why}: {run}");
+                        let known = reader.read(&Scope::All, Some(&folded.at), NonZeroUsize::MIN);
+                        assert!(
+                            known.is_ok(),
+                            "{why}: the log does not know {run}: {known:?}"
+                        );
+                    }
+                }
+                behind += u32::from(whole < events);
+                shorter += u32::from(events < pages.len());
+                drop(reader);
+                copy.close().expect("the copy closes");
+            }
+        }
+        store.close().expect("the store closes");
+    }
+    assert!(
+        behind > 0 && shorter > 0 && copied > 3,
+        "the rounds saw too little: {behind} copies whose rows are behind, {shorter} whose log is, \
+         and {copied} pages after which the journal was copied"
+    );
 }
 
 /// How long a test waits for what a thread of the store sends or does, by the timeout of a channel
