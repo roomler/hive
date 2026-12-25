@@ -573,12 +573,14 @@ fn a_task_taken_back_from_done_is_ticked_anew() {
     };
     assert_eq!(check(&done), Some(time(2)));
     assert_eq!((done.earlier.len(), done.written_at), (0, time(8)));
+    assert_eq!(done.reopened_at, None);
 
     log.write(6, of_run(1), to(TaskStatus::Dropped).into());
     log.write(7, of_run(1), to(TaskStatus::Doing).into());
     let again = state(&log);
     assert_eq!(check(&again), Some(time(8)), "the tick after the way back");
     assert_eq!(again.earlier[&item(1).id].at, time(2));
+    assert_eq!(again.reopened_at, Some(time(6)));
 
     log.write(9, of_run(1), to(TaskStatus::Done).into());
     assert_eq!(check(&state(&log)), Some(time(8)));
@@ -587,6 +589,7 @@ fn a_task_taken_back_from_done_is_ticked_anew() {
     assert_eq!(check(&third), None);
     assert_eq!(third.earlier[&item(1).id].at, time(8));
     assert_eq!(third.state.changed_at, time(10));
+    assert_eq!(third.reopened_at, Some(time(10)));
 }
 
 /// What a decision needs beside the record: every agent that owned the task, also one that gave it

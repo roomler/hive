@@ -134,6 +134,9 @@ pub struct Kept {
     /// who wrote it, or `None` where Hive did. Where two events give one id other words, which no
     /// change that Hive admits does, the one who wrote the later words.
     pub lines: BTreeMap<ChecklistItemId, Option<Actor>>,
+    /// When it was last taken back from `done`, or `None` where it never was. What was judged
+    /// before says nothing of the work since.
+    pub reopened_at: Option<Timestamp>,
     /// For a task that was taken back from `done`: the lines that were ticked before, each with the
     /// tick that it had then. None of them counts any more.
     pub earlier: BTreeMap<ChecklistItemId, Check>,
@@ -377,11 +380,13 @@ impl Facts {
     /// The task as these facts give it with what a decision needs, where they hold an event of it.
     fn kept(&self, id: TaskId) -> Option<Kept> {
         let state = self.state(id)?;
+        let reopened = self.reopened();
         Some(Kept {
             written_at: self.written_at().unwrap_or(state.changed_at),
             owners: self.owners(),
             lines: self.lines(),
-            earlier: self.earlier(self.reopened()),
+            reopened_at: reopened.map(|(at, _)| at),
+            earlier: self.earlier(reopened),
             failed: self.failed(),
             state,
         })
