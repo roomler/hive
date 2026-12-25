@@ -295,7 +295,7 @@ pub(super) fn set(
     }
     let unread = folder.join(UNREAD);
     make_own_folder(&unread)?;
-    let aside = unused(&unread, &format!("{MASKED}{name}"));
+    let aside = unused(&unread, &format!("{MASKED}{name}"))?;
     write_own(&aside, &masked)?;
     // It lies there since the time of the pass, by whose clock it goes. Where the system does not
     // take that, its own time stands.
@@ -322,46 +322,47 @@ fn lies_since(path: &Path, since: SystemTime) {
 
 /// Sets the file of the spool at `file` aside, or counts it as one that cannot be searched whole. It
 /// stays where it is while nothing can search it, where the folder of the unread is a link, and where
-/// the system does not let the drain read it now, which `drained` then says.
-pub(super) fn file(file: &Path, asides: &Asides<'_>, drained: &mut Drained) -> io::Result<()> {
+/// the system does not let the drain read it, write the searched one or remove the file now, which `drained`
+/// then says.
+pub(super) fn file(file: &Path, asides: &Asides<'_>, drained: &mut Drained) {
     let Some(folder) = file.parent() else {
-        return Ok(());
+        return;
     };
     let _lock = SEGMENTS.lock().unwrap_or_else(PoisonError::into_inner);
-    let left = drained.left.len();
-    if is_own(folder) && searched(file, folder, asides, drained)? {
+    let refused = |drained: &Drained| drained.left.len() + drained.kept.len();
+    let before = refused(drained);
+    if is_own(folder) && searched(file, folder, asides, drained) {
         drained.unread += 1;
-    } else if drained.left.len() == left && fs::symlink_metadata(file).is_ok() {
+    } else if refused(drained) == before && fs::symlink_metadata(file).is_ok() {
         drained.stay += 1;
     }
     #[cfg(test)]
     if !file.exists() {
         super::testing::left(file);
     }
-    Ok(())
 }
 
 /// Moves the file at `file` into the folder of the unread of `folder` as a searched one, and says
 /// whether it did. Where the system does not let the drain remove the file now, as one that another
 /// program holds open, it stays where it is and the searched one goes again, so that the passes make no
-/// copy after the other.
-fn searched(
-    file: &Path,
-    folder: &Path,
-    asides: &Asides<'_>,
-    drained: &mut Drained,
-) -> io::Result<bool> {
+/// copy after the other. It stays as well where the system does not let the drain write the searched one,
+/// as in a folder of the unread that it does not let it enter.
+fn searched(file: &Path, folder: &Path, asides: &Asides<'_>, drained: &mut Drained) -> bool {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
     let aside = match read(file) {
-        Ok(bytes) => match set(folder, &name, &bytes, asides)? {
-            Some(aside) => Some(aside),
-            None => return Ok(false),
+        Ok(bytes) => match set(folder, &name, &bytes, asides) {
+            Ok(Some(aside)) => Some(aside),
+            Ok(None) => return false,
+            Err(error) => {
+                drained.kept.push((file.to_owned(), error.kind()));
+                return false;
+            }
         },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
         Err(error) => {
             drained.left.push((file.to_owned(), error.kind()));
-            return Ok(false);
+            return false;
         }
     };
     let bytes = fs::symlink_metadata(file).map_or(0, |metadata| metadata.len());
@@ -370,17 +371,19 @@ fn searched(
         if let Some(aside) = &aside {
             let _ = removed(aside);
         }
-        drained.left.push((file.to_owned(), error.kind()));
-        return Ok(false);
+        drained.kept.push((file.to_owned(), error.kind()));
+        return false;
     }
     if aside.is_none() {
         torn(folder, bytes, drained);
     }
-    Ok(aside.is_some())
+    aside.is_some()
 }
 
 /// Does in the folder of the unread of each harness of `home` what a pass does there: searches what
-/// an earlier build set aside, and removes what lies there too long or is too much.
+/// an earlier build set aside, and removes what lies there too long or is too much. One that the system
+/// does not let the pass read now is left to a later pass, which `drained` then says, and the pass goes
+/// on to the others.
 pub(super) fn tidied(home: &Path, asides: &Asides<'_>, drained: &mut Drained) -> io::Result<()> {
     let folders = match listed(&home.join(SPOOL)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -392,9 +395,16 @@ pub(super) fn tidied(home: &Path, asides: &Asides<'_>, drained: &mut Drained) ->
             continue;
         }
         let folder = folder.path();
+        // The pass left the folder whole, and named it.
+        if drained.left.iter().any(|(file, _)| *file == folder) {
+            continue;
+        }
         let _lock = SEGMENTS.lock().unwrap_or_else(PoisonError::into_inner);
-        earlier(&folder, asides, drained)?;
-        ended(&folder, asides.now, drained)?;
+        let tidied =
+            earlier(&folder, asides, drained).and_then(|()| ended(&folder, asides.now, drained));
+        if let Err(error) = tidied {
+            drained.left.push((folder.join(UNREAD), error.kind()));
+        }
     }
     Ok(())
 }
@@ -416,7 +426,7 @@ fn earlier(folder: &Path, asides: &Asides<'_>, drained: &mut Drained) -> io::Res
                 Err(error) => drained.left.push((path, error.kind())),
             }
         } else {
-            searched(&path, folder, asides, drained)?;
+            searched(&path, folder, asides, drained);
         }
     }
     Ok(())
@@ -509,7 +519,7 @@ fn moved_back(file: &Path, folder: &Path) -> io::Result<()> {
     held_by_none(file)?;
     #[cfg(test)]
     tests::held(file)?;
-    fs::rename(file, new_segment(folder))
+    fs::rename(file, new_segment(folder)?)
 }
 
 /// Whether what lies there `since` lies there for more than [`KEPT_DAYS`] at `now`. A clock that was

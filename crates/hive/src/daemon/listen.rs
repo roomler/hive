@@ -59,7 +59,9 @@
 //!    said once. A file that the system does not let the pass read now,
 //!    as while a program that scans files holds it, stays for the next pass, and one that did not
 //!    read in each of `MISSES` passes in a row is said once, and no hook that ends a turn waits for
-//!    it from then on, until it reads (The serving). A pass that a busy keeper ends counts the
+//!    it from then on, until it reads (The serving). So it is with the folder of a harness that the
+//!    system does not let the pass list. A file that the hub refused and that could not be set aside is
+//!    counted apart, since it reads at each pass (`Drained::kept`). A pass that a busy keeper ends counts the
 //!    files that it left before its end as any pass does, and keeps the counts of the files that
 //!    it did not reach.
 //!
@@ -180,6 +182,12 @@
 //! of that session hands it ahead of itself, or waits for the one that hands it, as for any file of
 //! its session, marked or not: the reading of the sessions reads no file whose session it knows, so
 //! later passes that the system does not let read it may mark it again.
+//!
+//! A folder of a harness that the system does not let the daemon list is held to the same: the passes mark it,
+//! and from the mark on an end passes over it, since the hook of that end could not be kept there either and
+//! would be lost. Until then the end asks for it again within its budget. The folders of other harnesses hold up
+//! no end, as their hooks need not come before it. What comes after every hook, a read or a start, never passes
+//! over a folder: a read is cut at its budget, and a start is refused.
 //!
 //! Where the budget runs out first, or the hub refuses a hook ahead of it for anything but what it
 //! holds, the rest waits for a pass, and the hook is answered `503 busy` and not taken, which its
@@ -549,7 +557,7 @@ use super::ruled::{AskedBefore, Pause, Since, stated_in};
 use super::served::{Aside, Beside, Flight, Reading, Through, Write};
 use super::sources::{Deadline, created, pause, proof_bytes, token_bytes};
 use super::spool::aside::{Asides, Back};
-use super::spool::{self, Cut, Drained, SPOOL, Spooled, UNREAD};
+use super::spool::{self, Cut, Drained, Held, SPOOL, Spooled, UNREAD};
 use super::stamp::{SEED_BYTES, STAMP, Stamp};
 use super::starting::{self, Starting, Step};
 use super::taken::Taken;
@@ -1520,6 +1528,7 @@ pub fn serve_within(
         flight: Arc::default(),
         sessions: Mutex::default(),
         missed: Mutex::default(),
+        cut: Arc::default(),
         stands,
     });
     let before: Before = Some({
@@ -1824,6 +1833,9 @@ struct Drain {
     /// marked: the handing ahead of an end passes over it, as over a file of another session,
     /// until a read of it ([`Drain::learned`], the module doc, The serving).
     missed: Mutex<HashMap<PathBuf, u32>>,
+    /// The last line of a handing that ended before its last hook, for each that asks for one
+    /// ([`End::what`]), so that it is said once until it changes ([`handed_line`]).
+    cut: Arc<Mutex<HashMap<&'static str, String>>>,
     /// Whether the home at the path is still the one of the daemon (`listen/standing.rs`).
     stands: Stands,
 }
@@ -1953,14 +1965,14 @@ impl Drain {
         spool::aside::put_back(&self.home, &spool::BOUND)
     }
 
-    /// Whether the passes of the drain missed the file of `hook` in each of [`MISSES`] passes in a
-    /// row, as the system did not let them read it, so that the handing ahead of an end passes over
+    /// Whether the passes of the drain missed the file or the folder at `path` in each of [`MISSES`] passes in
+    /// a row, as the system did not let them read it, so that the handing ahead of an end passes over
     /// it (the module doc, The serving).
-    fn marked(&self, hook: &Spooled) -> bool {
+    fn marked(&self, path: &Path) -> bool {
         self.missed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&hook.file)
+            .get(path)
             .is_some_and(|passes| *passes >= MISSES)
     }
 
@@ -1996,16 +2008,18 @@ impl Drain {
     /// Reads once the session of each hook of Claude Code in the spool that the drain does not know
     /// yet, as those that a pass left for a keeper that is busy, and forgets the files that went
     /// (the module doc, The serving): an end then reads no file that the drain knows to be of
-    /// another session. A file that does not read now is read at a later pass, or by an end. The
+    /// another session. A file that does not read now is read at a later pass, or by an end, and what
+    /// the drain knows of the files of a folder that does not open now it keeps. The
     /// reads end once the daemon stops.
     fn learn(&self) {
-        let Ok(hooks) = spool::waiting(&self.home) else {
+        let Ok((hooks, closed)) = spool::waiting_beside(&self.home) else {
             return;
         };
+        let lies_closed = |file: &Path| closed.iter().any(|folder| file.starts_with(folder));
         let listed: HashSet<&Path> = hooks.iter().map(|hook| hook.file.as_path()).collect();
         let unknown: Vec<&Spooled> = {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-            sessions.retain(|file, _| listed.contains(file.as_path()));
+            sessions.retain(|file, _| listed.contains(file.as_path()) || lies_closed(file));
             hooks
                 .iter()
                 .filter(|hook| hook.harness == HARNESS && !sessions.contains_key(&hook.file))
@@ -2228,9 +2242,13 @@ impl Drain {
         let handed = spool::hand_until(&self.home, &end.stamp, &mut hands);
         let HandsAhead { flying, waits, .. } = hands;
         match handed {
-            Ok((handed, _)) if handed.is_empty() && waits.is_empty() => None,
+            Ok((handed, _)) if handed.is_empty() && waits.is_empty() => {
+                handed_line(&self.cut, end.what(), None, false);
+                None
+            }
             Ok((handed, given)) => {
                 let (home, diagnostics) = (self.home.clone(), self.diagnostics.clone());
+                let (last, what) = (Arc::clone(&self.cut), end.what());
                 let hub = Arc::clone(&self.hub);
                 let (doors, clock) = (self.doors.clone(), Arc::clone(&self.clock));
                 Some(Ahead {
@@ -2245,14 +2263,16 @@ impl Drain {
                             now: Some(clock.now()),
                         };
                         let settled = handed.settle(taken, &asides);
-                        if let Some(line) = drained_line(&home, settled.as_ref()) {
+                        let line = drained_line(&home, settled.as_ref());
+                        if let Some(line) = handed_line(&last, what, line, settled.is_err()) {
                             diagnostics.say(line);
                         }
                     }),
                 })
             }
             Err(error) => {
-                if let Some(line) = drained_line(&self.home, Err(&error)) {
+                let line = drained_line(&self.home, Err(&error));
+                if let Some(line) = handed_line(&self.cut, end.what(), line, true) {
                     self.diagnostics.say(line);
                 }
                 (end.whose == Whose::Every).then(|| Ahead {
@@ -2283,6 +2303,14 @@ struct HandsAhead<'a> {
 }
 
 impl HandsAhead<'_> {
+    /// The harness and its folder in the spool, where `path` is that folder or lies in it.
+    fn of_harness(&self, path: &Path) -> Option<(String, PathBuf)> {
+        let spool = self.drain.home.join(SPOOL);
+        let harness = path.strip_prefix(&spool).ok()?.components().next()?;
+        let folder = spool.join(harness);
+        Some((harness.as_os_str().to_str()?.to_owned(), folder))
+    }
+
     /// Whether the budget of the end is left and the daemon serves, after a pause of `pause` where
     /// it is given ([`paused`]), or at once. A handing for which either fails ends, and the rest
     /// waits for a pass.
@@ -2303,6 +2331,22 @@ impl HandsAhead<'_> {
     }
 }
 
+/// The line `line` of a handing for `what`, where it is to be said: one that ended before its last hook, `cut`,
+/// is said once until its line changes, or a handing for the same is not cut, as [`passes`] says it.
+fn handed_line(
+    last: &Mutex<HashMap<&'static str, String>>,
+    what: &'static str,
+    line: Option<String>,
+    cut: bool,
+) -> Option<String> {
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+    if !cut {
+        last.remove(what);
+        return line;
+    }
+    line.filter(|line| last.insert(what, line.clone()).as_ref() != Some(line))
+}
+
 impl spool::Handing<Served> for HandsAhead<'_> {
     fn look(&mut self, hook: &Spooled, refused: Option<&io::Error>) -> io::Result<bool> {
         let known = self.drain.session_of(hook);
@@ -2318,7 +2362,7 @@ impl spool::Handing<Served> for HandsAhead<'_> {
         // `MISSES` passes in a row: the end passes over it, and tries no read of it again. A file
         // whose session a read gave is handed as any file of its session, marked or not, as the
         // reading of the sessions reads it no more (the module doc, The serving).
-        if known.is_none() && self.drain.marked(hook) {
+        if known.is_none() && self.drain.marked(&hook.file) {
             return Ok(false);
         }
         // No file is read past the budget. A read that the system refused now may be of a hook
@@ -2351,20 +2395,36 @@ impl spool::Handing<Served> for HandsAhead<'_> {
         Ok(true)
     }
 
-    fn segment(&mut self, _: &Path, held: bool) -> io::Result<()> {
+    fn segment(&mut self, segment: &Path, held: Held) -> io::Result<bool> {
+        // The hooks of other harnesses need not come before an end ([`HandsAhead::look`]), so nothing in
+        // their folders holds it up. Nor does its own folder once the system did not let the passes into it
+        // in each of `MISSES` passes in a row: its hook could not be kept there either, and would be lost.
+        // What comes after every hook never passes over one.
+        if matches!(self.end.whose, Whose::Session(_))
+            && let Some((harness, folder)) = self.of_harness(segment)
+            && (harness != HARNESS
+                || (matches!(held, Held::BySystem(_)) && self.drain.marked(&folder)))
+        {
+            return Ok(false);
+        }
         // No segment is read past the budget. One whose lock writers hold is asked for again after
         // a pause, within the budget: a writer holds its lock for one write, and one that stopped
         // inside it holds the end no longer than its budget.
-        if self.left(held.then_some(LOCK_AGAIN_AFTER)) {
-            return Ok(());
+        if self.left((held != Held::Not).then_some(LOCK_AGAIN_AFTER)) {
+            return Ok(true);
         }
         let what = self.end.what();
-        Err(io::Error::other(if held {
-            format!("writers held a segment of the spool past the budget of {what}")
-        } else {
-            format!(
+        Err(io::Error::other(match held {
+            Held::ByWriters => {
+                format!("writers held a segment of the spool past the budget of {what}")
+            }
+            Held::BySystem(kind) => format!(
+                "the system did not let the handing read {} within the budget of {what} ({kind})",
+                segment.display()
+            ),
+            Held::Not => format!(
                 "the budget of {what} ran out before the segments of the spool ahead of it were read"
-            )
+            ),
         }))
     }
 
@@ -2777,6 +2837,7 @@ fn passes(
 ) {
     let (mut left, mut stay) = (None, None);
     let mut backs = Backs(MISSES);
+    let mut keeps = HashMap::new();
     while !stopping.load(Ordering::SeqCst) {
         if let Some(line) = backs.ask(home, &mut put_back) {
             say(line);
@@ -2788,15 +2849,17 @@ fn passes(
             say(line);
         }
         // A pass that a take ended counts what it left before its end (the module doc, The start).
-        let (unread, whole) = match &drained {
-            Ok(drained) => (&drained.left, true),
-            Err(cut) => (&cut.drained.left, false),
+        let (did, whole) = match &drained {
+            Ok(drained) => (drained, true),
+            Err(cut) => (&cut.drained, false),
         };
-        let lines = missed(
+        let mut lines = missed(
             &mut misses.lock().unwrap_or_else(PoisonError::into_inner),
-            unread,
+            &did.left,
             whole,
+            unread_line,
         );
+        lines.extend(missed(&mut keeps, &did.kept, whole, kept_line));
         for line in lines {
             say(line);
         }
@@ -2852,6 +2915,7 @@ fn missed(
     misses: &mut HashMap<PathBuf, u32>,
     left: &[(PathBuf, io::ErrorKind)],
     whole: bool,
+    says: fn(&Path, io::ErrorKind) -> String,
 ) -> Vec<String> {
     if whole {
         let unread: HashSet<&Path> = left.iter().map(|(file, _)| file.as_path()).collect();
@@ -2862,10 +2926,7 @@ fn missed(
         let passes = misses.entry(file.clone()).or_default();
         *passes = passes.saturating_add(1);
         if *passes == MISSES {
-            lines.push(format!(
-                "hive daemon: the system did not let the drain read or move the file {} of the spool in {MISSES} passes in a row ({kind}), so it stays for a later pass, and no hook that ends a turn or a session waits for it until it reads",
-                file.display()
-            ));
+            lines.push(says(file, *kind));
         }
     }
     lines
@@ -3316,6 +3377,36 @@ fn scanned(
         said.extend(rules.take(defined.rules.clone()));
     }
     (Some(defined), said)
+}
+
+/// The line that says a file or a folder of the spool that [`MISSES`] passes in a row did not read.
+fn unread_line(path: &Path, kind: io::ErrorKind) -> String {
+    let shown = path.display();
+    if !path.is_dir() {
+        return format!(
+            "hive daemon: the system did not let the drain read or move the file {shown} of the spool in {MISSES} passes in a row ({kind}), so it stays for a later pass, and no hook that ends a turn or a session waits for it until it reads"
+        );
+    }
+    let folder = format!(
+        "hive daemon: the system did not let the drain into the folder {shown} of the spool in {MISSES} passes in a row ({kind})"
+    );
+    if path.file_name().is_some_and(|name| name == UNREAD) {
+        return format!(
+            "{folder}, so what the daemon refuses for what it holds stays in the spool until the folder opens"
+        );
+    }
+    format!(
+        "{folder}, so what it holds stays for a later pass. Until the folder opens, a command that starts a session is refused as busy, a read of the API waits up to {} seconds and goes without its hooks, and a hook that ends a turn or a session no longer waits for them",
+        READ_BUDGET.as_secs()
+    )
+}
+
+/// The line that says a file which the daemon refused and could not set aside in [`MISSES`] passes in a row.
+fn kept_line(file: &Path, kind: io::ErrorKind) -> String {
+    format!(
+        "hive daemon: the daemon refused the file {} of the spool for what it holds, and the system did not let it set the file aside in {MISSES} passes in a row ({kind}), so it stays in the spool and is read again at each pass",
+        file.display()
+    )
 }
 
 /// Why hooks that the daemon refused stay in the spool of `home`: a link in the place of a folder of the
@@ -5838,6 +5929,7 @@ mod tests {
 
     mod aside;
     mod came;
+    mod closed_folder;
     #[cfg(unix)]
     mod keyed;
     mod once;
@@ -11039,6 +11131,7 @@ mod tests {
             flight: Arc::default(),
             sessions: Mutex::default(),
             missed: Mutex::default(),
+            cut: Arc::default(),
             stands: Arc::new(|| true),
         })
     }
@@ -12287,6 +12380,49 @@ mod tests {
         }
     }
 
+    /// A folder of the spool that the system does not let the daemon enter is said once over the passes, by
+    /// its name, while the first of them takes the hooks of the other folders.
+    #[test]
+    fn a_folder_of_the_spool_that_nobody_may_enter_is_said_once() {
+        let home = TestHome::new("closed").expect("a home of the test");
+        for (n, harness) in [(1, "claude-code"), (2, "other-harness")] {
+            spool::keep(home.folder(), harness, &stamp_at(n), b"{}", &spool::BOUND)
+                .expect("a hook is kept");
+        }
+        let folder = home.folder().join(SPOOL).join("claude-code");
+        let closed = spool::testing::closed(&folder);
+        let (tick, ticks) = mpsc::channel::<()>();
+        for _ in 0..=MISSES {
+            tick.send(()).expect("the ticks of the passes");
+        }
+        drop(tick);
+        let (mut said, mut took) = (Vec::new(), Vec::new());
+        passes(
+            home.folder(),
+            &ticks,
+            &AtomicBool::new(false),
+            &Mutex::default(),
+            || Ok(Back::default()),
+            || {
+                let drained = spool::drain(home.folder(), |_, _| Ok(()));
+                took.push(drained.as_ref().map(|drained| drained.taken).ok());
+                drained
+            },
+            |line| said.push(line),
+        );
+        drop(closed);
+        let passes = usize::try_from(MISSES).expect("a few") + 2;
+        assert_eq!(took[0], Some(1), "the other folder goes on");
+        assert_eq!(took[1..], vec![Some(0); passes - 1]);
+        let named = format!("into the folder {} of the spool", folder.display());
+        let once = said.iter().filter(|line| line.contains(&named)).count();
+        assert_eq!(once, 1, "{said:?}");
+        assert!(
+            !said.iter().any(|line| line.contains("in part")),
+            "{said:?}"
+        );
+    }
+
     /// A pass that a take ends, as on a keeper that is busy at every pass, counts the files that it
     /// left before its end all the same (the third narrow check of #365, N3): a file ahead of the
     /// busy keeper that the system does not let the passes read is said once after [`MISSES`] such
@@ -12365,14 +12501,14 @@ mod tests {
                 .collect()
         };
         let mut misses = HashMap::from([(a.clone(), 1), (b.clone(), 2)]);
-        let lines = missed(&mut misses, &left(&[&a, &c]), false);
+        let lines = missed(&mut misses, &left(&[&a, &c]), false, unread_line);
         assert_eq!(
             misses,
             HashMap::from([(a.clone(), 2), (b.clone(), MISSES - 1), (c.clone(), 1)]),
             "a pass that a take ended counts what it left, and forgets none"
         );
         assert!(lines.is_empty(), "no file reached {MISSES}: {lines:?}");
-        let lines = missed(&mut misses, &left(&[&b, &c]), true);
+        let lines = missed(&mut misses, &left(&[&b, &c]), true, unread_line);
         assert_eq!(
             misses,
             HashMap::from([(b.clone(), MISSES), (c.clone(), 2)]),
@@ -12551,7 +12687,7 @@ mod tests {
             || drain.pass(),
             |_| {},
         );
-        let (marked, session) = (drain.marked(&hook), drain.session_of(&hook));
+        let (marked, session) = (drain.marked(&hook.file), drain.session_of(&hook));
         // The last of those passes counts the file after the read forgot the mark, as its take did
         // not read it, so `MISSES - 1` more passes that the system does not let read the file mark
         // it again: the reading of the sessions does not read it, as it knows its session.
@@ -12571,7 +12707,7 @@ mod tests {
             |_| {},
         );
         spool::testing::refuse_reads(0, io::ErrorKind::WouldBlock);
-        let again = drain.marked(&hook);
+        let again = drain.marked(&hook.file);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -12618,7 +12754,7 @@ mod tests {
             self.hands.look(hook, refused)
         }
 
-        fn segment(&mut self, segment: &Path, held: bool) -> io::Result<()> {
+        fn segment(&mut self, segment: &Path, held: Held) -> io::Result<bool> {
             self.hands.segment(segment, held)
         }
 
