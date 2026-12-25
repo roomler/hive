@@ -5,7 +5,7 @@
 //! with its stamp to the daemon that the `api.json` of the home names, and keeps it in the spool
 //! under the same stamp where no daemon takes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -22,6 +22,7 @@ use hive::daemon::lock::HomeLock;
 use hive::daemon::sources::pause;
 use hive::daemon::spool::{BOUND, Kept, keep, waiting};
 use hive::daemon::stamp::{SEED_BYTES, STAMP, Stamp};
+use hive_api::contract::cursor::AnyUuid;
 use hive_api::contract::door::API_FILE;
 use hive_api::contract::live::EventItem;
 use hive_core::time::Timestamp;
@@ -342,10 +343,20 @@ const BEFORE: [&str; 2] = [
 ];
 const AFTER: &str = r#"{"hook_event_name":"SubagentStart","session_id":"followed","agent_id":"w2","agent_type":"Plan"}"#;
 
+/// How many starts [`BEFORE`] and [`AFTER`] hold: of the session and of its two workers. The daemon
+/// decides the placement of each in a job of its own, after the one that answers the hook.
+const STARTED: usize = 3;
+
+/// The id of `item` where it is the decision of a placement.
+fn placed(id: AnyUuid, item: &serde_json::Value) -> Option<AnyUuid> {
+    (item["event"]["kind"] == "placement.decided").then_some(id)
+}
+
 /// A stream that follows the log ends whole at the stop of the restart, and connects again to the
 /// daemon that the restart started, with the cursor of its last frame and the new token: its
 /// backlog is what a list after that cursor gives, and no reset, since the cursor is a position of
-/// the store that the restart kept.
+/// the store that the restart kept. Another stream says before that when the last placement is decided,
+/// so that nothing is written between the backlog and the list.
 #[test]
 fn a_stream_connects_again_after_a_restart_with_its_cursor() {
     let home = Started::new("followed");
@@ -373,7 +384,21 @@ fn a_stream_connects_again_after_a_restart_with_its_cursor() {
         "the stream ends whole at the stop of the daemon, so that its client connects again"
     );
     assert_ne!(daemon.token(), token, "the restart draws a new token");
+    let (status, mut follows) = open(&daemon, Some(&cursor));
+    assert_eq!(status, 200, "a stream follows the decisions");
     hook(&daemon, AFTER);
+    let mut decided: BTreeSet<AnyUuid> = every_event(&daemon)
+        .iter()
+        .filter_map(|(id, item)| placed(*id, item))
+        .collect();
+    while decided.len() < STARTED {
+        let got = follows.next();
+        if let (Some("event"), Some(data)) = (got.event.as_deref(), &got.data) {
+            let item: EventItem = serde_json::from_str(data).expect("an item");
+            decided.extend(placed(item.id().expect("an id"), &kept(&item)));
+        }
+    }
+    drop(follows);
     let (status, mut again) = open(&daemon, Some(&cursor));
     assert_eq!(status, 200, "the stream connects again");
     let mut backlog = BTreeMap::new();
