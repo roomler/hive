@@ -21,6 +21,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { Api, type Send } from "../../src/api/client.ts";
+import { sifts } from "../../src/api/empty.ts";
 import type { AgentId, RunId } from "../../src/api/generated.ts";
 import { all } from "../../src/shell/live/marks.ts";
 import { loadRun, loadRuns } from "../../src/tabs/graph/load.ts";
@@ -105,7 +106,8 @@ export async function record(running: Server, log: string, after: number): Promi
   const answers: { asked: string; answer: unknown }[] = [];
   const api = new Api(sender(running, answers), { token: () => null });
   const look = new Api(sender(running, []), { token: () => null });
-  const runs = await loadRuns(api, null, 1);
+  const installation = await look.get("installation.get");
+  const runs = await loadRuns(api, null, 1, undefined, !sifts(installation));
   const view = [...runs.live.items, ...runs.ended.items][0];
   if (view === undefined) throw new Error(`${log} at ${after} holds no run`);
   const run = view.run.id;

@@ -3,7 +3,7 @@
 //
 // | # | Route | For |
 // |---|---|---|
-// | 1 | `runs.list?ended=false`, and `runs.list?ended=true&limit=50` with its `next` on "more" | the list of runs, where the address names none |
+// | 1 | `installation.get`, then `runs.list?ended=false&empty=false`, and `runs.list?ended=true&limit=50&empty=false` with its `next` on "more" | the list of runs, where the address names none |
 // | 2 | `runs.tree` | the run card, the agent cards, and where each stands |
 // | 3 | `nodes.list` and `accounts.list` | the names of the nodes and the accounts on the cards |
 // | 4 | the cards of other kinds, each kind its own (`./kinds.ts`) | the cards of B50 |
@@ -11,6 +11,11 @@
 // | 6 | `events.list?agent=<id>&kind=session.compacted,skill.loaded&limit=1000` of the open card | its compactions and its skills |
 // | 7 | `events.list?agent=<id>&kind=session.started,session.given&limit=1000` of the open card | what its sessions were given, on a page of its own |
 // | 8 | `findings.list?run=<id>&limit=1000` | the findings on the cards that they concern (`./model/findings.ts`) |
+//
+// The lists of route 1 leave out the empty runs, in which nothing was asked. They are asked without
+// `empty`, and give those too, once the person asked for them, before which no load needs the
+// installation, and where the installation names a revision of the API before the parameter
+// (`followRuns` of `./follow.ts`).
 //
 // Routes 1 and 3 are narrowed to the chosen projects with `project=`, as the Cockpit narrows them.
 // A tree is the tree of one run and is not narrowed, and neither are its findings or what the open
@@ -67,6 +72,8 @@ export interface RunsLoaded {
   /** Whether more ended runs can be asked: the API says that more ended, and the list does not
    * ask the most that one answer gives. */
   more: boolean;
+  /** How many empty runs, in which nothing was asked, the two lists left out. */
+  empty: number;
 }
 
 /** What the open card loaded. */
@@ -120,12 +127,16 @@ export interface RunLoaded {
 
 /** The list of runs, narrowed to `chosen`, with `pages` pages of ended runs as one. The list is
  * asked whole again on every mark of the lists, so the ended runs that "more" showed stay, and the
- * API's `next` of the answer says that more ended than it holds. */
-export async function loadRuns(api: Api, chosen: ProjectId[] | null, pages: number, signal?: AbortSignal): Promise<RunsLoaded> {
+ * API's `next` of the answer says that more ended than it holds. The empty runs, in which nothing was
+ * asked, are left out and counted, unless `whole` asks for them too: the person wants them, or the
+ * daemon is of a revision before the parameter. */
+export async function loadRuns(api: Api, chosen: ProjectId[] | null, pages: number, signal: AbortSignal | undefined, whole: boolean): Promise<RunsLoaded> {
   const project = chosen ?? undefined;
-  const live = await api.get("runs.list", { query: { project, ended: false } }, signal);
-  const ended = await api.get("runs.list", { query: { project, ended: true, limit: endedLimit(pages) } }, signal);
-  return { live, ended, more: ended.next != null && endedLimit(pages + 1) > endedLimit(pages) };
+  const empty = whole ? undefined : false;
+  const live = await api.get("runs.list", { query: { project, ended: false, empty } }, signal);
+  const ended = await api.get("runs.list", { query: { project, ended: true, limit: endedLimit(pages), empty } }, signal);
+  const more = ended.next != null && endedLimit(pages + 1) > endedLimit(pages);
+  return { live, ended, more, empty: (live.left_out ?? 0) + (ended.left_out ?? 0) };
 }
 
 /** The most ended runs that one answer gives (the API's most of `limit`). */

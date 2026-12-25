@@ -18,11 +18,11 @@ const listsMark = (): Mark => ({ all: false, lists: true, runs: new Set() });
 
 test("the list of runs asks the live runs and a page of fifty ended runs, narrowed", async () => {
   const { api, asked } = answering(made());
-  await loadRuns(api, ["p1"], 1);
-  assert.deepEqual(asked, ["/v1/runs?project=p1&ended=false", "/v1/runs?project=p1&ended=true&limit=50"]);
+  await loadRuns(api, ["p1"], 1, undefined, false);
+  assert.deepEqual(asked, ["/v1/runs?project=p1&ended=false&empty=false", "/v1/runs?project=p1&ended=true&limit=50&empty=false"]);
   asked.length = 0;
-  await loadRuns(api, null, 3);
-  assert.deepEqual(asked, ["/v1/runs?ended=false", "/v1/runs?ended=true&limit=150"]);
+  await loadRuns(api, null, 3, undefined, false);
+  assert.deepEqual(asked, ["/v1/runs?ended=false&empty=false", "/v1/runs?ended=true&limit=150&empty=false"]);
 });
 
 test("more ended runs ask more pages at once, and never more than the API gives", () => {

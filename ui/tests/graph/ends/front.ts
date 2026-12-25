@@ -20,16 +20,17 @@ import { mockProgram } from "../../kit/record.ts";
 /** The folder `ui/`. */
 const UI = fileURLToPath(new URL("../../..", import.meta.url));
 
-/** How a flow changes an answer: for the path of a request, without its query, the function that
- * changes the answer, or `null` where the answer passes as the mock gave it. */
-export type Change = (path: string) => ((answer: unknown) => unknown) | null;
+/** How a flow changes an answer: for the path of a request and its query, the function that changes
+ * the answer, or `null` where the answer passes as the mock gave it. */
+export type Change = (path: string, query: URLSearchParams) => ((answer: unknown) => unknown) | null;
 
 /** A front on a port of the loopback that the system gives. */
 async function front(api: string, change: Change): Promise<{ origin: string; close(): Promise<void> }> {
   const target = new URL(api);
   const server = createServer((asked, answer) => {
     const path = asked.url ?? "/";
-    const changed = asked.method === "GET" ? change(new URL(path, api).pathname) : null;
+    const { pathname, searchParams } = new URL(path, api);
+    const changed = asked.method === "GET" ? change(pathname, searchParams) : null;
     const headers: IncomingHttpHeaders = { ...asked.headers, host: target.host };
     if (changed !== null) headers["accept-encoding"] = "identity";
     const onward = request({ host: target.hostname, port: target.port, method: asked.method, path, headers }, (back) => {
