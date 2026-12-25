@@ -76,7 +76,7 @@
 //! - **A field of a conversation says itself what becomes of its calls**, so they have no place of their own on
 //!   the screen. Of one that was closed meanwhile an end that the person has to see to is said as of every
 //!   call. Words that were typed and not sent stay with the conversation until the cockpit is left, and a
-//!   person who quits while there are such is told so once ([`UNSENT`]).
+//!   person who quits while there are such is told so once ([`unsent`]).
 //! - **The narrowing.** A new choice makes everything stale, connects the stream again after the
 //!   load of the new choice, and is remembered by the binary for the next start. A load that was
 //!   under way for the choice before is passed over.
@@ -426,6 +426,8 @@ pub struct Cockpit {
     unanswered: Vec<String>,
     /// Whether the last key was one that quits while a call had no answer.
     leaving: bool,
+    /// Whether the last frame had no room for the page, and so for nothing that a key acts on.
+    unseen: bool,
     /// The number of the conversation that was opened last.
     talks: Number,
     /// The number of the last read of a panel.
@@ -474,6 +476,7 @@ impl Cockpit {
             rest: Rest::NotAsked,
             unanswered: Vec::new(),
             leaving: false,
+            unseen: false,
             talks: Number::default(),
             readings: Reading::default(),
             reading: None,
@@ -568,6 +571,10 @@ impl Cockpit {
         if let Some(at) = self.unanswered.iter().position(|call| *call == what) {
             self.unanswered.remove(at);
         }
+        let mut own = None;
+        for extension in self.extensions {
+            own = own.or(extension.answered(&what, answer));
+        }
         // A field that is in sight says itself how its call ended, and one that was closed cannot.
         let mut is_said = false;
         if let Some(at) = self.told.iter().position(|(call, ..)| *call == what) {
@@ -582,7 +589,9 @@ impl Cockpit {
         let mut taken = TAKEN;
         if self.held.as_ref() == Some(&what) {
             self.held = None;
-            if let Some(Overlay::Panel(panel)) = &self.view.overlay {
+            if answer.is_ok()
+                && let Some(Overlay::Panel(panel)) = &self.view.overlay
+            {
                 taken = panel.taken().unwrap_or(TAKEN);
             }
             let stays = match (answer, &mut self.view.overlay) {
@@ -620,12 +629,12 @@ impl Cockpit {
         if core::mem::take(&mut self.leaving) {
             self.note = None;
         }
-        let said = match answer {
+        let said = own.unwrap_or_else(|| match answer {
             Ok(()) => taken.to_owned(),
             Err(Undone::Refused(_, why) | Undone::Conflict(why)) => format!("Refused. {why}"),
             Err(Undone::NotKnown(why)) => format!("{UNKNOWN} {why}"),
             Err(Undone::NotSent(why)) => format!("Not sent: {why}."),
-        };
+        });
         if !is_said {
             self.outcomes
                 .push(Outcome::of(&what, &said, answer.is_err()));
@@ -654,15 +663,14 @@ impl Cockpit {
     /// What is said to a person who quits while calls have no answer: under the name of the first of
     /// them, with how many more there are, and that words were not sent, where some were not.
     fn waits_to_leave(&mut self) -> Option<Outcome> {
-        let holds = self.view.holds_words();
+        let holds = self.holds_words();
         let Some(first) = self.unanswered.first() else {
-            return holds.then(|| Outcome::of("", UNSENT, true));
+            return holds.map(|place| Outcome::of("", &unsent(&place), true));
         };
         let more = self.unanswered.len() - 1;
-        let said = if holds {
-            leaving_words(more)
-        } else {
-            leaving(more)
+        let said = match holds {
+            Some(place) => leaving_words(more, &place),
+            None => leaving(more),
         };
         Some(Outcome::of(first, &said, true))
     }
@@ -707,6 +715,7 @@ impl Cockpit {
             Rest::Since(_) if drawn.completes => Rest::Since(now),
             since => since,
         };
+        self.unseen = !drawn.page;
         let stands = drawn.page && self.outcome.is_some() && !self.asks();
         self.stood = stands.then(|| self.stood.unwrap_or(now));
     }
@@ -876,7 +885,14 @@ impl Cockpit {
             }
             return;
         }
+        if let Some(Overlay::Panel(panel)) = &mut self.view.overlay {
+            panel.read_at(read);
+        }
         let leaves = matches!(key, Key::Esc | Key::Ctrl('c'));
+        // A conversation has a field, and nobody sends or interrupts what they do not see.
+        if !leaves && self.unseen && self.talks_now() {
+            return;
+        }
         if !leaves && self.held.is_some() {
             return;
         }
@@ -985,7 +1001,15 @@ impl Cockpit {
     /// Whether a cockpit that is left now leaves something that the person does not know: a call with no
     /// answer, words of one that they did not see, or words that were not sent.
     fn has_what_would_be_lost(&mut self) -> bool {
-        !self.unanswered.is_empty() || self.has_unseen() || self.view.holds_words()
+        !self.unanswered.is_empty() || self.has_unseen() || self.holds_words().is_some()
+    }
+
+    /// Where words stand that the person wrote and that were not sent, in a conversation or with an extension.
+    fn holds_words(&mut self) -> Option<String> {
+        let field = self.view.holds_words().then_some(IN_A_CONVERSATION);
+        let kept = self.extensions.iter().filter_map(|part| part.holds_words());
+        let places: Vec<&str> = field.into_iter().chain(kept).collect();
+        (!places.is_empty()).then(|| places.join(" and "))
     }
 
     /// A new choice of projects.
@@ -1253,19 +1277,26 @@ pub fn leaving(more: usize) -> String {
     )
 }
 
-/// What is said to a person who quits while words that they typed were not sent.
-pub const UNSENT: &str = "What you wrote in a conversation was not sent, and it is lost when Hive leaves. The same key once more leaves now.";
+/// Where the words of a field stand.
+const IN_A_CONVERSATION: &str = "in a conversation";
+
+/// What is said to a person who quits while words that they typed were not sent, with where these stand.
+pub fn unsent(place: &str) -> String {
+    format!(
+        "What you wrote {place} was not sent, and it is lost when Hive leaves. The same key once more leaves now."
+    )
+}
 
 /// What is said to a person who quits while words that they typed were not sent, and a call has no answer and
 /// `more` calls have none either.
-pub fn leaving_words(more: usize) -> String {
+pub fn leaving_words(more: usize, place: &str) -> String {
     let (calls, them) = match more {
         0 => ("this call".to_owned(), "it"),
         1 => ("this call and one more".to_owned(), "them"),
         more => (format!("this call and {more} more"), "them"),
     };
     format!(
-        "No answer came yet to {calls}, and what you wrote in a conversation was not sent. The same key once more leaves now: what became of {them} is then not known, and your words are lost."
+        "No answer came yet to {calls}, and what you wrote {place} was not sent. The same key once more leaves now: what became of {them} is then not known, and your words are lost."
     )
 }
 
@@ -1796,6 +1827,84 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    thread_local! {
+        /// The calls whose end the extension of the test heard, and whether it keeps words.
+        static HEARD: core::cell::RefCell<Vec<(String, bool)>> = core::cell::RefCell::default();
+        static WORDS: core::cell::Cell<Option<&'static str>> = const { core::cell::Cell::new(None) };
+    }
+
+    /// An extension that hears how each call ended, has words for one that is not known, and keeps words.
+    struct Hears;
+
+    impl Extension for Hears {
+        fn bindings(&self) -> &'static [Binding] {
+            &[]
+        }
+
+        fn on_key(&self, _: Key, _: Option<&Selected>, _: &Page) -> Option<Reply> {
+            None
+        }
+
+        fn answered(&self, what: &str, answer: &Result<(), Undone>) -> Option<String> {
+            HEARD.with_borrow_mut(|heard| heard.push((what.to_owned(), answer.is_ok())));
+            matches!(answer, Err(Undone::NotKnown(_))).then(|| "Look first.".to_owned())
+        }
+
+        fn holds_words(&self) -> Option<&'static str> {
+            WORDS.get()
+        }
+    }
+
+    #[test]
+    fn an_extension_hears_how_a_call_ended_also_with_its_panel_closed() {
+        for closes in [false, true] {
+            HEARD.take();
+            let mut cockpit = asking();
+            cockpit.extensions = &[&Asks, &Hears];
+            typed(&mut cockpit, Key::Char('r'), at(0));
+            cockpit.drawn(at(0), WHOLE);
+            let sent = typed(&mut cockpit, Key::Enter, at(2_000));
+            assert!(sent.iter().any(|effect| matches!(effect, Effect::Ask(_))));
+            if closes {
+                typed(&mut cockpit, Key::Esc, at(3_000));
+                assert_eq!(open(&cockpit), None);
+            }
+            let what = pause().what;
+            let answer = Err(Undone::NotKnown("nothing came".to_owned()));
+            cockpit.on(
+                Input::Answered {
+                    what: what.clone(),
+                    answer,
+                },
+                at(4_000),
+            );
+            assert_eq!(HEARD.take(), [(what, false)]);
+            let said = cockpit
+                .outcome
+                .as_ref()
+                .map(|outcome| outcome.said.as_str());
+            assert_eq!(said, Some("Look first."), "{closes}");
+        }
+    }
+
+    #[test]
+    fn a_person_who_quits_is_told_once_of_the_words_that_an_extension_keeps() {
+        let mut cockpit = asking();
+        cockpit.extensions = &[&Hears];
+        WORDS.set(Some("for a test"));
+        assert!(!typed(&mut cockpit, Key::Char('q'), at(0)).contains(&Effect::Quit));
+        let said = cockpit
+            .outcome
+            .as_ref()
+            .map(|outcome| outcome.said.as_str());
+        assert_eq!(said, Some(super::unsent("for a test").as_str()));
+        assert!(typed(&mut cockpit, Key::Char('q'), at(1_000)).contains(&Effect::Quit));
+        WORDS.set(None);
+        let mut cockpit = asking();
+        cockpit.extensions = &[&Hears];
+        assert!(typed(&mut cockpit, Key::Char('q'), at(0)).contains(&Effect::Quit));
     }
 
     #[test]

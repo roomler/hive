@@ -280,7 +280,7 @@ impl Field for Written {
     fn on_key(&mut self, key: Key, _: Timestamp) -> Does {
         match key {
             Key::Char('w') if !self.typing => self.typing = true,
-            Key::Char('s') if !self.typing => return Does::Open(Box::new(Sure)),
+            Key::Char('s') if !self.typing => return Does::Open(Box::new(Sure::default())),
             Key::Esc => self.typing = false,
             Key::Enter => return Does::Send(call("a prompt")),
             Key::Ctrl('c') => return Does::Quit,
@@ -321,8 +321,9 @@ fn call(what: &str) -> Ask {
     }
 }
 
-/// A question that a yes answers.
-struct Sure;
+/// A question that a yes answers. It says when its last key was read.
+#[derive(Default)]
+struct Sure(Option<Timestamp>);
 
 impl Panel for Sure {
     fn title(&self) -> String {
@@ -330,7 +331,11 @@ impl Panel for Sure {
     }
 
     fn lines(&self, _: u16) -> Vec<String> {
-        vec!["y".to_owned()]
+        vec![format!("y, read at {:?}", self.0)]
+    }
+
+    fn read_at(&mut self, read: Timestamp) {
+        self.0 = Some(read);
     }
 
     fn on_key(&mut self, key: Key) -> PanelStep {
@@ -493,7 +498,7 @@ fn a_person_who_quits_with_words_and_a_call_is_told_of_both() {
     let said = cockpit.outcome.clone().expect("it is said");
     assert_eq!(
         (said.what.as_str(), said.said),
-        ("a prompt", leaving_words(0))
+        ("a prompt", leaving_words(0, "in a conversation"))
     );
     // Once the call has its answer the words are lost all the same, so the cockpit stays with them.
     let what = "a prompt".to_owned();
@@ -501,6 +506,50 @@ fn a_person_who_quits_with_words_and_a_call_is_told_of_both() {
     let effects = cockpit.on(Input::Answered { what, answer }, at);
     assert!(!effects.contains(&Effect::Quit));
     let said = cockpit.outcome.clone().expect("it is said");
-    assert_eq!(said.said, UNSENT);
+    assert_eq!(said.said, unsent("in a conversation"));
     assert!(keys(&mut cockpit, &mut at, &[Key::Ctrl('c')]).contains(&Effect::Quit));
+}
+
+#[test]
+fn a_panel_hears_when_each_key_was_read_also_of_one_that_is_passed_over() {
+    let (mut cockpit, mut at, _) = written();
+    keys(&mut cockpit, &mut at, &[Key::Char('s')]);
+    let soon = hive_core::time::Duration::from_millis(1).expect("a time");
+    let soon = at.checked_add(soon).expect("a time");
+    // It answers nothing, since the question was not in sight for long enough.
+    cockpit.on(Input::Key(Key::Char('y'), soon), soon);
+    assert!(cockpit.asks());
+    let read = format!("read at {:?}", Some(soon));
+    assert!(screen(&cockpit).contains(&read), "{read}");
+}
+
+#[test]
+fn no_key_but_the_two_that_leave_counts_while_the_conversation_is_on_no_frame() {
+    let (mut cockpit, mut at, _) = written();
+    keys(&mut cockpit, &mut at, &[Key::Char('w'), Key::Char('a')]);
+    let small = Drawn {
+        page: false,
+        open: false,
+        completes: false,
+    };
+    let unseen = |cockpit: &mut Cockpit, key| {
+        cockpit.drawn(at, small);
+        cockpit.on(Input::Key(key, at), at)
+    };
+    for key in [Key::Enter, Key::Char('b'), Key::Backspace, Key::Char('s')] {
+        assert_eq!(unseen(&mut cockpit, key), [], "{key:?}");
+    }
+    assert!(screen(&cockpit).contains("words [a]"));
+    unseen(&mut cockpit, Key::Esc);
+    assert_eq!(unseen(&mut cockpit, Key::Char('s')), [], "nothing opens");
+    assert!(!cockpit.asks());
+    // From the frame on that shows it, the keys count again.
+    let shown = Drawn {
+        page: true,
+        open: true,
+        completes: false,
+    };
+    cockpit.drawn(at, shown);
+    keys(&mut cockpit, &mut at, &[Key::Char('w'), Key::Char('b')]);
+    assert!(screen(&cockpit).contains("words [ab]"));
 }
