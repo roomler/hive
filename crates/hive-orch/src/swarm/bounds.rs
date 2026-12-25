@@ -10,15 +10,8 @@ use hive_core::id::ReportedName;
 use hive_core::name::RoleName;
 use hive_core::spine::Hosting;
 use hive_core::time::Timestamp;
-
-/// The deepest that any run may go, whatever its definition says.
-pub const DEPTH_MOST: u32 = 4;
-
-/// The most workers at once of any run.
-pub const CONCURRENT_MOST: u32 = 16;
-
-/// The most workers that any run starts over its whole life.
-pub const WORKERS_MOST: u32 = 200;
+use hive_registry::kinds::role::RoleDefinition;
+use hive_registry::kinds::swarm::{CONCURRENT_MOST, DEPTH_MOST, SwarmDefinition, WORKERS_MOST};
 
 /// How often the work of one worker may come back with findings from one role before the person decides, and
 /// how many reviewers may end without a result.
@@ -115,6 +108,39 @@ impl fmt::Display for BoundsError {
 impl core::error::Error for BoundsError {}
 
 impl Bounds {
+    /// The bounds of a run of a swarm that starts now. `role` gives the definition of a role, where there is
+    /// one, which says how its workers are hosted where the swarm does not.
+    ///
+    /// # Errors
+    ///
+    /// As [`Bounds::new`]. A swarm that the registry loaded has none of them.
+    pub fn of<'a>(
+        swarm: &SwarmDefinition,
+        role: impl Fn(&RoleName) -> Option<&'a RoleDefinition>,
+        now: Timestamp,
+    ) -> Result<Self, BoundsError> {
+        let limits = &swarm.limits;
+        let roles = swarm.workers.iter().map(|worker| RoleBound {
+            role: worker.role.clone(),
+            most: worker.max,
+            hosting: swarm.hosting(worker, role(&worker.role)),
+            worktree: worker.worktree,
+        });
+        let verify = swarm.verify.iter().map(|verify| Verify {
+            on: verify.on.clone(),
+            by: verify.by.clone(),
+        });
+        Self::new(BoundsFields {
+            depth: limits.depth,
+            concurrent: limits.concurrent,
+            workers: limits.workers,
+            // A clock at the end of time leaves none for a worker.
+            until: now.checked_add(limits.wall_clock).unwrap_or(now),
+            roles: roles.collect(),
+            verify: verify.collect(),
+        })
+    }
+
     /// The bounds of these fields, or the first reason why they are none.
     ///
     /// # Errors

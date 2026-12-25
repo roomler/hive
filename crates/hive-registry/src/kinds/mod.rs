@@ -95,21 +95,7 @@ pub fn every() -> Kinds {
             personal: false,
         })
         // B43
-        .later(Later {
-            kind: "swarm",
-            block: "B43",
-            patterns: &[
-                Pattern {
-                    scope: Installation,
-                    glob: "swarms/*.yaml",
-                },
-                Pattern {
-                    scope: Project,
-                    glob: "swarms/*.yaml",
-                },
-            ],
-            personal: false,
-        })
+        .with(swarm::SwarmKind)
         // B46
         .with(template::TemplateKind)
         // B44

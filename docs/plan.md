@@ -145,7 +145,7 @@ allow = ["tag:hive"]
 ```
 
 ```yaml
-# .hive/swarms/block-delivery.yaml   (syntax not final)
+# .hive/swarms/block-delivery.yaml
 name: block-delivery
 coordinator: { role: coordinator }
 workers:

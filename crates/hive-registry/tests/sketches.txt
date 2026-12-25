@@ -14,7 +14,7 @@ docs/concepts/rotation.md #1 markdown: not a definition
 docs/concepts/router.md #1 toml .hive/router.toml: loads, router
 docs/concepts/sanitizer.md #1 toml ~/.hive/sanitizer.toml: waits for B30, sanitizer
 docs/concepts/scheduler.md #1 toml .hive/schedules.toml: waits for B47, schedule
-docs/concepts/swarm.md #1 yaml .hive/swarms/feature-delivery.yaml: waits for B43, swarm
+docs/concepts/swarm.md #1 yaml .hive/swarms/feature-delivery.yaml: loads, swarm
 docs/concepts/task-and-checklist.md #1 yaml: not a definition
 docs/concepts/template.md #1 yaml .hive/templates/rig-check.yaml: loads, template
 docs/concepts/template.md #2 yaml .hive/templates/second-opinion.yaml: loads, template

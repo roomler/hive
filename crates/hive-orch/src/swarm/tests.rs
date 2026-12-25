@@ -1,10 +1,17 @@
+use std::path::Path;
+
 use hive_core::event::tool::ToolOutcome;
 use hive_core::id::{AgentId, ExternalId, RANDOM_BYTES, ReportedName, SessionId};
 use hive_core::name::{AgentName, RoleName};
 use hive_core::spine::Hosting;
 use hive_core::time::Timestamp;
+use hive_registry::file::{Memory, Root};
+use hive_registry::kind::Kinds;
+use hive_registry::kinds::role::RoleKind;
+use hive_registry::kinds::swarm::{CONCURRENT_MOST, DEPTH_MOST, SwarmKind, WORKERS_MOST, role_of};
+use hive_registry::registry::load;
 
-use super::bounds::{CONCURRENT_MOST, DEPTH_MOST, REVIEWS_MOST, WORKERS_MOST};
+use super::bounds::REVIEWS_MOST;
 use super::*;
 
 mod drawn;
@@ -879,4 +886,52 @@ fn a_definition_gives_no_run_without_a_bound() {
     let by: Vec<_> = bounds.reviewers(&role("developer")).collect();
     assert_eq!(by, [&role("reviewer")]);
     assert_eq!(bounds.reviewers(&role("tester")).count(), 0);
+}
+
+/// Every way to write the hosting, the isolation and the check of a role, with every way that its role file
+/// says the hosting: what the registry loads gives bounds, and what it refuses would have given none.
+#[test]
+fn a_swarm_that_loads_gives_the_bounds_of_a_run() {
+    let mut loaded = 0;
+    for hosting in ["", ", hosting: in-session", ", hosting: own-session"] {
+        for isolation in ["", ", isolation: worktree"] {
+            for verify in ["", "verify: [{ role: reviewer, on: developer.done }]\n"] {
+                for role in ["", "hosting: in-session\n", "hosting: own-session\n"] {
+                    let swarm = format!(
+                        "coordinator: {{ role: lead }}\nworkers: [{{ role: developer, max: 2{hosting}{isolation} }}]\n{verify}limits: {{ wall_clock: 1s }}\n"
+                    );
+                    let home = Path::new("home");
+                    let memory = Memory::new();
+                    memory.write(&home.join("swarms").join("small.yaml"), swarm.as_bytes());
+                    memory.write(
+                        &home.join("roles").join("developer.md"),
+                        format!("---\n{role}tools: [read]\n---\n").as_bytes(),
+                    );
+                    let kinds = Kinds::new().with(RoleKind).with(SwarmKind);
+                    let snapshot = load(&kinds, &[Root::Home(home.to_owned())], &memory);
+                    let swarms = snapshot.all::<SwarmKind>();
+                    let Some(one) = swarms.first() else {
+                        assert!(hosting.ends_with("in-session"), "{swarm}");
+                        continue;
+                    };
+                    loaded += 1;
+                    let of = |name: &RoleName| role_of(&snapshot, &one.origin, name);
+                    let bounds = Bounds::of(&one.definition, of, at(0)).expect("bounds");
+                    let fields = bounds.fields();
+                    assert_eq!(
+                        (fields.depth, fields.concurrent, fields.workers),
+                        (2, 3, 40)
+                    );
+                    assert_eq!(fields.until, at(1_000));
+                    assert_eq!(fields.roles.len(), 1);
+                    assert_eq!(fields.roles[0].most, 2);
+                    assert_eq!(fields.roles[0].worktree, !isolation.is_empty());
+                    let by: Vec<_> = bounds.reviewers(&fields.roles[0].role).collect();
+                    assert_eq!(by.len(), usize::from(!verify.is_empty()));
+                }
+            }
+        }
+    }
+    // In a session of the parent there is neither a worktree nor a check.
+    assert_eq!(loaded, 3 * 2 * 2 * 3 - 3 * 3);
 }
