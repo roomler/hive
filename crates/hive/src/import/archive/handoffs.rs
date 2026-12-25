@@ -87,10 +87,12 @@ fn named(name: &str) -> Option<(Written, bool)> {
     })
 }
 
-/// The sessions that a text ties itself to. It is of the one that it names as "Session", with a capital
-/// and the id after it, which may stand between backticks, where it names no other in any way but the
-/// earlier one: that is the one that it says it goes on "from". A session that it only mentions ties
-/// nothing, and where it names two of a kind neither is known.
+/// The sessions that a text ties itself to. It is of the one that it names as "Session" at the start of a
+/// line or after a full stop, with a capital and the id after it, which may stand between backticks,
+/// where it names no other in any way but the earlier one: that is the one that it says it goes on
+/// "from". A word before the name can say anything of it, as in "Previous Session", so such a session is
+/// only mentioned: it ties nothing, and where a text names two of a kind neither is known. What the line
+/// or the heading before says of a session is not read.
 pub(super) fn ties(text: &str) -> Ties {
     let (mut own, mut earlier, mut mentioned) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     for word in ["Session", "session"] {
@@ -106,10 +108,13 @@ pub(super) fn ties(text: &str) -> Ties {
             let is_earlier = before
                 .split_whitespace()
                 .next_back()
-                .is_some_and(|word| word.eq_ignore_ascii_case("from"));
+                .is_some_and(|word| word.trim_end_matches(':').eq_ignore_ascii_case("from"));
+            // The marks of a list, of a quote and of a stress say nothing.
+            let start = before.trim_end_matches([' ', '\t', '-', '*', '_', '>', '#']);
+            let begins = start.is_empty() || start.ends_with(['\n', '.']);
             let of = if is_earlier {
                 &mut earlier
-            } else if word == "Session" {
+            } else if word == "Session" && begins {
                 &mut own
             } else {
                 &mut mentioned

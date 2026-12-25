@@ -544,6 +544,26 @@ fn a_text_is_of_the_session_that_it_says_and_of_no_other_that_it_names() {
         ),
         (format!("Session {ONE}0"), None, None),
         (format!("ASession {ONE}"), None, None),
+        (format!("Continues from: Session {ONE}"), None, session(ONE)),
+        (
+            format!("Session {TWO}\nContinues from: Session {ONE}"),
+            session(TWO),
+            session(ONE),
+        ),
+        (format!("Follows Session {ONE}."), None, None),
+        (format!("Previous Session: `{ONE}`"), None, None),
+        (
+            format!("Session {TWO}. Previous Session: {ONE}"),
+            None,
+            None,
+        ),
+        (format!("- Session: {ONE}"), session(ONE), None),
+        (format!("> Session {ONE}"), session(ONE), None),
+        (
+            format!("Written by hand. Session {ONE}"),
+            session(ONE),
+            None,
+        ),
     ] {
         assert_eq!(handoffs::ties(&text), Ties { own, earlier }, "{text}");
     }
@@ -867,4 +887,41 @@ fn an_archive_without_a_lineage_is_one() {
             "{output}"
         );
     }
+}
+
+/// The texts of an archive have a bound on their sum: what does not fit is said, with all that follows, and
+/// the archive counts as one that did not read to its end.
+#[test]
+fn the_texts_of_an_archive_have_a_bound_on_their_sum() {
+    let home = Home::new("archive-room").expect("a home of the test");
+    let names = ["a.md", "b.md", "c.md", "d.md"];
+    let files = [
+        (names[0], "12345"),
+        (names[1], "12345"),
+        (names[2], "1"),
+        (names[3], ""),
+    ];
+    let folder = root(&home, "handoffs", &files);
+    let mut reading = Reading::new(&[], &Planted);
+    assert_eq!(reading.room, TEXTS_MOST);
+    reading.room = 9;
+    let handle = reading.root(&folder).expect("the root");
+    for name in names {
+        let place = [name];
+        let file = reading.opens(&handle, &place, Hint::Other, Kind::File);
+        let file = file.expect("the file opens");
+        reading.document(&file, &place, What::Handoff, Written::Unknown, |_| {
+            Ties::default()
+        });
+    }
+    let archive = reading.done();
+    let taken: Vec<&str> = archive
+        .documents
+        .iter()
+        .map(|one| one.place.as_str())
+        .collect();
+    assert_eq!(taken, ["a.md", "d.md"], "an empty text takes no room");
+    let why: Vec<Why> = archive.kept_out.iter().map(|one| one.why).collect();
+    assert_eq!(why, [Why::Full, Why::Full]);
+    assert!(Why::Full.is_unread(), "so the preview ends with 1");
 }
