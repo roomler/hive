@@ -10,7 +10,7 @@ use hive::setup::past::Past;
 use hive::setup::record::{FileDone, HarnessDone, LogonDone, PathDone, Record};
 use hive::setup::serving::Serving;
 use hive::setup::steps::{
-    Found, Options, Outcome, Plan, State, Step, last_words, next_of_the_harness, plan,
+    Found, Options, Outcome, Plan, State, Step, last_words, next, next_of_the_harness, plan,
 };
 use hive_core::place::System;
 use hive_testkit::runner::home::Home;
@@ -283,6 +283,63 @@ fn a_daemon_of_another_program_is_stopped_before_anything_is_placed() {
     );
 }
 
+/// Setup ends with the commands that come next, by the name of the program alone where a new terminal
+/// finds this one and this home by it, and else by the program and the home.
+#[test]
+fn the_next_commands_name_what_the_terminal_runs() {
+    let mut found = found(true);
+    let outcome = |path: PathDone| Outcome {
+        setup: hive::setup::steps::FORMAT,
+        undo: false,
+        steps: Vec::new(),
+        record: Some(Record {
+            path,
+            ..record_of(&found, LogonDone::Installed)
+        }),
+    };
+    let (put, none) = (
+        outcome(PathDone::WasThere),
+        outcome(PathDone::Files { files: Vec::new() }),
+    );
+    let on = Options::default();
+    let off = Options {
+        no_path: true,
+        ..Options::default()
+    };
+    let program = found.layout.program().display().to_string();
+    let by_name = "in a new terminal: hive doctor says";
+    let says = next(&on, &put, &found, true);
+    assert!(
+        !says.contains(by_name) && says.contains(&program) && says.contains("HIVE_HOME"),
+        "a home that a terminal does not take by itself is named: {says}"
+    );
+    found.layout.default_home = true;
+    let says = next(&on, &put, &found, true);
+    assert!(
+        says.contains(by_name) && says.contains("and hive open shows"),
+        "{says}"
+    );
+    assert!(!says.contains("HIVE_HOME"), "{says}");
+    let waits = next(&on, &put, &found, false);
+    assert!(
+        waits.contains("once the daemon runs hive open"),
+        "it waits for a logon at the desktop: {waits}"
+    );
+    for (options, outcome) in [(&off, &put), (&on, &none)] {
+        let says = next(options, outcome, &found, true);
+        assert!(
+            !says.contains(by_name) && says.contains(&program),
+            "no hive is on the path: {says}"
+        );
+    }
+    found.first = Some(full(&["work", "elsewhere", "hive"]));
+    let says = next(&on, &put, &found, true);
+    assert!(
+        !says.contains(by_name) && says.contains(&program),
+        "a terminal runs another one: {says}"
+    );
+}
+
 /// Setup ends with what no step says: a page from before needs a new code where the daemon is
 /// another one now, and which other program a terminal finds first.
 #[test]
@@ -363,9 +420,18 @@ fn undo_takes_back_each_part_in_the_other_order_and_keeps_the_home() {
             },
         ]
     );
+    let of_the_home = |step: &Step| {
+        matches!(
+            step,
+            Step::Skip {
+                step: "remove_home",
+                ..
+            }
+        )
+    };
     assert!(
-        plan.steps.iter().any(|step| matches!(step, Step::Skip { step: "remove_home", says } if says.contains("is kept"))),
-        "undo keeps the home and says where it is"
+        !plan.steps.iter().any(of_the_home),
+        "a home that is not there is not said to be kept"
     );
     let remove_home = Options {
         undo: true,
@@ -856,4 +922,19 @@ fn dry_run_prints_the_steps_and_does_nothing() {
         "{outcome:?}"
     );
     assert_eq!(listed(test.folder()), before, "a dry run writes nothing");
+    let missing = test.folder().join("no-profile");
+    let words = words.map(|word| {
+        if word == profile_text {
+            missing.to_str().expect("text")
+        } else {
+            word
+        }
+    });
+    let lines = String::from_utf8(run(program, words, &home, &missing).stdout).expect("text");
+    let passed = lines
+        .lines()
+        .find(|line| line.contains("no folder of a profile"))
+        .expect("the profile that is not there is said");
+    assert!(passed.starts_with("hive setup: "), "{passed}");
+    assert!(lines.contains("hive setup would: "), "{lines}");
 }

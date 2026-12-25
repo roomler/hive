@@ -114,7 +114,7 @@ test("README placeholders are all filled", () => {
   const repository = repositoryOf(text("Cargo.toml"));
   assert.equal(repository, "roomler/hive");
   const want = {
-    "x86_64-unknown-linux-gnu": ["Hive 0.1.0-rc.1 for Linux on x86_64", "    ./hive setup", "~/.local/bin, or $XDG_BIN_HOME where it names a full path, and", "keeps your home, ~/.hive", "This build is not signed. Nothing is shown."],
+    "x86_64-unknown-linux-gnu": ["Hive 0.1.0-rc.1 for Linux on x86_64", "    ./hive setup", "~/.local/bin, or $XDG_BIN_HOME where it names a full path, and", "keeps your home, ~/.hive", "This build is not signed. The system says nothing of that. Check the archive"],
     "aarch64-unknown-linux-gnu": ["Hive 0.1.0-rc.1 for Linux on aarch64", "    ./hive setup"],
     "x86_64-pc-windows-msvc": ["Hive 0.1.0-rc.1 for Windows on x86_64", "one program, hive.exe,", "    .\\hive.exe setup", "%LOCALAPPDATA%\\Programs\\Hive\\bin", "keeps your home, %USERPROFILE%\\.hive", "This build is not signed. A browser may warn"],
     "aarch64-apple-darwin": ["Hive 0.1.0-rc.1 for macOS on Apple silicon", "    ./hive setup", "copies the program to ~/.local/bin and", "This build is not signed. Gatekeeper refuses"],

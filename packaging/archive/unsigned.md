@@ -17,5 +17,5 @@ workflow of a release made from the tag of this version. What each system shows:
   com.apple.quarantine ./hive` in the folder of the archive, or allow it once under System
   Settings, Privacy and Security, "Open Anyway". The program carries the ad hoc signature of its
   build, which Apple silicon requires. `hive setup` copies it into a new file without the mark.
-- **Linux.** Nothing is shown. Check the archive against `SHA256SUMS` and its attestation before
-  you run it.
+- **Linux.** The system says nothing of that. Check the archive against `SHA256SUMS` and its
+  attestation before you run it.

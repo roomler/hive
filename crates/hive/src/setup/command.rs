@@ -589,9 +589,7 @@ fn setup(
                 }
             }
             if outcome.done() && !options.json {
-                let mut next = steps::last_words(&options, &found);
-                next.extend(steps::next_of_the_harness(&options, &found));
-                for next in next {
+                for next in steps::all_last_words(&options, &outcome, &found, &doer) {
                     tell(output, "hive setup", &next);
                 }
             }
@@ -914,7 +912,13 @@ fn dry_run(
             tell(errors, "hive setup would fail", &ran.says);
             code = ExitCode::FAILURE;
         } else if !options.json {
-            tell(output, "hive setup would", &ran.says);
+            // A step passed over says how things are, and not what setup would do.
+            let begins = if ran.state == State::Skipped {
+                "hive setup"
+            } else {
+                "hive setup would"
+            };
+            tell(output, begins, &ran.says);
         }
     }
     code

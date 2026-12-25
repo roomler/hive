@@ -1491,6 +1491,28 @@ pub fn lines_with_the_home(
         .collect()
 }
 
+/// The folders of block B12's records that the home still holds once those of `profiles` and those in
+/// `folders` are gone, each with whether it reads. Of one that does not, nobody knows what it keeps.
+pub fn records_left(home: &Path, profiles: &[&Path], folders: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+    let taken: Vec<PathBuf> = profiles
+        .iter()
+        .flat_map(|profile| records_of(home, profile))
+        .collect();
+    let mut left: Vec<(PathBuf, bool)> = fs::read_dir(home.join("setup").join("claude"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|folder| folder.is_dir() && !taken.contains(folder) && !folders.contains(folder))
+        .filter_map(|folder| match read_kept(&OsFiles, &folder) {
+            Ok(None) => None,
+            read => Some((folder, read.is_ok())),
+        })
+        .collect();
+    left.sort();
+    left
+}
+
 /// Removes records of block B12 that [`stale`] named.
 pub fn forget(folders: &[PathBuf]) -> io::Result<()> {
     folders

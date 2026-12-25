@@ -1268,6 +1268,204 @@ fn a_database_whose_version_cannot_be_read_stops_setup_before_it_changes_anythin
     );
 }
 
+/// The last words of setup and of undo name what a person can do at that moment: setup its next
+/// commands, by the program itself where no `hive` is on the path, and undo a way to the home that
+/// does not need the program which has just gone. A second undo says of nothing that it took it out.
+#[test]
+fn the_last_words_of_setup_and_undo_can_be_followed() {
+    let folders = Folders::new("setup-prefix-words");
+    let prefix = folders.prefix.to_str().expect("a path of the test is text");
+    let said_by = |program: &Path, words: &[&str]| {
+        let mut all = vec!["setup", "--prefix", prefix, "--no-path", "--no-logon"];
+        all.extend(words);
+        let output = run(program, all, &folders.home, &folders.profile);
+        assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let line = |says: &str, holds: &str| {
+        let line = says.lines().find(|line| line.contains(holds));
+        line.unwrap_or_else(|| panic!("{holds}: {says}")).to_owned()
+    };
+    let program = folders.program();
+    let home = folders.prefix_home();
+    let own = home.join("notes of mine.txt");
+    for holds_more in [true, false] {
+        let first = said_by(this_build(), &[]);
+        let next = line(&first, "Hive is set up. Next");
+        for command in ["doctor", "open"] {
+            let named = format!("{} {command}", program.display());
+            let plain = next.replace(['"', '\''], "");
+            assert!(plain.contains(&named), "{named}: {next}");
+        }
+        assert!(next.contains("HIVE_HOME"), "it is another home: {next}");
+        if holds_more {
+            fs::write(&own, "mine").expect("a file of the person");
+        }
+        let dry = said_by(&program, &["--undo", "--dry-run"]);
+        let kept = line(&dry, "is kept, with its database");
+        assert!(
+            kept.starts_with("hive setup: ") && kept.contains(" setup --undo --remove-home"),
+            "the program is still there: {kept}"
+        );
+        assert!(kept.contains("--no-path"), "the words of the run: {kept}");
+        let undone = said_by(&program, &["--undo"]);
+        assert!(claims(&undone), "{undone}");
+        assert!(!undone.contains("Hive is set up"), "{undone}");
+        assert!(!program.exists(), "{undone}");
+        let kept = line(&undone, "is kept, with its database");
+        assert!(kept.contains(&home.display().to_string()), "{kept}");
+        assert!(
+            !kept.contains(&program.display().to_string()),
+            "the program is gone: {kept}"
+        );
+        assert_eq!(kept.contains("remove that folder"), !holds_more, "{kept}");
+        // What undo names, followed.
+        if holds_more {
+            let (_, command) = kept
+                .split_once("an unpacked archive of Hive, ")
+                .expect("the way");
+            let (command, _) = command.split_once(" removes ").expect("the way ends");
+            assert!(
+                command.contains("--no-path"),
+                "the words of the run: {kept}"
+            );
+            let gone = in_an_archive(&folders, command);
+            assert_eq!(gone.status.code(), Some(0), "{}", said(&gone));
+            assert!(own.is_file(), "the person's file stays: {}", said(&gone));
+            assert!(!home.join(FILE).exists(), "{}", said(&gone));
+            fs::remove_file(&own).expect("the person's file goes");
+            continue;
+        }
+        let dry = said_by(this_build(), &["--undo", "--dry-run"]);
+        assert!(!dry.contains("remove the record"), "there is none: {dry}");
+        let again = said_by(this_build(), &["--undo"]);
+        assert!(!claims(&again), "{again}");
+        assert!(again.contains("holds no record of setup"), "{again}");
+        let kept = line(&again, "is kept, with its database");
+        assert!(
+            kept.contains(&this_build().display().to_string()),
+            "this program stays, and takes the home: {kept}"
+        );
+        fs::remove_dir_all(&home).expect("the folder of the home is removed");
+        let gone = said_by(this_build(), &["--undo"]);
+        assert!(!claims(&gone), "{gone}");
+        assert!(!gone.contains("is kept, with its database"), "{gone}");
+    }
+}
+
+/// Where the home alone keeps the status line that the person had before setup, undo names no folder to
+/// remove: it names the program of an archive, and that one says the line before it goes.
+#[test]
+fn undo_sends_nobody_to_remove_the_only_copy_of_their_status_line() {
+    let mine = "mine --with words";
+    // The person took all of Hive's out by hand, or spoilt the file, which holds nothing of Hive then.
+    for (word, now) in [
+        ("setup-prefix-line", "{}"),
+        ("setup-prefix-spoilt", "{ \"hooks\": "),
+    ] {
+        let folders = Folders::new(word);
+        let settings = folders.profile.join("settings.json");
+        let before = format!(r#"{{"statusLine": {{"type": "command", "command": "{mine}"}}}}"#);
+        fs::write(&settings, before).expect("the settings are written");
+        let words = ["--no-logon"];
+        outcome(&folders.setup(this_build(), &words), 0);
+        fs::write(&settings, now).expect("the person writes");
+        let undone = outcome(
+            &folders.setup(&folders.program(), &["--no-logon", "--undo"]),
+            0,
+        );
+        let kept = undone.steps.iter().find(|ran| ran.step == "remove_home");
+        let kept = &kept.expect("undo says what becomes of the home").says;
+        assert!(!kept.contains("remove that folder"), "{word}: {kept}");
+        assert!(kept.contains("names each status line"), "{word}: {kept}");
+        let (_, command) = kept
+            .split_once("an unpacked archive of Hive, ")
+            .expect("the way");
+        let (command, _) = command.split_once(" removes ").expect("the way ends");
+        let gone = in_an_archive(&folders, command);
+        assert_eq!(gone.status.code(), Some(0), "{word}: {}", said(&gone));
+        assert!(said(&gone).contains(mine), "{word}: {}", said(&gone));
+        assert!(!folders.prefix_home().exists(), "{word}: {}", said(&gone));
+    }
+}
+
+/// Undo of a profile that the person deleted and named with `--gone`, where the home keeps the status
+/// line of another one: the command that undo names is not refused, and ends it.
+#[test]
+fn the_way_to_the_home_is_followed_after_an_undo_with_a_profile_that_is_gone() {
+    let mine = "mine --with words";
+    let folders = Folders::new("setup-prefix-gone");
+    let second = folders.test.folder().join("second");
+    fs::create_dir_all(&second).expect("a second profile");
+    let second_word = second.to_str().expect("a path of the test is text");
+    let settings = folders.profile.join("settings.json");
+    let before = format!(r#"{{"statusLine": {{"type": "command", "command": "{mine}"}}}}"#);
+    fs::write(&settings, before).expect("the settings are written");
+    let program = folders.program();
+    let [name, first] = folders.config_dir();
+    outcome(
+        &folders.setup(
+            this_build(),
+            &["--no-logon", name, first, name, second_word],
+        ),
+        0,
+    );
+    fs::remove_dir_all(&second).expect("the person deletes a profile");
+    fs::write(&settings, "{}").expect("the person takes all of Hive's out");
+    let words = ["--no-logon", "--undo", "--gone", second_word];
+    let undone = outcome(&folders.setup(&program, &words), 0);
+    let kept = undone.steps.iter().find(|ran| ran.step == "remove_home");
+    let kept = &kept.expect("undo says what becomes of the home").says;
+    let (_, command) = kept
+        .split_once("an unpacked archive of Hive, ")
+        .unwrap_or_else(|| panic!("the way: {kept}"));
+    let (command, _) = command.split_once(" removes ").expect("the way ends");
+    let gone = in_an_archive(&folders, command);
+    assert_eq!(gone.status.code(), Some(0), "{command}: {}", said(&gone));
+    assert!(said(&gone).contains(mine), "{}", said(&gone));
+    assert!(!folders.prefix_home().exists(), "{}", said(&gone));
+}
+
+/// Whether undo says that it took something out. A step that found nothing says "nothing is
+/// removed", and no more.
+fn claims(said: &str) -> bool {
+    ["is removed", "is stopped", "daemon stopped"]
+        .iter()
+        .any(|claimed| said.replace("nothing is removed", "").contains(claimed))
+}
+
+/// Runs a command that undo printed in a folder that holds the program, as the one of an unpacked
+/// archive does, as the shell of the system reads it.
+fn in_an_archive(folders: &Folders, command: &str) -> Output {
+    let archive = folders.test.folder().join("unpacked");
+    fs::create_dir_all(&archive).expect("the folder of the archive");
+    let name = this_build().file_name().expect("a name");
+    fs::copy(this_build(), archive.join(name)).expect("the program of the archive");
+    let (shell, words) = if cfg!(windows) {
+        let command = command.split(" (in PowerShell").next().expect("a command");
+        let line = format!("{command}; exit $LASTEXITCODE");
+        let words = ["-NoProfile", "-NonInteractive", "-Command"].map(str::to_owned);
+        ("powershell", [&words[..], &[line]].concat())
+    } else {
+        ("sh", vec!["-c".to_owned(), command.to_owned()])
+    };
+    let starts = starts();
+    let child = Command::new(shell)
+        .args(words)
+        .current_dir(&archive)
+        .env("HIVE_HOME", &folders.home)
+        .env("CLAUDE_CONFIG_DIR", &folders.profile)
+        .env("HOME", folders.test.folder())
+        .env("USERPROFILE", folders.test.folder())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the shell starts");
+    drop(starts);
+    child.wait_with_output().expect("the command ends")
+}
+
 #[test]
 #[cfg(windows)]
 fn undo_from_the_installed_binary_removes_it_after_it_ends() {
