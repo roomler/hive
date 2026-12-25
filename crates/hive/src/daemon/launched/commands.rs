@@ -22,6 +22,11 @@
 //! | definitions | the person's definition of the launch, its role rendered | B11, the registry |
 //! | runs | the versions of the definitions that stand for a run of a project | B11, the registry |
 //!
+//! The placement says as well what the budgets leave the session to spend, and the harness holds the session to
+//! that amount ([`Launch::cap`]): no budget of Hive reaches into a turn that runs. A session that a budget
+//! holds is not launched where nothing is left, or where nobody knows how much, since it would start as one that
+//! no budget holds. Once a session has spent what it was given, it takes no prompt.
+//!
 //! What a launch asks of the registry is asked in the check, and whether the seams of the definitions and of
 //! the logins could serve it. The placement is asked in the job, since what it weighs is what the writer holds
 //! then, and after it the workspace, the profile and the account. A seam refuses a launch in words for the
@@ -60,6 +65,7 @@ use hive_api::server::read::{Keep, Views};
 use hive_api::server::{Answer, Asking, problem};
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
+use hive_core::cost::Money;
 use hive_core::event::session::{Ended, Interrupted, Launched as LaunchedKind, Prompted};
 use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source, agent, run};
 use hive_core::id::{AgentId, ExternalId, NodeId, PersonId, ProjectId, RunId, SessionId};
@@ -86,6 +92,7 @@ use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::parts::Serve;
 use crate::daemon::served::{Command, Decided, Deciding, Reply, Serving, Writing};
 use crate::daemon::through::Appends;
+use crate::enforce::launch::Left;
 
 /// Where a launched session runs, as the router's enforcement decides it (B36), and what started its
 /// agent.
@@ -102,6 +109,23 @@ pub struct Placed {
     /// What the log keeps of the placement: `placement.decided` of the session, and what a budget became by it.
     /// They are written with the launch, before its record and in this order.
     pub events: Vec<Event>,
+    /// What the budgets leave the session to spend, to which its harness holds it.
+    pub left: Left,
+}
+
+/// The most that the harness lets a session spend of which the budgets leave `left`, or why the session is not
+/// launched: under a budget none starts whose harness could not be told where to stop.
+fn cap_of(left: Left) -> Result<Option<Money>, NotLaunched> {
+    match left {
+        Left::Unheld => Ok(None),
+        Left::Within(Money::ZERO) => Err(NotLaunched::because(
+            "Hive launches nothing here: a budget holds this session and has nothing left for it.",
+        )),
+        Left::Within(most) => Ok(Some(most)),
+        Left::Unknown(why) => Err(NotLaunched::because(format!(
+            "Hive launches nothing here: a budget holds this session, and nobody knows what is left of it, so the harness could not be told where to stop. {why}"
+        ))),
+    }
 }
 
 /// Why a seam launches nothing, or keeps no text, in words that the person reads: they are the answer to the
@@ -709,6 +733,12 @@ impl Commands {
                 "The session {session} was stopped and has ended, so it takes no prompt."
             )));
         }
+        // Its harness would answer a prompt with the end of the turn, and the prompt would be lost.
+        if matches!(what, What::Prompt(..)) && holding.has_spent() {
+            return Err(refused(&format!(
+                "The session {session} has spent what its budget left it when it was launched, so its harness does nothing more and it takes no prompt. You can stop it, and launch another once the budget has something left."
+            )));
+        }
         let kept = &holding.kept;
         let id = EventId::new(asked.at, random()?);
         // A prompt's data is made in the job, once its text is kept as a body.
@@ -929,6 +959,10 @@ impl ToLaunch {
                 return Ok(Err(refusal));
             }
         };
+        let cap = match cap_of(placed.left) {
+            Ok(cap) => cap,
+            Err(no) => return Ok(Err(refuses("placement", no.into()).0)),
+        };
         let workspace = match workspaces.workspace(project, &placed.placement) {
             Ok(workspace) => workspace,
             Err(error) => return Ok(Err(refuses("workspace", error).0)),
@@ -979,6 +1013,7 @@ impl ToLaunch {
         launch.harness_id = Some(harness_id);
         launch.role = asked.body.role;
         launch.prompt = Some(prompt);
+        launch.cap = cap;
         Ok(Ok((What::Launch(Box::new(launch), kept), texts)))
     }
 }

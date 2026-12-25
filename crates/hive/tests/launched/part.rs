@@ -27,13 +27,14 @@ use hive::daemon::launched::keeper::{
 };
 use hive::daemon::launched::part::{
     ACT_MOST, Answers, Given, Intake, KEPT, Keeper, LAUNCHING, LIMITS, Launched, Launching, Lets,
-    NotHeld, Outcome, PENDING, Pending, SESSIONS, Versions,
+    NotHeld, Outcome, PENDING, Pending, SESSIONS, SPENT, Versions,
 };
 use hive::daemon::launched::spawn::{AGAIN_MOST, KeeperSpawn};
 use hive::daemon::live::{Growth, Watch};
 use hive::daemon::parts::{Known, Log, Part, With};
 use hive::daemon::served::{Decided, Deciding, Flight, Handing, OverStore, PartJob, Write};
 use hive::daemon::sources::SystemClock;
+use hive::enforce::launch::Left;
 use hive_adapter::{
     Adapter as _, AdapterLevel, Capability, Cx, HarnessVersion, Input, Known as KnownSessions,
     Launch, Observed, OpenCall, Standing as Stands, Tree,
@@ -73,7 +74,7 @@ use hive_store::ingest::Ingest;
 use hive_testkit::fake::claude::HARNESS;
 use hive_testkit::fake::install::{Folder, Installed, Reached};
 use hive_testkit::fake::orphan::Orphans;
-use hive_testkit::fake::script::{Awaited, SCRIPT, Script, Step, Timed};
+use hive_testkit::fake::script::{Awaited, SCRIPT, Script, Step, Timed, Usage};
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::Deadline;
 
@@ -527,6 +528,7 @@ impl Placing for Placements {
     fn place(&self, _: &ToPlace, _: &mut dyn Deciding) -> io::Result<Placed> {
         Ok(Placed {
             events: Vec::new(),
+            left: Left::Unheld,
             parent: self.0,
             step: None,
             placement: Placement::new(PlacementFields::Observed {
@@ -3964,6 +3966,176 @@ fn the_events_of_the_placement_stand_before_the_record_or_alone_where_it_refuses
         assert_eq!(record["agent"], serde_json::json!(asked.agent));
         assert_eq!(record["session"], serde_json::json!(asked.session));
     }
+}
+
+/// A placement under budgets that leave the session this.
+struct Leaves(Left);
+
+impl Placing for Leaves {
+    fn place(&self, asked: &ToPlace, deciding: &mut dyn Deciding) -> io::Result<Placed> {
+        let placed = Placements(None).place(asked, deciding)?;
+        let left = self.0.clone();
+        Ok(Placed { left, ..placed })
+    }
+}
+
+/// Every seam of a launch in `home`, under budgets that leave the session `left`.
+fn under_a_budget(home: &Path, left: Left) -> LaunchSeams {
+    LaunchSeams {
+        placement: Some(Arc::new(Leaves(left))),
+        ..every_seam(home)
+    }
+}
+
+/// A session that a budget holds does not start as one that none holds: where nothing is left, or nobody knows
+/// how much, its launch is refused in words that say it, and nothing is recorded.
+#[test]
+fn a_launch_under_a_budget_that_leaves_nothing_or_nobody_knows_what_is_refused() {
+    let unknown = "The model of this launch has no price in the table.";
+    for (left, says) in [
+        (Left::Within(Money::ZERO), "has nothing left for it"),
+        (Left::Unknown(unknown.into()), unknown),
+    ] {
+        let home = Home::new("launched-part-no-cap").expect("a folder");
+        let daemon = Daemon::new(home.folder());
+        let seams = under_a_budget(home.folder(), left);
+        let mut launched = part(seams, home.folder(), &Arc::new(Taken::default()));
+        daemon.start(&mut launched);
+        let refused = daemon
+            .ask(
+                &launched,
+                "sessions.launch",
+                None,
+                &launch_body("Pick the apples."),
+            )
+            .expect_err("a launch whose harness could not be told where to stop is refused");
+        let words = String::from_utf8_lossy(&refused.body).into_owned();
+        assert_eq!(refused.status, 422, "{words}");
+        assert!(words.contains(says), "{words}");
+        assert_eq!(daemon.memory.kinds(), Vec::<String>::new());
+        assert_eq!(launched.held(), []);
+    }
+}
+
+/// The harness of a session that a budget holds stops it at what the budget had left. The session takes no
+/// prompt from then on, and none after a restart of the daemon either, no failure is recorded of it, and a stop
+/// ends it.
+#[test]
+fn a_session_that_has_spent_what_its_budget_left_it_takes_no_prompt_until_it_is_stopped() {
+    let home = Home::new("launched-part-spent").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let request = |output| {
+        Step::Request(Usage {
+            input: 100,
+            cache_read: 0,
+            cache_write: 0,
+            output,
+            takes_ms: 1,
+            model: None,
+        })
+    };
+    // Two hundred micro-dollars in each turn, at the price of the fake harness.
+    let mut steps = vec![Step::Start { resumed_from: None }];
+    for _ in 0..3 {
+        steps.extend([Step::Await(Awaited::FollowUp), request(20), Step::Stop]);
+    }
+    steps.extend([Step::Await(Awaited::FollowUp), Step::End { exit: 0 }]);
+    let daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
+    let left = Left::Within(Money::from_micros(300).expect("an amount"));
+    let taken = Arc::new(Taken::default());
+    let mut launched = part(under_a_budget(home.folder(), left), &kit, &taken);
+    daemon.start(&mut launched);
+    let session = daemon
+        .ask(
+            &launched,
+            "sessions.launch",
+            None,
+            &launch_body("Pick the apples."),
+        )
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+        .expect("a launch names its session");
+    daemon.within("the session is launched", || launched.held() == [session]);
+    let folder = kept_folders(home.folder())
+        .remove(&session)
+        .expect("the launched session is kept for the next start");
+    // How each turn ended, by the stream of the session.
+    let ends = || {
+        stream_lines(&folder)
+            .iter()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|line| line["type"] == "result")
+            .filter_map(|line| line["subtype"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let prompts = |part: &Launched| {
+        let body = serde_json::json!({ "text": "Go on." });
+        daemon.ask(part, "sessions.prompt", Some(session), &body)
+    };
+    daemon.within("the first turn ends", || ends() == ["success"]);
+    // One that was asked for in time, and is recorded once the session has spent it all.
+    let body = serde_json::json!({ "text": "Go on later." });
+    let late = recording(&launched, "sessions.prompt", Some(session), &body)
+        .unwrap_or_else(|answer| panic!("a prompt within the cap is refused: {}", answer.status));
+    prompts(&launched)
+        .unwrap_or_else(|answer| panic!("a prompt within the cap is refused: {}", answer.status));
+    daemon.within("the second turn reaches the cap", || {
+        ends() == ["success", "error_max_budget_usd"]
+    });
+    let said = format!("the session {session} has spent what its budget left it");
+    daemon.within("the daemon's log says it", || {
+        daemon.diagnosed().contains(&said)
+    });
+    daemon.within("it is kept", || folder.join(SPENT).exists());
+    let refused = |part: &Launched, recorded_before: usize| {
+        let refused = prompts(part).expect_err("a prompt to a session that does nothing more");
+        let words = String::from_utf8_lossy(&refused.body).into_owned();
+        assert_eq!(refused.status, 422, "{words}");
+        assert!(
+            words.contains("has spent what its budget left it"),
+            "{words}"
+        );
+        let recorded = recorded(&daemon, "session.prompted");
+        assert_eq!(recorded, recorded_before, "{words}");
+    };
+    refused(&launched, 1);
+    let decided = daemon.memory.run(|writing| late.record(writing));
+    assert!(matches!(decided, Ok(Decided::Recorded { .. })));
+    daemon.within("the late prompt is said as not sent", || {
+        daemon.diagnosed().contains(&format!(
+            "the prompt of the session {session} is not sent: the session has spent what its budget left it"
+        ))
+    });
+    drop(launched);
+    let taken = Arc::new(Taken::default());
+    let mut again = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut again);
+    daemon.within("it runs on", || again.held() == [session]);
+    refused(&again, 2);
+    assert_eq!(recorded(&daemon, "session.ended"), 0, "it has not failed");
+    daemon
+        .ask(
+            &again,
+            "sessions.stop",
+            Some(session),
+            &serde_json::json!({}),
+        )
+        .unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
+    daemon.within("the part holds the stopped session no more", || {
+        again.held().is_empty()
+    });
+    assert_eq!(recorded(&daemon, "session.ended"), 1);
+    assert_eq!(
+        ends(),
+        ["success", "error_max_budget_usd"],
+        "no prompt went in"
+    );
+    assert!(!replayed(&folder, "Go on later."));
+    assert_eq!(
+        daemon.diagnosed().matches(&said).count(),
+        1,
+        "it is said once"
+    );
 }
 
 /// A port of the loopback address that refuses connections: one that the test bound and closed.
