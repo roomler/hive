@@ -184,13 +184,60 @@ pub fn write_api_file(home: &Path, file: &ApiFile) -> io::Result<()> {
 /// the daemon too: `hive open` writes the page with the code that opens the web UI once by it
 /// (block B17).
 pub fn write_own_file(home: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-    if !is_plain_name(name) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{name:?} is no plain name of a file of the home"),
-        ));
-    }
+    named_plainly(name)?;
     make_home(home)?;
+    written_in(home, name, bytes, &|| true)
+}
+
+/// Writes the file `name` of a home that a daemon holds, as [`write_own_file`] does, but only while `stands`
+/// says that the home at the path is that daemon's still. It asks before it writes anything, and once more when
+/// the file lies whole beside its place. So a home that was deleted under the daemon is not made again, and a
+/// file of another home at the path is not replaced. Where it is not the daemon's any more, nothing stays beside
+/// the place, and the error is of the kind `NotFound`.
+pub(crate) fn write_in_its_home(
+    home: &Path,
+    name: &str,
+    bytes: &[u8],
+    stands: &dyn Fn() -> bool,
+) -> io::Result<PathBuf> {
+    named_plainly(name)?;
+    if stands() {
+        written_in(home, name, bytes, stands)
+    } else {
+        Err(went(home))
+    }
+}
+
+/// Refuses a name that leaves the home or names no file.
+fn named_plainly(name: &str) -> io::Result<()> {
+    if is_plain_name(name) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{name:?} is no plain name of a file of the home"),
+    ))
+}
+
+/// The error of a write into a home that is not the daemon's any more.
+fn went(home: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "the home {} is not there any more, or another is at its path",
+            home.display()
+        ),
+    )
+}
+
+/// Writes the file `name` into the folder `home`, beside its place and then onto it, where `stands` says right
+/// before the move that the home is the one that is meant.
+fn written_in(
+    home: &Path,
+    name: &str,
+    bytes: &[u8],
+    stands: &dyn Fn() -> bool,
+) -> io::Result<PathBuf> {
     let beside = home.join(format!("{name}.new"));
     let place = home.join(name);
     // A file that an earlier write left beside keeps the rights it has, so it goes first, and the
@@ -200,6 +247,10 @@ pub fn write_own_file(home: &Path, name: &str, bytes: &[u8]) -> io::Result<PathB
         _ => {}
     }
     written_whole(&beside, bytes)?;
+    if !stands() {
+        let _ = fs::remove_file(&beside);
+        return Err(went(home));
+    }
     moved(&beside, &place)?;
     noted(Step::Moved);
     synced_folder(&place)?;
@@ -2567,6 +2618,32 @@ mod tests {
             .expect("a file of the name is replaced, whatever its rights");
         assert_eq!(fs::read(&place).expect("the file reads"), b"<p>two</p>");
         is_owners_alone(&place);
+    }
+
+    /// Where the home is not the daemon's any more once the file is written, it is taken away again, and the file
+    /// in its place stays: the home at the path may be another's by then.
+    #[test]
+    fn a_file_that_was_not_moved_onto_its_place_is_taken_away_again() {
+        let test = Home::new("went").expect("a folder of the test");
+        let place = test.folder().join("lists.json");
+        let beside = test.folder().join("lists.json.new");
+        fs::write(&place, b"another's").expect("the file of another");
+        let looks = std::cell::Cell::new(0);
+        let stands = || {
+            looks.set(looks.get() + 1);
+            assert_eq!(
+                beside.exists(),
+                looks.get() == 2,
+                "it asks around the write"
+            );
+            looks.get() == 1
+        };
+        let refused = write_in_its_home(test.folder(), "lists.json", b"mine", &stands)
+            .expect_err("the home is another's");
+        assert_eq!(refused.kind(), io::ErrorKind::NotFound);
+        assert_eq!(looks.get(), 2, "once before the write and once after it");
+        assert!(!beside.exists(), "nothing stays beside the place");
+        assert_eq!(fs::read(&place).expect("the file reads"), b"another's");
     }
 
     #[test]

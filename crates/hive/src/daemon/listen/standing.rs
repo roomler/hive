@@ -10,16 +10,19 @@
 //! holds ([`HomeLock::stands`]): as each pass over the spool begins, which one does every ten
 //! seconds ([`super::Bounds::spool`]), before each hook of the spool that it hands to the hub, in a
 //! pass and ahead of an end alike, before each tick of the importer of transcripts and each tick of
-//! the ends, and before the export keeps its state. It is never woken for the look alone. Where another file is there, or
-//! none, it says so once, takes nothing more of the spool, and stops as where a client asks for it
-//! (the module doc of `listen.rs`, The stop). Its serving then ends with an error, so that
-//! `hive daemon` ends with 1, and an entry of `hive daemon install` starts a daemon again, for the
-//! home that is at the path or for a new one.
+//! the ends, before the export keeps its state, before and after each scan of the definition files,
+//! and before that scan writes the file of the checkouts. It is never woken for the look alone.
+//! Where another file is there, or none, it says so once, takes nothing more of the spool, and stops
+//! as where a client asks for it (the module doc of `listen.rs`, The stop). Its serving then ends
+//! with an error, so that `hive daemon` ends with 1, and an entry of `hive daemon install` starts a
+//! daemon again, for the home that is at the path or for a new one.
 //!
 //! What such a stop leaves at the path is another daemon's:
 //!
 //! - The `api.json` stays, and no count of the asks that no rule answered is written, nor what else
 //!   a tick of the ends writes, as the watch of the harnesses.
+//! - The file of the checkouts stays as it is there, or is not made, and the definition files there are not taken
+//!   (`defined/kept.rs`).
 //! - The importer writes no memory (`import.rs`), which says from where another daemon reads its
 //!   transcripts on, and the export keeps no state (`export.rs`).
 //! - The store is let go without its close, which would remove the files of bodies by their path
