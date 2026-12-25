@@ -29,6 +29,9 @@
 //!   start the daemon has it read the confirmed ones first, and asks again at each scan for one that
 //!   is still missing. The person is told which folder it is, and which file claims a project that is
 //!   not its, once in the log and in the list of the rules.
+//! - **What the next confirmation takes from a project is asked of the disk as the person looks**
+//!   ([`Confirming::falling`]): which rules answer in a folder then goes by what stands there now. The hub
+//!   gives what the question needs, and the answer is made beside its lock.
 //! - **What happened while the daemon was off** is judged as the hub is made, before it serves
 //!   anything: the words of the rules at once, and a confirmed project once its folders are read. A
 //!   rule that was taken out and written back in that time, a project that was, and a rule that asks
@@ -42,9 +45,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hive_api::contract::inbox::{
-    DeclaredProject, DeclaredRule as Shown, DeclaredRules, GoneProject, RULES_MOST,
-    RuleConsequence, RuleDoes, RuleFolder, RuleLapse, RuleOther, RuleProject, RuleReach,
-    RuleRepository, RulesConfirmation, RulesRefused, SpelledRule, SpelledRules,
+    DeclaredProject, DeclaredRule as Shown, DeclaredRules, FallingFolder, GoneProject,
+    PlacedProject, RULES_MOST, RuleConsequence, RuleDoes, RuleFolder, RuleLapse, RuleOther,
+    RuleProject, RuleReach, RuleRepository, RulesConfirmation, RulesRefused, SpelledRule,
+    SpelledRules,
 };
 use hive_core::body::BodyRef;
 use hive_core::event::needs::RulesLapsed;
@@ -52,6 +56,7 @@ use hive_core::event::{Data, Event, EventId};
 use hive_core::id::ProjectId;
 use hive_core::name::RuleName;
 use hive_core::needs::LapseCause;
+use hive_orch::inbox::confirm::falls::{Falls, falls};
 use hive_orch::inbox::confirm::given::Confirmation;
 use hive_orch::inbox::confirm::list::{
     self, Found, List, ListedFolder, Listing, Other, Project, Repository, resolved,
@@ -223,6 +228,30 @@ impl Declares {
         moved(confirmed, &self.claims, &|path| {
             self.found.get(path).cloned()
         })
+    }
+
+    /// Holds these rules against the confirmed list `confirmed`, of which `lapsed` lapsed. `stopped` is what
+    /// stops the rules in its projects, and `asked` what the rules that ask did since then.
+    fn against(
+        &self,
+        confirmed: &List,
+        lapsed: &BTreeMap<RuleName, LapseCause>,
+        stopped: &BTreeMap<ProjectId, Stop>,
+        asked: &[Asking],
+    ) -> Comparison {
+        compare(
+            confirmed,
+            lapsed,
+            Declared {
+                list: &self.listing.list,
+                projects: &self.projects,
+                given: &self.given(confirmed),
+                reads: self.reads,
+                stopped,
+                moved: &self.moved(confirmed),
+                asked,
+            },
+        )
     }
 
     /// What the inbox file `own` of a home declares beside the kept projects `projects`, each with its
@@ -424,6 +453,41 @@ impl Comparing {
     }
 }
 
+/// The declared rules and the confirmed ones, for the question which folders the next confirmation takes from
+/// a project ([`Confirming::falling`]).
+#[derive(Clone)]
+pub struct Falling {
+    confirmed: Arc<List>,
+    declares: Arc<Declares>,
+}
+
+impl Falling {
+    /// The folders, as the disk `places` says now where a session asks that works in each, or would in one that
+    /// is gone if somebody made it again. It asks the disk for each folder that no file gives its project any
+    /// more, and for nothing where there is none.
+    pub fn told(&self, places: &dyn Resolve) -> Vec<FallingFolder> {
+        let list = &self.declares.listing.list;
+        let once = || {
+            let stopped = self.declares.stops(list);
+            let comparison = self.declares.against(list, &BTreeMap::new(), &stopped, &[]);
+            comparison.in_force
+        };
+        let placed = |at: ProjectAt| PlacedProject {
+            project: at.project,
+            path: at.path,
+        };
+        let told = |one: Falls| FallingFolder {
+            folder: one.folder,
+            from: placed(one.from),
+            to: one.to.map(placed),
+        };
+        let at = |folder: &Path| self.declares.folders.place_once_made(places, folder);
+        let found = |folder: &Path| place::found(places, folder);
+        let falls = falls(&self.confirmed, list, &once, &at, &found);
+        falls.into_iter().map(told).collect()
+    }
+}
+
 /// The standing rules that the files declare, held against the confirmed ones (the module doc).
 #[derive(Clone)]
 pub struct Confirming {
@@ -550,6 +614,20 @@ impl Confirming {
         &self.shown
     }
 
+    /// What tells the folders that the next confirmation takes from a project, for the answer that gives
+    /// [`Confirming::shown`]. `None` where that one gives no rules, or where nobody confirmed any.
+    pub fn falling(&self) -> Option<Falling> {
+        let refused = &self.shown.refused;
+        let given = !matches!(
+            refused,
+            Some(RulesRefused::TooLong { .. } | RulesRefused::NotPassed {})
+        );
+        Some(Falling {
+            confirmed: self.confirmed().filter(|_| given)?,
+            declares: Arc::clone(&self.declares),
+        })
+    }
+
     /// The canonical form of the declared rules, which the person confirms.
     pub fn canonical(&self) -> &str {
         &self.canonical.1
@@ -636,19 +714,7 @@ impl Confirming {
         self.noticed.retain(|rule, _| !lapsed.contains_key(rule));
         lapsed.extend(self.noticed.clone());
         self.stopped = Arc::new(self.declares.stops(&confirmed));
-        let comparison = compare(
-            &confirmed,
-            &lapsed,
-            Declared {
-                list: &self.declares.listing.list,
-                projects: &self.declares.projects,
-                given: &self.declares.given(&confirmed),
-                reads: self.declares.reads,
-                stopped: &self.stopped,
-                moved: &self.declares.moved(&confirmed),
-                asked: &self.asked,
-            },
-        );
+        let comparison = (self.declares).against(&confirmed, &lapsed, &self.stopped, &self.asked);
         for (because, rules) in &comparison.lapse {
             for rule in rules {
                 self.noticed.insert(rule.clone(), because.clone());
@@ -785,7 +851,7 @@ impl Confirming {
             gone: (comparison.gone.iter())
                 .map(|at| said(&confirmed.rules[*at]))
                 .collect(),
-            // No build tells yet to which project a folder falls, and a client says so where one falls.
+            // The disk says it, which nobody asks under the lock of the hub ([`Confirming::falling`]).
             falls: Vec::new(),
         }
     }

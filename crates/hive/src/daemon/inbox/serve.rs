@@ -67,8 +67,9 @@ use std::sync::Arc;
 use hive_api::contract::door::{BODY_MOST, Reached, no_body};
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::inbox::{
-    AnswerInForce, AnswerRequest, ConfirmRulesRequest, DeferRequest, InboxItemView, ItemState,
-    ItemWords, OptionSaid, RuleTakes, RuleView, RulesRefused, Said, WayView, Words as SaidWords,
+    AnswerInForce, AnswerRequest, ConfirmRulesRequest, DeferRequest, FallingFolder, InboxItemView,
+    ItemState, ItemWords, OptionSaid, RuleTakes, RuleView, RulesRefused, Said, WayView,
+    Words as SaidWords,
 };
 use hive_api::contract::query::{
     BadParameter, FromPairs, InboxQuery, NoQuery, Paging, ProjectsQuery, split,
@@ -96,13 +97,14 @@ use hive_orch::inbox::rank::{Facts as _, Pressure, Ranked, Tier, pressure, rank}
 use hive_orch::inbox::record::Inbox;
 use hive_orch::inbox::way::{Way, way};
 use hive_store::contract::{Appended, Sanitizer, StoreError};
+use hive_store::ingest::places::Disk;
 use hive_store::projections::tree::Tree;
 use uuid::Uuid;
 
 use super::confirmed::Confirming;
 use super::{Around, Standing, Unwritten, Words, event};
 use crate::daemon::parts::Serve;
-use crate::daemon::served::{Command, Decided, Deciding, Reading, Reply, Serving};
+use crate::daemon::served::{Aside, Beside, Command, Decided, Deciding, Reading, Reply, Serving};
 
 /// Why a request of the inbox is refused where its path names an item that the inbox does not hold,
 /// in the words of both servers.
@@ -182,12 +184,18 @@ fn answered(
         "inbox.rules.declared" => {
             read::<NoQuery>(route, query)?;
             no_body(body)?;
-            let declared = One {
+            let mut declared = One {
                 cursor: state.cursor.clone(),
                 at: state.at,
                 item: shown.confirming.shown().clone(),
             };
-            Ok(Reply::Whole(json(200, &declared)))
+            let Some(falling) = shown.confirming.falling() else {
+                return Ok(Reply::Whole(json(200, &declared)));
+            };
+            Ok(Reply::Aside(Aside::new(move || {
+                declared.item.falls = falling.told(&Disk);
+                Beside::Whole(json(200, &declared))
+            })))
         }
         "inbox.rules.confirm" => {
             read::<NoQuery>(route, query)?;
@@ -682,6 +690,9 @@ fn command(serving: &Serving<'_>, item: NeedsYouId, asks: Asks) -> Result<Reply,
 /// Why a confirmation is not taken whose sender saw another one in force.
 const SEEN_ANOTHER: &str = "Another confirmation of the rules is in force than the one that this one was held against: read them again.";
 
+/// Why a confirmation is not taken whose sender was shown other folders that fall, or none.
+const FALLS_ELSEWHERE: &str = "This confirmation names other folders than those that it takes from a project now, or another project for one of them: read the rules again.";
+
 /// Why no confirmation is taken where none would count.
 const NEVER_COUNTS: &str = "The log holds an event about the standing rules that this version of Hive does not read and that does not say when it happened, so no confirmation written by it would count: update Hive.";
 
@@ -734,6 +745,7 @@ fn confirm(serving: &Serving<'_>, request: &ConfirmRulesRequest) -> Result<Reply
     let (sanitizer, entropy) = (Arc::clone(shown.sanitizer), Arc::clone(shown.entropy));
     let conflict = problem(&Problem::new(ErrorCode::CommandConflict, CONFLICT), &[]);
     let known = shown.confirming.last();
+    let (falling, falls) = (shown.confirming.falling(), request.falls.clone());
     Ok(Reply::Command(Command::deciding(
         move |deciding| {
             if let Some(refusal) = refusal {
@@ -748,6 +760,16 @@ fn confirm(serving: &Serving<'_>, request: &ConfirmRulesRequest) -> Result<Reply
             })?;
             if confirmed != known {
                 let other = Problem::new(ErrorCode::CommandConflict, SEEN_ANOTHER);
+                return Ok(Decided::Refused(problem(&other, &[])));
+            }
+            // The hash of the rules says nothing of the disk, and the person read what it said then. Nothing
+            // bounds how long a drive of this machine takes that does not answer (`docs/concepts/needs-you.md`,
+            // Standing rules).
+            let fall_now = falling
+                .map(|falling| falling.told(&Disk))
+                .unwrap_or_default();
+            if FallingFolder::reference(&fall_now) != falls {
+                let other = Problem::new(ErrorCode::CommandConflict, FALLS_ELSEWHERE);
                 return Ok(Decided::Refused(problem(&other, &[])));
             }
             let one = Duration::from_millis(1).ok();
