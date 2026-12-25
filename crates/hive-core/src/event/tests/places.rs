@@ -706,6 +706,9 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
         Join(&[("session.prompted", "/prompt")]),
     ),
     ("session.prompted", "/body", Label),
+    // The body of a handoff is the one that the launch of the next generation names, where one
+    // starts from it. A launch from a pack names a body that no handoff has.
+    ("session.handed_off", "/body", Label),
     ("session.given", "/on(started)/tools/#", CALL_TOOL),
     ("session.given", "/on(started)/servers/#", Label),
     ("session.given", "/on(started)/skills/#", SKILL),

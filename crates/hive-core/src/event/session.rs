@@ -777,6 +777,39 @@ impl Kind for Met {
     }
 }
 
+/// `session.handed_off`: a session wrote its handoff, and Hive kept the document as a body, a kind
+/// that only Hive writes.
+///
+/// Hive asks the agent for the handoff in a prompt (`session.prompted`), and writes this kind once
+/// the turn that answered has ended and the document is stored, after the sanitizer. A session can
+/// hand off more than once, and the last one stands. **A handoff is current while no prompt of its
+/// session comes after this event**: the session did nothing since, so the document says how it
+/// stands. The turn that wrote the handoff ended before the event, and does not count against it.
+///
+/// The event says nothing of a rotation. A session can write a handoff and go on, as one that stood
+/// idle, or end days later. Where a later generation starts from the document, its
+/// `session.launched` names the same body in `carry`. A pack has no such event: it is built when it
+/// is used.
+///
+/// The actor is none, a person, an agent, a schedule or a rule: who asked for the handoff. The kind
+/// has no key and a made id. Serialised as `{"body":"sha256:...","complete":true}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HandedOff {
+    /// The handoff, as a body.
+    pub body: BodyRef,
+    /// Whether the agent wrote every section of it, and Hive filled none from the transcript.
+    pub complete: bool,
+}
+
+impl Kind for HandedOff {
+    const NAME: &'static str = "session.handed_off";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Session, Depth::Session);
+    const WHO: Who = Who::Either;
+    const KEYING: Keying = Keying::Unkeyed;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,6 +912,38 @@ mod tests {
             reached(EVENT, "null", Depth::Turn).unwrap_err(),
             EventError::TooDeep
         );
+    }
+
+    /// A handoff is written at its session, by whoever asked for it or by nobody, and says whether the
+    /// agent wrote the whole of it. One without its body, or without that word, does not read.
+    #[test]
+    fn a_handoff_names_its_body_and_whether_it_is_whole() {
+        let body = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        for complete in ["true", "false"] {
+            for actor in ["null", PERSON] {
+                round_trip(&text(
+                    EVENT,
+                    "session.handed_off",
+                    &format!(r#"{{"body":"{body}","complete":{complete}}}"#),
+                    actor,
+                    Depth::Session,
+                ));
+            }
+        }
+        for data in [
+            format!(r#"{{"body":"{body}"}}"#),
+            r#"{"complete":true}"#.to_owned(),
+            format!(r#"{{"body":"{body}","complete":null}}"#),
+        ] {
+            let read = read(&text(
+                EVENT,
+                "session.handed_off",
+                &data,
+                "null",
+                Depth::Session,
+            ));
+            assert!(read.is_err(), "{data}");
+        }
     }
 
     /// What a session was given is a report on its start, by no actor, in which a list names each

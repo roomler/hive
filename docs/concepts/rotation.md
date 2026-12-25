@@ -71,7 +71,7 @@ Idle handoffs have to be written unattended and while the cache is still warm. T
 
 ## One handoff format
 
-A handoff has front matter that Hive writes and a body the next generation reads. The events stand: the front matter is a copy written from them, and Hive never reads it back.
+A session that wrote its handoff has the event `session.handed_off`, which names the document, and the handoff is current while no prompt of the session comes after it. A handoff has front matter that Hive writes and a body the next generation reads. The events stand: the front matter is a copy written from them, and Hive never reads it back.
 
 <!-- sketch: not a definition -->
 
