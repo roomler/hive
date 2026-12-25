@@ -146,7 +146,7 @@ The daemon listens on the machine itself alone. To see the page of a server on y
 ssh -L <port>:127.0.0.1:<port> <server>
 ```
 
-Then open in your own browser the address that `hive open --print` prints on the server.
+Then open in your own browser the address that `hive open --print` prints on the server. A server that hides the processes of its users from each other opens no page this way, since the daemon cannot see which program asks: work there with `hive tui`. Where the daemon runs in WSL with mirrored networking, a browser on Windows opens none either, for the same reason: work with `hive tui` in a terminal of WSL.
 
 ## An upgrade
 

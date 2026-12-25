@@ -359,6 +359,11 @@ pub enum Untold {
     HiddenBelow(SessionId, u32),
 }
 
+/// Whether the system refuses to say who holds the connection of a browser on another machine
+/// ([`Untold::Refused`]), as macOS does: the program that carries it here is another user's or hides, and macOS
+/// tells of neither. Linux tells of both, and refuses where nothing of the person's holds the connection.
+pub const REFUSED_MAY_BE_ELSEWHERE: bool = cfg!(target_os = "macos");
+
 /// Whose a connection is (the module doc, The climb).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Whose {

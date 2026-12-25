@@ -55,8 +55,9 @@
 //! that credential too
 //! ([`Persons::asked_of_a_page`]), and one function judges them ([`not_the_persons_by_a_page`]). The person
 //! is behind such a request where the system names a process that is no session's, also where the watch
-//! does not know the session that it is about, since the page is the way that the refusals name. No page
-//! of the web UI starts a session, so a command that starts one is judged as with the token.
+//! does not know the session that it is about, since the page is the way that the refusals name. A command
+//! that starts a session is judged as with the token, also where a page sends it: any live session may be behind
+//! it, so one that the watch does not know is in its way, and nothing starts for a sender that nobody names.
 //!
 //! Where the system names no process, or one that ended, a program of a session may have sent the request
 //! and ended at once. So the socket asks a second time where that may help (`Whose::asks_again`), and the request is
@@ -83,10 +84,17 @@
 //! for, and its use (`POST /v1/open`), since a session can read the file that `hive open` wrote for
 //! the browser before the browser does. Each is refused,
 //! `403 origin_refused`, where it comes from the processes of a session, or may come from those of
-//! one with more rights than the daemon as above, where the process that sent it ended, and where it is a
-//! program of Git Bash's own that does not say what started it: a child of either may read the answer. It
-//! is refused nowhere else: a browser
-//! on the other side of a network of the node is held by no process that the system names. A code
+//! one with more rights than the daemon as above, where it is a program of Git Bash's own that does not say
+//! what started it, and where a session may have sent it by a program
+//! that ended ([`may_be_left_behind`]): a child of that program holds the connection on and reads
+//! the answer, and Windows names the program that made it and no other. A browser on another machine
+//! comes through a program of another user or one that hides, and is taken, on macOS too, where the
+//! system says no more than that it shows nobody (`holder::REFUSED_MAY_BE_ELSEWHERE`): with such a page
+//! nothing is done there, as said above, and it reads. Where Linux says that, nothing of the person's holds the
+//! connection. Where Linux keeps the processes of other users from the daemon, no page opens for a browser on
+//! another machine that comes through an `sshd` of the person's user, and none opens in a login that holds a
+//! capability which the daemon does not while a session of that login runs. The refusal names what works in
+//! both: `hive tui` in a terminal that `ssh` opens. A code
 //! whose use was refused is not used up, so the person's page still opens with it. The use is asked
 //! about only where the code waits to be used: it needs no credential, and a program that hands in
 //! any other code would make the daemon look for nothing. The questions that wait are answered by one
@@ -107,7 +115,8 @@
 //! it, for a request with the token of `api.json`, and is judged as that of a step on the way to a
 //! page is: the request is refused, `403 origin_refused`, where it comes from the processes of a
 //! session, whichever conversation it asks for, or may come from those of one with more rights than
-//! the daemon, where the process that sent it ended or does not say what started it, and nowhere else. The person who types the command in the
+//! the daemon, from a program of one that ended or from one that does not say what started it, and nowhere
+//! else. The person who types the command in the
 //! shell of a session sends it from a process of that session, so the refusal says where to type it.
 //!
 //! # Who sent it
@@ -203,7 +212,7 @@ use hive_core::id::{AgentId, SessionId};
 use hive_core::needs::NeedsYouId;
 
 use crate::daemon::harness::Around;
-use crate::daemon::holder::{Untold, Whose};
+use crate::daemon::holder::{REFUSED_MAY_BE_ELSEWHERE, Untold, Whose};
 
 /// What only the person does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -307,8 +316,8 @@ impl Commanded {
         }
     }
 
-    /// Where the person sends it instead: one that starts a session from a terminal alone, since no page
-    /// of the web UI sends it.
+    /// Where the person sends it instead: one that starts a session from a terminal alone, since with the
+    /// credential of a page it is judged as from there.
     fn instead(self) -> &'static str {
         match self {
             Self::Launch | Self::Rotate(_) | Self::Continue(_) => {
@@ -336,10 +345,6 @@ pub enum NotThePersons {
     /// This was sent by a program that does not say what started it, and neither does the system
     /// (`Untold::Bare`).
     Bare(Persons),
-    /// It asks for a page, and the process that sent it ended.
-    PageEnded,
-    /// It asks for a conversation, and the process that sent it ended.
-    ConversationEnded,
     /// The system names no process that sent it.
     Untold,
     /// The watch knows no process of this live session, which asked the item.
@@ -350,6 +355,11 @@ pub enum NotThePersons {
     MayBeOfASession(SessionId, u32),
     /// It asks for a page, and may come from the processes of such a session.
     PageMayBeOfASession(SessionId, u32),
+    /// It asks for a page, and the system names no process that sent it, or one that ended, for this reason: it
+    /// may be a program of a session that left the connection to a child.
+    PageUntold(Untold),
+    /// It asks for a conversation, and the system names no process that sent it, as for a page.
+    ConversationUntold(Untold),
     /// It is a confirmation of the standing rules, and comes from the processes of this session, as
     /// an answer does.
     RulesOfASession(SessionId, u32),
@@ -440,6 +450,22 @@ pub fn may_come_from_elsewhere(why: Untold) -> bool {
     }
 }
 
+/// Whether a program of a session may have made a connection and left it to a child, where the system names no
+/// process that holds it, for the reason `why`: the program ended, says no more than that it runs, or hides below a session. A question
+/// that failed says no more than that, and neither does one that the system refused where it would tell of a
+/// browser on another machine ([`REFUSED_MAY_BE_ELSEWHERE`]).
+pub fn may_be_left_behind(why: Untold) -> bool {
+    match why {
+        Untold::Gone
+        | Untold::Ended
+        | Untold::Bare
+        | Untold::Unanswered
+        | Untold::HiddenBelow(..) => true,
+        Untold::Refused => !REFUSED_MAY_BE_ELSEWHERE,
+        Untold::AnotherUsers | Untold::Hidden => false,
+    }
+}
+
 /// The refusal of `asked` from a program of Git Bash's own ([`NotThePersons::Bare`]). The command `hive` is
 /// none, so it says what started it from the same terminal.
 fn bare(asked: Persons) -> Problem {
@@ -475,10 +501,9 @@ fn bare(asked: Persons) -> Problem {
             format!("Read it {terminal}, or in the web UI, {OPENS} there"),
         ),
     };
-    // No page starts a session or turns steer, so a browser sends no such command.
+    // No page turns steer, so a browser sends no such command.
     let tunnel = match asked {
         Persons::Steer { .. } => "",
-        Persons::Command(command) if command.starts() => "",
         _ => {
             " For a browser at the other end of a tunnel, open the tunnel with the ssh of Windows and not with that of Git Bash."
         }
@@ -509,6 +534,26 @@ impl NotThePersons {
                     "The request for a page comes from a process of a session, and a page answers for the person: it belongs to the process {process}, which runs the session {session}. Run hive open in a terminal that no session started, with a browser that no session started, to which you can give the address that hive open --print prints, or end that session."
                 ),
             ),
+            Self::PageUntold(Untold::HiddenBelow(session, process)) => (
+                ErrorCode::OriginRefused,
+                format!(
+                    "The program that asks for a page does not show its connections, and a page answers for the person. A program of that kind runs below the process {process}, which runs the session {session}, so the request may be that session's. Work with hive tui in a terminal that ssh opens on the machine of the daemon and that no session started, or end that session."
+                ),
+            ),
+            Self::PageUntold(_) => (
+                ErrorCode::OriginRefused,
+                "The system does not say which program asks for a page, or that program ended, and a page answers for the person, so it may be a session's. Run hive open again, by itself in a terminal that no session started. Where that is refused too, give the address that hive open --print prints to a browser on the machine of the daemon, or work with hive tui in a terminal there that no session started, as ssh opens one from another machine.".to_owned(),
+            ),
+            Self::ConversationUntold(Untold::HiddenBelow(session, process)) => (
+                ErrorCode::OriginRefused,
+                format!(
+                    "Only the person reads a conversation, and the program that asks for it does not show its connections. A program of that kind runs below the process {process}, which runs the session {session}, so the request may be that session's. Run the command in a terminal that ssh opens on the machine of the daemon and that no session started, or end that session."
+                ),
+            ),
+            Self::ConversationUntold(_) => (
+                ErrorCode::OriginRefused,
+                "Only the person reads a conversation, and the system does not say which program asks for it, or that program ended, so it may be a session's. Run the command again, by itself in a terminal that no session started, or open the conversation in the web UI, which hive open opens there.".to_owned(),
+            ),
             Self::ConversationOfASession(session, process) => (
                 ErrorCode::OriginRefused,
                 format!(
@@ -528,14 +573,6 @@ impl NotThePersons {
                 ),
             ),
             Self::Bare(asked) => return bare(asked),
-            Self::PageEnded => (
-                ErrorCode::OriginRefused,
-                "The program that asked for a page ended before the system said what started it, and a page answers for the person, so it may be a session's. Run hive open again, by itself in a terminal that no session started, with a browser that no session started, to which you can give the address that hive open --print prints.".to_owned(),
-            ),
-            Self::ConversationEnded => (
-                ErrorCode::OriginRefused,
-                "Only the person reads a conversation, and the program that asked for it ended before the system said what started it, so it may be a session's. Run the command again, by itself in a terminal that no session started, or open the conversation in the web UI, which hive open opens there.".to_owned(),
-            ),
             Self::Untold => (
                 ErrorCode::CommandRefused,
                 "The system names no process that sent the answer, so it may be a session's: answer it in the web UI, which hive open opens.".to_owned(),
@@ -763,19 +800,25 @@ pub fn not_the_persons(
     unheld: Option<SessionId>,
     closed: Option<(SessionId, u32)>,
 ) -> Option<NotThePersons> {
-    // What the system places nowhere and gives no environment of may be that session's.
-    let closed =
-        closed.filter(|_| matches!(whose, Whose::Unplaced(_, Around::Empty | Around::Unread)));
+    // What the system places nowhere and gives no environment of may be that session's, and so may a program of
+    // another user, as which such a session runs on Linux.
+    let closed = closed.filter(|_| {
+        matches!(
+            whose,
+            Whose::Unplaced(_, Around::Empty | Around::Unread)
+                | Whose::Untold(Untold::AnotherUsers)
+        )
+    });
     match (asked, whose) {
         (_, Whose::Untold(Untold::Bare)) => Some(NotThePersons::Bare(asked)),
-        (Persons::Code | Persons::Page, Whose::Untold(Untold::Ended)) => {
-            Some(NotThePersons::PageEnded)
-        }
-        (Persons::Conversation, Whose::Untold(Untold::Ended)) => {
-            Some(NotThePersons::ConversationEnded)
-        }
         (Persons::Code | Persons::Page, Whose::Session(session, process)) => {
             Some(NotThePersons::PageOfASession(session, process))
+        }
+        (Persons::Code | Persons::Page, Whose::Untold(why)) if may_be_left_behind(why) => {
+            Some(NotThePersons::PageUntold(why))
+        }
+        (Persons::Conversation, Whose::Untold(why)) if may_be_left_behind(why) => {
+            Some(NotThePersons::ConversationUntold(why))
         }
         (Persons::Code | Persons::Page, _) => {
             closed.map(|(session, process)| NotThePersons::PageMayBeOfASession(session, process))
@@ -849,7 +892,7 @@ pub fn not_the_persons_by_a_page(
     closed: Option<(SessionId, u32)>,
 ) -> Option<NotThePersons> {
     match (asked, whose) {
-        // No page starts a session, and the two steps are judged alike whatever they carry.
+        // What starts a session, and the two steps below, are judged alike whatever they carry.
         (Persons::Command(command), _) if command.starts() => {
             not_the_persons(whose, asked, unheld, closed)
         }
@@ -1181,6 +1224,50 @@ mod tests {
                 None,
             ),
             (
+                NotThePersons::PageUntold(Untold::Gone),
+                ErrorCode::OriginRefused,
+                &[
+                    "Run hive open again",
+                    "a terminal that no session started",
+                    "hive open --print",
+                    "hive tui in a terminal there that no session started, as ssh opens one",
+                ],
+                None,
+            ),
+            (
+                NotThePersons::PageUntold(Untold::HiddenBelow(session(1), 41)),
+                ErrorCode::OriginRefused,
+                &[
+                    "the process 41",
+                    session(1).to_string().as_str(),
+                    "hive tui in a terminal that ssh opens on the machine of the daemon and that no session started",
+                    "or end that session",
+                ],
+                // One at the machine may be of the login whose programs all hide.
+                Some("a browser"),
+            ),
+            (
+                NotThePersons::ConversationUntold(Untold::Gone),
+                ErrorCode::OriginRefused,
+                &[
+                    "Run the command again",
+                    "a terminal that no session started",
+                    "the web UI, which hive open opens there",
+                ],
+                None,
+            ),
+            (
+                NotThePersons::ConversationUntold(Untold::HiddenBelow(session(1), 41)),
+                ErrorCode::OriginRefused,
+                &[
+                    "the process 41",
+                    session(1).to_string().as_str(),
+                    "a terminal that ssh opens on the machine of the daemon and that no session started",
+                    "or end that session",
+                ],
+                Some("the web UI"),
+            ),
+            (
                 NotThePersons::ConversationOfASession(session(1), 41),
                 ErrorCode::OriginRefused,
                 &[
@@ -1259,9 +1346,9 @@ mod tests {
                 ErrorCode::CommandRefused,
                 &[
                     "sent the launch",
-                    "so it may be a session's. Send it with the command hive in a terminal that no session started.",
+                    "so it may be a session's. Send it with the command hive in a terminal that no session started. For a browser at the other end of a tunnel, open the tunnel with the ssh of Windows",
                 ],
-                Some("tunnel"),
+                Some("in the web UI"),
             ),
             (
                 NotThePersons::Bare(Persons::Command(Commanded::Stop(session(1)))),
@@ -1296,26 +1383,6 @@ mod tests {
                 &[
                     "sent the request for a conversation",
                     "Read it with the command hive in a terminal that no session started, or in the web UI, which hive open opens there.",
-                ],
-                None,
-            ),
-            (
-                NotThePersons::PageEnded,
-                ErrorCode::OriginRefused,
-                &[
-                    "ended before the system said what started it",
-                    "Run hive open again, by itself in a terminal that no session started",
-                    "hive open --print",
-                ],
-                None,
-            ),
-            (
-                NotThePersons::ConversationEnded,
-                ErrorCode::OriginRefused,
-                &[
-                    "ended before the system said what started it",
-                    "Run the command again, by itself in a terminal that no session started",
-                    "in the web UI, which hive open opens there",
                 ],
                 None,
             ),
@@ -1814,11 +1881,18 @@ mod tests {
     }
 
     /// A session with more rights than the daemon runs as another user on Linux, and so does all that it
-    /// starts. So while one runs, a program of another user may be its own, and the credential of a page does
-    /// not make it the person's.
+    /// starts. So while one runs, a program of another user may be its own: it gets no page and no conversation,
+    /// and the credential of a page does not make it the person's.
     #[test]
-    fn a_program_of_another_user_with_a_page_is_refused_while_a_session_with_more_rights_runs() {
+    fn a_program_of_another_user_is_refused_while_a_session_with_more_rights_runs() {
         let more = Some((session(1), 41));
+        for step in [Persons::Code, Persons::Page, Persons::Conversation] {
+            let judged =
+                |more| not_the_persons(Whose::Untold(Untold::AnotherUsers), step, None, more);
+            let words = judged(more).expect("a refusal").refuses().message;
+            assert!(words.contains("the process 41 with more rights"), "{words}");
+            assert_eq!(judged(None), None, "{step:?}");
+        }
         let stop = Persons::Command(Commanded::Stop(session(2)));
         for asked in [item(), Persons::Rules, Persons::Prompt(session(2)), stop] {
             let judged =
@@ -1942,9 +2016,12 @@ mod tests {
                 NotThePersons::CommandUntold(Commanded::Launch),
             ),
             (Persons::Command(stop), NotThePersons::CommandUntold(stop)),
-            (Persons::Code, NotThePersons::PageEnded),
-            (Persons::Page, NotThePersons::PageEnded),
-            (Persons::Conversation, NotThePersons::ConversationEnded),
+            (Persons::Code, NotThePersons::PageUntold(Untold::Ended)),
+            (Persons::Page, NotThePersons::PageUntold(Untold::Ended)),
+            (
+                Persons::Conversation,
+                NotThePersons::ConversationUntold(Untold::Ended),
+            ),
         ] {
             for (why, refused) in [
                 (Untold::Ended, ended),
@@ -1978,14 +2055,20 @@ mod tests {
         }
     }
 
+    /// The way to a page and a conversation are refused to a session, and where the system names no process
+    /// because the program that sent the request ended, which may be a session's whose child waits for the
+    /// answer. They are open to a sender that a program of another user or a hidden one stands for, as a
+    /// browser on another machine has it.
     #[test]
-    fn a_page_and_a_conversation_are_refused_to_a_session_alone() {
+    fn a_page_and_a_conversation_are_refused_to_a_session_and_to_what_one_may_have_left_behind() {
         let of_a_page = NotThePersons::PageOfASession(session(1), 41);
         let of_a_conversation = NotThePersons::ConversationOfASession(session(1), 41);
-        for (step, refused) in [
-            (Persons::Code, of_a_page),
-            (Persons::Page, of_a_page),
-            (Persons::Conversation, of_a_conversation),
+        let page: fn(Untold) -> _ = NotThePersons::PageUntold;
+        let conversation: fn(Untold) -> _ = NotThePersons::ConversationUntold;
+        for (step, refused, untold) in [
+            (Persons::Code, of_a_page, page),
+            (Persons::Page, of_a_page, page),
+            (Persons::Conversation, of_a_conversation, conversation),
         ] {
             let judged = |whose| not_the_persons(whose, step, None, None);
             assert_eq!(
@@ -2000,6 +2083,23 @@ mod tests {
                     let unplaced = Whose::Unplaced(why, around);
                     assert_eq!(judged(unplaced), None, "{step:?}, {unplaced:?}");
                 }
+            }
+            for why in [
+                Untold::Gone,
+                Untold::Ended,
+                Untold::Unanswered,
+                Untold::HiddenBelow(session(1), 41),
+            ] {
+                assert_eq!(
+                    judged(Whose::Untold(why)),
+                    Some(untold(why)),
+                    "{step:?}, {why:?}"
+                );
+            }
+            // macOS says no more of a tunnel. On Linux nothing of the person's is refused so.
+            let refused = (!cfg!(target_os = "macos")).then_some(untold(Untold::Refused));
+            assert_eq!(judged(Whose::Untold(Untold::Refused)), refused, "{step:?}");
+            for why in [Untold::AnotherUsers, Untold::Hidden] {
                 assert_eq!(judged(Whose::Untold(why)), None, "{step:?}, {why:?}");
             }
         }

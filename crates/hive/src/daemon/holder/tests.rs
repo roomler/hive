@@ -1316,7 +1316,8 @@ mod system {
     }
 
     /// The variable that tells [`helper`] what to do: `waits`, `connects:<port>`,
-    /// `hides:<port>`, `starts:<port>`, `leaves:<port>`, `hands:<port>`, `holds:<socket>` or `daemon:<port>`.
+    /// `hides:<port>`, `starts:<port>`, `leaves:<port>`, `hands:<port>`, `holds:<socket>`,
+    /// `late:<port>-<milliseconds>` or `daemon:<port>`.
     const ASKED: &str = "HIVE_HOLDER_HELPER";
 
     /// The variable that tells a helper that connects to show no memory first, as a process with
@@ -1338,8 +1339,10 @@ mod system {
     /// first. Asked to start, it starts a second that connects, and ends that
     /// one once its own input ends. Asked to leave, it starts a second that connects and ends at
     /// once, so that the second outlives its parent. Asked to hand, it connects, writes its id, waits for
-    /// a byte of the test, starts a second that has the same connection, and ends at once. Asked to hold, it
-    /// is that second, and holds the connection until the test closes it. Asked to be the daemon, it watches the harness
+    /// a byte of the test, hands the connection to a second and ends at once. That one is asked to hold the
+    /// socket: it writes back the first line that comes, and holds the connection until the test closes it.
+    /// Asked to be late, it connects and writes its id, and leaves the connection to a copy of itself after
+    /// some time. Asked to be the daemon, it watches the harness
     /// that its environment names, asks whose a connection of its own is, and connects to the port
     /// as well, where it writes its id if it is that harness's session's, and 0 if not.
     #[test]
@@ -1381,7 +1384,6 @@ mod system {
                     let _ = child.wait();
                 }
             }
-            #[cfg(windows)]
             "hands" => {
                 let port: u16 = port.parse().expect("a port");
                 let mut stream =
@@ -1398,12 +1400,13 @@ mod system {
                     .spawn()
                     .expect("the second starts");
             }
-            #[cfg(windows)]
             "holds" => {
                 // The first socket that a program asks of the library readies the system for all of them.
                 let _own = listening();
-                let _ = held_from(port).read_to_end(&mut Vec::new());
+                answers(held_from(port));
             }
+            #[cfg(unix)]
+            "late" => leaves_late(port),
             "daemon" => {
                 let harness = std::env::var("CLAUDE_PID").expect("a harness started it");
                 let harness: u32 = harness.parse().expect("an id");
@@ -1429,8 +1432,46 @@ mod system {
         }
     }
 
-    /// Lets a program that this process starts from now on have the socket of `stream` too, and gives the
-    /// number under which it has it.
+    /// Writes the first line that comes over `stream` back, and holds it until the other end closes it.
+    fn answers(mut stream: TcpStream) {
+        let mut line = String::new();
+        let _ = BufReader::new(&stream).read_line(&mut line);
+        let _ = stream.write_all(line.as_bytes());
+        let _ = stream.read_to_end(&mut Vec::new());
+    }
+
+    /// Connects, writes its id, waits so many milliseconds for an answer, and leaves the connection to a child
+    /// and ends. `given` is the port, a hyphen and the milliseconds. The child is a copy of this process, so it
+    /// has the environment of this one from its first moment on.
+    #[cfg(unix)]
+    #[allow(
+        unsafe_code,
+        reason = "the calls of the system that copy a process and that end it with nothing between, which the standard library does not give"
+    )]
+    fn leaves_late(given: &str) {
+        let (port, after) = given.split_once('-').expect("a port and a time");
+        let port: u16 = port.parse().expect("a port");
+        let after = Duration::from_millis(after.parse().expect("milliseconds"));
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("the test listens");
+        writeln!(stream, "{}", std::process::id()).expect("the id is written");
+        stream
+            .set_read_timeout(Some(after))
+            .expect("a timeout of the read");
+        let _ = stream.read(&mut [0_u8; 1]);
+        stream.set_read_timeout(None).expect("no timeout any more");
+        // SAFETY: the copy has this thread alone. It reads and writes its socket and ends by the call below,
+        // which runs nothing of what this process set up for its end.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "a copy of the process");
+        if child == 0 {
+            answers(stream);
+        }
+        // SAFETY: the call takes a plain value and does not return.
+        unsafe { libc::_exit(0) }
+    }
+
+    /// Lets a program that this process starts from now on have the socket of `stream` too, and gives the number
+    /// under which it has it.
     #[cfg(windows)]
     #[allow(
         unsafe_code,
@@ -1449,19 +1490,43 @@ mod system {
         socket
     }
 
+    /// Lets a program that this process starts from now on have the socket of `stream` too, and gives the number
+    /// under which it has it.
+    #[cfg(unix)]
+    #[allow(
+        unsafe_code,
+        reason = "the call of the system that keeps a descriptor over the start of a program, which the standard library does not give"
+    )]
+    fn handed_on(stream: &TcpStream) -> i32 {
+        use std::os::fd::AsRawFd as _;
+
+        let socket = stream.as_raw_fd();
+        // SAFETY: the descriptor is open as long as `stream` stands, and the call changes its flags alone.
+        let done = unsafe { libc::fcntl(socket, libc::F_SETFD, 0) };
+        assert_eq!(done, 0, "the socket is handed on");
+        socket
+    }
+
     /// The connection that this process has under the number `socket` from the one that started it.
-    #[cfg(windows)]
     #[allow(
         unsafe_code,
         reason = "a number becomes a socket by a call that the compiler cannot check"
     )]
     fn held_from(socket: &str) -> TcpStream {
+        #[cfg(unix)]
+        use std::os::fd::FromRawFd as _;
+        #[cfg(windows)]
         use std::os::windows::io::FromRawSocket as _;
 
         let socket = socket.parse().expect("the number of a socket");
-        // SAFETY: the process that started this one handed the socket on under this number, and nothing
-        // else here has it.
-        unsafe { TcpStream::from_raw_socket(socket) }
+        // SAFETY: the process that started this one handed the socket on under this number, and nothing else
+        // here has it.
+        #[cfg(windows)]
+        let stream = unsafe { TcpStream::from_raw_socket(socket) };
+        // SAFETY: as on Windows.
+        #[cfg(unix)]
+        let stream = unsafe { TcpStream::from_raw_fd(socket) };
+        stream
     }
 
     /// Has this process hide its descriptors from every other, as the `sshd` that carries a tunnel does.
@@ -2143,6 +2208,85 @@ mod system {
         match held {
             Holders::Held(held) => held.iter().map(|holder| holder.id).collect(),
             other => panic!("the system names no holder: {other:?}"),
+        }
+    }
+
+    /// A program of a session that ends once it sent its request leaves the answer to a child. Windows goes on
+    /// naming the one that made the connection, which ended; elsewhere the child is named, and it is the
+    /// session's. Neither opens a page or reads a conversation, which the child would get.
+    #[test]
+    fn what_a_program_of_a_session_leaves_to_its_child_opens_no_page() {
+        use crate::daemon::inbox::sender::{Persons, not_the_persons};
+
+        let own = std::env::current_exe().expect("the test knows its program");
+        let own = own.to_str().expect("a path in plain text");
+        let (listener, port) = listening();
+        let asked = format!("hands:{port}");
+        // A program that Git Bash starts so has left the tree of the session before it connects.
+        let by = if cfg!(windows) { "timeout 60 " } else { "" };
+        let line =
+            format!("{by}\"$HIVE_TEST_CLIENT\" {HELPER} --exact --ignored --nocapture; true");
+        let given = [("HIVE_TEST_CLIENT", own), (ASKED, asked.as_str())];
+        let harness = Claude::runs(&shell(), &line, &given);
+        let (mut stream, maker) = taken(listener);
+        stream.write_all(b"x").expect("the program waits for it");
+        let ends = move || {
+            while sources::process(maker).is_some() {
+                thread::yield_now();
+            }
+        };
+        within(ends, "the end of the program that connected");
+        let mut watched = Watched::new(Arc::new(watch::OfTheSystem));
+        watched.watch(&[session(1)], harness.id(), Timestamp::MIN);
+        let told = whose(&own_end(&stream), watched.harnesses());
+        if cfg!(windows) {
+            assert_eq!(told, Whose::Untold(Untold::Ended));
+        } else {
+            assert_eq!(told, Whose::Session(session(1), harness.id()));
+        }
+        for step in [Persons::Code, Persons::Page, Persons::Conversation] {
+            assert!(
+                not_the_persons(told, step, None, None).is_some(),
+                "{step:?}"
+            );
+        }
+        writeln!(stream, "the answer").expect("the child is there");
+        let mut line = String::new();
+        BufReader::new(&stream)
+            .read_line(&mut line)
+            .expect("the child writes back");
+        assert_eq!(
+            line, "the answer\n",
+            "the child reads what the daemon answers"
+        );
+        drop(stream);
+        drop(harness);
+    }
+
+    /// A program of a session that leaves its connection to a child while the daemon looks has ended by the time
+    /// it is read, and the child came after the list of the processes. So the look names nobody, and beside an
+    /// `sshd` of the person it says what it says of a tunnel. The next look names the child, and the daemon asks
+    /// once more: no such request is the person's, whenever the program ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_that_is_left_to_a_child_under_the_look_is_the_sessions() {
+        let own = std::env::current_exe().expect("the test knows its program");
+        let own = own.to_str().expect("a path in plain text");
+        let line = format!("\"$HIVE_TEST_CLIENT\" {HELPER} --exact --ignored --nocapture; true");
+        for after in 1..=24 {
+            let (listener, port) = listening();
+            let asked = format!("late:{port}-{after}");
+            let given = [("HIVE_TEST_CLIENT", own), (ASKED, asked.as_str())];
+            let harness = Claude::runs(&shell(), &line, &given);
+            let (mut stream, _) = taken(listener);
+            let mut watched = Watched::new(Arc::new(watch::OfTheSystem));
+            watched.watch(&[session(1)], harness.id(), Timestamp::MIN);
+            let ask = || whose(&own_end(&stream), watched.harnesses());
+            let first = ask();
+            let told = if first.asks_again() { ask() } else { first };
+            let the_sessions = Whose::Session(session(1), harness.id());
+            assert_eq!(told, the_sessions, "after {after} ms, at first {first:?}");
+            writeln!(stream, "the answer").expect("one of the two is there");
         }
     }
 
@@ -3058,6 +3202,11 @@ mod linux {
                     assert_eq!(told, whose, "{sends:?}, {node:?}");
                     // The harness of a login with more is one that Linux shows the daemon no environment of.
                     let closed = (more && at_the_machine).then_some((session(1), 30));
+                    for step in [Persons::Code, Persons::Page, Persons::Conversation] {
+                        let open = not_the_persons(told, step, None, closed).is_none();
+                        let taken = [Whose::NoSession, hidden].contains(&whose);
+                        assert_eq!(open, taken, "{sends:?}, {node:?}: {step:?}");
+                    }
                     let stop = Persons::Command(Commanded::Stop(session(1)));
                     for asked in [Persons::Prompt(session(1)), Persons::Rules, stop] {
                         let by_a_page = not_the_persons_by_a_page(told, asked, None, closed);

@@ -27,6 +27,7 @@ use crate::daemon::paths;
 use crate::daemon::served::{Aside, Command, Decided, Frames, Next, Reply, Serving};
 use crate::daemon::sources::{Process, Seen, Shown, seen};
 use crate::daemon::watch::{HARNESS_PROCESS, Processes, Watched};
+use crate::transcript::serve::TranscriptServe;
 
 /// The route that the stand answers.
 const ROUTE: &str = "/v1/findings";
@@ -1410,9 +1411,10 @@ fn read<'a>(path: &'a str, headers: &'a [(&'a str, &'a str)]) -> Asked<'a> {
 }
 
 /// Whose a read of what the person alone reads is, for everything that the system may say, with the
-/// setting steer and without it: it is refused to a session, and to a sender that shows no
-/// environment while a session with more rights than the daemon runs, to one that ended or does not say
-/// what started it, and to nobody else. The
+/// setting steer and without it: it is refused to a session, to a sender that shows no
+/// environment while a session with more rights than the daemon runs, and to one that ended, does not say
+/// what started it, or of which the question failed, since a child of it may read the answer, and to nobody
+/// else. The
 /// credential of a page is asked about never, and so is every other read.
 #[test]
 fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
@@ -1470,7 +1472,7 @@ fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
         for (why, says) in [
             (
                 Untold::Ended,
-                "ended before the system said what started it",
+                "or that program ended, so it may be a session's. Run the command again",
             ),
             (Untold::Bare, "with the command hive in a terminal"),
         ] {
@@ -1478,7 +1480,13 @@ fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
             assert!(words.contains(says), "{why:?}, {case}: {words}");
         }
         for why in whys {
-            assert_eq!(refused(Whose::Untold(why)), None, "{why:?}, {case}");
+            let words = refused(Whose::Untold(why));
+            let taken = why == Untold::Refused && holder::REFUSED_MAY_BE_ELSEWHERE;
+            assert_eq!(words.is_none(), taken, "{why:?}, {case}");
+            assert!(
+                words.is_none_or(|words| words.contains("Run the command again")),
+                "{why:?}"
+            );
             let names = Around::Names(7);
             for around in [Around::Silent, names, Around::Empty, Around::Unread] {
                 let words = refused(Whose::Unplaced(why, around));
@@ -1624,6 +1632,140 @@ fn a_route_that_asks_is_told_the_person_from_an_agent_and_from_nobody() {
             "nobody is the person unasked"
         );
     }
+}
+
+/// Whose a read of the route `id` with the token is, as the daemon serves that route: a terminal of the
+/// person reads, also one whose starter ended, and so does a program of another user. A sender that the system
+/// does not name since it ended is refused, as a session may have left the connection to a child, and so are one
+/// that hides below a session and one of which the question failed. The page of the person is not asked about.
+fn a_terminal_reads_and_what_ended_does_not(id: &str) {
+    let mut routes = ROUTES.iter();
+    let route = routes.find(|route| route.id == id).expect("a route");
+    let (path, host) = (route.example_path(), format!("127.0.0.1:{PORT}"));
+    for steer in [false, true] {
+        let (mut hubbed, _, known) = of_a_session(steer, 41, Shown::Open);
+        hubbed.hub.serving_resource(Box::new(TranscriptServe));
+        let of = |credential| [("Host", host.as_str()), ("Authorization", credential)];
+        let (token, page) = (of(hubbed.token.as_str()), of(hubbed.page.as_str()));
+        let (token, page) = (read(&path, &token), read(&path, &page));
+        assert!(
+            hubbed.hub.asks_whose(&token, b"").is_some(),
+            "{id}, steer {steer}"
+        );
+        assert!(
+            hubbed.hub.asks_whose(&page, b"").is_none(),
+            "{id}, steer {steer}"
+        );
+        for why in [
+            Untold::Gone,
+            Untold::Unanswered,
+            Untold::HiddenBelow(known, 41),
+        ] {
+            let refused = hubbed.hub.not_the_persons(&token, Whose::Untold(why));
+            let refused = refused.unwrap_or_else(|| panic!("{id} is read by a sender: {why:?}"));
+            let words = String::from_utf8_lossy(&refused.body).into_owned();
+            assert_eq!(refused.status, 403, "{id}, {why:?}: {words}");
+            let below = matches!(why, Untold::HiddenBelow(..));
+            let says = if below {
+                "the process 41"
+            } else {
+                "Run the command again"
+            };
+            assert!(words.contains(says), "{id}, {why:?}: {words}");
+        }
+        for whose in [
+            Whose::NoSession,
+            Whose::Unplaced(Untold::Gone, Around::Silent),
+            Whose::Untold(Untold::AnotherUsers),
+        ] {
+            assert!(
+                hubbed.hub.not_the_persons(&token, whose).is_none(),
+                "{id}, {whose:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_page_of_a_transcript_is_read_by_a_terminal_and_not_by_what_ended() {
+    a_terminal_reads_and_what_ended_does_not("transcripts.get");
+}
+
+#[test]
+fn the_live_stream_of_a_transcript_is_read_by_a_terminal_and_not_by_what_ended() {
+    a_terminal_reads_and_what_ended_does_not("transcripts.live");
+}
+
+#[test]
+fn the_titles_are_read_by_a_terminal_and_not_by_what_ended() {
+    a_terminal_reads_and_what_ended_does_not("titles.list");
+}
+
+/// Over real connections a program of the person that belongs to no session reads what the person alone reads,
+/// and so does one that it started. Once that one ended, the system names nobody and the read is refused, with
+/// the word to run the command again.
+#[test]
+fn a_terminal_of_the_person_reads_a_conversation_over_the_socket() {
+    let (hubbed, replies, _) = of_a_session(false, 41, Shown::Open);
+    let (token, hub) = (hubbed.token.clone(), Arc::new(Mutex::new(hubbed.hub)));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime of the test");
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
+        let mut listening = Listening {
+            listener: Some(listener.expect("a port that the system gives")),
+            next: None,
+            bounds: Bounds::DAEMON,
+            connections: Arc::default(),
+        };
+        let address = listening.local_addr().expect("the address of the listener");
+        let ((own, _), client) =
+            tokio::join!(listening.accept(), tokio::net::TcpStream::connect(address));
+        let client = client.expect("a connection of the test");
+        let mut child = child_that_connects(address.port());
+        let (below, _) = listening.accept().await;
+        for taken in [&own, &below] {
+            lock(&replies).push_back(Reply::Aside(Aside::new(|| named("whole"))));
+            let (status, words) = reads_with(&hub, &token, taken).await;
+            assert_eq!(status, 200, "{words}");
+            assert!(words.contains("whole"), "{words}");
+        }
+        child.kill().expect("the program ends");
+        child.wait().expect("the program ended");
+        // macOS does not tell an end that nobody holds from one that it does not show. It names a child that
+        // holds the end, so nobody is there to read the answer.
+        if !cfg!(target_os = "macos") {
+            let (status, words) = reads_with(&hub, &token, &below).await;
+            assert_eq!(status, 403, "{words}");
+            assert!(words.contains("Run the command again"), "{words}");
+        }
+        drop((client, own, below));
+    });
+}
+
+/// The answer to a read of [`ROUTE`] with the credential `token` over the connection `taken`.
+async fn reads_with<S>(hub: &Arc<Mutex<Hub<S>>>, token: &str, taken: &Paced) -> (u16, String)
+where
+    S: OwnReader + Send + 'static,
+    S::Reader: Reader + Send + Sync + 'static,
+{
+    let mut request = axum::http::Request::builder()
+        .uri(ROUTE)
+        .header("Host", format!("127.0.0.1:{PORT}"))
+        .header("Authorization", token)
+        .body(Body::empty())
+        .expect("a request");
+    let ends = ConnectInfo(taken.pace.clone());
+    request.extensions_mut().insert(ends);
+    let proof = ProofKey::from_bytes([3; 32]);
+    let served = answer(hub, &proof, &Stop::default(), &None, ruling(), request).await;
+    let status = served.status().as_u16();
+    let body = axum::body::to_bytes(served.into_body(), usize::MAX)
+        .await
+        .expect("the body of the answer");
+    (status, String::from_utf8_lossy(&body).into_owned())
 }
 
 /// The requests that the socket asks about are those for what only the person does or reads, told by
@@ -1881,8 +2023,8 @@ where
 
 /// A read of what the person alone reads that comes over a connection of a session's harness, or of a
 /// process below it, is refused before the resource is asked, with the setting steer and without it.
-/// The page, a connection that the system does not name, and a process outside the session are
-/// answered.
+/// The page and a process outside the session are answered. A connection that the system does not name is
+/// refused with the word to run the command again.
 #[test]
 fn a_process_of_a_session_reads_no_conversation_over_its_connection() {
     let mine = std::process::id();
@@ -1942,7 +2084,7 @@ fn a_process_of_a_session_reads_no_conversation_over_its_connection() {
                     .await
                     .expect("the body of the answer");
                 let words = String::from_utf8_lossy(&words).into_owned();
-                let refused = of_mine && taken.is_some() && bearer == &token;
+                let refused = bearer == &token && (of_mine || taken.is_none());
                 assert_eq!(
                     status,
                     if refused { 403 } else { 200 },
@@ -1954,7 +2096,10 @@ fn a_process_of_a_session_reads_no_conversation_over_its_connection() {
                     "a refused read reaches no resource: {from}, {case}"
                 );
                 if refused {
-                    let named = format!("the process {mine}, which runs the session {session}");
+                    let named = match taken {
+                        Some(_) => format!("the process {mine}, which runs the session {session}"),
+                        None => "Run the command again".to_owned(),
+                    };
                     assert!(words.contains(&named), "{from}, {case}: {words}");
                 }
             }

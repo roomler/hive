@@ -4468,18 +4468,14 @@ where
             let mut waiting = self.door.codes.clone();
             waiting.redeem(&given.code, self.clock.now()).ok()?;
         }
-        // The record of a keeper may name the process of any session that Hive launched, so for a
-        // command that starts one they are asked of every live session, also of one that counts as
-        // ended with the system: what comes from there is then found by the climb all the same. A
-        // sender is judged as that of a launch.
-        let about = if asks_sender || persons.is_some_and(Persons::starts_a_session) {
-            self.live()
-        } else {
-            self.about(persons?)
-        };
+        // Any live session may have sent it, whatever it is about and whether its route asks who sent it, and
+        // the record of a keeper may name the process of each that Hive launched. So they are asked of every
+        // live session, also of one that counts as ended with the system: what comes from there is then found
+        // by the climb all the same.
+        let live = self.live();
         let mut watch = lock(&self.watch);
         // One look at the records of the keepers tells of every session that Hive launched.
-        let untold = about.into_iter().find(|about| !watch.told_of(*about));
+        let untold = live.into_iter().find(|session| !watch.told_of(*session));
         if let (Some(session), Some(home)) = (untold, &self.home) {
             watch.ask_the_keepers(session, home);
         }
