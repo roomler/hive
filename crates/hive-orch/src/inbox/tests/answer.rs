@@ -1,6 +1,7 @@
 //! The checks of an answer and of a deferral of the person, in the order of the module.
 
 use super::super::answer::{Asked, Refusal, answer, defer};
+use super::give::{ANSWER, DENY, asks_with, named};
 use super::*;
 
 /// An answer with the option `choice`, words where `words`, and the answer in force it read.
@@ -173,6 +174,7 @@ fn an_item_that_fell_due_takes_no_command_before_the_tick_writes_it() {
     let request = request_id(1, 1, 1, Some("call-1"));
     let kind = json!({"kind": "permission", "request": request});
     let inbox = inbox_of(&[
+        launched(0, 1),
         requested(1, 1, (1, 1), Some("call-1"), "Bash"),
         raised(1, 1, At::Session(1), kind, None),
         decided(5, 1, (1, 1), Some("call-1"), "allow"),
@@ -216,6 +218,43 @@ fn a_permission_is_answered_with_an_option() {
     assert!(answer(&inbox, item(1), &asked(Some(1), true, None), at(3)).is_ok());
 }
 
+/// A question of a session takes the words of the person beside the option that answers it, and nothing
+/// else but its refusal. It is known by the word of that option.
+#[test]
+fn a_question_of_a_session_is_answered_in_words_beside_the_option_for_them() {
+    let request = event_id(0, 77);
+    let asks = |options: &[&str]| {
+        let raise = asks_with(
+            1,
+            request,
+            At::Session(1),
+            &options.iter().map(|own| named(own)).collect::<Vec<_>>(),
+        );
+        inbox_of(&[launched(0, 1), raise])
+    };
+    let both = asks(&[ANSWER, DENY]);
+    for (choice, words, refused) in [
+        (Some(0), true, None),
+        (Some(1), false, None),
+        (Some(0), false, Some(Refusal::InWords)),
+        (Some(1), true, Some(Refusal::WordsElsewhere)),
+        (None, true, Some(Refusal::WordsElsewhere)),
+        (None, false, Some(Refusal::Empty)),
+        (Some(2), true, Some(Refusal::NoSuchOption)),
+    ] {
+        let given = answer(&both, item(1), &asked(choice, words, None), at(3));
+        assert_eq!(given.err(), refused, "{choice:?}, words: {words}");
+    }
+    assert!(
+        Refusal::InWords
+            .to_string()
+            .contains("beside the option that answers it")
+    );
+    let refusal_alone = asks(&[DENY]);
+    let refused = answer(&refusal_alone, item(1), &asked(Some(0), false, None), at(3));
+    assert!(refused.is_ok(), "the refusal alone goes without words");
+}
+
 #[test]
 fn an_item_is_put_aside_only_until_a_later_time() {
     let inbox = inbox_of(&[raised(1, 1, At::Installation, question(), None)]);
@@ -248,6 +287,8 @@ fn every_refusal_says_why_in_a_sentence() {
         Refusal::Empty,
         Refusal::NoSuchOption,
         Refusal::NoChoice,
+        Refusal::InWords,
+        Refusal::WordsElsewhere,
         Refusal::Passed,
     ];
     for refusal in refusals {

@@ -19,7 +19,9 @@
 //!    since the client read the item, a rule among them. A deferral names nothing that it saw.
 //! 4. An answer that names no option and no words, or an option that the item does not offer, is
 //!    refused. So is a permission answered in words alone: the harness takes a yes or a no, and
-//!    words grant nothing.
+//!    words grant nothing. A question of a session, which its harness raises as a permission
+//!    ([`is_question`]), is answered with its first option and words beside it: that option without
+//!    words answers nothing, and words anywhere else would reach nobody.
 //! 5. A deferral to a time that is not later than now is refused.
 
 use hive_core::event::EventId;
@@ -29,6 +31,7 @@ use hive_core::time::Timestamp;
 use super::due::{Due, falls};
 use super::item::{Entry, State};
 use super::record::Inbox;
+use super::source::is_question;
 
 /// What an answer of the person asks, as the body of `inbox.answer` gives it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,6 +63,11 @@ pub enum Refusal {
     NoSuchOption,
     /// A permission is answered in words alone: `422 command_refused`.
     NoChoice,
+    /// A question of a session is answered with no words: `422 command_refused`.
+    InWords,
+    /// Words to a question of a session stand beside another option than the one that answers it, or
+    /// beside none: `422 command_refused`.
+    WordsElsewhere,
     /// The time to put the item aside until is not later than now: `422 command_refused`.
     Passed,
 }
@@ -87,6 +95,12 @@ impl core::fmt::Display for Refusal {
             Self::NoChoice => {
                 f.write_str("A permission is answered with an option: words alone grant nothing.")
             }
+            Self::InWords => f.write_str(
+                "A question of a session is answered in words: write them beside the option that answers it.",
+            ),
+            Self::WordsElsewhere => f.write_str(
+                "A question of a session takes words beside the option that answers it alone: without it they reach no session.",
+            ),
             Self::Passed => f.write_str("The time to put the item aside until has passed."),
         }
     }
@@ -131,18 +145,25 @@ pub fn answer(
     now: Timestamp,
 ) -> Result<Entry, Refusal> {
     let entry = waiting(inbox, item, now)?;
+    let permission = matches!(entry.raised.kind, NeedsYouKind::Permission { .. });
     let in_force = entry.answer().map(|given| given.event);
     if asked.seen != in_force {
         return Err(Refusal::Conflict(in_force));
     }
+    let question = permission && is_question(&entry.raised.options);
     match asked.choice {
         None if !asked.words => return Err(Refusal::Empty),
-        None if matches!(entry.raised.kind, NeedsYouKind::Permission { .. }) => {
-            return Err(Refusal::NoChoice);
-        }
+        None if question => return Err(Refusal::WordsElsewhere),
+        None if permission => return Err(Refusal::NoChoice),
         Some(at) if usize::try_from(at).map_or(true, |at| at >= entry.raised.options.len()) => {
             return Err(Refusal::NoSuchOption);
         }
+        Some(0) if question => {
+            if !asked.words {
+                return Err(Refusal::InWords);
+            }
+        }
+        Some(_) if asked.words && question => return Err(Refusal::WordsElsewhere),
         _ => {}
     }
     Ok(entry)

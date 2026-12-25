@@ -7,12 +7,22 @@
 //! A raise is written once: the daemon asks the inbox as the writer sees the log, in the job that
 //! writes it. An item about a request whose harness gave its own id of the call takes the id
 //! derived from it, so that the adapter and Hive raise one item.
+//!
+//! The agent of a session asks the person a question by calling a tool that does nothing else, and its
+//! harness asks for the permission of that call. So such a question is an item of the kind `permission` as
+//! well. A yes would let the call run with no answer in it, so its first option is another one
+//! ([`QUESTION_OPTIONS`]), which takes the words of the person, and by that option every reader knows it
+//! ([`is_question`]). Which tools ask so the adapter of the harness knows, so the daemon says it
+//! ([`Raise::as_question`]).
+
+use std::fmt::Write as _;
 
 use hive_core::body::BodyRef;
 use hive_core::event::EventId;
 use hive_core::id::{AgentId, ExternalId, RunId, SessionId, TurnId};
-use hive_core::needs::{NeedsYouId, NeedsYouKind};
+use hive_core::needs::{NeedsYouId, NeedsYouKind, NeedsYouOption};
 use hive_core::time::Timestamp;
+use sha2::{Digest as _, Sha256};
 
 use super::exposed::Exposure;
 use super::record::Inbox;
@@ -62,6 +72,35 @@ pub const SECRET_OPTIONS: [(&str, &str); 2] = [
     ),
 ];
 
+/// The options of a question of a session, as [`PERMISSION_OPTIONS`] has those of a permission. The first
+/// takes the words of the person beside it, the last refuses the question. An item that could not show the
+/// question to its end has the last one alone.
+pub const QUESTION_OPTIONS: [(&str, &str); 2] = [
+    (
+        "answer",
+        "The words of the person go to the session as the answer to its question.",
+    ),
+    (
+        "deny",
+        "The question goes unanswered, and the session is told so.",
+    ),
+];
+
+/// Whether an item with `options` is a question of a session, which the words of the person answer.
+pub fn is_question(options: &[NeedsYouOption]) -> bool {
+    let [(answer, _), _] = QUESTION_OPTIONS;
+    (options.first()).is_some_and(|first| reads(&first.text, answer))
+}
+
+/// Whether the body `text` holds `own`, words of Hive's own. The store names a body by its hash.
+pub(super) fn reads(text: &BodyRef, own: &str) -> bool {
+    let mut name = String::from("sha256:");
+    for byte in Sha256::digest(own) {
+        let _ = write!(name, "{byte:02x}");
+    }
+    text.as_str() == name
+}
+
 /// An item to raise.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Raise {
@@ -87,6 +126,23 @@ pub struct Raise {
     pub turn: Option<TurnId>,
 }
 
+impl Raise {
+    /// The item of a request for a permission as a question of the agent, where the tool of the request asks
+    /// the person and does nothing else: with [`QUESTION_OPTIONS`].
+    #[must_use]
+    pub fn as_question(self) -> Self {
+        let options = worded(&QUESTION_OPTIONS);
+        Self { options, ..self }
+    }
+}
+
+/// The words of options as a raise holds them.
+fn worded(options: &[(&str, &str)]) -> Vec<(String, String)> {
+    (options.iter())
+        .map(|(text, then)| ((*text).to_owned(), (*then).to_owned()))
+        .collect()
+}
+
 /// An item for each request that waits and has none, in the order of the requests.
 pub fn permissions(inbox: &Inbox) -> Vec<Raise> {
     inbox
@@ -103,10 +159,7 @@ pub fn permissions(inbox: &Inbox) -> Vec<Raise> {
                 tool: request.tool.clone(),
                 asked: inbox.asked(request.event),
             },
-            options: PERMISSION_OPTIONS
-                .iter()
-                .map(|(text, then)| ((*text).to_owned(), (*then).to_owned()))
-                .collect(),
+            options: worded(&PERMISSION_OPTIONS),
             recommended: None,
             deadline: None,
             run: request.run,
