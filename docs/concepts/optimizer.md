@@ -38,7 +38,7 @@ Where a harness reports this breakdown itself, the adapter uses it. Otherwise Hi
 |---|---|---|
 | **stale reference**: a path, command, flag or function that no longer exists | checked against the repository | no |
 | **duplicate**: the same rule in two layers, or in memory and in an instruction file | text comparison | no |
-| **cache breaker**: a date, a counter or an id in an early layer | pattern | no |
+| **cache breaker**: a date, a counter or an id in an early layer, behind words that say that it moves | pattern | no |
 | **unused**: a skill never loaded, an MCP server whose tools were never called, a memory entry that never applied | events, of which a loaded skill and what a session was given are [not kinds yet](event.md#what-no-kind-holds-yet) | no |
 | **wrong owner**: the same fact in the memory of five projects, or a fact about a machine in a project's memory | comparison along the [project tree](project.md#the-project-tree) | no |
 | **contradiction** between two layers | both are read together | yes |
