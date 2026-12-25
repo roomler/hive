@@ -39,6 +39,20 @@ enum What {
     Finished,
     /// A reading of its status states a cost, and no request is known.
     Cost,
+    /// A reading of its status states a context and no cost.
+    Context,
+    /// A request failed.
+    Failed,
+    /// A request was refused.
+    Refused,
+    /// A request was retried.
+    Retried,
+    /// A request fell back to another model.
+    FellBack,
+    /// A report on a request that did not come.
+    Reported,
+    /// A permission is decided, and its request is not known.
+    Decided,
     /// A reading of its status states no cost: the run is empty.
     Read,
     /// A report on its start names its account: the run is empty.
@@ -88,6 +102,13 @@ const RUNS_OF_LOG: &[What] = &[
     What::Cost,
     What::Read,
     What::Account,
+    What::Context,
+    What::Failed,
+    What::Refused,
+    What::Retried,
+    What::FellBack,
+    What::Reported,
+    What::Decided,
 ];
 
 /// Whether a run of the log is empty.
@@ -127,6 +148,12 @@ fn lines() -> Vec<String> {
                     | "tool.finished"
                     | "permission.requested"
                     | "model_request.completed"
+                    | "model_request.failed"
+                    | "model_request.refused"
+                    | "model_request.retried"
+                    | "model_request.fell_back"
+                    | "model_request.reported"
+                    | "permission.decided"
             );
             let actor = match kind {
                 "run.started" => {
@@ -212,12 +239,12 @@ fn lines() -> Vec<String> {
                 of_session,
                 json!({"harness_id": "c1", "tool": "Bash", "outcome": "ok"}),
             ),
-            What::Cost | What::Read => line(
+            What::Cost | What::Read | What::Context => line(
                 2,
                 "session.status_read",
                 "status_line",
                 of_session,
-                json!({"harness_version": null, "model": "fake-model", "effort": null, "harness_cost": if *what == What::Cost { 4_160_000 } else { 0 }, "context": null, "context_window": 200_000, "limits": [], "cache": null, "profile": null}),
+                json!({"harness_version": null, "model": "fake-model", "effort": null, "harness_cost": if *what == What::Cost { 4_160_000 } else { 0 }, "context": if *what == What::Context { json!(9_000) } else { Value::Null }, "context_window": 200_000, "limits": [], "cache": null, "profile": null}),
             ),
             What::Account => line(
                 2,
@@ -225,6 +252,48 @@ fn lines() -> Vec<String> {
                 "telemetry",
                 of_session,
                 json!({"about": started, "on": {"kind": "started", "model": null, "effort": null, "account": {"kind": "listed", "account": id::<hive_core::id::AccountId>(0x7000)}, "derived_from": null}}),
+            ),
+            What::Failed => line(
+                2,
+                "model_request.failed",
+                "telemetry",
+                of_session,
+                json!({"harness_id": "r1", "error": "overloaded_error"}),
+            ),
+            What::Refused => line(
+                2,
+                "model_request.refused",
+                "telemetry",
+                of_session,
+                json!({"harness_id": "r1"}),
+            ),
+            What::Retried => line(
+                2,
+                "model_request.retried",
+                "telemetry",
+                of_session,
+                json!({"harness_id": "r1", "attempt": 2}),
+            ),
+            What::FellBack => line(
+                2,
+                "model_request.fell_back",
+                "telemetry",
+                of_session,
+                json!({"harness_id": "r1", "from": "fake-model", "to": "fake-other"}),
+            ),
+            What::Reported => line(
+                2,
+                "model_request.reported",
+                "telemetry",
+                of_session,
+                json!({"about": id::<hive_core::event::EventId>(0x9100), "on": {"kind": "completed", "asked": null, "effort": null, "first_token": null, "duration": null, "thinking": null, "harness_cost": null}}),
+            ),
+            What::Decided => line(
+                2,
+                "permission.decided",
+                "telemetry",
+                of_session,
+                json!({"harness_id": "p1", "tool": "Bash", "verdict": "allow"}),
             ),
             What::Asked => line(
                 2,

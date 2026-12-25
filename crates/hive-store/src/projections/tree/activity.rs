@@ -332,6 +332,17 @@ impl Activity {
         self.steps(session, Ends::All).last().copied()
     }
 
+    /// Whether anything but its start and its end moved a session, whether or not it changed the
+    /// state: a turn, a request or a decision of a permission, a question that was asked in it, an
+    /// answer or an expiry that names it, a compaction, or a return after an end. A decision moves
+    /// a state only where the session waits, so one whose request the log does not hold shows here
+    /// and in no state.
+    pub fn moved_beyond_its_ends(&self, session: SessionId) -> bool {
+        (self.moves.get(&session).into_iter().flatten())
+            .any(|moved| !matches!(moved.what, What::Started | What::Ended { .. }))
+            || self.answered.contains_key(&Part::Session(session))
+    }
+
     /// The states that the moves of a session give, one after another, in the order of the module
     /// doc: each move that changes the state, or since when it holds, gives the next, with the
     /// ends as `ends` says.
@@ -967,6 +978,72 @@ mod tests {
                 self.reached.as_ref(),
             )
             .expect("the store in memory reads");
+        }
+    }
+
+    /// Each kind that moves a state but a start and an end says by itself that something happened in
+    /// its session, a decision with no request before it among them.
+    #[test]
+    fn each_move_but_a_start_and_an_end_is_beyond_the_ends_of_its_session() {
+        let one = session_id(1);
+        let compacted = session::Compacted {
+            context_before: None,
+            context_after: None,
+        };
+        let answer = needs::Answered::new(item(1), None, Some(body()));
+        let cases: Vec<(&str, Option<Data>, bool)> = vec![
+            ("nothing else", None, false),
+            ("a call", Some(called()), false),
+            (
+                "a turn",
+                Some(turn::Started { harness_id: None }.into()),
+                true,
+            ),
+            (
+                "the end of a turn",
+                Some(turn_ended(TurnEndCause::Finished {})),
+                true,
+            ),
+            ("a request of a permission", Some(requested()), true),
+            ("a decision", Some(decided()), true),
+            (
+                "a question",
+                Some(raised(1, NeedsYouKind::Question {})),
+                true,
+            ),
+            (
+                "an item that is no question",
+                Some(raised(1, NeedsYouKind::Plan {})),
+                false,
+            ),
+            ("an answer", Some(answer.into()), true),
+            ("a compaction", Some(compacted.into()), true),
+            ("a return", Some(resumed()), true),
+        ];
+        for (what, data, beyond) in cases {
+            let mut log = Log::new();
+            log.hook(0, one, started());
+            if let Some(data) = data {
+                let person = matches!(data, Data::NeedsYouAnswered(_)).then(|| Actor::Person {
+                    person: PersonId::new(time(0), random(6, 1)),
+                });
+                log.push(1, (Some(one), Source::Hook, node(1)), person, data);
+            }
+            log.hook(2, one, ended(EndCause::Closed {}));
+            let mut follower = Follower::new();
+            follower.take(&log.texts);
+            assert_eq!(
+                follower.activity.moved_beyond_its_ends(one),
+                beyond,
+                "{what}: Activity::moved_beyond_its_ends"
+            );
+            assert!(!follower.activity.moved_beyond_its_ends(session_id(2)));
+            follower.activity.forget_session(one);
+            follower.activity.forget_answers(Part::Session(one));
+            assert!(
+                !follower.activity.moved_beyond_its_ends(one),
+                "{what}: the session folded"
+            );
         }
     }
 
