@@ -69,7 +69,6 @@ use hive::daemon::sources::{SystemClock, SystemEntropy};
 use hive::rules::daemon::Rules;
 use hive::rules::making::{Definitions, NoProfiles};
 use hive_claude::adapter::harness;
-use hive_claude::launch::spawn::Held;
 use hive_core::clock::Clock as _;
 use hive_core::id::{ExternalId, SessionId};
 use hive_core::name::RuleName;
@@ -127,16 +126,17 @@ const PLACE: &str = "019af463-8f9b-7001-8203-04050607080a";
 fn launch(home: &Path) {
     let folder = home.join(SESSIONS).join(SESSION);
     let id = ExternalId::from_reported(SESSION).expect("an id of a session");
-    let held = Held {
-        session: SESSION.to_owned(),
-        version: VERSION.to_owned(),
-        process: folder.to_str().expect("a path of text").to_owned(),
-    };
+    // As text, with the fields that the record of each release of Hive holds.
+    let held = serde_json::json!({
+        "session": SESSION,
+        "version": VERSION,
+        "process": folder.to_str().expect("a path of text"),
+    });
     let record = Record {
         session: SessionId::derived(&harness(), None, &id),
         run: PLACE.parse().expect("an id of a run"),
         agent: PLACE.parse().expect("an id of an agent"),
-        reach: serde_json::to_string(&held).expect("a reach"),
+        reach: held.to_string(),
     };
     let record = serde_json::to_vec(&record).expect("a record");
     std::fs::create_dir_all(&folder)
