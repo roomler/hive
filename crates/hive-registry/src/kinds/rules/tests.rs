@@ -321,8 +321,10 @@ fn a_rule_does_not_take_the_name_of_a_rule_that_the_daemon_switches_on() {
 }
 
 #[test]
-fn the_level_of_the_router_reads_and_takes_the_name_of_its_rule() {
-    let rule = "[[rule]]\nname = \"router\"\nat = [\"tool.before_call\"]\ndo = \"allow\"\n";
+fn the_level_of_the_router_reads_and_takes_the_names_of_its_rules() {
+    let rules = ["router", "router-note"].map(|name| {
+        format!("[[rule]]\nname = \"{name}\"\nat = [\"tool.before_call\"]\ndo = \"allow\"\n")
+    });
     for (text, level) in [
         ("shadow", Level::Shadow),
         ("advise", Level::Advise),
@@ -331,14 +333,22 @@ fn the_level_of_the_router_reads_and_takes_the_name_of_its_rule() {
         let snapshot = loaded(&format!("[router]\nlevel = \"{text}\"\n"));
         assert_eq!(snapshot.problems(), &[]);
         assert_eq!(definition(&snapshot).router, Some(RouterEntry { level }));
-        // Where the table stands the name is taken, at every level.
-        let taken = loaded(&format!("[router]\nlevel = \"{text}\"\n\n{rule}"));
-        assert_eq!(said(&taken), [(5, 1, Code::DuplicateName)], "{text}");
+        // Where the table stands the names are taken, at every level.
+        for rule in &rules {
+            let taken = loaded(&format!("[router]\nlevel = \"{text}\"\n\n{rule}"));
+            assert_eq!(
+                said(&taken),
+                [(5, 1, Code::DuplicateName)],
+                "{text}: {rule}"
+            );
+        }
     }
-    // Without the table the router only records, and the name is free.
-    let free = loaded(rule);
-    assert_eq!(said(&free), []);
-    assert_eq!(definition(&free).router, None);
+    // Without the table the router only records, and the names are free.
+    for rule in &rules {
+        let free = loaded(rule);
+        assert_eq!(said(&free), []);
+        assert_eq!(definition(&free).router, None);
+    }
 }
 
 #[test]

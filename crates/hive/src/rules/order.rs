@@ -16,7 +16,7 @@ use hive_rules::guard::answers::AnswersAreThePersons;
 use hive_rules::guard::unread::UnreadPart;
 use hive_rules::guard::{CacheClocks, CacheGuard, GuardSettings};
 
-use crate::enforce::{SpawnRule, Spawns};
+use crate::enforce::{NoteRule, SpawnRule, Spawns};
 
 /// The settings of the rules built into Hive, from the installation's file of rules.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -76,7 +76,9 @@ pub fn by_the_file(settings: &Settings, handles: &Handles) -> Vec<Arc<dyn Rule>>
     // B36
     if let Some(level @ (Level::Advise | Level::Enforce)) = settings.router {
         let spawns = Arc::clone(&handles.spawns);
-        rules.push(Arc::new(SpawnRule::new(level, spawns)));
+        rules.push(Arc::new(SpawnRule::new(level, Arc::clone(&spawns))));
+        // It says what the router could not ask about the call that the one before it rewrote.
+        rules.push(Arc::new(NoteRule::new(level, spawns)));
     }
     rules
 }
