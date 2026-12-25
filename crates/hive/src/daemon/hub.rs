@@ -1549,6 +1549,31 @@ struct Switched {
     clock: Arc<dyn Clock>,
 }
 
+/// Raises an item of the inbox for each budget that the job of a hook wrote as reached, where the
+/// setting of the inbox is on (`hub/spawned.rs`).
+fn over_budget<S: Store>(
+    (switched, spawned): (Option<&Switched>, Option<&Spawned>),
+    tree: &Tree,
+    writer: &mut S,
+    (ingest, node): (Ingest, NodeId),
+    around: &Around<'_>,
+) -> Result<Vec<Appended>, StoreError> {
+    let Some((Switched { sanitizer, .. }, spawned)) = switched.zip(spawned) else {
+        return Ok(Vec::new());
+    };
+    let words = items::Around {
+        node,
+        clock: around.clock,
+        entropy: around.entropy,
+        sanitizer: sanitizer.as_ref(),
+    };
+    let raised = (spawned.items(tree, writer, &words)).map_err(StoreError::new)?;
+    if raised.is_empty() {
+        return Ok(Vec::new());
+    }
+    (ingest.take_given(raised.into(), tree, writer, around)).map_err(not_taken)
+}
+
 /// Adds to the events of an observation the reports of what its requests for a permission would do,
 /// where the setting of the inbox is on (`inbox.rs`, A call that is not shown). With it off, no
 /// words of a call reach the store. The words pass by the door of the job and by `input`, the input as
@@ -5123,10 +5148,12 @@ where
                 asked: calls,
                 ..
             } = observed;
-            if let (Some(spawned), Some((rules, _)), Some(version), None) =
-                (&spawned, &rules, &stated, &tested)
-            {
-                spawned.untested(rules, (&harness, version), &events);
+            if let (Some(spawned), Some((rules, _)), Some(version)) = (&spawned, &rules, &stated) {
+                if tested.is_none() {
+                    spawned.untested(rules, (&harness, version), &events);
+                } else {
+                    spawned.tested(&events);
+                }
             }
             // The sessions that the input came from, also where it writes no event of one.
             let came_from: Vec<SessionId> = seen.iter().map(|seen| seen.session).collect();
@@ -5270,6 +5297,8 @@ where
                     decisions.extend(of_call);
                     let of_results = spawned.results(ask.as_ref(), &events, made);
                     decisions.extend(of_results.map_err(StoreError::new)?);
+                } else {
+                    spawned.writes_nothing();
                 }
             }
             let asked = known.is_some() || decided.is_some();
@@ -5374,6 +5403,14 @@ where
                         .take_given_of(Some(named), handed, &viewed.tree, writer, &around)
                         .map_err(not_taken)?
                 };
+                let around = taking.around(declarations.as_ref());
+                decided.extend(over_budget(
+                    (inbox.as_ref(), spawned.as_ref()),
+                    &viewed.tree,
+                    writer,
+                    (ingest, node),
+                    &around,
+                )?);
                 // The answer of the daemon did not reach the harness: a permission that it refused
                 // waits for the person, unless the shim refused it too.
                 if corrected {
@@ -5488,6 +5525,13 @@ where
             }
             // What the inbox raises and what falls due, after the events of the input (`inbox.rs`).
             let around = taking.around(declarations.as_ref());
+            appended.extend(over_budget(
+                (inbox.as_ref(), spawned.as_ref()),
+                &viewed.tree,
+                writer,
+                (ingest, node),
+                &around,
+            )?);
             appended.extend(inboxed(
                 inbox.as_ref(),
                 &mut viewed,

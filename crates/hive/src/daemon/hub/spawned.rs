@@ -32,6 +32,8 @@
 //! - **The result of the call** names the worker, and its decision is written in the batch of that
 //!   result ([`Spawned::results`]). A call that ended with no worker, and one that its turn left, gives
 //!   back what is held for it.
+//! - **A budget that is reached** raises an item of the inbox in the same job, where the installation's
+//!   setting steer is on ([`Spawned::items`], `inbox.rs`).
 //! - **A job that is not kept** takes its steps back ([`Spawned::settle`]), so that its input finds the
 //!   desk as it stood when it comes again.
 //!
@@ -40,7 +42,7 @@
 //! (`twins.rs`): the first may come before the hub knows that Hive launched the session, and is then
 //! asked nothing.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::AtomicUsize;
 
 use hive_adapter::HarnessVersion;
@@ -53,6 +55,7 @@ use hive_core::id::{ProjectId, SessionId};
 use hive_core::name::RuleName;
 use hive_rules::contract::{Ask, Go, StartsOn};
 use hive_rules::list::asker::Asked;
+use hive_store::contract::Blobs;
 use hive_store::projections::cost::day::Zone;
 use hive_store::projections::tree::places::Place;
 
@@ -62,10 +65,12 @@ use super::{
     Mutex, Named, NodeId, Project, Projected, Reader, Rows, Tested, Timestamp, Tree, Views, World,
     lock, one_of, projected,
 };
+use crate::daemon::inbox::{self as items, Unwritten};
 use crate::daemon::placing::budgets::Told;
 use crate::daemon::placing::came::Came;
 use crate::daemon::placing::desk::{Back, Desk, Ends, Went};
 use crate::daemon::placing::files::Grounds;
+use crate::daemon::placing::item;
 use crate::daemon::placing::kept::{Keeper, Moved};
 use crate::daemon::placing::laid::{Laid, Said};
 use crate::daemon::placing::learning::{Learning, Unlearned};
@@ -230,6 +235,14 @@ pub(super) struct Taken {
     pub(super) through: JobDoor,
 }
 
+impl Taken {
+    /// The project tree that stands.
+    fn projects(&self) -> &[Project] {
+        let of_the_world = self.world.projects.last().map(|(_, projects)| projects);
+        of_the_world.unwrap_or(&self.projects)
+    }
+}
+
 /// The enforcement of the router in the job of one hook (the module doc).
 pub(super) struct Spawned {
     placing: Placing,
@@ -242,6 +255,8 @@ pub(super) struct Spawned {
     nowhere: Cell<Option<&'static str>>,
     /// The rules of the file that read what the worker starts on, where nobody knew it.
     unknown: Cell<Vec<RuleName>>,
+    /// The events of this job that say that a budget was reached, each with what of it is an estimate.
+    reached: RefCell<Vec<(Event, Option<item::Estimated>)>>,
 }
 
 impl Spawned {
@@ -253,6 +268,7 @@ impl Spawned {
             laid: Cell::new(false),
             nowhere: Cell::new(None),
             unknown: Cell::default(),
+            reached: RefCell::default(),
         }
     }
 
@@ -287,10 +303,19 @@ impl Spawned {
                 continue;
             };
             if matches!(event.data, Data::SessionEnded(_)) {
-                untested.ended(session);
+                untested.gone(session);
             } else if step::holds(&rules.asker().in_force()) {
                 self.say(untested.met(session, harness, version));
             }
+        }
+    }
+
+    /// The session of `observed` runs in a version that Hive was tested with, so its workers are held, also where
+    /// it ran in another one before and no hook said the end of that.
+    pub(super) fn tested(&self, observed: &[Event]) {
+        let mut untested = lock(&self.placing.untested);
+        for session in observed.iter().filter_map(|event| event.session) {
+            untested.gone(session);
         }
     }
 
@@ -521,6 +546,7 @@ impl Spawned {
             self.say(lock(&self.placing.unplaced).nowhere(why, went, now));
         }
         let (weighed, unread) = desk.weighed();
+        let estimated = desk.estimated();
         let (outcome, back) = if laid { desk.close(went) } else { (None, None) };
         lock(&self.steps).extend(back);
         // A rule after the one of the router reads the model that the router gave the call.
@@ -557,12 +583,59 @@ impl Spawned {
         let zone: Zone = one_of::<Cost>(&self.taken.followers.lock()).zone().clone();
         let accounts: &[Account] = &self.taken.world.accounts;
         let around = (told, &zone, accounts);
-        if let Some(Record::Refused(refusal)) = &outcome.record {
-            return step::of_refusal(refusal, stood, around, made);
+        let events = if let Some(Record::Refused(refusal)) = &outcome.record {
+            step::of_refusal(refusal, stood, around, made)?
+        } else {
+            let reached = outcome.reached.as_ref();
+            let event = reached.map(|alone| step::of_reached(alone, stood.node, around, made));
+            event.transpose()?.flatten().into_iter().collect()
+        };
+        let reached = events
+            .iter()
+            .filter(|event| matches!(event.data, Data::BudgetReached(_)));
+        let reached = reached.map(|event| (event.clone(), estimated.clone()));
+        self.reached.borrow_mut().extend(reached);
+        Ok(events)
+    }
+
+    /// The job writes none of the events that [`Self::close`] gave, as where it takes an input again: no item
+    /// is raised of them, since it would name an event that no log holds.
+    pub(super) fn writes_nothing(&self) {
+        self.reached.take();
+    }
+
+    /// The items of the inbox for the budgets that this job wrote as reached, by the runs of `tree`.
+    pub(super) fn items(
+        &self,
+        tree: &Tree,
+        blobs: &mut dyn Blobs,
+        around: &items::Around<'_>,
+    ) -> Result<Vec<Event>, Unwritten> {
+        let reached = self.reached.take();
+        if reached.is_empty() {
+            return Ok(Vec::new());
         }
-        let reached = outcome.reached.as_ref();
-        let event = reached.map(|alone| step::of_reached(alone, stood.node, around, made));
-        Ok(event.transpose()?.flatten().into_iter().collect())
+        let world = &self.taken.world;
+        let held = lock(&self.placing.held);
+        let named = item::Named {
+            tree,
+            projects: self.taken.projects(),
+            held: &held,
+            accounts: &world.accounts,
+        };
+        let mut raised = Vec::new();
+        for (event, estimated) in reached {
+            let Data::BudgetReached(reached) = &event.data else {
+                continue;
+            };
+            // No hook says the end of a session that is lost, or that was stopped from outside.
+            let untested: Vec<_> = (lock(&self.placing.untested).sessions())
+                .filter(|session| !is_over(tree, *session))
+                .collect();
+            let words = item::of((reached, event.run), estimated.as_ref(), untested, named);
+            raised.extend(items::of_budget(&event, &words, blobs, around)?);
+        }
+        Ok(raised)
     }
 
     /// What the events `observed` of an input say of the calls that wait: the decision of a worker that
