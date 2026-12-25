@@ -274,6 +274,7 @@ use super::inbox::{self as items, InForce, Unwritten};
 use super::keep::{Busy, Keeper};
 use super::live::{Ending, Growth, OwnReader, Place, Places, Room, Watch};
 use super::memory::{GivesBack, give_back};
+use super::once::{self, Before, Once};
 use super::open::{Opens, Outstanding, opens};
 use super::opened::Used;
 use super::parts::Serve;
@@ -499,6 +500,9 @@ pub struct Hub<S: Store> {
     /// What each command was answered with, by its id (`served.rs`), which the jobs of the
     /// commands read and keep on the thread of the keeper.
     commands: Arc<Mutex<Ledger>>,
+    /// The commands that act each time that they run, as the file of the home holds them (`once.rs`), or
+    /// `None` for a hub without a home, which knows none from before its start.
+    once: Option<Arc<Once>>,
     /// The scheduler of the timers and of Hive's own jobs, once the start opened it
     /// ([`Hub::schedule`]).
     scheduling: Option<Scheduling>,
@@ -1896,6 +1900,13 @@ where
         let started = parts.clock.now();
         let growth = Growth::new(None);
         let room = Room::new(growth.ending(), parts.diagnostics.clone());
+        let once = given.home.as_deref().map(|home| {
+            let (once, said) = Once::open(home, started, || once::launched(&reader));
+            for line in said.into_iter().chain(once.fills()) {
+                parts.diagnostics.say(line);
+            }
+            Arc::new(once)
+        });
         let mut hub = Self {
             writes: Writes::Own(parts.store),
             flight: Arc::default(),
@@ -1958,6 +1969,7 @@ where
             serves: parts::serves(),
             handed: Vec::new(),
             commands: Arc::default(),
+            once,
             scheduling: None,
             rows: None,
             sanitizer: match (given.sanitizer, &given.guard) {
@@ -3313,8 +3325,12 @@ where
                 return Served::Whole(server::refuse(ErrorCode::Internal));
             }
             return match reply {
+                Reply::Whole(answer) if once::ACTS.contains(&route.id) => {
+                    let conflict = server::refuse(ErrorCode::CommandConflict);
+                    self.command(request, route.id, Command::refused(answer, conflict))
+                }
                 Reply::Whole(answer) => Served::Whole(answer),
-                Reply::Command(command) => self.command(request, command),
+                Reply::Command(command) => self.command(request, route.id, command),
                 Reply::Aside(aside) => Served::Aside(aside, self.room.of(route.id)),
                 Reply::Reading(reading) => Served::Reading(reading, self.room.of(route.id)),
             };
@@ -3386,8 +3402,9 @@ where
     /// Hands the job of `command` to the writer of the store, judged first by the ledger of the
     /// commands by its id (`served.rs`, A command): the wait for what it decided, which
     /// [`Hub::answer_kept`] answers `202` once it is kept, or the answer at once to a command
-    /// without its id, or whose job the keeper does not take.
-    fn command(&mut self, request: &Request<'_>, command: Command) -> Served {
+    /// without its id, or whose job the keeper does not take. The command of a `route` that acts each
+    /// time that it runs is judged by the file of the home as well (`once.rs`).
+    fn command(&mut self, request: &Request<'_>, route: &str, command: Command) -> Served {
         let Some(id) = request
             .headers
             .iter()
@@ -3403,17 +3420,81 @@ where
         // The ledger keeps the digest of what the command sent, and no copy of its body, which
         // may hold a secret (`served.rs`, A command).
         let sent = Sent::of(request.path, request.body);
-        let Command { job, conflict } = command;
+        let Command {
+            job,
+            conflict,
+            refused: refused_at_once,
+        } = command;
         let (ledger, settled) = (Arc::clone(&self.commands), Arc::clone(&self.commands));
         let wrote = Arc::new(AtomicBool::new(false));
         let kept_by_this = Arc::clone(&wrote);
         let (viewed, through) = (Arc::clone(&self.viewed), self.through());
+        let once = self.once.clone().filter(|_| once::ACTS.contains(&route));
+        let drawn = once.as_ref().map(|_| self.entropy.draw());
+        // Whether the file says that the command began, with the event that records it once there is one.
+        let began: Arc<Mutex<Option<Option<EventId>>>> = Arc::default();
+        let (ends, begins) = (once.clone(), Arc::clone(&began));
+        let (unwritten, unended) = (self.diagnostics.clone(), self.diagnostics.clone());
         let job = move |writer: &mut S, view: Viewing<S>| {
             let found = lock(&ledger).find(id, sent, at);
             let decided = match found {
                 Found::Again(decided) => decided,
                 Found::Conflict => Decided::Refused(conflict),
                 Found::New => {
+                    if let Some((once, drawn)) = once.zip(drawn) {
+                        // Where nobody knows, the code is that of a write whose end is not known.
+                        let unknown =
+                            |says: &str| Decided::Refused(refused(ErrorCode::Internal, says));
+                        let unsaid = || unknown(once::UNSAID);
+                        let before = match once.before(id, &sent, at) {
+                            Before::New => None,
+                            Before::Conflict => Some(Decided::Refused(conflict)),
+                            Before::Unsaid => Some(unsaid()),
+                            Before::NotWhole(to) => {
+                                Some(unknown(&format!("{} {to}.", once::NOT_WHOLE)))
+                            }
+                            Before::Unread => Some(unknown(once::UNREAD)),
+                            Before::Ahead => Some(Decided::Refused(refused(
+                                ErrorCode::CommandRefused,
+                                &format!("{} {at}.", once::MADE_AHEAD),
+                            ))),
+                            Before::Took(event) => {
+                                let mut stands = Ok(None);
+                                view(writer, &mut |reader| {
+                                    stands = reader.get(uuid::Uuid::from_bytes(*event.as_bytes()))
+                                });
+                                Some(stands?.map_or_else(unsaid, |stored| Decided::Recorded {
+                                    event,
+                                    at: stored.position,
+                                }))
+                            }
+                        };
+                        if let Some(decided) = before {
+                            return Ok(Took::Command { id, decided });
+                        }
+                        let written = if refused_at_once {
+                            Ok(())
+                        } else {
+                            drawn
+                                .map_err(io::Error::other)
+                                .and_then(|drawn| once.begins(id, &sent, at, drawn))
+                        };
+                        if let Err(why) = written {
+                            unwritten.say(format!(
+                                "hive daemon: the command {} was refused, since the file {} does not take it: {why}",
+                                id.0,
+                                once::FILE
+                            ));
+                            let decided = Decided::Refused(refused(
+                                ErrorCode::CommandRefused,
+                                once::NOT_WRITTEN,
+                            ));
+                            return Ok(Took::Command { id, decided });
+                        }
+                        if !refused_at_once {
+                            *lock(&begins) = Some(None);
+                        }
+                    }
                     let decided = job(&mut Decides {
                         on: On {
                             writer,
@@ -3422,8 +3503,15 @@ where
                         },
                         viewed: &viewed,
                     })?;
-                    lock(&ledger).keep(id, sent, decided.clone(), at);
-                    kept_by_this.store(true, Ordering::Release);
+                    if let (Decided::Recorded { event, .. }, Some(began)) =
+                        (&decided, lock(&begins).as_mut())
+                    {
+                        *began = Some(*event);
+                    }
+                    if !refused_at_once {
+                        lock(&ledger).keep(id, sent, decided.clone(), at);
+                        kept_by_this.store(true, Ordering::Release);
+                    }
                     decided
                 }
             };
@@ -3431,6 +3519,17 @@ where
         };
         // A write that is not kept leaves no answer under its id.
         let settle = move |kept: bool| {
+            // The event is named also where the store does not say that it kept it: the next start may find
+            // it in the log all the same, and whoever reads the line asks the log.
+            if let (Some(once), Some(event)) = (ends, lock(&began).take())
+                && let Err(why) = once.ends(id, event)
+            {
+                unended.say(format!(
+                    "hive daemon: the file {} does not take what became of the command {}. The daemon tries again within a minute, and after a restart before that it is not known whether the command was done: {why}",
+                    once::FILE,
+                    id.0
+                ));
+            }
             if !kept && wrote.load(Ordering::Acquire) {
                 lock(&settled).forget(id, at);
             }
@@ -3699,6 +3798,24 @@ where
     pub(crate) fn serving_in_place_of_the_server(&mut self, serve: Box<dyn Serve>) {
         self.handed.extend_from_slice(serve.resources());
         self.serves.push(serve);
+    }
+
+    /// What looks at the file of the commands that act and drops the old ones from it (`once.rs`), for the
+    /// tick of the ends, off the lock of the hub, as it waits for the disk.
+    pub(crate) fn tidies_once(&self) -> Option<impl FnOnce() + Send + use<S>> {
+        let once = Arc::clone(self.once.as_ref()?);
+        let (now, diagnostics) = (self.clock.now(), self.diagnostics.clone());
+        Some(move || {
+            if let Some(line) = once.tidies(now) {
+                diagnostics.say(line);
+            }
+        })
+    }
+
+    /// Takes the commands of a session from now on, as with the setting steer on.
+    #[cfg(test)]
+    pub(crate) fn steered(&mut self) {
+        self.door.steer = true;
     }
 
     /// The rule of a path of the daemon's own, after the door passed its request: the credential of

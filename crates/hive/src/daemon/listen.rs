@@ -2867,8 +2867,9 @@ async fn tick_in_the_home(hub: &Arc<Mutex<Hub<SqliteStore>>>, stands: &Stands) -
 /// whose transcripts stay quiet, and then writes what falls due in the inbox where its setting is
 /// on (`Hub::fall_due`), folds the groups that ended past the hold, and the job of each is waited
 /// for outside its lock, and then, where the tick counts, writes the count of the asks that no rule
-/// answered and forgets the takes that are due (the module doc, The serving). It gives the wait of
-/// the timer before the next tick (`Hub::ticked`).
+/// answered, forgets the takes that are due (the module doc, The serving), and drops the old commands from
+/// the file of those that act (`once.rs`). It gives the wait of the timer before the next tick
+/// (`Hub::ticked`).
 pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Duration {
     // The watch of the harnesses and the forget of the takes count the ticks, and run on a
     // tick of a minute at the soonest, while the ticks that fold come back to back
@@ -2911,6 +2912,9 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
     if counts {
         write_late_apart(hub).await;
         forget_apart(hub).await;
+        if let Some(Some(tidies)) = on_the_hub_alone(hub, |hub| hub.tidies_once()).await {
+            let _ = tokio::task::spawn_blocking(tidies).await;
+        }
     }
     // The memory of what folded since the last time goes back to the system (`memory.rs`).
     let gives = on_the_hub_alone(hub, Hub::lets_go).await;
@@ -5341,6 +5345,7 @@ mod tests {
 
     mod aside;
     mod came;
+    mod once;
 
     /// The wait of each step of a request of a test, a socket timeout: far past what a step takes.
     const WAIT: Duration = Duration::from_secs(30);
