@@ -11,8 +11,8 @@
 //! | the zone, the node, and what the sanitizer cannot do | `installation.get`, with the lists |
 //! | the head | `nodes.list`, and `projects.list` asked whole, since the picker names every project |
 //! | needs you | `sessions.list?needs_you=true`, and `inbox.list` where it is served ([`inbox`]) |
-//! | the live runs | `runs.list?ended=false` |
-//! | the runs that ended today | `runs.list?ended=true&ended_since=<the start of today>&limit=50` |
+//! | the live runs | `runs.list?ended=false&empty=false` |
+//! | the runs that ended today | `runs.list?ended=true&ended_since=<the start of today>&limit=50&empty=false` |
 //! | each run's tree | `runs.tree`, for every run of the screen that is live or open |
 //! | limits | `accounts.list` |
 //! | today | `cost.get?from=<today>&to=<today>&by=tier` |
@@ -30,6 +30,10 @@
 //! cut, the runs that ended today behind it are not read, and the page says that more ended today
 //! than it shows.
 //!
+//! Both lists of runs leave out the empty runs, in which nothing was asked, and the page says how many
+//! they left out ([`More::empty`]). A daemon of a revision before the parameter is not asked it, and
+//! gives them all.
+//!
 //! Each answer keeps its own cursor and time ([`Stamp`]): the lists, with the accounts and today
 //! that come with them, those of their first answer, and each tree and the uses of a card their
 //! own, since a tree or the uses can be asked alone, hours after the lists. A figure that runs to
@@ -44,11 +48,11 @@ use hive_api::contract::cost::CostTable;
 use hive_api::contract::cursor::Cursor;
 use hive_api::contract::inbox::{InboxItemView, ItemState};
 use hive_api::contract::live::EventItem;
-use hive_api::contract::query::{Day, ProjectSet};
+use hive_api::contract::query::{Day, EMPTY_FROM, ProjectSet};
 use hive_api::contract::resource::Resource;
 use hive_api::contract::views::{
     AccountPage, AccountView, Installation, NodePage, NodeView, One, ProjectPage, ProjectView,
-    RunPage, RunTree, RunView, SessionPage, SessionView, Uses,
+    RunTree, RunView, SessionPage, SessionView, SiftedRuns, Uses,
 };
 use hive_core::event::ReadEvent;
 use hive_core::id::{AgentId, ProjectId, RunId, SessionId};
@@ -78,6 +82,8 @@ pub struct More {
     pub ended: bool,
     /// `accounts.list`.
     pub accounts: bool,
+    /// How many empty runs the two lists of runs left out of what was read, as they say it.
+    pub empty: u64,
 }
 
 /// A way to ask the API for a whole answer. The binary asks the daemon through its client, and a
@@ -252,7 +258,20 @@ struct Lists {
 }
 
 /// Asks the lists, in the order of the table of the module.
-fn lists(api: &mut dyn Api, narrowing: &ProjectSet, zone: &Zone) -> Result<Lists, Asked> {
+fn lists(
+    api: &mut dyn Api,
+    narrowing: &ProjectSet,
+    zone: &Zone,
+    sifts: bool,
+) -> Result<Lists, Asked> {
+    // A daemon of a revision before the parameter refuses it, so it is asked for the whole list.
+    let runs = |params: &[(&str, &str)]| {
+        let mut params = params.to_vec();
+        if sifts {
+            params.push(("empty", "false"));
+        }
+        target("/v1/runs", &params, narrowing)
+    };
     let nodes = read!(api, NodePage, target("/v1/nodes", &[], narrowing));
     let stamp = Stamp {
         cursor: nodes.cursor.clone(),
@@ -269,11 +288,7 @@ fn lists(api: &mut dyn Api, narrowing: &ProjectSet, zone: &Zone) -> Result<Lists
         SessionPage,
         target("/v1/sessions", &[("needs_you", "true")], narrowing)
     );
-    let live = read!(
-        api,
-        RunPage,
-        target("/v1/runs", &[("ended", "false")], narrowing)
-    );
+    let live = read!(api, SiftedRuns, runs(&[("ended", "false")]));
     // Today is the day of the lists in the zone of the installation, and the runs that ended
     // today are those that ended from its start on: the API gives exactly them, and no run that
     // ended before, however late it started.
@@ -282,13 +297,10 @@ fn lists(api: &mut dyn Api, narrowing: &ProjectSet, zone: &Zone) -> Result<Lists
     let most = ENDED_MOST.to_string();
     let ended = read!(
         api,
-        RunPage,
-        target(
-            "/v1/runs",
-            &[("ended", "true"), ("ended_since", &since), ("limit", &most)],
-            narrowing
-        )
+        SiftedRuns,
+        runs(&[("ended", "true"), ("ended_since", &since), ("limit", &most)])
     );
+    let left_out = [live.left_out, ended.left_out];
     let ended_today = ended.items;
     let more = More {
         nodes: nodes.next.is_some(),
@@ -297,6 +309,11 @@ fn lists(api: &mut dyn Api, narrowing: &ProjectSet, zone: &Zone) -> Result<Lists
         live: live.next.is_some(),
         ended: ended.next.is_some(),
         accounts: false,
+        empty: left_out
+            .into_iter()
+            .flatten()
+            .map(|count| count.get())
+            .sum(),
     };
     Ok(Lists {
         stamp,
@@ -446,7 +463,10 @@ pub fn load(
             ended_today: kept.ended_today.clone(),
             more: kept.more,
         },
-        _ => lists(api, narrowing, &zone)?,
+        _ => {
+            let sifts = installation.api.revision >= EMPTY_FROM;
+            lists(api, narrowing, &zone, sifts)?
+        }
     };
     let mut more = lists.more;
 
@@ -558,10 +578,10 @@ mod tests {
             narrowed("/v1/nodes", ""),
             "/v1/projects".to_owned(),
             narrowed("/v1/sessions", "needs_you=true"),
-            narrowed("/v1/runs", "ended=false"),
+            narrowed("/v1/runs", "ended=false&empty=false"),
             narrowed(
                 "/v1/runs",
-                "ended=true&ended_since=2030-01-04T00:00:00.000Z&limit=50",
+                "ended=true&ended_since=2030-01-04T00:00:00.000Z&limit=50&empty=false",
             ),
             format!("/v1/runs/{}/tree", id(930)),
             format!("/v1/runs/{}/tree", id(931)),
@@ -638,7 +658,7 @@ mod tests {
             .expect("the sample loads");
         assert!(
             table.asked.iter().any(|target| target
-                == "/v1/runs?ended=true&ended_since=2030-01-04T00:00:00.000Z&limit=50"),
+                == "/v1/runs?ended=true&ended_since=2030-01-04T00:00:00.000Z&limit=50&empty=false"),
             "the list asks for the runs that ended since midnight: {:?}",
             table.asked
         );
@@ -649,6 +669,40 @@ mod tests {
             "the run that started two days before and ended at midnight is read, and no other"
         );
         assert!(!loaded.more.ended, "the list of today was read whole");
+    }
+
+    /// Both lists of runs leave out the empty runs, and the load holds how many. A daemon of a
+    /// revision before the parameter is asked for the whole lists.
+    #[test]
+    fn a_load_leaves_out_the_empty_runs_and_keeps_how_many() {
+        let runs = |table: &Table| -> Vec<bool> {
+            let asked = table
+                .asked
+                .iter()
+                .filter(|target| target.starts_with("/v1/runs?"));
+            asked
+                .map(|target| target.contains("&empty=false"))
+                .collect()
+        };
+        let mut table = Table::new();
+        for (list, left_out) in [("/v1/runs?ended=false", 12), ("/v1/runs?ended=true", 269)] {
+            table.answers.get_mut(list).expect("a list of the sample")["left_out"] =
+                serde_json::json!(left_out);
+        }
+        let load_of = |table: &mut Table| {
+            load(table, &ProjectSet::default(), &Stale::all(), None).expect("the sample loads")
+        };
+        let loaded = load_of(&mut table);
+        assert_eq!(loaded.more.empty, 281);
+        assert_eq!(runs(&table), [true, true], "{:?}", table.asked);
+        let mut older = Table::new();
+        let installation = older
+            .answers
+            .get_mut("/v1/installation")
+            .expect("the installation");
+        installation["api"]["revision"] = serde_json::json!(EMPTY_FROM - 1);
+        assert_eq!(load_of(&mut older).more.empty, 0);
+        assert_eq!(runs(&older), [false, false], "{:?}", older.asked);
     }
 
     #[test]
@@ -663,7 +717,10 @@ mod tests {
         let takes: &[(&str, &[&str])] = &[
             ("/v1/nodes", &["project"]),
             ("/v1/sessions", &["needs_you", "project"]),
-            ("/v1/runs", &["ended", "ended_since", "limit", "project"]),
+            (
+                "/v1/runs",
+                &["ended", "ended_since", "limit", "empty", "project"],
+            ),
             ("/v1/accounts", &["project"]),
             ("/v1/cost", &["from", "to", "by", "project"]),
         ];
@@ -690,6 +747,10 @@ mod tests {
     #[test]
     fn a_load_of_one_stale_run_asks_the_lists_and_that_tree_only() {
         let mut table = Table::new();
+        table
+            .answers
+            .get_mut("/v1/runs?ended=false")
+            .expect("the live runs")["left_out"] = serde_json::json!(12);
         let first = load(&mut table, &ProjectSet::default(), &Stale::all(), None)
             .expect("the sample loads");
         table.asked.clear();
@@ -719,6 +780,7 @@ mod tests {
         assert_eq!(table.asked, [format!("/v1/runs/{}/tree", id(932))]);
         assert_eq!(open.trees.len(), 3);
         assert_eq!(open.live, again.live);
+        assert_eq!(open.more.empty, 12, "how many empty runs were left out");
 
         // The uses of an open card are asked after everything else.
         table.asked.clear();
