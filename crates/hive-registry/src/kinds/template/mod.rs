@@ -35,13 +35,16 @@
 //! - `limits` holds `budget_usd`, `timeout`, `questions` and `on_fail`. A template with an agent
 //!   has a budget above 0, and one without takes no `budget_usd` and no `questions`. `timeout` is a
 //!   whole number above 0 and `s`, `m` or `h`, at most [`SECONDS`] on a point of seconds, and none
-//!   on a point of milliseconds. Where it is left out, [`Limits::time`] is a default by the point
-//!   and the rungs, so that no use is without a limit of time.
+//!   on a point of milliseconds. Each use has the time that its own point can wait, also where a rule
+//!   puts the template there, and where the file writes none a default by the point and the rungs, so
+//!   that no use is without a limit of time ([`TemplateDefinition::time_at`]).
 //! - `on_fail` is `needs-you`, `refuse` or `go-on`. `refuse` stands on no point after which nothing
 //!   is left to refuse, such as the end of a run. Where it is left out, each use has what holds at its
 //!   own point: `go-on` on such a point, and `refuse` on every other and where a use has no point
 //!   ([`Limits::on_fail_at`]). So a template on points of both kinds lets nothing pass at the one
 //!   because it stands on the other, and neither does one that a rule puts on a second point.
+//!   A rule gives a limit of time of its own, and the lesser of the two holds. Whichever of them ends a
+//!   use, `on_fail` says what happens. The `unreachable` of the rule is for the case that no use began.
 //!
 //! # Across files
 //!
@@ -58,13 +61,16 @@
 //! `on_fail: refuse` on a point after which nothing is left to refuse. A template that runs an agent
 //! where the rule says `runs = "script"` is `wrong_value` at `runs`: the person's rule says what it may
 //! cost, and a file of a project cannot raise that. A rule that names a template which no file declares,
-//! or whose file does not load, is a warning, as it runs nothing.
+//! or whose file does not load, is a warning, as it runs nothing. What ships is not held against a rule
+//! where a file of the home replaces it. A rule with such an error stays in the list, so whoever starts a
+//! use asks [`unfit`] again of the template that is in force.
 //!
 //! No message repeats a value of the file but the names of points, and the name of the template,
 //! which is that of the file. One of a rule names the file of the template too, since several may
 //! declare one of its name.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use hive_core::cost::Money;
 use hive_core::event::KindName;
@@ -75,11 +81,11 @@ use hive_core::name::{HarnessName, RoleName, TemplateName};
 use hive_core::placement::Tier;
 use hive_core::time::Duration;
 
-use crate::file::{FilePath, Root, Scope};
+use crate::file::{Root, Scope};
 use crate::format::Format;
 use crate::kind::{FileOf, Kind, Layout, Loaded, Pattern, Shipped};
 use crate::kinds::router::{PathGlob, TIERS, tier_of};
-use crate::kinds::rules::{Act, POINTS, RulesKind, Runs, Wait, limit_of, wait_of};
+use crate::kinds::rules::{Act, POINTS, RulesKind, Runs, Unreachable, Wait, limit_of, wait_of};
 use crate::place::Places;
 use crate::problem::{Code, Problem};
 use crate::registry::{Origin, Snapshot};
@@ -186,6 +192,25 @@ impl TemplateDefinition {
             self.ladder.iter().any(script).then_some(Runs::Script)
         }
     }
+
+    /// The most that a use at `point` may take, or one at no point, as a step of a workflow. A point of
+    /// milliseconds gives its code the time that it has, and one of seconds waits no longer than
+    /// [`SECONDS`], whatever the file says for its other points or for the one of a rule. Where the file
+    /// says nothing, it follows from the point and the rungs.
+    pub fn time_at(&self, point: Option<&Point>) -> Duration {
+        let written = self.limits.time.map(Duration::as_millis);
+        let millis = match (point.and_then(wait_of), written) {
+            (Some(Wait::Milliseconds), _) => 30,
+            (Some(Wait::Seconds), written) => written.unwrap_or(SECONDS / 2).min(SECONDS),
+            (_, Some(written)) => written,
+            (_, None) => match self.runs() {
+                Some(Runs::Agent) => 3_600_000,
+                Some(Runs::Script) => 600_000,
+                None => SECONDS,
+            },
+        };
+        Duration::from_millis(millis).unwrap_or(Duration::ZERO)
+    }
 }
 
 /// For which agent and which paths a template acts at its points. A part left out holds always.
@@ -259,8 +284,9 @@ pub enum Tool {
 pub struct Limits {
     /// The most that its agent may cost, where it has one.
     pub budget: Option<Money>,
-    /// The most that a use may take, all its rungs together.
-    pub time: Duration,
+    /// The most that a use may take, all its rungs together, as the file says it, or `None` where it says
+    /// nothing. What holds for a use is [`TemplateDefinition::time_at`].
+    pub time: Option<Duration>,
     /// The most questions that its agent may ask the person, where the file says it.
     pub questions: Option<u32>,
     /// What the file says happens when no rung answered, or `None` where it says nothing. What holds
@@ -379,6 +405,10 @@ fn of_rules(snapshot: &Snapshot, all: &[&Loaded<TemplateDefinition>], problems: 
     for one in all {
         by_name.entry(&one.definition.name).or_default().push(one);
     }
+    // A file that does not load has a problem.
+    let broken: BTreeSet<&str> = (snapshot.problems().iter())
+        .filter_map(|problem| template_of(Path::new(&problem.file)))
+        .collect();
     for file in snapshot.all::<RulesKind>() {
         // A file that is made holds every rule that it writes, so the place of a rule in the
         // definition is its place in the file.
@@ -390,22 +420,23 @@ fn of_rules(snapshot: &Snapshot, all: &[&Loaded<TemplateDefinition>], problems: 
             let Some(named) = by_name.get(template) else {
                 let place = snapshot.place(&file.origin, &file.path, &at("template"));
                 problems.push(Problem::warning(
-                    snapshot
-                        .shown(&file.origin, &file.path)
-                        .unwrap_or_default(),
+                    snapshot.shown(&file.origin, &file.path).unwrap_or_default(),
                     place.line,
                     place.column,
                     Code::WrongValue,
-                    if is_there(snapshot, template) {
-                        "the template of this name does not load: the rule runs nothing until its file does"
-                    } else {
-                        "no file declares a template of this name, and Hive ships none: the rule runs nothing"
-                    },
+                    runs_nothing(broken.contains(template.as_str()), rule.unreachable),
                 ));
                 continue;
             };
+            // What ships is in force in no project where the home replaces it.
+            let of_home = |one: &&Loaded<TemplateDefinition>| distance(&one.origin) == 1;
+            let replaced = named.iter().any(of_home);
             // One template is named: the person mends that, and the next one is found after it.
             let refused = named.iter().find_map(|one| {
+                let ships = one.origin == Origin::Shipped;
+                if ships && replaced && one.definition.setting == Setting::Default {
+                    return None;
+                }
                 let (key, why) = unfit(&one.definition, &rule.at, *runs)?;
                 Some((one, key, why))
             });
@@ -424,8 +455,9 @@ fn of_rules(snapshot: &Snapshot, all: &[&Loaded<TemplateDefinition>], problems: 
 }
 
 /// Why a rule on these points, which says what it runs, cannot run a template: the key of the rule
-/// and the reason, or `None` where it can.
-fn unfit(
+/// and the reason, or `None` where it can. A rule that names such a template stands in the list all the
+/// same, with an error of `hive check`, so the start of a use asks this too.
+pub fn unfit(
     template: &TemplateDefinition,
     at: &[Point],
     says: Runs,
@@ -461,12 +493,29 @@ fn unfit(
     })
 }
 
-/// Whether a file that may declare a template of this name is there, also one that does not load.
-fn is_there(snapshot: &Snapshot, name: &TemplateName) -> bool {
-    FilePath::new(&format!("templates/{name}.yaml")).is_some_and(|path| {
-        let mut roots = snapshot.roots().iter();
-        roots.any(|root| snapshot.shown(&Origin::Root(root.clone()), &path).is_some())
-    })
+/// The name of the template that a file declares, or `None` where it is no template file.
+fn template_of(file: &Path) -> Option<&str> {
+    let folder = file.parent()?.file_name()?;
+    let is_one = folder == "templates" && file.extension()? == "yaml";
+    file.file_stem()?.to_str().filter(|_| is_one)
+}
+
+/// What is said of a rule whose template does not load, or of which there is none.
+const fn runs_nothing(is_there: bool, unreachable: Unreachable) -> &'static str {
+    match (is_there, unreachable) {
+        (true, Unreachable::Open) => {
+            "the template of this name does not load: until its file does, the rule runs nothing and what waits at its points goes on"
+        }
+        (true, Unreachable::Closed) => {
+            "the template of this name does not load: until its file does, the rule runs nothing and refuses what waits at its points"
+        }
+        (false, Unreachable::Open) => {
+            "no file declares a template of this name, and Hive ships none: the rule runs nothing and what waits at its points goes on"
+        }
+        (false, Unreachable::Closed) => {
+            "no file declares a template of this name, and Hive ships none: the rule runs nothing and refuses what waits at its points"
+        }
+    }
 }
 
 /// What a template runs, in words.
@@ -664,7 +713,9 @@ impl Making<'_, '_> {
     /// What a script rung starts.
     fn script(&mut self, text: &str, shell: Option<Shell>, at: &str) -> Option<Script> {
         if let Some(shell) = shell {
-            if text.trim().is_empty() || text.contains('\0') {
+            // `pwsh` reads its command from the input where the text is `-`, and that is empty.
+            let none = text.trim().is_empty() || (shell == Shell::Pwsh && text.trim() == "-");
+            if none || text.contains('\0') {
                 self.wrong(at, Code::WrongValue, "a script has a command");
                 return None;
             }
@@ -853,12 +904,8 @@ impl Making<'_, '_> {
                 "an agent alone asks the person, so a template without one takes no `questions`",
             );
         }
-        let time = self.time(
-            entry.timeout.as_deref(),
-            shortest(at),
-            agent.is_some(),
-            ladder,
-        );
+        let time = entry.timeout.as_deref();
+        let time = time.and_then(|text| self.time(text, shortest(at)));
         if at.iter().any(happened) && entry.on_fail == Some(OnFail::Refuse) {
             self.wrong(
                 &Places::key("limits", "on_fail"),
@@ -869,35 +916,17 @@ impl Making<'_, '_> {
                 ),
             );
         }
-        time.filter(|_| self.problems.len() == before)
-            .map(|time| Limits {
-                budget,
-                time,
-                questions: entry.questions,
-                on_fail: entry.on_fail,
-            })
+        (self.problems.len() == before).then_some(Limits {
+            budget,
+            time,
+            questions: entry.questions,
+            on_fail: entry.on_fail,
+        })
     }
 
-    /// The time of a use: what the file writes, held to what the points can wait, or a default.
-    fn time(
-        &mut self,
-        written: Option<&str>,
-        wait: Option<Wait>,
-        agent: bool,
-        ladder: &[RungEntry],
-    ) -> Option<Duration> {
+    /// The time that the file writes, held to what its points can wait, or `None` with a problem.
+    fn time(&mut self, text: &str, wait: Option<Wait>) -> Option<Duration> {
         let at = Places::key("limits", "timeout");
-        let Some(text) = written else {
-            let scripts = ladder.iter().any(|rung| rung.script.is_some());
-            let millis = match wait {
-                Some(Wait::Milliseconds) => 30,
-                Some(Wait::Seconds) => SECONDS / 2,
-                _ if agent => 3_600_000,
-                _ if scripts => 600_000,
-                _ => SECONDS,
-            };
-            return Duration::from_millis(millis).ok();
-        };
         let Some(time) = limit_of(text) else {
             self.wrong(
                 &at,

@@ -169,11 +169,13 @@ The keys that the sketches do not show:
 |---|---|
 | `at` | one point or a list of points. A template without it stands on no point and is used by its name |
 | `setting` | `default`, or `limit` for a template that no nearer file replaces |
-| `shell` beside `script` | the shell that is given the text as it stands: `sh`, `bash`, `pwsh` or `cmd`. Without it, a sign that a shell would read is refused. A text for `cmd` has one line. It names a program of its own folder as `.\name`, and so does each file that it calls |
-| `limits.on_fail` | `needs-you`, `refuse` or `go-on`. Where it is left out, a use refuses, and goes on at a point that tells of what has happened |
-| `limits.timeout` | one limit for all rungs of a use together. Where it is left out, a limit follows from the point and the rungs |
+| `shell` beside `script` | the shell that is given the text as it stands: `sh`, `bash`, `pwsh` or `cmd`. Without it, a sign that a shell would read is refused. The end of a text is that of its last command, so join commands with `&&`, or begin a text for `sh` or `bash` with `set -e`. A text for `cmd` has one line. It names a program of its own folder as `.\name`, and so does each file that it calls |
+| `limits.on_fail` | `needs-you`, `refuse` or `go-on`. Where it is left out, a use refuses, and goes on at a point that tells of what has happened: `worker.after_stop`, `session.waits` and `run.after_end`. `refuse` stands on none of the three |
+| `limits.timeout` | one limit for all rungs of a use together. Where it is left out, a limit follows from the point of the use and the rungs. At a point of seconds no use takes more than 60 seconds |
 
-A ladder is written cheapest first: code, then scripts, then one agent at the most. A template with an agent has a budget. A file that puts an agent, or a script, on a point that does not wait for one is refused as it is loaded, and the message names the point and its line. So is a rule that puts such a template on such a point, or that says `runs = "script"` of a template with an agent. No list of a file has more than 64 entries.
+A ladder is written cheapest first: code, then scripts, then one agent at the most. A template with an agent has a budget. A file that puts an agent, or a script, on a point that does not wait for one is refused as it is loaded, and the message names the point and its line. A rule that puts such a template on such a point, or that says `runs = "script"` of a template with an agent, stays in the list. `hive check` says an error at it, and it starts no use. No list of a file has more than 64 entries.
+
+A rule that runs a template gives a limit of its own, and the lesser of the two holds. A use that began and gave no answer ends by `on_fail` of the template, also where the limit of the rule ended it. `unreachable` of the rule decides only where no use began: the daemon was not reached, or no template of the name loads or is confirmed.
 
 ## Open questions
 

@@ -146,7 +146,7 @@ pub enum Shell {
     Bash,
     /// PowerShell 7, `pwsh`.
     Pwsh,
-    /// The command interpreter of Windows, `cmd`.
+    /// The command interpreter of Windows, `cmd`. Its text has one line.
     Cmd,
 }
 
@@ -176,12 +176,14 @@ pub struct AgentEntry {
 pub struct LimitsEntry {
     /// The most that the agent of a use may cost, in US dollars.
     pub budget_usd: Option<Amount>,
-    /// The most that a use may take: a whole number above 0 and `s`, `m` or `h`.
+    /// The most that a use may take: a whole number above 0 and `s`, `m` or `h`. At a point of seconds no
+    /// use takes more than 60 seconds.
     #[schemars(regex(pattern = r"^[0-9]*[1-9][0-9]*[smh]$"))]
     pub timeout: Option<String>,
     /// The most questions that the agent may ask the person.
     pub questions: Option<u32>,
-    /// What happens when no rung answered.
+    /// What happens when no rung answered. Left out, a use refuses, and goes on at `worker.after_stop`,
+    /// `session.waits` and `run.after_end`.
     pub on_fail: Option<OnFail>,
 }
 
@@ -192,7 +194,8 @@ pub struct LimitsEntry {
 pub enum OnFail {
     /// The person is asked, by an item that names the use, and what waits at the point waits on.
     NeedsYou,
-    /// What waits at the point is refused.
+    /// What waits at the point is refused. Not at `worker.after_stop`, `session.waits` and
+    /// `run.after_end`, after which nothing is left to refuse.
     Refuse,
     /// It goes on. The use is recorded all the same.
     GoOn,
