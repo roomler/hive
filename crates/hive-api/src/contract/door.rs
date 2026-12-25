@@ -28,8 +28,9 @@
 //! What passes stands for one actor: the actor of its credential. In phase 1 every credential is
 //! the person's. A request never names its actor, and no header changes it.
 //!
-//! A request that passes the four rules to a command of a session, launch, prompt, interrupt or
-//! stop, or to the command that sends a message to an agent, is refused `422 command_refused` while the installation's setting steer is off
+//! A request that passes the four rules to a command of a session, launch, prompt, interrupt, stop or
+//! continue, to the one that rotates an agent, or to the one that sends a message to an agent, is refused
+//! `422 command_refused` while the installation's setting steer is off
 //! ([`Door::steer`], [`super::launch::off`]): after its credential, and before the values of its
 //! path, its query and its body, as a route of a resource that the server does not serve is
 //! answered `501` before them. The door holds the setting off unless the server turns it on.
@@ -1167,6 +1168,7 @@ mod tests {
     use crate::contract::messages::SendMessage;
     use crate::contract::project_moves::ConfirmMove;
     use crate::contract::proposals::DecideRequest;
+    use crate::contract::rotation::{ContinueBody, RotateBody};
     use crate::contract::routes::ROUTES;
     use crate::contract::secrets::{RotatedBody, ScopeBody, StoreBody, UseBody};
     use crate::contract::templates::ConfirmTemplatesRequest;
@@ -1948,7 +1950,13 @@ mod tests {
         let code = code.as_str();
         type Held = fn(&str, &str, &str);
         let line = r#"{"text":"x","by":{"kind":"agent"}}"#;
-        let rows: [(&str, Held, String, String); 22] = [
+        let rows: [(&str, Held, String, String); 24] = [
+            (
+                "agents.rotate",
+                an_object_alone::<RotateBody>,
+                r#"{"way":"pack"}"#.to_owned(),
+                r#"[null,"pack",null,null,null,null]"#.to_owned(),
+            ),
             (
                 "sessions.launch",
                 an_object_alone::<LaunchBody>,
@@ -1958,6 +1966,12 @@ mod tests {
             (
                 "sessions.prompt",
                 an_object_alone::<PromptBody>,
+                r#"{"text":"x"}"#.to_owned(),
+                r#"["x"]"#.to_owned(),
+            ),
+            (
+                "sessions.continue",
+                an_object_alone::<ContinueBody>,
                 r#"{"text":"x"}"#.to_owned(),
                 r#"["x"]"#.to_owned(),
             ),

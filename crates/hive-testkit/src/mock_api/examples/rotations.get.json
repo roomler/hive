@@ -1,0 +1,18 @@
+{
+  "route": "rotations.get",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/rotations/01a24a9e-0640-7007-8002-000000000000",
+    "body": null
+  },
+  "answer": {
+    "status": 501,
+    "body": {
+      "cursor": null,
+      "error": "not_built",
+      "message": "This server does not serve the resource rotations yet: GET /v1/installation names those that it serves.",
+      "parameter": null
+    }
+  }
+}

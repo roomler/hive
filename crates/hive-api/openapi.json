@@ -2532,6 +2532,31 @@
         ],
         "type": "object"
       },
+      "ContinueBody": {
+        "additionalProperties": false,
+        "description": "`POST /v1/sessions/{session}/continue`: go on with the work of a session that ended, whoever started it.",
+        "properties": {
+          "text": {
+            "default": null,
+            "description": "What the person says, or `null` for nothing, and never empty. A field that is left out is `null`.",
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unknown_events": {
+            "description": "How many events of the log that are not known the person was shown before they said yes to this return, as the\ninstallation gives their number. Left out or `null` where nobody was asked. While the log holds such\nevents, a return that does not carry their number is refused `422 command_refused`. It is judged when the\ncommand comes, and the yes counts for this return alone.",
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "CostAmounts": {
         "description": "What a group of requests consumed. Its default is what no request consumed.",
         "properties": {
@@ -3723,6 +3748,31 @@
         "minLength": 1,
         "pattern": "^[!-~]{1,128}$",
         "type": "string"
+      },
+      "DocumentKept": {
+        "description": "The last document that is kept of a session: the handoff that its agent wrote, or the pack from which the next\none was started. Serialised as its name.",
+        "oneOf": [
+          {
+            "const": "none",
+            "description": "None is.",
+            "type": "string"
+          },
+          {
+            "const": "behind",
+            "description": "One is, and the session went on since.",
+            "type": "string"
+          },
+          {
+            "const": "current",
+            "description": "One is, and the session did nothing since.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "A value that this build does not know, from a later revision.",
+            "type": "string"
+          }
+        ]
       },
       "Door": {
         "description": "The six doors of the sanitizer (`docs/concepts/sanitizer.md`).\n\nThe three doors of a call name the call, by the harness's id of it where it has one and by the\ntool as the harness names it, as `tool.called` and `tool.finished` do. The other three name\nnothing more. Serialised with its kind: `{\"kind\":\"composed\"}`, `{\"kind\":\"typed_prompt\"}`,\n`{\"kind\":\"tool_call\",\"harness_id\":\"toolu_01\",\"tool\":\"Bash\"}`,\n`{\"kind\":\"connector_result\",\"harness_id\":\"toolu_01\",\"tool\":\"...\"}`,\n`{\"kind\":\"harness_result\",\"harness_id\":\"toolu_01\",\"tool\":\"Read\"}` or `{\"kind\":\"stored\"}`. A\nkind without fields is an empty struct variant, so that it refuses an unknown field as the\nothers do.",
@@ -5077,6 +5127,26 @@
             "type": "object"
           }
         ]
+      },
+      "Held": {
+        "description": "What a command would be refused with now: the message and the parameter of its [`Problem`](super::error::Problem).",
+        "properties": {
+          "message": {
+            "description": "The message of the refusal, for a person, in whole sentences. It can name an id, a number, a tool, a rule or a\ntime, and holds no text that was said in the session: a process of a session is answered this read as well.",
+            "type": "string"
+          },
+          "parameter": {
+            "description": "The field of the body that takes the refusal away, as `parameter` of the refusal names it, or `null` where none\ndoes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
       },
       "HeldBack": {
         "description": "What no session of a role was seen to use and is not told, since a use that names none of what was given may\nhave been one of it.",
@@ -7326,6 +7396,41 @@
         ],
         "type": "object"
       },
+      "Onward": {
+        "description": "What one of the two commands would do now. A page reads from [`held`](Self::held) alone whether it would be refused.",
+        "properties": {
+          "cost": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CostSum"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What that way costs, or `null` where nothing says it, whether the command is held or not."
+          },
+          "held": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Held"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the command would be refused with, or `null` where nothing that the server knows stands in its way. The\nserver decides anew when a command comes, so `null` is no promise."
+          },
+          "way": {
+            "$ref": "#/components/schemas/WayNow",
+            "description": "The way in which the work would go on, once nothing holds it. Where nothing says how large the context of the\nsession is, it is that of a large one. A rotation that names no way is refused where this is `resume`, so\n`held` is there then."
+          }
+        },
+        "required": [
+          "way"
+        ],
+        "type": "object"
+      },
       "OpenRequest": {
         "additionalProperties": false,
         "description": "The body of `POST /v1/open`: `{\"code\":\"...\"}`. A body that is no JSON of this request, or that\nnames no code, is `400 bad_body`. A code that the server did not make, whatever its form (of\nanother length, of another alphabet, the empty one), or that was used or is too old, is\n`401 code_refused`. It prints no code.",
@@ -7776,7 +7881,7 @@
             "type": "string"
           },
           "parameter": {
-            "description": "The parameter that did not read, for `bad_parameter` and `cursor_malformed`.",
+            "description": "The parameter that did not read, for `bad_parameter` and `cursor_malformed`. For `command_refused`, the field\nof the body with which the person can have the same command taken, by giving it or by giving it another value,\nsuch as `unknown_events`. It is `null` where no field of the body takes the refusal away, and where the server\ndoes not name one. One field is named at a time, and a client shows the words of the message where it does not\nknow the name.",
             "type": [
               "string",
               "null"
@@ -8669,6 +8774,11 @@
             "type": "string"
           },
           {
+            "const": "rotations",
+            "description": "What a rotation of an agent would do now (phase 2): built. A server names it while it carries out\n`agents.rotate` and `sessions.continue`, so not while the setting steer is off.",
+            "type": "string"
+          },
+          {
             "const": "other",
             "description": "A resource that this build does not know, from a later revision. It has no path, and a\nserver never names it.",
             "type": "string"
@@ -8775,6 +8885,79 @@
         ],
         "type": "object"
       },
+      "RotateBody": {
+        "additionalProperties": false,
+        "description": "`POST /v1/agents/{agent}/rotate`: rotate the agent. A field that is left out is `null`.",
+        "properties": {
+          "account": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The account of the person's list on which the next session runs, or `null` for the choice of the\nrouter."
+          },
+          "session": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The session that the person was shown as the current one of the agent. Where the agent has another one by then,\nthe rotation is refused `409 command_conflict` and nothing is done. Without it the rotation is of whatever\nsession the agent has as the command comes, so a client that shows one always sends it."
+          },
+          "text": {
+            "default": null,
+            "description": "What the person says to the next session, after the document that it starts from, or `null` for\nnothing. Never empty.",
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tier": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Tier"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The tier at which the next session runs, or `null` for the tier that the router gives. One that the person gave\nthe session before is not kept."
+          },
+          "unknown_events": {
+            "description": "How many events of the log that are not known the person was shown before they said yes to this rotation, as\nthe installation gives their number. Left out or `null` where nobody was asked. While the log holds such\nevents, a rotation that does not carry their number is refused `422 command_refused`. It is judged when the\ncommand comes, before the agent is asked for anything, and the yes holds for the session that follows from it\nand for no other rotation.",
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "way": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Way"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The way, or `null` for the one that Hive decides on, as `rotations.get` says it."
+          }
+        },
+        "type": "object"
+      },
       "RotatedBody": {
         "additionalProperties": false,
         "description": "`POST /v1/secrets/{handle}/rotated`: the value of the handle was replaced. The command that\nrecords it as `secret.rotated`.",
@@ -8823,6 +9006,96 @@
             "type": "string"
           }
         ]
+      },
+      "RotationView": {
+        "description": "What a rotation of an agent would do now, and a return to its session: `GET /v1/rotations/{agent}`.\n\nEach cost is an estimate of the requests in which the ways differ, at the prices of the installation. A request\nthat has no price is counted and never shown as free.",
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/AgentId",
+            "description": "The agent."
+          },
+          "document": {
+            "$ref": "#/components/schemas/DocumentKept",
+            "description": "The last document that is kept of the session."
+          },
+          "handing_off": {
+            "description": "Whether the agent is writing a handoff that it was asked for.",
+            "type": "boolean"
+          },
+          "on_continue": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Onward"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What `sessions.continue` of this session would do. It is `null` while Hive itself runs the session, which takes a\nprompt then, where there is nothing to carry on as above, and where this server offers nothing by the command\nnow. Where the command would be refused for another reason it is there, with `held`: a session that is open\nanywhere else, and the message says how to close it there, and one of which nobody can say whether it ended. A\nserver that carries the command out says it here. A return to an earlier session of the agent is judged by the\ncommand alone."
+          },
+          "on_rotate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Onward"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What `agents.rotate` would do where it names no way. It is `null` where there is nothing to carry on, for an agent\nwith no session and for a session that has no id of the harness, and where this server offers nothing by the\ncommand now. Where the command would be refused for another reason it is there, with `held`. A server that\ncarries the command out says it here."
+          },
+          "resume": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CostSum"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the next request costs in the session as it stands, or `null` where nothing says its context."
+          },
+          "session": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its current session, or `null` before its first and for a worker that is hosted in the session of its parent,\nwhich never has one of its own."
+          }
+        },
+        "required": [
+          "agent",
+          "handing_off",
+          "document"
+        ],
+        "type": "object"
+      },
+      "RotationViewOne": {
+        "description": "One thing. Serialised as `{\"cursor\":\"...\",\"at\":\"...\",\"item\":{...}}`.",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the server made the answer."
+          },
+          "cursor": {
+            "$ref": "#/components/schemas/Cursor",
+            "description": "The cursor of the last event that the answer reflects."
+          },
+          "item": {
+            "$ref": "#/components/schemas/RotationView",
+            "description": "The thing."
+          }
+        },
+        "required": [
+          "cursor",
+          "at",
+          "item"
+        ],
+        "type": "object"
       },
       "RouterDecision": {
         "description": "What the router did for a session. Serialised with its kind: `{\"kind\":\"undecided\"}`,\n`{\"kind\":\"decided\",\"event\":\"<id>\",\"decided\":{...}}` or\n`{\"kind\":\"refused\",\"why\":{\"kind\":\"no_dial\",\"tier\":\"deep\",\"harness\":\"codex\"}}`. A kind that a\nlater revision adds is read as `{\"kind\":\"other\"}`, and a reader counts such a session as\nneither decided nor undecided.",
@@ -10003,7 +10276,7 @@
           },
           "duration": {
             "$ref": "#/components/schemas/Duration",
-            "description": "From the trigger to the outcome, or to the `at` of the answer. The outcome of a run that Hive\nopened around a session started by hand is the last end of its sessions, so where\n[`RunView::quiet_since`] is set the duration reads to it, whether the run has closed or not.\nWhere such a run holds an end that stands of another outcome than the close, such as a stop,\nthat end is its outcome, and the duration reads to it."
+            "description": "From the trigger to the outcome, or to the `at` of the answer. The outcome of a run that Hive\nopened around a session started by hand, or that a launch opened by itself, is the last end of\nits sessions, so where [`RunView::quiet_since`] is set the duration reads to it, whether the\nrun has closed or not.\nWhere such a run holds an end that stands of another outcome than the close, such as a stop,\nthat end is its outcome, and the duration reads to it."
           },
           "needs_you": {
             "description": "Its sessions that need the person ([`SessionView::needs_you`]).",
@@ -10024,7 +10297,7 @@
                 "type": "null"
               }
             ],
-            "description": "For a run that Hive opened around a session started by hand where every session of it has\nan end that stands, the last of those ends: the run is quiet since then. `null` for a run\nthat Hive launched, while a session of the run has not ended, and for a run that holds an\nend that stands of another outcome than the close, such as a stop, since no close of the\nhour comes to it. A session that goes on takes it back. An answer leaves out a member that\nis `null`."
+            "description": "For a run that Hive opened around a session started by hand, or that a launch opened by\nitself, where every session of it has an end that stands, the last of those ends: the run is\nquiet since then. `null` for every other run, such as one with a plan, while a session of the\nrun has not ended, and for a run that holds an end that stands of another outcome than the\nclose, such as a stop, since no close of the hour comes to it. A session that goes on takes\nit back. An answer leaves out a member that is `null`."
           },
           "requests": {
             "$ref": "#/components/schemas/Count",
@@ -13542,6 +13815,56 @@
         "minimum": 1,
         "type": "integer"
       },
+      "Way": {
+        "description": "How the person wants the work to go on. Serialised as its name. No answer holds it: what an answer says is\n[`WayNow`].",
+        "oneOf": [
+          {
+            "const": "handoff",
+            "description": "From a handoff that the agent writes now, in one more turn.",
+            "type": "string"
+          },
+          {
+            "const": "latest",
+            "description": "From the last document that is kept of the session, though the session went on since.",
+            "type": "string"
+          },
+          {
+            "const": "pack",
+            "description": "From a pack, which is made of the transcript with no model call. It ends what still runs in a session that\nHive launched: its turn, a question that waits for the person, and its work and its programs in the\nbackground. Every other way is refused then. One that the person started and that still runs is rotated by no\nway.",
+            "type": "string"
+          }
+        ]
+      },
+      "WayNow": {
+        "description": "How the work of an agent would go on now. Serialised as its name.",
+        "oneOf": [
+          {
+            "const": "resume",
+            "description": "In the session that it has. A return goes on in it, and a rotation that names no way is refused then.",
+            "type": "string"
+          },
+          {
+            "const": "handoff",
+            "description": "From a handoff that the agent is asked for.",
+            "type": "string"
+          },
+          {
+            "const": "latest",
+            "description": "From the last document that is kept.",
+            "type": "string"
+          },
+          {
+            "const": "pack",
+            "description": "From a pack.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "A way that this build does not know, from a later revision.",
+            "type": "string"
+          }
+        ]
+      },
       "WayView": {
         "description": "How an answer goes back to whoever asked. Serialised with its `kind`.",
         "oneOf": [
@@ -13912,7 +14235,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.52.0"
+    "version": "1.53.0"
   },
   "openapi": "3.1.1",
   "paths": {
@@ -15757,6 +16080,354 @@
           }
         ],
         "summary": "One agent, with its totals.",
+        "tags": [
+          "agents"
+        ],
+        "x-hive-credential": "any"
+      }
+    },
+    "/v1/agents/{agent}/rotate": {
+      "post": {
+        "operationId": "agents.rotate",
+        "parameters": [
+          {
+            "description": "the id of an agent",
+            "example": "019af463-8f9b-7003-8203-040506070809",
+            "in": "path",
+            "name": "agent",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The id of the command: a UUID of version 7 that the client makes once for the command and sends again with the same command. The same id again gives the same answer, and the same id with another body is 409 command_conflict.",
+            "in": "header",
+            "name": "Hive-Command",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateBody"
+              }
+            }
+          },
+          "description": "One JSON object of at most 16384 bytes, read strictly.",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            },
+            "description": "Goes on with the work of an agent in its next session, from a handoff or a pack, and records it as session.launched, or as session.prompted where the agent is asked for its handoff first. By the way pack it ends what still runs in the session, and by every other way it is refused then, 422 command_refused. Where the agent goes on in another session than the one that the person was shown, it is 409 command_conflict and nothing is done. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_conflict. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_refused"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: busy. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "busy"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Goes on with the work of an agent in its next session, from a handoff or a pack, and records it as session.launched, or as session.prompted where the agent is asked for its handoff first. By the way pack it ends what still runs in the session, and by every other way it is refused then, 422 command_refused. Where the agent goes on in another session than the one that the person was shown, it is 409 command_conflict and nothing is done. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
         "tags": [
           "agents"
         ],
@@ -26149,6 +26820,285 @@
         "x-hive-credential": "any"
       }
     },
+    "/v1/rotations/{agent}": {
+      "get": {
+        "operationId": "rotations.get",
+        "parameters": [
+          {
+            "description": "the id of an agent",
+            "example": "019af463-8f9b-7003-8203-040506070809",
+            "in": "path",
+            "name": "agent",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RotationViewOne"
+                }
+              }
+            },
+            "description": "What a rotation of one agent would do now, what a return to its session would do once that ended, what each would cost, and what it would be refused with. Nothing is done.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: busy. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "busy"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "What a rotation of one agent would do now, what a return to its session would do once that ended, what each would cost, and what it would be refused with. Nothing is done.",
+        "tags": [
+          "rotations"
+        ],
+        "x-hive-credential": "any"
+      }
+    },
     "/v1/router/sessions": {
       "get": {
         "operationId": "router.sessions",
@@ -30651,6 +31601,354 @@
         "x-hive-credential": "any"
       }
     },
+    "/v1/sessions/{session}/continue": {
+      "post": {
+        "operationId": "sessions.continue",
+        "parameters": [
+          {
+            "description": "the id of a session",
+            "example": "019af463-8f9b-7004-8203-040506070809",
+            "in": "path",
+            "name": "session",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The id of the command: a UUID of version 7 that the client makes once for the command and sends again with the same command. The same id again gives the same answer, and the same id with another body is 409 command_conflict.",
+            "in": "header",
+            "name": "Hive-Command",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ContinueBody"
+              }
+            }
+          },
+          "description": "One JSON object of at most 16384 bytes, read strictly.",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            },
+            "description": "Goes on with the work of a session that ended, whether Hive launched it or the person started it: in it, recorded as session.resumed, or in the next session of its agent, recorded as session.launched. While its own process still runs, or nothing says that it has ended, it is refused 422 command_refused, since no second process is started on a session. So is a return to an earlier session while the agent goes on in a later one. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_conflict. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_refused"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: busy. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "busy"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Goes on with the work of a session that ended, whether Hive launched it or the person started it: in it, recorded as session.resumed, or in the next session of its agent, recorded as session.launched. While its own process still runs, or nothing says that it has ended, it is refused 422 command_refused, since no second process is started on a session. So is a return to an earlier session while the agent goes on in a later one. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
+        "tags": [
+          "sessions"
+        ],
+        "x-hive-credential": "any"
+      }
+    },
     "/v1/sessions/{session}/interrupt": {
       "post": {
         "operationId": "sessions.interrupt",
@@ -34303,6 +35601,9 @@
     },
     {
       "name": "unknown-events"
+    },
+    {
+      "name": "rotations"
     }
   ],
   "x-hive-event-schema": "crates/hive-core/schema/event.schema.json",

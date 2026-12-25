@@ -101,6 +101,9 @@ pub enum Resource {
     /// (phase 2): built, and served by a server that counts them.
     #[serde(rename = "unknown-events")]
     UnknownEvents,
+    /// What a rotation of an agent would do now (phase 2): built. A server names it while it carries out
+    /// `agents.rotate` and `sessions.continue`, so not while the setting steer is off.
+    Rotations,
     /// A resource that this build does not know, from a later revision. It has no path, and a
     /// server never names it.
     #[serde(other)]
@@ -110,7 +113,7 @@ pub enum Resource {
 impl Resource {
     /// Every resource that this build knows, served and reserved. [`Resource::Other`] is none of
     /// them.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Installation,
         Self::Actor,
         Self::Projects,
@@ -141,6 +144,7 @@ impl Resource {
         Self::KeptTasks,
         Self::Messages,
         Self::UnknownEvents,
+        Self::Rotations,
     ];
 
     /// The name of the resource in the path, which is also its name on the wire.
@@ -176,6 +180,7 @@ impl Resource {
             Self::KeptTasks => "kept-tasks",
             Self::Messages => "messages",
             Self::UnknownEvents => "unknown-events",
+            Self::Rotations => "rotations",
             Self::Other => "other",
         }
     }
@@ -193,7 +198,8 @@ impl Resource {
             | Self::AccountOrder
             | Self::KeptTasks
             | Self::Messages
-            | Self::UnknownEvents => Some(2),
+            | Self::UnknownEvents
+            | Self::Rotations => Some(2),
             Self::Schedules | Self::Templates => Some(3),
             Self::Search => Some(5),
             Self::Other => None,
@@ -204,7 +210,7 @@ impl Resource {
     /// Whether this build holds the routes of the resource: every resource of phase 1, and those of
     /// later phases that are built, `inbox`, `secrets`, `transcripts`, `budgets`,
     /// `titles`, `project-moves`, `account-order`, `kept-tasks`, `messages`,
-    /// `unknown-events` and `proposals` of phase 2, and `templates` of phase 3.
+    /// `unknown-events`, `proposals` and `rotations` of phase 2, and `templates` of phase 3.
     pub fn built(self) -> bool {
         self.phase() == Some(1)
             || matches!(
@@ -221,6 +227,7 @@ impl Resource {
                     | Self::Messages
                     | Self::UnknownEvents
                     | Self::Proposals
+                    | Self::Rotations
             )
     }
 
@@ -276,7 +283,8 @@ mod tests {
             | Resource::AccountOrder
             | Resource::KeptTasks
             | Resource::Messages
-            | Resource::UnknownEvents => true,
+            | Resource::UnknownEvents
+            | Resource::Rotations => true,
             Resource::Other => false,
         }
     }
@@ -354,7 +362,8 @@ mod tests {
                 "account-order",
                 "kept-tasks",
                 "messages",
-                "unknown-events"
+                "unknown-events",
+                "rotations"
             ]
         );
         for resource in Resource::ALL.into_iter().filter(|r| r.built()) {

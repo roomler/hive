@@ -1,5 +1,6 @@
 //! The commands that act on a session: launch, prompt, interrupt and stop, and the setting of the
-//! installation that they need (`docs/concepts/harness.md`, `docs/architecture.md`, section 5).
+//! installation that they need, with the two of [`super::rotation`] (`docs/concepts/harness.md`,
+//! `docs/architecture.md`, section 5).
 //!
 //! Each is a command of [`crate::contract::command`]: a `POST` with the header that names it,
 //! answered `202` with the event that records it. A launch is recorded as `session.launched`, a
@@ -7,20 +8,19 @@
 //! `stopped` of `session.ended`. The body of a launch may name the workspace and the tier of the
 //! session. The router places the rest, and `placement.decided` says where the session runs.
 //!
-//! The four need the installation's setting [`SETTING`] on, and so does `messages.send`
-//! ([`crate::contract::messages`]), since a message becomes a prompt of a session. While it is off, the
-//! door refuses each of them `422 command_refused` with a message that names the setting ([`off`]), once the
-//! credential has passed, and before the server reads the values of its path, its query and its
-//! body, or answers `501` for a resource that it does not serve
-//! ([`crate::contract::door::admit`]). The door holds the setting off unless the daemon turns it
-//! on, so a server of this build that launches nothing, the mock and the daemon of phase 1, refuses
-//! all five.
+//! The four need the installation's setting [`SETTING`] on, and so do the two of a rotation
+//! ([`crate::contract::rotation`]) and `messages.send` ([`crate::contract::messages`]), since a message
+//! becomes a prompt of a session. While it is off, the door refuses each of them `422 command_refused`
+//! with a message that names the setting ([`off`]), once the credential has passed, and before the server
+//! reads the values of its path, its query and its body, or answers `501` for a resource that it does not
+//! serve ([`crate::contract::door::admit`]). The door holds the setting off unless the daemon turns it on,
+//! so a server of this build that launches nothing, the mock and the daemon of phase 1, refuses them all.
 //!
 //! The brief of a launch and the text of a prompt are never empty: the body that holds an empty one
 //! is not read.
 //!
-//! Answering a permission is a command of the inbox, and a rotation one of its own: neither is
-//! here.
+//! Answering a permission is a command of the inbox, and a rotation has commands of its own
+//! ([`super::rotation`]): neither is here.
 
 use core::num::NonZeroU32;
 
@@ -34,21 +34,23 @@ use hive_core::placement::Tier;
 use super::error::{ErrorCode, Problem};
 use super::routes::Route;
 
-/// The name of the setting of the installation that the commands of this module and that of a message
-/// need on.
+/// The name of the setting of the installation that the commands of this module, those of a rotation and
+/// that of a message need on.
 pub const SETTING: &str = "steer";
 
-/// The ids of the routes that need the setting [`SETTING`] on, in the order of the table: the four
-/// commands of a session, and the one of a message, which becomes a prompt of a session.
+/// The ids of the routes that need the setting [`SETTING`] on, in the order of the table: the
+/// commands of a session and of an agent, and the one of a message, which becomes a prompt of a session.
 pub const COMMANDS: &[&str] = &[
+    "agents.rotate",
     "sessions.launch",
     "sessions.prompt",
     "sessions.interrupt",
     "sessions.stop",
+    "sessions.continue",
     MESSAGE,
 ];
 
-/// The one of [`COMMANDS`] that is no command of a session.
+/// The one of [`COMMANDS`] that is no command of a session or an agent.
 pub const MESSAGE: &str = "messages.send";
 
 /// Whether `route` needs the setting [`SETTING`] on.
@@ -58,10 +60,11 @@ pub fn needs_setting(route: &Route) -> bool {
 
 /// The refusal of the command `route`, one of [`COMMANDS`], while the setting [`SETTING`] is off.
 pub fn off(route: &Route) -> Problem {
-    let nothing = if route.id == MESSAGE {
-        "gives no message of an agent to another"
-    } else {
-        "launches, prompts, interrupts and stops no session"
+    let nothing = match route.id {
+        MESSAGE => "gives no message of an agent to another",
+        "agents.rotate" => "rotates no agent",
+        "sessions.continue" => "goes on with no session that ended",
+        _ => "launches, prompts, interrupts and stops no session",
     };
     Problem::new(
         ErrorCode::CommandRefused,
@@ -149,7 +152,7 @@ mod tests {
     use crate::contract::routes::{Answer, Method, ROUTES, route};
 
     #[test]
-    fn the_commands_that_need_steer_are_the_four_of_sessions_and_that_of_a_message() {
+    fn the_commands_that_need_steer_are_those_of_sessions_and_agents_and_that_of_a_message() {
         let commands: Vec<&str> = ROUTES
             .iter()
             .filter(|route| needs_setting(route))
@@ -162,14 +165,15 @@ mod tests {
         let of_sessions: Vec<&str> = ROUTES
             .iter()
             .filter(|route| {
-                route.resource.name() == "sessions" && matches!(route.answer, Answer::Accepted)
+                ["agents", "sessions"].contains(&route.resource.name())
+                    && matches!(route.answer, Answer::Accepted)
             })
             .map(|route| route.id)
             .chain([MESSAGE])
             .collect();
         assert_eq!(
             of_sessions, COMMANDS,
-            "a command of sessions does not need the setting steer: name it in COMMANDS"
+            "a command of a session or an agent does not need steer: name it in COMMANDS"
         );
         for id in COMMANDS {
             let route = route(id).unwrap_or_else(|| panic!("{id} is no route of the table"));
@@ -177,12 +181,6 @@ mod tests {
                 route.method == Method::Post && matches!(route.answer, Answer::Accepted),
                 "{id} is no command"
             );
-            let of = if *id == MESSAGE {
-                "messages"
-            } else {
-                "sessions"
-            };
-            assert_eq!(route.resource.name(), of, "{id} is not of {of}");
         }
     }
 
@@ -190,11 +188,11 @@ mod tests {
     fn a_command_on_one_session_lists_not_found_and_a_launch_does_not() {
         for id in COMMANDS.iter().filter(|id| **id != MESSAGE) {
             let route = route(id).unwrap_or_else(|| panic!("{id} is no route of the table"));
-            let on_one = route.path.contains("{session}");
+            let on_one = !route.path_params.is_empty();
             assert_eq!(
                 route.errors.contains(&ErrorCode::NotFound),
                 on_one,
-                "{id}: a command lists not_found where, and only where, its path names a session"
+                "{id}: a command lists not_found where, and only where, its path names something"
             );
         }
     }
@@ -203,6 +201,8 @@ mod tests {
     fn the_refusal_while_off_is_command_refused_and_names_the_setting() {
         for (id, nothing) in [
             ("sessions.launch", "stops no session."),
+            ("agents.rotate", "rotates no agent."),
+            ("sessions.continue", "goes on with no session that ended."),
             (MESSAGE, "gives no message of an agent to another."),
         ] {
             let problem = off(route(id).expect("a route of the table"));

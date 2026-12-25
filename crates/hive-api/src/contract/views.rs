@@ -391,8 +391,9 @@ pub struct RunView {
     /// The path of its project, as [`ProjectView::path`].
     pub project_path: String,
     /// From the trigger to the outcome, or to the `at` of the answer. The outcome of a run that Hive
-    /// opened around a session started by hand is the last end of its sessions, so where
-    /// [`RunView::quiet_since`] is set the duration reads to it, whether the run has closed or not.
+    /// opened around a session started by hand, or that a launch opened by itself, is the last end of
+    /// its sessions, so where [`RunView::quiet_since`] is set the duration reads to it, whether the
+    /// run has closed or not.
     /// Where such a run holds an end that stands of another outcome than the close, such as a stop,
     /// that end is its outcome, and the duration reads to it.
     pub duration: Duration,
@@ -408,12 +409,12 @@ pub struct RunView {
     pub needs_you: u32,
     /// Its tasks, or `null` while it records none.
     pub tasks: Option<Progress>,
-    /// For a run that Hive opened around a session started by hand where every session of it has
-    /// an end that stands, the last of those ends: the run is quiet since then. `null` for a run
-    /// that Hive launched, while a session of the run has not ended, and for a run that holds an
-    /// end that stands of another outcome than the close, such as a stop, since no close of the
-    /// hour comes to it. A session that goes on takes it back. An answer leaves out a member that
-    /// is `null`.
+    /// For a run that Hive opened around a session started by hand, or that a launch opened by
+    /// itself, where every session of it has an end that stands, the last of those ends: the run is
+    /// quiet since then. `null` for every other run, such as one with a plan, while a session of the
+    /// run has not ended, and for a run that holds an end that stands of another outcome than the
+    /// close, such as a stop, since no close of the hour comes to it. A session that goes on takes
+    /// it back. An answer leaves out a member that is `null`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_since: Option<Timestamp>,
     /// For the same run, the time at which it closes, or closed, by the rule of the run tree: an

@@ -64,6 +64,7 @@ use super::query::{
     TranscriptQuery,
 };
 use super::resource::Resource;
+use super::rotation::{ContinueBody, RotateBody, RotationView};
 use super::router::RouterSessionPage;
 use super::secrets::{RotatedBody, ScopeBody, SecretOne, SecretPage, StoreBody, UseBody};
 use super::tasks::TaskPage;
@@ -456,6 +457,19 @@ pub const ROUTES: &[Route] = &[
         summary: "What one agent used.",
     },
     Route {
+        id: "agents.rotate",
+        method: Method::Post,
+        path: "/v1/agents/{agent}/rotate",
+        resource: Resource::Agents,
+        takes: Takes::Credential,
+        path_params: &[AGENT],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<RotateBody>),
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Goes on with the work of an agent in its next session, from a handoff or a pack, and records it as session.launched, or as session.prompted where the agent is asked for its handoff first. By the way pack it ends what still runs in the session, and by every other way it is refused then, 422 command_refused. Where the agent goes on in another session than the one that the person was shown, it is 409 command_conflict and nothing is done. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
+    },
+    Route {
         id: "sessions.list",
         method: Method::Get,
         path: "/v1/sessions",
@@ -532,6 +546,19 @@ pub const ROUTES: &[Route] = &[
         answer: Answer::Accepted,
         errors: COMMAND_ON_ONE,
         summary: "Stops a live session that Hive launched, with the whole tree of its processes, and records it as session.ended with the end stopped. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
+    },
+    Route {
+        id: "sessions.continue",
+        method: Method::Post,
+        path: "/v1/sessions/{session}/continue",
+        resource: Resource::Sessions,
+        takes: Takes::Credential,
+        path_params: &[SESSION],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<ContinueBody>),
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Goes on with the work of a session that ended, whether Hive launched it or the person started it: in it, recorded as session.resumed, or in the next session of its agent, recorded as session.launched. While its own process still runs, or nothing says that it has ended, it is refused 422 command_refused, since no second process is started on a session. So is a return to an earlier session while the agent goes on in a later one. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
     },
     Route {
         id: "events.list",
@@ -1164,6 +1191,19 @@ pub const ROUTES: &[Route] = &[
         summary: "Accepts or rejects a proposal, by the reference of the diff that the person was shown. Accepting makes one commit that holds that diff and nothing else, or writes the file where it lies in no repository. Where that cannot be done it is 422 command_refused with the reason and nothing has changed; a proposal that is decided already, another diff, and a decision while another one on the same proposal is under way are 409 command_conflict. So is the rejection of a proposal whose change stands already, as where the server ended between the commit and its record: the message says what stands, and accepting the proposal again records it. It is the person's alone, as an answer is: a command that a process of a session sends is refused, 422 command_refused.",
     },
     Route {
+        id: "rotations.get",
+        method: Method::Get,
+        path: "/v1/rotations/{agent}",
+        resource: Resource::Rotations,
+        takes: Takes::Credential,
+        path_params: &[AGENT],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<One<RotationView>>),
+        errors: ONE,
+        summary: "What a rotation of one agent would do now, what a return to its session would do once that ended, what each would cost, and what it would be refused with. Nothing is done.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -1342,6 +1382,7 @@ mod tests {
         ("agents.list", "GET", "/v1/agents"),
         ("agents.get", "GET", "/v1/agents/{agent}"),
         ("agents.uses", "GET", "/v1/agents/{agent}/uses"),
+        ("agents.rotate", "POST", "/v1/agents/{agent}/rotate"),
         ("sessions.list", "GET", "/v1/sessions"),
         ("sessions.get", "GET", "/v1/sessions/{session}"),
         ("sessions.launch", "POST", "/v1/sessions"),
@@ -1352,6 +1393,11 @@ mod tests {
             "/v1/sessions/{session}/interrupt",
         ),
         ("sessions.stop", "POST", "/v1/sessions/{session}/stop"),
+        (
+            "sessions.continue",
+            "POST",
+            "/v1/sessions/{session}/continue",
+        ),
         ("events.list", "GET", "/v1/events"),
         ("events.live", "GET", "/v1/events/live"),
         ("events.get", "GET", "/v1/events/{event}"),
@@ -1411,6 +1457,7 @@ mod tests {
             "POST",
             "/v1/proposals/{proposal}/decide",
         ),
+        ("rotations.get", "GET", "/v1/rotations/{agent}"),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];
@@ -1419,10 +1466,12 @@ mod tests {
     /// commands of the vault, of the budgets and of the inbox, behind the switch of phase 2, the
     /// confirmation of the templates, and the two of the door.
     const POSTS: &[&str] = &[
+        "agents.rotate",
         "sessions.launch",
         "sessions.prompt",
         "sessions.interrupt",
         "sessions.stop",
+        "sessions.continue",
         "secrets.store",
         "secrets.rotated",
         "secrets.scope",
