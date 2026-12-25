@@ -10,6 +10,7 @@
 //! | `system` `init` | `session.started` where Hive holds no start of the session, as `SessionStart` writes it; `session.reported` on the start with the model and the account of the session; `session.given` on the start with its tools, servers, skills and mode of permissions | the start derived from the session's id, as the hook derives it; each report on the start, from the stream |
 //! | `control_request` `can_use_tool` | `permission.requested` of the call that waits, at the agent and the turn of that call | derived from the `tool_use_id` |
 //! | `system` `permission_denied` | `permission.decided` as `deny` and `tool.finished` as `refused`, as `PermissionDenied` writes them | derived from the `tool_use_id` |
+//! | `command_lifecycle` with the `state` `started`, of a prompt that Hive gave the session ([`begun`]) | `session.prompt_reached` | derived from the `command_uuid`, which is the id that Hive gave the prompt |
 //! | `rate_limit_event` | `account.limit_observed` of the account that Hive gave the session, where the declaration names the stream as the writer of that kind, by the rules of [`limits`] | made |
 //!
 //! Every other line gives no event, and is named as not read ([`passed`]): the calls and their
@@ -546,6 +547,59 @@ pub fn observe_unheld(
     };
     let seen = Seen::new(place.tree.session, session.clone(), None);
     (observed.with_seen(vec![seen]), names)
+}
+
+/// The id of the command that the harness says it takes up now, or `None` for every other line. A prompt has
+/// the id under which it was given. One that comes while a turn runs waits in the harness until then, and
+/// may join that turn. The harness also makes commands of its own, so the reader asks whether Hive gave a
+/// prompt under the id. A release that writes no such line says nothing of a prompt.
+pub fn begun(line: &[u8]) -> Option<ExternalId> {
+    /// The keys by which such a line is known.
+    #[derive(Deserialize)]
+    struct Lifecycle {
+        r#type: String,
+        state: String,
+        command_uuid: String,
+    }
+    let line: Lifecycle = serde_json::from_slice(line).ok()?;
+    if line.r#type != "command_lifecycle" || line.state != "started" {
+        return None;
+    }
+    ExternalId::from_reported(&line.command_uuid).ok()
+}
+
+/// What a line says by which the harness takes up `prompt`, which Hive gave the session ([`begun`]): the
+/// prompt reached it. The event names no turn, since the line names none.
+pub fn observe_begun(
+    declaration: &Declaration,
+    input: Input<'_>,
+    session: &ExternalId,
+    prompt: &ExternalId,
+    cx: &Cx<'_>,
+) -> Observed {
+    let tree = cx.known.session(session).unwrap_or_else(|| {
+        Tree::by_hand(
+            &declaration.harness,
+            declaration.session_ids,
+            cx.node,
+            session,
+        )
+    });
+    let mut observed = Observed::default();
+    token(declaration, input.stated.cloned(), &mut observed);
+    let place = Place {
+        declaration,
+        tree,
+        session,
+        cx,
+    };
+    let reached = session::PromptReached {
+        harness_id: prompt.clone(),
+    };
+    let id = place.keyed::<session::PromptReached>(prompt);
+    write(&mut observed, place.of_session(id, reached.into()));
+    let seen = Seen::new(place.tree.session, session.clone(), None);
+    observed.with_seen(vec![seen])
 }
 
 /// The worker that the request of a line names.

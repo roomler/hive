@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::{
     ANOTHER_SESSION, NO_CALL, NO_SESSION, NO_TYPE, NOT_A_LINE, NOT_OPEN, SPENT, Waiting, Waits,
-    init_version, limits, observe, observe_named, spent, waits,
+    begun, init_version, limits, observe, observe_begun, observe_named, spent, waits,
 };
 use crate::adapter::{declaration, harness};
 
@@ -190,6 +190,72 @@ fn a_line_read_with_no_launch_is_of_the_session_that_it_names() {
         observed.tested.is_some(),
         "the token of the version is lost"
     );
+}
+
+/// The line in which the harness says what became of the command `id`, as release 2.1.354 writes it.
+fn lifecycle(id: &str, state: &str) -> Value {
+    json!({ "type": "command_lifecycle", "command_uuid": id, "state": state,
+        "written_at": "2030-01-01T00:00:00.000Z", "session_id": SESSION })
+}
+
+/// A line of the harness names the command that it takes up now. No line of another state or another type
+/// does, and none whose id does not read.
+#[test]
+fn the_line_of_a_command_that_begins_names_it_and_no_other_does() {
+    let id = "5ede7d82-cbd1-4e6b-9fc9-cc56c499ae38";
+    assert_eq!(begun(&bytes(&lifecycle(id, "started"))), Some(external(id)));
+    for state in ["queued", "completed", "cancelled", "Started"] {
+        assert_eq!(begun(&bytes(&lifecycle(id, state))), None, "{state}");
+    }
+    let mut unnamed = lifecycle(id, "started");
+    unnamed["command_uuid"] = Value::Null;
+    let mut other = lifecycle(id, "started");
+    other["type"] = json!("user");
+    for line in [unnamed, other, lifecycle("", "started"), init(TESTED)] {
+        assert_eq!(begun(&bytes(&line)), None, "{line}");
+    }
+    assert_eq!(begun(b"no line"), None);
+}
+
+/// A prompt that the harness takes up reached the session: one event of the session, at no turn, under the
+/// prompt's own id, so that a line which is read again gives the same event. Read as any line, it gives none.
+#[test]
+fn a_prompt_that_the_harness_takes_up_reached_its_session() {
+    let known = Launched::holding(vec![]);
+    let clock = SimulatedClock::new(start());
+    let entropy = SeededEntropy::new(7);
+    let cx = Cx::new(node(), &clock, &entropy, &known);
+    let stated = hive_adapter::HarnessVersion::from_reported(TESTED).expect("a version");
+    let line = lifecycle("prompt-1", "started");
+    let reached = || {
+        let line = bytes(&line);
+        let input = Input::new(&Source::LaunchStream, &line).with_stated(Some(&stated));
+        observe_begun(
+            &declaration(),
+            input,
+            &external(SESSION),
+            &external("prompt-1"),
+            &cx,
+        )
+    };
+    let said = reached();
+    assert!(said.tested.is_some() && said.skipped.is_empty());
+    let [event] = &said.events[..] else {
+        panic!("one event: {:?}", said.events);
+    };
+    let harness_id = external("prompt-1");
+    assert_eq!(event.data, session::PromptReached { harness_id }.into());
+    assert_eq!((event.session, event.turn), (Some(session_id()), None));
+    assert_eq!(
+        (event.agent, event.run),
+        (Some(tree().agent), Some(tree().run))
+    );
+    assert_eq!(event.source, Source::LaunchStream);
+    clock.advance(hive_core::time::Duration::from_millis(5).expect("a time"));
+    assert_eq!(reached().events[0].id, event.id, "read again");
+    let any = observed(&line, &known);
+    assert_eq!(any.events, []);
+    assert_eq!(any.skipped.len(), 1);
 }
 
 fn observed(line: &Value, known: &dyn Known) -> Observed {

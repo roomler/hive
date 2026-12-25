@@ -45,7 +45,10 @@
 //!
 //! A steer writes one line on the session's standard input ([`crate::steer`]): a follow-up as a
 //! prompt, a prompt under its id as a prompt with that id, an interrupt as a control request, and
-//! an answer as the `control_response` to the request that it answers.
+//! an answer as the `control_response` to the request that it answers. The control keeps the id of each
+//! prompt that it gives a session until the harness says that it takes that prompt up ([`stream::begun`]),
+//! which the sink then hears. A control made again after a restart knows none of the ids from before it, so
+//! nobody hears of a prompt that waited in the harness over the restart.
 //!
 //! An answer names the request by the harness's id of the call that waits, the `tool_use_id`. The
 //! control keeps, for each session, the requests that wait for Hive's answer, which the reader of
@@ -87,8 +90,8 @@
 //! shows such a request yet: that a worker's request names it, and that it still waits then, is
 //! supposed. An answer to one that the session did close with that turn is sent, and counts as given.
 
-use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hash::BuildHasher;
 use std::io;
@@ -251,6 +254,10 @@ pub struct Seams {
 /// it, then by the `tool_use_id` of the call that waits.
 type Open = Arc<Mutex<BTreeMap<String, BTreeMap<String, Asked>>>>;
 
+/// The ids of the prompts that the control gave a session and that the harness has not taken up yet, by the
+/// harness's id of the session as its reach holds it.
+type Prompts = Arc<Mutex<BTreeMap<String, BTreeSet<ExternalId>>>>;
+
 /// A request that waits.
 struct Asked {
     waiting: Waiting,
@@ -401,6 +408,8 @@ pub struct ClaudeControl {
     run: u64,
     /// The requests of the sessions that wait for Hive's answer.
     open: Open,
+    /// The prompts of the sessions that the harness has not taken up yet.
+    prompts: Prompts,
 }
 
 impl ClaudeControl {
@@ -412,6 +421,7 @@ impl ClaudeControl {
             requests: AtomicU64::new(0),
             run: RandomState::new().hash_one(0_u8),
             open: Open::default(),
+            prompts: Prompts::default(),
         }
     }
 
@@ -508,8 +518,9 @@ impl ClaudeControl {
             version: Mutex::new(Some(reported)),
             observing: Arc::clone(&self.seams.observing),
             sink,
-            key,
+            key: key.clone(),
             open: Arc::clone(&self.open),
+            prompts: Arc::clone(&self.prompts),
             until: AtomicU64::new(0),
             behind: AtomicBool::new(false),
             limited: Mutex::default(),
@@ -519,11 +530,12 @@ impl ClaudeControl {
             .spawn
             .start(&plan, lines)
             .map_err(harness_error)?;
-        if let Some(brief) = render::first_prompt(launch)
-            && let Err(error) = self.seams.spawn.send(&process, &brief)
-        {
-            let _ = self.seams.spawn.end(&process);
-            return Err(harness_error(error));
+        if let Some(brief) = render::first_prompt(launch) {
+            self.gives(&key, launch.prompt.as_ref());
+            if let Err(error) = self.seams.spawn.send(&process, &brief) {
+                let _ = self.seams.spawn.end(&process);
+                return Err(harness_error(error));
+            }
         }
         let held = Held {
             session: plan.session.reported().into_owned(),
@@ -539,6 +551,16 @@ impl ClaudeControl {
     fn request(&self) -> String {
         let count = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
         format!("hive-{:016x}-{count}", self.run)
+    }
+
+    /// Keeps the id `prompt` of a prompt that goes to the session `session` now, before it goes: the harness
+    /// may take it up before the sending returns.
+    fn gives(&self, session: &str, prompt: Option<&ExternalId>) {
+        if let Some(prompt) = prompt {
+            let mut prompts = self.prompts.lock().unwrap_or_else(PoisonError::into_inner);
+            let given = prompts.entry(session.to_owned()).or_default();
+            given.insert(prompt.clone());
+        }
     }
 
     /// Starts the requests that wait in a session with none, and gives those that waited.
@@ -927,6 +949,8 @@ struct Reader {
     /// The requests of the sessions that wait for Hive's answer, which the line opens or closes
     /// before the sink takes what it says.
     open: Open,
+    /// The prompts of the sessions that the harness has not taken up yet.
+    prompts: Prompts,
     /// Where the stream ended as the session was taken up, by its bytes, and 0 for one that starts.
     until: AtomicU64,
     /// Whether the reading has not come to `until` yet.
@@ -936,6 +960,18 @@ struct Reader {
 }
 
 impl Reader {
+    /// The prompt of Hive's that the line says the harness takes up, once: the control keeps it no longer.
+    fn begun(&self, line: &[u8]) -> Option<ExternalId> {
+        let begun = stream::begun(line)?;
+        let mut prompts = self.prompts.lock().unwrap_or_else(PoisonError::into_inner);
+        let given = prompts.get_mut(&self.key)?;
+        let was_given = given.remove(&begun);
+        if given.is_empty() {
+            prompts.remove(&self.key);
+        }
+        was_given.then_some(begun)
+    }
+
     /// Opens or closes the requests that wait in the session, as the line says, and tells the context of
     /// those that it closes before anybody was told of them. Gives the call and the id of the request that
     /// the line opens, and whether that request is whole.
@@ -1115,12 +1151,19 @@ impl Lines for Reader {
             version.clone()
         };
         let opened = self.wait(line, of_the_past);
-        let observed = observed(
-            &self.declaration,
-            &self.session,
-            &*self.observing,
-            (line, stated.as_ref()),
-        );
+        let observed = if let Some(prompt) = self.begun(line) {
+            self.observing.read(line, &mut |cx, line| {
+                let input = Input::new(&Source::LaunchStream, line).with_stated(stated.as_ref());
+                stream::observe_begun(&self.declaration, input, &self.session, &prompt, cx)
+            })
+        } else {
+            observed(
+                &self.declaration,
+                &self.session,
+                &*self.observing,
+                (line, stated.as_ref()),
+            )
+        };
         if let Some(mut observed) = observed {
             let early = opened.filter(|(.., whole)| of_the_past || !whole || !requests(&observed));
             if let Some((call, request, whole)) = &early {
@@ -1171,6 +1214,10 @@ impl Lines for Reader {
     /// ([`Observing::left`]); one that it did not hold back is still looked at.
     fn left(&self) {
         let over = self.until.load(Ordering::SeqCst) == u64::MAX;
+        if over {
+            let mut prompts = self.prompts.lock().unwrap_or_else(PoisonError::into_inner);
+            prompts.remove(&self.key);
+        }
         let left: Vec<(String, Asked)> = {
             let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
             let calls = open.get_mut(&self.key);
@@ -1223,7 +1270,10 @@ impl Control for ClaudeControl {
         self.able(Some(steer.needs()))?;
         let line = match &steer {
             Steer::FollowUp(text) => steer::prompt(text, None),
-            Steer::Prompt { text, prompt } => steer::prompt(text, Some(prompt)),
+            Steer::Prompt { text, prompt } => {
+                self.gives(&held.session, Some(prompt));
+                steer::prompt(text, Some(prompt))
+            }
             Steer::Interrupt => steer::interrupt(&self.request()),
             Steer::AnswerPermission { request, verdict } => {
                 return self.permission(&held, request, *verdict);
@@ -1268,6 +1318,8 @@ impl Control for ClaudeControl {
         for (call, asked) in self.none_waits(&held.session) {
             asked.gone(&call);
         }
+        let mut prompts = self.prompts.lock().unwrap_or_else(PoisonError::into_inner);
+        prompts.remove(&held.session);
         Ok(())
     }
 
@@ -1286,6 +1338,7 @@ impl Control for ClaudeControl {
             sink,
             key: held.session.clone(),
             open: Arc::clone(&self.open),
+            prompts: Arc::clone(&self.prompts),
             until: AtomicU64::new(until),
             behind: AtomicBool::new(until > 0),
             limited: Mutex::default(),

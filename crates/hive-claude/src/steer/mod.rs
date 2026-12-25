@@ -67,7 +67,9 @@ pub fn prompt(text: &str, id: Option<&ExternalId>) -> String {
         "message": { "role": "user", "content": text },
         "parent_tool_use_id": null,
     });
-    if text.trim_start().starts_with('/') || text.contains('@') {
+    // The harness counts U+FEFF to the blanks.
+    let first = text.trim_start_matches(|sign: char| sign.is_whitespace() || sign == '\u{feff}');
+    if first.starts_with('/') || text.contains('@') {
         line["client_composed"] = json!(true);
     }
     if let Some(id) = id {
@@ -255,7 +257,12 @@ mod tests {
             let ends = r#"","role":"user"},"parent_tool_use_id":null,"type":"user"}"#;
             [starts, r#""message":{"content":""#, text, ends].concat()
         };
-        for text in ["/compact", "  /clear", "Look at @baskets.txt"] {
+        for text in [
+            "/compact",
+            "  /clear",
+            "\u{feff} /clear",
+            "Look at @baskets.txt",
+        ] {
             let written = line(r#"{"client_composed":true,"#, text);
             assert_eq!(prompt(text, None), written);
         }
