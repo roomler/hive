@@ -117,11 +117,26 @@ impl fmt::Debug for SanitizerRules {
 ///   ([`Rule::starts_on`]), or what the ask said before where the rule says nothing;
 /// - [`AddContext`](super::Action::AddContext) adds its text where the point can add context, in
 ///   the order asked;
-/// - what the point cannot take ([`super::Can`]), a template, which the daemon does not run yet,
-///   a verdict that the list does not know, and every verdict but `Allow` of a rule that only
-///   reports, is recorded as [`Done::Unable`], and the rule's [`Unreachable`] decides in its
-///   place: closed refuses where the point can refuse, with [`Go::closed`], which ends the
-///   answer, and lets it pass otherwise; open lets it pass.
+/// - a template ([`Verdict::Run`]) is recorded as [`Done::Starts`] where the point waits for minutes
+///   and whoever asks can start a use ([`super::Can::start`]), and the next rule is asked. The list
+///   runs nothing itself;
+/// - what the point cannot take ([`super::Can`]), a template that nobody can start there, a verdict
+///   that the list does not know, and every verdict but `Allow` of a rule that only reports, is
+///   recorded as [`Done::Unable`], and the rule's [`Unreachable`] decides in its place: closed
+///   refuses where the point can refuse, with [`Go::closed`], which ends the answer, and lets it
+///   pass otherwise; open lets it pass.
+///
+/// Whoever asked starts the uses that the answer names once the answer is whole, in the order of the
+/// rules and one after the other: the next begins once the one before has ended and let what passes go
+/// on. After one that refuses none begins, and after one that holds the later ones wait with it.
+///
+/// Where the answer refuses what passes, none starts, also none of a rule that was asked before the one
+/// that refused. Where it holds, every use that it names waits with the hold and starts once that is
+/// released, before anything goes on. One that cannot begin then does what its `or` says
+/// ([`Done::Starts`]). So who releases the hold of one rule never releases what another rule asked for.
+///
+/// No rule is asked again after a use. What a use rewrote or added is for what goes on, and the rules
+/// after it saw what the rewrites of rules had left.
 ///
 /// So an answer never holds more than its point can take. The rewrites and the context made
 /// before the end stay in an answer that refuses or holds: a hold that is released later lets go
@@ -239,10 +254,11 @@ pub enum Go {
 impl Go {
     /// The refusal of a rule that fails closed where it could not be applied
     /// ([`Done::Unable`]): its reason is the same in every list, so that one ask gives one answer
-    /// whichever list gave it.
+    /// whichever list gave it. Whoever starts the uses gives it too, for a closed rule of which no use
+    /// could begin ([`Done::Starts`]).
     pub fn closed(by: RuleName) -> Self {
         let reason = format!(
-            "the rule {by} asked for what this point cannot take, and it fails closed, so what passes is refused"
+            "the rule {by} asked for what could not be done here, and it fails closed, so what passes is refused"
         );
         Self::Refused { by, reason }
     }
@@ -265,8 +281,15 @@ pub enum Done {
     /// It was applied.
     Applied,
     /// It could not be applied, so the rule's behaviour when unreachable applied: the point
-    /// cannot take it, it is a template, or the rule only reports.
+    /// cannot take it, it is a template that nobody can start there, or the rule only reports.
     Unable,
+    /// It is a template, and whoever asked starts a use of it: where the answer goes on, and where it
+    /// holds once the hold is released. Where the answer refuses, none starts ([`RuleList`]).
+    Starts {
+        /// What applies where no use could begin: the behaviour of the rule when unreachable. It
+        /// stands here since only the start of the use shows whether one can begin.
+        or: Unreachable,
+    },
 }
 
 /// A rule of lists that a list's rules break.

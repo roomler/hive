@@ -276,22 +276,34 @@ mod tests {
         }
     }
 
-    /// The most that an answer may do at a point leaves out a rewrite at the point of a permission
-    /// and nothing else, and what both of two lets an answer do is within each.
+    /// The most that an answer may do at a point leaves out a rewrite at the point of a permission,
+    /// a template to start at every point but the three of minutes, and nothing else, and what both
+    /// of two lets an answer do is within each.
     #[test]
     fn the_point_of_a_permission_lets_an_answer_rewrite_nothing() {
-        let all = Can::new(true, true, true, true);
+        let all = Can::new(true, true, true, true).starting();
+        let minutes = [
+            Point::AgentSaysDone,
+            Point::RunAboutToStart,
+            Point::RunEnded,
+        ];
         for &point in Point::ALL {
             let mut expected = all;
             expected.rewrite = point != Point::PermissionRequested;
+            expected.start = minutes.contains(&point);
             assert_eq!(
                 point.most(),
                 expected,
-                "{point:?} lets an answer do another most. Next: mend Point::most in crates/hive-rules/src/contract/point.rs: a rewrite at the point of a permission is a yes, and nothing else is left out"
+                "{point:?} lets an answer do another most. Next: mend Point::most in crates/hive-rules/src/contract/point.rs: a rewrite at the point of a permission is a yes, a template starts at the points of minutes alone, and nothing else is left out"
             );
         }
-        for bits in 0_u8..16 {
-            let one = Can::new(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+        for bits in 0_u8..32 {
+            let mut one = Can::new(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            assert!(
+                !one.start,
+                "an ask starts a template where its asker says so"
+            );
+            one.start = bits & 16 != 0;
             for other in [Can::default(), all, Point::PermissionRequested.most()] {
                 let both = one.and(other);
                 assert!(

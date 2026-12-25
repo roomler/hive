@@ -75,6 +75,18 @@ macro_rules! rules_suite {
     };
 }
 
+/// Makes the tests of a list that lets whoever asks start a template tests of the calling crate,
+/// given its type. It stands beside [`rules_suite!`](crate::rules_suite), whose asks can start none.
+#[macro_export]
+macro_rules! rules_starting_suite {
+    ($list:ty) => {
+        $crate::rules_suite!(@tests $list;
+            a_template_starts_where_whoever_asks_can_start_one,
+            a_template_starts_at_no_point_that_waits_less_than_minutes,
+        );
+    };
+}
+
 // The tests.
 
 /// A rule of the sanitizer is asked before every other rule: the rules of the value of the
@@ -313,6 +325,122 @@ pub fn the_point_of_a_permission_takes_no_rewrite<L: RuleList>() {
                     ran.answer,
                     names(&model.asked),
                     model.answer
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+/// At a point of minutes, where whoever asks can start a use of a template, a rule that asks for one
+/// is recorded as [`Done::Starts`] with its own [`Unreachable`], also where that is closed. The
+/// answer is the one without that rule but for the record of it, and the next rule is asked. A rule
+/// that only reports starts none. Every rule of the case stands on the point, and one more asks for
+/// a template.
+pub fn a_template_starts_where_whoever_asks_can_start_one<L: RuleList>() {
+    hold::<L, _>(
+        "a_template_starts_where_whoever_asks_can_start_one",
+        "a template starts where whoever asks can start one",
+        (one_more(1..8), ask(), a_point_of(true), a_template()),
+        |((specs, one, place), ask, point, template)| {
+            let mut case = Case {
+                specs: specs.clone(),
+                ask: ask.clone(),
+            };
+            case.ask.point = *point;
+            case.ask.can.start = true;
+            let mut one = one.clone();
+            one.verdict = Some(template.clone());
+            case.specs.insert(*place, one);
+            for spec in &mut case.specs {
+                if !spec.points.contains(point) {
+                    spec.points.push(*point);
+                }
+            }
+            let ran = answered::<L>(&case.specs, &case.ask)?;
+            for found in &ran.answer.matched {
+                let spec = spec_of(&case.specs, &found.rule);
+                if !matches!(found.verdict, Verdict::Run { .. }) {
+                    continue;
+                }
+                let expected = if spec.reports_only {
+                    Done::Unable
+                } else {
+                    Done::Starts {
+                        or: spec.unreachable,
+                    }
+                };
+                if found.done != expected {
+                    return fail(format!(
+                        "At {point:?} it recorded the template of {} as {:?}, and it is {expected:?}. Next: record a template as Done::Starts with the unreachable of its rule where Ask::can and Point::most both let one start, and as Done::Unable for a rule that only reports",
+                        found.rule, found.done
+                    ));
+                }
+            }
+            let mut silent = case.specs.clone();
+            for spec in &mut silent {
+                if matches!(spec.verdict, Some(Verdict::Run { .. })) {
+                    spec.verdict = None;
+                }
+            }
+            let mut left = answered::<L>(&silent, &case.ask)?;
+            // That somebody can start a use takes nothing from what the other rules ask for.
+            let told = model(&Case {
+                specs: silent,
+                ask: case.ask.clone(),
+            });
+            if left.answer != told.answer || left.asked != told.asked {
+                return fail(format!(
+                    "At {point:?} it asks {:?} and answers {:?} to an ask that can start a template, and the rules that ask for none ask {:?} and answer {:?}. Next: apply every other verdict as for an ask that can start none",
+                    names(&left.asked),
+                    left.answer,
+                    names(&told.asked),
+                    told.answer
+                ));
+            }
+            let mut with = ran.answer.clone();
+            with.matched
+                .retain(|found| !matches!(found.verdict, Verdict::Run { .. }));
+            if with != left.answer || ran.asked != left.asked {
+                left.answer.matched.clear();
+                return fail(format!(
+                    "At {point:?} it asked {:?} and answered {with:?}, and with no template asked for it asks {:?} and answers {:?}. Next: let a template that starts end no answer and change nothing of it",
+                    names(&ran.asked),
+                    names(&left.asked),
+                    left.answer
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+/// At a point of milliseconds or seconds no template starts, whatever the ask says that whoever asks
+/// can do: the answer is the one to the ask of somebody who can start none.
+pub fn a_template_starts_at_no_point_that_waits_less_than_minutes<L: RuleList>() {
+    hold::<L, _>(
+        "a_template_starts_at_no_point_that_waits_less_than_minutes",
+        "a template starts at a point of minutes alone",
+        (one_more(1..8), ask(), a_point_of(false), a_template()),
+        |((specs, one, place), ask, point, template)| {
+            let mut case = Case {
+                specs: specs.clone(),
+                ask: ask.clone(),
+            };
+            case.ask.point = *point;
+            let mut one = one.clone();
+            one.runs = Runner::Code;
+            one.points = vec![*point];
+            one.verdict = Some(template.clone());
+            case.specs.insert(*place, one);
+            case.ask.can.start = false;
+            let without = answered::<L>(&case.specs, &case.ask)?;
+            case.ask.can.start = true;
+            let ran = answered::<L>(&case.specs, &case.ask)?;
+            if ran.answer != without.answer {
+                return fail(format!(
+                    "At {point:?} it answers {:?} to an ask that can start a template, and {:?} to one that cannot. Next: hold the ask to Point::most, which lets a template start at the points of minutes alone",
+                    ran.answer, without.answer
                 ));
             }
             Ok(())
@@ -1149,10 +1277,6 @@ fn raw_of(text: &str) -> Box<RawValue> {
 /// those that do not, so that a case asks several rules.
 fn verdict() -> BoxedStrategy<Verdict> {
     let text = generate::reported_text;
-    let limit = (0..=3_600_000_u64).prop_map(|millis| {
-        Duration::from_millis(millis)
-            .unwrap_or_else(|error| panic!("an hour is a duration: {error:?}"))
-    });
     prop_oneof![
         2 => Just(Verdict::Act(Action::Allow)),
         1 => text().prop_map(|reason| Verdict::Act(Action::Deny { reason })),
@@ -1161,7 +1285,7 @@ fn verdict() -> BoxedStrategy<Verdict> {
         1 => (generate::needs_you_kind(), text())
             .prop_map(|(item, reason)| Verdict::Act(Action::Raise { item, reason })),
         3 => text().prop_map(|text| Verdict::Act(Action::AddContext { text })),
-        1 => (generate::name(), limit).prop_map(|(template, limit)| Verdict::Run { template, limit }),
+        1 => a_template(),
     ]
     .boxed()
 }
@@ -1246,6 +1370,22 @@ fn one_more(names: core::ops::Range<usize>) -> impl Strategy<Value = (Vec<Spec>,
     })
 }
 
+/// Any point that waits for minutes, or any other.
+fn a_point_of(minutes: bool) -> impl Strategy<Value = Point> {
+    let points = Point::ALL.iter().copied();
+    let points = points.filter(|point| (point.wait() == Wait::Minutes) == minutes);
+    select(points.collect::<Vec<Point>>())
+}
+
+/// Any verdict that runs a template, for an hour at most.
+fn a_template() -> impl Strategy<Value = Verdict> {
+    let limit = (0..=3_600_000_u64).prop_map(|millis| {
+        Duration::from_millis(millis)
+            .unwrap_or_else(|error| panic!("an hour is a duration: {error:?}"))
+    });
+    (generate::name(), limit).prop_map(|(template, limit)| Verdict::Run { template, limit })
+}
+
 /// Any tool call: any tool, of a class or none, with any input.
 fn tool_call() -> BoxedStrategy<Subject> {
     (
@@ -1287,7 +1427,8 @@ fn subject() -> BoxedStrategy<Subject> {
 }
 
 /// Any ask: of every point, through either asker, with any part of its tree known, any subject,
-/// and any of what a point can take.
+/// and any of what a point can take. Whoever asks can start no template: the tests of
+/// [`rules_starting_suite!`](crate::rules_starting_suite) say where one can.
 fn ask() -> BoxedStrategy<Ask> {
     use proptest::option::of;
     let tree = (
@@ -1382,20 +1523,25 @@ pub(crate) mod toy {
                 let Some(verdict) = rule.evaluate(&ask) else {
                     continue;
                 };
-                let end = apply(rule.as_ref(), &verdict, &mut ask, &mut answer);
-                let done = if end.is_ok() {
-                    Done::Applied
-                } else {
-                    Done::Unable
+                let can = ask.can.and(point.most());
+                let or = rule.unreachable();
+                let (done, end) = match apply(rule.as_ref(), &verdict, &mut ask, &mut answer) {
+                    Ok(end) => (Done::Applied, end),
+                    Err(()) if can.start && !rule.reports_only() && runs(&verdict) => {
+                        (Done::Starts { or }, None)
+                    }
+                    Err(()) => {
+                        let closed = or == Unreachable::Closed && can.refuse;
+                        (
+                            Done::Unable,
+                            closed.then(|| Go::closed(rule.name().clone())),
+                        )
+                    }
                 };
                 answer.matched.push(Matched {
                     rule: rule.name().clone(),
                     verdict,
                     done,
-                });
-                let end = end.unwrap_or_else(|()| {
-                    (rule.unreachable() == Unreachable::Closed && ask.can.and(point.most()).refuse)
-                        .then(|| Go::closed(rule.name().clone()))
                 });
                 if let Some(go) = end {
                     answer.go = go;
@@ -1417,6 +1563,11 @@ pub(crate) mod toy {
                 Unreachable::Open
             }
         }
+    }
+
+    /// Whether a verdict runs a template.
+    fn runs(verdict: &Verdict) -> bool {
+        matches!(verdict, Verdict::Run { .. })
     }
 
     /// Applies a verdict: `Ok` with the end of the answer where it ends it, and `Err` where it
@@ -1468,4 +1619,5 @@ pub(crate) mod toy {
     }
 
     crate::rules_suite!(ToyList);
+    crate::rules_starting_suite!(ToyList);
 }

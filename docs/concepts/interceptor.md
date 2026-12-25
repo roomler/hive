@@ -73,6 +73,10 @@ A rule's action can be built in, or it can run a [template](template.md): code, 
 
 An agent is never put on the first row. Every session would wait for it and pay for it, on every request. This is the rule "code before models" from the [architecture](../architecture.md#2-principles), applied to the place where breaking it costs the most.
 
+The list runs no template itself. A script or an agent takes longer than an ask may, so the answer says which templates start, and whoever asked starts them in the order of the rules, one after the other, once the answer lets what passes go on. Where a rule refuses what passes, none starts. Where a rule holds it, the templates wait with the hold and start once it is released, before anything goes on: a yes of the person to one rule releases no other. Only the part of Hive that holds the state of a run or of an agent can start one, at the points of the last row, and a hook never can. That part is not built yet, so until then every rule with a template does what it says in `unreachable`. A rule that runs a script at a point of the second row does so for good, since nobody can start one there. If such a rule is closed, it refuses at that point every time that it matches.
+
+What a rule says in `unreachable` applies where no use of its template began. The rule could not be asked, nobody could start a template at the point, or the template does not load, does not fit the point or waits for the yes of the person. A use that began and failed, or that the limit of the rule or its budget ended, does what its template says in `on_fail` for that point. A use that was stopped before it answered, by the daemon, by the person or with its run, lets nothing pass by itself. What waits stays where it is, and is asked again or ends with the run.
+
 A rule's code returns, and soon. The rule list neither catches a rule that fails nor bounds one that takes too long, because it reads no clock. Whoever asks the list does both, and treats an ask whose answer did not come as one whose daemon cannot be reached: for the whole ask, by what each rule on the point does when it cannot be asked.
 
 ## The file of rules

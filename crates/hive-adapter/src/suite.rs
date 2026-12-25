@@ -50,7 +50,7 @@ use hive_core::placement::{DialSetting, Placement, PlacementFields};
 use hive_core::spine::EndCause;
 use hive_core::strategy::{self as generate, config};
 use hive_core::time::Timestamp;
-use hive_rules::contract::{Action, Answer, Can, Done, Go, Matched, Point, Verdict};
+use hive_rules::contract::{Action, Answer, Can, Done, Go, Matched, Point, Unreachable, Verdict};
 use proptest::prelude::*;
 use proptest::sample::select;
 use proptest::test_runner::{TestCaseError, TestError, TestRunner};
@@ -1248,7 +1248,8 @@ pub fn every_capability_is_reached_on_a_level_the_adapter_has<A: Adapter>(
 }
 
 /// A point lets an answer do no more than the most that the rule list lets it do there
-/// ([`Point::most`]), so no rewrite at the point of a permission; more than let what passes go on
+/// ([`Point::most`]), so no rewrite at the point of a permission; start no use of a template at any
+/// point, since a hook waits for its answer; more than let what passes go on
 /// only where the harness has hooks that can block or rewrite; and rewrite a tool's result only
 /// where a hook can change the result of the harness's own tools.
 pub fn a_point_lets_an_answer_do_only_what_its_harness_can<A: Adapter>(
@@ -1270,6 +1271,8 @@ pub fn a_point_lets_an_answer_do_only_what_its_harness_can<A: Adapter>(
                     Some(
                         "the most that an answer may do at the point is less (Point::most): a rewrite at the point of a permission is a yes in the harness's own form",
                     )
+                } else if can.start {
+                    Some("a hook waits for its answer, so it starts no template")
                 } else if more && !declaration.can(Capability::BlockingHooks) {
                     Some("the harness has no hooks that can block or rewrite")
                 } else if *point == Point::ToolResultBack
@@ -2927,7 +2930,13 @@ fn matched() -> impl Strategy<Value = Vec<Matched>> {
         1 => generate::reported_text().prop_map(|text| Verdict::Act(Action::AddContext { text })),
         1 => generate::reported_text().prop_map(|reason| Verdict::Act(Action::Deny { reason })),
     ];
-    let done = select(vec![Done::Applied, Done::Unable]);
+    let done = select(vec![
+        Done::Applied,
+        Done::Unable,
+        Done::Starts {
+            or: Unreachable::Open,
+        },
+    ]);
     proptest::collection::vec(
         (generate::name::<RuleName>(), verdict, done).prop_map(|(rule, verdict, done)| Matched {
             rule,

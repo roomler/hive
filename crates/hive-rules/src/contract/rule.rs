@@ -45,7 +45,8 @@ pub trait Rule: Send + Sync {
 
     /// What happens at its points when it cannot be asked, because the place that answers it or
     /// the node agent that every ask passes cannot be reached ([`super::RuleList::unreachable`]),
-    /// and in place of what it asked for where its point cannot take that.
+    /// in place of what it asked for where its point cannot take that, and where the use of the
+    /// template that it asked for could not begin ([`Unreachable`]).
     fn unreachable(&self) -> Unreachable;
 
     /// Where it is answered: on the node, with what that machine knows, or at the home. The
@@ -76,9 +77,17 @@ pub trait Rule: Send + Sync {
 pub enum Verdict {
     /// An action, decided by the rule's code.
     Act(Action),
-    /// Run a template, whose result is the action. It runs within its time limit, and when it
-    /// runs out the rule's [`Unreachable`] applies. Until the daemon runs templates, the list
-    /// answers such a verdict as one whose template ran out of its time.
+    /// Run a template, whose result is the action. The list runs nothing itself: where whoever asks
+    /// can start a use, the answer says that one starts ([`Done::Starts`](super::Done::Starts)), and
+    /// elsewhere the rule's [`Unreachable`] applies.
+    ///
+    /// A use that began and failed, also one that this limit ended, does what its template says for
+    /// that point (`on_fail`), and not what the rule says in [`Unreachable`]. One that its budget ended
+    /// failed as well.
+    ///
+    /// A use that was stopped before it answered, as by a daemon that stops, by the person or by the end
+    /// of its run, did not fail, and neither of the two applies. It lets nothing pass by itself: what
+    /// waits stays where it is, and is asked again or ends with the run.
     Run {
         /// The template.
         template: TemplateName,
@@ -149,7 +158,13 @@ impl PartialEq for Action {
 
 impl Eq for Action {}
 
-/// What happens at a point when a rule on it cannot be asked.
+/// What happens at a point when a rule on it cannot be asked, or when what it asked for could not
+/// begin.
+///
+/// For a rule that asks for a template it applies where no use of the template began: the list or
+/// the place that answers the rule is not reached, the point or whoever asks cannot take what the
+/// rule asked for, or the template of the name does not load, does not fit the point or waits for
+/// the yes of the person. Once a use began, what its template says decides ([`Verdict::Run`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Unreachable {
     /// Work goes on, and what the rule would have seen is recovered later.

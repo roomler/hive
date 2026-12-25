@@ -4850,12 +4850,12 @@
       "description": "What was done with what a rule asked for.\n\nSerialised as `\"applied\"`, `\"unable\"` or `\"unreached\"`.",
       "oneOf": [
         {
-          "description": "It was applied: the answer of the list holds it.",
+          "description": "It was applied: the answer of the list holds it, or the use of the template that it asked\nfor began. What came of the use stands in `template.ran`.",
           "type": "string",
           "const": "applied"
         },
         {
-          "description": "The point or the harness cannot do it, so the answer goes on without it.",
+          "description": "The point or the harness cannot do it, or no use of the template that it asked for began, so\nthe answer does not hold it.",
           "type": "string",
           "const": "unable"
         },

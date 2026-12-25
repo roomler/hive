@@ -66,11 +66,19 @@ impl Point {
     ///
     /// At [`Point::PermissionRequested`] it leaves out a rewrite: a rewritten request is a yes in
     /// the harness's own form, and the reply never grants a permission. It refuses, holds and adds
-    /// context there, and at every other point it leaves nothing out.
+    /// context there.
+    ///
+    /// A use of a template is started at the points of minutes alone ([`Can::start`]). At the others
+    /// the harness waits in the ask, for less time than a script or an agent may take. Nothing else
+    /// is left out at any point.
     pub const fn most(self) -> Can {
-        match self {
+        let most = match self {
             Self::PermissionRequested => Can::new(true, true, false, true),
             _ => Can::new(true, true, true, true),
+        };
+        match self.wait() {
+            Wait::Minutes => most.starting(),
+            Wait::Milliseconds | Wait::Seconds => most,
         }
     }
 
