@@ -68,7 +68,8 @@ pub fn asked(verdict: &Verdict) -> Asked {
     }
 }
 
-/// The decisions of an answer at a point, one for each rule that matched, in order.
+/// The decisions of an answer at a point, one for each rule that matched, in order. What the answer
+/// does not hold as applied is unable.
 pub fn decisions(point: Point, answer: &Answer) -> Vec<Decision> {
     answer
         .matched
@@ -77,9 +78,10 @@ pub fn decisions(point: Point, answer: &Answer) -> Vec<Decision> {
             rule: matched.rule.clone(),
             point,
             asked: asked(&matched.verdict),
-            outcome: match matched.done {
-                Done::Applied => Outcome::Applied,
-                Done::Unable => Outcome::Unable,
+            outcome: if matched.done == Done::Applied {
+                Outcome::Applied
+            } else {
+                Outcome::Unable
             },
         })
         .collect()
@@ -127,11 +129,8 @@ mod tests {
                     Verdict::Run { .. } => Asked::Template,
                 };
                 prop_assert_eq!(decision.asked, asked_for);
-                let outcome = match matched.done {
-                    Done::Applied => Outcome::Applied,
-                    Done::Unable => Outcome::Unable,
-                };
-                prop_assert_eq!(decision.outcome, outcome);
+                prop_assert_eq!(decision.outcome == Outcome::Applied, matched.done == Done::Applied);
+                prop_assert_ne!(decision.outcome, Outcome::Unreached);
                 let at = order.iter().position(|name| **name == decision.rule);
                 prop_assert!(at.is_some(), "a decision names a rule of the list");
                 prop_assert!(last < at, "the decisions follow the order of the list");
