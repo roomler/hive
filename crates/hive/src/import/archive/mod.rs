@@ -57,6 +57,9 @@ mod tests;
 /// hold some hundred kilobytes.
 pub const FILE_MOST: u64 = 8 * 1024 * 1024;
 
+/// The most bytes of the texts of one archive, which stand in memory together.
+pub const TEXTS_MOST: usize = 256 * 1024 * 1024;
+
 /// How many of the files that are left alone are named.
 pub const NAMED: usize = 10;
 
@@ -143,6 +146,8 @@ pub enum Why {
     NoText,
     /// The file is larger than [`FILE_MOST`].
     TooLarge,
+    /// The texts of the archive hold more than [`TEXTS_MOST`] bytes with it.
+    Full,
     /// The name of the file holds a value of a secret.
     Name,
     /// The name of the file, with its folders, is too long for an id.
@@ -165,9 +170,9 @@ impl Why {
         }
     }
 
-    /// Whether it did not open or read, so that nobody knows what it holds.
+    /// Whether it did not open or read, or was not taken for want of room, so that the archive is not whole.
     pub const fn is_unread(self) -> bool {
-        matches!(self, Self::Unread(_) | Self::Wanting)
+        matches!(self, Self::Unread(_) | Self::Wanting | Self::Full)
     }
 }
 
@@ -177,6 +182,10 @@ impl fmt::Display for Why {
             Self::Held => f.write_str("the sanitizer holds its text"),
             Self::NoText => f.write_str("it is no UTF-8"),
             Self::TooLarge => write!(f, "it holds more than {FILE_MOST} bytes"),
+            Self::Full => write!(
+                f,
+                "it is not taken, since the texts of the archive hold more than {TEXTS_MOST} bytes"
+            ),
             Self::Name => f.write_str("the name of a file in it holds the value of a secret"),
             Self::LongName => f.write_str("the name of a file in it is too long"),
             Self::Form => f.write_str("it has not the form of its archive"),
@@ -422,6 +431,8 @@ struct Reading<'a> {
     looks: Looks,
     homes: &'a [PathBuf],
     finder: &'a dyn Finder,
+    /// The bytes that the texts may still take.
+    room: usize,
     archive: Archive,
 }
 
@@ -431,6 +442,7 @@ impl<'a> Reading<'a> {
             looks: Looks::default(),
             homes,
             finder,
+            room: TEXTS_MOST,
             archive: Archive::default(),
         }
     }
@@ -583,13 +595,21 @@ impl<'a> Reading<'a> {
             .place(place)
             .and_then(|place| Ok((place, self.text(file)?)));
         match read {
-            Ok((place, text)) => self.archive.documents.push(Document {
-                place,
-                what,
-                ties: ties(text.as_str()),
-                written,
-                text,
-            }),
+            Ok((_, text)) if text.as_str().len() > self.room => {
+                // Nothing after it is taken either, so what an archive gives does not hang on the sizes.
+                self.room = 0;
+                self.keep_out(place, Why::Full);
+            }
+            Ok((place, text)) => {
+                self.room -= text.as_str().len();
+                self.archive.documents.push(Document {
+                    place,
+                    what,
+                    ties: ties(text.as_str()),
+                    written,
+                    text,
+                });
+            }
             Err(why) => self.keep_out(place, why),
         }
     }
