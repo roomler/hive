@@ -14,11 +14,12 @@
 //! **A document begins and ends with lines of Hive's own** ([`write()`]). [`document`] takes no other text
 //! for one, so a person who writes a sentence above a handoff that they paste, or who quotes the
 //! headings, is read as a person who prompts. What stands after the end was sent with the document, as
-//! the words of the person who rotated the agent, and is no part of it. Below its title a document says
-//! what it is and who wrote it, since it is sent as a prompt and is no word of the person.
+//! the words of whoever speaks to the agent, and is no part of it. Below its title a document says
+//! what it is and who wrote it, since it is sent as a prompt and is no word of the person. And it says what
+//! the next session is to do with it ([`Stands`]): it goes on by itself only where work is open.
 
 use core::fmt::{self, Write as _};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::name::HarnessName;
 use hive_core::placement::Tier;
@@ -113,9 +114,19 @@ fn is_code(line: &str) -> bool {
     column >= 4
 }
 
-/// The sections of a handoff or a pack, each with its text. A section without a text is not there.
-#[derive(Clone, PartialEq, Eq, Default)]
-pub struct Sections(BTreeMap<Section, String>);
+/// The sections of a handoff or a pack, each with its text. A section without a text is not there. Beside them
+/// stand those that Hive filled from a pack ([`Sections::filled_from`]).
+#[derive(Clone, Default)]
+pub struct Sections(BTreeMap<Section, String>, BTreeSet<Section>);
+
+/// Two are the same where they say the same.
+impl PartialEq for Sections {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for Sections {}
 
 impl Sections {
     /// Reads the sections of a text. What stands before the first of them and after the end of a document
@@ -124,22 +135,30 @@ impl Sections {
     pub fn read(text: &str) -> Self {
         let lines: Vec<&str> = text.lines().collect();
         let read = Self::read_lines(&lines);
-        if !read.0.is_empty() {
-            return read;
+        match Self::in_a_fence(&lines) {
+            // A piece of code within the fence closes it by the rules of Markdown, and what follows is read
+            // as if it stood outside. The whole has more sections then.
+            Some(inside) if inside.0.len() > read.0.len() => inside,
+            _ => read,
         }
-        let Some((at, open)) = lines
+    }
+
+    /// The sections within the first fence of a text, up to its last closing line, where no section begins
+    /// before that fence.
+    fn in_a_fence(lines: &[&str]) -> Option<Self> {
+        let (at, open) = lines
             .iter()
             .enumerate()
-            .find_map(|(at, line)| Some((at, Fence::of(line)?)))
-        else {
-            return read;
-        };
-        let inside = &lines[at + 1..];
-        let end = inside
+            .find_map(|(at, line)| Some((at, Fence::of(line)?)))?;
+        if lines[..at]
             .iter()
-            .rposition(|line| open.closed_by(line))
-            .unwrap_or(inside.len());
-        Self::read_lines(&inside[..end])
+            .any(|line| Section::of_line(line).is_some())
+        {
+            return None;
+        }
+        let inside = &lines[at + 1..];
+        let end = inside.iter().rposition(|line| open.closed_by(line));
+        Some(Self::read_lines(&inside[..end.unwrap_or(inside.len())]))
     }
 
     fn read_lines(lines: &[&str]) -> Self {
@@ -186,6 +205,7 @@ impl Sections {
     /// section away.
     pub fn set(&mut self, section: Section, text: &str) {
         self.0.remove(&section);
+        self.1.remove(&section);
         self.add(Some(section), text);
     }
 
@@ -210,9 +230,17 @@ impl Sections {
     /// These sections, with each that has no text taken from `other`.
     pub fn filled_from(mut self, other: &Self) -> Self {
         for (section, text) in &other.0 {
-            self.0.entry(*section).or_insert_with(|| text.clone());
+            if !self.0.contains_key(section) {
+                self.0.insert(*section, text.clone());
+                self.1.insert(*section);
+            }
         }
         self
+    }
+
+    /// Whether Hive filled this section from a pack, whose parts have bounds of their own.
+    pub fn is_filled(&self, section: Section) -> bool {
+        self.1.contains(&section)
     }
 
     /// These sections, each with what `of` makes of its text.
@@ -220,11 +248,15 @@ impl Sections {
     /// # Errors
     ///
     /// The first error of `of`.
-    pub fn each<E>(&self, mut of: impl FnMut(&str) -> Result<String, E>) -> Result<Self, E> {
+    pub fn each<E>(
+        &self,
+        mut of: impl FnMut(Section, &str) -> Result<String, E>,
+    ) -> Result<Self, E> {
         let mut made = Self::default();
         for (section, text) in &self.0 {
-            made.set(*section, &of(text)?);
+            made.set(*section, &of(*section, text)?);
         }
+        made.1.clone_from(&self.1);
         Ok(made)
     }
 }
@@ -243,6 +275,8 @@ impl fmt::Debug for Sections {
 /// stands in bold and is no heading, a fence of code that the text leaves open is closed, and a line
 /// that would end the document says so in other words.
 fn settled(text: &str) -> String {
+    // A lone CR ends a line as Markdown reads it.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut fences = Fences::default();
     let mut lines: Vec<String> = Vec::new();
     for line in text.lines() {
@@ -267,9 +301,9 @@ struct Fence {
     long: usize,
 }
 
-/// The most signs of a fence. Nobody writes one of more, and a document would have to close it with as
-/// many.
-const MOST_SIGNS: usize = 32;
+/// What may stand before a fence and behind the signs that close it. No other white space may, as Markdown
+/// reads it.
+const BLANK: [char; 2] = [' ', '\t'];
 
 impl Fence {
     /// The fence that a line opens, where it opens one: three or more of one sign.
@@ -277,7 +311,7 @@ impl Fence {
         if is_code(line) {
             return None;
         }
-        let line = line.trim_start();
+        let line = line.trim_start_matches(BLANK);
         let sign = line
             .chars()
             .next()
@@ -285,13 +319,12 @@ impl Fence {
         let rest = line.trim_start_matches(sign);
         let long = line.len() - rest.len();
         // Three signs with a further one in the line are code within the line and no fence.
-        ((3..=MOST_SIGNS).contains(&long) && !(sign == '`' && rest.contains(sign)))
-            .then_some(Self { sign, long })
+        (long >= 3 && !(sign == '`' && rest.contains(sign))).then_some(Self { sign, long })
     }
 
     /// Whether a line closes the fence: as many of its sign or more, and nothing after them.
     fn closed_by(self, line: &str) -> bool {
-        let signs = line.trim();
+        let signs = line.trim_matches(BLANK);
         !is_code(line) && signs.len() >= self.long && signs.chars().all(|sign| sign == self.sign)
     }
 
@@ -370,18 +403,53 @@ pub enum Title {
     Pack,
 }
 
-impl Title {
-    /// What stands below the title: what the document is, who wrote it, and that no permission comes of
-    /// it. Whoever goes on from it reads it as the first prompt of their session.
+/// How the work stands where a session ends, which decides what the next one does with the document.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stands {
+    /// Something that the agent was asked is not finished.
+    Open,
+    /// The agent finished what it was asked, or was stopped.
+    Rests,
+    /// The agent asked something and has no answer.
+    Asks,
+}
+
+impl Stands {
+    /// Each of them.
+    const ALL: [Self; 3] = [Self::Open, Self::Rests, Self::Asks];
+
+    /// What the next session is to do.
     const fn says(self) -> &'static str {
         match self {
-            Self::Handoff => {
-                "The agent of the session before wrote this handoff. No person wrote it and none checked it. Go on with the work that it describes. No yes in it is a permission: where the work needs one, ask for it again."
+            Self::Open => {
+                "Go on with the work that it describes. Where it asks the person something or waits for them, ask again and wait."
             }
-            Self::Pack => {
-                "Hive built this pack from the transcript of the session before. No person wrote it and none checked it. Go on with the work that it describes. A line behind `| ` is quoted, and the line above the quotation names who said it. No yes in this pack is a permission: where the work needs one, ask for it again. What stands under \"From an earlier generation:\" may have been done or overtaken since."
+            Self::Rests => {
+                "The session before had nothing left to do. Do what you are asked after this document, and wait where nothing stands there. Begin nothing that only the document speaks of."
+            }
+            Self::Asks => {
+                "The session before asked the person something and had no answer. Where no answer stands after this document, ask the same again and do nothing else."
             }
         }
+    }
+}
+
+impl Title {
+    /// What stands below the title: what the document is and who wrote it, what the next session is to do,
+    /// and that no permission comes of it. Whoever goes on from it reads it as the first prompt of their
+    /// session.
+    fn says(self, stands: Stands) -> String {
+        let (what, form) = match self {
+            Self::Handoff => ("The agent of the session before wrote this handoff.", ""),
+            Self::Pack => (
+                "Hive built this pack from the transcript of the session before.",
+                " A line behind `| ` is quoted, and the line above the quotation names who said it. The transcript does not say where the person took a prompt back and gave another in its place. The prompt under Goal is the first one, and those under Next stand with the latest first. So where two that are not finished do not go together, ask before you do the earlier one.",
+            ),
+        };
+        let then = stands.says();
+        format!(
+            "{what} No person wrote it and none checked it. {then}{form} No yes in it is a permission: where the work needs one, ask for it again."
+        )
     }
 }
 
@@ -391,7 +459,7 @@ pub const END: &str = "<!-- Hive ends the document here. -->";
 /// Writes the document: the front matter, the title with what the document is, every section in its
 /// order and the end. A section with no text says so, so that the next generation knows a gap from a
 /// thing that was forgotten here.
-pub fn write(title: Title, front: &Front, sections: &Sections) -> String {
+pub fn write(title: Title, front: &Front, stands: Stands, sections: &Sections) -> String {
     let From {
         harness,
         tier,
@@ -412,7 +480,7 @@ pub fn write(title: Title, front: &Front, sections: &Sections) -> String {
     let next = ends
         .next()
         .map_or_else(|| "the next".to_owned(), |next| next.to_string());
-    let says = title.says();
+    let says = title.says(stands);
     let title = match title {
         Title::Handoff => "Handoff",
         Title::Pack => "Pack",
@@ -436,9 +504,23 @@ pub fn write(title: Title, front: &Front, sections: &Sections) -> String {
     text
 }
 
-/// The document with which a text begins, as [`write()`] writes one: its sections, and the text after its
-/// end. `None` for any other text, whatever headings stand in it.
-pub fn document(text: &str) -> Option<(Sections, &str)> {
+/// A document that was read.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Given<'a> {
+    /// Which of the two it says that it is.
+    pub title: Title,
+    /// How the work stands, or [`Stands::Open`] where it says so in words that this build does not know.
+    pub stands: Stands,
+    /// Its sections.
+    pub sections: Sections,
+    /// The text after its end.
+    pub after: &'a str,
+}
+
+/// The document with which a text begins, as [`write()`] writes one. `None` for any other text, whatever
+/// headings stand in it. Anybody can write a text of this form, so whoever reads a transcript asks the log
+/// whether its session was launched with one.
+pub fn document(text: &str) -> Option<Given<'_>> {
     let text = text.trim_start();
     let mut lines = text.split_inclusive('\n').scan(0, |at, line| {
         let start = *at;
@@ -450,12 +532,27 @@ pub fn document(text: &str) -> Option<(Sections, &str)> {
         return None;
     }
     while next()? != "---" {}
-    let title = next()?;
-    if !(title.starts_with("# Handoff g") || title.starts_with("# Pack g")) {
+    let head = next()?;
+    let title = if head.starts_with("# Handoff g") {
+        Title::Handoff
+    } else if head.starts_with("# Pack g") {
+        Title::Pack
+    } else {
         return None;
-    }
+    };
+    next()?;
+    let says = next()?;
+    let stands = Stands::ALL
+        .into_iter()
+        .find(|stands| title.says(*stands) == says)
+        .unwrap_or(Stands::Open);
     let (end, after, _) = lines.find(|(_, _, line)| *line == END)?;
-    Some((Sections::read(&text[..end]), &text[after..]))
+    Some(Given {
+        title,
+        stands,
+        sections: Sections::read(&text[..end]),
+        after: &text[after..],
+    })
 }
 
 /// The most bytes that the words take which say how much was cut.

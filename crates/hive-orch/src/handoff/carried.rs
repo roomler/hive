@@ -9,16 +9,17 @@
 //! is never cut or thinned until it passes.
 //!
 //! What an agent writes has no bound of its own, and the next generation reads it with each of its
-//! requests. So a section of a handoff is cut at [`SECTION`] bytes, once it passed the sanitizer whole, and
-//! says so. The parts of a pack were cut where they were gathered.
+//! requests. So a section that an agent wrote is cut at [`SECTION`] bytes, once it passed the sanitizer whole,
+//! and says so. The parts of a pack were cut where they were gathered, and so were those of a section that
+//! was filled from one.
 
 use hive_core::event::session::CarryHow;
 use hive_core::handle::SecretRef;
 use hive_rules::sanitizer::{Finder, Held, Masked, mask};
 
-use super::format::{Front, Sections, Title, cut, write};
+use super::format::{Front, Sections, Stands, Title, cut, write};
 
-/// The most bytes of a section of a handoff.
+/// The most bytes of a section that an agent wrote in its handoff.
 pub const SECTION: usize = 7_000;
 
 /// A handoff or a pack as it is stored and sent: each value of a secret in it is masked.
@@ -34,6 +35,7 @@ impl Carried {
     pub fn of(
         how: CarryHow,
         front: &Front,
+        stands: Stands,
         sections: &Sections,
         finder: &dyn Finder,
     ) -> Result<Self, Held> {
@@ -46,12 +48,18 @@ impl Carried {
         let sections = match how {
             CarryHow::Pack => sections,
             CarryHow::Handoff => {
-                bounded =
-                    sections.each(|text| Ok(cut(&clean(text, finder, &mut masked)?, SECTION)))?;
+                bounded = sections.each(|section, text| {
+                    let text = clean(text, finder, &mut masked)?;
+                    Ok(if sections.is_filled(section) {
+                        text
+                    } else {
+                        cut(&text, SECTION)
+                    })
+                })?;
                 &bounded
             }
         };
-        let text = clean(&write(title, front, sections), finder, &mut masked)?;
+        let text = clean(&write(title, front, stands, sections), finder, &mut masked)?;
         Ok(Self { how, text, masked })
     }
 
