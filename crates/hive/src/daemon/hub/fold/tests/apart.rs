@@ -23,8 +23,9 @@ use super::super::super::{Hub, Request, Served, Waiting, lock, tree_of};
 use super::super::{Joined, Place, Stepping, step_apart};
 use super::before::{first_of, of_the_step};
 use super::{
-    Bench, DAY_MS, PORT, Replays, Stamp, after, answered, appends, asked, folded, post, same,
-    session_of_the_week, sessions_of, starts_of, targets, texts, tick,
+    Bench, DAY_MS, PORT, Replays, Stamp, WRITES, a_new_table, after, answered, appends, asked,
+    ended, ended_in_the_writer, fold_all, folded, post, same, session_of_the_week, sessions_of,
+    starts_of, targets, texts, tick, unfolds_not,
 };
 use crate::daemon::bytes::moved_by;
 use crate::daemon::keep::QUEUE_OF_JOBS;
@@ -441,6 +442,164 @@ fn the_word_of_a_group_that_came_back_stands_until_the_tree_is_taken_again() {
 #[test]
 fn a_hook_that_waits_while_its_session_folds_finds_it_in_the_tree_that_its_job_takes_again() {
     assert_eq!(starts_a_worker(true), starts_a_worker(false), "the log");
+}
+
+/// When a rebuild by a new price table is swapped in beside the job of the rows of a step.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Swapped {
+    /// Not at all.
+    Never,
+    /// While the job waits for the writer.
+    Waits,
+    /// While the job runs, between the rows that it wrote and the writer's view that it catches up.
+    Writes,
+}
+
+/// A rebuild by a new price table holds the session of a step whose rows wait for the writer, or are
+/// written just then, and the job of the rows leaves it in the writer's view: the rounds that follow fold
+/// it under the new mark, out of the projections and out of the writer's view. Without a rebuild the job
+/// has the writer's view forget it.
+#[test]
+fn a_rebuild_beside_the_job_of_a_step_folds_its_groups_again() {
+    for swapped in [Swapped::Never, Swapped::Waits, Swapped::Writes] {
+        let hooks = of_the_step(0);
+        let mut bench = Bench::new("fold-rebuilt-beside", hooks[0].0.at);
+        let read = bench.store_reader();
+        let mut hub = bench.hub_by(unfolds_not, read);
+        let running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
+            .expect("the writer of the store starts");
+        for (stamp, input) in &hooks {
+            post(&bench, &mut hub, stamp, input);
+        }
+        bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+        searched(&mut hub);
+        let sessions = sessions_of(tree_of(&hub.projections())).len();
+        assert!(sessions > 0, "a session stands");
+        let (told, wrote) = mpsc::channel();
+        let tells = move |_: &mut dyn Writing| {
+            WRITES.set(Some(told));
+            Ok(())
+        };
+        assert!(hub.write(Box::new(tells)).is_ok(), "the writer tells");
+        let hub = Mutex::new(hub);
+        let (go, ran) = stands(&hub);
+        ran.recv().expect("the writer stands");
+        let rows = step_apart(&hub).expect("the step folds the session");
+        let mut hub = hub.into_inner().unwrap_or_else(PoisonError::into_inner);
+        assert!(sessions_of(tree_of(&hub.projections())).is_empty());
+        let viewed = Arc::clone(&hub.viewed);
+        let mut view = None;
+        if swapped == Swapped::Writes {
+            view = Some(lock(&viewed));
+            go.send(()).expect("the writer waits");
+            (wrote.recv_timeout(core::time::Duration::from_secs(60))).expect("the job writes rows");
+        }
+        if swapped != Swapped::Never {
+            hub.define(super::World::default(), Some(a_new_table()));
+            let stand = sessions_of(tree_of(&hub.projections())).len();
+            assert_eq!(stand, sessions, "the rebuild holds the session");
+        }
+        drop(view);
+        if swapped != Swapped::Writes {
+            go.send(()).expect("the writer waits");
+        }
+        assert!(rows.kept_now().0.is_ok(), "the job of the rows is kept");
+        if swapped == Swapped::Never {
+            let before = after(bench.clock.now(), -DAY_MS);
+            assert_eq!(ended_in_the_writer(&hub, before), 0, "the job forgets it");
+        }
+        let now = after(bench.clock.now(), 2 * 3_600_000);
+        bench.clock.set(now);
+        fold_all(&mut hub);
+        let before = after(now, -DAY_MS);
+        let stand = (ended(&hub, before), ended_in_the_writer(&hub, before));
+        drop(hub);
+        bench.store = Some(running.stop().expect("the writer stops"));
+        assert_eq!(
+            stand,
+            (0, 0),
+            "groups that ended past the hold stand in the projections and in the writer's view: {swapped:?}"
+        );
+    }
+}
+
+/// A late hook of a session whose job comes right behind that of the rows of the session, in one commit,
+/// while a rebuild by a new price table is swapped in: the writer's view forgot the session, the rows that
+/// waited went, those of the store are not there yet, and nobody told the view of the rebuild. The hook is
+/// filed under the run that stands, and the log starts neither that run nor its agent again.
+#[test]
+fn a_hook_beside_a_rebuild_finds_the_session_that_the_job_before_it_wrote() {
+    let [whole, of_a_fold] = [false, true].map(meets_a_rebuild);
+    let kinds = |log: &[String]| -> Vec<String> {
+        let kind = |text: &String| {
+            let event: Value = serde_json::from_str(text).expect("an event");
+            event["kind"].to_string()
+        };
+        log.iter().map(kind).collect()
+    };
+    assert_eq!(
+        kinds(&of_a_fold),
+        kinds(&whole),
+        "Joined::let_all_go in crates/hive/src/daemon/hub/fold.rs"
+    );
+    assert_eq!(of_a_fold, whole, "the log");
+}
+
+/// The log of a hub, one that `folds` or one that does not, once a hook met a rebuild (the test above).
+fn meets_a_rebuild(folds: bool) -> Vec<String> {
+    let hooks = of_the_step(0);
+    let mut bench = Bench::new("fold-rebuilt-before-a-hook", hooks[0].0.at);
+    let mut hub = bench.hub(folds);
+    let running = (hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS)))
+        .expect("the writer of the store starts");
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+    if folds {
+        searched(&mut hub);
+    } else if let Some(waiting) = hub.close_runs() {
+        let kept = waiting.kept_now();
+        hub.closed(kept);
+    }
+    let hub = Arc::new(Mutex::new(hub));
+    // The writer has the jobs from here on in one commit.
+    let (go, _) = stands(&hub);
+    let rows = step_apart(&hub);
+    assert_eq!(rows.is_some(), folds, "the step folds the session");
+    let (goes, ran) = stands(&hub);
+    let (stamp, input) = late(&bench, &hooks, 1);
+    let hook = waits_for(&hub, &stamp, &input);
+    go.send(()).expect("the writer waits");
+    ran.recv().expect("the job of the rows ran");
+    let (tells, told) = mpsc::channel();
+    let waits = Mutex::new(Some((goes, hook, tells)));
+    let runs = move || {
+        let (goes, hook, tells) = (lock(&waits).take()).expect("one rebuild comes");
+        goes.send(()).expect("the writer waits");
+        let _ = tells.send(hook.kept_now());
+    };
+    if folds {
+        comes(&hub, move |place| {
+            if place == Place::Rebuilt {
+                runs();
+            }
+        });
+        lock(&hub).define(super::World::default(), Some(a_new_table()));
+    } else {
+        lock(&hub).define(super::World::default(), Some(a_new_table()));
+        runs();
+    }
+    let kept = told.try_recv().expect("the job of the hook ran");
+    let answer = with_the_turn(&hub, |_| true, |hub| hub.answer_kept(kept));
+    assert_eq!(answer.status, 200, "the hook is taken");
+    if let Some(rows) = rows {
+        assert!(rows.kept_now().0.is_ok(), "the rows are kept");
+    }
+    let log = texts(&lock(&hub));
+    drop(hub);
+    bench.store = Some(running.stop().expect("the writer stops"));
+    log
 }
 
 /// The log of a hub, one that `folds` or one that does not, once a hook started a worker of its second

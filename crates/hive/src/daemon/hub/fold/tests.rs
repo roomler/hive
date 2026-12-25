@@ -3521,6 +3521,8 @@ thread_local! {
     /// What each write of a group of the rows of a test costs ([`Rows`]), on the thread of the
     /// test.
     static PACE: RefCell<Option<Pace>> = const { RefCell::new(None) };
+    /// Whom the rows of a test tell of each write of a group ([`Rows`]), on the thread that writes.
+    static WRITES: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
 }
 
 /// What each write of the rows of a group costs on the clock of the hub of a test, as a writer of
@@ -3615,6 +3617,11 @@ impl FoldedWrite for Rows<'_> {
         {
             return Err(StoreError::new("the store of the test refuses the rows"));
         }
+        WRITES.with_borrow(|told| {
+            if let Some(told) = told {
+                let _ = told.send(());
+            }
+        });
         PACE.with_borrow_mut(|pace| {
             if let Some(pace) = pace {
                 for folded in folded {
@@ -4405,14 +4412,7 @@ fn a_rebuild_by_a_new_price_table_folds_again() {
     let groups = folded(&hub);
     let before = after(at, -DAY_MS);
     let mark = hub.fold.as_ref().expect("the hub folds").mark;
-    let table = hive_core::cost::PriceTable::new(hive_core::cost::PriceTableFields {
-        as_of: Timestamp::from_unix_millis(1).expect("a time"),
-        neutral: Vec::new(),
-        tokens: Vec::new(),
-        uses: Vec::new(),
-    })
-    .expect("a table");
-    hub.define(World::default(), Some(table));
+    hub.define(World::default(), Some(a_new_table()));
     assert_ne!(
         hub.fold.as_ref().expect("the hub folds").mark,
         mark,
@@ -4431,6 +4431,76 @@ fn a_rebuild_by_a_new_price_table_folds_again() {
         (0, 0),
         "after the fold that follows the new table, groups that ended past the hold stand in the projections and in the writer's view ({brought} after the rebuild, {groups} folded before)"
     );
+}
+
+/// A price table that no hub of the tests begins with.
+fn a_new_table() -> hive_core::cost::PriceTable {
+    hive_core::cost::PriceTable::new(hive_core::cost::PriceTableFields {
+        as_of: Timestamp::from_unix_millis(1).expect("a time"),
+        neutral: Vec::new(),
+        tokens: Vec::new(),
+        uses: Vec::new(),
+    })
+    .expect("a table")
+}
+
+/// A refold while rows wait that the budget of a job left holds their groups whole, under the mark
+/// that the rows have: nothing waits after it, and the rounds that follow fold every group that ended
+/// past the hold, out of the projections and out of the writer's view. The first step of a day at
+/// scale 1, whose rows take 4 ms of the clock of the hub a group, leaves the units.
+#[test]
+fn a_refold_while_units_wait_folds_their_groups_again() {
+    let week = Week::at(1);
+    let start = Timestamp::from_unix_millis(hive_testkit::nightly::week::FROM_MS).expect("a time");
+    let mut bench = Bench::new("fold-refold-left", start);
+    let read = bench.store_reader();
+    let mut hub = bench.hub_by(unfolds_not, read);
+    bench.clock.set(after(start, 2 * DAY_MS + 2 * 3_600_000));
+    for hook in (0..DAY).flat_map(|step| week.step(step)) {
+        let stamp = Stamp {
+            at: Timestamp::from_unix_millis(hook.at_ms).expect("a time of the week"),
+            seed: hook.seed,
+        };
+        post_at_present(&mut hub, &stamp, &hook.input);
+    }
+    hub.tick();
+    if let Some(waiting) = hub.close_runs() {
+        let kept = waiting.kept_now();
+        hub.closed(kept);
+    }
+    PACE.set(Some(Pace::of(&bench.clock, 4)));
+    if let Some(waiting) = hub.fold_ended() {
+        assert!(waiting.kept_now().0.is_ok(), "the job of the fold is kept");
+    }
+    PACE.take().expect("the pace");
+    let (_, units) = waiting_for_the_writer(&hub);
+    assert!(units > 0, "the budget left units");
+    let mark = hub.fold.as_ref().expect("the hub folds").mark;
+    // As after a fold of the log that failed.
+    *hub.projections() = super::super::followed("UTC", None);
+    hub.unfolded = Some(StoreError::new("the test fails the fold"));
+    let rebuild = hub.refold().expect("a hub whose fold failed refolds");
+    hub.rebuilt(rebuild.run());
+    assert_eq!(
+        hub.fold.as_ref().expect("the hub folds").mark,
+        mark,
+        "the mark"
+    );
+    let waits = waiting_for_the_writer(&hub);
+    let now = after(bench.clock.now(), 2 * 3_600_000);
+    bench.clock.set(now);
+    // What is left of the round that stood before the refold, and a round that searches again.
+    fold_all(&mut hub);
+    fold_all(&mut hub);
+    assert_eq!(
+        (
+            ended(&hub, after(now, -DAY_MS)),
+            ended_in_the_writer(&hub, after(now, -DAY_MS))
+        ),
+        (0, 0),
+        "groups that ended past the hold stand in the projections and in the writer's view, {units} units left before the refold"
+    );
+    assert_eq!(waits, (0, 0), "the rows that waited go with the refold");
 }
 
 /// A refold of the projections after a fold of the log that failed, as the tick asks for it
