@@ -7145,8 +7145,17 @@ mod tests {
         let kept: Vec<_> = (super::lock(&hub.routing.shadow).shadow.waiting().values())
             .cloned()
             .collect();
-        assert_eq!(kept, [why]);
-        assert_eq!(router_kinds(&mut hub, &bearer), ["undecided"]);
+        assert_eq!(kept.as_slice(), std::slice::from_ref(&why));
+        let page: Page<serde_json::Value> = get!(&mut hub, &bearer, "/v1/router/sessions");
+        let shown: Vec<_> = (page.items.iter())
+            .map(|item| item["decision"].clone())
+            .collect();
+        let file = "/work/shop/.hive/router.toml";
+        let waits = serde_json::json!({ "kind": "waits", "file": file, "said": why.to_string() });
+        assert_eq!(
+            shown,
+            [serde_json::json!({ "kind": "refused", "why": waits })]
+        );
         assert_eq!(shadow_decisions(&mut hub, &bearer).len(), 0);
 
         hub.define_policies(Arc::new(Dialled(true)));
