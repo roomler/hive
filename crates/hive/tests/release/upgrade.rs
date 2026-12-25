@@ -504,12 +504,15 @@ fn an_upgrade_keeps_the_twelve_hours_of_ep7_intact() {
     let placements: Vec<PlacementView> = serving.all("/v1/placements");
     assert_eq!(placements, views.placements, "the placements");
     // A window read whole is used up at its first whole reading, a time that the kit does not
-    // state, so it is taken out as `tests/daemon/examples.rs` takes it out.
+    // state, so it is taken out as `tests/daemon/examples.rs` takes it out. So is what the order of the
+    // person makes of each account, where the daemon says it.
     let mut accounts: Page<AccountView> = serving.get("/v1/accounts");
     for account in &mut accounts.items {
         for limit in &mut account.limits {
             limit.used_up_at = None;
         }
+        account.state = None;
+        account.last = None;
     }
     assert_eq!(accounts.items, views.accounts, "the accounts");
     let nodes: Page<NodeView> = serving.get("/v1/nodes");
