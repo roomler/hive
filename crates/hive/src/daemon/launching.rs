@@ -1040,8 +1040,10 @@ mod tests {
         // The record of the session of the tests in the folder of another.
         let other = "3b2d7e90-61c4-4f3a-b8e2-0c9a1d4f7e36";
         kept(&home, other, "2.1.4");
-        let started = told_of(&home, true).expect("the hub is told of the launches of the part");
+        // Read before the part starts, which lets that last session go where it comes to it before its stop: the
+        // session has no keeper.
         let before: Arc<dyn Launches> = Arc::new(OfThisHome::kept_in(home.folder()));
+        let started = told_of(&home, true).expect("the hub is told of the launches of the part");
         for (launches, when) in [(before, "no part runs"), (started, "the part runs")] {
             let asked = |harness: &str, session: &str| {
                 let hook = serde_json::json!({"session_id": session}).to_string();
