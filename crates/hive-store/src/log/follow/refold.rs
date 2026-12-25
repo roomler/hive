@@ -116,6 +116,9 @@ struct Pass<'a> {
     parts: BTreeMap<AgentId, BTreeSet<RunId>>,
     /// The agents of the groups that the pass wrote or kept and that did not come back since.
     whole: BTreeSet<AgentId>,
+    /// The keys that no projection held when the net asked the rows for them, each with the change
+    /// up to which the answer asks nothing of an event ([`Pass::quiet`]).
+    quiet: BTreeMap<Key, u64>,
     /// The groups made and not written yet, which stand until they are.
     made: Vec<Folded>,
     /// How many answers those groups hold.
@@ -144,6 +147,7 @@ impl<'a> Pass<'a> {
             folded: BTreeSet::new(),
             parts: BTreeMap::new(),
             whole: BTreeSet::new(),
+            quiet: BTreeMap::new(),
             made: Vec::new(),
             rows_made: 0,
             written: 0,
@@ -153,8 +157,21 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// Notes that a group folded: nothing of it waits, was met or is looked at.
+    /// Whether the rows, asked for a key before, ask nothing of an event at `change`: every group of
+    /// the mark that they gave was written at that change or after it, and is noted as met. The
+    /// answer holds until the pass writes rows of a group with the key ([`Pass::settled`]). Rows that
+    /// went meanwhile ask for less, and the pass alone writes any. An agent that only a session or
+    /// its own events name is held by no projection, so each of its events would ask again.
+    fn quiet(&self, key: &Key, change: u64) -> bool {
+        self.quiet.get(key).is_some_and(|until| change <= *until)
+    }
+
+    /// Notes that a group folded: nothing of it waits, was met or is looked at, and the rows are
+    /// asked again for each key of it.
     fn settled(&mut self, group: &Group) {
+        for key in group.keys() {
+            self.quiet.remove(&key);
+        }
         self.waits.remove(&group.run);
         self.met.remove(&group.run);
         self.failed.remove(&group.run);
@@ -382,12 +399,13 @@ impl Followers {
     }
 
     /// The net of the pass for one event: each group of the mark that a key which the event
-    /// names finds, where no parted projection holds the key. Rows written at the change of the
-    /// event or after it hold it: the pass notes the group as met. Rows written before it do not
-    /// hold the group as it stands: they go, and a group that the pass folded comes back with its
-    /// events before the event. The keys are read again after each round that brought a group
-    /// back, as in the net of the catch-up ([`Followers::rounds`]): the rows of a group that came
-    /// back are gone, so no group comes back twice.
+    /// names finds, where no parted projection holds the key and the rows were not asked for it
+    /// already ([`Pass::quiet`]). Rows written at the change of the event or after it hold it: the
+    /// pass notes the group as met. Rows written before it do not hold the group as it stands: they
+    /// go, and a group that the pass folded comes back with its events before the event. The keys are
+    /// read again after each round that brought a group back, as in the net of the catch-up
+    /// ([`Followers::rounds`]): the rows of a group that came back are gone, so no group comes back
+    /// twice.
     fn refold_net(
         &mut self,
         reader: &dyn Reader,
@@ -401,13 +419,15 @@ impl Followers {
         self.rounds(event, &mut |followers, keys| {
             let mut brought = false;
             for key in keys {
-                if followers.holds(key) {
+                if followers.holds(key) || pass.quiet(key, change) {
                     continue;
                 }
+                let mut until = u64::MAX;
                 for found in found_by(reader, &*pass.store, key, change)? {
                     if found.mark != *pass.mark {
                         continue;
                     }
+                    until = until.min(found.change.get());
                     if found.change.get() >= change {
                         (pass.met.entry(found.group)).or_insert(found.change.get());
                         continue;
@@ -435,6 +455,10 @@ impl Followers {
                         }
                     }
                     pass.unfold(&back)?;
+                }
+                // The key of an event leads on by what the log holds of it before the change.
+                if until >= change && !matches!(key, Key::Event(_)) {
+                    pass.quiet.insert(key.clone(), until);
                 }
             }
             Ok(brought)

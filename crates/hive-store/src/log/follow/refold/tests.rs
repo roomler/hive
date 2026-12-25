@@ -3,13 +3,14 @@
 //! flat in the days of the log, and through a store that fails in its middle.
 
 mod parts;
+mod quiet;
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::num::{NonZeroU64, NonZeroUsize};
 use std::collections::BTreeMap;
 
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
-use hive_core::id::{AgentId, RunId};
+use hive_core::id::{AgentId, RunId, SessionId};
 use hive_core::time::Timestamp;
 use hive_testkit::runner::home::Home;
 
@@ -329,6 +330,8 @@ struct Breaking {
     refuses: Option<RunId>,
     /// How many groups each write gave.
     gave: Vec<usize>,
+    /// The keys that it was asked for, in their order.
+    asked: RefCell<Vec<Key>>,
 }
 
 impl Breaking {
@@ -364,6 +367,7 @@ impl FoldedRead for Breaking {
     }
 
     fn found(&self, key: &Key) -> Result<Vec<FoldedAt>, StoreError> {
+        self.asked.borrow_mut().push(key.clone());
         self.call()?;
         self.rows.found(key)
     }
@@ -506,6 +510,7 @@ fn a_failure_of_the_store_in_mid_rebuild_loses_nothing_and_leaves_no_group_half_
             fails,
             refuses: None,
             gave: Vec::new(),
+            asked: RefCell::default(),
         };
         let (followers, done) = refold(&mut breaking);
         if breaking.calls.get() <= fails {
@@ -579,6 +584,7 @@ fn the_groups_of_a_page_are_written_together_and_one_refused_stands_alone() {
             fails: usize::MAX,
             refuses,
             gave: Vec::new(),
+            asked: RefCell::default(),
         };
         let mut followers = sessions_followers(page);
         let done = followers
@@ -650,6 +656,7 @@ fn groups_of_many_answers_are_written_in_smaller_calls() {
         fails: usize::MAX,
         refuses: None,
         gave: Vec::new(),
+        asked: RefCell::default(),
     };
     let many = |followers: &Followers, group: &Group| {
         let one = session_answers(followers, group)?.remove(0);
@@ -670,6 +677,60 @@ fn groups_of_many_answers_are_written_in_smaller_calls() {
         )
         .expect("the rebuild folds");
     assert_eq!((done.written, rows.gave), (8, vec![3, 3, 2]));
+}
+
+/// An agent that no session holds is asked of the rows once and not at each of its events, until the
+/// pass folded a group with it: then its next event finds the rows, and the group comes back. So it
+/// is in a restart after more events of the agent, where the rows are first ahead of the events that
+/// name it and then behind them. After every page the pass is held to projections that never folded.
+#[test]
+fn a_key_that_nothing_holds_is_asked_once_until_its_group_folds() {
+    const TIMES: u64 = 40;
+    let agent: AgentId = id(2, 7);
+    let step = |n: u64, when, session: Option<SessionId>, kind: &str| {
+        let run = session.map(|_| run(501));
+        with_agent(&event(n, when, run, session, kind), agent)
+    };
+    let alone = |day: u64| {
+        (0..TIMES).map(move |n| step(100 * day + n, at(day as i64, 1), None, "toy.step"))
+    };
+    let of_session = |n: u64, kind| step(90 + n, at(0, 2 + n as i64), Some(session(501)), kind);
+    for page in [1, 7] {
+        let mut log = store(84);
+        let mut texts: Vec<String> = alone(0).collect();
+        texts.extend((0..3).map(|n| of_session(n, "toy.step")));
+        texts.push(of_session(3, "session.ended"));
+        // The first page of these lets the session fold, and the next event finds its rows.
+        texts.extend(alone(2));
+        log.append(texts).expect("the store in memory appends");
+        let mut rows = Breaking {
+            rows: MemoryFolds::default(),
+            calls: Cell::new(0),
+            fails: usize::MAX,
+            refuses: None,
+            gave: Vec::new(),
+            asked: RefCell::default(),
+        };
+        let before = day_hold().before_at(at(6, 0));
+        for (start, least) in [("the first start", 2), ("a restart", 1)] {
+            rows.asked.borrow_mut().clear();
+            let done = refold_checked(&log.reader(), &mut rows, page, before, day_hold());
+            let asked = rows.asked.borrow().clone();
+            let times = asked.iter().filter(|key| **key == Key::Agent(agent));
+            let times = times.count();
+            assert!(
+                (2..=10).contains(&times),
+                "{start} in pages of {page}: the rows were asked {times} times for the agent"
+            );
+            assert!(
+                done.written >= least,
+                "{start} in pages of {page}: the group came back and was written {} times",
+                done.written
+            );
+            log.append(alone(4).collect())
+                .expect("the store in memory appends");
+        }
+    }
 }
 
 /// T137: a rebuild that folds gives each parted projection the end of a fold once after each page,
