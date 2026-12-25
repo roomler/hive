@@ -3554,6 +3554,8 @@ test("how a pull request lands is a setting: squashed and never rebased, with th
   // The merge queue squashes, which the repository has to allow, and it asks nobody for a message.
   const queue = all.find((item) => item.name === "queue").body.rules.find((r) => r.type === "merge_queue").parameters;
   assert.equal(queue.merge_method, "SQUASH");
+  // It tests up to eight groups at once, and up to five changes land together.
+  assert.deepEqual([queue.max_entries_to_build, queue.max_entries_to_merge], [8, 5]);
   const f = forgeOf();
   assert.ok(settled("", f).said.includes("merges: differs. It is set otherwise."));
   settled("apply", f);

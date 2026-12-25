@@ -61,7 +61,8 @@ import { isMain } from "./main.mjs";
 
 export const REQUIRED = [CHECK, "checks"];
 const CI = ".github/workflows/ci.yml";
-const QUEUE = { check_response_timeout_minutes: 60, grouping_strategy: "ALLGREEN", max_entries_to_build: 5, max_entries_to_merge: 5, merge_method: "SQUASH", min_entries_to_merge: 1, min_entries_to_merge_wait_minutes: 0 };
+// The queue tests up to eight groups at once, and up to five changes land together.
+const QUEUE = { check_response_timeout_minutes: 60, grouping_strategy: "ALLGREEN", max_entries_to_build: 8, max_entries_to_merge: 5, merge_method: "SQUASH", min_entries_to_merge: 1, min_entries_to_merge_wait_minutes: 0 };
 export const LABEL = { name: APPROVED, color: "1a7f37", description: "The person's approval of this contract change. No form and no workflow of this repository sets it." };
 const onMainBranch = { ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } };
 // The branch on which the lanes of the night keep the measures of every night, one commit a night.
