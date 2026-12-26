@@ -2841,6 +2841,7 @@ mod tests {
     use crate::contract::{MemoryStore, Position, Store, StoreId, Writer, catch_up};
 
     mod fold;
+    mod waits;
 
     /// Where the order of the tree is made.
     const ORDER: &str = "Tree::agents in crates/hive-store/src/projections/tree/mod.rs";
@@ -2943,7 +2944,10 @@ mod tests {
             let at = time(second);
             let in_turn = matches!(
                 data,
-                Data::TurnStarted(_) | Data::TurnEnded(_) | Data::ToolCalled(_)
+                Data::TurnStarted(_)
+                    | Data::TurnEnded(_)
+                    | Data::ToolCalled(_)
+                    | Data::PermissionRequested(_)
             );
             let turn = in_turn.then(|| TurnId::new(at, wide(9, self.made)));
             let mut fields = EventFields {

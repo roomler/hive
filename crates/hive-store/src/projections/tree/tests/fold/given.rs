@@ -400,6 +400,49 @@ fn a_text_that_points_elsewhere_than_its_id_says_leaves_what_a_rebuild_gives() {
     assert!(played > 10, "{played}");
 }
 
+/// A text names a call, a turn or an agent by the harness's id, and one of the same event does not, in any order:
+/// what the tree holds together is what a rebuild gives. The end of a call moves its session by that id alone.
+#[test]
+fn a_text_that_names_nothing_after_one_that_did_leaves_what_a_rebuild_gives() {
+    let mut log = Log::new();
+    log.by_hand_in(10, "first", workspace(1));
+    let texts: Vec<Value> = log.texts.iter().map(|text| value(text)).collect();
+    let start = (texts.iter())
+        .find(|text| text["kind"] == session::Started::NAME)
+        .expect("the log starts a session");
+    let of = given(start, "one", 20);
+    let mut played = BTreeSet::new();
+    for own in (of.iter().skip(1)).filter(|text| !text["data"]["harness_id"].is_null()) {
+        let mut unnamed = own.clone();
+        unnamed["data"]["harness_id"] = Value::Null;
+        for order in [
+            [own, &unnamed, own, &unnamed],
+            [&unnamed, own, own, &unnamed],
+        ] {
+            let mut store = store();
+            let reader = store.reader();
+            let mut kept = followers(true);
+            let rest = of.iter().skip(1).filter(|text| text["id"] != own["id"]);
+            let all = texts.iter().chain(rest).map(Value::to_string).collect();
+            store.append(all).expect("the store in memory appends");
+            kept.catch_up(&reader).expect("the store in memory reads");
+            for (step, text) in (0_i64..).zip(order) {
+                let mut again = text.clone();
+                again["at"] = moved(&own["at"], -step);
+                store
+                    .append(vec![again.to_string()])
+                    .expect("the store in memory appends");
+                kept.catch_up(&reader).expect("the store in memory reads");
+                as_rebuilt(&kept, &reader, &|| {
+                    format!("the text {step} of {}", own["kind"])
+                });
+            }
+        }
+        played.insert(own["kind"].to_string());
+    }
+    assert!(played.contains("\"tool.finished\""), "{played:?}");
+}
+
 /// More sessions of one harness start in one workspace than the starts that are kept of either, and
 /// the start of each comes again, the earliest first: an hour later, in another workspace, or from
 /// another harness. The first start of the workspace, and whether an event names the harness, are
