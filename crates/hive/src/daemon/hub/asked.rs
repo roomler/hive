@@ -2,8 +2,9 @@
 //! posts its hooks to a hub with a list in force, and the answer that it reads, the events of the
 //! log and what the adapter was told are held.
 
+use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
@@ -29,19 +30,20 @@ use hive_rules::guard::{self, GuardSettings, answers};
 use hive_rules::list::Ordered;
 use hive_rules::list::asker::ASK_MOST;
 use hive_rules::list::defined::{Act, Definition, When};
-use hive_rules::sanitizer::rules::{CALL, Guards, Look, PROMPT, RESULT};
+use hive_rules::sanitizer::rules::{CALL, Guards, Look, PROMPT, RESULT, Unchecked};
 use hive_store::contract::Writer as _;
 use hive_testkit::fake::adapter::{NativeAdapter, kit_harness};
 use hive_testkit::fake::dialect::Moment;
 use hive_testkit::fake::native::{HARNESS, LINE, Line, Reply};
 use hive_testkit::fake::script::{Step, ToolEnd, Usage};
 use hive_testkit::runner::home::Home;
+use hive_vault::matcher::Matcher;
 use serde_json::value::RawValue;
 
 use super::testing::{Cutting, FULL, Hubbed, NOT_COMMITTED, PORT, hub_with};
 use super::{Answer, Kept, Ready, Request, Served, UNASKED};
 use crate::cli::hook::{
-    ANSWER_WAIT, Around, Delivered, HARNESS_VERSION, WAITED_ANSWER_WAIT, deliver,
+    ANSWER_WAIT, Around, Delivered, HARNESS_VERSION, WAITED_ANSWER_WAIT, WAITS, deliver,
 };
 use crate::daemon::launched::part::{KEPT, SESSIONS};
 use crate::daemon::launching::OfThisHome;
@@ -55,10 +57,10 @@ use crate::rules::fallback::CLOSED_WAIT;
 use crate::rules::ids::RuleEntropy;
 use crate::rules::making::{Definitions, NoProfiles};
 use crate::rules::table::{self, Table};
-use crate::sanitizer::HomeSanitizer;
 use crate::sanitizer::allowed::AllowKey;
 use crate::sanitizer::guards::HomeGuards;
-use crate::sanitizer::tests::{HANDLE, VALUE, guarding};
+use crate::sanitizer::tests::{HANDLE, Told, VALUE, guarding};
+use crate::sanitizer::{Closed, Guarded, HomeSanitizer, Mark};
 
 /// The bound of an ask in the tests: long enough for a cold thread of the asker on a loaded
 /// machine. No rule of the tests hangs.
@@ -822,6 +824,108 @@ fn a_point_where_the_harness_takes_no_refusal_is_due_as_an_open_one() {
     }
 }
 
+/// A shim that waits for less, since the start of its process took a part of its budget, says so, and is answered by
+/// that. An answer after it would stand in the log as given, and nobody read it.
+#[test]
+fn a_hook_that_says_how_long_it_waits_is_answered_by_what_it_says() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let ago = Duration::from_millis(60);
+    for (says, status) in [
+        (None, 200),
+        (Some("100"), 200),
+        (Some("60"), 503),
+        (Some("600000"), 200),
+        (Some("no number"), 200),
+    ] {
+        let home = Home::new("asked-says").expect("a home of the test");
+        let rules = first_and(&home, Unreachable::Closed, Does::Nothing);
+        let mut hub = hub(Arc::new(ClaudeCode::observing()), Some(rules));
+        hub.hub.launched_by(Launched::with("asked", tested));
+        let mut states = vec![(HARNESS_VERSION, tested)];
+        states.extend(says.map(|says| (WAITS, says)));
+        let call = of_claude_code("toolu_1", "just test");
+        let answer = hub.posted_ago_of("claude-code", &states, (1, ago, MOST), &call);
+        assert_eq!(answer.status, status, "{says:?}: {answer:?}");
+    }
+}
+
+/// Whatever the hook of a launch says of its wait, and however old its request is when its job runs, no value of the
+/// vault goes on that nobody judged: a prompt is held, a call is refused and a result is masked, or the daemon says
+/// that it is busy and the hook does it. The ages lie around the line of the wait and around the bound of an ask.
+#[test]
+fn no_value_goes_on_unjudged_whatever_the_hook_says_of_its_wait() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let [prompt, call, _, result] = with_a_value();
+    let (mut judged, mut busy) = (0, 0);
+    let waits = (0..=60).map(Some).chain([Some(250), Some(1_000), None]);
+    for says in waits {
+        let home = Home::new("asked-any-wait").expect("a home of the test");
+        let mut hub = guarded(&home);
+        let shim: u64 = says.unwrap_or(1_000);
+        let line = shim - shim / 3;
+        let ages = BTreeSet::from([0, 9, 10, 15, 19, 20, line.saturating_sub(1), line, shim]);
+        let told = says.map(|says| says.to_string());
+        let mut n = 0;
+        for ago in ages {
+            for (what, input) in [("prompt", &prompt), ("call", &call), ("result", &result)] {
+                n += 1;
+                let mut input = input.clone();
+                input["session_id"] = "asked".into();
+                input["prompt_id"] = format!("p{n}").into();
+                if input.get("tool_use_id").is_some() {
+                    input["tool_use_id"] = format!("toolu_{n}").into();
+                }
+                let mut states = vec![(HARNESS_VERSION, tested)];
+                states.extend(told.as_deref().map(|says| (WAITS, says)));
+                let of = (n, Duration::from_millis(ago), MOST);
+                let body = input.to_string();
+                let answer = hub.posted_ago_of("claude-code", &states, of, body.as_bytes());
+                let said = String::from_utf8_lossy(&answer.body).into_owned();
+                let is_judged = ["block", "deny", "updatedToolOutput"]
+                    .iter()
+                    .any(|word| said.contains(word));
+                let case = format!(
+                    "{what}, says {says:?}, {ago} ms old: {} {said}",
+                    answer.status
+                );
+                assert!(answer.status == 503 || is_judged, "{case}");
+                assert!(!said.contains(VALUE), "{case}");
+                if is_judged { judged += 1 } else { busy += 1 }
+            }
+        }
+    }
+    assert!(judged > 300 && busy > 300, "both happen: {judged}, {busy}");
+}
+
+/// An end of a turn that was refused before goes on where a rule closes it, whatever its hook says of its wait and
+/// however old its request is: it is judged, or the daemon says that it is busy and the hook lets it go.
+#[test]
+fn an_end_that_was_refused_before_is_not_refused_again_by_a_short_wait() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    for says in [None, Some("90"), Some("60"), Some("30"), Some("15")] {
+        for ago in [0, 9, 10, 15, 19, 20, 40, 60] {
+            let home = Home::new("asked-end-wait").expect("a home of the test");
+            let rules = first_and(&home, Unreachable::Closed, Does::Nothing);
+            let mut hub = hub(Arc::new(ClaudeCode::observing()), Some(rules));
+            hub.hub.launched_by(Launched::with("asked", tested));
+            let mut states = vec![(HARNESS_VERSION, tested)];
+            states.extend(says.map(|says| (WAITS, says)));
+            let end = r#"{"hook_event_name":"Stop","session_id":"asked","cwd":"/work/shop","prompt_id":"p1","stop_hook_active":true}"#;
+            let of = (1, Duration::from_millis(ago), MOST);
+            let answer = hub.posted_ago_of("claude-code", &states, of, end.as_bytes());
+            let said = String::from_utf8_lossy(&answer.body).into_owned();
+            let case = format!("says {says:?}, {ago} ms old: {} {said}", answer.status);
+            assert!(!said.contains("block"), "{case}");
+            assert!(
+                hub.decided()
+                    .iter()
+                    .all(|(_, done)| *done != Done::Unreached),
+                "{case}"
+            );
+        }
+    }
+}
+
 /// What a daemon whose list gives no answer says at a point that a rule closes, and what the shim
 /// says there with no daemon, by one table: a call is refused each time, and the end of a turn or
 /// of a sub-agent once. The end that comes after a refused one is let go, and the log and the daemon
@@ -892,13 +996,13 @@ fn the_daemon_and_the_shim_refuse_an_end_that_no_rule_answered_once() {
         assert!(matches!(delivered, Delivered::Spooled(_)), "{delivered:?}");
 
         // An input that comes too late for the list is left to its shim, and counted as what the
-        // shim does.
+        // shim does. It is as late as the longest wait of a shim.
         let rules = first_and(&home, Unreachable::Closed, Does::Nothing);
         let mut late = self::hub(Arc::new(ClaudeCode::observing()), Some(rules));
         late.hub.launched_by(Launched::with("asked", tested));
         let count = late.hub.count_in(home.folder());
         let states = [(HARNESS_VERSION, tested)];
-        let of = (3, WAITED_ANSWER_WAIT, MOST);
+        let of = (3, WAITED_ANSWER_WAIT.max(CLOSED_WAIT), MOST);
         let left = late.posted_ago_of("claude-code", &states, of, input.as_bytes());
         assert_eq!(left.status, 503, "{case}: {left:?}");
         late.hub.write_late().expect("a home").run();
@@ -2901,21 +3005,35 @@ impl Guards for Awaited {
         let _ = (self.goes.lock().unwrap_or_else(PoisonError::into_inner)).recv();
         self.guards.look(ask)
     }
+
+    fn unchecked(&self) -> Unchecked {
+        self.guards.unchecked()
+    }
+}
+
+/// The body of a hook of the launched session with `input`.
+fn of_the_launched(mut input: serde_json::Value) -> String {
+    input["session_id"] = "asked".into();
+    input["prompt_id"] = "p1".into();
+    input.to_string()
 }
 
 /// Hands the hook `input` of the launched session with the stamp of `n` to the hub, whose request came `ago`
 /// before now and of which the list was asked `asks` times before.
-fn handed(
+fn handed(hub: &mut Hubbed, of: (u8, AskedBefore, i64), input: serde_json::Value) -> Kept {
+    handed_as_read(hub, None, of, &of_the_launched(input))
+}
+
+/// The same of the hook with `body`, where its text was searched already, as `reading` says.
+fn handed_as_read(
     hub: &mut Hubbed,
+    reading: Option<&AsRead>,
     (n, asks, ago): (u8, AskedBefore, i64),
-    mut input: serde_json::Value,
+    body: &str,
 ) -> Kept {
-    input["session_id"] = "asked".into();
-    input["prompt_id"] = "p1".into();
     let (tested, _) = hive_claude::versions::TESTED[0];
     let (token, stamp) = (hub.token.clone(), stamp(n).text());
     let host = format!("127.0.0.1:{PORT}");
-    let body = input.to_string();
     let request = Request {
         method: "POST",
         path: "/hooks/claude-code",
@@ -2933,7 +3051,7 @@ fn handed(
         most: hub.hub.asks_within,
     };
     let ready = (Ready::default(), &UNASKED);
-    let served = (hub.hub).serve_laid(&request, since, None, (None, asks), ready);
+    let served = (hub.hub).serve_laid(&request, since, reading, (None, asks), ready);
     let Ok(Served::Waits(waiting)) = served else {
         panic!("a hook is a job of the hub");
     };
@@ -3006,17 +3124,25 @@ fn what_the_sanitizer_searches_is_asked_about_again_before_it_is_refused() {
         assert_eq!(answer.status, 200, "{answer:?}");
         serde_json::from_slice(&answer.body).unwrap_or(serde_json::Value::Null)
     };
+    let (diagnostics, said) = crate::daemon::diagnostics::Diagnostics::new();
+    hub.hub.diagnostics = diagnostics;
     let first = AskedBefore::default();
     let written = hub.texts().len();
     let kept = handed(&mut hub, (1, first, 0), call("ls", "toolu_1"));
     assert!(kept.again().is_some(), "it is asked again");
     assert_eq!(hub.texts().len(), written, "nothing is written");
 
-    // The shim of a closed call waits 250 ms, of which the last third is for the way back.
-    let kept = handed(&mut hub, (2, first.next(), 140), call("ls", "toolu_2"));
+    // The last third of the wait of the shim is for the way back, and what is left before it is too short here for
+    // another pause.
+    let line = CLOSED_WAIT - CLOSED_WAIT / 3;
+    let ago = i64::try_from(line.as_millis()).expect("a time") - 26;
+    let kept = handed(&mut hub, (2, first.next(), ago), call("ls", "toolu_2"));
     assert!(kept.again().is_none(), "no time is left for another ask");
     let told = read(&mut hub, kept);
     assert_eq!(told["hookSpecificOutput"]["permissionDecision"], "deny");
+    let said = said.taken();
+    let how_late = format!("(ms since its hook came: {ago}, asks of the list: 2)");
+    assert!(said.contains(&how_late), "{said}");
 
     // The shim of a prompt and of a result waits a second there.
     let [prompt, _, _, result] = with_a_value();
@@ -3097,6 +3223,180 @@ fn what_the_sanitizer_searches_is_asked_about_again_before_it_is_refused() {
         .map(|id| id.as_str().to_owned())
         .collect();
     assert_eq!(called, ["toolu_2", "toolu_1", "toolu_4"], "each once");
+}
+
+/// A call is asked about again, and the vault changed since its text was searched. The text is not searched again for
+/// the second ask, so nobody knows whether the new value stands in it: the call is refused, and the next one with the
+/// same words, whose text is searched by the new values, goes on.
+#[test]
+fn a_call_that_is_asked_about_again_after_the_vault_changed_is_refused() {
+    let home = Home::new("asked-again-changed").expect("a home");
+    let (sanitizer, vault, _) = guarding();
+    sanitizer.ready();
+    let (go, goes) = mpsc::channel();
+    let gone = Arc::new(AtomicBool::new(false));
+    let mut hub = guarded_asking(&home, sanitizer.clone(), |guards| {
+        Arc::new(Awaited {
+            guards,
+            goes: Mutex::new(goes),
+            gone: Arc::clone(&gone),
+            writer: std::thread::current().id(),
+        })
+    });
+    // It is dropped before the hub, whose thread waits for it, also where the test fails.
+    let go = go;
+    hub.hub.asks_within = Duration::from_millis(1);
+    // One reading serves every ask of a hook, as in `listen.rs`.
+    let read = |hub: &Hubbed, id: &str| {
+        let body = of_the_launched(serde_json::json!({
+            "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": id,
+            "tool_input": { "command": "ls" },
+        }));
+        let of = ("claude-code", body.as_bytes());
+        let reading = AsRead::posted(hub.hub.through(), of, &hub.hub.launches);
+        (body, reading)
+    };
+    let (first, (body, before)) = (AskedBefore::default(), read(&hub, "toolu_1"));
+    let kept = handed_as_read(&mut hub, Some(&before), (1, first, 0), &body);
+    assert!(kept.again().is_some(), "it is asked again");
+
+    vault.guards(&[(HANDLE, VALUE), ("vault:shop/api", "planted-second-value")]);
+    sanitizer.ready();
+    gone.store(true, Ordering::SeqCst);
+    drop(go);
+    hub.hub.asks_within = WITHIN;
+    let answered = |hub: &mut Hubbed, of: (u8, AskedBefore, i64), body: &str, reading: &AsRead| {
+        loop {
+            // The answer to an ask before may still be on its way back.
+            let kept = handed_as_read(hub, Some(reading), of, body);
+            if kept.again().is_none() {
+                let answer = hub.hub.answer_kept(kept);
+                assert_eq!(answer.status, 200, "{answer:?}");
+                return String::from_utf8(answer.body).expect("text");
+            }
+            std::thread::yield_now();
+        }
+    };
+    let told = answered(&mut hub, (1, first.next(), 0), &body, &before);
+    assert!(told.contains(r#""permissionDecision":"deny""#), "{told}");
+    let why = "what the sanitizer looks for changed while it was searched";
+    assert!(told.contains(why), "{told}");
+    let (body, anew) = read(&hub, "toolu_2");
+    let told = answered(&mut hub, (2, first, 0), &body, &anew);
+    assert!(!told.contains("deny"), "{told}");
+}
+
+/// Guards that are asked by an ask from before with the same text first, as the thread of the rules asks them where it
+/// comes back late.
+struct AfterALateOne(Arc<HomeGuards>);
+
+impl Guards for AfterALateOne {
+    fn look(&self, ask: &Ask) -> Look {
+        let mut late = ask.clone();
+        late.at = Timestamp::from_unix_millis(ask.at.unix_millis() - 1).expect("a time");
+        self.0.look(&late);
+        self.0.look(ask)
+    }
+
+    fn unchecked(&self) -> Unchecked {
+        self.0.unchecked()
+    }
+}
+
+/// What the job knows of a text is put down for its own ask. An ask from before that comes back late takes none of it,
+/// also where its text is the same: a clean call and a clean prompt go on.
+#[test]
+fn an_ask_from_before_that_comes_back_late_takes_nothing_from_the_next_one() {
+    let home = Home::new("asked-after-a-late-one").expect("a home");
+    let (sanitizer, ..) = guarding();
+    sanitizer.ready();
+    let mut hub = guarded_asking(&home, sanitizer, |guards| Arc::new(AfterALateOne(guards)));
+    hub.hub.asks_within = WITHIN;
+    let call = serde_json::json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_1",
+        "tool_input": { "command": "ls" },
+    });
+    let prompt = serde_json::json!({ "hook_event_name": "UserPromptSubmit", "prompt": "hello" });
+    for (n, input) in [(1, call), (2, prompt)] {
+        let kept = handed(&mut hub, (n, AskedBefore::default(), 0), input);
+        assert!(kept.again().is_none(), "the list answered");
+        let answer = hub.hub.answer_kept(kept);
+        let told = String::from_utf8_lossy(&answer.body);
+        assert_eq!(answer.status, 200, "{told}");
+        let is_stopped = told.contains("deny") || told.contains("block");
+        assert!(!is_stopped, "{told}");
+    }
+}
+
+/// A vault that counts how often its files are looked at.
+struct Looked {
+    vault: Arc<Told>,
+    looks: Arc<AtomicUsize>,
+}
+
+impl Guarded for Looked {
+    fn mark(&self) -> Mark {
+        self.looks.fetch_add(1, Ordering::SeqCst);
+        self.vault.mark()
+    }
+
+    fn matcher(&self) -> Result<Matcher, Closed> {
+        self.vault.matcher()
+    }
+
+    fn keeps_a_short_one(&self) -> Result<bool, Closed> {
+        self.vault.keeps_a_short_one()
+    }
+
+    fn allow_key(&self) -> std::io::Result<Option<AllowKey>> {
+        self.vault.allow_key()
+    }
+}
+
+/// The time of an ask is short, and a look at a busy disk may take all of it. So the job looks at the files of the
+/// vault only for an ask that a rule of the sanitizer is asked about.
+#[test]
+fn the_job_looks_at_the_vault_only_where_a_rule_of_the_sanitizer_is_asked() {
+    let vault = Arc::new(Told::default());
+    vault.guards(&[(HANDLE, VALUE)]);
+    let looks = Arc::new(AtomicUsize::new(0));
+    let looked = Looked {
+        vault,
+        looks: Arc::clone(&looks),
+    };
+    let home = Home::new("asked-without-a-look").expect("a home");
+    let clock = SimulatedClock::new(Timestamp::from_unix_millis(T0).expect("a time"));
+    let sanitizer = HomeSanitizer::over(Box::new(looked), Arc::new(clock));
+    sanitizer.ready();
+    let mut hub = guarded_asking(&home, sanitizer, |guards| guards);
+    hub.hub.asks_within = WITHIN;
+    let call = serde_json::json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_1",
+        "tool_input": { "command": "ls" },
+    });
+    let mut asks_the_person = call.clone();
+    asks_the_person["hook_event_name"] = "PermissionRequest".into();
+    let end = serde_json::json!({ "hook_event_name": "Stop", "stop_hook_active": false });
+    for (n, input, is_looked) in [
+        (1, call, true),
+        (2, asks_the_person, false),
+        (3, end, false),
+    ] {
+        let body = of_the_launched(input);
+        let of = ("claude-code", body.as_bytes());
+        let reading = AsRead::posted(hub.hub.through(), of, &hub.hub.launches);
+        let before = looks.load(Ordering::SeqCst);
+        let kept = handed_as_read(
+            &mut hub,
+            Some(&reading),
+            (n, AskedBefore::default(), 0),
+            &body,
+        );
+        // One look is that of the log, which searches each event by the values of the vault as it takes it.
+        let of_the_ask = looks.load(Ordering::SeqCst) - before - 1;
+        assert_eq!(of_the_ask, usize::from(is_looked), "{body}");
+        assert_eq!(hub.hub.answer_kept(kept).status, 200, "{body}");
+    }
 }
 
 /// A prompt that names no turn, or whose text stands under another name, which the live take was to keep back and which

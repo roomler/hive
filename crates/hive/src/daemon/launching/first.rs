@@ -15,9 +15,9 @@
 //!
 //! Everything else is refused, and each refusal says in plain words what is missing
 //! ([`NotLaunched`]). It is refused before the launch is recorded, so nothing is half done: what the
-//! control would refuse once it reads the settings of the profile and of the workspace is asked here by
-//! the same function ([`profile::check`]). The words name a project by its path in the tree, and no folder
-//! of the node.
+//! control would refuse once it reads the settings of the profile and of the workspace, and the managed ones
+//! that it can see, is asked here by the same function ([`profile::check`]). The words name a project by its
+//! path in the tree, and no folder of the node.
 //!
 //! **The default profile** is `.claude` in the home folder of the user, whatever `CLAUDE_CONFIG_DIR` says in
 //! the environment of the daemon: a daemon that was started in a shell has that shell's variables and one
@@ -29,8 +29,9 @@
 //! **What is asked of the disk.** The files of the registry are in memory, and each declared folder was
 //! resolved as they were read (`defined.rs`, Each folder is asked for once). A launch asks whether its
 //! folder is there now, whether the home holds the record of the profile, and what the few settings files
-//! say, on the thread that writes the log. A folder that leads to another machine is not among the
-//! declared ones that resolve, so none of this waits for a network.
+//! and, on Windows, one value in the registry of the user say, on the thread that writes the log. A folder
+//! that leads to another machine is not among the declared ones that resolve, so none of this waits for a
+//! network.
 //!
 //! The program of the harness and the places of the settings that an administrator manages are looked up
 //! once, as the part starts ([`seams`]), and only while the setting steer of the
@@ -45,7 +46,7 @@ use hive_claude::adapter::harness;
 use hive_claude::launch::args::Definition;
 use hive_claude::launch::control::{Definitions, Logins, account, settings};
 use hive_claude::launch::env::{DEFAULT_PROFILE, Login};
-use hive_claude::launch::{native, profile};
+use hive_claude::launch::{Refused, native, profile};
 use hive_core::account::AccountKind;
 use hive_core::actor::Actor;
 use hive_core::event::run;
@@ -60,6 +61,7 @@ use crate::daemon::defined::{OfFiles, folder_there, path_of};
 use crate::daemon::launched::commands::{
     LaunchSeams, NotLaunched, Placed, Placing, Profiles, Runs, ToPlace, Workspaces,
 };
+use crate::daemon::launched::spawn::{POLICY, policy_under};
 use crate::daemon::launching::texts::Texts;
 use crate::daemon::placing::launch;
 use crate::daemon::served::Deciding;
@@ -73,7 +75,12 @@ pub struct First {
     files: OfFiles,
     /// Where the harness reads the settings that the administrator of the machine manages.
     managed: Vec<PathBuf>,
+    /// What gives the policy of the harness that the keys of the user hold, as the start asks for it.
+    policy: Policy,
 }
+
+/// Gives the policy of the harness that the keys of the user hold, or none.
+type Policy = Box<dyn Fn() -> io::Result<Option<String>> + Send + Sync>;
 
 /// The seams of a launch over `files`, with the program of the harness that this node has and the settings
 /// that its administrator manages. `guard` is the sanitizer of the daemon, by which each text that is sent is
@@ -85,15 +92,26 @@ pub fn seams(files: OfFiles, guard: Option<HomeSanitizer>) -> LaunchSeams {
         placement: Some(Arc::new(ByTheRouter)),
         bodies: Some(Arc::new(Texts(guard.clone()))),
         sanitizer: guard,
-        ..seams_with(files, startable(found), Real.managed_settings())
+        ..seams_with(
+            files,
+            startable(found),
+            Real.managed_settings(),
+            POLICY.into(),
+        )
     }
 }
 
-/// The seams of [`seams`] with this program and these settings.
-fn seams_with(files: OfFiles, program: Option<PathBuf>, managed: Vec<PathBuf>) -> LaunchSeams {
+/// The seams of [`seams`] with this program, these settings and this key of the user for the policy.
+fn seams_with(
+    files: OfFiles,
+    program: Option<PathBuf>,
+    managed: Vec<PathBuf>,
+    policy: String,
+) -> LaunchSeams {
     let first = Arc::new(First {
         files,
         managed: managed.clone(),
+        policy: Box::new(move || policy_under(&policy)),
     });
     LaunchSeams {
         placement: None,
@@ -274,13 +292,15 @@ impl Profiles for First {
 }
 
 impl First {
-    /// Asks of the settings of the profile and of the workspace what the control asks before it starts the
-    /// session, so that a launch which it would refuse is not recorded.
+    /// Asks of the settings of the profile and of the workspace, and of the managed ones, what the control asks
+    /// before it starts the session, so that a launch which it would refuse is not recorded.
     fn may_start(&self, profile: &Path, workspace: &Path) -> io::Result<()> {
         let read = settings(profile, workspace).and_then(|mut settings| {
             settings.managed = (self.managed.iter())
                 .filter_map(|file| std::fs::read(file).ok())
                 .collect();
+            settings.policy =
+                (self.policy)().map_err(|error| Refused::PolicyUnread(error.to_string()))?;
             profile::check(&settings)
         });
         read.or_else(|refused| not(format!("The session cannot start there: {refused}.")))

@@ -207,6 +207,8 @@ struct Played {
     unread: bool,
     /// How many milliseconds ago the request of a hook came, as the job takes it.
     behind: i64,
+    /// How long its shim says that it waits, where it says so.
+    waits: Option<core::time::Duration>,
     /// What the frame of the next hook says, where it comes from the spool.
     note: Option<Note>,
     /// The session that posts, as the harness names it.
@@ -328,6 +330,7 @@ fn played_over(
         laid: None,
         unread: false,
         behind: 0,
+        waits: None,
         note: None,
         session: "s1",
         next: 0,
@@ -494,7 +497,7 @@ impl Played {
             most: WITHIN,
         };
         let framed = self.note.as_ref().map(stated_in);
-        hub.reads_ahead(harness, call, since, framed.as_ref())
+        hub.reads_ahead(harness, call, (since, self.waits), framed.as_ref())
     }
 
     /// Posts the next hook of the session, and gives what the harness reads.
@@ -2462,21 +2465,26 @@ fn the_job_of_a_call_takes_what_was_read_for_the_place_of_its_session() {
 }
 
 /// The time that the files are read in counts from the request of the hook, and not from when the hub came to
-/// it: what a hook waited for the hub before is gone from its second.
+/// it: what a hook waited for the hub before is gone from its second. A shim that says that it waits for less gets
+/// half of what is left of that, so that the rules have the other half.
 #[test]
 fn the_files_of_a_call_are_read_within_what_is_left_of_its_second() {
     let mut played = played(for_one("hub-ahead-left"), Some(Level::Enforce));
     let call = Call::of(played.input(reviewer("toolu_1")).to_string().as_bytes());
     let call = call.expect("the call of a worker");
-    let mut within = |behind: i64| {
-        played.behind = behind;
+    let ms = core::time::Duration::from_millis;
+    let mut within = |behind: i64, waits: Option<u64>| {
+        (played.behind, played.waits) = (behind, waits.map(ms));
         let ahead = played.ahead(HARNESS, call.clone());
         ahead.expect("the router is asked").within
     };
-    let at_once = within(0);
-    let half_of_what_went_by = core::time::Duration::from_millis(250);
-    assert_eq!(within(500), at_once - half_of_what_went_by, "{RULES}");
-    assert_eq!(within(1_000), core::time::Duration::ZERO, "{RULES}");
+    let at_once = within(0, None);
+    assert_eq!(within(500, None), at_once - ms(250), "{RULES}");
+    assert_eq!(within(1_000, None), ms(0), "{RULES}");
+    assert_eq!(within(0, Some(60_000)), at_once, "{RULES}");
+    assert_eq!(within(0, Some(300)), ms(100), "{RULES}");
+    assert_eq!(within(100, Some(300)), ms(50), "{RULES}");
+    assert_eq!(within(200, Some(300)), ms(0), "{RULES}");
 }
 
 /// The budget has room for one worker. A call that no rule was asked about in time starts none at enforce and
