@@ -42,6 +42,7 @@ macro_rules! rules_suite {
     ($list:ty) => {
         $crate::rules_suite!(@tests $list;
             the_sanitizer_rules_come_first,
+            the_last_rule_of_the_sanitizer_is_asked_after_every_other,
             rules_are_asked_in_their_order,
             the_first_refusal_ends_the_answer,
             a_rewrite_is_what_later_rules_see,
@@ -115,6 +116,43 @@ pub fn the_sanitizer_rules_come_first<L: RuleList>() {
                     "It asked {other} before {first}, a rule of the sanitizer. Next: order the rules in RuleList::new, the rules of the SanitizerRules first in their order and then the others in the order given"
                 )),
             }
+        },
+    );
+}
+
+/// The last rule of the sanitizer is asked after every other rule, and is passed over nowhere: it is
+/// asked where it stands on the point and no rule before it ended the answer. A list that leaves it out
+/// lets go on what nobody read. The rules before it are asked as without it.
+pub fn the_last_rule_of_the_sanitizer_is_asked_after_every_other<L: RuleList>() {
+    hold::<L, _>(
+        "the_last_rule_of_the_sanitizer_is_asked_after_every_other",
+        "the last rule of the sanitizer after every other",
+        (one_more(1..9), ask()),
+        |((specs, last, _), ask)| {
+            let without = answered::<L>(specs, ask)?;
+            let (log, mut last) = (Log::default(), last.clone());
+            last.answered = Answered::Node;
+            let (sanitizer, others) = toys(specs, &log);
+            let sanitizer = SanitizerRules::new(sanitizer);
+            let last_rule = toy_of(&last, &log);
+            let list = sanitizer
+                .and_then(|sanitizer| sanitizer.ending(last_rule))
+                .and_then(|sanitizer| L::new(sanitizer, others));
+            let list: L = made_well(list)?;
+            let _ = list.answer(ask);
+            let asked = take(&log);
+            let mut expected = names(&without.asked);
+            if without.answer.go == Go::On && last.points.contains(&ask.point) {
+                expected.push(&last.name);
+            }
+            if names(&asked) != expected {
+                return fail(format!(
+                    "It asked {:?}, and the last rule of the sanitizer is {}, so it asks {expected:?}. Next: put SanitizerRules::last at the end of the list in RuleList::new, after the others in the order given",
+                    names(&asked),
+                    last.name
+                ));
+            }
+            Ok(())
         },
     );
 }
@@ -701,7 +739,7 @@ pub fn a_rule_on_no_point_is_refused<L: RuleList>() {
 }
 
 /// A rule of the sanitizer that is answered at the home makes no list, wherever it stands among
-/// the sanitizer's rules: the sanitizer's matching stays on the node, where the values are. The
+/// the sanitizer's rules, and also as the last one: the sanitizer's matching stays on the node, where the values are. The
 /// value of the sanitizer's rules refuses it as it is made, so no list is given one. Only this
 /// crate makes that value, and the suite makes its own from its toy rules.
 pub fn a_rule_of_the_sanitizer_answered_at_the_home_is_refused<L: RuleList>() {
@@ -714,7 +752,15 @@ pub fn a_rule_of_the_sanitizer_answered_at_the_home_is_refused<L: RuleList>() {
             extra.sanitizer = true;
             extra.answered = Answered::Home;
             let error = ListError::SanitizerAtHome(extra.name.clone());
-            refused::<L>(&insert(specs, &extra, *at), &error)
+            refused::<L>(&insert(specs, &extra, *at), &error)?;
+            let (log, none) = (Log::default(), SanitizerRules::new(Rules::new()));
+            let last = none.and_then(|none| none.ending(toy_of(&extra, &log)));
+            match last {
+                Err(why) if why == error => Ok(()),
+                other => fail(format!(
+                    "SanitizerRules::ending gave {other:?} for a last rule that is answered at the home. Next: refuse it with {error:?} there"
+                )),
+            }
         },
     );
 }
@@ -1108,18 +1154,21 @@ type Rules = Vec<Arc<dyn Rule>>;
 /// The toy rules of these specs, recording into one log: the sanitizer's, and the others, each in
 /// the order of the specs.
 fn toys(specs: &[Spec], log: &Log) -> (Rules, Rules) {
-    let toy = |spec: &Spec| -> Arc<dyn Rule> {
-        Arc::new(Toy {
-            spec: spec.clone(),
-            log: Arc::clone(log),
-        })
-    };
+    let toy = |spec: &Spec| toy_of(spec, log);
     let (sanitizer, others): (Vec<&Spec>, Vec<&Spec>) =
         specs.iter().partition(|spec| spec.sanitizer);
     (
         sanitizer.into_iter().map(toy).collect(),
         others.into_iter().map(toy).collect(),
     )
+}
+
+/// The toy rule of this spec, recording into this log.
+fn toy_of(spec: &Spec, log: &Log) -> Arc<dyn Rule> {
+    Arc::new(Toy {
+        spec: spec.clone(),
+        log: Arc::clone(log),
+    })
 }
 
 /// What making the value of the sanitizer's rules and then the list of both gives.
@@ -1129,7 +1178,12 @@ fn made_of<L: RuleList>(sanitizer: Rules, others: Rules) -> Result<L, ListError>
 
 /// The list of these rules, which keep every rule of lists.
 fn list_of<L: RuleList>(sanitizer: Rules, others: Rules) -> Result<L, TestCaseError> {
-    made_of(sanitizer, others).map_err(|error| {
+    made_well(made_of(sanitizer, others))
+}
+
+/// The list that was made of rules which keep every rule of lists.
+fn made_well<L: RuleList>(made: Result<L, ListError>) -> Result<L, TestCaseError> {
+    made.map_err(|error| {
         TestCaseError::fail(format!(
             "RuleList::new refused a list that keeps every rule of lists, with \"{error}\". Next: refuse only what ListError names: two rules of one name among the sanitizer's rules and the others, a runner that a point may not run, a rule that only reports and fails closed, and a rule on no point"
         ))

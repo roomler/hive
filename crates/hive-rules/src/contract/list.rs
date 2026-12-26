@@ -73,10 +73,9 @@ impl SanitizerRules {
     /// The sanitizer's rules, which ask `guards` for the values and the patterns that they look for and
     /// for the files and the commands that no call may read or run.
     pub fn asking(guards: &Arc<dyn Guards>) -> Self {
-        let mut sanitizer = Self::new(rules(guards))
-            .unwrap_or_else(|error| unreachable!("each is answered on the node: {error:?}"));
-        sanitizer.last = Some(last(guards));
-        sanitizer
+        Self::new(rules(guards))
+            .and_then(|sanitizer| sanitizer.ending(last(guards)))
+            .unwrap_or_else(|error| unreachable!("each is answered on the node: {error:?}"))
     }
 
     /// The value of these rules of the sanitizer, in this order, or the error of the first that
@@ -93,6 +92,16 @@ impl SanitizerRules {
             last: None,
         };
         Ok(sanitizer)
+    }
+
+    /// The same value with `last` as the rule that a list asks after every other, or the error where that one is
+    /// answered at the home. It is for whom [`SanitizerRules::new`] is.
+    pub(crate) fn ending(mut self, last: Arc<dyn Rule>) -> Result<Self, ListError> {
+        if last.answered() == Answered::Home {
+            return Err(ListError::SanitizerAtHome(last.name().clone()));
+        }
+        self.last = Some(last);
+        Ok(self)
     }
 
     /// The rules that a list asks before every other, in their order.
@@ -120,7 +129,8 @@ impl fmt::Debug for SanitizerRules {
 ///
 /// A list is made from the sanitizer's rules and the other rules ([`RuleList::new`]), and refuses
 /// a list that breaks a rule of lists ([`ListError`]). Its order is the sanitizer's rules first, in
-/// their order, and then the others in the order given.
+/// their order, then the others in the order given, and at the end the last rule of the sanitizer,
+/// where it has one ([`SanitizerRules::last`]).
 ///
 /// To answer, it asks each rule that stands on the asked point, in its order, and no other rule.
 /// Each rule is given the ask as the rewrites before it left it. What the point can take is what
@@ -179,9 +189,9 @@ impl fmt::Debug for SanitizerRules {
 /// fails closed refuses.
 pub trait RuleList: Send + Sync + Sized {
     /// The list of the sanitizer's rules and of the other rules, or the rule of lists that they
-    /// break. It asks the rules of `sanitizer` first, in their order, and then `rules` in the
-    /// order given, and it holds every rule of lists over both: no two rules of the two share a
-    /// name. A rule among `rules` is never the sanitizer's, whatever it wraps.
+    /// break. It asks the rules of `sanitizer` first, in their order, then `rules` in the order
+    /// given, and the last one of `sanitizer` after all of them, and it holds every rule of lists over
+    /// all: no two of them share a name. A rule among `rules` is never the sanitizer's, whatever it wraps.
     fn new(sanitizer: SanitizerRules, rules: Vec<Arc<dyn Rule>>) -> Result<Self, ListError>;
 
     /// The answer to an ask.
