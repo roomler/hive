@@ -16,11 +16,11 @@ use hive_core::clock::{Clock, SeededEntropy, SimulatedClock};
 use hive_core::event::rule::{Asked, By, Done};
 use hive_core::event::secret::{Action as Did, Door};
 use hive_core::event::{Data, Event, EventId, ReadEvent};
-use hive_core::handle::PatternName;
+use hive_core::handle::{PatternName, SecretRef};
 use hive_core::id::{ExternalId, RANDOM_BYTES};
 use hive_core::name::RuleName;
 use hive_core::time::Timestamp;
-use hive_registry::kinds::sanitizer::{AllowedText, InForce, SanitizerDefinition};
+use hive_registry::kinds::sanitizer::{InForce, SanitizerDefinition};
 use hive_rules::contract::{
     Action, Answer as RuleAnswer, Answered, Ask, Can, Point, Rule, Runner, SanitizerRules, Subject,
     Unreachable, Verdict,
@@ -29,7 +29,8 @@ use hive_rules::guard::{self, GuardSettings, answers};
 use hive_rules::list::Ordered;
 use hive_rules::list::asker::ASK_MOST;
 use hive_rules::list::defined::{Act, Definition, When};
-use hive_rules::sanitizer::rules::{Guards, Look};
+use hive_rules::sanitizer::rules::{CALL, Guards, Look, PROMPT, RESULT};
+use hive_store::contract::Writer as _;
 use hive_testkit::fake::adapter::{NativeAdapter, kit_harness};
 use hive_testkit::fake::dialect::Moment;
 use hive_testkit::fake::native::{HARNESS, LINE, Line, Reply};
@@ -47,7 +48,7 @@ use crate::daemon::launching::OfThisHome;
 use crate::daemon::ruled::{AskedBefore, Launches, Since};
 use crate::daemon::spool::Note;
 use crate::daemon::stamp::{STAMP, Stamp};
-use crate::daemon::through::{AsRead, Doors};
+use crate::daemon::through::{AsRead, Doors, Says};
 use crate::enforce::NoSpawns;
 use crate::rules::daemon::Rules;
 use crate::rules::fallback::CLOSED_WAIT;
@@ -972,6 +973,66 @@ fn a_rule_closes_a_point_where_the_harness_takes_a_refusal() {
         let rules = first_and(&home, first, Does::Nothing);
         let is = crate::daemon::ruled::closes(rules.asker(), point, can);
         assert_eq!(is, closed, "{first:?} at {point:?} with {can:?}");
+    }
+}
+
+/// What does not read is held by the shim where a rule closes its point or the sanitizer searches it, in a release that
+/// Hive was tested with. One that names a member twice is read by nobody, so nothing holds it.
+#[test]
+fn what_does_not_read_is_held_where_its_shim_reads_it() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let call = r#"{"hook_event_name":"PreToolUse","session_id":"asked","tool_name":"Bash","tool_input":7}"#;
+    let prompt = r#"{"hook_event_name":"UserPromptSubmit","session_id":"asked","prompt":[7]}"#;
+    let twice =
+        r#"{"hook_event_name":"UserPromptSubmit","session_id":"asked","prompt":[7],"prompt":[7]}"#;
+    let end = r#"{"hook_event_name":"Stop","session_id":"asked"}"#;
+    // Of a result the shim writes the strings over and leaves the names of the members, so here it writes nothing.
+    let result = |output: &str| {
+        let head = r#""hook_event_name":"PostToolUse","session_id":"asked","tool_name":"Bash""#;
+        format!(r#"{{{head},"tool_response":{output}}}"#)
+    };
+    let (named, text) = (result(r#"{"name":1}"#), result(r#"{"name":"a text"}"#));
+    let home = Home::new("asked-held-unread").expect("a home of the test");
+    let closed = first_and(&home, Unreachable::Closed, Does::Nothing);
+    let home = Home::new("asked-held-unread-open").expect("a home of the test");
+    let open = first_and(&home, Unreachable::Open, Does::Nothing);
+    let home = Home::new("asked-held-unread-searched").expect("a home of the test");
+    let guards = Arc::new(HomeGuards::new(guarding().0));
+    let (searched, _) = Rules::start_guarded(
+        home.folder(),
+        Ok(Definitions::default()),
+        Arc::new(NoProfiles),
+        false,
+        Arc::new(NoSpawns),
+        Some(guards),
+    )
+    .expect("the asker of the test starts");
+    let searched = Arc::new(searched);
+    let adapter = ClaudeCode::observing();
+    for (what, rules, version, input, held) in [
+        ("closed", &closed, Some(tested), call, true),
+        ("closed elsewhere", &closed, Some(tested), prompt, false),
+        ("open", &open, Some(tested), call, false),
+        ("untested", &closed, Some("9.9.9"), call, false),
+        ("states none", &closed, None, call, false),
+        ("searched", &searched, Some(tested), prompt, true),
+        (
+            "searched, untested",
+            &searched,
+            Some("9.9.9"),
+            prompt,
+            false,
+        ),
+        ("searched, twice", &searched, Some(tested), twice, false),
+        ("searched, a text", &searched, Some(tested), &text, true),
+        ("searched, no text", &searched, Some(tested), &named, false),
+        ("searched nowhere", &searched, Some(tested), end, false),
+    ] {
+        let headers = version.map(|version| (HARNESS_VERSION, version));
+        let version = crate::daemon::ruled::stated_by_the_shim(headers.as_slice());
+        let body = input.as_bytes();
+        let is = crate::daemon::ruled::holds_alone(rules.asker(), &adapter, body, version.as_ref());
+        assert_eq!(is, held, "{what}");
     }
 }
 
@@ -2077,13 +2138,16 @@ fn a_launched_session_is_held_by_what_the_file_of_the_home_adds() {
     hub.hub.diagnostics = diagnostics;
     let name: PatternName = "shop".parse().expect("a name");
     let key = AllowKey::made(home.folder(), &SeededEntropy::new(7)).expect("a key");
-    let mut allows = file(None);
-    allows.adds.allowed = vec![AllowedText {
-        note: "a test".to_owned(),
-        print: key.print(&name, b"shop_plantedxword"),
-        pattern: name,
-        at: hub.hub.clock.now(),
-    }];
+    let (print, at) = (key.print(&name, b"shop_plantedxword"), hub.hub.clock.now());
+    let toml = format!(
+        "[[pattern]]\nname = \"shop\"\nmatch = \"shop_[a-z]{{12}}\"\n\n[[allow]]\npattern = \"shop\"\nprint = \"{print}\"\nat = \"{at}\"\nnote = \"a test\"\n"
+    );
+    std::fs::write(home.folder().join("sanitizer.toml"), toml).expect("a file");
+    let allows = crate::sanitizer::file_of(home.folder(), &hive_registry::file::Disk);
+    assert_eq!(
+        (allows.adds.allowed.len(), allows.adds.problems.len()),
+        (1, 0)
+    );
     hub.hub.define_sanitizer(allows.clone());
     let line = said.taken();
     let words = "hive daemon: what is allowed in `sanitizer.toml` passes `hive sanitize` alone.";
@@ -2493,6 +2557,283 @@ fn a_session_by_hand_is_searched_for_the_rules_while_no_session_lists() {
     );
 }
 
+/// What the events of the log behind the first `from` say of each secret: how far it came, and its handle.
+fn of_secrets(hub: &Hubbed, from: usize) -> Vec<(&'static str, String)> {
+    let events = hub.events().split_off(from);
+    let said = events.iter().filter_map(|event| {
+        let (came, secret) = match &event.data {
+            Data::SecretCaught(caught) => ("caught", &caught.secret),
+            Data::SecretExposed(exposed) => ("exposed", &exposed.secret),
+            Data::SecretPassed(passed) => ("passed", passed.secret.as_ref()?),
+            _ => return None,
+        };
+        let SecretRef::Handle { handle } = secret else {
+            panic!("each secret of these tests is a value of the vault")
+        };
+        Some((came, handle.as_str().to_owned()))
+    });
+    said.collect()
+}
+
+/// What is recorded of a secret in a launched session is what became of the text in which it stood. One that is too
+/// long to be searched in time goes on nowhere, so it is no secret that a model read, though the rule that kept it back
+/// names none. Each secret has its event, also beside another that the rule names. The words with which a call failed
+/// are written over by no rule, so the model read what stands in them.
+#[test]
+fn what_is_recorded_of_a_launched_session_is_what_became_of_the_text() {
+    const OTHER: &str = "planted-second-value";
+    const OF_THE_OTHER: &str = "vault:shop/other";
+    let home = Home::new("asked-became").expect("a home");
+    let (sanitizer, told, _) = guarding();
+    told.guards(&[(HANDLE, VALUE), (OF_THE_OTHER, OTHER)]);
+    sanitizer.ready();
+    let mut hub = guarded_asking(&home, sanitizer, |guards| guards);
+    let long = "a word ".repeat(1 << 18);
+    let prompt = |prompt: serde_json::Value| serde_json::json!({ "hook_event_name": "UserPromptSubmit", "prompt": prompt });
+    let result = |call: &str, response: serde_json::Value| {
+        serde_json::json!({
+            "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": call,
+            "tool_input": { "command": "make show" }, "tool_response": response,
+        })
+    };
+    let failed = serde_json::json!({
+        "hook_event_name": "PostToolUseFailure", "tool_name": "Bash", "tool_use_id": "toolu_f",
+        "tool_input": { "command": "make show" }, "error": format!("exit 1: {VALUE}"),
+    });
+    let (caught, other) = (("caught", HANDLE), ("caught", OF_THE_OTHER));
+    for (what, input, status, is) in [
+        (
+            "a prompt",
+            prompt(format!("use {VALUE}").into()),
+            200,
+            vec![caught],
+        ),
+        (
+            "a long prompt",
+            prompt(format!("{long}{VALUE}").into()),
+            200,
+            vec![caught],
+        ),
+        (
+            "a prompt that is no text",
+            prompt(serde_json::json!([VALUE])),
+            200,
+            vec![caught],
+        ),
+        (
+            "a long result",
+            result(
+                "toolu_1",
+                serde_json::json!({ "stdout": format!("{long}{VALUE}") }),
+            ),
+            200,
+            vec![caught],
+        ),
+        (
+            "a long string beside a short one",
+            result(
+                "toolu_2",
+                serde_json::json!({ "stderr": VALUE, "stdout": format!("{long}{OTHER}") }),
+            ),
+            200,
+            vec![caught, other],
+        ),
+        ("a call that failed", failed, 200, vec![("exposed", HANDLE)]),
+    ] {
+        let from = hub.texts().len();
+        let answer = answered(&mut hub, "asked", true, input);
+        assert_eq!(answer.status, status, "{what}");
+        let answer = String::from_utf8(answer.body).expect("a text");
+        assert!(!answer.contains(VALUE) && !answer.contains(OTHER), "{what}");
+        let mut said = of_secrets(&hub, from);
+        said.sort();
+        let is: Vec<(&str, String)> = is
+            .iter()
+            .map(|(came, handle)| (*came, (*handle).to_owned()))
+            .collect();
+        assert_eq!(said, is, "{what}");
+    }
+}
+
+/// A prompt that a rule of the person refuses or holds is not sent, so the secret in it is no value that a model read.
+/// A harness takes no refusal of a result, and none at all in a session of which nobody knows the version, so the model
+/// read those. The list of this test holds no rule of the sanitizer, which would refuse such a prompt first.
+#[test]
+fn what_a_rule_of_the_person_keeps_back_is_recorded_as_kept_back() {
+    let reason = || WHY.to_owned();
+    for act in [
+        Act::Deny { reason: reason() },
+        Act::Hold { reason: reason() },
+    ] {
+        let at = |name: &str, at: Point| definition(name, at, None, act.clone());
+        let holds = Definitions {
+            rules: vec![
+                at("no-prompt", Point::PromptSubmitted),
+                at("no-result", Point::ToolResultBack),
+            ],
+            ..Definitions::default()
+        };
+        let home = Home::new("asked-mine").expect("a home");
+        let (sanitizer, ..) = guarding();
+        sanitizer.ready();
+        let guards = Arc::new(HomeGuards::new(sanitizer.clone()));
+        let rules = ruled(&home, holds);
+        let mut hub = hub(Arc::new(ClaudeCode::observing()), Some(rules));
+        hub.hub.guarded_by(sanitizer, guards);
+        let (tested, _) = hive_claude::versions::TESTED[0];
+        hub.hub.launched_by(Launched::with("asked", tested));
+        let [prompt, .., result] = with_a_value();
+        for (session, is_launched, input, is) in [
+            ("asked", true, &prompt, "caught"),
+            ("asked", true, &result, "exposed"),
+            ("by-hand", false, &prompt, "passed"),
+            ("by-hand", false, &result, "exposed"),
+        ] {
+            let from = hub.texts().len();
+            let answer = answered(&mut hub, session, is_launched, input.clone());
+            let is_kept_back = said(&answer)["decision"] == "block";
+            assert_eq!(is_kept_back, is == "caught", "{session}: {answer:?}");
+            let is = [(is, HANDLE.to_owned())];
+            assert_eq!(of_secrets(&hub, from), is, "{session}: {act:?}");
+        }
+    }
+}
+
+/// The hub of [`guarded`] over a store that holds `texts`, the log of a daemon before it.
+fn guarded_over(home: &Home, texts: Vec<String>) -> Hubbed {
+    let (sanitizer, ..) = guarding();
+    sanitizer.ready();
+    let guards = Arc::new(HomeGuards::new(sanitizer.clone()));
+    let (rules, _) = Rules::start_guarded(
+        home.folder(),
+        Ok(Definitions::default()),
+        Arc::new(NoProfiles),
+        false,
+        Arc::new(NoSpawns),
+        Some(Arc::clone(&guards) as Arc<dyn Guards>),
+    )
+    .expect("the asker of the test starts");
+    let mut hub = hub_with(7, move |mut parts, _| {
+        parts.adapters = vec![Arc::new(ClaudeCode::observing())];
+        parts.store.append(texts).expect("the store takes the log");
+        super::Hub::new(parts)
+    });
+    hub.hub.ruled_by(Arc::new(rules), WITHIN);
+    hub.hub.guarded_by(sanitizer, guards);
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    hub.hub.launched_by(Launched::with("asked", tested));
+    hub
+}
+
+/// A daemon caught a value and ended before its answer came, so the hook comes again out of the spool, to another
+/// daemon or to the same. Where its shim held the text back, the event of the decision says it, and there is no second
+/// one. Where the text went on, the log says that too. Once more it says nothing new.
+#[test]
+fn a_hook_of_a_launch_that_comes_again_is_told_by_what_its_shim_did() {
+    let [prompt, call, _, result] = with_a_value();
+    let caught = ("caught", HANDLE.to_owned());
+    for (n, input, rule, went) in [
+        (1, prompt, PROMPT, Some("passed")),
+        (2, call, CALL, None),
+        (3, result, RESULT, Some("exposed")),
+    ] {
+        for (closed, went) in [(Some(rule.to_owned()), None), (None, went)] {
+            let note = Note {
+                closed,
+                stated: Some(hive_claude::versions::TESTED[0].0.to_owned()),
+                ..Note::default()
+            };
+            let mut input = input.clone();
+            input["session_id"] = "asked".into();
+            input["prompt_id"] = "p1".into();
+            let body = input.to_string().into_bytes();
+            for is_another in [true, false] {
+                let (home, next) = (
+                    Home::new("asked-before").expect("a home"),
+                    Home::new("asked-next").expect("a home"),
+                );
+                let mut hub = guarded(&home);
+                let kept = handed(&mut hub, (n, AskedBefore::default(), 0), input.clone());
+                assert_eq!(hub.hub.answer_kept(kept).status, 200);
+                assert_eq!(of_secrets(&hub, 0), std::slice::from_ref(&caught), "{rule}");
+                if is_another {
+                    hub = guarded_over(&next, hub.texts());
+                }
+                let from = hub.texts().len();
+                let is: Vec<(&str, String)> =
+                    went.iter().map(|went| (*went, HANDLE.to_owned())).collect();
+                for _ in 0..2 {
+                    hub.spooled_of("claude-code", n, &note, &body);
+                    assert_eq!(
+                        of_secrets(&hub, from),
+                        is,
+                        "{rule}: {note:?}, another {is_another}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// After a `/clear` no launch of this home has the session, so nobody asks a rule of the person that closes the prompt
+/// for want of an answer. Its shim refuses the prompt all the same and names the rule, so the log says that the value
+/// was kept back, once, and nobody is asked to rotate it, whether a daemon had the prompt before or not. Where the shim
+/// let the prompt go on, the log says that as well, and one item asks for it. Once more the hook says nothing new.
+#[test]
+fn a_prompt_after_a_clear_is_told_by_what_its_shim_did_whoever_closed_it() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let [mut prompt, ..] = with_a_value();
+    prompt["session_id"] = "after".into();
+    prompt["prompt_id"] = "p1".into();
+    let body = prompt.to_string().into_bytes();
+    let closes = Definition {
+        unreachable: Unreachable::Closed,
+        ..definition(
+            "no-prompt",
+            Point::PromptSubmitted,
+            None,
+            Act::Deny {
+                reason: WHY.to_owned(),
+            },
+        )
+    };
+    for (closed, was_with_a_daemon, is, items) in [
+        (Some("no-prompt"), true, &["caught"][..], 0),
+        (Some("no-prompt"), false, &["caught"], 0),
+        (None, true, &["caught", "passed"], 1),
+        (None, false, &["passed"], 1),
+    ] {
+        let home = Home::new("asked-cleared").expect("a home");
+        let (sanitizer, ..) = guarding();
+        sanitizer.ready();
+        let rules = Definitions {
+            rules: vec![closes.clone()],
+            ..Definitions::default()
+        };
+        let mut hub = guarded_by_rules(&home, sanitizer, rules, |guards| guards);
+        hub.hub.steers();
+        if was_with_a_daemon {
+            let more = [(HARNESS_VERSION, tested)];
+            let answer = hub.posted_ago_of("claude-code", &more, (1, Duration::ZERO, MOST), &body);
+            assert_eq!(answer.status, 503, "no launch has the session: {answer:?}");
+        }
+        let note = Note {
+            closed: closed.map(str::to_owned),
+            stated: Some(tested.to_owned()),
+            ..Note::default()
+        };
+        let is: Vec<(&str, String)> = is.iter().map(|is| (*is, HANDLE.to_owned())).collect();
+        for _ in 0..2 {
+            hub.spooled_of("claude-code", 1, &note, &body);
+            let events = hub.events();
+            let raised = |event: &&Event| matches!(event.data, Data::NeedsYouRaised(_));
+            let case = format!("{closed:?}, with a daemon before {was_with_a_daemon}");
+            assert_eq!(of_secrets(&hub, 0), is, "{case}");
+            assert_eq!(events.iter().filter(raised).count(), items, "{case}");
+        }
+    }
+}
+
 /// A session that the person started is held nowhere. Its hook states no version.
 #[test]
 fn a_session_by_hand_is_held_at_none_of_the_doors() {
@@ -2705,6 +3046,22 @@ fn what_the_sanitizer_searches_is_asked_about_again_before_it_is_refused() {
         assert_eq!(hub.hub.answer_kept(kept).status, 503, "{input}");
         let after = hub.events().split_off(written);
         assert!(decisions(&after).is_empty(), "{after:?}");
+        // It says of the value that it went no further, and at which door.
+        let doors: Vec<&Door> = (after.iter())
+            .filter_map(|event| match &event.data {
+                Data::SecretCaught(caught) => Some(&caught.door),
+                _ => None,
+            })
+            .collect();
+        let is_there = match doors.as_slice() {
+            [Door::TypedPrompt {}] => did == Did::Held,
+            [Door::HarnessResult { .. }] => did == Did::Replaced,
+            _ => false,
+        };
+        assert!(is_there, "{did:?}: {doors:?}");
+        let went =
+            |event: &Event| matches!(event.data, Data::SecretPassed(_) | Data::SecretExposed(_));
+        assert!(!after.iter().any(went), "{after:?}");
         assert!(!hub.texts().concat().contains(VALUE));
     }
     // One in which nothing was found goes on.
@@ -2740,4 +3097,143 @@ fn what_the_sanitizer_searches_is_asked_about_again_before_it_is_refused() {
         .map(|id| id.as_str().to_owned())
         .collect();
     assert_eq!(called, ["toolu_2", "toolu_1", "toolu_4"], "each once");
+}
+
+/// A prompt that names no turn, or whose text stands under another name, which the live take was to keep back and which
+/// its shim let go on: no event can tell it, so the log of the daemon says it, once.
+#[test]
+fn a_prompt_that_no_event_tells_and_that_went_on_after_all_is_said() {
+    let [prompt, ..] = with_a_value();
+    let mut renamed = prompt.clone();
+    renamed["user_prompt"] = renamed["prompt"].take();
+    for (what, prompt) in [("without a turn", prompt), ("renamed", renamed)] {
+        goes_on_after_all_and_is_said(what, prompt);
+    }
+}
+
+fn goes_on_after_all_and_is_said(what: &str, mut prompt: serde_json::Value) {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let home = Home::new("no-turn-after-all").expect("a home");
+    let (sanitizer, told, _) = guarding();
+    told.guards(&[(HANDLE, VALUE)]);
+    sanitizer.ready();
+    let mut hub = guarded_by_rules(&home, sanitizer, Definitions::default(), |guards| guards);
+    let (diagnostics, said) = crate::daemon::diagnostics::Diagnostics::new();
+    hub.hub.says = Says::new(
+        &diagnostics,
+        hub.hub.installation.node,
+        &hub.hub.clock,
+        &hub.hub.entropy,
+    );
+    prompt["session_id"] = "after".into();
+    let body = prompt.to_string().into_bytes();
+    let more = [(HARNESS_VERSION, tested)];
+    hub.posted_ago_of("claude-code", &more, (1, Duration::ZERO, MOST), &body);
+    let words = "of the secrets";
+    assert!(!said.taken().contains(words), "{what} was to be kept back");
+    let note = Note {
+        stated: Some(tested.to_owned()),
+        ..Note::default()
+    };
+    hub.spooled_of("claude-code", 1, &note, &body);
+    let lines = said.taken();
+    assert_eq!(lines.matches(words).count(), 1, "{what}: {lines}");
+}
+
+/// What the daemon does not read, and what is of a session that no launch has, as after a `/clear`, is judged by nobody.
+/// Its shim holds it in a release that Hive was tested with, and lets it go on in one that nobody tested: the log says
+/// which of the two it was, once.
+#[test]
+fn the_log_says_of_what_nobody_judged_whether_its_shim_held_it() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let untested = "9.9.9";
+    let blocks = serde_json::json!({
+        "hook_event_name": "UserPromptSubmit", "session_id": "asked", "prompt_id": "p1",
+        "prompt": [{ "type": "text", "text": VALUE }],
+    });
+    // A result of a tool that nobody names, of which no event tells: the daemon says it where it went on.
+    let result = serde_json::json!({
+        "hook_event_name": "PostToolUse", "session_id": "asked", "prompt_id": "p1",
+        "tool_use_id": "toolu_1", "tool_response": { "stdout": VALUE },
+    });
+    // One that names a member twice, which neither the daemon nor the hook program reads, and one that is no JSON.
+    let value = serde_json::to_string(VALUE).expect("a text");
+    let head = r#""hook_event_name":"UserPromptSubmit","session_id":"asked","prompt":"a""#;
+    let twice = format!(r#"{{{head},"prompt":{value}}}"#);
+    let broken = format!("{{{head},{value}");
+    // The words of a call that failed, twice. No rule is asked there, so the shim holds nothing.
+    let head = r#""hook_event_name":"PostToolUseFailure","session_id":"asked","tool_name":"Bash""#;
+    let failure = format!(r#"{{{head},"error":"a","error":{value}}}"#);
+    // A release that gave the text of the prompt another name.
+    let renamed = serde_json::json!({
+        "hook_event_name": "UserPromptSubmit", "session_id": "asked", "prompt_id": "p1", "user_prompt": VALUE,
+    });
+    let renamed = renamed.to_string();
+    let (blocks, result) = (blocks.to_string(), result.to_string());
+    for (what, input, version, is_known, is_held, status) in [
+        ("blocks", &blocks, tested, true, true, 200),
+        ("blocks", &blocks, untested, true, false, 400),
+        ("blocks", &blocks, tested, false, true, 503),
+        ("blocks", &blocks, untested, false, false, 503),
+        ("a result", &result, tested, true, true, 400),
+        ("a result", &result, untested, true, false, 400),
+        ("a result", &result, tested, false, true, 503),
+        ("a result", &result, untested, false, false, 503),
+        ("twice", &twice, tested, true, false, 400),
+        ("twice", &twice, untested, true, false, 400),
+        ("twice", &twice, tested, false, false, 400),
+        ("broken", &broken, tested, true, false, 400),
+        ("failure", &failure, tested, true, false, 200),
+        ("failure", &failure, untested, false, false, 200),
+        ("renamed", &renamed, tested, true, true, 200),
+        ("renamed", &renamed, untested, true, false, 400),
+        ("renamed", &renamed, untested, false, false, 503),
+    ] {
+        let case = format!("{what}, {version}, known: {is_known}");
+        let home = Home::new("unjudged").expect("a home");
+        let (sanitizer, told, _) = guarding();
+        told.guards(&[(HANDLE, VALUE)]);
+        sanitizer.ready();
+        let mut hub = guarded_by_rules(&home, sanitizer, Definitions::default(), |guards| guards);
+        let session = if is_known { "asked" } else { "another" };
+        hub.hub.launched_by(Launched::with(session, version));
+        let (diagnostics, said) = crate::daemon::diagnostics::Diagnostics::new();
+        let (node, clock) = (hub.hub.installation.node, Arc::clone(&hub.hub.clock));
+        hub.hub.says = Says::new(&diagnostics, node, &clock, &hub.hub.entropy);
+        let body = input.as_bytes();
+        let more = [(HARNESS_VERSION, version)];
+        let answer = hub.posted_ago_of("claude-code", &more, (1, Duration::ZERO, MOST), body);
+        assert_eq!(answer.status, status, "{case}: {answer:?}");
+        let of = |hub: &Hubbed| {
+            let (mut caught, mut went) = (0, 0);
+            for event in hub.events() {
+                match event.data {
+                    Data::SecretCaught(_) => caught += 1,
+                    Data::SecretPassed(_) | Data::SecretExposed(_) => went += 1,
+                    _ => {}
+                }
+            }
+            (caught, went)
+        };
+        let has_event = what == "blocks";
+        let is = (
+            usize::from(has_event && is_held),
+            usize::from(has_event && !is_held),
+        );
+        let lines = || said.taken().matches(": 1 of the secrets").count();
+        let is_said = usize::from(!has_event && !is_held);
+        assert_eq!((of(&hub), lines()), (is, is_said), "{case}");
+        // The shim keeps a hook of a session that no launch has, and says in its frame what it did.
+        if status == 503 {
+            let rule = if what == "a result" { RESULT } else { PROMPT };
+            let note = Note {
+                closed: is_held.then(|| rule.to_owned()),
+                stated: Some(version.to_owned()),
+                ..Note::default()
+            };
+            hub.spooled_of("claude-code", 1, &note, body);
+            assert_eq!(of(&hub), is, "{case}, by its frame");
+            assert_eq!(lines(), 0, "{case}, by its frame: it was said");
+        }
+    }
 }

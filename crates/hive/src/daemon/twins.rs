@@ -45,6 +45,10 @@
 //! not stand down. So are two between which the daemon started, since the record is in memory, two
 //! that lie further apart than the bound, and an input that comes again after the group in which it
 //! found its twin did not commit. An input kept twice is better than one lost.
+//!
+//! A prompt that is kept twice has two events for each secret in it (`crate::sanitizer::noticed`). Once this home knows
+//! its session no more, as after a `/clear`, the two can differ: the hook of the launch holds the prompt back, while that
+//! of setup says that it went on. The item that they raise is one.
 
 use std::collections::VecDeque;
 use std::hash::{BuildHasher as _, RandomState};

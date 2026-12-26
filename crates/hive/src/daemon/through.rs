@@ -52,7 +52,7 @@
 //! name, so what hangs on it is skipped and not taken for something else, and the daemon says what was
 //! left out, in the same words. The rules are asked about the input as it came all the same.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use hive_adapter::{HarnessVersion, Observed, Seen, Skipped};
@@ -60,20 +60,25 @@ use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::event::secret::{OpenDoor, Unchecked};
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
+use hive_core::handle::SecretRef;
 use hive_core::id::{NodeId, ProjectId, RunId};
 use hive_core::name::RunName;
 use hive_core::place::{Folder, System};
 use hive_rules::contract::Ask;
-use hive_rules::sanitizer::{self, Masked, MaskedEvent, Stay};
+use hive_rules::sanitizer::{self, Masked, MaskedEvent, Stay, Stood};
 use hive_store::contract::{Appended, Claim, Sanitizer, StoreError, Writer};
 use hive_store::ingest::door::{Door, Passed};
 use hive_store::ingest::places::{Disk, Resolution, Resolve};
 use hive_store::projections::tree::places::Place;
+use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use super::diagnostics::Diagnostics;
 use super::placing::came::Came;
 use super::ruled::{self, LaunchesNow};
+use super::stamp::Stamp;
 use crate::sanitizer::guards::{SeenBefore, subject_of};
+use crate::sanitizer::noticed::Found;
 use crate::sanitizer::{HomeSanitizer, Known, Reading, Searched, Values};
 
 #[cfg(test)]
@@ -116,7 +121,13 @@ pub(crate) struct Says {
     unchecked: Arc<Mutex<Unasked>>,
     /// The folders that hold a value, as they came through the door of any job.
     came: Arc<Came>,
+    /// The last hooks of which it was said that no event tells their secrets, so that one that comes again out of the
+    /// spool is said once.
+    untold: Arc<Mutex<VecDeque<Stamp>>>,
 }
+
+/// How many of these hooks are kept.
+const UNTOLD: usize = 64;
 
 /// A time in which texts pass that the values of now were not asked for.
 #[derive(Default)]
@@ -142,7 +153,23 @@ impl Says {
             entropy: Arc::clone(entropy),
             unchecked: Arc::default(),
             came: Arc::default(),
+            untold: Arc::default(),
         }
+    }
+
+    /// Whether the hook of `stamp` is new among those of which no event tells their secrets, which it is not again. One
+    /// without a stamp comes once.
+    fn is_new(&self, stamp: Option<Stamp>) -> bool {
+        let Some(stamp) = stamp else {
+            return true;
+        };
+        let mut untold = (self.untold.lock()).unwrap_or_else(PoisonError::into_inner);
+        let is_new = !untold.contains(&stamp);
+        if is_new {
+            untold.push_front(stamp);
+            untold.truncate(UNTOLD);
+        }
+        is_new
     }
 
     /// The folders that hold a value, as they came.
@@ -212,6 +239,66 @@ pub(crate) struct AsMasked {
     pub(crate) withheld: Option<Arc<str>>,
     /// Whether this text is the one that was searched, to its end and as a whole.
     whole: bool,
+    /// Where each secret stood in the input as it came.
+    stood: Vec<Stood>,
+}
+
+/// How many different secrets `stood` in `input`, that of a hook about a prompt, a call or a result, where that text does
+/// not read, or stands under no name that Hive knows, as in a release that renamed it: [`Found::of`] finds nothing in it
+/// then, which is no word that nothing stood there. A folder or a file whose name holds a value stands in every hook of its
+/// session, and the input of a call was told before the call ran, so what stands in these counts for nothing.
+fn unplaced(input: &[u8], stood: &[Stood]) -> usize {
+    #[derive(Deserialize)]
+    struct Hook<'a> {
+        hook_event_name: String,
+        #[serde(borrow)]
+        prompt: Option<&'a RawValue>,
+        #[serde(borrow)]
+        tool_input: Option<&'a RawValue>,
+        #[serde(borrow)]
+        tool_response: Option<&'a RawValue>,
+        #[serde(borrow)]
+        error: Option<&'a RawValue>,
+        #[serde(borrow)]
+        cwd: Option<&'a RawValue>,
+        #[serde(borrow)]
+        transcript_path: Option<&'a RawValue>,
+    }
+
+    let mut told = [None, None, None];
+    // Of one that does not read nobody knows what stood where.
+    if let Ok(hook) = serde_json::from_slice::<Hook<'_>>(input) {
+        let text = match hook.hook_event_name.as_str() {
+            "UserPromptSubmit" => hook.prompt,
+            "PreToolUse" => hook.tool_input,
+            "PostToolUse" => hook.tool_response,
+            "PostToolUseFailure" => hook.error,
+            _ => return 0,
+        };
+        if text.is_some() {
+            return 0;
+        }
+        told = [hook.cwd, hook.transcript_path, hook.tool_input].map(|member| {
+            // The member is a part of the text of the input.
+            let text = member?.get();
+            let start = text.as_ptr().addr() - input.as_ptr().addr();
+            Some(start..start + text.len())
+        });
+    }
+    let is_told = |stood: &Stood| {
+        let ranges = || told.iter().flatten();
+        (stood.at.as_ref()).is_some_and(|at| {
+            ranges().any(|member| member.start <= at.start && at.end <= member.end)
+        })
+    };
+    let secrets = stood.iter().filter(|stood| !is_told(stood));
+    let mut different: Vec<&SecretRef> = Vec::new();
+    for Stood { secret, .. } in secrets {
+        if !different.contains(&secret) {
+            different.push(secret);
+        }
+    }
+    different.len()
 }
 
 /// The most different words that a line about what was withheld holds.
@@ -259,6 +346,37 @@ impl JobDoor {
     pub(crate) fn beside(mut self, file: Option<Folder>) -> Self {
         self.file = file;
         self
+    }
+
+    /// Says in the log of the daemon that `count` secrets stood in the hook of `stamp`, of which no event can tell it, once
+    /// for a hook. Nothing is said of none.
+    pub(crate) fn untold(&self, count: usize, stamp: Option<Stamp>) {
+        self.says_untold(
+            count,
+            stamp,
+            "a prompt or a result that names no turn or no call",
+        );
+    }
+
+    /// The same of a hook that went on and in which nobody finds the text that it is about ([`AsRead::unplaced`]).
+    pub(crate) fn unread(&self, count: usize, stamp: Option<Stamp>) {
+        self.says_untold(
+            count,
+            stamp,
+            "a hook in which Hive cannot read the prompt, the call or the result",
+        );
+    }
+
+    /// The line of both, about the secrets that stood in `what`.
+    fn says_untold(&self, count: usize, stamp: Option<Stamp>, what: &str) {
+        if let (Some(said), 1..) = (&self.said, count)
+            && said.is_new(stamp)
+        {
+            said.person.say(format!(
+                "hive daemon: {count} of the secrets that the vault or a pattern knows stood in {what}, so no event \
+                 of the log says it. Look at the last lines of your sessions, and rotate what went to the model"
+            ));
+        }
     }
 
     /// Looks at what the sanitizer knows. It never waits for the vault.
@@ -565,6 +683,7 @@ fn masked(input: &[u8], values: &Values) -> Option<AsMasked> {
     let (mut found, mut whole) = (false, true);
     let mut text = Vec::new();
     let (mut count, mut words) = (0_usize, BTreeSet::new());
+    let mut stood = Vec::new();
     let one = is_one_value(input);
     for line in input.split_inclusive(|&byte| byte == b'\n' && !one) {
         let Some(masked) = sanitizer::input(line, values) else {
@@ -574,6 +693,11 @@ fn masked(input: &[u8], values: &Values) -> Option<AsMasked> {
         found = true;
         // An empty string in the place of words makes another text of it.
         whole &= masked.searched() && masked.withheld().is_empty();
+        let from = line.as_ptr().addr() - input.as_ptr().addr();
+        stood.extend(masked.stood().map(|Stood { at, secret }| Stood {
+            at: at.map(|at| from + at.start..from + at.end),
+            secret,
+        }));
         text.extend(masked.emptied());
         for withheld in masked.withheld() {
             count += 1;
@@ -594,6 +718,7 @@ fn masked(input: &[u8], values: &Values) -> Option<AsMasked> {
         text: text.into(),
         withheld,
         whole,
+        stood,
     })
 }
 
@@ -727,6 +852,10 @@ pub struct AsRead {
     /// The version with which this home launched the session of an input that was posted, where it did: the rules are
     /// asked about it then, and of no other.
     launched: Option<HarnessVersion>,
+    /// The secrets that were found in the text that it is about.
+    found: Option<Found>,
+    /// How many different secrets stood in it where nobody finds that text.
+    unplaced: usize,
 }
 
 impl AsRead {
@@ -734,12 +863,27 @@ impl AsRead {
     pub(crate) fn of(mut through: JobDoor, input: &[u8]) -> Self {
         let masked = through.input(input);
         through.whole = masked.as_ref().is_none_or(|masked| masked.whole);
+        let found = (masked.as_ref()).and_then(|masked| Found::of(input, &masked.stood));
+        let without = masked.as_ref().filter(|_| found.is_none());
+        let unplaced = without.map_or(0, |masked| unplaced(input, &masked.stood));
         Self {
             through,
             masked,
             seen: None,
             launched: None,
+            found,
+            unplaced,
         }
+    }
+
+    /// The secrets that were found in the text that the input is about, for the job that records them.
+    pub(crate) fn found(&self) -> Option<Found> {
+        self.found.clone()
+    }
+
+    /// How many different secrets stood in the input where nobody finds the text that it is about: no event tells them.
+    pub(crate) fn unplaced(&self) -> usize {
+        self.unplaced
     }
 
     /// The same for `input`, that of a hook of `harness` that is posted. Whether the rules are asked about it is

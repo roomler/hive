@@ -65,6 +65,29 @@ fn an_input_is_masked_line_by_line_and_a_clean_one_is_none() {
     assert_eq!(read(&JobDoor::of(None), &line(VALUE)), None);
 }
 
+/// What was found in a hook is told by the place at which it stood in the input that came, wherever the hook begins there
+/// and on however many lines it is written. The folder beside the text holds a value as well.
+#[test]
+fn a_secret_is_found_in_the_text_of_a_hook_however_it_is_laid_out() {
+    let hook = |prompt: &str| {
+        let input =
+            json!({ "hook_event_name": "UserPromptSubmit", "cwd": VALUE, "prompt": prompt });
+        let laid_out = serde_json::to_string_pretty(&input).expect("JSON");
+        [
+            input.to_string(),
+            format!("{}{input}\n", "\n".repeat(1_000)),
+            format!("{laid_out}\n"),
+        ]
+    };
+    for (prompt, is_found) in [(format!("use {VALUE}"), true), ("hello".to_owned(), false)] {
+        for input in hook(&prompt) {
+            let read = AsRead::of(through(), input.as_bytes());
+            assert!(read.masked.is_some(), "{input}");
+            assert_eq!(read.found().is_some(), is_found, "{input}");
+        }
+    }
+}
+
 /// A line that cannot be searched to its end is read without what was held of it, whether that holds a
 /// value or not, and the line beside it as it came. The person is told how much is missing, and why.
 #[test]
@@ -212,6 +235,88 @@ pub(crate) fn says(person: &Diagnostics) -> Says {
     let clock: Arc<dyn Clock> = Arc::new(SimulatedClock::new(at));
     let entropy: Arc<dyn Entropy> = Arc::new(SeededEntropy::new(7));
     Says::new(person, NodeId::new(at, [2; 10]), &clock, &entropy)
+}
+
+/// Of a hook in which nobody finds the text that it is about, each secret counts that no other hook told: a text that
+/// stands there twice, one that is no UTF-8, one under another name, and one in a member that is not there.
+#[test]
+fn the_secrets_of_a_text_that_nobody_finds_are_counted() {
+    let (sanitizer, told, _) = guarding();
+    told.guards(&[(HANDLE, VALUE), ("vault:shop/api", "planted-other-value")]);
+    sanitizer.ready();
+    let value = serde_json::to_string(VALUE).expect("a text");
+    let both = format!("[{value},{value},\"planted-other-value\"]");
+    let place =
+        r#""cwd":"/srv/planted-other-value","transcript_path":"/srv/planted-other-value/a""#;
+    let input = |point: &str, more: &str| {
+        format!(r#"{{"hook_event_name":"{point}",{place},"tool_name":"Bash",{more}}}"#)
+    };
+    let of = |member: &str| format!(r#""{member}":{both}"#);
+    let twice = |member: &str| format!(r#""{member}":1,"{member}":{both}"#);
+    for (point, member) in [
+        ("UserPromptSubmit", "prompt"),
+        ("PreToolUse", "tool_input"),
+        ("PostToolUse", "tool_response"),
+        ("PostToolUseFailure", "error"),
+    ] {
+        let mut invalid = input(point, &of(member)).into_bytes();
+        let at = invalid.len() - 3;
+        invalid[at] = 0xff;
+        for (what, input, found, unplaced) in [
+            ("read", input(point, &of(member)).into_bytes(), true, 0),
+            (
+                "clean",
+                input(point, &format!(r#""{member}":"a""#)).into_bytes(),
+                false,
+                0,
+            ),
+            ("twice", input(point, &twice(member)).into_bytes(), false, 2),
+            ("no UTF-8", invalid, false, 2),
+            (
+                "renamed",
+                input(point, &of("renamed")).into_bytes(),
+                false,
+                2,
+            ),
+            (
+                "missing",
+                input(point, r#""renamed":1"#).into_bytes(),
+                false,
+                0,
+            ),
+        ] {
+            let read = AsRead::of(JobDoor::of(Some(&sanitizer)), &input);
+            let is = (read.found().is_some(), read.unplaced());
+            assert_eq!(is, (found, unplaced), "{point}, {what}");
+        }
+    }
+    let count =
+        |input: &str| AsRead::of(JobDoor::of(Some(&sanitizer)), input.as_bytes()).unplaced();
+    // Where its own text reads, another member says nothing of what the model was given.
+    let beside = format!("\"prompt\":\"a\",{}", of("renamed"));
+    assert_eq!(count(&input("UserPromptSubmit", &beside)), 0);
+    // The input of a call was told by the hook before it.
+    let call = format!("{},\"renamed\":{value}", of("tool_input"));
+    assert_eq!(count(&input("PostToolUse", &call)), 1);
+    // What a hook of another kind holds came in another one, and one that names no kind is read by nobody.
+    assert_eq!(count(&input("PostToolBatch", &of("tool_calls"))), 0);
+    assert_eq!(count(&format!("{{{}}}", of("prompt"))), 2);
+}
+
+/// A hook is known by the whole of its stamp: the hook of another session in the same millisecond is said as well.
+#[test]
+fn a_hook_of_the_same_millisecond_is_another_one() {
+    let (diagnostics, queue) = Diagnostics::new();
+    let says = says(&diagnostics);
+    let door = JobDoor::of(None).saying(&says);
+    let stamp = |seed: &str| -> Stamp {
+        let text = format!("1893484800000.{}", seed.repeat(16));
+        Stamp::parse(&text).expect("a stamp")
+    };
+    for (seed, is_new) in [("0a", true), ("0b", true), ("0a", false), ("0b", false)] {
+        door.unread(1, Some(stamp(seed)));
+        assert_eq!(!queue.taken().is_empty(), is_new, "{seed}");
+    }
 }
 
 /// The person is told once that the sanitizer closed, also by the door of a hook, which takes the values

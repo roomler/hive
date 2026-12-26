@@ -123,6 +123,7 @@ use hive_core::event::permission::{ReportOn, Reported};
 use hive_core::event::{
     Data, Event, EventError, EventFields, EventId, KindName, ReportKey, Source,
 };
+use hive_core::handle::SecretRef;
 use hive_core::id::{ExternalId, NodeId, ProjectId, RunId};
 use hive_core::name::RuleName;
 use hive_core::needs::{
@@ -134,11 +135,12 @@ use hive_orch::inbox::confirm::in_force::{InForce as Ruled, Sessions};
 use hive_orch::inbox::confirm::list::{Found, Git, List, ListedFolder, Project};
 use hive_orch::inbox::confirm::place::Where;
 use hive_orch::inbox::due::{Due, Take, cause, due};
+use hive_orch::inbox::exposed::{Exposure, Reached};
 use hive_orch::inbox::item::{Entry, State};
 use hive_orch::inbox::record::Inbox;
 use hive_orch::inbox::rules::Spelled;
 use hive_orch::inbox::source::{
-    Id, PERMISSION_OPTIONS, QUESTION_OPTIONS, Question, Raise, permissions,
+    Id, PERMISSION_OPTIONS, QUESTION_OPTIONS, Question, Raise, SECRET_OPTIONS, permissions, secrets,
 };
 use hive_store::contract::{BlobError, Blobs, Passed, Sanitizer};
 use hive_store::ingest::places::Disk;
@@ -1015,7 +1017,8 @@ pub fn reports(
 
 /// The events `needs_you.raised` of what the inbox raises now: an item for each request for a
 /// permission that waits and has none, in the order of the requests, but for one that a rule
-/// refused by `settled`. The question of one that a rule holds says why, as `holds` has it. Each
+/// refused by `settled`, and one for each secret that reached a model in a session and has none
+/// ([`secrets`]). The question of a request that a rule holds says why, as `holds` has it. Each
 /// body is put in `blobs` where the sanitizer passed it.
 pub fn raises(
     inbox: &Inbox,
@@ -1024,7 +1027,7 @@ pub fn raises(
     blobs: &mut dyn Blobs,
     around: &Around<'_>,
 ) -> Result<Vec<Event>, Unwritten> {
-    permissions(inbox)
+    let mut events: Vec<Event> = permissions(inbox)
         .into_iter()
         .filter(|raise| match raise.kind {
             NeedsYouKind::Permission { request } => !settled.is_refused(request),
@@ -1038,7 +1041,73 @@ pub fn raises(
             };
             raised(raise, hold, blobs, around)
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    for (id, exposure) in secrets(inbox) {
+        events.push(rotates(id, exposure, blobs, around)?);
+    }
+    Ok(events)
+}
+
+/// The words of the item about a secret: which one it is and how it got where it was found, never the
+/// value.
+fn exposed(
+    Exposure {
+        secret, reached, ..
+    }: &Exposure,
+) -> String {
+    let what = match secret {
+        SecretRef::Handle { handle } => format!("The value of {}", handle.as_str()),
+        SecretRef::Pattern { pattern, .. } => format!("What looks like {}", pattern.as_str()),
+    };
+    let went = match reached {
+        Reached::Prompt => "went to the model in a prompt".to_owned(),
+        Reached::Result(tool) => format!("was read by the model in a result of the tool {tool}"),
+        Reached::Input => "stands in the input of a call, which the model wrote".to_owned(),
+        Reached::Stored => "stands in what Hive stored of a session".to_owned(),
+    };
+    format!("{what} {went}. Rotate it: whoever has read it can use it.")
+}
+
+/// The event that raises the item `id` about a secret, at the time of the clock.
+fn rotates(
+    id: NeedsYouId,
+    exposure: Exposure,
+    blobs: &mut dyn Blobs,
+    around: &Around<'_>,
+) -> Result<Event, Unwritten> {
+    let mut body = |text: &str| Words::of(around.sanitizer, text).body(blobs, around.entropy);
+    let question = body(&exposed(&exposure))?;
+    let mut options = Vec::with_capacity(SECRET_OPTIONS.len());
+    for (text, then) in SECRET_OPTIONS {
+        options.push(NeedsYouOption {
+            text: body(text)?,
+            then: body(then)?,
+        });
+    }
+    let Exposure {
+        secret,
+        run,
+        agent,
+        session,
+        turn,
+        ..
+    } = exposure;
+    let item = RaisedItem::new(RaisedItemFields {
+        id,
+        kind: NeedsYouKind::Secret { secret },
+        question,
+        options,
+        recommended: None,
+        deadline: None,
+    })
+    .map_err(Unwritten::Item)?;
+    event(
+        around,
+        around.clock.now(),
+        (run, agent, Some(session), turn),
+        None,
+        Data::NeedsYouRaised(item),
+    )
 }
 
 /// The event that raises one item, at the time of the clock.
