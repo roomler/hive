@@ -5,6 +5,7 @@ use serde_json::json;
 
 use super::*;
 use crate::actions::chat::tests::{self as talks, Whole};
+use crate::actions::tests::of_the_api;
 use crate::cockpit::Effect;
 use crate::extend::{Ask, Reply};
 use crate::page::Need;
@@ -109,7 +110,7 @@ fn call(step: PanelStep) -> (Ask, Value) {
         panic!("nothing is sent");
     };
     let body = serde_json::from_slice(&ask.body).expect("JSON");
-    (ask, body)
+    (of_the_api(ask), body)
 }
 
 #[test]

@@ -40,6 +40,140 @@ fn press(view: &mut View, page: &Page, keys: &[Key]) -> Step {
     })
 }
 
+/// Holds a request against the document of the API: its path is one of a route with this method, it has no
+/// parameter that the route does not take, and none that the route needs is missing. The answers of a test come
+/// from a table, which gives them to a request that the daemon refuses too.
+///
+/// # Errors
+///
+/// What the document does not hold.
+pub(crate) fn held_by_the_api(method: &str, target: &str) -> Result<(), String> {
+    let document = hive_api::contract::document::document();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let is_param = |part: &str| part.starts_with('{');
+    let fits = |route: &str| {
+        let (route, path): (Vec<_>, Vec<_>) =
+            (route.split('/').collect(), path.split('/').collect());
+        route.len() == path.len()
+            && (route.iter().zip(&path))
+                .all(|(of, is)| of == is || (is_param(of) && !is.is_empty()))
+    };
+    let routes = document["paths"].as_object().expect("the paths");
+    // A path that is written out goes before one with a place for an id.
+    let route = (routes.iter())
+        .filter(|(route, _)| fits(route))
+        .min_by_key(|(route, _)| route.split('/').filter(|part| is_param(part)).count());
+    let (name, route) = route.ok_or_else(|| format!("no route has the path {path}"))?;
+    let operation = &route[method.to_lowercase()];
+    if operation.is_null() {
+        return Err(format!("{name} takes no {method}"));
+    }
+    let listed = [&route["parameters"], &operation["parameters"]];
+    let params: Vec<(&str, bool)> = (listed.iter())
+        .filter_map(|list| list.as_array())
+        .flatten()
+        .map(|param| match param["$ref"].as_str() {
+            Some(place) => document
+                .pointer(place.trim_start_matches('#'))
+                .expect("a parameter of the document"),
+            None => param,
+        })
+        .filter(|param| param["in"] == "query")
+        .map(|param| {
+            let name = param["name"].as_str().expect("a name");
+            (name, param["required"] == true)
+        })
+        .collect();
+    let given: Vec<&str> = (query.split('&'))
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| pair.split('=').next().unwrap_or(pair))
+        .collect();
+    if let Some(other) = given
+        .iter()
+        .find(|name| !params.iter().any(|(of, _)| of == *name))
+    {
+        return Err(format!("{name} does not take {other}"));
+    }
+    match params
+        .iter()
+        .find(|(of, needs)| *needs && !given.contains(of))
+    {
+        Some((of, _)) => Err(format!("{name} needs {of}")),
+        None => Ok(()),
+    }
+}
+
+/// The call, once the document of the API holds it.
+pub(crate) fn of_the_api(ask: Ask) -> Ask {
+    assert_eq!(
+        held_by_the_api(ask.method, &ask.target),
+        Ok(()),
+        "{}",
+        ask.target
+    );
+    ask
+}
+
+#[test]
+fn every_request_of_the_terminal_ui_is_one_that_the_api_takes() {
+    // The check itself: what the form asked once, a path and a method that are none, and one of each kind that is.
+    let refused = "/v1/projects does not take limit";
+    assert_eq!(
+        held_by_the_api("GET", "/v1/projects?limit=1000"),
+        Err(refused.to_owned())
+    );
+    assert!(
+        held_by_the_api("GET", "/v1/none").is_err()
+            && held_by_the_api("POST", "/v1/projects").is_err()
+    );
+    // What the cockpit loads, of all projects and of one.
+    let mut targets = Vec::new();
+    let one = ProjectSet([crate::page::sample::id_of(911)].into());
+    for narrowing in [ProjectSet::default(), one] {
+        let mut table = Table::new();
+        load::load(&mut table, &narrowing, &Stale::all(), None).expect("the sample loads");
+        assert!(table.asked.len() > 5);
+        targets.extend(table.asked);
+        let after = "a.1".parse().expect("a cursor");
+        targets.push(crate::live::target(&narrowing, Some(&after)));
+    }
+    // A conversation and its stream.
+    let (session, agent) = (session(1), agent(1, 1));
+    let before = "120.a".parse().expect("a cursor");
+    let whose = Whose {
+        session,
+        agent: Some(agent),
+    };
+    let params = crate::transcript::pages::params(whose, 100, Some(&before));
+    let params: Vec<(&str, &str)> = params
+        .iter()
+        .map(|(name, of)| (*name, of.as_str()))
+        .collect();
+    let path = crate::transcript::stream::path(session);
+    targets.push(load::target(&path, &params, &ProjectSet::default()));
+    targets.push(crate::transcript::stream::target(
+        session,
+        Some(agent),
+        Some(&before),
+    ));
+    targets.push(rules::panel::DECLARED.to_owned());
+    for target in targets {
+        assert_eq!(held_by_the_api("GET", &target), Ok(()), "{target}");
+    }
+    // What the keys of the page send.
+    let page = steered();
+    for action in [Action::Stop, Action::Pause] {
+        of_the_api(ask(action, &self::held(&page, 1)));
+    }
+    assert_eq!(held_by_the_api("POST", rules::panel::CONFIRM), Ok(()));
+    for command in ["answer", "defer"] {
+        assert_eq!(
+            held_by_the_api("POST", &format!("/v1/inbox/{}/{command}", session)),
+            Ok(())
+        );
+    }
+}
+
 #[test]
 fn the_cockpit_is_wired_to_steering() {
     // Through the extensions of the cockpit itself, not through a list of this test.

@@ -1,0 +1,892 @@
+//! The form for a new session: the body of its call, that a paste launches nothing, that what was written stays
+//! until a launch was taken, and what it says where it cannot launch.
+
+use hive_api::contract::query::ProjectSet;
+use serde_json::json;
+
+use super::*;
+use crate::actions::tests::{held_by_the_api, of_the_api};
+use crate::cockpit::{Cockpit, Effect, Input};
+use crate::draw::{Drawn, Screen as _, TextScreen};
+use crate::load::{Stale, load};
+use crate::page::sample::Table;
+use crate::view::tests::page;
+
+/// The form after its two reads, over the projects of the sample, with nothing written before.
+fn form() -> Start {
+    DRAFT.set(Draft::default());
+    SENT.take();
+    opened()
+}
+
+fn opened() -> Start {
+    let table = Table::new();
+    let body = |target: &str| {
+        let answer = table
+            .answers
+            .iter()
+            .find(|(asked, _)| asked.starts_with(target));
+        answer
+            .expect("the sample has the answer")
+            .1
+            .to_string()
+            .into_bytes()
+    };
+    let mut form = Start::new(None, &page(Vec::new(), Vec::new()));
+    assert_eq!(form.reads().as_deref(), Some(PROJECTS));
+    form.read(Ok(body("/v1/projects")));
+    assert_eq!(form.reads().as_deref(), Some(INSTALLATION));
+    form.read(Ok(body("/v1/installation")));
+    assert_eq!(form.reads(), None);
+    form
+}
+
+fn types(form: &mut Start, words: &str) {
+    for letter in words.chars() {
+        form.on_key(match letter {
+            '\n' => Key::Ctrl('j'),
+            ' ' => Key::Space,
+            letter => Key::Char(letter),
+        });
+    }
+}
+
+fn sent(step: PanelStep) -> Value {
+    let PanelStep::Send(ask) = step else {
+        panic!("nothing is sent");
+    };
+    assert_eq!((ask.method, ask.target.as_str()), ("POST", "/v1/sessions"));
+    serde_json::from_slice(&ask.body).expect("JSON")
+}
+
+fn shown(form: &Start) -> String {
+    form.lines(70).join("\n")
+}
+
+#[test]
+fn a_launch_names_the_project_and_the_brief_and_the_rest_only_where_it_was_given() {
+    let mut form = form();
+    for _ in 0..3 {
+        form.on_key(Key::Enter);
+    }
+    types(&mut form, "Mend it.\nThen test.");
+    assert!(matches!(form.on_key(Key::Enter), PanelStep::Settle));
+    assert!(shown(&form).contains("asks you in the inbox"));
+    let body = sent(form.on_key(Key::Enter));
+    assert_eq!(body["brief"], "Mend it.\nThen test.");
+    assert_eq!(body["project"], json!(form.draft.project));
+    assert_eq!((&body["run"], &body["role"]), (&Value::Null, &Value::Null));
+    assert!(body.get("workspace").is_none() && body.get("tier").is_none());
+}
+
+#[test]
+fn a_folder_goes_as_its_workspace_on_the_node_and_a_tier_by_its_name() {
+    let folder = "/work/shop";
+    assert!(is_whole(folder) && is_whole("D:\\work") && !is_whole("work") && !is_whole("D:work"));
+    let mut form = form();
+    form.on_key(Key::Tab);
+    types(&mut form, folder);
+    form.on_key(Key::Tab);
+    form.on_key(Key::Right);
+    form.on_key(Key::Tab);
+    types(&mut form, "Go");
+    form.on_key(Key::Enter);
+    let body = sent(form.on_key(Key::Enter));
+    let node = form.node.expect("the installation names its node");
+    let workspace = Folder::new(folder).expect("a folder").workspace(node);
+    assert_eq!(
+        (&body["workspace"], &body["tier"]),
+        (&json!(workspace), &json!("deep"))
+    );
+}
+
+#[test]
+fn each_tier_is_shown_by_the_name_that_goes_out() {
+    for (tier, name) in TIERS.iter().skip(1) {
+        assert_eq!(json!(tier), json!(name));
+    }
+    assert_eq!(TIERS[0].0, None);
+}
+
+#[test]
+fn letters_narrow_the_projects_and_the_arrows_go_through_them() {
+    let mut form = form();
+    let all = form.projects().len();
+    assert!(all > 1);
+    let first = form.draft.project;
+    form.on_key(Key::Right);
+    assert_ne!(form.draft.project, first);
+    form.on_key(Key::Left);
+    assert_eq!(form.draft.project, first);
+    let last = form.projects().last().expect("a project").0.clone();
+    types(&mut form, &last);
+    assert_eq!(form.project(), Some(last.as_str()));
+    assert!(form.projects().len() < all);
+}
+
+#[test]
+fn a_paste_launches_nothing_as_text_and_as_keys() {
+    let mut form = form();
+    form.part = Part::Brief;
+    assert!(form.on_paste("one\ntwo\n"));
+    assert_eq!(form.draft.brief.as_str(), "one\ntwo\n");
+    assert!(!form.asks);
+    // As keys, all at once, whether the cockpit hands them on or passes them over since the form asks.
+    for (paste, text) in [
+        ("a\n\nb\n\tc\n", "a\n\nb\n\tc\n"),
+        ("\n\tb", "x\n\tb"),
+        ("\tb\n", "x\tb\n"),
+    ] {
+        let mut form = self::form();
+        form.part = Part::Brief;
+        let begins = !paste.starts_with('a');
+        if begins {
+            types(&mut form, "x");
+        }
+        let mut asked = false;
+        for (at, letter) in (0..).zip(paste.chars()) {
+            let read = "2030-01-04T10:00:00.000Z"
+                .parse::<Timestamp>()
+                .expect("a time");
+            let after = hive_core::time::Duration::from_millis(5_000 + at).expect("a time");
+            form.read_at(read.checked_add(after).expect("a time"));
+            let key = match letter {
+                '\n' => Key::Enter,
+                '\t' => Key::Tab,
+                letter => Key::Char(letter),
+            };
+            if asked {
+                form.passed(key);
+            } else {
+                asked = matches!(form.on_key(key), PanelStep::Settle);
+            }
+        }
+        assert_eq!(form.draft.brief.as_str(), text, "{paste:?}");
+        assert!(!form.asks && form.part == Part::Brief);
+    }
+    // A person who corrects the brief too soon goes back to it, and an Enter too soon does nothing.
+    let mut form = self::form();
+    form.part = Part::Brief;
+    types(&mut form, "a");
+    assert!(matches!(form.on_key(Key::Enter), PanelStep::Settle));
+    assert!(form.passed(Key::Enter) && form.asks);
+    assert!(shown(&form).contains(question::says::TOO_SOON));
+    form.passed(Key::Char('b'));
+    assert_eq!(form.draft.brief.as_str(), "ab");
+    assert!(!form.asks);
+}
+
+#[test]
+fn what_was_written_stays_until_a_launch_was_taken() {
+    let mut form = form();
+    form.part = Part::Brief;
+    types(&mut form, "Go");
+    drop(form);
+    let mut form = opened();
+    assert!(shown(&form).contains("> Go"));
+    form.part = Part::Brief;
+    form.on_key(Key::Enter);
+    sent(form.on_key(Key::Enter));
+    assert!(shown(&form).contains(says::SENDING));
+    let why = "The setting steer is off\u{1b}[2J.";
+    let name = SENT.with_borrow(|sent| sent[0].what.clone());
+    let refused = Err(Undone::Refused(422, why.to_owned()));
+    assert_eq!(answered(&name, &refused), None);
+    assert!(form.refused(422, why));
+    let lines = shown(&form);
+    assert!(
+        lines.contains("Not launched. The setting steer is off\\u{1b}[2J."),
+        "{lines}"
+    );
+    assert!(lines.contains("> Go"), "{lines}");
+    assert_eq!(lines.matches("Not launched.").count(), 1);
+    assert!(opened().draft.brief.as_str() == "Go");
+}
+
+#[test]
+fn what_cannot_be_launched_says_why() {
+    let mut form = form();
+    form.part = Part::Brief;
+    assert!(matches!(form.on_key(Key::Enter), PanelStep::Stay));
+    assert!(shown(&form).contains(says::EMPTY));
+    form.on_paste(&"x".repeat(PROMPT_MOST));
+    form.on_key(Key::Enter);
+    assert!(shown(&form).contains("longer than 15 KiB"));
+    let mut form = self::form();
+    form.part = Part::Folder;
+    types(&mut form, "work");
+    form.part = Part::Brief;
+    types(&mut form, "Go");
+    form.on_key(Key::Enter);
+    assert!(shown(&form).contains("not a whole path"));
+    let mut form = Start::new(None, &page(Vec::new(), Vec::new()));
+    form.read(Err(Asked::Refused {
+        status: 503,
+        title: "busy".to_owned(),
+    }));
+    assert!(shown(&form).contains("The projects were not read"));
+    form.part = Part::Brief;
+    form.on_key(Key::Enter);
+    assert!(shown(&form).contains(says::NO_PROJECT));
+}
+
+#[test]
+fn no_line_is_wider_than_the_window_and_none_moves_the_terminal() {
+    let mut form = form();
+    for part in PARTS {
+        form.part = part;
+        form.on_paste("\u{1b}[2J\u{202e}\u{6f22} words that go on and on for longer than any line has room\nand on");
+    }
+    for asks in [false, true] {
+        form.asks = asks;
+        for width in [40, 70, 160] {
+            for line in form.lines(width) {
+                assert!(most_width_of(&line) <= width, "{width}: {line}");
+                assert!(
+                    !line
+                        .chars()
+                        .any(|letter| letter.is_control() || letter == '\u{202e}')
+                );
+            }
+        }
+    }
+}
+
+/// The cockpit over the sample with the form open and its two reads answered, and the time of its last key.
+fn open_in_the_cockpit() -> (Cockpit, Timestamp) {
+    DRAFT.set(Draft::default());
+    let mut table = Table::new();
+    let loaded = load(&mut table, &ProjectSet::default(), &Stale::all(), None).expect("it loads");
+    let (mut cockpit, _) = Cockpit::new(ProjectSet::default());
+    let mut now = loaded.at;
+    cockpit.on(Input::Loaded(Box::new(Ok(loaded))), now);
+    let mut effects = after(&mut cockpit, &mut now, 1_000, Key::Char('n'));
+    let mut read = Vec::new();
+    while let Some((number, target)) = effects.iter().find_map(|effect| match effect {
+        Effect::Read(number, target) => Some((*number, target.clone())),
+        _ => None,
+    }) {
+        assert_eq!(held_by_the_api("GET", &target), Ok(()));
+        let body = table.answers[&target].to_string().into_bytes();
+        effects = cockpit.on(Input::Read(number, Ok(body)), now);
+        read.push(target);
+    }
+    assert_eq!(read, ["/v1/projects", "/v1/installation"]);
+    (cockpit, now)
+}
+
+/// A key this long after the last, before the next frame.
+fn after(cockpit: &mut Cockpit, now: &mut Timestamp, ms: u64, key: Key) -> Vec<Effect> {
+    let gap = hive_core::time::Duration::from_millis(ms).expect("a duration");
+    *now = now.checked_add(gap).expect("a time");
+    let effects = cockpit.on(Input::Key(key, *now), *now);
+    let drawn = Drawn {
+        page: true,
+        open: true,
+        completes: false,
+    };
+    cockpit.drawn(*now, drawn);
+    effects
+}
+
+fn screen(cockpit: &Cockpit) -> String {
+    let mut screen = TextScreen::new(80, 30);
+    let _ = screen.draw(&cockpit.shown(crate::EXTENSIONS));
+    screen.last().to_owned()
+}
+
+#[test]
+fn a_person_launches_a_session_from_the_page_and_no_paste_does() {
+    let (mut cockpit, mut now) = open_in_the_cockpit();
+    let is_call = |effect: &Effect| matches!(effect, Effect::Ask(_));
+    for _ in 0..3 {
+        after(&mut cockpit, &mut now, 1_000, Key::Enter);
+    }
+    // As the console of Windows gives a paste: its first key comes after a rest, the others at once.
+    for (at, letter) in "Mend it.\n\n\tThen test.\n\n".chars().enumerate() {
+        let key = match letter {
+            '\n' => Key::Enter,
+            '\t' => Key::Tab,
+            ' ' => Key::Space,
+            letter => Key::Char(letter),
+        };
+        let gap = if at == 0 { 1_000 } else { 1 };
+        let effects = after(&mut cockpit, &mut now, gap, key);
+        assert!(!effects.iter().any(is_call), "{at}");
+    }
+    let shown = screen(&cockpit);
+    assert!(
+        shown.contains("Mend it.") && shown.contains("enter is done"),
+        "{shown}"
+    );
+    let effects = after(&mut cockpit, &mut now, 1_000, Key::Enter);
+    assert!(!effects.iter().any(is_call));
+    assert!(
+        screen(&cockpit).contains("enter launches it"),
+        "{}",
+        screen(&cockpit)
+    );
+    let effects = after(&mut cockpit, &mut now, HELD_MS, Key::Enter);
+    let ask = effects.into_iter().find_map(|effect| match effect {
+        Effect::Ask(ask) => Some(ask),
+        _ => None,
+    });
+    let ask = ask.expect("the launch goes out");
+    let body: Value = serde_json::from_slice(&ask.body).expect("JSON");
+    assert_eq!(body["brief"], "Mend it.\n\n\tThen test.\n\n");
+    // What the daemon recorded is said over the page.
+    let what = ask.what;
+    cockpit.on(
+        Input::Answered {
+            what,
+            answer: Ok(()),
+        },
+        now,
+    );
+    let shown = screen(&cockpit);
+    assert!(shown.contains("The launch is recorded"), "{shown}");
+}
+
+#[test]
+fn the_project_is_that_of_the_marked_row_until_something_is_written_for_another() {
+    let block = crate::view::tests::block(1, true, Vec::new());
+    assert_ne!(
+        block.row.project, "media",
+        "it is not the first of the list"
+    );
+    let page = page(Vec::new(), vec![block.clone()]);
+    let marked = Selected::Run(block.run);
+    let open = || {
+        let table = Table::new();
+        let mut form = Start::new(Some(&marked), &page);
+        for target in ["/v1/projects", "/v1/installation"] {
+            form.reads();
+            form.read(Ok(table.answers[target].to_string().into_bytes()));
+        }
+        form
+    };
+    DRAFT.set(Draft::default());
+    let mut form = open();
+    assert_eq!(form.project(), Some(block.row.project.as_str()));
+    form.on_key(Key::Right);
+    let other = form.project().expect("a project").to_owned();
+    assert_ne!(other, block.row.project);
+    // Nothing was written for the other one.
+    let mut form = open();
+    assert_eq!(form.project(), Some(block.row.project.as_str()));
+    form.on_key(Key::Right);
+    form.part = Part::Brief;
+    types(&mut form, "Go");
+    assert_eq!(open().project(), Some(other.as_str()));
+}
+
+/// The cockpit with "Go now" written in the brief, by a person at their pace.
+fn written() -> (Cockpit, Timestamp) {
+    SENT.take();
+    let (mut cockpit, mut now) = open_in_the_cockpit();
+    for _ in 0..3 {
+        after(&mut cockpit, &mut now, 1_000, Key::Enter);
+    }
+    for (at, letter) in "Go now".chars().enumerate() {
+        let key = if letter == ' ' {
+            Key::Space
+        } else {
+            Key::Char(letter)
+        };
+        let gap = if at == 0 { 1_000 } else { 150 };
+        after(&mut cockpit, &mut now, gap, key);
+    }
+    (cockpit, now)
+}
+
+/// The call among the effects.
+fn call(effects: Vec<Effect>) -> Option<Ask> {
+    effects.into_iter().find_map(|effect| match effect {
+        Effect::Ask(ask) => Some(of_the_api(ask)),
+        _ => None,
+    })
+}
+
+/// Enter in the brief, and Enter at the question.
+fn launches(cockpit: &mut Cockpit, now: &mut Timestamp) -> Option<Ask> {
+    assert_eq!(call(after(cockpit, now, 2_000, Key::Enter)), None);
+    call(after(cockpit, now, 2_000, Key::Enter))
+}
+
+fn ends(cockpit: &mut Cockpit, now: Timestamp, what: &str, answer: Result<(), Undone>) {
+    let what = what.to_owned();
+    cockpit.on(Input::Answered { what, answer }, now);
+}
+
+/// Opens the form once more, goes to its brief, and gives the screen.
+fn reopens(cockpit: &mut Cockpit, now: &mut Timestamp) -> String {
+    let table = Table::new();
+    let mut effects = after(cockpit, now, 2_000, Key::Char('n'));
+    while let Some((number, target)) = effects.iter().find_map(|effect| match effect {
+        Effect::Read(number, target) => Some((*number, target.clone())),
+        _ => None,
+    }) {
+        assert_eq!(held_by_the_api("GET", &target), Ok(()));
+        let body = table.answers[&target].to_string().into_bytes();
+        effects = cockpit.on(Input::Read(number, Ok(body)), *now);
+    }
+    for _ in 0..3 {
+        after(cockpit, now, 2_000, Key::Enter);
+    }
+    screen(cockpit)
+}
+
+/// The screen with each run of blanks as one, so that a sentence is found over the ends of its rows.
+fn flat(screen: &str) -> String {
+    let words = screen.split(|letter: char| letter.is_whitespace() || letter == '|');
+    let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+    words.join(" ")
+}
+
+#[test]
+fn the_brief_stays_through_every_end_that_is_no_success() {
+    let why = || "it is so".to_owned();
+    for (answer, says) in [
+        (Err(Undone::NotSent(why())), "Not sent: it is so."),
+        (Err(Undone::NotKnown(why())), says::MAY_STAND),
+        (Err(Undone::Refused(422, why())), "Not launched. it is so"),
+        (Err(Undone::Conflict(why())), "Not launched. it is so"),
+        (Ok(()), says::LAUNCHED),
+    ] {
+        let (mut cockpit, mut now) = written();
+        let ask = launches(&mut cockpit, &mut now).expect("it goes out");
+        let is_ok = answer.is_ok();
+        ends(&mut cockpit, now, &ask.what, answer);
+        let shown = flat(&screen(&cockpit));
+        assert!(shown.contains(says), "{says}: {shown}");
+        // The next key is the one that closes the form, where it still stands.
+        after(&mut cockpit, &mut now, 2_000, Key::Esc);
+        let shown = reopens(&mut cockpit, &mut now);
+        assert_eq!(shown.contains("Go now"), !is_ok, "{says}: {shown}");
+    }
+}
+
+#[test]
+fn a_launch_under_way_is_not_sent_again_from_a_form_that_is_opened_again() {
+    let (mut cockpit, mut now) = written();
+    let ask = launches(&mut cockpit, &mut now).expect("it goes out");
+    after(&mut cockpit, &mut now, 1_000, Key::Esc);
+    let shown = reopens(&mut cockpit, &mut now);
+    assert!(flat(&shown).contains(says::UNDER_WAY), "{shown}");
+    assert_eq!(launches(&mut cockpit, &mut now), None);
+    // Another brief is another launch, under a name of its own, and the end of the first is not taken for its end.
+    after(&mut cockpit, &mut now, 2_000, Key::Char('!'));
+    let other = launches(&mut cockpit, &mut now).expect("it goes out");
+    assert_ne!(other.what, ask.what);
+    ends(&mut cockpit, now, &ask.what, Ok(()));
+    after(&mut cockpit, &mut now, 2_000, Key::Esc);
+    let shown = reopens(&mut cockpit, &mut now);
+    assert!(shown.contains("Go now!"), "{shown}");
+    assert!(flat(&shown).contains(says::UNDER_WAY), "{shown}");
+    // The end of the second is heard under its own name.
+    ends(&mut cockpit, now, &other.what, Ok(()));
+    assert!(flat(&screen(&cockpit)).contains(says::RECORDED));
+}
+
+#[test]
+fn a_launch_that_is_recorded_behind_a_form_that_was_opened_again_is_said_there_and_not_sent_again()
+{
+    let (mut cockpit, mut now) = written();
+    let ask = launches(&mut cockpit, &mut now).expect("it goes out");
+    after(&mut cockpit, &mut now, 1_000, Key::Esc);
+    reopens(&mut cockpit, &mut now);
+    ends(&mut cockpit, now, &ask.what, Ok(()));
+    let shown = flat(&screen(&cockpit));
+    assert!(shown.contains(says::RECORDED), "{shown}");
+    assert_eq!(launches(&mut cockpit, &mut now), None);
+    after(&mut cockpit, &mut now, 2_000, Key::Esc);
+    let shown = reopens(&mut cockpit, &mut now);
+    assert!(!shown.contains("Go now"), "{shown}");
+}
+
+#[test]
+fn a_launch_that_may_stand_goes_out_again_only_after_the_form_said_so() {
+    let (mut cockpit, mut now) = written();
+    let ask = launches(&mut cockpit, &mut now).expect("it goes out");
+    let answer = Err(Undone::NotKnown("nothing came".to_owned()));
+    ends(&mut cockpit, now, &ask.what, answer);
+    let shown = reopens(&mut cockpit, &mut now);
+    assert!(flat(&shown).contains(says::MAY_STAND), "{shown}");
+    assert_eq!(call(after(&mut cockpit, &mut now, 2_000, Key::Enter)), None);
+    let shown = screen(&cockpit);
+    assert!(flat(&shown).contains(says::MAY_STAND), "{shown}");
+    assert!(shown.contains("enter launches it"), "{shown}");
+    let again = call(after(&mut cockpit, &mut now, 2_000, Key::Enter));
+    let again = again.expect("the person read it and launches");
+    ends(&mut cockpit, now, &again.what, Ok(()));
+    // Nothing is said of the first try once the second is recorded.
+    SENT.with_borrow(|sent| assert!(sent.iter().all(|sent| sent.end == End::Recorded)));
+}
+
+#[test]
+fn every_sentence_stands_whole_in_a_window_of_twenty_rows() {
+    let mut form = form();
+    form.part = Part::Brief;
+    form.on_paste(&"row\n".repeat(20));
+    let lines = |form: &Start| form.lines(70).len();
+    // The head, the key line and the frame take the other four, and it takes no key while a line is left out.
+    let most = 16;
+    assert!(matches!(form.on_key(Key::Enter), PanelStep::Settle) && lines(&form) <= most);
+    form.passed(Key::Enter);
+    assert!(lines(&form) <= most, "{}", shown(&form));
+    let name = sent_name(&mut form);
+    for end in [
+        End::UnderWay,
+        End::Recorded,
+        End::NotTaken(says::not_launched(&"why ".repeat(40))),
+        End::NotKnown,
+    ] {
+        SENT.with_borrow_mut(|sent| sent[0].end = end.clone());
+        assert!(lines(&form) <= most, "{name} {end:?}: {}", shown(&form));
+    }
+    form.on_key(Key::Enter);
+    form.passed(Key::Enter);
+    let shown = shown(&form);
+    assert!(form.asks && lines(&form) <= most, "{shown}");
+    assert!(shown.contains(question::says::TOO_SOON), "{shown}");
+}
+
+/// Launches from the question, leaves the form as one that was opened again, and gives the name of the call.
+fn sent_name(form: &mut Start) -> String {
+    let PanelStep::Send(ask) = form.on_key(Key::Enter) else {
+        panic!("nothing is sent");
+    };
+    form.sending = false;
+    ask.what
+}
+
+#[test]
+fn the_warning_of_a_lost_answer_stays_for_every_brief_of_that_project_until_one_is_recorded() {
+    let (mut cockpit, mut now) = written();
+    let ask = launches(&mut cockpit, &mut now).expect("it goes out");
+    let answer = Err(Undone::NotKnown("nothing came".to_owned()));
+    ends(&mut cockpit, now, &ask.what, answer);
+    reopens(&mut cockpit, &mut now);
+    after(&mut cockpit, &mut now, 2_000, Key::Char('!'));
+    assert!(flat(&screen(&cockpit)).contains(says::MAY_STAND));
+    after(&mut cockpit, &mut now, 2_000, Key::Enter);
+    let shown = screen(&cockpit);
+    assert!(shown.contains("enter launches it"), "{shown}");
+    assert!(flat(&shown).contains(says::MAY_STAND), "{shown}");
+    // Another project has other files.
+    DRAFT.with_borrow_mut(|kept| kept.project = None);
+    let mut other = opened();
+    assert!(!flat(&self::shown(&other)).contains(says::MAY_STAND));
+    let lost = SENT.with_borrow(|sent| sent[0].draft.project);
+    for _ in 0..other.projects().len() {
+        other.on_key(Key::Right);
+        let warns = flat(&self::shown(&other)).contains(says::MAY_STAND);
+        assert_eq!(warns, other.draft.project == lost);
+    }
+    let again = call(after(&mut cockpit, &mut now, 2_000, Key::Enter));
+    let again = again.expect("the person read it and launches");
+    ends(&mut cockpit, now, &again.what, Ok(()));
+    SENT.with_borrow(|sent| assert!(sent.iter().all(|sent| sent.end == End::Recorded)));
+}
+
+#[test]
+fn a_launch_whose_question_named_no_lost_one_takes_no_warning_away() {
+    // Both are under way at once, and the first or the second of them is lost.
+    for is_first in [true, false] {
+        let (mut cockpit, mut now) = written();
+        let first = launches(&mut cockpit, &mut now).expect("it goes out");
+        after(&mut cockpit, &mut now, 1_000, Key::Esc);
+        reopens(&mut cockpit, &mut now);
+        after(&mut cockpit, &mut now, 2_000, Key::Char('!'));
+        let second = launches(&mut cockpit, &mut now).expect("it goes out");
+        let (lost, recorded) = if is_first {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let answer = Err(Undone::NotKnown("nothing came".to_owned()));
+        ends(&mut cockpit, now, &lost.what, answer);
+        ends(&mut cockpit, now, &recorded.what, Ok(()));
+        let shown = reopens(&mut cockpit, &mut now);
+        assert!(flat(&shown).contains(says::MAY_STAND), "{shown}");
+    }
+}
+
+#[test]
+fn a_sentence_of_a_launch_under_way_goes_as_its_answer_comes() {
+    let why = || "it is so".to_owned();
+    for (answer, says) in [
+        (Ok(()), says::RECORDED),
+        (Err(Undone::NotKnown(why())), says::MAY_STAND),
+        (Err(Undone::Refused(422, why())), "Not launched. it is so"),
+    ] {
+        let (mut cockpit, mut now) = written();
+        let ask = launches(&mut cockpit, &mut now).expect("it goes out");
+        after(&mut cockpit, &mut now, 1_000, Key::Esc);
+        reopens(&mut cockpit, &mut now);
+        // Enter is answered with the sentence that stands there, once.
+        assert_eq!(call(after(&mut cockpit, &mut now, 2_000, Key::Enter)), None);
+        let shown = flat(&screen(&cockpit));
+        assert_eq!(shown.matches(says::UNDER_WAY).count(), 1, "{shown}");
+        ends(&mut cockpit, now, &ask.what, answer);
+        let shown = flat(&screen(&cockpit));
+        assert!(!shown.contains(says::UNDER_WAY), "{shown}");
+        assert!(shown.contains(says), "{says}: {shown}");
+    }
+}
+
+#[test]
+fn an_enter_that_is_held_down_launches_nothing() {
+    for waits in [250, 500, 1_000] {
+        let (mut cockpit, mut now) = written();
+        assert_eq!(call(after(&mut cockpit, &mut now, 2_000, Key::Enter)), None);
+        for gap in core::iter::once(waits).chain([33; 90]) {
+            assert_eq!(call(after(&mut cockpit, &mut now, gap, Key::Enter)), None);
+        }
+        let shown = screen(&cockpit);
+        assert!(flat(&shown).contains(question::says::TOO_SOON), "{shown}");
+        let ask = call(after(&mut cockpit, &mut now, HELD_MS, Key::Enter));
+        assert!(ask.is_some(), "once it was let go");
+    }
+}
+
+#[test]
+fn a_brief_goes_to_no_project_that_the_person_did_not_choose() {
+    let mut form = form();
+    form.part = Part::Brief;
+    types(&mut form, "Go");
+    let table = Table::new();
+    let mut projects = table.answers["/v1/projects"].clone();
+    let items = projects["items"].as_array_mut().expect("a list");
+    let of = form.project().expect("a project").to_owned();
+    items.retain(|item| item["path"] != of.as_str());
+    assert!(!items.is_empty());
+    // A list that does not read takes the project from nobody.
+    let mut again = Start::new(None, &page(Vec::new(), Vec::new()));
+    again.read(Err(Asked::Refused {
+        status: 503,
+        title: "busy".to_owned(),
+    }));
+    again.hears(&page(Vec::new(), Vec::new()));
+    again.read(Ok(table.answers["/v1/projects"].to_string().into_bytes()));
+    assert_eq!(again.project(), Some(of.as_str()));
+    // Twice, since what is kept of the first form names no project any more.
+    for _ in 0..2 {
+        let mut form = Start::new(None, &page(Vec::new(), Vec::new()));
+        form.read(Err(Asked::Refused {
+            status: 503,
+            title: "busy".to_owned(),
+        }));
+        form.reads();
+        form.hears(&page(Vec::new(), Vec::new()));
+        assert_eq!(form.reads().as_deref(), Some(PROJECTS));
+        form.read(Ok(projects.to_string().into_bytes()));
+        assert_eq!(form.project(), None);
+        assert!(flat(&shown(&form)).contains(says::PROJECT_LEFT));
+        form.part = Part::Brief;
+        form.on_key(Key::Enter);
+        assert!(shown(&form).contains(says::NO_PROJECT) && !form.asks);
+    }
+    let mut form = Start::new(None, &page(Vec::new(), Vec::new()));
+    form.read(Ok(projects.to_string().into_bytes()));
+    form.on_key(Key::Right);
+    assert!(form.project().is_some() && !flat(&shown(&form)).contains(says::PROJECT_LEFT));
+}
+
+#[test]
+fn a_person_who_quits_with_a_brief_is_told_so_once() {
+    let (mut cockpit, mut now) = written();
+    let effects = after(&mut cockpit, &mut now, 1_000, Key::Ctrl('c'));
+    assert!(!effects.contains(&Effect::Quit));
+    let shown = flat(&screen(&cockpit));
+    assert!(
+        shown.contains("What you wrote for a new session was not sent"),
+        "{shown}"
+    );
+    let effects = after(&mut cockpit, &mut now, 1_000, Key::Ctrl('c'));
+    assert!(effects.contains(&Effect::Quit));
+    // A launch under way is named as a call, and what it carries is no word that was not sent.
+    let (mut cockpit, mut now) = written();
+    let ask = launches(&mut cockpit, &mut now).expect("it goes out");
+    assert_eq!(holds_words(), None);
+    ends(&mut cockpit, now, &ask.what, Ok(()));
+    after(&mut cockpit, &mut now, 1_000, Key::Char('q'));
+    assert_eq!(holds_words(), None);
+}
+
+#[test]
+fn a_folder_with_no_node_says_so_and_the_node_is_read_again() {
+    let mut form = form();
+    form.node = None;
+    form.read(Err(Asked::Refused {
+        status: 503,
+        title: "busy".to_owned(),
+    }));
+    form.part = Part::Folder;
+    types(&mut form, "/work/shop");
+    form.part = Part::Brief;
+    types(&mut form, "Go");
+    form.on_key(Key::Enter);
+    assert!(flat(&shown(&form)).contains(says::NO_NODE));
+    form.hears(&page(Vec::new(), Vec::new()));
+    assert_eq!(form.reads().as_deref(), Some(INSTALLATION));
+    let body = Table::new().answers["/v1/installation"].to_string();
+    form.read(Ok(body.into_bytes()));
+    form.hears(&page(Vec::new(), Vec::new()));
+    assert_eq!(form.reads(), None);
+    assert!(matches!(form.on_key(Key::Enter), PanelStep::Settle));
+}
+
+#[test]
+fn the_mark_in_the_folder_stands_where_the_next_letter_goes() {
+    let mut form = form();
+    form.part = Part::Folder;
+    types(&mut form, "/work");
+    assert!(shown(&form).contains("/work_"));
+    form.on_key(Key::Left);
+    assert!(shown(&form).contains("/wor_k"), "{}", shown(&form));
+}
+
+#[test]
+fn a_paste_before_the_brief_was_reached_goes_into_the_brief_or_says_where_to_paste_it() {
+    let mut form = form();
+    assert!(form.on_paste("Mend it.\nThen test."));
+    assert_eq!(form.draft.brief.as_str(), "Mend it.\nThen test.");
+    assert!(form.part == Part::Brief);
+    // As keys, its Enter and its tab lead through no part.
+    let mut form = self::form();
+    let mut read = "2030-01-04T10:00:00.000Z"
+        .parse::<Timestamp>()
+        .expect("a time");
+    for letter in "me\n\tnd\n".chars() {
+        let gap = hive_core::time::Duration::from_millis(1).expect("a time");
+        read = read.checked_add(gap).expect("a time");
+        form.read_at(read);
+        form.on_key(match letter {
+            '\n' => Key::Enter,
+            '\t' => Key::Tab,
+            letter => Key::Char(letter),
+        });
+    }
+    assert!(form.part == Part::Project && form.draft.brief.is_empty());
+    assert!(flat(&shown(&form)).contains(says::PASTE_THERE));
+}
+
+/// Gives the form a text as the console of Windows gives a paste: a rest, and then a key each millisecond.
+fn pastes_as_keys(form: &mut Start, now: &mut Timestamp, text: &str) {
+    for (at, letter) in text.chars().enumerate() {
+        let gap = if at == 0 { 2_000 } else { 1 };
+        let gap = hive_core::time::Duration::from_millis(gap).expect("a time");
+        *now = now.checked_add(gap).expect("a time");
+        form.read_at(*now);
+        form.on_key(match letter {
+            '\n' => Key::Enter,
+            '\t' => Key::Tab,
+            ' ' => Key::Space,
+            letter => Key::Char(letter),
+        });
+    }
+}
+
+/// The projects of the sample as the daemon gives them.
+fn projects() -> Vec<u8> {
+    let table = Table::new();
+    table.answers["/v1/projects"].to_string().into_bytes()
+}
+
+#[test]
+fn a_paste_as_keys_into_the_project_leaves_the_marked_one_and_the_launch_goes_there() {
+    let block = crate::view::tests::block(1, true, Vec::new());
+    let marked = block.row.project.clone();
+    let page = page(Vec::new(), vec![block.clone()]);
+    let mut now = "2030-01-04T10:00:00.000Z"
+        .parse::<Timestamp>()
+        .expect("a time");
+    // The first letters of these are in the path of another project, and one begins with no letter at all.
+    for brief in ["mend it\nthen test", " mend it", "m\nm", "m\n"] {
+        form();
+        let mut form = Start::new(Some(&Selected::Run(block.run)), &page);
+        form.read(Ok(projects()));
+        let id = form.draft.project;
+        assert_eq!(form.project(), Some(marked.as_str()));
+        pastes_as_keys(&mut form, &mut now, brief);
+        assert_eq!(form.project(), Some(marked.as_str()), "{brief:?}");
+        assert!(form.narrowed.is_empty() && form.draft.brief.is_empty());
+        let lines = flat(&shown(&form));
+        assert!(lines.contains(says::PASTE_THERE), "{brief:?}: {lines}");
+        // The person does what the form says.
+        for _ in 0..3 {
+            pastes_as_keys(&mut form, &mut now, "\t");
+        }
+        pastes_as_keys(&mut form, &mut now, brief);
+        pastes_as_keys(&mut form, &mut now, "\n");
+        let PanelStep::Send(ask) = ({
+            let gap = hive_core::time::Duration::from_millis(2_000).expect("a time");
+            form.read_at(now.checked_add(gap).expect("a time"));
+            form.on_key(Key::Enter)
+        }) else {
+            panic!("the launch goes out: {}", shown(&form));
+        };
+        let body: Value = serde_json::from_slice(&ask.body).expect("JSON");
+        assert_eq!(
+            (&body["project"], &body["brief"]),
+            (&json!(id), &json!(brief))
+        );
+    }
+}
+
+#[test]
+fn a_list_that_comes_while_a_paste_does_gives_the_marked_project_too() {
+    let block = crate::view::tests::block(1, true, Vec::new());
+    let page = page(Vec::new(), vec![block.clone()]);
+    form();
+    let mut form = Start::new(Some(&Selected::Run(block.run)), &page);
+    let mut now = "2030-01-04T10:00:00.000Z"
+        .parse::<Timestamp>()
+        .expect("a time");
+    pastes_as_keys(&mut form, &mut now, "m");
+    form.read(Ok(projects()));
+    let gap = hive_core::time::Duration::from_millis(1).expect("a time");
+    form.read_at(now.checked_add(gap).expect("a time"));
+    form.on_key(Key::Char('e'));
+    assert_eq!(form.project(), Some(block.row.project.as_str()));
+}
+
+#[test]
+fn a_paste_as_keys_leaves_the_tier_and_gives_the_folder_its_first_line() {
+    let mut now = "2030-01-04T10:00:00.000Z"
+        .parse::<Timestamp>()
+        .expect("a time");
+    let mut form = form();
+    form.part = Part::Tier;
+    form.on_key(Key::Right);
+    pastes_as_keys(&mut form, &mut now, " mend it and then test");
+    assert_eq!(form.draft.tier, 1);
+    assert!(flat(&shown(&form)).contains(says::PASTE_THERE));
+    form.part = Part::Folder;
+    pastes_as_keys(&mut form, &mut now, "/work/my shop\nand more\n");
+    assert_eq!(form.draft.folder.as_str(), "/work/my shop");
+    assert!(form.part == Part::Folder);
+    assert!(flat(&shown(&form)).contains(says::ONE_LINE));
+    // What a person types narrows as before, also after a paste.
+    form.part = Part::Project;
+    pastes_as_keys(&mut form, &mut now, "zzz");
+    let last = form.projects().last().expect("a project").0.clone();
+    for letter in last.chars() {
+        pastes_as_keys(&mut form, &mut now, &letter.to_string());
+    }
+    assert_eq!(form.project(), Some(last.as_str()));
+    // And it stays under the next paste.
+    pastes_as_keys(&mut form, &mut now, "mend it");
+    assert_eq!(form.narrowed, last);
+    assert_eq!(form.project(), Some(last.as_str()));
+}
+
+#[test]
+fn a_tier_with_nothing_written_does_not_stay_for_the_next_form() {
+    let mut form = form();
+    form.part = Part::Tier;
+    form.on_key(Key::Right);
+    assert_eq!(form.draft.tier, 1);
+    assert_eq!(opened().draft.tier, 0);
+}
