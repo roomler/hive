@@ -122,6 +122,7 @@ pub const COMMANDS: &[Command] = &[
     completions::COMMAND,
     HOOK,
     statusline::COMMAND,
+    sanitize::COMMAND,
     crate::setup::command::COMMAND,
     crate::selftest::COMMAND,
     crate::import::headers::COMMAND,

@@ -13,7 +13,7 @@
 //! - **A form is not short**: what it finds is [`LEAST`] bytes at the least, as many as a value of the
 //!   vault is that is looked for by its bytes.
 //!
-//! What it takes to look for one is bounded by its length, whatever the text is.
+//! What it takes to look for one is bounded by the form, whatever the text is ([`Form::cost`]).
 
 use core::fmt;
 use std::str::FromStr;
@@ -152,10 +152,96 @@ impl FromStr for Form {
     }
 }
 
+/// How far behind one of these beginnings the next one can stand.
+pub(super) fn apart(begins: &[u8]) -> usize {
+    let again = (1..begins.len()).find(|&next| begins.starts_with(&begins[next..]));
+    again.unwrap_or(begins.len())
+}
+
+/// A row of one class, which is all that stands behind the signs that a form begins with.
+#[derive(Clone, Copy)]
+pub(super) struct Row<'f>(&'f Part);
+
+impl Row<'_> {
+    /// The fewest and the most signs of it that the form finds.
+    pub(super) fn bounds(self) -> (usize, usize) {
+        (self.0.least, self.0.most)
+    }
+
+    /// How many signs of the class `text` begins with, of which no more than `most` are counted.
+    pub(super) fn signs(self, text: &[u8], most: usize) -> usize {
+        let signs = text.iter().take(most);
+        let signs = signs.take_while(|&&byte| self.0.signs.holds(byte)).count();
+        #[cfg(test)]
+        steps::count(signs);
+        signs
+    }
+}
+
+// What a search takes, in quarters of a nanosecond, as it was measured on a usual machine over the texts that make each
+// form take longest.
+
+/// To be asked at a place at which the text holds what the form begins with.
+const ASKED: usize = 80;
+
+/// To find something there and to keep it.
+const FOUND: usize = 112;
+
+/// To go over a row that is found, for each of its bytes.
+const ROW: usize = 18;
+
+/// To look at one byte for one of many parts.
+const STEP: usize = 9;
+
+/// To go on to the next of many parts.
+const PART: usize = 22;
+
 impl Form {
     /// The signs that it begins with.
     pub(super) fn begins(&self) -> &[u8] {
         &self.begins
+    }
+
+    /// The most that a search for it takes for each byte of a text, in quarters of a nanosecond on a usual machine. It
+    /// is asked once in as many bytes as lie between two of its beginnings. A row of one class is read in one go, and
+    /// behind one that was found it is asked again where that ends.
+    pub fn cost(&self) -> usize {
+        let apart = apart(&self.begins);
+        // A comparison takes sixteen bytes at once, and a beginning is compared by each who looks at it.
+        let compared = self.begins.len() / 16;
+        if let Some(row) = self.row() {
+            let (least, _) = row.bounds();
+            let asked = (ASKED + 2 * compared).div_ceil(apart);
+            let found = (FOUND + 6 * compared).div_ceil(apart.max(least)) + ROW;
+            return asked.max(found);
+        }
+        let parts = STEP * self.within() + PART * self.parts.len();
+        (ASKED + FOUND + 4 * compared + parts).div_ceil(apart)
+    }
+
+    /// The most steps that a search for it takes for each byte of a text, a step being one look at one byte. They
+    /// are many where the counts of its parts are far apart and it can begin again soon, since at each beginning
+    /// every length is looked at that its parts can have. A test counts them.
+    #[cfg(test)]
+    pub(super) fn steps(&self) -> usize {
+        // A comparison takes many bytes at once.
+        let compared = 3 + self.begins.len() / 16;
+        if self.row().is_some() {
+            return 3 * compared + 8;
+        }
+        compared + self.within().div_ceil(apart(&self.begins))
+    }
+
+    /// The most looks at one byte that its parts take from one beginning. From each byte at which the parts until then
+    /// can end, a part is as long as it can be.
+    fn within(&self) -> usize {
+        let mut ends = 1;
+        let mut within = 0;
+        for part in &self.parts {
+            within += ends + part.most;
+            ends += part.most - part.least;
+        }
+        within
     }
 
     /// The most bytes that it finds.
@@ -163,10 +249,13 @@ impl Form {
         self.length(|part| part.most)
     }
 
-    /// Whether one class alone stands behind the signs that it begins with, so that it finds a row of that
-    /// class to its end.
-    pub(super) fn is_a_row(&self) -> bool {
-        self.parts.len() == 1
+    /// The one class that stands behind the signs that it begins with, where it is one alone, as in most forms.
+    /// Such a form finds a row of the class to its end.
+    pub(super) fn row(&self) -> Option<Row<'_>> {
+        match self.parts.as_slice() {
+            [part] => Some(Row(part)),
+            _ => None,
+        }
     }
 
     fn length(&self, of: impl Fn(&Part) -> usize) -> usize {
@@ -184,18 +273,19 @@ impl Form {
     /// takes a time that its length bounds.
     pub(super) fn at(&self, text: &[u8]) -> Option<usize> {
         let rest = text.strip_prefix(self.begins.as_slice())?;
-        // One class alone, as most forms are, is a row of its signs.
-        if let [part] = self.parts.as_slice() {
-            let signs = rest.iter().take(part.most);
-            let signs = signs.take_while(|&&byte| part.signs.holds(byte)).count();
-            #[cfg(test)]
-            steps::count(signs);
-            return (signs >= part.least).then_some(self.begins.len() + signs);
+        if let Some(row) = self.row() {
+            let (least, most) = row.bounds();
+            let signs = row.signs(rest, most);
+            return (signs >= least).then_some(self.begins.len() + signs);
         }
-        // Whether the parts until now can end before each byte of the rest.
-        let mut ends = vec![true];
+        // Whether the parts until now can end before each byte of the rest, from the first at which they can. The
+        // two lists change places at each part, so that no part asks for memory.
+        let room = (self.longest() - self.begins.len()).min(rest.len()) + 1;
+        let (mut ends, mut next) = (Vec::with_capacity(room), Vec::with_capacity(room));
+        ends.push(true);
+        let (mut rest, mut length) = (rest, self.begins.len());
         for part in &self.parts {
-            let mut next = Vec::new();
+            next.clear();
             // The first byte of the signs of the class that stand without a gap before `at`, and how many
             // of the ends from there on are as far back as the part is long.
             let mut from = 0;
@@ -226,13 +316,13 @@ impl Form {
             }
             #[cfg(test)]
             steps::count(next.len());
-            if !next.contains(&true) {
-                return None;
-            }
-            ends = next;
+            let first = next.iter().position(|&end| end)?;
+            next.drain(..first);
+            (rest, length) = (&rest[first..], length + first);
+            std::mem::swap(&mut ends, &mut next);
         }
         let last = ends.iter().rposition(|&end| end)?;
-        Some(self.begins.len() + last)
+        Some(length + last)
     }
 }
 

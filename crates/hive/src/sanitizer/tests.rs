@@ -2,15 +2,18 @@
 //! matcher that the test makes, opens and closes, and once over the vault of a home, whose values
 //! go into its encrypted file, so that no test touches the store of the person.
 
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use hive_core::clock::SimulatedClock;
+use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::event::secret::{self, Delivery, Door as At};
-use hive_core::handle::Handle;
+use hive_core::handle::{Handle, PatternName};
 use hive_core::id::{NodeId, PersonId, ProjectId};
 use hive_core::strategy::examples;
 use hive_core::time::{Duration, Timestamp};
+use hive_registry::kinds::sanitizer::{AllowedText, FILE, InForce, SanitizerDefinition};
 use hive_rules::sanitizer::{MaskedEvent, event};
 use hive_store::contract::{Checked, NoSanitizer, NotPassed, Passed, Sanitizer};
 use hive_testkit::runner::home::Home;
@@ -19,10 +22,12 @@ use hive_vault::folder::Files as _;
 use hive_vault::matcher::{Known, MatchKey, Matcher};
 use hive_vault::vault::Add;
 
+use super::allowed::{AllowKey, KEY};
 use super::{
     AGAIN_MS, Closed, FAULT, Guarded, HomeSanitizer, LOST, MAKES, Mark, OVERTAKEN, READING,
-    Reading, SILENT, Searched, SentIn, Values, VaultOf, WITHIN, lock, seen,
+    Reading, SILENT, Searched, SentIn, Values, VaultOf, WITHIN, left_out, lock, seen,
 };
+use crate::vault::files::HomeFiles;
 use crate::vault::{self, By};
 
 mod fields;
@@ -65,6 +70,10 @@ pub(crate) struct Told {
     made: AtomicUsize,
     /// Whether each reading finds the vault changed when it ends.
     restless: AtomicBool,
+    /// Whether the vault keeps a value that is too short for its matcher.
+    short: AtomicBool,
+    /// The home in which the key of the texts stands that are allowed, where the test has one.
+    home: Mutex<Option<PathBuf>>,
 }
 
 impl Told {
@@ -75,6 +84,14 @@ impl Told {
 
     pub(crate) fn closes(&self, why: Option<&'static str>) {
         *self.closed.lock().unwrap_or_else(PoisonError::into_inner) = why;
+    }
+
+    pub(crate) fn keeps_a_short_one(&self) {
+        self.short.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn stands_in(&self, home: &Path) {
+        *lock(&self.home) = Some(home.to_owned());
     }
 
     fn made(&self) -> usize {
@@ -121,6 +138,14 @@ impl Guarded for Arc<Told> {
             known.put(&handle, prints);
         }
         Ok(Matcher::of(key, known))
+    }
+
+    fn keeps_a_short_one(&self) -> Result<bool, Closed> {
+        Ok(self.short.load(Ordering::Relaxed))
+    }
+
+    fn allow_key(&self) -> io::Result<Option<AllowKey>> {
+        lock(&self.home).as_deref().map_or(Ok(None), AllowKey::of)
     }
 }
 
@@ -198,16 +223,21 @@ pub(crate) fn write_the_ids(home: &std::path::Path) {
 /// Has the vault of `home`, whose ids stand, guard [`VALUE`] as [`HANDLE`]. Its values go into its
 /// encrypted file, and nothing into a store of the system.
 pub(crate) fn guards_the_value(home: &std::path::Path) {
+    keeps(home, (HANDLE, VALUE), Delivery::Helper);
+}
+
+/// Has the vault of `home` keep the value of a handle, which it hands over by `delivery`.
+fn keeps(home: &std::path::Path, (name, value): (&str, &str), delivery: Delivery) {
     std::fs::write(home.join(vault::SETTINGS), "system = \"none\"\n").expect("vault.toml");
     let person = vault::open(home, By::Person).expect("the vault of the person opens");
     let add = Add {
-        handle: handle(HANDLE),
+        handle: handle(name),
         scope: crate::vault::tests::everywhere(),
-        delivery: Some(Delivery::Helper),
+        delivery: Some(delivery),
         backend: None,
     };
     person
-        .add(add, Secret::new(VALUE.as_bytes().to_vec()))
+        .add(add, Secret::new(value.as_bytes().to_vec()))
         .map(|_| ())
         .expect("the value is stored");
 }
@@ -791,6 +821,222 @@ fn a_word_that_stays_unread_is_shorter_than_any_value() {
         hive_rules::sanitizer::VALUE_LEAST,
         hive_vault::matcher::MIN_LEN
     );
+}
+
+/// The file of the home, as it reads with one pattern, one path and one command of the name `name`.
+fn file_of(name: &str) -> InForce {
+    let pattern = format!("{name}_[a-z]{{12}}");
+    InForce {
+        adds: SanitizerDefinition {
+            patterns: vec![(
+                name.parse().expect("a name"),
+                pattern.parse().expect("a form"),
+            )],
+            read: vec![format!("**/{name}.csv").parse().expect("a path")],
+            execute: vec![format!("{name} show").parse().expect("a command")],
+            ..SanitizerDefinition::default()
+        },
+        unread: None,
+    }
+}
+
+/// What the file of the home adds holds in the texts of every project and of none, beside what ships with Hive.
+#[test]
+fn what_the_file_of_the_home_adds_holds_everywhere() {
+    let (sanitizer, _, _) = guarding();
+    sanitizer.ready();
+    let secret = "planted-word".replace('-', "x");
+    let (one, other) = (format!("one_{secret}"), format!("two_{secret}"));
+    let found = |inside, text: &str| match sanitizer.sent_in(inside, text) {
+        SentIn::Found(_) => true,
+        SentIn::Clean => false,
+        SentIn::CannotLook(why) => panic!("{why}"),
+    };
+    for inside in [None, Some(ProjectId::new(at(7), [1; 10]))] {
+        sanitizer.adds(InForce::default());
+        assert!(!found(inside, &one) && !found(inside, &other));
+        sanitizer.adds(file_of("one"));
+        assert!(found(inside, &one) && !found(inside, &other));
+        let denied = sanitizer.denied_in(inside);
+        assert!(denied.path("a/one.csv").is_some() && denied.path(".env").is_some());
+        // A change of the file is taken.
+        sanitizer.adds(file_of("two"));
+        assert!(!found(inside, &one) && found(inside, &other));
+        assert!(sanitizer.denied_in(inside).path("a/one.csv").is_none());
+    }
+}
+
+/// A command has the file as it stands when it runs.
+#[test]
+fn a_command_goes_by_the_file_as_it_stands() {
+    let home = Home::new("as-it-stands").expect("a home");
+    let secret = format!("one_{}", "planted-word".replace('-', "x"));
+    let looks = || {
+        let clock = Arc::new(SimulatedClock::new(at(0)));
+        let sanitizer = HomeSanitizer::as_it_stands(home.folder(), clock);
+        sanitizer.ready();
+        sanitizer.sent_in(None, &secret)
+    };
+    assert_eq!(looks(), SentIn::Clean);
+    let adds = "[[pattern]]\nname = \"one\"\nmatch = \"one_[a-z]{12}\"\n";
+    std::fs::write(home.folder().join(FILE), adds).expect("a file");
+    assert!(matches!(looks(), SentIn::Found(_)));
+    std::fs::write(home.folder().join(FILE), "off = true\n").expect("a file");
+    let said = looks();
+    assert!(
+        matches!(&said, SentIn::CannotLook(why) if why.contains("line 1") && why.contains("`hive check`")),
+        "{said:?}"
+    );
+}
+
+/// A text that the person allowed passes by the key of the home. Without the key none does, and the words say so. No
+/// door of Hive lets it by, which are those that take the file with [`HomeSanitizer::adds`].
+#[test]
+fn what_the_person_allowed_passes_by_the_key_of_the_home_alone() {
+    let home = Home::new("allowed").expect("a home");
+    let (sanitizer, told, _) = guarding();
+    sanitizer.ready();
+    let text = format!("one_{}", "planted-word".replace('-', "x"));
+    let entropy = SeededEntropy::new(7);
+    let key = AllowKey::made(home.folder(), &entropy).expect("a key");
+    let mut file = file_of("one");
+    let name: PatternName = "one".parse().expect("a name");
+    file.adds.allowed.push(AllowedText {
+        print: key.print(&name, text.as_bytes()),
+        pattern: name,
+        at: at(1),
+        note: "a test".to_owned(),
+    });
+    assert!(sanitizer.of_the_file().is_empty());
+    sanitizer.adds_and_allows(file.clone());
+    let why = sanitizer.lifts_nothing().expect("no key");
+    assert!(
+        why.contains("`sanitizer.key`") && why.contains("it is not there"),
+        "{why}"
+    );
+    assert!(matches!(sanitizer.sent_in(None, &text), SentIn::Found(_)));
+    let torn = Home::new("allowed-torn").expect("a home");
+    (HomeFiles.write(&torn.folder().join(KEY), b"no key")).expect("a file");
+    told.stands_in(torn.folder());
+    sanitizer.adds_and_allows(file.clone());
+    let why = sanitizer.lifts_nothing().expect("no key");
+    assert!(why.contains("holds no key"), "{why}");
+    assert!(matches!(sanitizer.sent_in(None, &text), SentIn::Found(_)));
+    // The same file is read again once the key is there.
+    told.stands_in(home.folder());
+    sanitizer.adds_and_allows(file.clone());
+    assert_eq!(sanitizer.lifts_nothing(), None);
+    assert_eq!(sanitizer.sent_in(None, &text), SentIn::Clean);
+    let values = sanitizer.values().expect("the vault is open");
+    assert_eq!(values.looked_at(text.as_bytes(), 0), []);
+    // A door takes the same file, with the same key in the home, and finds it.
+    assert!(sanitizer.adds(file.clone()));
+    assert!(matches!(sanitizer.sent_in(None, &text), SentIn::Found(_)));
+    let [said] = sanitizer.of_the_file().try_into().expect("one line");
+    assert!(said.contains("passes `hive sanitize` alone"), "{said}");
+    assert!(!sanitizer.adds(file.clone()), "it is the same");
+    // The key goes while the sanitizer stands.
+    sanitizer.adds_and_allows(file.clone());
+    assert_eq!(sanitizer.sent_in(None, &text), SentIn::Clean);
+    std::fs::remove_file(home.folder().join(KEY)).expect("the key goes");
+    sanitizer.adds_and_allows(file.clone());
+    assert!(sanitizer.lifts_nothing().is_some());
+    assert!(matches!(sanitizer.sent_in(None, &text), SentIn::Found(_)));
+    // Without the line it is found as before.
+    file.adds.allowed.clear();
+    sanitizer.adds_and_allows(file);
+    assert!(matches!(sanitizer.sent_in(None, &text), SentIn::Found(_)));
+    assert!(sanitizer.of_the_file().is_empty());
+}
+
+/// The lines of the entries that do not hold are named, eight at the most, and nothing of what stands in them.
+#[test]
+fn the_lines_of_what_does_not_hold_are_named() {
+    let home = Home::new("left-out").expect("a home");
+    let said = |entries: usize| {
+        let entry = "[[pattern]]\nname = \"A Secret\"\nmatch = \"one_[a-z]{12}\"\n";
+        std::fs::write(home.folder().join(FILE), entry.repeat(entries)).expect("a file");
+        left_out(&super::file_of(home.folder(), &hive_registry::file::Disk))
+    };
+    let words = |lines: &str| {
+        Some(format!(
+            "what does not hold in `sanitizer.toml` is not looked for, at {lines}: `hive check` says why"
+        ))
+    };
+    assert_eq!(said(0), None);
+    assert_eq!(said(1), words("line 2"));
+    assert_eq!(said(8), words("lines 2, 5, 8, 11, 14, 17, 20, 23"));
+    assert_eq!(
+        said(9),
+        words("lines 2, 5, 8, 11, 14, 17, 20, 23 and others")
+    );
+}
+
+/// The vault says that it keeps a value which is too short to be found, and a home without a vault keeps none.
+#[test]
+fn a_vault_says_that_it_keeps_a_short_value() {
+    let home = Home::new("a-short-one").expect("a home");
+    write_the_ids(home.folder());
+    let sanitizer = HomeSanitizer::of(home.folder(), Arc::new(SimulatedClock::new(at(0))));
+    assert_eq!(sanitizer.keeps_a_short_one(), Ok(false));
+    guards_the_value(home.folder());
+    assert_eq!(sanitizer.keeps_a_short_one(), Ok(false));
+    // The vault takes one as short as this for a brokered delivery alone.
+    let short = ("vault:shop/pin", "4711");
+    keeps(home.folder(), short, Delivery::Brokered);
+    assert_eq!(sanitizer.keeps_a_short_one(), Ok(true));
+}
+
+/// Where the file does not read, nobody knows what it was meant to add. So nothing that is unchecked passes for
+/// clean, what the file added last is still looked for, and the words name the file and the line, once in the log.
+#[test]
+fn a_file_that_does_not_read_closes_the_sanitizer() {
+    let (sanitizer, told, _) = guarding();
+    sanitizer.ready();
+    assert_eq!(sanitizer.news(&sanitizer.known()), None);
+    let read = file_of("one");
+    let unread = InForce {
+        unread: Some(7),
+        ..read.clone()
+    };
+    sanitizer.adds(read.clone());
+    assert_eq!((sanitizer.unread(), sanitizer.closed()), (None, None));
+    sanitizer.adds(unread);
+    let words = "the file `sanitizer.toml` in the home of Hive does not read, at line 7";
+    let Some(Closed(why)) = sanitizer.closed() else {
+        panic!("it is closed")
+    };
+    assert!(why.starts_with(words), "{why}");
+    let sent = |text: &str| sanitizer.sent_in(None, text);
+    assert!(matches!(sent("a"), SentIn::CannotLook(why) if why.contains(words)));
+    assert!(sanitizer.of_the_file().is_empty() && sanitizer.for_the_log()[0].starts_with(words));
+    let secret = "planted-word".replace('-', "x");
+    assert!(matches!(sent(&format!("one_{secret}")), SentIn::Found(_)));
+    assert!(matches!(sent(VALUE), SentIn::Found(_)));
+    let known = sanitizer.known();
+    let news = sanitizer.news(&known).expect("the log says it");
+    assert!(
+        news.contains(words) && news.contains("no body is stored"),
+        "{news}"
+    );
+    assert_eq!(sanitizer.news(&sanitizer.known()), None, "it is said once");
+    // A vault that cannot be read is said first, since the person has to open that one.
+    told.closes(Some("locked"));
+    told.guards(&[]);
+    sanitizer.ready();
+    assert_eq!(sanitizer.closed(), Some(Closed("locked".to_owned())));
+    told.closes(None);
+    told.guards(&[(HANDLE, VALUE)]);
+    sanitizer.ready();
+    assert!(
+        sanitizer
+            .closed()
+            .is_some_and(|Closed(why)| why.contains(words))
+    );
+    sanitizer.adds(read);
+    assert_eq!(sanitizer.closed(), None);
+    let news = sanitizer.news(&sanitizer.known());
+    assert_eq!(news.as_deref(), Some("the sanitizer is open again"));
 }
 
 /// What Hive sends into a session is said to be clean only where the vault was read now and all of the

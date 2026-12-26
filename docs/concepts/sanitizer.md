@@ -123,16 +123,18 @@ A masked value that is not in the vault is a secret nobody manages. It appears i
 
 A held prompt is not lost. The person is told which part matched, by position and not by value, and sends it again with a handle in its place.
 
+**On a text by hand** the same function is the command `hive sanitize <file>`. It prints the text with each match masked, and says on the standard error at which line and character which secret stood, without the character where another ended in the same line, since it would tell how long that one is. Each place that an entry of `sanitizer.toml` let pass is said there too, with the time and the note of the entry, since another than the person can have written it. With `--check` it prints those lines alone and ends with 1 where there is one, for a script that has to stop there. Where nobody can check all of a text, or the home is not there, it prints none of it, says why and ends with 1.
+
 ## Rules
 
-- **Code only.** Never a model, at any door. A project adds patterns and paths as data. It does not add a script here, because every prompt and every tool call passes these doors and each has to be answered in milliseconds. See the ladder in [Template](template.md#the-ladder-code-before-models).
-- **A limit, not a default.** Down the [project tree](project.md#the-project-tree) the sanitizer can only be tightened. A project adds patterns. It cannot remove one, and it cannot switch the sanitizer off.
+- **Code only.** Never a model, at any door. What the person adds is data, patterns, paths and commands, and never a script, because every prompt and every tool call passes these doors and each has to be answered in milliseconds. See the ladder in [Template](template.md#the-ladder-code-before-models).
+- **A limit, not a default.** Down the [project tree](project.md#the-project-tree) the sanitizer can only be tightened. The person adds patterns for all of it in the file of the home, and a project adds none of its own yet. Neither can remove one, and neither can switch the sanitizer off.
 - **Unchecked means unsent**, for everything Hive puts together. If the matcher cannot run, Hive sends nothing.
 - **What Hive stores is checked by the daemon, on the way in.** The input of a hook and a line of an imported transcript are masked before an adapter reads them, so that no event holds a value, whole or cut, and every event passes the check again as it is appended, those that Hive composes among them. That second check goes by the values that the vault guards at that moment, so a value that came into it while the input waited is found as well. What an adapter had cut before is the limit: a name may then hold a part of such a value. A string that could not be searched to its end reads as an empty one, so what is known by it is left out and not taken for something else, and the log of the daemon says how many there were, why, and which secrets were found in them. The rules of the [interceptor](interceptor.md) read the input as it came, also where nothing of it could be read for the log, and a run is filed under the project of its real folder, both in memory. The files that hold a worker are read by the real folder as well, which the daemon keeps in memory from the hooks since its start; where it does not know it, [the router](router.md) says what becomes of the call.
 - **While the matcher cannot be asked, what Hive stores is an event without its bodies.** That is so where a vault stands and the system does not give the key without a question, as on macOS after an update, where the store of the system does not answer, and where a file of the vault is missing or cannot be read. A folder that lost the id of its vault counts as a vault for as long as anything is left in it that a vault writes after its id, and not as a home without one. A body is then withheld, and its event says so. The event itself stays, since a run without its events is told wrong. The names in it are checked against the values that the daemon knew last. Where it knew none, as after a start, they are checked by the patterns alone. The daemon says in its log that the sanitizer closed, why, and what is checked meanwhile, and says it when the sanitizer opens again. `hive doctor` says it as well. The daemon asks a store that said no again after some seconds, and one that does not answer after a change of the vault, and takes an answer that comes late. An event `secret.passed` in the log says that from there on texts passed which the values of the vault were not asked for. Until the sanitizer opens, a name that holds a newer value stands in the log. What an agent reads of a call that starts a worker goes by the rule above and not by this one: the words name the files, the models and the types of the call, so they are left out until the vault can be asked, and the agent reads that they are. What was decided of the call stays as it is.
 - **A session that Hive launched sends nothing unchecked.** While the vault cannot be read, each of its prompts is held and every call of a tool is refused, whatever stands in it, since nobody can say that no value of the vault does. A result has come already: it goes on, masked by the values that were known last and by the patterns. A vault that changed while a text was searched counts as one that cannot be read, for that text.
 - **A hook says what it does when it cannot ask.** In a session that Hive launched nothing goes on because nobody answered: a call is refused, and a result gives way to words that say why. A prompt is held where a daemon took the connection and gave no answer. Where none takes it, the prompt goes on and stands in the spool, and where the spool cannot keep it, it is held as well. In a session that the person started by hand all of them go on. What passed is recorded as unchecked, by the event `secret.passed`. The hook program does its part of this with a change of its own. What is found later in it is such an event too, and names the event that holds it. That it was searched, and how many secrets were found, is the event `secret.searched`.
-- **False alarms can be corrected.** A masked text that was no secret, such as a hash or a test fixture, can be allowed by the person, by exact value or by path. The allowance is a line in a file, and the event `secret.allowed`, which names the person and the pattern and holds neither the text nor a hash of it. A handle is never allowed.
+- **False alarms can be corrected.** A masked text that was no secret, such as a hash or a test fixture, can be allowed by the person, by its exact value: `hive sanitize <file> --allow <line:character> --note <words>` asks at the terminal, takes the four digits that are drawn for the question, and is refused in the shell of a session. The question says how long the text is and that it passes from then on in every project, and it asks the person to look at the file once more, since a session could have changed it after they looked. Where the file holds another text once they answered, nothing is allowed. A change that was taken back by then is not seen. It is the part that the pattern takes for the secret and no more: of an address with a password that is the password, which then passes behind every user and before every host. A secret that begins within an allowed text and goes on behind it is found as before. The allowance is an entry in `sanitizer.toml` of the home for each pattern that found the text, with a print of the text, the time, the name of the pattern and the note, and never the text. It ends when the person takes the entry out. The print is taken under a key that Hive draws once for the home, `sanitizer.key`, so a copy of `sanitizer.toml` alone says nothing of the text. Without the key nothing is allowed. The event `secret.allowed` is to name the person and the pattern, and holds neither the text nor a print of it; no part writes it yet. A value of the vault is never allowed. One of fewer than 12 bytes is found in no text, so while the vault keeps such a value, no text of fewer than 12 bytes is allowed. A value that the vault takes later is found in every text, but one of fewer than 12 bytes, which can stand in a text that was allowed before. A process of a session runs as the same user as the person. So it can bring an entry about, by the file as by the command, to which it can give a terminal of its own, and nobody tells the person yet of an entry that they did not make. **No door of Hive goes by an entry until that is told.** What is allowed passes `hive sanitize` alone for now, and the command says so.
 - **It is the net, and the vault is the floor.** The sanitizer does not make it acceptable to hand a value to a model. A secret that Hive knows should never be somewhere a pattern has to find it.
 
 ## What it does not do
@@ -159,27 +161,29 @@ A held prompt is not lost. The person is told which part matched, by position an
 ## Sketch
 
 ```toml
-# ~/.hive/sanitizer.toml   (syntax not final)
-[known_values]
-encodings  = ["plain", "base64", "url", "hex"]
-min_length = 12
-
-[patterns]
-use = ["builtin"]                      # the rule set that ships with Hive
-
-[[patterns.add]]
-name  = "internal-api-token"
+# ~/.hive/sanitizer.toml
+[[pattern]]
+name  = "internal-api-token"           # stands in the place of what it finds
 match = 'itk_[A-Za-z0-9]{32}'
 
 [deny]
-read    = ["**/.env", "**/.env.*", "**/*.pem", "**/id_ed25519", "**/credentials.json"]
-execute = ["env", "printenv"]
+read    = ["**/customers.csv"]         # beside the files that ship with Hive
+execute = ["kubectl get secret"]       # a program and its first words
 
-[doors]
-typed_prompt = { on_match = "hold",    when_unreachable = "pass-and-record" }
-sent_prompt  = { on_match = "rewrite", when_unreachable = "hold" }
-tool_result  = { on_match = "rewrite-or-report" }
+[[allow]]                              # written by `hive sanitize --allow`
+pattern = "connection-string"
+print   = "5a9563c35b91025370af094b7a812fa0ac8bd85ac6c5edcf70c58b0e2342e07a"
+at      = "2026-12-24T22:40:00.000Z"
+note    = "the database of the tests"
 ```
+
+The file stands in the home alone, and what it adds holds in every project. Hive takes no such file of a project yet, and `hive check` says so where one stands there. It only adds, but for `[[allow]]`: what ships with Hive holds beside it, and no other key takes any of that away. The file lies where every program of the person can write, a session among them. So a session can take out what the person added, and nobody tells the person of it yet. A `match` is a small part of what a regular expression writes: signs that stand for themselves, at least three of them first, sets of signs such as `[A-Za-z0-9_-]`, and behind either a count, as `{32}` or `{20,64}`. It finds 12 characters at the least, and there is no `*` and no `+`, since it has to have an end. A path begins with `**/`, with `~/` or at the root. A command is one program with its first words, which are looked for with any options between them. So `kubectl get secret` refuses `kubectl -n shop get secret db`, and neither `kubectl get secrets` nor `kubectl get secret/db`, which stand in the file by themselves where they are meant too. A pipe, a `sh -c` and a command with a `>` do not read.
+
+Each entry stands by itself: one that does not read is a problem at its line, which `hive check` says, and every other one holds. So it is with one past a bound. A session waits while a text is searched and a call is judged, so the file adds 64 patterns, 64 paths and 64 commands at the most, and fewer where they take long to look for: 64 patterns with one set of signs behind their beginning fit, seven of the form of a UUID, two like `abc_[A-Za-z0-9]{20,64}\.[A-Za-z0-9]{20,64}`, and one where both parts can have 200 signs. It allows 256 texts, and of a longer list the first 512 entries are read. `hive sanitize` names the lines of the entries that do not hold, and with `--check` it ends with 1 then, since a script goes by the code.
+
+What a command says by itself is held, and not what it brings about. `execute = ["scripts/dump.sh"]` refuses `scripts/dump.sh --all`, and `bash scripts/dump.sh` passes, since the program of that one is `bash`.
+
+A file that does not read at all, as after a quote that nobody closed, is no empty one. Nobody knows then what it was meant to add, so the sanitizer is closed as with a vault that cannot be read. Its words name the file and the line, and what the file added before is still looked for. `hive sanitize` goes by the file now, and the daemon takes it in with a change of its own.
 
 ## Open questions
 

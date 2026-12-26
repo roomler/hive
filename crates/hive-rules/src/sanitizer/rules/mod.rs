@@ -43,7 +43,7 @@ mod seen;
 #[cfg(test)]
 mod tests;
 
-pub use seen::{LAYERS_MOST, OfText, SEARCHED_MOST, Seen, Unsearched, seen, seen_in};
+pub use seen::{LAYERS_MOST, OfText, SEARCHED_MOST, Seen, Unsearched, names, seen, seen_in};
 
 /// The rule at the prompt.
 pub const PROMPT: &str = "sanitizer-prompt";
@@ -63,19 +63,54 @@ pub struct Look {
     /// What was seen in it before.
     pub seen: Arc<Seen>,
     /// Whether it was searched by the values that the vault guards now. Where it was not, it was by the patterns
-    /// and by the values that were known last, and a text in which nothing was found is unchecked.
+    /// and by the values that were known last, and a text in which nothing was found is unchecked
+    /// ([`Guards::unchecked`]).
     pub open: bool,
-    /// What the call shows, by the files and the commands that are denied in the installation and in the project
-    /// of the ask ([`Denied::judges`](super::Denied::judges)).
+    /// What the call shows, by the files and the commands that are denied
+    /// ([`Denied::judges`](super::Denied::judges)).
     pub shows: Judged,
+}
+
+/// Why nobody can say of a text that it holds no secret, though nothing was found in it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unchecked {
+    /// The vault cannot be read, so its values are not known.
+    Vault,
+    /// The file `sanitizer.toml` in the home does not read, at this line, so nobody knows what it adds.
+    File(u32),
+    /// The vault or the file changed after the text was searched.
+    Changed,
+}
+
+impl Unchecked {
+    /// It in words, as the end of a sentence on a text.
+    fn words(self) -> String {
+        match self {
+            Self::Vault => {
+                "the vault cannot be read now, so nobody looked for its values in it".to_owned()
+            }
+            Self::File(line) => format!(
+                "the file `sanitizer.toml` in the home of Hive does not read, at line {line}, so nobody looked \
+                 for what it adds"
+            ),
+            Self::Changed => {
+                "what the sanitizer looks for changed while it was searched".to_owned()
+            }
+        }
+    }
 }
 
 /// What the rules ask, which is what the daemon knows at the time of the ask.
 pub trait Guards: Send + Sync {
-    /// What stands in the text of `ask`, by the values of the vault, the patterns that ship with Hive, and
-    /// those that the installation and the project of the ask add, and what its call shows. It is asked in the
-    /// time of the ask, so it gives what is known and works out nothing.
+    /// What stands in the text of `ask`, by the values of the vault, the patterns that ship with Hive and those
+    /// that the person adds, and what its call shows. It is asked in the time of the ask, so it gives what is known
+    /// and works out nothing.
     fn look(&self, ask: &Ask) -> Look;
+
+    /// Why a text is unchecked where [`Look::open`] says that it is.
+    fn unchecked(&self) -> Unchecked {
+        Unchecked::Vault
+    }
 }
 
 /// The rules that are asked before every other, in their order.
@@ -209,18 +244,41 @@ impl Rule for OfTheSanitizer {
     }
 }
 
+/// What [`PROMPT`] and [`RESULT`] say of `subject` where nobody searched it, for this reason, for whoever answers in
+/// the place of a list that nobody heard. Nothing is said of a call, which another rule closes, and of a result that
+/// holds no text.
+pub fn unsearched(subject: &Subject, why: Unsearched) -> Option<Action> {
+    let seen = Seen::not_searched(subject, why);
+    match subject {
+        Subject::Prompt { .. } => holds(&seen, None).map(|reason| Action::Hold { reason }),
+        _ => seen.masked().map(|with| Action::Rewrite {
+            with: with.to_owned(),
+        }),
+    }
+}
+
 /// Holds a prompt in which a value stands, or which nobody could check.
 fn prompt(guards: &dyn Guards, ask: &Ask) -> Option<Action> {
     if !matches!(ask.subject, Subject::Prompt { .. }) || !ask.can.hold {
         return None;
     }
     let Look { seen, open, .. } = guards.look(ask);
+    let unchecked = (!open).then(|| guards.unchecked());
+    holds(&seen, unchecked).map(|reason| Action::Hold { reason })
+}
+
+/// Why a prompt is held of which this was seen, and which was not checked by all that is looked for where
+/// `unchecked` says why, or `None` where it is not.
+fn holds(seen: &Seen, unchecked: Option<Unchecked>) -> Option<String> {
     let stands = seen.stands();
     let why = match seen.unsearched() {
         Some(why) => {
             let stands = stands.map(|stands| format!(" In it stands {stands}."));
             let again = match why {
                 Unsearched::Nobody => "Send it again",
+                Unsearched::Silent => "Send it again later",
+                Unsearched::Starts => "Send it again in a moment",
+                Unsearched::Unknown => "End this session and start another one with Hive",
                 Unsearched::Layers => "Send it again without them",
                 Unsearched::Long => {
                     "Send a shorter one, which names the file that the rest stands in"
@@ -233,14 +291,22 @@ fn prompt(guards: &dyn Guards, ask: &Ask) -> Option<Action> {
             Some(stands) => format!(
                 "in it stands {stands}. Write the handle in the place of the value and send it again"
             ),
-            None if open => return None,
-            None => "the vault cannot be read now, so nobody looked for its values in it. \
-                     Send it again when the vault is open"
-                .to_owned(),
+            None => {
+                let unchecked = unchecked?;
+                let again = match unchecked {
+                    Unchecked::Vault => "Send it again when the vault is open",
+                    Unchecked::File(_) => {
+                        "Mend that line, of which `hive check` says what is wrong, and send it again"
+                    }
+                    Unchecked::Changed => "Send it again",
+                };
+                format!("{}. {again}", unchecked.words())
+            }
         },
     };
-    let reason = format!("Hive holds this prompt and sent nothing of it: {why}");
-    Some(Action::Hold { reason })
+    Some(format!(
+        "Hive holds this prompt and sent nothing of it: {why}"
+    ))
 }
 
 /// Refuses a call in whose input a value stands, or which nobody could check.
@@ -258,7 +324,10 @@ fn call(guards: &dyn Guards, ask: &Ask) -> Option<Action> {
         Some(why) => {
             let stands = stands.map(|stands| format!(" In it stands {stands}."));
             let again = match why {
-                Unsearched::Nobody => "Make it again, and tell the person where it stays so",
+                Unsearched::Nobody | Unsearched::Silent | Unsearched::Starts => {
+                    "Make it again, and tell the person where it stays so"
+                }
+                Unsearched::Unknown => "Tell the person that another session is needed",
                 Unsearched::Layers => "Make it again without them",
                 Unsearched::Long => "Make it in shorter ones",
                 Unsearched::Stays => "Leave the value out",
@@ -273,9 +342,8 @@ fn call(guards: &dyn Guards, ask: &Ask) -> Option<Action> {
             ),
             None if open => return None,
             None => {
-                "the vault cannot be read now, so nobody looked for its values in it. Make the \
-                     call again, and tell the person where it stays so"
-                    .to_owned()
+                let why = guards.unchecked().words();
+                format!("{why}. Make the call again, and tell the person where it stays so")
             }
         },
     };

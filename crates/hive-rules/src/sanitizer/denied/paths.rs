@@ -109,6 +109,12 @@ impl DeniedPath {
         &self.text
     }
 
+    /// How much a comparison with it takes: its names, and the parts between the signs for any signs.
+    pub fn steps(&self) -> usize {
+        let stars = self.names.iter().map(|name| name.matches('*').count());
+        self.names.len() + stars.sum::<usize>()
+    }
+
     /// Whether it names `path`.
     pub(super) fn names(&self, path: &Written) -> bool {
         // Nearly every path ends in another name, so that is asked first.
@@ -348,6 +354,9 @@ fn matches(pattern: &[String], path: &[String]) -> bool {
 
 /// Whether the name of a pattern, in which `*` stands for any signs, names `name`.
 fn is(pattern: &str, name: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == name;
+    }
     let mut parts = pattern.split('*');
     let first = parts.next().unwrap_or_default();
     let Some(mut rest) = name.strip_prefix(first) else {

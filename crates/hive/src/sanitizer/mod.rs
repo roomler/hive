@@ -24,6 +24,11 @@
 //! about a store that never answers takes hold, up to [`MAKES`] at once. So such a store keeps a few
 //! threads of the daemon and no more.
 //!
+//! **The file `sanitizer.toml` of the home adds** patterns, paths and commands, which whoever holds the registry
+//! gives ([`HomeSanitizer::adds`]), and the texts that the person allowed ([`allowed`]), by which no door goes yet.
+//! Where the file does not read, nobody knows what it was meant to add, so the sanitizer is closed until it does, and
+//! goes by what the file added as it read last.
+//!
 //! **Closed is not empty.** Where a vault stands and its matcher cannot be made, as where the
 //! system would have to ask the person before it gives the key, or where the folder of the vault
 //! holds its files and lost the one with its id, the sanitizer is closed, and
@@ -39,6 +44,7 @@
 
 use std::fs::Metadata;
 use std::io;
+use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -47,22 +53,32 @@ use std::time::{Duration, SystemTime};
 
 use hive_core::clock::Clock;
 use hive_core::event::secret;
-use hive_core::handle::SecretRef;
+use hive_core::event::secret::Guard;
+use hive_core::handle::{PatternName, SecretRef};
 use hive_core::id::ProjectId;
 use hive_core::time::Timestamp;
+use hive_registry::file::{Disk, Files, Root};
+use hive_registry::kind::Kinds;
+use hive_registry::kinds::sanitizer::{AllowedText, FILE, InForce, SanitizerKind, in_force};
+use hive_registry::registry::load;
+use hive_rules::sanitizer::patterns::Allows;
 use hive_rules::sanitizer::rules::seen_in;
-use hive_rules::sanitizer::{Denied, Finder, Hit, Input, Masked, Patterns, Together, input, mask};
+use hive_rules::sanitizer::{
+    Denied, Finder, Hit, Input, Masked, Patterns, Together, input, mask, patterns,
+};
 use hive_store::contract::{Checked, Sanitizer};
 use hive_vault::matcher::Matcher;
 use hive_vault::vault::Vault;
 
 use crate::vault::{self, By, NotOpened};
 
+pub mod allowed;
 pub mod guards;
 mod searched;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use allowed::{AllowKey, Allowed};
 pub use searched::{Reading, Searched};
 
 /// How long a sanitizer that is closed waits before it tries again without a change of the vault,
@@ -121,6 +137,12 @@ impl Values {
     /// Whether the vault guards a value among them.
     fn guards(&self) -> bool {
         self.known.longest() > 0
+    }
+
+    /// What the patterns find in `text` at the byte `at`, and the person did not allow: the name of each pattern and
+    /// what it takes for a secret. A value of the vault is none.
+    pub fn looked_at(&self, text: &[u8], at: usize) -> Vec<(PatternName, Range<usize>)> {
+        self.patterns.found_at(text, at)
     }
 
     /// Whether these are the same as `other`: those of one matcher, with the same patterns. A vault that
@@ -208,11 +230,58 @@ pub enum SentIn {
     CannotLook(String),
 }
 
-/// What a text of a project is searched by, and what a call of it may not read or run: what ships with
-/// Hive.
-struct OfProject {
+/// What a text is searched by beside the vault, and what no call may read or run: what ships with Hive, with what
+/// the file `sanitizer.toml` adds.
+#[derive(Clone)]
+struct Adds {
+    /// What was made of the file.
+    of: InForce,
+    /// By what the texts pass that it allows.
+    lifts: Lifts,
     patterns: Arc<Patterns>,
     denied: Arc<Denied>,
+}
+
+/// By what a text passes that the person allowed.
+#[derive(Clone, PartialEq, Eq)]
+enum Lifts {
+    /// None passes: the file allows none, or a door of Hive asks ([`HomeSanitizer::adds`]).
+    None,
+    /// By the key of the home.
+    By(AllowKey),
+    /// None passes, since the key cannot be read, for this reason.
+    NoKey(String),
+}
+
+impl Lifts {
+    /// The texts of `file` that pass, or `None` where none does.
+    fn of(&self, file: &InForce) -> Option<Allowed> {
+        let Self::By(key) = self else {
+            return None;
+        };
+        let texts = file.adds.allowed.iter();
+        let texts = texts.map(|one| (one.pattern.clone(), one.print));
+        Some(Allowed::new(key.clone(), texts))
+    }
+}
+
+impl Adds {
+    /// What `of` adds, where what it allows passes by `lifts`.
+    fn of(of: InForce, lifts: Lifts) -> Self {
+        let allowed = lifts.of(&of).map(|all| Arc::new(all) as Arc<dyn Allows>);
+        let patterns = of.adds.patterns.iter().map(|(name, form)| patterns::Added {
+            name: name.clone(),
+            project: None,
+            form: form.clone(),
+        });
+        let (paths, commands) = (of.adds.read.clone(), of.adds.execute.clone());
+        Self {
+            patterns: Arc::new(Patterns::new(patterns).allowing(allowed)),
+            denied: Arc::new(Denied::new(paths, commands)),
+            lifts,
+            of,
+        }
+    }
 }
 
 /// Why no matcher could be made of a vault that stands, in words that hold no value.
@@ -234,6 +303,12 @@ pub trait Guarded: Send + Sync {
 
     /// The matcher as the vault stands now: an empty one where the person made no vault.
     fn matcher(&self) -> Result<Matcher, Closed>;
+
+    /// Whether the vault keeps a value that is too short for the matcher, which then finds it nowhere.
+    fn keeps_a_short_one(&self) -> Result<bool, Closed>;
+
+    /// The key by which the texts are known that the person allowed, where there is one.
+    fn allow_key(&self) -> io::Result<Option<AllowKey>>;
 }
 
 /// The vault of a home.
@@ -271,6 +346,21 @@ impl Guarded for VaultOf {
 
     fn matcher(&self) -> Result<Matcher, Closed> {
         self.matcher_of(vault::standing)
+    }
+
+    fn keeps_a_short_one(&self) -> Result<bool, Closed> {
+        let vault = vault::standing(&self.0, By::Matcher);
+        let Some(vault) = vault.map_err(|error| Closed(error.to_string()))? else {
+            return Ok(false);
+        };
+        let records = vault
+            .records()
+            .map_err(|error| Closed(vault::said(&error)))?;
+        Ok(records.iter().any(|one| one.guard == Guard::TooShort))
+    }
+
+    fn allow_key(&self) -> io::Result<Option<AllowKey>> {
+        AllowKey::of(&self.0)
     }
 }
 
@@ -318,8 +408,8 @@ pub struct HomeSanitizer(Arc<Of>);
 /// What the clones of a sanitizer share.
 struct Of {
     guarded: Box<dyn Guarded>,
-    /// What ships with Hive, which holds in each project.
-    shipped: OfProject,
+    /// What ships with Hive, with what the file `sanitizer.toml` adds.
+    added: Mutex<Adds>,
     /// The values of a vault that was never read: none. It is one, so that a look that finds it again gives
     /// the same values as the look before.
     empty: OfVault,
@@ -333,9 +423,8 @@ struct Of {
     made: Condvar,
     /// Held only to read or to write what it holds, and taken after `making` where one holds both.
     held: Mutex<Option<Held>>,
-    /// The values that the looks gave since the vault and the files changed ([`Of::joined`]). Taken after
-    /// `held`.
-    joined: Mutex<Vec<Arc<Values>>>,
+    /// The values that the last look gave ([`Of::joined`]). Taken after `held`.
+    joined: Mutex<Option<Arc<Values>>>,
     /// Why it was closed when the person was told last ([`HomeSanitizer::news`]), or `None` where it was
     /// open.
     told: Mutex<Option<Closed>>,
@@ -381,6 +470,15 @@ impl HomeSanitizer {
         Self::over(Box::new(VaultOf(home.to_owned())), clock)
     }
 
+    /// The sanitizer of `home` for a command, which runs once: with what the file `sanitizer.toml` adds as it
+    /// stands now, and as a door of Hive goes by it. The daemon gives what its registry holds instead
+    /// ([`Self::adds`]).
+    pub fn as_it_stands(home: &Path, clock: Arc<dyn Clock>) -> Self {
+        let sanitizer = Self::of(home, clock);
+        sanitizer.adds(file_of(home, &Disk));
+        sanitizer
+    }
+
     /// The sanitizer over what `guarded` gives.
     pub fn over(guarded: Box<dyn Guarded>, clock: Arc<dyn Clock>) -> Self {
         Self::waiting(guarded, clock, WITHIN)
@@ -390,10 +488,7 @@ impl HomeSanitizer {
     fn waiting(guarded: Box<dyn Guarded>, clock: Arc<dyn Clock>, within: Duration) -> Self {
         Self(Arc::new(Of {
             guarded,
-            shipped: OfProject {
-                patterns: Arc::new(Patterns::new([])),
-                denied: Arc::new(Denied::new([], [])),
-            },
+            added: Mutex::new(Adds::of(InForce::default(), Lifts::None)),
             empty: OfVault(Arc::new(Matcher::empty())),
             clock,
             within,
@@ -500,17 +595,19 @@ impl HomeSanitizer {
         self.known_in(None)
     }
 
-    /// The same for a text of `project`, whose files can add patterns of their own. `None` is for a text
-    /// of no project, and for one of which nobody can say it: only what the installation adds is looked
-    /// for in it, so that the file of one project changes nothing in the texts of another.
-    pub fn known_in(&self, project: Option<ProjectId>) -> Known {
-        let patterns = self.guards_of(project).patterns.clone();
+    /// The same for a text of a project, or of none. What the file of the home adds holds in each of them.
+    pub fn known_in(&self, _: Option<ProjectId>) -> Known {
+        let (unread, patterns) = {
+            let added = lock(&self.0.added);
+            (added.of.unread, Arc::clone(&added.patterns))
+        };
+        let unread = unread.map(does_not_read);
         let of = |known: OfVault| self.0.joined(known, patterns);
         let behind = self.behind();
         let held = lock(&self.0.held);
         let why = match held.as_ref().map(|held| &held.values) {
             Some(Err(why)) => why.clone(),
-            Some(Ok(values)) => match behind {
+            Some(Ok(values)) => match behind.or(unread) {
                 None => return Known::Now(of(values.clone())),
                 Some(why) => why,
             },
@@ -525,16 +622,132 @@ impl HomeSanitizer {
         }
     }
 
-    /// The patterns that a text of a project is searched by, and what a call of it may not read or run. No
-    /// file adds to what ships with Hive yet, so it is the same in each.
-    fn guards_of(&self, _: Option<ProjectId>) -> &OfProject {
-        &self.0.shipped
+    /// Takes what the file `sanitizer.toml` adds, as [`in_force`](hive_registry::kinds::sanitizer::in_force) reads
+    /// it from the snapshot of the registry. Whoever holds the snapshot gives it at the start and after each change.
+    ///
+    /// **What the file allows is looked for all the same.** A process of a session runs as the same user as the person
+    /// and can write an entry, and nobody tells the person yet of one that they did not make. So no door of Hive lets
+    /// a text pass by an entry ([`Self::no_door_allows`]), and `hive sanitize` alone does
+    /// ([`Self::adds_and_allows`]). It says whether the file is another than before.
+    pub fn adds(&self, file: InForce) -> bool {
+        self.holds(file, Lifts::None)
     }
 
-    /// What no call of `project` may read and run: what ships with Hive, and what the files of the
-    /// installation and of the project add.
-    pub fn denied_in(&self, project: Option<ProjectId>) -> Arc<Denied> {
-        Arc::clone(&self.guards_of(project).denied)
+    /// The same for `hive sanitize`, in which what the person allowed passes by the key of the home. The key is read
+    /// each time, so that nothing passes any more by one that is gone.
+    pub fn adds_and_allows(&self, file: InForce) {
+        let lifts = if file.adds.allowed.is_empty() {
+            Lifts::None
+        } else {
+            match self.0.guarded.allow_key() {
+                Ok(Some(key)) => Lifts::By(key),
+                Ok(None) => Lifts::NoKey("it is not there".to_owned()),
+                Err(why) => Lifts::NoKey(why.to_string()),
+            }
+        };
+        self.holds(file, lifts);
+    }
+
+    fn holds(&self, file: InForce, lifts: Lifts) -> bool {
+        let is_held = {
+            let added = lock(&self.0.added);
+            added.of == file && added.lifts == lifts
+        };
+        if !is_held {
+            // It is made before the lock is taken, since whoever searches a text takes it.
+            let now = Adds::of(file, lifts);
+            *lock(&self.0.added) = now;
+        }
+        !is_held
+    }
+
+    /// The places of `text` that pass by an entry of the file, each with the entries by which it does: whoever wrote
+    /// one, the person reads that it was used. What is found there all the same, since something else reaches over it,
+    /// is a place too.
+    pub fn passed(&self, text: &[u8]) -> Vec<(Range<usize>, Vec<AllowedText>)> {
+        /// Before the number of an entry in the name under which it is found.
+        const ENTRY: &str = "entry-";
+        let (patterns, force, allowed) = {
+            let added = lock(&self.0.added);
+            let Some(allowed) = added.lifts.of(&added.of) else {
+                return Vec::new();
+            };
+            (Arc::clone(&added.patterns), added.of.clone(), allowed)
+        };
+        let names = move |pattern: &PatternName, text: &[u8]| {
+            let entry = allowed.entry(pattern, text)?;
+            let pattern = format!("{ENTRY}{entry}").parse().ok()?;
+            let project = None;
+            Some(SecretRef::Pattern { pattern, project })
+        };
+        let Masked::Rewritten(found) = mask(text, &patterns.those_of(&names)) else {
+            return Vec::new();
+        };
+        let entry = |secret: &SecretRef| {
+            let SecretRef::Pattern { pattern, .. } = secret else {
+                return None;
+            };
+            let nth: usize = pattern.as_str().strip_prefix(ENTRY)?.parse().ok()?;
+            force.adds.allowed.get(nth).cloned()
+        };
+        let places = found.places().iter();
+        let places = places.map(|place| {
+            let entries = place.secrets.iter().filter_map(entry).collect();
+            (place.was.clone(), entries)
+        });
+        places.collect()
+    }
+
+    /// What the person is told of the file that was taken last: at which lines an entry does not hold, and that no
+    /// door goes by what it allows. `hive sanitize` says it, and the log of the daemon ([`Self::for_the_log`]).
+    pub fn of_the_file(&self) -> Vec<String> {
+        let out = left_out(&lock(&self.0.added).of);
+        out.into_iter().chain(self.no_door_allows()).collect()
+    }
+
+    /// The same for the log of the daemon, which says first that the file does not read, where it does not.
+    pub fn for_the_log(&self) -> Vec<String> {
+        let unread = self.unread().map(|line| does_not_read(line).0);
+        unread.into_iter().chain(self.of_the_file()).collect()
+    }
+
+    /// That no door of Hive goes by what the file allows, where it allows something.
+    pub fn no_door_allows(&self) -> Option<String> {
+        let allows = !lock(&self.0.added).of.adds.allowed.is_empty();
+        allows.then(|| {
+            format!(
+                "what is allowed in `{FILE}` passes `hive sanitize` alone. In its sessions and in what it stores Hive \
+                 looks for it all the same, since it cannot tell the person yet of an entry that they did not make"
+            )
+        })
+    }
+
+    /// Why nothing passes of what the person allowed, where the file allows a text and its key does not read.
+    pub fn lifts_nothing(&self) -> Option<String> {
+        let added = lock(&self.0.added);
+        let Lifts::NoKey(why) = &added.lifts else {
+            return None;
+        };
+        Some(format!(
+            "what is allowed in `{FILE}` is looked for all the same, since `{}` in the home of Hive, the key \
+             by which Hive knows these texts, cannot be read: {why}",
+            allowed::KEY
+        ))
+    }
+
+    /// Whether the vault keeps a value that is too short for the matcher, so that nobody finds it in a text.
+    pub fn keeps_a_short_one(&self) -> Result<bool, Closed> {
+        self.0.guarded.keeps_a_short_one()
+    }
+
+    /// The line at which the file `sanitizer.toml` does not read, or `None` where it does and where none stands.
+    pub fn unread(&self) -> Option<u32> {
+        lock(&self.0.added).of.unread
+    }
+
+    /// What no call of a project may read and run: what ships with Hive, and what the file of the home adds.
+    pub fn denied_in(&self, _: Option<ProjectId>) -> Arc<Denied> {
+        Arc::clone(&lock(&self.0.added).denied)
     }
 
     /// What stands in a text that Hive is about to send into a session of `project`: a prompt, a steer, a
@@ -636,17 +849,52 @@ impl Of {
     /// are, so that whoever looks twice sees that nothing changed and searches nothing again.
     fn joined(&self, known: OfVault, patterns: Arc<Patterns>) -> Arc<Values> {
         let mut joined = lock(&self.joined);
-        joined.retain(|last| Arc::ptr_eq(&last.known.0, &known.0));
-        let last = joined
-            .iter()
-            .find(|last| Arc::ptr_eq(&last.patterns, &patterns));
-        if let Some(last) = last {
+        let is_same = |last: &&Arc<Values>| {
+            Arc::ptr_eq(&last.known.0, &known.0) && Arc::ptr_eq(&last.patterns, &patterns)
+        };
+        if let Some(last) = joined.as_ref().filter(is_same) {
             return Arc::clone(last);
         }
         let values = Arc::new(Values { known, patterns });
-        joined.push(Arc::clone(&values));
+        *joined = Some(Arc::clone(&values));
         values
     }
+}
+
+/// What the file `sanitizer.toml` of `home` adds, as `files` hold it now.
+pub fn file_of(home: &Path, files: &dyn Files) -> InForce {
+    let kinds = Kinds::new().with(SanitizerKind);
+    in_force(&load(&kinds, &[Root::Home(home.to_owned())], files))
+}
+
+/// At which lines of the file an entry stands that does not hold, so that nobody looks for it, or `None` where each
+/// holds. The words hold nothing of an entry, since one can hold a secret.
+pub fn left_out(file: &InForce) -> Option<String> {
+    const NAMED: usize = 8;
+    let mut lines: Vec<String> = (file.adds.problems.iter())
+        .map(|problem| problem.line.to_string())
+        .collect();
+    lines.dedup();
+    let many = if lines.len() == 1 { "" } else { "s" };
+    let more = if lines.len() > NAMED {
+        " and others"
+    } else {
+        ""
+    };
+    lines.truncate(NAMED);
+    (!lines.is_empty()).then(|| {
+        format!(
+            "what does not hold in `{FILE}` is not looked for, at line{many} {}{more}: `hive check` says why",
+            lines.join(", ")
+        )
+    })
+}
+
+/// Why the sanitizer is closed where the file of the home does not read at this line.
+fn does_not_read(line: u32) -> Closed {
+    Closed(format!(
+        "the file `{FILE}` in the home of Hive does not read, at line {line}, so nobody knows what it adds: `hive check` says what is wrong there"
+    ))
 }
 
 /// What a lock holds, also after a thread that held it panicked: what it holds is written whole.

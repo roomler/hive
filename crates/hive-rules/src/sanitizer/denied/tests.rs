@@ -574,6 +574,7 @@ fn each_program_of_the_table_shows_a_file() {
     rows.push(("git log".to_owned(), "git log -p .env".to_owned()));
     rows.push(("git grep".to_owned(), "git grep x .env".to_owned()));
     rows.push(("cmp".to_owned(), "cmp -l .env b".to_owned()));
+    rows.push(("hive sanitize".to_owned(), "hive sanitize .env".to_owned()));
     for (name, text) in &rows {
         assert_eq!(command(text), Some(reads("**/.env")), "{name}");
     }
@@ -628,6 +629,9 @@ fn a_command_of_a_shell_is_refused_where_it_shows_a_secret() {
         ("", "git diff -- . ':!.env'"),
         ("", "git diff -- . ':(exclude)*.pem'"),
         ("", "git cat-file -e HEAD:.env"),
+        // It masks what it knows, and prints the rest of the file.
+        (ENV, "hive sanitize .env"),
+        ("", "hive sanitize --check .env"),
         ("", "git grep -n '\\.env'"),
         ("", "git grep -n \"process\\.env\" -- src"),
         ("", "git grep -l DB_ -- .env"),
@@ -1246,7 +1250,8 @@ fn a_command_that_prints_the_environment_is_refused() {
 fn what_the_person_adds_is_denied_beside_what_ships() {
     let denied = Denied::new(
         ["**/customers.csv".parse().expect("a path")],
-        ["kubectl get  secret".into(), "Vault".into(), " ".into()],
+        ["kubectl get  secret", "Vault", "scripts/dump.sh"]
+            .map(|command| command.parse().expect("a command")),
     );
     let of = |text: &str| {
         let words: Vec<&str> = text.split(' ').collect();
@@ -1275,13 +1280,26 @@ fn what_the_person_adds_is_denied_beside_what_ships() {
         let refused = denied.call("Bash", &ToolClass::Execute, &input);
         assert_eq!(why(refused), secret, "{text}");
     }
+    // A script by itself, and not where a shell is given it.
+    for (text, is_refused) in [
+        ("scripts/dump.sh --all", true),
+        ("./scripts/dump.sh", true),
+        ("bash scripts/dump.sh", false),
+    ] {
+        let input = raw(&json!({"command": text}));
+        let refused = denied.call("Bash", &ToolClass::Execute, &input);
+        assert_eq!(why(refused).is_some(), is_refused, "{text}");
+    }
 }
 
 /// What is added holds without the exceptions of what ships.
 #[test]
 fn what_is_added_holds_for_a_name_that_passes_otherwise() {
     let paths = ["**/ca.pem", "**/.env.example"].map(|path| path.parse().expect("a path"));
-    let denied = Denied::new(paths, ["printenv".into(), "export".into()]);
+    let denied = Denied::new(
+        paths,
+        ["printenv", "export"].map(|command| command.parse().expect("a command")),
+    );
     let of = |text: &str| {
         let words: Vec<&str> = text.split(' ').collect();
         denied.command(ran(&words, &[]))

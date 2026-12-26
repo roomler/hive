@@ -6,7 +6,7 @@
 
 /// A program that shows what the files among its words hold.
 pub(super) struct Shows {
-    /// Its names, in small letters. A command of `git` is named with it: `git show`.
+    /// Its names, in small letters. A command of `git` or of `hive` is named with it: `git show`.
     pub(super) names: &'static [&'static str],
     /// How its options are written.
     writes: Writes,
@@ -324,6 +324,12 @@ pub(super) const SHOWS: &[Shows] = &[
         ],
         ..PLAIN
     },
+    // It masks the values of the vault and the known forms, and no other password.
+    Shows {
+        names: &["hive sanitize"],
+        hides: &["--check"],
+        ..PLAIN
+    },
     Shows {
         names: &["git log"],
         takes: &[
@@ -410,9 +416,9 @@ struct Read<'w> {
 /// one that it is given behind `<`.
 pub(super) fn shown<'w>(program: &str, words: &[&'w str]) -> Option<Vec<&'w str>> {
     let row = |name: &str| SHOWS.iter().find(|row| row.names.contains(&name));
-    if program == "git" {
-        let (command, words) = of_git(words)?;
-        let row = row(&format!("git {command}"))?;
+    if ["git", "hive"].contains(&program) {
+        let (command, words) = command_of(words)?;
+        let row = row(&format!("{program} {command}"))?;
         // A file of a commit is shown whole, whatever the options say of the commit: `git show --stat main:.env`.
         let of_a_commit = || {
             let mut words = row.read(words).others;
@@ -429,8 +435,8 @@ pub(super) fn shows_what_it_reads(program: &str) -> bool {
     SHOWS.iter().any(|row| row.names.contains(&program))
 }
 
-/// The command among the words of `git`, and the words behind it.
-fn of_git<'a, 'w>(words: &'a [&'w str]) -> Option<(&'w str, &'a [&'w str])> {
+/// The command among the words of `git` or of `hive`, and the words behind it.
+fn command_of<'a, 'w>(words: &'a [&'w str]) -> Option<(&'w str, &'a [&'w str])> {
     let mut at = 0;
     while let Some(word) = words.get(at) {
         if !word.starts_with('-') {

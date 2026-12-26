@@ -12,7 +12,7 @@ docs/concepts/project.md #1 toml .hive/project.toml: loads, project
 docs/concepts/project.md #2 toml ~/.hive/projects/clients/acme/project.toml: loads, project
 docs/concepts/rotation.md #1 markdown: not a definition
 docs/concepts/router.md #1 toml .hive/router.toml: loads, router
-docs/concepts/sanitizer.md #1 toml ~/.hive/sanitizer.toml: waits for B30, sanitizer
+docs/concepts/sanitizer.md #1 toml ~/.hive/sanitizer.toml: loads, sanitizer
 docs/concepts/scheduler.md #1 toml .hive/schedules.toml: waits for B47, schedule
 docs/concepts/swarm.md #1 yaml .hive/swarms/feature-delivery.yaml: loads, swarm
 docs/concepts/task-and-checklist.md #1 yaml: not a definition

@@ -12,6 +12,7 @@ use proptest::sample::{Index, select};
 use super::super::mask::{Masked, mask};
 use super::super::steps;
 use super::super::tests::{Planted, pattern};
+use super::allowed::NoPrint;
 use super::*;
 
 mod lists;
@@ -839,6 +840,93 @@ fn a_pattern_of_the_person_is_found_as_it_is_written() {
     assert_eq!(masked(&secret), secret);
 }
 
+/// The patterns that ship with Hive with `forms` beside them, each with a name of its own.
+fn with(forms: impl IntoIterator<Item = String>) -> Patterns {
+    Patterns::new(forms.into_iter().enumerate().map(|(nth, form)| Added {
+        name: format!("a{nth}").parse().expect("a name"),
+        project: None,
+        form: (form.parse()).unwrap_or_else(|why| panic!("{form}: {why:?}")),
+    }))
+}
+
+/// What the search for one form takes is said by the form, so that a file can be held to a bound: for a form of
+/// one class and for one of many parts, over the texts that make each take longest.
+#[test]
+fn a_form_takes_no_more_steps_than_it_says() {
+    // A row that ends within its bound, with a beginning at each fourth sign.
+    let short = format!("{}!", "qzq-".repeat(225));
+    for (form, texts) in [
+        ("qqq[q]{12}", vec!["q", "qqq!", "qqqqqqqqqqqqqq!"]),
+        ("qqq[q]{12,1000}", vec!["q", "qqq!", "qqqqqqqqqqqqqq!"]),
+        ("qqq-[q-]{12,900}", vec!["qqq-", "qqq-q", "q", "qqq-!"]),
+        ("qzq-[a-z-]{500,1000}", vec!["qzq-", "a", "qzq-!", &short]),
+        ("qzq[a-z]{1,100}[0-9]{12}", vec!["qzq", "qzq1", "qzqzq12"]),
+        ("qqq[q]{1,60}[qa]{1,60}[qb]{12}", vec!["q", "qqa", "qqqb"]),
+        (
+            "qqqa{2}b{2}[a-z]{9}q{3}",
+            vec!["qqqaabb", "qqqaabbqqqqqqqqqqqq", "q"],
+        ),
+        (
+            "qqq-[q]{8}-[q]{4}-[q-]{12}",
+            vec!["qqq-", "qqq-qqqqqqqq-", "q"],
+        ),
+    ] {
+        let takes = form.parse::<Form>().expect("a form").steps();
+        let patterns = with([form.to_owned()]);
+        for text in texts {
+            let text = text.repeat(16 * 1024 / text.len());
+            // The search itself looks at each place, and at the patterns that begin as the text does there.
+            steps::within((takes + 4) * text.len(), || patterns.find(text.as_bytes()));
+        }
+    }
+    // Parts of one length each take little, however many they are.
+    let parts: Form = "tok_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+        .parse()
+        .expect("a form");
+    let row: Form = "tok_[0-9a-f]{32}".parse().expect("a form");
+    assert_eq!((parts.steps(), parts.cost(), row.cost()), (13, 172, 22));
+    let wide: Form = "qqq[q]{1,60}[q]{12}".parse().expect("a form");
+    let apart: Form = "qza[q]{1,60}[q]{12}".parse().expect("a form");
+    assert!(
+        wide.steps() > 2 * apart.steps(),
+        "a beginning within another is asked more often"
+    );
+}
+
+/// What a form costs goes with what was measured: a form that is asked at each byte costs most, whether by a beginning
+/// that stands within itself, by a short row behind a long one, or by many parts.
+#[test]
+fn a_form_that_is_asked_often_costs_more() {
+    let cost = |form: &str| form.parse::<Form>().expect("a form").cost();
+    let begins = "q".repeat(16);
+    for (little, much) in [
+        ("itk_[a-z]{32}", "qqq[a-z]{32}"),
+        (&format!("{begins}[q]{{12}}"), &format!("{begins}[q]")),
+        ("qqq[q]{12}", "qqq[q][q][q][q][q][q][q][q][q][q][q][q]"),
+    ] {
+        assert!(cost(much) > 3 * cost(little) / 2, "{much} beside {little}");
+    }
+    // As many of these fit into 1536 as were measured to take less than 40 ms for 100 KB.
+    let fits = |form: &str| 1536 / cost(form);
+    assert_eq!(fits(&format!("{begins}[q]")), 11);
+    assert_eq!(fits("acme_[A-Za-z0-9]{32}"), 69);
+}
+
+/// However many patterns a file adds that find the same, the hits stay few and the secret gives way whole.
+#[test]
+fn many_patterns_that_find_the_same_give_few_hits() {
+    let text = "qqq".repeat(1024);
+    let patterns = with((0..64).map(|nth| format!("qqq[q]{{{}}}", 12 + nth)));
+    let hits = patterns.find(text.as_bytes());
+    assert_eq!(hits.len(), 8, "one goes on with what it found before");
+    assert!(by(&patterns, &text).starts_with("[masked: looks like a"));
+    // Each says its own name where fewer find something, and far from one another each is a hit of its own.
+    let both = with(["qza-[a-z]{12}", "qza-[a-c]{12,20}"].map(Into::into));
+    let hits = both.find(b"qza-abcabcabcabc, qza-abcabcabcabcabc");
+    let is: Vec<_> = hits.iter().map(|hit| (hit.start, hit.end)).collect();
+    assert_eq!(is, [(0, 16), (0, 16), (18, 34), (18, 37)]);
+}
+
 #[test]
 fn a_secret_is_found_in_the_escapes_of_json_and_of_an_address() {
     for (name, stays, secret) in one_of_each() {
@@ -990,11 +1078,295 @@ proptest! {
         }
     }
 
+    /// The search asks at few of the beginnings and gives few hits, and finds each byte that it would find at every
+    /// one of them.
+    #[test]
+    fn what_an_added_form_finds_is_all_that_it_would_find_at_each_beginning(
+        text in "[ab-]{0,90}",
+        form in select(vec![
+            "ab-[ab-]{9}", "ab-[ab-]{9,14}", "ab-[ab-]{12,40}", "aaa[a]{9,12}", "aaa[ab]{9,11}", "a-a-[a-]{8,10}",
+            "ab-[ab]{2,6}-[ab-]{6,9}", "aaab{1,3}[a-]{9,12}", "aba[ab]{5,20}-[b]{3}",
+        ]),
+    ) {
+        let read: Form = form.parse().expect("a form");
+        let mut wanted = vec![false; text.len()];
+        for at in 0..text.len() {
+            let length = read.at(&text.as_bytes()[at..]).unwrap_or(0);
+            wanted[at..at + length].fill(true);
+        }
+        let mut found = vec![false; text.len()];
+        for hit in with([form.to_owned()]).find(text.as_bytes()) {
+            found[hit.start..hit.end].fill(true);
+        }
+        prop_assert_eq!(found, wanted, "{} in {}", form, text);
+    }
+
     #[test]
     fn a_hit_lies_in_the_text_and_names_a_pattern(text in proptest::collection::vec(any::<u8>(), 0..200)) {
         for hit in Patterns::new([]).find(&text) {
             prop_assert!(hit.start < hit.end && hit.end <= text.len());
             prop_assert_ne!(hit.secret, pattern("none"));
         }
+    }
+}
+
+/// What the person allowed in a test: these texts, each for one pattern.
+#[derive(Debug)]
+struct These(Vec<(&'static str, String)>);
+
+impl Allows for These {
+    fn allows(&self, pattern: &PatternName, text: &[u8]) -> bool {
+        let is = |(name, allowed): &(&str, String)| {
+            *name == pattern.as_str() && allowed.as_bytes() == text
+        };
+        self.0.iter().any(is)
+    }
+}
+
+/// The patterns of Hive where these texts are allowed.
+fn allowing<const N: usize>(texts: [(&'static str, &str); N]) -> Patterns {
+    let texts = texts.map(|(name, text)| (name, text.to_owned()));
+    Patterns::new([]).allowing(Some(Arc::new(These(texts.into()))))
+}
+
+/// What the person allowed passes wherever it stands and however it is written, for the pattern that found
+/// it, and what only begins like it does not.
+#[test]
+fn what_the_person_allowed_passes_and_nothing_beside_it() {
+    let token = format!("ghp_{}", letters(36));
+    let other = format!("ghp_{}", drawn(BIG, 36));
+    let patterns = allowing([("github-token", &token)]);
+    let within = serde_json::json!({"a": format!("{token}\n{token}")}).to_string();
+    for text in [token.clone(), format!("a {token}, b"), within] {
+        assert_eq!(by(&patterns, &text), text);
+        assert_ne!(masked(&text), text, "the case is none");
+    }
+    let is = looks("github-token");
+    assert_eq!(
+        by(&patterns, &format!("{token} {other}")),
+        format!("{token} {is}")
+    );
+    assert_eq!(by(&patterns, &format!("{token}A")), is);
+    // It was allowed for another pattern, and where two find it, for one of them.
+    assert_eq!(by(&allowing([("npm-token", &token)]), &token), is);
+    let these = These(vec![("github-token", token.clone())]);
+    let both = with(["ghp_[A-Za-z0-9]{36}".to_owned()]).allowing(Some(Arc::new(these)));
+    assert_ne!(by(&both, &token), token);
+}
+
+/// A secret that begins within a text that is allowed, and goes on behind it, is another one: it is found as where
+/// nothing is allowed. What stands within the allowed text alone is a part of it.
+#[test]
+fn a_secret_that_reaches_out_of_an_allowed_text_is_found() {
+    let (one, other) = (letters(30), drawn(BIG, 32));
+    let first = format!("{one}=Bearer");
+    let (jwt, next) = (
+        token(),
+        format!("eyJ{}.eyJ{}.{}", letters(20), drawn(BIG, 60), letters(43)),
+    );
+    let head = next.split_once('.').expect("it has parts").0;
+    let joined = format!("{jwt}-{head}");
+    for (name, allowed, text, hidden, stays) in [
+        (
+            "bearer-token",
+            &first,
+            format!("Bearer {first} {other}"),
+            &other,
+            true,
+        ),
+        // What is left of the first of these is another token, which nobody allowed.
+        (
+            "signed-token",
+            &joined,
+            format!("{jwt}-{next}"),
+            &next,
+            false,
+        ),
+    ] {
+        let now = by(&allowing([(name, allowed)]), &text);
+        assert!(!now.contains(&hidden[hidden.len() - 12..]), "{name}: {now}");
+        assert_eq!(now.contains(&allowed[..20]), stays, "{name}: {now}");
+        assert!(now.contains(&looks(name)), "{name}: {now}");
+        assert_ne!(masked(&text), now, "{name}");
+    }
+}
+
+/// Of two allowed texts that begin at one place the longer one passes whole, whichever is looked for first.
+#[test]
+fn the_longer_of_two_allowed_texts_at_one_place_passes_whole() {
+    let (short, long) = ("qqqabcdefghij", "qqqabcdefghij-klmnopqrs");
+    for forms in [
+        ["qqq[a-z]{10}", "qqq[a-z-]{20}"],
+        ["qqq[a-z-]{20}", "qqq[a-z]{10}"],
+    ] {
+        let patterns = Patterns::new(forms.map(|form| Added {
+            name: "acme".parse().expect("a name"),
+            project: None,
+            form: form.parse().expect("a form"),
+        }));
+        assert_ne!(by(&patterns, long), long, "the case is none");
+        let allows = [short, long].map(|text| ("acme", text.to_owned()));
+        let patterns = patterns.allowing(Some(Arc::new(These(allows.into()))));
+        assert_eq!(by(&patterns, long), long, "{forms:?}");
+    }
+}
+
+/// An address is asked at its `://` and finds its password far behind a setting that is asked later. The password
+/// that is allowed passes, and the one before it does not.
+#[test]
+fn a_secret_that_stands_before_an_allowed_text_is_found() {
+    let (allowed, other) = ("test-pass-word-1", "Zk9-planted-Word-77");
+    let text = format!(
+        "jdbc:sqlserver://db.example;user=sa;password={other};proxy=me:{allowed}@proxy.example"
+    );
+    let now = by(&allowing([("connection-string", allowed)]), &text);
+    assert!(!now.contains(other) && now.contains(allowed), "{now}");
+    let plain = masked(&text);
+    assert!(
+        !plain.contains(other) && !plain.contains(allowed),
+        "{plain}"
+    );
+}
+
+/// Of three secrets in one text, written in any of these ways, no other passes than the one that is allowed, but where
+/// it would without that too. In some hundreds of the texts the allowed one does.
+#[test]
+fn an_allowed_text_lets_no_other_by() {
+    let words = [
+        "test-pass-word-1",
+        "Zk9-planted-Word-77",
+        "qW7-planted-Word-5",
+    ];
+    let ways: [fn(&str) -> String; 6] = [
+        |word| format!("postgres://app:{word}@db.example/main"),
+        |word| format!("jdbc:sqlserver://db.example;user=sa;password={word}"),
+        |word| format!("proxy=me:{word}@proxy.example"),
+        |word| format!("pwd={word}"),
+        |word| format!("https://host.example/a?password={word}"),
+        |word| format!("x:{word}@h"),
+    ];
+    let allowing = words.map(|word| allowing([("connection-string", word)]));
+    let mut lifted = 0;
+    for nth in 0..ways.len().pow(3) {
+        let picked = [nth / 36, nth / 6 % 6, nth % 6];
+        for between in [";", " ", "&", "\n"] {
+            let parts: Vec<String> = (picked.iter().zip(words))
+                .map(|(&way, word)| ways[way](word))
+                .collect();
+            let text = parts.join(between);
+            let plain = masked(&text);
+            for (allowed, patterns) in words.iter().zip(&allowing) {
+                let now = by(patterns, &text);
+                for word in words.iter().filter(|word| *word != allowed) {
+                    let is_lost = now.contains(word) && !plain.contains(word);
+                    assert!(!is_lost, "{word} beside {allowed}: {text}");
+                }
+                lifted += usize::from(now.contains(allowed) && !plain.contains(allowed));
+            }
+        }
+    }
+    assert!(lifted > 500, "the case is none: {lifted}");
+}
+
+/// What passes is told by the finder that names it: the finds that have a name, each under it, and nothing else.
+#[test]
+fn a_part_of_what_is_found_is_found_under_another_name() {
+    let (one, other) = (
+        format!("ghp_{}", letters(36)),
+        format!("glpat-{}", letters(20)),
+    );
+    let (named, patterns) = (one.clone(), Patterns::new([]));
+    let names = move |pattern: &PatternName, text: &[u8]| {
+        let is_it = pattern.as_str() == "github-token" && text == named.as_bytes();
+        is_it.then(|| SecretRef::Pattern {
+            pattern: "entry-3".parse().expect("a name"),
+            project: None,
+        })
+    };
+    let finder = patterns.those_of(&names);
+    let text = format!("a {one} and {other}, {{\"a\":\"\\u0067{}\"}}", &one[1..]);
+    let Masked::Rewritten(found) = mask(text.as_bytes(), &finder) else {
+        panic!("two places have a name: {text}");
+    };
+    let places: Vec<&str> = (found.places().iter())
+        .map(|place| &text[place.was.clone()])
+        .collect();
+    assert_eq!(places, [one.clone(), format!("\\u0067{}", &one[1..])]);
+    for place in found.places() {
+        let [SecretRef::Pattern { pattern, .. }] = &place.secrets[..] else {
+            panic!("one name: {place:?}");
+        };
+        assert_eq!(pattern.as_str(), "entry-3");
+    }
+    assert_eq!(mask(other.as_bytes(), &finder), Masked::Clean);
+}
+
+/// What stands at a place is told by each pattern that finds something there and did not have it allowed.
+#[test]
+fn what_is_found_at_a_place_is_told_by_each_pattern() {
+    let token = format!("ghp_{}", letters(36));
+    let added = |form: &str| Added {
+        name: "of-mine".parse().expect("a name"),
+        project: None,
+        form: form.parse().expect("a form"),
+    };
+    let patterns = || Patterns::new([added("ghp_[A-Za-z0-9]{20}")]);
+    let text = format!("a {token} b");
+    let names = |patterns: &Patterns, at| -> Vec<(String, Range<usize>)> {
+        let found = patterns.found_at(text.as_bytes(), at).into_iter();
+        found.map(|(name, at)| (name.to_string(), at)).collect()
+    };
+    let (whole, part) = (2..2 + token.len(), 2..26);
+    let both = [
+        ("github-token".to_owned(), whole.clone()),
+        ("of-mine".to_owned(), part.clone()),
+    ];
+    for at in [2, 25] {
+        let mut now = names(&patterns(), at);
+        now.sort_by(|one, other| one.0.cmp(&other.0));
+        assert_eq!(now, both, "{at}");
+    }
+    assert_eq!(names(&patterns(), 26), both[..1]);
+    for at in [0, 1, whole.end] {
+        assert_eq!(names(&patterns(), at), []);
+    }
+    let these = These(vec![("github-token", token.clone())]);
+    let patterns = patterns().allowing(Some(Arc::new(these)));
+    assert_eq!(names(&patterns, 2), both[1..]);
+}
+
+/// Neither a value of the vault nor what stands in one is lifted by an allowance.
+#[test]
+fn a_known_value_is_never_allowed() {
+    let token = format!("ghp_{}", letters(36));
+    let patterns = allowing([("github-token", &token)]);
+    let known = Planted::new(&[(&token, "vault:shop/db")]);
+    let both = Together {
+        known: &known,
+        patterns: &patterns,
+    };
+    assert!(matches!(
+        mask(token.as_bytes(), &both),
+        Masked::Rewritten(_)
+    ));
+}
+
+#[test]
+fn a_print_reads_as_it_is_written() {
+    let print = TextPrint([0xa1; 32]);
+    assert_eq!(print.to_string(), "a1".repeat(32));
+    assert_eq!(print.to_string().parse(), Ok(print));
+    let mut low = [0; 32];
+    low[31] = 0x0f;
+    assert_eq!(TextPrint(low).to_string().parse(), Ok(TextPrint(low)));
+    for wrong in [
+        "",
+        "a1",
+        &"g".repeat(64),
+        &"A1".repeat(32),
+        &"a".repeat(63),
+        &"a".repeat(65),
+    ] {
+        assert_eq!(wrong.parse::<TextPrint>(), Err(NoPrint), "{wrong}");
     }
 }
