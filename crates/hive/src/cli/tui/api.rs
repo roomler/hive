@@ -1,6 +1,12 @@
 //! The cockpit's way to ask the API: the client of the command line (`crate::cli::client`), which
 //! finds the daemon through `api.json` and takes an answer only where it proves the nonce.
 //!
+//! The reads ([`Api::get`]) of an [`Asker`] go over one connection that is kept from one load to the
+//! next ([`Keeping`]). A load opens a new one only where the daemon closed the last, as it does
+//! after two idle minutes, where it needs the room and as it stops, or where an answer did not let
+//! it stand. The thread that loads and the one that calls hold an asker each, so an open terminal
+//! UI keeps two such connections at most. A call that acts goes on a connection of its own.
+//!
 //! The client is found again after an answer of `401`, after a connection that was refused, and
 //! after an answer that was not proven: a daemon that restarted listens with a new token, and
 //! perhaps at a new port.
@@ -39,7 +45,9 @@ use hive_tui::cockpit::{Undone, why};
 use hive_tui::extend::Ask;
 use hive_tui::load::{Api, Asked};
 
-use crate::cli::client::{Answered, CONNECT_MOST, Client, Commanded, NotTheDaemon, Unsure};
+use crate::cli::client::{
+    Answered, CONNECT_MOST, Client, Commanded, Keeping, NotTheDaemon, Unsure,
+};
 use crate::daemon::home::{NotOwn, read_api_file};
 use crate::daemon::lock::HomeLock;
 use crate::daemon::starting::{self, Step, Word};
@@ -66,10 +74,11 @@ impl From<Asked> for Ended {
     }
 }
 
-/// The client of the home, found when it is first needed.
+/// The client of the home, found when it is first needed, and the connection that it keeps for its
+/// reads.
 pub struct Asker {
     home: PathBuf,
-    client: Option<Client>,
+    client: Option<Keeping>,
     /// How long a request waits for its answer: [`WAIT`].
     wait: Duration,
 }
@@ -90,7 +99,7 @@ impl Asker {
         let before = starting::word(&self.home);
         if self.client.is_none() {
             let found = Client::find(&self.home).map_err(|error| self.not_sent(&not_found(&error)));
-            self.client = Some(found?);
+            self.client = Some(Keeping::new(found?));
         }
         // The lock is looked at only where nothing listens and nothing says that it starts, since the
         // look takes it for a moment.
@@ -103,9 +112,13 @@ impl Asker {
         let answered = if ask.method == "POST" {
             self.command(&ask.target, &ask.body)
         } else {
-            self.ask(ask.method, &ask.target, &ask.body)
-                .map(|_| ())
-                .map_err(Ended::from)
+            self.ask(|client, wait| {
+                client
+                    .client()
+                    .ask(ask.method, &ask.target, &ask.body, wait)
+            })
+            .map(|_| ())
+            .map_err(Ended::from)
         };
         answered.map_err(|Ended { asked, again }| {
             if let Some(word) = of_the_front(&asked, before, starting::word(&self.home)) {
@@ -135,23 +148,28 @@ impl Asker {
     /// conflict, a refusal and every other answer read as those of a request.
     fn command(&mut self, target: &str, body: &[u8]) -> Result<(), Ended> {
         let mut again = false;
-        self.with_client(|client, wait| match client.command(target, body, wait) {
-            Ok(commanded) => Ok(taken(commanded)),
-            Err(error) => match Unsure::of(&error) {
-                Some(unsure) => {
-                    again = true;
-                    Ok(taken(unsure.said.clone()))
-                }
-                None => Err(error),
+        self.with_client(
+            |client, wait| match client.client().command(target, body, wait) {
+                Ok(commanded) => Ok(taken(commanded)),
+                Err(error) => match Unsure::of(&error) {
+                    Some(unsure) => {
+                        again = true;
+                        Ok(taken(unsure.said.clone()))
+                    }
+                    None => Err(error),
+                },
             },
-        })
+        )
         .map_err(|asked| Ended { asked, again })
     }
 
-    /// Asks one request of the daemon, and gives the body of an answer of `2xx`.
-    fn ask(&mut self, method: &str, target: &str, body: &[u8]) -> Result<Vec<u8>, Asked> {
+    /// Asks the daemon one request, which `asks` makes, and gives the body of an answer of `2xx`.
+    fn ask(
+        &mut self,
+        asks: impl FnOnce(&mut Keeping, Duration) -> io::Result<Answered>,
+    ) -> Result<Vec<u8>, Asked> {
         self.with_client(|client, wait| {
-            let Answered { status, body } = client.ask(method, target, body, wait)?;
+            let Answered { status, body } = asks(client, wait)?;
             Ok(if (200..300).contains(&status) {
                 Ok(body)
             } else {
@@ -160,18 +178,20 @@ impl Asker {
         })
     }
 
-    /// Asks through the client of the home. The client is found where there is none, and dropped
-    /// after every failure but a refusal of another status than `401`, so the next request reads
-    /// `api.json` again.
+    /// Asks through the client of the home. The client is found where there is none, and dropped,
+    /// with the connection that it keeps, after every failure but a refusal of another status than
+    /// `401`, so the next request reads `api.json` again.
     fn with_client<T>(
         &mut self,
-        asks: impl FnOnce(&Client, Duration) -> io::Result<Result<T, Asked>>,
+        asks: impl FnOnce(&mut Keeping, Duration) -> io::Result<Result<T, Asked>>,
     ) -> Result<T, Asked> {
-        let client = match self.client.take() {
+        let mut client = match self.client.take() {
             Some(client) => client,
-            None => Client::find(&self.home).map_err(|error| not_found(&error))?,
+            None => Client::find(&self.home)
+                .map(Keeping::new)
+                .map_err(|error| not_found(&error))?,
         };
-        let answered = asks(&client, self.wait)
+        let answered = asks(&mut client, self.wait)
             .unwrap_or_else(|error| Err(not_answered(&error, &self.home, self.wait)));
         let keeps = match &answered {
             Ok(_) => true,
@@ -188,7 +208,8 @@ impl Asker {
 impl Api for Asker {
     fn get(&mut self, target: &str) -> Result<Vec<u8>, Asked> {
         let before = starting::word(&self.home);
-        self.ask("GET", target, b"").map_err(|asked| {
+        let answered = self.ask(|client, wait| client.look(target, wait));
+        answered.map_err(|asked| {
             let now = starting::word(&self.home);
             let word = match asked {
                 Asked::NoDaemon => now,
