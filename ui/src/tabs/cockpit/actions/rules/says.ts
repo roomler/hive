@@ -10,6 +10,7 @@ import type { ConfirmRulesRequest, DeclaredProject, DeclaredRule, DeclaredRules,
 import { visible } from "../../../../shell/visible.ts";
 import { fallsOf, formOf, hashOf, isWhole, knows, VERSION } from "./known.ts";
 import { answers, gained, isMore, lost, Places } from "./places.ts";
+import { NOTHING, REFUSED } from "./why.ts";
 
 /** A line: Hive's own words, a text of a file, or the gap between one thing and the next. */
 export type Line = { says: string } | { words: string } | null;
@@ -20,8 +21,8 @@ const MOST = 65_536;
 const SIGNS = "Take care: a text of it holds a sign that a screen does not show, a blank that looks like another one, or letters that read as the escape of one. It is written here as \\u{...}.";
 
 export const UNSENT = {
-  nothing: "No file declares a standing rule, so there is nothing to confirm.",
-  refused: "The rules cannot be confirmed as they stand: what is shown says why.",
+  nothing: NOTHING,
+  refused: REFUSED,
   version: (version: number): string =>
     `These rules are written in version ${version} of their form, and this build knows version ${VERSION}: it is too old for them, so nothing can be confirmed here.`,
   unknown: "The daemon says something of these rules that this build does not know, or leaves out something that this build has to show, so nothing can be confirmed here: use the hive of the daemon's version.",

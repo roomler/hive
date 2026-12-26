@@ -1,11 +1,13 @@
 // The declared standing rules as the page holds them, and their confirmation (`docs/concepts/needs-you.md`,
 // Standing rules).
 //
-// They are read as the page opens, and again as the live stream marks something stale. What the person
-// reads stands: where the files or the confirmation changed under it, the dialog says so and takes no yes
-// until they read what stands now. A yes is one press after a question of its own (`List.vue`), and it
-// sends the hash that this page made of what it showed (`says.ts`). Where the daemon answers that something
-// changed, `409 command_conflict`, the page opens what stands now and sends nothing by itself.
+// They are read as the page opens, and again as the live stream marks something stale. The words that show
+// them (`says.ts`) are the largest part of the Cockpit, so the page loads them once the daemon gave the first
+// answer, and shows without them. What the person reads stands: where the files or the confirmation changed
+// under it, the dialog says so and takes no yes until they read what stands now. A yes is one press after a
+// question of its own (`List.vue`), and it sends the hash that this page made of what it showed. Where the
+// daemon answers that something changed, `409 command_conflict`, the page opens what stands now and sends
+// nothing by itself.
 //
 // A daemon that does not serve the routes yet, `501 not_built`, is said to be one and asked no more.
 
@@ -16,13 +18,15 @@ import type { Press } from "../../../../api/press.ts";
 import type { Shell } from "../../../../shell/context.ts";
 import { FOLLOW_MINUTES, SEND_MS } from "../commands.ts";
 import { AGAIN_MOST_MS, Follow, type Given, inTime } from "../follow.ts";
-import { answered, type Shown, UNSENT } from "./says.ts";
+import type { Shown } from "./says.ts";
+import { REFUSED } from "./why.ts";
 
 export const NOT_YET = "This daemon does not serve the confirmation of the standing rules yet, so no rule answers for you.";
 export const CHANGED = "The rules, what was confirmed, or where a folder goes, changed since you opened this. Read them as they are now.";
 export const MOVED = "Nothing was confirmed: the rules, what was confirmed, or where a folder goes, changed since you read them.";
 export const CONFLICT = `${MOVED} This is how they stand now.`;
 export const TAKEN = "The standing rules are confirmed.";
+export const NOT_LOADED = "The part of the page that shows them did not load. Load the page again if this stays.";
 const MAY_STAND = "The confirmation may be recorded all the same: the rules say what was confirmed last.";
 const NO_MORE = "Nothing was confirmed: the rules cannot be confirmed any more as they stand now. Read them to see why.";
 const PERSON = "Only you confirm the standing rules, from a page that you opened yourself.";
@@ -37,6 +41,9 @@ export type Read =
 
 /** What became of the last confirmation. */
 export type Became = { at: "sending" | "taken" | "wrong"; words: string } | null;
+
+/** What makes the lines, and the command, of an answer. */
+type Says = Pick<typeof import("./says.ts"), "answered">;
 
 /** Whether two answers show the same and confirm the same. */
 const same = (one: Shown, other: Shown): boolean => JSON.stringify(one) === JSON.stringify(other);
@@ -74,12 +81,14 @@ export class Confirming {
   readonly became: ShallowRef<Became> = shallowRef(null);
   readonly #given: Given;
   readonly #follow: Follow;
+  readonly #load: () => Promise<Says>;
   #until = 0;
   /** Whether the page shows the panel. */
   #here = false;
 
-  constructor(given: Given) {
+  constructor(given: Given, load: () => Promise<Says> = () => import("./says.ts")) {
     this.#given = given;
+    this.#load = load;
     this.#follow = new Follow(given, () => this.#look(), AGAIN_MOST_MS);
   }
 
@@ -155,7 +164,7 @@ export class Confirming {
       await this.#look();
       const now = this.now.value;
       if (now === before || now.at !== "read") return;
-      return wrong(now.shown.why === UNSENT.refused ? NO_MORE : `Nothing was confirmed. ${said} ${PERSON}`);
+      return wrong(now.shown.why === REFUSED ? NO_MORE : `Nothing was confirmed. ${said} ${PERSON}`);
     }
     if (error.status !== 409) return wrong(`Nothing was confirmed. ${said}`);
     wrong(MOVED);
@@ -172,7 +181,10 @@ export class Confirming {
   async #look(): Promise<number | null> {
     const { api, clock } = this.#given;
     try {
-      this.now.value = { at: "read", shown: await answered(await inTime(clock, api.get("inbox.rules.declared", {}))) };
+      const answer = await inTime(clock, api.get("inbox.rules.declared", {}));
+      const says = await inTime(clock, this.#load()).catch(() => null);
+      if (says === null) return this.#failed(NOT_LOADED);
+      this.now.value = { at: "read", shown: await says.answered(answer) };
       return null;
     } catch (error) {
       // A daemon of a revision before the route knows no such path.
@@ -182,11 +194,14 @@ export class Confirming {
         this.#follow.ends();
         return null;
       }
-      const said = error instanceof Refused ? (error.problem?.message ?? `The daemon answered ${error.status}.`) : error instanceof Unreached ? "The daemon did not answer." : "The answer does not read.";
-      // What was read stands, since only the look failed.
-      if (this.now.value.at !== "read") this.now.value = { at: "failed", why: `The standing rules were not read. ${said}` };
-      return clock.now() < this.#until ? this.#until : null;
+      return this.#failed(error instanceof Refused ? (error.problem?.message ?? `The daemon answered ${error.status}.`) : error instanceof Unreached ? "The daemon did not answer." : "The answer does not read.");
     }
+  }
+
+  /** A look failed, as `said` says. What was read stands, since only the look failed. Gives until when the page looks again. */
+  #failed(said: string): number | null {
+    if (this.now.value.at !== "read") this.now.value = { at: "failed", why: `The standing rules were not read. ${said}` };
+    return this.#given.clock.now() < this.#until ? this.#until : null;
   }
 }
 
