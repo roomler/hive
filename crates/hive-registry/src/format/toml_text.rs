@@ -11,14 +11,15 @@
 //!   one that serde's words do not tell is `wrong_value`.
 //!
 //! The keys of a table come sorted by name from the crate, and the places do not depend on that
-//! order: each place is found by its path.
+//! order: each place is found by its path. A text of more entries than a definition may hold is
+//! `too_large` (`crate::place`, What a file may hold), before it is typed.
 
 use serde::de::DeserializeOwned;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
 use super::{Read, Unread};
-use crate::place::{Place, Places};
+use crate::place::{Entries, Lines, Place, Places};
 use crate::problem::Code;
 
 /// Reads a TOML text into the fields of a kind.
@@ -46,9 +47,9 @@ pub(super) fn places(text: &str) -> Result<Places, Unread> {
         code: Code::Syntax,
         message: error.message().to_owned(),
     })?;
-    let mut places = Places::new();
-    walk_table(text, "", table.get_ref(), &mut places);
-    Ok(places)
+    let mut entries = Entries::default();
+    walk_table(&Lines::of(text), "", table.get_ref(), &mut entries);
+    entries.done().map_err(super::too_large)
 }
 
 /// The place where the span of an error starts, or the start of the file where it has none.
@@ -59,23 +60,27 @@ fn start_of(text: &str, error: &toml::de::Error) -> Place {
 }
 
 /// Records the place of each key of a table below a path, and of what is below each.
-fn walk_table(text: &str, above: &str, table: &DeTable<'_>, places: &mut Places) {
+fn walk_table(lines: &Lines<'_>, above: &str, table: &DeTable<'_>, entries: &mut Entries) {
     for (key, value) in table.iter() {
-        let path = Places::key(above, key.get_ref());
-        places.insert(path.clone(), Place::of_offset(text, key.span().start));
-        walk_value(text, &path, value, places);
+        let path = entries.meet(|| {
+            let path = Places::key(above, key.get_ref());
+            (path, lines.place(key.span().start))
+        });
+        walk_value(lines, &path, value, entries);
     }
 }
 
 /// Records the places of what is below a value at a path.
-fn walk_value(text: &str, path: &str, value: &Spanned<DeValue<'_>>, places: &mut Places) {
+fn walk_value(lines: &Lines<'_>, path: &str, value: &Spanned<DeValue<'_>>, entries: &mut Entries) {
     match value.get_ref() {
-        DeValue::Table(table) => walk_table(text, path, table, places),
+        DeValue::Table(table) => walk_table(lines, path, table, entries),
         DeValue::Array(array) => {
             for (index, item) in array.iter().enumerate() {
-                let item_path = Places::item(path, index);
-                places.insert(item_path.clone(), Place::of_offset(text, item.span().start));
-                walk_value(text, &item_path, item, places);
+                let item_path = entries.meet(|| {
+                    let item_path = Places::item(path, index);
+                    (item_path, lines.place(item.span().start))
+                });
+                walk_value(lines, &item_path, item, entries);
             }
         }
         DeValue::String(_)

@@ -61,7 +61,9 @@
 //!   that is meant to hold has to come before the rules it overrides. Whether a pin is tried before
 //!   the other rules of its file is an open question of the router's contract, so the check holds
 //!   under either order: a pin is `never_matches` only where an earlier pin covers it, and a rule
-//!   that is no pin where an earlier rule covers it, pin or not.
+//!   that is no pin where an earlier rule covers it, pin or not. The rules of one file are compared up to
+//!   [`MOST_COMPARED`] steps, far more than the rules that a person writes take. A file whose rules take
+//!   more is `too_large` at the rule at which they end, and does not load.
 //!
 //! # Rules across files
 //!
@@ -85,7 +87,7 @@
 //! tier holds, each with its cost from the price table; its default from the nearest file that
 //! names one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use hive_core::name::{HarnessName, RoleName, RuleName};
 use hive_core::placement::{DialSetting, Tier};
@@ -143,12 +145,12 @@ impl Kind for RouterKind {
         let mut problems = Vec::new();
         // Each rule that reads whole, by its index in the file.
         let mut read: Vec<(usize, Rule)> = Vec::new();
+        // The first rule of each name.
+        let mut named: BTreeMap<&RuleName, usize> = BTreeMap::new();
         for (index, entry) in fields.rules.iter().enumerate() {
             let at = Places::item("rule", index);
-            if let Some(first) = fields.rules[..index]
-                .iter()
-                .position(|earlier| earlier.name == entry.name)
-            {
+            let first = *named.entry(&entry.name).or_insert(index);
+            if first != index {
                 problems.push(file.problem(
                     &Places::key(&at, "name"),
                     Code::DuplicateName,
@@ -162,8 +164,20 @@ impl Kind for RouterKind {
             }
         }
         let rules: Vec<Rule> = read.iter().map(|(_, rule)| rule.clone()).collect();
+        let laid: Vec<Laid<'_>> = rules.iter().map(Laid::of).collect();
+        let mut left = Compared(MOST_COMPARED);
         for (position, (index, _)) in read.iter().enumerate() {
-            if let Some(earlier) = covered_by(&rules, position) {
+            let Ok(earlier) = covered_within(&laid, position, &mut left) else {
+                problems.push(file.problem(
+                    &Places::item("rule", *index),
+                    Code::TooLarge,
+                    format!(
+                        "to compare this rule and those above it with each other takes more than {MOST_COMPARED} steps, the most that the rules of a file may take, so nothing of the file is read: write fewer patterns, or shorter ones"
+                    ),
+                ));
+                break;
+            };
+            if let Some(earlier) = earlier {
                 let earlier = read[earlier].0;
                 problems.push(file.problem(
                     &Places::item("rule", *index),
@@ -392,7 +406,7 @@ impl PathGlob {
     /// segment with `*` takes a segment of the other that has no `*` and fits it, or that is the
     /// same text; any other segment takes the same text alone.
     pub fn includes(&self, other: &Self) -> bool {
-        self.holds(&other.0, segment_includes)
+        self.lies_over(&other.0, segment_includes)
     }
 
     /// Whether this pattern matches a path in a workspace, its segments joined by `/` as git spells them.
@@ -401,46 +415,103 @@ impl PathGlob {
     /// any other segment one that it fits. [`PathGlob::includes`] is no answer to this, since it reads
     /// the other side as a pattern and says no where it is not certain.
     pub fn takes(&self, path: &str) -> bool {
-        self.holds(path, segment_fits)
+        self.lies_over(path, segment_fits)
     }
 
-    /// Whether the segments of this pattern lie over those of `other`, where `fits` says it of one
-    /// segment that is not `**` and one of the other.
-    fn holds(&self, other: &str, fits: fn(&str, &str) -> bool) -> bool {
-        let wide: Vec<&str> = self.0.split('/').collect();
-        let narrow: Vec<&str> = other.split('/').collect();
-        // `held[i][j]`: this pattern from its segment `i` on lies over the other from its segment `j`
-        // on.
-        let mut held = vec![vec![false; narrow.len() + 1]; wide.len() + 1];
-        held[wide.len()][narrow.len()] = true;
-        for i in (0..wide.len()).rev() {
-            for j in (0..=narrow.len()).rev() {
-                held[i][j] = if wide[i] == "**" {
-                    held[i + 1][j] || (j < narrow.len() && held[i][j + 1])
-                } else {
-                    j < narrow.len() && fits(wide[i], narrow[j]) && held[i + 1][j + 1]
-                };
-            }
-        }
-        held[0][0]
+    /// [`lies_over`] for one question, to its end.
+    fn lies_over(&self, other: &str, fits: Fits) -> bool {
+        let left = &mut Compared::without_end();
+        lies_over(&segments(&self.0), &segments(other), fits, left).unwrap_or(false)
     }
 }
+
+/// The segments of a pattern or a path.
+fn segments(text: &str) -> Vec<&str> {
+    text.split('/').collect()
+}
+
+/// Whether the segments of a pattern lie over those of another text, where `fits` says it of one segment
+/// that is not `**` and one of the other. What stands between two `**` is laid over the first segments that
+/// it fits, since any run may follow: so a `**` that was passed is never tried again.
+fn lies_over(
+    wide: &[&str],
+    narrow: &[&str],
+    fits: Fits,
+    left: &mut Compared,
+) -> Result<bool, Spent> {
+    let (mut w, mut n) = (0, 0);
+    // The segment after the last `**`, and the one of the other from which it was tried last.
+    let mut run = None;
+    loop {
+        left.take(1)?;
+        let fitted = match (wide.get(w), narrow.get(n)) {
+            (Some(&"**"), _) => {
+                w += 1;
+                run = Some((w, n));
+                continue;
+            }
+            (Some(one), Some(other)) => fits(one, other, left)?,
+            (None, None) => return Ok(true),
+            // From a later segment on, the other is shorter still.
+            (Some(_), None) => return Ok(false),
+            (None, Some(_)) => false,
+        };
+        if fitted {
+            (w, n) = (w + 1, n + 1);
+        } else if let Some((after, from)) = &mut run {
+            *from += 1;
+            (w, n) = (*after, *from);
+        } else {
+            return Ok(false);
+        }
+    }
+}
+
+/// The most steps that the comparing of the rules of one file takes. A step is a rule or a segment that is
+/// looked at, sixteen characters of a name that is compared whole, or one where a `*` is tried on it.
+const MOST_COMPARED: usize = 5_000_000;
+
+/// The steps that a comparing may still take.
+struct Compared(usize);
+
+/// The steps are spent, and nothing is known.
+#[derive(Debug)]
+struct Spent;
+
+impl Compared {
+    /// For one question, whose steps have the length of its two texts as their bound.
+    const fn without_end() -> Self {
+        Self(usize::MAX)
+    }
+
+    fn take(&mut self, steps: usize) -> Result<(), Spent> {
+        self.0 = self.0.checked_sub(steps).ok_or(Spent)?;
+        Ok(())
+    }
+}
+
+/// Whether a segment of a pattern takes a segment of another text, in the steps that are left.
+type Fits = fn(&str, &str, &mut Compared) -> Result<bool, Spent>;
 
 /// Whether a segment of a pattern, not `**`, takes a segment of another pattern: the same text, or
 /// a segment without `*` that it fits.
-fn segment_includes(wide: &str, narrow: &str) -> bool {
-    wide == narrow || (!narrow.contains('*') && segment_fits(wide, narrow))
+fn segment_includes(wide: &str, narrow: &str, left: &mut Compared) -> Result<bool, Spent> {
+    // What compares a name whole, or looks for a `*` in it, takes many characters at a step.
+    left.take(wide.len() / 16 + narrow.len() / 16)?;
+    Ok(wide == narrow
+        || (wide.contains('*') && !narrow.contains('*') && segment_fits(wide, narrow, left)?))
 }
 
 /// Whether a segment of a pattern, where `*` stands for any characters, fits a segment of a path,
-/// as the router's `PathPattern` matches one.
-fn segment_fits(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
+/// as the router's `PathPattern` matches one. It compares bytes: what follows a `*` begins with a whole
+/// character, so it fits where a character begins and nowhere else.
+fn segment_fits(pattern: &str, text: &str, left: &mut Compared) -> Result<bool, Spent> {
+    let (pattern, text) = (pattern.as_bytes(), text.as_bytes());
     let (mut p, mut t) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while t < text.len() {
-        if p < pattern.len() && pattern[p] == '*' {
+        left.take(1)?;
+        if p < pattern.len() && pattern[p] == b'*' {
             star = Some((p, t));
             p += 1;
         } else if p < pattern.len() && pattern[p] == text[t] {
@@ -451,10 +522,10 @@ fn segment_fits(pattern: &str, text: &str) -> bool {
             t = from + 1;
             star = Some((at, from + 1));
         } else {
-            return false;
+            return Ok(false);
         }
     }
-    pattern[p..].iter().all(|character| *character == '*')
+    Ok(pattern[p..].iter().all(|byte| *byte == b'*'))
 }
 
 /// The earlier rule of a set that covers a rule, where there is one: a rule whose role and kind
@@ -463,8 +534,53 @@ fn segment_fits(pattern: &str, text: &str) -> bool {
 /// none covers nothing and is covered by nothing. A pin is covered by an earlier pin alone, since
 /// the router may try the pins of a file before its other rules.
 pub fn covered_by(rules: &[Rule], later: usize) -> Option<usize> {
-    let rule = rules.get(later)?;
-    rules[..later].iter().position(|earlier| {
+    let laid: Vec<Laid<'_>> = rules.iter().map(Laid::of).collect();
+    covered_within(&laid, later, &mut Compared::without_end()).unwrap_or(None)
+}
+
+/// A rule with the segments of its patterns, taken apart once for every comparison.
+struct Laid<'a> {
+    rule: &'a Rule,
+    paths: Vec<Vec<&'a str>>,
+}
+
+impl<'a> Laid<'a> {
+    fn of(rule: &'a Rule) -> Self {
+        let paths = rule.paths.iter().map(|path| segments(&path.0)).collect();
+        Self { rule, paths }
+    }
+
+    /// Whether the paths of this rule cover those of a later one: it has none, or each pattern of the later
+    /// rule, which has some, is included by one of them.
+    fn paths_cover(&self, later: &Self, left: &mut Compared) -> Result<bool, Spent> {
+        if self.paths.is_empty() || later.paths.is_empty() {
+            return Ok(self.paths.is_empty());
+        }
+        'later: for narrow in &later.paths {
+            for wide in &self.paths {
+                if lies_over(wide, narrow, segment_includes, left)? {
+                    continue 'later;
+                }
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+/// [`covered_by`] in the steps that are left.
+fn covered_within(
+    rules: &[Laid<'_>],
+    later: usize,
+    left: &mut Compared,
+) -> Result<Option<usize>, Spent> {
+    let Some(laid) = rules.get(later) else {
+        return Ok(None);
+    };
+    let rule = laid.rule;
+    for (position, before) in rules[..later].iter().enumerate() {
+        left.take(1)?;
+        let earlier = before.rule;
         let order = earlier.pin || !rule.pin;
         let role = earlier
             .role
@@ -474,14 +590,11 @@ pub fn covered_by(rules: &[Rule], later: usize) -> Option<usize> {
             .kind
             .as_ref()
             .is_none_or(|kind| rule.kind.as_ref() == Some(kind));
-        let paths = earlier.paths.is_empty()
-            || (!rule.paths.is_empty()
-                && rule
-                    .paths
-                    .iter()
-                    .all(|narrow| earlier.paths.iter().any(|wide| wide.includes(narrow))));
-        order && role && kind && paths
-    })
+        if order && role && kind && before.paths_cover(laid, left)? {
+            return Ok(Some(position));
+        }
+    }
+    Ok(None)
 }
 
 /// The router files whose dials and defaults a router file is placed with, from the nearest: its
@@ -567,14 +680,11 @@ pub fn no_dial(snapshot: &Snapshot) -> Vec<Problem> {
         let Some(levels) = levels_of(snapshot, &routers, &tree, file) else {
             continue;
         };
-        let has_dial = |harness: &HarnessName, tier: Tier| {
-            levels.iter().flatten().flatten().any(|router| {
-                router
-                    .tiers
-                    .iter()
-                    .any(|dial| dial.harness == *harness && dial.tier == tier)
-            })
-        };
+        let tiers = levels.iter().flatten().flatten();
+        let dials: HashSet<(&HarnessName, Tier)> = tiers
+            .flat_map(|router| router.tiers.iter().map(|dial| (&dial.harness, dial.tier)))
+            .collect();
+        let has_dial = |harness: &HarnessName, tier: Tier| dials.contains(&(harness, tier));
         let default_harness = nearest(&levels, |router| router.harness.as_ref());
         let mut said = |at: String| {
             problems.push(snapshot.problem(&file.origin, &file.path, &at, Code::NoDial, NO_DIAL));
@@ -733,6 +843,7 @@ mod tests {
     use super::*;
     use crate::file::{FilePath, Memory, Root};
     use crate::kind::Kinds;
+    use crate::problem::Severity;
     use crate::registry::{Origin, Snapshot, load};
 
     /// The snapshot of one router file in a home, with the shipped one.
@@ -886,12 +997,17 @@ mod tests {
     fn a_second_rule_of_one_name_is_duplicate_name() {
         let snapshot = loaded(
             "[[rule]]\nname = \"same\"\nmatch = { role = \"a\" }\ntier = \"deep\"\n\n\
-             [[rule]]\nname = \"same\"\nmatch = { role = \"b\" }\ntier = \"fast\"\n",
+             [[rule]]\nname = \"same\"\nmatch = { role = \"b\" }\ntier = \"fast\"\n\n\
+             [[rule]]\nname = \"same\"\nmatch = { role = \"c\" }\ntier = \"fast\"\n",
         );
-        assert_eq!(said(&snapshot), [(7, 1, Code::DuplicateName)]);
-        let message = &snapshot.problems()[0].message;
-        assert!(message.contains("`rule[0]`"), "{message}");
-        assert!(!message.contains("same"), "{message}");
+        let second = (7, 1, Code::DuplicateName);
+        assert_eq!(said(&snapshot), [second, (12, 1, Code::DuplicateName)]);
+        // The third names the first of that name as well, and not the second.
+        for problem in snapshot.problems() {
+            let message = &problem.message;
+            assert!(message.contains("`rule[0]`"), "{message}");
+            assert!(!message.contains("same"), "{message}");
+        }
     }
 
     #[test]
@@ -1138,6 +1254,132 @@ mod tests {
         }
     }
 
+    /// Whether one pattern lies over another by every way there is, from the table of what each of their
+    /// ends lies over: what `holds` says in fewer steps.
+    fn by_every_way(wide: &str, narrow: &str, fits: Fits) -> bool {
+        let wide: Vec<&str> = wide.split('/').collect();
+        let narrow: Vec<&str> = narrow.split('/').collect();
+        let fits = |i: usize, j: usize| {
+            fits(wide[i], narrow[j], &mut Compared::without_end()).unwrap_or(false)
+        };
+        let mut held = vec![vec![false; narrow.len() + 1]; wide.len() + 1];
+        held[wide.len()][narrow.len()] = true;
+        for i in (0..wide.len()).rev() {
+            for j in (0..=narrow.len()).rev() {
+                held[i][j] = if wide[i] == "**" {
+                    held[i + 1][j] || (j < narrow.len() && held[i][j + 1])
+                } else {
+                    j < narrow.len() && fits(i, j) && held[i + 1][j + 1]
+                };
+            }
+        }
+        held[0][0]
+    }
+
+    /// The rules of a file are compared up to a bound. A file whose patterns spend it does not load, and says
+    /// so with the bound, at the rule at which they end and once: no rule is left out in silence.
+    #[test]
+    fn the_comparing_of_the_rules_of_a_file_ends() {
+        let slow = "a/".repeat(500);
+        let rules = |count: usize| {
+            let of = |n: usize| {
+                let path = format!("**/{slow}b{n}");
+                format!("[[rule]]\nname = \"r{n}\"\nmatch.paths = [\"{path}\"]\ntier = \"deep\"\n")
+            };
+            (0..count).map(of).collect::<String>()
+        };
+        let covered = "[[rule]]\nname = \"a\"\nmatch.paths = [\"a/**\"]\ntier = \"deep\"\n\
+                       [[rule]]\nname = \"b\"\nmatch.paths = [\"a/b\"]\ntier = \"deep\"\n";
+        let spent = loaded(&format!("{covered}{}", rules(40)));
+        let [never, too_large] = spent.problems() else {
+            panic!("what was found before is said too: {:?}", said(&spent));
+        };
+        assert_eq!(never.code, Code::NeverMatches);
+        assert_eq!(
+            (too_large.code, too_large.severity),
+            (Code::TooLarge, Severity::Error)
+        );
+        assert!(too_large.file.ends_with("router.toml") && too_large.line > 9);
+        assert!(too_large.message.contains(&MOST_COMPARED.to_string()));
+        assert!(!too_large.message.contains("a/a"), "{too_large}");
+        assert_eq!(spent.all::<RouterKind>().len(), 1, "the shipped file alone");
+        // With steps to spare the same rules are compared to their end, and hold.
+        assert_eq!(definition(&loaded(&rules(9))).rules.len(), 9);
+
+        let two = [rule(None, None, &["a/**"]), rule(None, None, &["a/b"])];
+        let two = two.each_ref().map(Laid::of);
+        let mut left = Compared(1_000);
+        assert!(matches!(covered_within(&two, 1, &mut left), Ok(Some(0))));
+        assert!(left.0 > 990, "a short pattern takes few steps: {}", left.0);
+        assert!(covered_within(&two, 1, &mut Compared(3)).is_err());
+    }
+
+    /// The steps that it takes to look for a rule that covers the last one of a file.
+    fn steps_of(rules: &[Rule]) -> usize {
+        let laid: Vec<Laid<'_>> = rules.iter().map(Laid::of).collect();
+        let mut left = Compared::without_end();
+        let covered = covered_within(&laid, rules.len() - 1, &mut left);
+        assert!(matches!(covered, Ok(None)), "{covered:?}");
+        usize::MAX - left.0
+    }
+
+    /// Whatever grows with a file is counted: a rule, a name that is compared whole on either side, and the
+    /// characters on which a `*` is tried. What is not counted has no end.
+    #[test]
+    fn each_work_of_the_comparing_counts_in_steps() {
+        let two = |wide: &str, narrow: &str| {
+            steps_of(&[rule(None, None, &[wide]), rule(None, None, &[narrow])])
+        };
+        assert!(two("a", "b") < 10);
+        let long = "k".repeat(960);
+        for (what, steps, least) in [
+            ("a long name over a short one", two(&long, "b"), 60),
+            ("a short name over a long one", two("b", &long), 60),
+            ("a star over a long name", two("*b", &long), 960),
+        ] {
+            assert!((least..least + 70).contains(&steps), "{what}: {steps}");
+        }
+        let reviewer = rule(Some("reviewer"), None, &[]);
+        let writer = rule(Some("writer"), None, &[]);
+        let earlier = vec![writer; 1_000];
+        let steps = steps_of(&[earlier, vec![reviewer]].concat());
+        assert_eq!(steps, 1_000, "one for each rule above");
+    }
+
+    /// A file that a person writes stays below the bound, one of 200 patterns over 200 paths among them, each
+    /// path held against every pattern, since the last pattern alone includes it.
+    #[test]
+    fn the_rules_that_a_person_writes_are_compared_to_their_end() {
+        let all = |of: &dyn Fn(usize) -> String, last: &str| -> Rule {
+            let paths: Vec<String> = (1..200).map(of).chain([last.to_owned()]).collect();
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            rule(None, None, &paths)
+        };
+        for (wide, narrow) in [
+            (
+                all(&|n| format!("**/*-part-{n}.test.ts"), "packages/**"),
+                all(
+                    &|n| format!("packages/shop/src/components/basket-row-{n}.test.ts"),
+                    "docs",
+                ),
+            ),
+            (
+                all(
+                    &|n| format!("crates/shop-{n}/src/**/*_made.rs"),
+                    "crates/**",
+                ),
+                all(
+                    &|n| format!("crates/shop-other-{n}/src/basket/rows/row_{n}_kept.rs"),
+                    "docs",
+                ),
+            ),
+        ] {
+            let steps = steps_of(&[wide, narrow]);
+            assert!(steps > 200 * 200, "each is held against each: {steps}");
+            assert!(steps < MOST_COMPARED, "{steps} steps");
+        }
+    }
+
     /// A path of a few short segments, of which some are alike. With `stars` it is a pattern.
     fn drawn(stars: bool) -> impl Strategy<Value = String> {
         let plain = vec!["a", "b", "ab", "bb", "a.b"];
@@ -1158,6 +1400,18 @@ mod tests {
         ) {
             let includes = glob(&pattern).includes(&glob(&path));
             prop_assert_eq!(glob(&pattern).takes(&path), includes);
+        }
+
+        /// A pattern includes and takes what it does by every way of laying it over the other.
+        #[test]
+        fn a_pattern_is_laid_over_another_as_by_every_way(
+            wide in drawn(true),
+            narrow in drawn(true),
+        ) {
+            let includes = by_every_way(&wide, &narrow, segment_includes);
+            prop_assert_eq!(glob(&wide).includes(&glob(&narrow)), includes);
+            let takes = by_every_way(&wide, &narrow, segment_fits);
+            prop_assert_eq!(glob(&wide).takes(&narrow), takes);
         }
     }
 

@@ -18,14 +18,17 @@
 //! said in words of Hive's own, since the reader's words repeat the tag or the key.
 //!
 //! Both take a number of lines to add, so that the front matter of a Markdown file names the
-//! lines of the file.
+//! lines of the file. A text of more entries than a definition may hold is `too_large`
+//! (`crate::place`, What a file may hold), before it is typed. An alias is one entry there, and what it
+//! repeats has the limits of `super::yaml_options`.
 
 use serde::de::DeserializeOwned;
+use serde_saphyr::budget::BudgetBreach;
 use serde_saphyr::granit_parser::{Event, Parser};
 use serde_saphyr::{DefaultMessageFormatter, Error, MessageFormatter as _};
 
 use super::{Read, Unread};
-use crate::place::{Place, Places};
+use crate::place::{Entries, MOST_ENTRIES, Place, Places};
 use crate::problem::Code;
 
 /// What the reader of `serde-saphyr` says after its message of a key written twice: words for the
@@ -60,6 +63,24 @@ fn unread(error: &Error, before: u32) -> Unread {
         },
     );
     let original = original(error);
+    let repeats_too_much = matches!(
+        original,
+        Error::AliasReplayLimitExceeded { .. }
+            | Error::Budget {
+                breach: BudgetBreach::ScalarBytes { .. },
+                ..
+            }
+    );
+    if repeats_too_much {
+        return Unread {
+            at,
+            code: Code::TooLarge,
+            message: format!(
+                "the aliases of the file repeat more than they may, so nothing of it is read: {MOST_ENTRIES} events of the reader, which are each key and value and the start and the end of each list and mapping, or {} bytes of text",
+                super::MOST_TEXT
+            ),
+        };
+    }
     let formatted = DefaultMessageFormatter.format_message(error.without_snippet());
     let refused = matches!(
         original,
@@ -116,7 +137,7 @@ enum Frame {
 
 /// The places of a YAML text. `before` lines of the file stand before it.
 pub(super) fn places(text: &str, before: u32) -> Result<Places, Unread> {
-    let mut places = Places::new();
+    let mut entries = Entries::default();
     let mut stack: Vec<Frame> = Vec::new();
     for event in Parser::new_from_str(text) {
         let (event, span) = event.map_err(|error| Unread {
@@ -130,20 +151,18 @@ pub(super) fn places(text: &str, before: u32) -> Result<Places, Unread> {
                 if let Some(Frame::Map { path, value: next }) = stack.last_mut()
                     && next.is_none()
                 {
-                    let key = Places::key(path, &value);
-                    places.insert(key.clone(), at);
-                    *next = Some(key);
+                    *next = Some(entries.meet(|| (Places::key(path, &value), at)));
                 } else {
-                    node_at(&stack, at, &mut places);
-                    finished(&mut stack);
+                    node_at(&stack, at, &mut entries);
+                    finished(&mut stack, &mut entries);
                 }
             }
             Event::Alias { .. } => {
-                node_at(&stack, at, &mut places);
-                finished(&mut stack);
+                node_at(&stack, at, &mut entries);
+                finished(&mut stack, &mut entries);
             }
             Event::MappingStart { .. } | Event::SequenceStart { .. } => {
-                let path = node_at(&stack, at, &mut places);
+                let path = node_at(&stack, at, &mut entries);
                 stack.push(if matches!(event, Event::MappingStart { .. }) {
                     Frame::Map { path, value: None }
                 } else {
@@ -152,39 +171,35 @@ pub(super) fn places(text: &str, before: u32) -> Result<Places, Unread> {
             }
             Event::MappingEnd { .. } | Event::SequenceEnd { .. } => {
                 stack.pop();
-                finished(&mut stack);
+                finished(&mut stack, &mut entries);
             }
             _ => {}
         }
     }
-    Ok(places)
+    entries.done().map_err(super::too_large)
 }
 
 /// The path of a node that starts at a place, with the place recorded for an item of a sequence.
 /// A mapping or a sequence that stands as a key has a path of its own that no kind names.
-fn node_at(stack: &[Frame], at: Place, places: &mut Places) -> String {
+fn node_at(stack: &[Frame], at: Place, entries: &mut Entries) -> String {
     match stack.last() {
         None => String::new(),
         Some(Frame::Map {
             value: Some(path), ..
         }) => path.clone(),
-        Some(Frame::Map { path, value: None }) => Places::key(path, "?"),
-        Some(Frame::Seq { path, next }) => {
-            let item = Places::item(path, *next);
-            places.insert(item.clone(), at);
-            item
-        }
+        Some(Frame::Map { path, value: None }) => entries.meet_unplaced(|| Places::key(path, "?")),
+        Some(Frame::Seq { path, next }) => entries.meet(|| (Places::item(path, *next), at)),
     }
 }
 
 /// Moves the frame above on after a node that ended: a key of a mapping that is no scalar is
 /// followed by its value, a value by the next key, and an item by the next item.
-fn finished(stack: &mut [Frame]) {
+fn finished(stack: &mut [Frame], entries: &mut Entries) {
     match stack.last_mut() {
         Some(Frame::Map { path, value }) => {
             *value = match value {
                 Some(_) => None,
-                None => Some(Places::key(path, "?")),
+                None => Some(entries.meet_unplaced(|| Places::key(path, "?"))),
             };
         }
         Some(Frame::Seq { next, .. }) => *next += 1,

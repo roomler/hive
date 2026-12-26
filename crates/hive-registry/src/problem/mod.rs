@@ -14,6 +14,11 @@
 //! The readers drop what serde writes of a value or a key found, and say a tag in words of their
 //! own (the module doc of `crate::format`), and a kind's check writes its own words.
 //!
+//! Of one file at most [`MOST_PROBLEMS`] problems are said each in its words, by its own reading and by
+//! the checks across files alike. Where it has more, one more problem, `left_out`, says how many are left
+//! out: a person mends the first and looks again, and whoever wrote the file of a checkout decides how
+//! many it has.
+//!
 //! A problem holds the file and the message as they are, and what prints it hides nothing in them
 //! and shows nothing that is not there: a control character, a format character (the marks of
 //! direction, the invisible joiners and spaces, the byte order mark, the tags) and a line or a
@@ -25,8 +30,12 @@
 //! in JSON (`\u202e`) ([`json`]), which a program reads back exactly.
 
 use core::fmt;
+use std::collections::BTreeMap;
 
 use serde::Serialize;
+
+/// The most problems of one file that are said each in its words.
+pub const MOST_PROBLEMS: usize = 100;
 
 /// How much a problem weighs. An error keeps its file from loading, or fails `hive check`. A
 /// warning is said and holds nothing back.
@@ -46,7 +55,9 @@ pub enum Severity {
 pub enum Code {
     /// The file could not be read.
     Unreadable,
-    /// The file is longer than [`crate::file::MOST_BYTES`].
+    /// The file is over a bound of a definition file, which the message names: it is longer than
+    /// [`crate::file::MOST_BYTES`], holds more keys and items of lists than
+    /// [`crate::place::MOST_ENTRIES`], or takes more to check than its kind allows. Nothing of it is read.
     TooLarge,
     /// The file is not UTF-8.
     NotText,
@@ -111,6 +122,8 @@ pub enum Code {
     /// The price table does not hold together: two prices of one key from one time, a lifetime
     /// that is none, or a table that cannot be laid over the shipped one.
     Prices,
+    /// The file has more than [`MOST_PROBLEMS`] problems. The message says how many are left out.
+    LeftOut,
 }
 
 /// One problem of one file.
@@ -162,6 +175,40 @@ impl Problem {
             ..Self::error(file, line, column, code, message)
         }
     }
+}
+
+/// The problems as they are said: of each file the first [`MOST_PROBLEMS`], in their order, and after
+/// them all one more for each file that has more, which is an error where one that it leaves out is.
+pub(crate) fn bounded(problems: Vec<Problem>) -> Vec<Problem> {
+    if problems.len() <= MOST_PROBLEMS {
+        return problems;
+    }
+    let mut met: BTreeMap<String, usize> = BTreeMap::new();
+    let mut left: BTreeMap<String, (usize, Severity)> = BTreeMap::new();
+    let mut said = Vec::new();
+    for problem in problems {
+        let of_file = met.entry(problem.file.clone()).or_default();
+        *of_file += 1;
+        if *of_file <= MOST_PROBLEMS {
+            said.push(problem);
+        } else {
+            let (count, severity) = left.entry(problem.file).or_insert((0, problem.severity));
+            *count += 1;
+            // An error weighs more, and comes first in the order.
+            *severity = problem.severity.min(*severity);
+        }
+    }
+    said.extend(left.into_iter().map(|(file, (count, severity))| {
+        let message = format!(
+            "this file has {} problems, of which the first {MOST_PROBLEMS} are said and {count} left out: mend those, and check it again",
+            MOST_PROBLEMS + count
+        );
+        Problem {
+            severity,
+            ..Problem::error(&file, 1, 1, Code::LeftOut, message)
+        }
+    }));
+    said
 }
 
 /// The format characters of Unicode 16 (its category Cf), as ranges of code points.
@@ -287,6 +334,42 @@ mod tests {
             error.to_string(),
             "router.toml:1:1: error: x [never_matches]"
         );
+    }
+
+    #[test]
+    fn a_file_has_its_first_problems_said_and_one_more_for_the_rest() {
+        let of = |file: &str, line| Problem::warning(file, line, 1, Code::UnknownKey, "x");
+        let many = |file: &str, count: usize| -> Vec<Problem> {
+            (1..=count)
+                .map(|line| of(file, u32::try_from(line).unwrap_or(0)))
+                .collect()
+        };
+        let most = many("a.toml", MOST_PROBLEMS);
+        assert_eq!(bounded(most.clone()), most, "as many as are said");
+        // Each file for itself, in the order in which they came.
+        let two = [most.clone(), many("b.toml", 3)].concat();
+        assert_eq!(bounded(two.clone()), two, "more than that of two files");
+        let mut mixed = many("a.toml", MOST_PROBLEMS + 7);
+        mixed.extend(many("b.toml", 3));
+        let said = bounded(mixed.clone());
+        assert_eq!(said[..MOST_PROBLEMS], most);
+        assert_eq!(said[MOST_PROBLEMS..MOST_PROBLEMS + 3], many("b.toml", 3));
+        let [rest] = &said[MOST_PROBLEMS + 3..] else {
+            panic!("one problem for the rest: {}", said.len());
+        };
+        assert_eq!(
+            rest.to_string(),
+            "a.toml:1:1: warning: this file has 107 problems, of which the first 100 are said and 7 left out: mend those, and check it again [left_out]"
+        );
+        // An error that is left out keeps its weight, wherever it stands among them.
+        for at in [MOST_PROBLEMS, MOST_PROBLEMS + 3, MOST_PROBLEMS + 6] {
+            mixed[at].severity = Severity::Error;
+            let last = bounded(mixed.clone())
+                .pop()
+                .map(|one| (one.severity, one.code));
+            assert_eq!(last, Some((Severity::Error, Code::LeftOut)), "{at}");
+            mixed[at].severity = Severity::Warning;
+        }
     }
 
     /// Characters that no printed line holds: controls of C0, C1 and DEL, marks and overrides of
