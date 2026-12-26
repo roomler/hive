@@ -159,6 +159,14 @@ pub struct Held {
 }
 
 impl Held {
+    /// That of a text which nobody read, since it is longer than its door reads.
+    pub(super) fn unread() -> Self {
+        Self {
+            why: Why::Size,
+            found: Vec::new(),
+        }
+    }
+
     /// Why the text is held.
     pub fn why(&self) -> Why {
         self.why
@@ -178,7 +186,7 @@ pub enum Why {
     /// It was not read to its end, for the bound of work: its escapes stand in more layers than
     /// [`LAYERS`], or the layers hold more than [`WORK`].
     Layers,
-    /// It was not read, since it is larger than the 4 GiB whose places are counted.
+    /// It was not read, since it is larger than the 4 GiB whose places are counted, or than its door reads.
     Size,
     /// A value that was found stays in it: after [`ROUNDS`] rounds, or in the marks of JSON alone.
     Stays,
@@ -204,10 +212,16 @@ pub const BARE: &str = "[masked]";
 
 /// Masks each value that `finder` finds in `text`.
 pub fn mask(text: &[u8], finder: &dyn Finder) -> Masked {
+    mask_in(text, finder, usize::MAX)
+}
+
+/// The same for whoever has to answer soon: the layers of the text, and what is searched again in it, hold no
+/// more than `most` bytes together, whatever its length allows.
+pub(super) fn mask_in(text: &[u8], finder: &dyn Finder, mut most: usize) -> Masked {
     let share = Share {
         least: WORK_LEAST,
         layers: usize::MAX,
-        left: &mut usize::MAX.clone(),
+        left: &mut most,
     };
     mask_within(text, finder, share)
 }

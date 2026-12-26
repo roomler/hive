@@ -1,0 +1,343 @@
+//! The rules of the sanitizer at the points of a session that Hive launched: at the prompt, at the call of
+//! a tool and at its result (`docs/concepts/sanitizer.md`, the doors). A list asks them before every other
+//! rule ([`crate::contract::SanitizerRules`]), but for the last one, which it asks after every other ([`last`]).
+//!
+//! | Rule | Point | What it does | Where nobody can be asked |
+//! |---|---|---|---|
+//! | [`PROMPT`] | a prompt is submitted | holds it, and says where the value stands and of which handle | open: what the person types passes |
+//! | [`CALL`] | a tool or a worker is about to start | refuses it | closed |
+//! | [`FILES`] | the same | refuses a read of a file that holds secrets, and a command that prints the environment ([`Judged`]) | closed |
+//! | [`RESULT`] | the result of a tool is back | gives it on with each value masked | open: the tool has run, so nothing can be refused, and whoever could not ask writes words in its place |
+//! | [`UNREAD`], the last | a tool is about to run | asks the person about a call that is too long for the rule on files to read | closed |
+//!
+//! They hold always:
+//!
+//! - **Only where the harness lets an answer act.** The ask of a session that the person started by hand
+//!   lets nothing be held, refused or rewritten ([`Ask::can`]), and no rule asks what stands in it: that is
+//!   found afterwards.
+//! - **No rule searches a text** (`seen.rs`), writes over one or reads the words of a call. Whoever makes the ask
+//!   did, and the rules go by what they are told ([`Look`]). A rule only copies the result that goes on, which is of
+//!   [`SEARCHED_MOST`] bytes at the most. Where the list gives no answer in time all the same, whoever made the ask
+//!   has what goes on in its hands and gives that.
+//! - **Nothing that is unchecked is sent.** While the values of the vault cannot be read, a prompt is held
+//!   and a call is refused, also where nothing was found. A result has come already: it is masked by what
+//!   is known, and found again when the vault opens. What was not searched to its end is held and refused as
+//!   well, and of a result words stand in its place.
+//! - **A question comes after every refusal.** The first rule that holds a call ends the answer, so a hold at
+//!   the head of the list would put to the person what a rule of theirs forbids, and one yes would let it run.
+//! - **A reason names the secret and the place, and never the value** nor how long it is. The names that
+//!   stand in it, of a handle and of a member of the input, are searched as well, since a name could hold a
+//!   value of another secret.
+
+use std::sync::Arc;
+
+use hive_core::name::RuleName;
+
+use super::denied::{Judged, Refused};
+use crate::contract::{
+    Action, Answer, Answered, Ask, Done, Go, Matched, Point, Rule, Runner, Subject, Unreachable,
+    Verdict,
+};
+
+mod seen;
+#[cfg(test)]
+mod tests;
+
+pub use seen::{LAYERS_MOST, OfText, SEARCHED_MOST, Seen, Unsearched, seen, seen_in};
+
+/// The rule at the prompt.
+pub const PROMPT: &str = "sanitizer-prompt";
+/// The rule on the values in a call.
+pub const CALL: &str = "sanitizer-call";
+/// The rule on the files and the commands that show secrets.
+pub const FILES: &str = "sanitizer-files";
+/// The rule at the result of a tool.
+pub const RESULT: &str = "sanitizer-result";
+
+/// The rule on a call that nobody read, which a list asks last.
+pub const UNREAD: &str = "sanitizer-unread";
+
+/// What is known of an ask as the list is asked. All of it was made before.
+#[derive(Clone, Debug)]
+pub struct Look {
+    /// What was seen in it before.
+    pub seen: Arc<Seen>,
+    /// Whether it was searched by the values that the vault guards now. Where it was not, it was by the patterns
+    /// and by the values that were known last, and a text in which nothing was found is unchecked.
+    pub open: bool,
+    /// What the call shows, by the files and the commands that are denied in the installation and in the project
+    /// of the ask ([`Denied::judges`](super::Denied::judges)).
+    pub shows: Judged,
+}
+
+/// What the rules ask, which is what the daemon knows at the time of the ask.
+pub trait Guards: Send + Sync {
+    /// What stands in the text of `ask`, by the values of the vault, the patterns that ship with Hive, and
+    /// those that the installation and the project of the ask add, and what its call shows. It is asked in the
+    /// time of the ask, so it gives what is known and works out nothing.
+    fn look(&self, ask: &Ask) -> Look;
+}
+
+/// The rules that are asked before every other, in their order.
+pub fn rules(guards: &Arc<dyn Guards>) -> Vec<Arc<dyn Rule>> {
+    let calls = &[Point::ToolAboutToRun, Point::WorkerAboutToStart];
+    let (open, closed) = (Unreachable::Open, Unreachable::Closed);
+    vec![
+        rule(PROMPT, &[Point::PromptSubmitted], open, prompt, guards),
+        rule(CALL, calls, closed, call, guards),
+        rule(FILES, calls, closed, files, guards),
+        rule(RESULT, &[Point::ToolResultBack], open, result, guards),
+    ]
+}
+
+/// The rule that is asked after every other, so that each refusal stands and is not turned into a question.
+pub fn last(guards: &Arc<dyn Guards>) -> Arc<dyn Rule> {
+    let calls = &[Point::ToolAboutToRun];
+    rule(UNREAD, calls, Unreachable::Closed, unread, guards)
+}
+
+/// The answer to `ask` where the list gave none in time: `answer`, that of a list which cannot be reached, with what
+/// was known of the text before the ask. Whoever makes the ask calls it, since on that thread a copy of what goes on
+/// is in nobody's way. So a prompt in which something was found is held, a call is refused with the reason that the
+/// rule has for it, and a result goes on masked. A refusal of `answer` stays, since nobody knows what the other rules
+/// would have said.
+pub fn unreached(guards: &Arc<dyn Guards>, ask: &Ask, mut answer: Answer) -> Answer {
+    let asked = rules(guards);
+    let mut asked = asked
+        .iter()
+        .filter(|rule| rule.points().contains(&ask.point));
+    let Some((rule, verdict)) = asked.find_map(|rule| Some((rule.name(), rule.evaluate(ask)?)))
+    else {
+        return answer;
+    };
+    let by = rule.clone();
+    match &verdict {
+        Verdict::Act(Action::Deny { reason }) => {
+            let reason = reason.clone();
+            answer.go = Go::Refused { by, reason };
+        }
+        Verdict::Act(Action::Hold { reason }) => {
+            answer.go = Go::Held {
+                by,
+                reason: reason.clone(),
+                item: None,
+            };
+        }
+        Verdict::Act(Action::Rewrite { with }) => answer.rewritten = Some(with.clone()),
+        _ => unreachable!("no rule of the sanitizer does this: {verdict:?}"),
+    }
+    answer.matched.push(Matched {
+        rule: rule.clone(),
+        verdict,
+        done: Done::Applied,
+    });
+    answer
+}
+
+/// What the model is told beside a result that goes on cut.
+const CUT: &str = "Hive gives on 1 MB of a result at the most, so lists in this one end before their end. What \
+                   stands in it is not all that the tool gave.";
+
+/// `answer`, that of the list to `ask` or that of [`unreached`], with a word for the model where the result that goes
+/// on in it was cut, which the result does not say itself. Whoever makes the ask calls it.
+pub fn says_it_is_cut(guards: &Arc<dyn Guards>, ask: &Ask, mut answer: Answer) -> Answer {
+    let is_told = answer.rewritten.is_some() && ask.can.and(ask.point.most()).add_context;
+    if is_told && guards.look(ask).seen.is_cut() {
+        answer.context.push(CUT.to_owned());
+    }
+    answer
+}
+
+fn rule(
+    name: &str,
+    points: &'static [Point],
+    unreachable: Unreachable,
+    says: Says,
+    guards: &Arc<dyn Guards>,
+) -> Arc<dyn Rule> {
+    let name = name
+        .parse()
+        .unwrap_or_else(|error| unreachable!("{name} is a name of a rule: {error:?}"));
+    Arc::new(OfTheSanitizer {
+        name,
+        points,
+        unreachable,
+        says,
+        guards: Arc::clone(guards),
+    })
+}
+
+/// What a rule says to an ask.
+type Says = fn(&dyn Guards, &Ask) -> Option<Action>;
+
+/// One of the rules.
+struct OfTheSanitizer {
+    name: RuleName,
+    points: &'static [Point],
+    unreachable: Unreachable,
+    says: Says,
+    guards: Arc<dyn Guards>,
+}
+
+impl Rule for OfTheSanitizer {
+    fn name(&self) -> &RuleName {
+        &self.name
+    }
+
+    fn points(&self) -> &[Point] {
+        self.points
+    }
+
+    fn runs(&self) -> Runner {
+        Runner::Code
+    }
+
+    fn reports_only(&self) -> bool {
+        false
+    }
+
+    fn unreachable(&self) -> Unreachable {
+        self.unreachable
+    }
+
+    fn answered(&self) -> Answered {
+        Answered::Node
+    }
+
+    fn evaluate(&self, ask: &Ask) -> Option<Verdict> {
+        (self.says)(&*self.guards, ask).map(Verdict::Act)
+    }
+}
+
+/// Holds a prompt in which a value stands, or which nobody could check.
+fn prompt(guards: &dyn Guards, ask: &Ask) -> Option<Action> {
+    if !matches!(ask.subject, Subject::Prompt { .. }) || !ask.can.hold {
+        return None;
+    }
+    let Look { seen, open, .. } = guards.look(ask);
+    let stands = seen.stands();
+    let why = match seen.unsearched() {
+        Some(why) => {
+            let stands = stands.map(|stands| format!(" In it stands {stands}."));
+            let again = match why {
+                Unsearched::Nobody => "Send it again",
+                Unsearched::Layers => "Send it again without them",
+                Unsearched::Long => {
+                    "Send a shorter one, which names the file that the rest stands in"
+                }
+                Unsearched::Stays => "Write the handle in the place of the value and send it again",
+            };
+            format!("it {}.{} {again}", why.words(), stands.unwrap_or_default())
+        }
+        None => match stands {
+            Some(stands) => format!(
+                "in it stands {stands}. Write the handle in the place of the value and send it again"
+            ),
+            None if open => return None,
+            None => "the vault cannot be read now, so nobody looked for its values in it. \
+                     Send it again when the vault is open"
+                .to_owned(),
+        },
+    };
+    let reason = format!("Hive holds this prompt and sent nothing of it: {why}");
+    Some(Action::Hold { reason })
+}
+
+/// Refuses a call in whose input a value stands, or which nobody could check.
+fn call(guards: &dyn Guards, ask: &Ask) -> Option<Action> {
+    let is_a_call = matches!(
+        ask.subject,
+        Subject::ToolCall { .. } | Subject::Spawn { .. }
+    );
+    if !is_a_call || !ask.can.refuse {
+        return None;
+    }
+    let Look { seen, open, .. } = guards.look(ask);
+    let stands = seen.stands();
+    let why = match seen.unsearched() {
+        Some(why) => {
+            let stands = stands.map(|stands| format!(" In it stands {stands}."));
+            let again = match why {
+                Unsearched::Nobody => "Make it again, and tell the person where it stays so",
+                Unsearched::Layers => "Make it again without them",
+                Unsearched::Long => "Make it in shorter ones",
+                Unsearched::Stays => "Leave the value out",
+            };
+            let stands = stands.unwrap_or_default();
+            format!("its input {}.{stands} {again}", why.words())
+        }
+        None => match stands {
+            Some(stands) => format!(
+                "in its input stands {stands}. Leave the value out, and name the handle where the person \
+                 has to know which one is meant"
+            ),
+            None if open => return None,
+            None => {
+                "the vault cannot be read now, so nobody looked for its values in it. Make the \
+                     call again, and tell the person where it stays so"
+                    .to_owned()
+            }
+        },
+    };
+    let reason = format!("Hive refuses this call: {why}");
+    Some(Action::Deny { reason })
+}
+
+/// Whether `ask` is about a call of a tool that the rule on files judges, and the harness lets it be refused.
+fn is_judged(ask: &Ask) -> bool {
+    matches!(ask.subject, Subject::ToolCall { class: Some(_), .. }) && ask.can.refuse
+}
+
+/// Refuses a call that would show a file with secrets or the environment, or of which nobody looked whether it
+/// does.
+fn files(guards: &dyn Guards, ask: &Ask) -> Option<Action> {
+    if !is_judged(ask) {
+        return None;
+    }
+    let what = match guards.look(ask).shows {
+        Judged::Passes | Judged::Unread => return None,
+        Judged::Nobody => {
+            "nobody looked in time whether it shows a file that holds secrets, or the \
+                           environment. Make it again, and tell the person where it stays so"
+                .to_owned()
+        }
+        Judged::Refused(Refused::Reads(path)) => format!(
+            "it reads a file that holds secrets, by the rule `{}` of the sanitizer. Work with the \
+             file without showing it, as `source` and `--env-file` do, and in PowerShell `Get-Content` in a \
+             pipe to `ForEach-Object` with `SetEnvironmentVariable`, or ask the person",
+            path.as_str()
+        ),
+        Judged::Refused(Refused::Runs(command)) => format!(
+            "it runs `{command}`, which shows secrets. Whether a variable is set is said by \
+             `echo ${{NAME:+set}}`, and in PowerShell by `Test-Path env:NAME`. A variable that holds no secret \
+             passes under a name that says none. For anything else ask the person"
+        ),
+    };
+    let reason = format!("Hive refuses this call: {what}");
+    Some(Action::Deny { reason })
+}
+
+/// Asks the person about a call that is too long to be read, and refuses it where nobody can be asked.
+fn unread(guards: &dyn Guards, ask: &Ask) -> Option<Action> {
+    if !is_judged(ask) || guards.look(ask).shows != Judged::Unread {
+        return None;
+    }
+    let reason =
+        "Hive does not read a call of more than 16 KiB, so this one may show a file that holds \
+                  secrets, or the environment. A shorter one is read"
+            .to_owned();
+    Some(if ask.can.hold {
+        Action::Hold { reason }
+    } else {
+        Action::Deny { reason }
+    })
+}
+
+/// Gives a result on with each value masked, and with words in the place of what was not searched.
+fn result(guards: &dyn Guards, ask: &Ask) -> Option<Action> {
+    if !matches!(ask.subject, Subject::ToolResult { .. }) || !ask.can.rewrite {
+        return None;
+    }
+    let with = guards.look(ask).seen.masked()?.to_owned();
+    Some(Action::Rewrite { with })
+}

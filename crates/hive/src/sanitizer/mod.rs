@@ -48,14 +48,17 @@ use std::time::{Duration, SystemTime};
 use hive_core::clock::Clock;
 use hive_core::event::secret;
 use hive_core::handle::SecretRef;
+use hive_core::id::ProjectId;
 use hive_core::time::Timestamp;
-use hive_rules::sanitizer::{Finder, Hit, Input, Masked, Patterns, Together, input, mask};
+use hive_rules::sanitizer::rules::seen_in;
+use hive_rules::sanitizer::{Denied, Finder, Hit, Input, Masked, Patterns, Together, input, mask};
 use hive_store::contract::{Checked, Sanitizer};
 use hive_vault::matcher::Matcher;
 use hive_vault::vault::Vault;
 
 use crate::vault::{self, By, NotOpened};
 
+pub mod guards;
 mod searched;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -118,6 +121,12 @@ impl Values {
     /// Whether the vault guards a value among them.
     fn guards(&self) -> bool {
         self.known.longest() > 0
+    }
+
+    /// Whether these are the same as `other`: those of one matcher, with the same patterns. A vault that
+    /// changed in between has another matcher.
+    fn are_those_of(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.known.0, &other.known.0) && Arc::ptr_eq(&self.patterns, &other.patterns)
     }
 
     fn both(&self) -> Together<'_> {
@@ -183,6 +192,27 @@ pub enum Known {
         /// Why it could not be asked.
         why: Closed,
     },
+}
+
+/// What stands in a text that Hive is about to send into a session. Only a clean one is sent, and the
+/// words are for whoever sent it: they hold no value.
+#[must_use]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SentIn {
+    /// Nothing that is looked for.
+    Clean,
+    /// These secrets, each by its handle or by what it looks like, with the line and the character at which
+    /// it begins.
+    Found(String),
+    /// Nobody can say it, for this reason.
+    CannotLook(String),
+}
+
+/// What a text of a project is searched by, and what a call of it may not read or run: what ships with
+/// Hive.
+struct OfProject {
+    patterns: Arc<Patterns>,
+    denied: Arc<Denied>,
 }
 
 /// Why no matcher could be made of a vault that stands, in words that hold no value.
@@ -288,8 +318,8 @@ pub struct HomeSanitizer(Arc<Of>);
 /// What the clones of a sanitizer share.
 struct Of {
     guarded: Box<dyn Guarded>,
-    /// The patterns that ship with Hive.
-    patterns: Arc<Patterns>,
+    /// What ships with Hive, which holds in each project.
+    shipped: OfProject,
     /// The values of a vault that was never read: none. It is one, so that a look that finds it again gives
     /// the same values as the look before.
     empty: OfVault,
@@ -303,8 +333,9 @@ struct Of {
     made: Condvar,
     /// Held only to read or to write what it holds, and taken after `making` where one holds both.
     held: Mutex<Option<Held>>,
-    /// The values that the last look gave ([`Of::joined`]). Taken after `held`.
-    joined: Mutex<Option<Arc<Values>>>,
+    /// The values that the looks gave since the vault and the files changed ([`Of::joined`]). Taken after
+    /// `held`.
+    joined: Mutex<Vec<Arc<Values>>>,
     /// Why it was closed when the person was told last ([`HomeSanitizer::news`]), or `None` where it was
     /// open.
     told: Mutex<Option<Closed>>,
@@ -359,7 +390,10 @@ impl HomeSanitizer {
     fn waiting(guarded: Box<dyn Guarded>, clock: Arc<dyn Clock>, within: Duration) -> Self {
         Self(Arc::new(Of {
             guarded,
-            patterns: Arc::new(Patterns::new([])),
+            shipped: OfProject {
+                patterns: Arc::new(Patterns::new([])),
+                denied: Arc::new(Denied::new([], [])),
+            },
             empty: OfVault(Arc::new(Matcher::empty())),
             clock,
             within,
@@ -463,7 +497,15 @@ impl HomeSanitizer {
     /// A job takes them once, since a look at the vault costs more than the check of an event, and
     /// a job of an import holds thousands.
     pub fn known(&self) -> Known {
-        let of = |known: OfVault| self.0.joined(known);
+        self.known_in(None)
+    }
+
+    /// The same for a text of `project`, whose files can add patterns of their own. `None` is for a text
+    /// of no project, and for one of which nobody can say it: only what the installation adds is looked
+    /// for in it, so that the file of one project changes nothing in the texts of another.
+    pub fn known_in(&self, project: Option<ProjectId>) -> Known {
+        let patterns = self.guards_of(project).patterns.clone();
+        let of = |known: OfVault| self.0.joined(known, patterns);
         let behind = self.behind();
         let held = lock(&self.0.held);
         let why = match held.as_ref().map(|held| &held.values) {
@@ -480,6 +522,39 @@ impl HomeSanitizer {
         Known::Before {
             values: Some(of(last)),
             why,
+        }
+    }
+
+    /// The patterns that a text of a project is searched by, and what a call of it may not read or run. No
+    /// file adds to what ships with Hive yet, so it is the same in each.
+    fn guards_of(&self, _: Option<ProjectId>) -> &OfProject {
+        &self.0.shipped
+    }
+
+    /// What no call of `project` may read and run: what ships with Hive, and what the files of the
+    /// installation and of the project add.
+    pub fn denied_in(&self, project: Option<ProjectId>) -> Arc<Denied> {
+        Arc::clone(&self.guards_of(project).denied)
+    }
+
+    /// What stands in a text that Hive is about to send into a session of `project`: a prompt, a steer, a
+    /// brief. It never waits for the vault.
+    pub fn sent_in(&self, project: Option<ProjectId>, text: &str) -> SentIn {
+        let (values, closed) = match self.known_in(project) {
+            Known::Now(values) => (Some(values), None),
+            Known::Before { values, why } => (values, Some(why)),
+        };
+        let seen = values.map(|values| seen_in(text, &*values));
+        let stands = seen.as_ref().and_then(|seen| seen.stands());
+        if let Some(why) = seen.as_ref().and_then(|seen| seen.unsearched()) {
+            let stands = stands.map(|stands| format!(", and in it stands {stands}"));
+            let why = why.words();
+            return SentIn::CannotLook(format!("it {why}{}", stands.unwrap_or_default()));
+        }
+        match (stands, closed) {
+            (Some(stands), _) => SentIn::Found(stands.to_owned()),
+            (None, Some(Closed(why))) => SentIn::CannotLook(why),
+            (None, None) => SentIn::Clean,
         }
     }
 
@@ -557,18 +632,19 @@ impl Of {
         (!fresh).then_some(mark)
     }
 
-    /// The values `known` with the patterns. They are the same ones for as long as the vault is, so that
-    /// whoever looks twice sees that nothing changed and searches nothing again.
-    fn joined(&self, known: OfVault) -> Arc<Values> {
+    /// The values `known` with the patterns. They are the same ones for as long as the vault and the files
+    /// are, so that whoever looks twice sees that nothing changed and searches nothing again.
+    fn joined(&self, known: OfVault, patterns: Arc<Patterns>) -> Arc<Values> {
         let mut joined = lock(&self.joined);
-        if let Some(last) = joined.as_ref()
-            && Arc::ptr_eq(&last.known.0, &known.0)
-        {
+        joined.retain(|last| Arc::ptr_eq(&last.known.0, &known.0));
+        let last = joined
+            .iter()
+            .find(|last| Arc::ptr_eq(&last.patterns, &patterns));
+        if let Some(last) = last {
             return Arc::clone(last);
         }
-        let patterns = Arc::clone(&self.patterns);
         let values = Arc::new(Values { known, patterns });
-        *joined = Some(Arc::clone(&values));
+        joined.push(Arc::clone(&values));
         values
     }
 }
