@@ -476,6 +476,7 @@ B32 = [
   "crates/hive/src/daemon/launched/**",
   "crates/hive/tests/launched.rs",
   "crates/hive/tests/launched/**",
+  "crates/hive/tests/launched_whole.rs",
   "crates/hive/tests/launched_wipe.rs",
   "crates/hive-claude/tests/launch.rs",
   "crates/hive-claude/tests/suite.rs",

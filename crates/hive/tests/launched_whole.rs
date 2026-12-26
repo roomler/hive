@@ -1,0 +1,2131 @@
+//! A session that Hive launches, from the command of the person to its end, with every part as it is: the
+//! binary of this build for the daemon, for each command and for the keepers, a home of the test, and the
+//! fake harness of the test kit as the program `claude` that the daemon finds on its path.
+//!
+//! No part stands in for another here, so what these tests hold is that the parts meet: a launch by
+//! `hive steer launch` runs in the folder that the person names, on the default profile, and its brief
+//! reaches it; it asks for a permission, and the answer of the person goes in; a prompt goes in; a stop
+//! ends it and leaves no process of its tree. The daemon is killed while three of them run, and none loses
+//! a turn (the second line of the person in the block B32). A launch that is sent again after a kill starts
+//! no second session. A budget that is used up refuses the worker of a session that runs, and a session stops
+//! at what its budget left it. While the router only watches, nothing is launched under a budget that it would
+//! not hold. With the setting steer off nothing is launched.
+//!
+//! The person also talks with such a session: prompts and replies, a permission allowed and refused, a question
+//! answered in words, an interrupt and the stop. They do it with the command line, with the credential of a page
+//! of the web UI over the API, and with the keys of `hive tui` in a pseudo-terminal ([`Terminal`]), whose form
+//! launches one as well. No browser runs here.
+//!
+//! Claude Code says the start and the end of each turn, and each call of a tool, through the hooks of the
+//! profile. The fake harness that plays a script fires no hook there, so the test runs the hook that
+//! `hive setup claude` wrote in its place, with the input that Claude Code gives it ([`Whole::fires`],
+//! [`Whole::calls`]), and writes the lines of the transcript ([`Whole::writes`]). The rest the fake harness says
+//! itself.
+//!
+//! The daemon runs with a folder of the test as the home folder of its user, and with a path that holds
+//! the fake harness first. No variable of a harness and none of Hive's goes along from the environment of
+//! the test, so nothing here reaches a real one.
+
+use std::cell::RefCell;
+use std::ffi::OsString;
+use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{Ipv4Addr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use hive::cli::client::{Client, Commanded};
+use hive::daemon::diagnostics::Diagnostics;
+use hive::daemon::home::{HOME_VAR, read_api_file};
+use hive::daemon::launched::keeper::{ERRORS, REACH, Record, STREAM, TREE};
+use hive::daemon::launched::part::{KEPT, SESSIONS};
+use hive::daemon::launched::spawn::KeeperSpawn;
+use hive::daemon::paths::STEER_ON;
+use hive::daemon::sources::{SystemClock, SystemEntropy};
+use hive_claude::launch::spawn::Spawn as _;
+use hive_core::clock::{Clock as _, draw};
+use hive_core::place::Folder as PlaceFolder;
+use hive_store::ingest::places::{Disk, Resolve as _};
+use hive_testkit::fake::args::{DIALECT, HOME, HOOK_COMMAND, command_text, program, put_beside};
+use hive_testkit::fake::claude::HARNESS;
+use hive_testkit::fake::install::{Folder, Installed};
+use hive_testkit::fake::orphan::{self, Orphans};
+use hive_testkit::fake::script::{Awaited, SCRIPT, Script, Step, Timed, ToolEnd, Usage};
+use hive_testkit::runner::home::Home;
+use hive_testkit::runner::process::Deadline;
+use serde_json::{Value, json};
+
+/// The most that a test waits for one thing: far past what it takes, which only a failure reaches.
+const WAIT: Duration = Duration::from_secs(90);
+
+/// The project of the tests.
+const SHOP: &str = "019af463-8f9b-7001-8203-040506070809";
+
+/// The points at which Claude Code says that a turn starts, that it ends and that the person cut it.
+const SUBMITTED: &str = "UserPromptSubmit";
+const STOPPED: &str = "Stop";
+const INTERRUPTED: &str = "Interrupt";
+
+/// The point at which Claude Code says that it is about to run a tool, before it asks for the permission.
+const CALLED: &str = "PreToolUse";
+
+/// The starts of the names of the variables that no process of these tests gets from the environment of the
+/// test: those of a harness and those of Hive.
+const NOT_INHERITED: [&str; 3] = ["ANTHROPIC", "CLAUDE", "HIVE"];
+
+/// An installation of a person with one project, whose daemon launches.
+struct Whole {
+    /// The daemon while it runs.
+    daemon: Option<Child>,
+    /// The orphans of the sessions, ended with the test.
+    orphans: Orphans,
+    kit: Installed,
+    /// The connection over which the test reads from the daemon again and again ([`Whole::exchanges`]).
+    kept: RefCell<Option<BufReader<TcpStream>>>,
+    /// The folder of the test, which goes last.
+    root: Home,
+}
+
+impl Whole {
+    /// The installation with the hooks set up, its daemon running and the setting steer off.
+    fn new(word: &str) -> Self {
+        let root = Home::new(word).expect("a folder of the test");
+        for made in ["home", "user/.claude", "work/shop", "bin"] {
+            std::fs::create_dir_all(below(root.folder(), made)).expect("a folder of the test");
+        }
+        let claude =
+            below(root.folder(), "bin").join(format!("claude{}", std::env::consts::EXE_SUFFIX));
+        let built = program().unwrap_or_else(|why| panic!("{why:?}"));
+        if std::fs::hard_link(&built, &claude).is_err() {
+            std::fs::copy(&built, &claude).expect("the fake harness");
+        }
+        let kit = Folder::with_dialect(below(root.folder(), "kit"), claude.clone(), HARNESS)
+            .expect("the installed harness")
+            .installed();
+        let (first, _) = hive::doctor::checks::harness::tested_versions()
+            .into_iter()
+            .next()
+            .expect("a tested version");
+        kit.install(Some(&first)).expect("its version");
+        plays(&claude, &kit, &[]);
+        let mut whole = Self {
+            daemon: None,
+            orphans: Orphans::of(kit.folder()),
+            kit,
+            kept: RefCell::default(),
+            root,
+        };
+        whole.project("");
+        whole.starts();
+        whole.done(&["setup", "claude"]);
+        plays(&claude, &whole.kit, &whole.hook());
+        whole
+    }
+
+    /// The command that the setup gave the profile as its hook. The fake harness plays a script, and takes
+    /// the hooks of a profile as a variable: of the settings files it reads that of the launch alone.
+    fn hook(&self) -> Vec<String> {
+        let settings = below(self.root.folder(), "user/.claude/settings.json");
+        let settings = std::fs::read(settings).expect("the settings of the profile");
+        let settings: Value = serde_json::from_slice(&settings).expect("settings");
+        let hook = &settings["hooks"]["Stop"][0]["hooks"][0];
+        let words = hook["args"].as_array().into_iter().flatten();
+        let hook: Vec<String> = [&hook["command"]]
+            .into_iter()
+            .chain(words)
+            .filter_map(|word| word.as_str().map(str::to_owned))
+            .collect();
+        assert!(hook.len() > 1, "the hook of the setup: {settings}");
+        hook
+    }
+
+    /// The same with the setting steer turned on by the person.
+    fn steered(word: &str) -> Self {
+        let mut whole = Self::new(word);
+        let client = Client::find(&whole.home()).expect("the daemon of the test");
+        let turned = client.ask("POST", STEER_ON, b"", WAIT).expect("an answer");
+        let said = String::from_utf8_lossy(&turned.body).into_owned();
+        assert_eq!(turned.status, 200, "{said}");
+        // On holds from the next start of the daemon.
+        whole.stops();
+        whole.starts();
+        whole
+    }
+
+    /// A Hive made as the sheet of the practice makes it: a home and a profile of its own, the hooks of
+    /// `hive setup claude` in that profile ([`Whole::new`]), steer on by the person and a new start of the daemon,
+    /// and the folder of the transcripts on the list that Hive follows. `hive setup claude` does not put it there,
+    /// and without it no conversation is read.
+    fn chats(word: &str) -> Self {
+        let whole = Self::steered(word);
+        let projects = below(whole.root.folder(), "user/.claude/projects");
+        std::fs::create_dir_all(&projects).expect("the folder of the transcripts");
+        let projects = projects.to_str().expect("a path");
+        whole.done(&["import", "transcripts", projects, "--no-wait"]);
+        whole
+    }
+
+    fn home(&self) -> PathBuf {
+        below(self.root.folder(), "home")
+    }
+
+    /// The folder of the project, in which the sessions run.
+    fn shop(&self) -> PathBuf {
+        below(self.root.folder(), "work/shop")
+    }
+
+    /// How the file of the project names that folder: with `/` on Windows too, as the pages of Hive do.
+    fn named(&self) -> String {
+        self.shop().display().to_string().replace('\\', "/")
+    }
+
+    /// How Claude Code names that folder: as the system resolves it, through each link and each short name.
+    fn resolved(&self) -> String {
+        let shop = PlaceFolder::new(self.shop().display().to_string()).expect("a folder");
+        let resolved = Disk.resolve(&shop).resolved.expect("the folder stands");
+        resolved.as_str().to_owned()
+    }
+
+    /// Writes the file of the project, with `more` after what each test has.
+    fn project(&self, more: &str) {
+        let folder = below(&self.home(), "projects/shop");
+        std::fs::create_dir_all(&folder).expect("the folder of the project's file");
+        let text = format!(
+            "id = \"{SHOP}\"\n\n[[workspace]]\npath = '{}'\n{more}",
+            self.named()
+        );
+        std::fs::write(folder.join("project.toml"), text).expect("the project's file");
+    }
+
+    /// Sets the router to `level`, under a budget of the project of `dollars` a day. The daemon does not run.
+    fn routes(&self, level: &str, dollars: u32) {
+        self.project(&format!("\n[limits]\nbudget_per_day_usd = {dollars}\n"));
+        let rules = self.home().join("rules.toml");
+        std::fs::write(rules, format!("[router]\nlevel = \"{level}\"\n"))
+            .expect("the file of the rules");
+    }
+
+    /// The words of the refusal of a launch by the command of the person, which starts no session.
+    fn refused(&self, brief: &str) -> String {
+        let before = self.started();
+        let shop = self.shop().display().to_string();
+        let ran = self.hive(&["steer", "launch", &shop, "--brief", brief, "--yes"]);
+        let words = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert_ne!(ran.status.code(), Some(0), "{words}\n{}", self.said());
+        assert_eq!(self.started(), before, "no session starts: {words}");
+        words
+    }
+
+    /// The binary of this build with these words, for the user of the test.
+    fn command(&self, words: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hive"));
+        for (name, _) in std::env::vars_os() {
+            let said = name.to_string_lossy().to_uppercase();
+            if NOT_INHERITED.iter().any(|start| said.starts_with(start)) {
+                command.env_remove(&name);
+            }
+        }
+        let user = below(self.root.folder(), "user");
+        command
+            .args(words)
+            .env(HOME_VAR, self.home())
+            .env("HOME", &user)
+            .env("USERPROFILE", &user)
+            .env("LOCALAPPDATA", user.join("local"))
+            .env("APPDATA", user.join("roaming"))
+            .env("PATH", self.path())
+            .current_dir(self.root.folder())
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// The path of every process: the fake harness, and then the programs of the system alone.
+    fn path(&self) -> OsString {
+        let system = if cfg!(windows) {
+            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+            vec![PathBuf::from(root).join("System32")]
+        } else {
+            vec!["/usr/bin".into(), "/bin".into()]
+        };
+        std::env::join_paths([below(self.root.folder(), "bin")].into_iter().chain(system))
+            .expect("a path")
+    }
+
+    /// Runs a command to its end.
+    fn hive(&self, words: &[&str]) -> Output {
+        self.command(words).output().expect("the command runs")
+    }
+
+    /// Runs a command that ends with 0, and gives what it printed.
+    fn done(&self, words: &[&str]) -> String {
+        let ran = self.hive(words);
+        let output = String::from_utf8_lossy(&ran.stdout).into_owned();
+        assert_eq!(
+            ran.status.code(),
+            Some(0),
+            "hive {words:?}: {output}\n{}\n{}",
+            String::from_utf8_lossy(&ran.stderr),
+            self.said()
+        );
+        output
+    }
+
+    /// Starts the daemon, and waits until it answers.
+    fn starts(&mut self) {
+        let errors = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(self.errors())
+            .expect("a file for what the daemon says");
+        let daemon = self
+            .command(&["daemon", "--until-stdin-ends"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(errors)
+            .spawn()
+            .expect("the daemon starts");
+        self.daemon = Some(daemon);
+        self.within("the daemon answers", || {
+            self.asked("/v1/installation").is_some()
+        });
+    }
+
+    /// Stops the daemon as the person stops it. The sessions run on.
+    fn stops(&mut self) {
+        self.kept.take();
+        self.done(&["daemon", "stop"]);
+        let mut daemon = self.daemon.take().expect("a daemon runs");
+        let ended = daemon.wait().expect("the daemon ends");
+        assert!(ended.success(), "{ended}: {}", self.said());
+    }
+
+    /// Kills the daemon, with no word to it.
+    fn kills(&mut self) {
+        let mut daemon = self.daemon.take().expect("a daemon runs");
+        daemon.kill().expect("the daemon is killed");
+        daemon.wait().expect("the daemon ended");
+    }
+
+    fn errors(&self) -> PathBuf {
+        self.root.folder().join("daemon.err")
+    }
+
+    /// What the daemons of the test said, for the message of a failure.
+    fn said(&self) -> String {
+        std::fs::read_to_string(self.errors()).unwrap_or_default()
+    }
+
+    /// How each launched session stands, for the message of a failure: its state, the kinds of its events and
+    /// the last lines of its stream and of its errors.
+    fn stands(&self) -> String {
+        let page = self.asked("/v1/sessions?limit=100").unwrap_or_default();
+        let mut said = String::new();
+        for view in page["items"].as_array().into_iter().flatten() {
+            let id = view["session"]["id"].as_str();
+            let events =
+                id.and_then(|id| self.asked(&format!("/v1/events?session={id}&limit=1000")));
+            let events = events.unwrap_or_default();
+            let kinds: Vec<String> = (events["items"].as_array().into_iter().flatten())
+                .map(|item| item["event"]["kind"].to_string())
+                .collect();
+            said += &format!("{view}\n  {}\n", kinds.join(" "));
+        }
+        let folders = std::fs::read_dir(self.home().join(SESSIONS));
+        for folder in folders.into_iter().flatten().flatten() {
+            for name in [STREAM, ERRORS] {
+                let text = std::fs::read_to_string(folder.path().join(name)).unwrap_or_default();
+                let lines: Vec<&str> = text.lines().collect();
+                for line in &lines[lines.len().saturating_sub(12)..] {
+                    said += &format!("{name}: {}\n", line.chars().take(400).collect::<String>());
+                }
+            }
+        }
+        said
+    }
+
+    /// Waits until `until` holds.
+    fn within(&self, what: &str, mut until: impl FnMut() -> bool) {
+        let deadline = Deadline::after(WAIT);
+        let (_open, pause) = mpsc::channel::<()>();
+        while !until() {
+            assert!(
+                !deadline.passed(),
+                "{what} within {WAIT:?}; the daemon said:\n{}\n{}",
+                self.said(),
+                self.stands()
+            );
+            let _ = pause.recv_timeout(Duration::from_millis(50));
+        }
+    }
+
+    /// The answer of the daemon to a read, where it answers 200.
+    fn asked(&self, target: &str) -> Option<Value> {
+        let api = read_api_file(&self.home()).ok()?;
+        let answered = self.exchanges(api.token.as_str(), ("GET", target), None, "");
+        let (status, body) = answered.ok()?;
+        (status == 200).then_some(body)
+    }
+
+    /// The events of `session` in the order of the log.
+    fn events(&self, session: &str) -> Vec<Value> {
+        let page = self.asked(&format!("/v1/events?session={session}&limit=1000"));
+        let page = page.unwrap_or_else(|| panic!("the events of a session: {}", self.said()));
+        assert!(page["next"].is_null(), "one page holds them all");
+        let items = page["items"].as_array().cloned().unwrap_or_default();
+        items
+            .into_iter()
+            .map(|mut item| item["event"].take())
+            .collect()
+    }
+
+    /// How many events of the kind `kind` the log holds of `session`.
+    fn count(&self, session: &str, kind: &str) -> usize {
+        let events = self.events(session);
+        events.iter().filter(|event| event["kind"] == kind).count()
+    }
+
+    /// Has the next session that starts play `steps` once it took its brief.
+    fn scripts(&self, steps: Vec<Step>) {
+        let mut all = vec![
+            Step::Start { resumed_from: None },
+            Step::Await(Awaited::FollowUp),
+        ];
+        all.extend(steps);
+        self.kit
+            .put_for_any(&Script {
+                script: SCRIPT,
+                harness: HARNESS.into(),
+                version: self.kit.version(),
+                session: "any".into(),
+                parent: None,
+                model: "claude-orchard-1".into(),
+                workspace: self.resolved(),
+                start_ms: 1_790_000_000_000,
+                steps: (all.into_iter().zip(0..))
+                    .map(|(step, turn_of)| Timed {
+                        at_ms: turn_of * 1000,
+                        turn_of,
+                        step,
+                    })
+                    .collect(),
+            })
+            .expect("the script of the next session");
+    }
+
+    /// Launches a session with this brief, which plays `steps` after it, by the command of the person, and
+    /// gives its id once it runs.
+    fn launch(&self, brief: &str, steps: Vec<Step>) -> String {
+        self.scripts(steps);
+        let ran = self.kit.reached().len();
+        let shop = self.shop().display().to_string();
+        let raw = self.done(&[
+            "steer", "launch", &shop, "--brief", brief, "--yes", "--json",
+        ]);
+        let raw: Value = serde_json::from_str(&raw).expect("the answer of the daemon");
+        let event = raw["event"].as_str().expect("the event of the launch");
+        let event = self.asked(&format!("/v1/events/{event}"));
+        let event = event.expect("the event is in the log");
+        let session = event["item"]["event"]["session"].as_str();
+        let session = session.expect("the session of the launch").to_owned();
+        // Its script is read before it takes its brief, so the next launch may bring another.
+        self.within("the session starts", || self.kit.reached().len() > ran);
+        self.takes(&session, brief, 1);
+        session
+    }
+
+    /// Sends the command `body` to `target` under this id, as a client that sends one again: the status and
+    /// the body of the answer.
+    fn sends(&self, id: &str, target: &str, body: &str) -> (u16, Value) {
+        self.sends_by(&self.token(), ("POST", target), Some(id), body)
+    }
+
+    /// How many sessions the daemons of the test started.
+    fn started(&self) -> usize {
+        let reached = self.kit.reached();
+        (reached.iter().filter(|line| line.contains("--session-id"))).count()
+    }
+
+    /// The folder of `session` in the home.
+    fn folder(&self, session: &str) -> Option<PathBuf> {
+        let folders = std::fs::read_dir(self.home().join(SESSIONS)).ok()?;
+        (folders.flatten().map(|entry| entry.path())).find(|folder| {
+            std::fs::read_to_string(folder.join(KEPT)).is_ok_and(|kept| kept.contains(session))
+        })
+    }
+
+    /// Whether the stream of `session` holds a line of the person with this text.
+    fn read(&self, session: &str, text: &str) -> bool {
+        let lines = self.stream(session);
+        lines.iter().any(|line| is_prompt(line, text))
+    }
+
+    /// The lines of the stream of `session`.
+    fn stream(&self, session: &str) -> Vec<Value> {
+        let Some(folder) = self.folder(session) else {
+            return Vec::new();
+        };
+        let text = std::fs::read_to_string(folder.join(STREAM)).unwrap_or_default();
+        (text
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok()))
+        .collect()
+    }
+
+    /// Runs the hook of the profile at `point` of the turn `turn` of `session`, as Claude Code runs it: the
+    /// harness goes on whether a daemon runs or not.
+    fn fires(&self, session: &str, point: &str, turn: usize, prompt: &str) {
+        let more = match point {
+            SUBMITTED => json!({ "prompt": prompt }),
+            // As a session of 2.1.354 sent it.
+            INTERRUPTED => json!({ "source": "user", "reason": "stop" }),
+            _ => json!({ "stop_hook_active": false }),
+        };
+        self.hooks(session, point, turn, more);
+    }
+
+    /// The call `id` of the turn `turn` of `session` asks for its permission. Claude Code runs the hook of a call
+    /// before it asks, by which the daemon knows the call, so the hook runs here as well: where it does not come,
+    /// the daemon tells the person of the request only after half a minute.
+    fn calls(&self, session: &str, turn: usize, id: &str) {
+        let mut asked = Value::Null;
+        self.within(&format!("the call {id} asks for its permission"), || {
+            let lines = self.stream(session);
+            let mut requests = lines.into_iter().map(|mut line| line["request"].take());
+            let of_it = requests.find(|request| request["tool_use_id"] == id);
+            asked = of_it.unwrap_or_default();
+            !asked.is_null()
+        });
+        let more = json!({
+            "tool_name": asked["tool_name"],
+            "tool_input": asked["input"],
+            "tool_use_id": id,
+        });
+        self.hooks(session, CALLED, turn, more);
+    }
+
+    /// Runs the hook of the profile at `point` of the turn `turn` of `session`, with `more` beside the keys that
+    /// every hook has.
+    fn hooks(&self, session: &str, point: &str, turn: usize, more: Value) {
+        let folder = self.folder(session).expect("the folder of the session");
+        let harness_id = folder.file_name().and_then(|name| name.to_str());
+        let harness_id = harness_id.expect("the id that the harness gives the session");
+        let mut input = json!({
+            "session_id": harness_id,
+            "transcript_path": self.transcript(session),
+            "cwd": self.resolved(),
+            "hook_event_name": point,
+            "prompt_id": format!("{harness_id}.{turn}"),
+            "permission_mode": "default",
+        });
+        let keys = input.as_object_mut().expect("the input of a hook");
+        keys.extend(more.as_object().cloned().into_iter().flatten());
+        let hook = self.hook();
+        let words: Vec<&str> = hook[1..].iter().map(String::as_str).collect();
+        let mut ran = self
+            .command(&words)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("the hook runs");
+        let mut stdin = ran.stdin.take().expect("its input");
+        stdin.write_all(input.to_string().as_bytes()).expect("read");
+        drop(stdin);
+        let ended = ran.wait().expect("the hook ends");
+        assert!(ended.success(), "a hook never fails its harness: {ended}");
+    }
+
+    /// The transcript that Claude Code keeps of `session` in the profile of the test, which the fake harness
+    /// does not write where it plays a script.
+    fn transcript(&self, session: &str) -> PathBuf {
+        let folder = self.folder(session).expect("the folder of the session");
+        let name = folder.file_name().and_then(|name| name.to_str());
+        let name = name.expect("the id that the harness gives the session");
+        let projects = below(self.root.folder(), "user/.claude/projects/shop");
+        std::fs::create_dir_all(&projects).expect("the folder of the transcripts");
+        projects.join(format!("{name}.jsonl"))
+    }
+
+    /// The id that Hive gave the prompt `text` on the way into the session that the harness calls `harness_id`:
+    /// Claude Code writes it as the `uuid` of the line of the prompt, which names no origin beside it.
+    fn given(&self, harness_id: &str, text: &str) -> String {
+        let reached = self.kit.reached();
+        let line = reached.iter().rev().find_map(|one| {
+            let one: Value = serde_json::from_str(one).ok()?;
+            let line: Value = serde_json::from_str(one["what"].as_str()?).ok()?;
+            let of_it = one["session"] == harness_id && line["message"]["content"] == text;
+            of_it.then_some(line)
+        });
+        let line = line.unwrap_or_else(|| panic!("Hive sent {text:?} to {harness_id}"));
+        let id = line["uuid"].as_str();
+        id.unwrap_or_else(|| panic!("the prompt has an id: {line}"))
+            .to_owned()
+    }
+
+    /// Writes one whole message into the transcript of `session`, as Claude Code does: of the person where `by`
+    /// is `user`, and of the agent where it is `assistant`.
+    fn writes(&self, session: &str, by: &str, text: &str) {
+        let path = self.transcript(session);
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let n = std::fs::read_to_string(&path).map_or(0, |held| held.lines().count());
+        let agent = by == "assistant";
+        let content = if agent {
+            json!([{ "type": "text", "text": text }])
+        } else {
+            json!(text)
+        };
+        let mut message = json!({ "role": by, "content": content });
+        if agent {
+            message["id"] = json!(format!("msg_{n:020}"));
+            message["type"] = json!("message");
+            message["model"] = json!("claude-orchard-1");
+            message["stop_reason"] = json!("end_turn");
+            message["usage"] = json!({ "input_tokens": 2, "output_tokens": 3 });
+        }
+        let mut line = json!({
+            "parentUuid": Value::Null,
+            "isSidechain": false,
+            "type": by,
+            "message": message,
+            "uuid": if agent { format!("00000000-0000-4000-8000-{n:012}") } else { self.given(&stem, text) },
+            "timestamp": SystemClock.now(),
+            "cwd": self.resolved(),
+            "sessionId": stem,
+            "version": "2.1.354",
+            "userType": "external",
+            "gitBranch": "main",
+        });
+        if agent {
+            line["requestId"] = json!(format!("req_{n:020}"));
+        }
+        let mut file = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .expect("the transcript");
+        writeln!(file, "{line}").expect("a line of it");
+    }
+
+    /// The words of the conversation of `session` as a client with the credential `bearer` reads them, each with
+    /// whose they are.
+    fn conversation(&self, bearer: &str, session: &str) -> Vec<(String, String)> {
+        let (status, page) = self.sends_by(
+            bearer,
+            ("GET", &format!("/v1/transcripts/{session}")),
+            None,
+            "",
+        );
+        assert_eq!(status, 200, "the conversation is read: {page}");
+        if !page["unread"].is_null() {
+            return vec![("unread".to_owned(), page["unread"].to_string())];
+        }
+        (page["items"].as_array().into_iter().flatten())
+            .filter(|item| item["content"]["kind"] == "words")
+            .map(|item| {
+                let by = item["by"].as_str().unwrap_or_default().to_owned();
+                let words = item["content"].to_string();
+                (by, words)
+            })
+            .collect()
+    }
+
+    /// Waits until the conversation of `session` holds `words` of `by`, `person` or `agent`.
+    fn reads(&self, bearer: &str, session: &str, by: &str, words: &str) {
+        let deadline = Deadline::after(WAIT);
+        let (_open, pause) = mpsc::channel::<()>();
+        loop {
+            let last = self.conversation(bearer, session);
+            if last
+                .iter()
+                .any(|(whose, held)| whose == by && held.contains(words))
+            {
+                return;
+            }
+            assert!(
+                !deadline.passed(),
+                "the conversation holds {words:?} of {by}: {last:?}; {}",
+                self.said()
+            );
+            let _ = pause.recv_timeout(Duration::from_millis(50));
+        }
+    }
+
+    /// The token of the daemon, with which the command line and the terminal UI ask.
+    fn token(&self) -> String {
+        let api = read_api_file(&self.home()).expect("the file of the daemon");
+        api.token.as_str().to_owned()
+    }
+
+    /// The credential of a page of the web UI, by the address that `hive open --print` prints.
+    fn page(&self) -> String {
+        let printed = self.done(&["open", "--print"]);
+        let code = printed
+            .rsplit(['#', '=', '/'])
+            .next()
+            .unwrap_or_default()
+            .trim();
+        let body = json!({ "code": code }).to_string();
+        let (status, opened) = self.sends_by("", ("POST", "/v1/open"), None, &body);
+        assert_eq!(status, 200, "the page of {printed:?} opens: {opened}");
+        let token = opened["token"].as_str();
+        token
+            .unwrap_or_else(|| panic!("a credential: {opened}"))
+            .to_owned()
+    }
+
+    /// Sends one request with the credential `bearer`: the status and the body of the answer.
+    fn sends_by(
+        &self,
+        bearer: &str,
+        (method, target): (&str, &str),
+        id: Option<&str>,
+        body: &str,
+    ) -> (u16, Value) {
+        let answered = self.exchanges(bearer, (method, target), id, body);
+        answered.expect("the daemon answers")
+    }
+
+    /// One request to the daemon and its answer. The system keeps the port of a connection for minutes after its end,
+    /// and a test reads some things twenty times a second. So a read goes over the one connection that is kept, and
+    /// over a new one where the daemon closed that meanwhile. A command has a connection of its own, since one that
+    /// broke may have been taken.
+    fn exchanges(
+        &self,
+        bearer: &str,
+        (method, target): (&str, &str),
+        id: Option<&str>,
+        body: &str,
+    ) -> io::Result<(u16, Value)> {
+        let api = read_api_file(&self.home())?;
+        let mut head = format!(
+            "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n",
+            api.port
+        );
+        if !bearer.is_empty() {
+            head += &format!("Authorization: Bearer {bearer}\r\n");
+        }
+        if let Some(id) = id {
+            head += &format!("Hive-Command: {id}\r\n");
+        }
+        if method == "POST" {
+            head += &format!(
+                "Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            );
+        }
+        let request = format!("{head}\r\n{body}");
+        let mut kept = self.kept.borrow_mut();
+        if method == "GET"
+            && let Some(mut stream) = kept.take()
+            && let Ok(answer) = answer(&mut stream, &request)
+        {
+            *kept = Some(stream);
+            return Ok(answer);
+        }
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, api.port))?;
+        stream.set_read_timeout(Some(WAIT))?;
+        let mut stream = BufReader::new(stream);
+        let answer = answer(&mut stream, &request)?;
+        if method == "GET" {
+            *kept = Some(stream);
+        }
+        Ok(answer)
+    }
+
+    /// Sends the command `body` to `target` with the credential `bearer` under an id of its own, which the daemon
+    /// records.
+    fn commands(&self, bearer: &str, target: &str, body: &Value) {
+        let id = draw(&SystemClock, &SystemEntropy)
+            .expect("an id")
+            .uuid()
+            .to_string();
+        let body = if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        };
+        let (status, said) = self.sends_by(bearer, ("POST", target), Some(&id), &body);
+        assert_eq!(status, 202, "{target}: {said}\n{}", self.said());
+    }
+
+    /// The open item of the inbox by which the call `id` of the turn `turn` of `session` asks, once it is there and
+    /// holds `words`.
+    fn asks(&self, session: &str, (turn, id): (usize, &str), words: &str) -> Value {
+        self.calls(session, turn, id);
+        self.asked_for(session, words)
+    }
+
+    /// The open item of the inbox by which `session` asks, once it is there and holds `words`.
+    fn asked_for(&self, session: &str, words: &str) -> Value {
+        let mut found = Value::Null;
+        self.within(&format!("the session asks {words:?}"), || {
+            let inbox = self.asked("/v1/inbox").unwrap_or_default();
+            let items = inbox["items"].as_array().cloned().unwrap_or_default();
+            found = (items.into_iter())
+                .find(|item| {
+                    let text = item.to_string();
+                    text.contains(session) && text.contains(words) && item["state"] == "open"
+                })
+                .unwrap_or_default();
+            !found.is_null()
+        });
+        found
+    }
+
+    /// The person allows what `item` asks for, and the call `id` of `session` runs, whose result says that it is done
+    /// ([`asks_for`]).
+    fn allows(&self, session: &str, item: &Value, id: &str) {
+        let item = item["item"].as_str().expect("the id of the item");
+        self.done(&["answer", item, "yes", "--yes"]);
+        let done = format!("done {id}");
+        self.within(&format!("the call {id} ran"), || {
+            let lines = self.stream(session);
+            lines.iter().any(|line| line.to_string().contains(&done))
+        });
+    }
+
+    /// One whole turn of a chat: the prompt of the person came to the session, which answers with `reply` and
+    /// waits. `turn` counts the prompts and `ended` the turns that came to their end.
+    fn replies(&self, session: &str, prompt: &str, reply: &str, (turn, ended): (usize, usize)) {
+        self.takes(session, prompt, turn);
+        self.writes(session, "user", prompt);
+        self.answers_with(session, reply, (turn, ended));
+    }
+
+    /// The end of a turn whose prompt was taken before.
+    fn answers_with(&self, session: &str, reply: &str, (turn, ended): (usize, usize)) {
+        self.within(&format!("the turn {turn} ends in the session"), || {
+            let lines = self.stream(session);
+            lines.iter().filter(|line| line["type"] == "result").count() >= ended
+        });
+        self.writes(session, "assistant", reply);
+        self.fires(session, STOPPED, turn, "");
+        self.within("the session waits", || self.state(session) == "idle");
+    }
+
+    /// The session took `text`, the prompt of its turn `turn`, and says so.
+    fn takes(&self, session: &str, text: &str, turn: usize) {
+        self.within(&format!("the session takes {text:?}"), || {
+            self.read(session, text)
+        });
+        self.fires(session, SUBMITTED, turn, text);
+    }
+
+    /// The turn `turn` of `session` came to its end, and the session says so.
+    fn finishes(&self, session: &str, turn: usize) {
+        self.within(&format!("the turn {turn} ends in the session"), || {
+            let lines = self.stream(session);
+            let ended = lines.iter().filter(|line| line["type"] == "result");
+            let ended = ended.count();
+            assert!(ended <= turn, "{ended} turns ended, of {turn}: {lines:?}");
+            ended == turn
+        });
+        self.fires(session, STOPPED, turn, "");
+    }
+
+    /// The state of `session` as the daemon says it.
+    fn state(&self, session: &str) -> String {
+        let view = self.asked(&format!("/v1/sessions/{session}"));
+        view.map_or_else(String::new, |view| {
+            view["item"]["state"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+    }
+
+    /// The process of the harness of `session`, as its keeper records it.
+    fn harness(&self, session: &str) -> u32 {
+        let folder = self.folder(session).expect("the folder of the session");
+        let record = std::fs::read(folder.join(TREE)).expect("the record of the keeper");
+        let record: Record = serde_json::from_slice(&record).expect("a record");
+        record.harness
+    }
+
+    /// Ends `session` by the command of the person, and waits until neither its harness nor its keeper runs.
+    fn ends(&self, session: &str) {
+        let folder = self.folder(session).expect("the folder of the session");
+        let harness = self.harness(session);
+        assert_eq!(orphan::runs(harness), Ok(true), "the session runs");
+        self.done(&["steer", "stop", session, "--yes"]);
+        self.within("the session ended", || self.state(session) == "ended");
+        self.within("its harness ended", || orphan::runs(harness) == Ok(false));
+        self.within("its keeper ended", || !folder.join(REACH).exists());
+    }
+}
+
+impl Drop for Whole {
+    /// Ends the daemon and each session that a keeper still holds, whatever the test asserted.
+    fn drop(&mut self) {
+        if let Some(mut daemon) = self.daemon.take() {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+        }
+        let spawn = KeeperSpawn::new(
+            env!("CARGO_BIN_EXE_hive").into(),
+            Vec::new(),
+            Arc::new(SystemClock),
+            Diagnostics::new().0,
+        );
+        let folders = std::fs::read_dir(self.home().join(SESSIONS));
+        for entry in folders.into_iter().flatten().flatten() {
+            let folder = entry.path();
+            if let (true, Some(process)) = (folder.join(REACH).exists(), folder.to_str()) {
+                let _ = spawn.end(process);
+            }
+        }
+    }
+}
+
+/// The path `path`, written with `/`, below `folder`.
+fn below(folder: &Path, path: &str) -> PathBuf {
+    (path.split('/')).fold(folder.to_owned(), |folder, name| folder.join(name))
+}
+
+/// Has the program `claude` play the scripts of `kit`, with `hook` as the hook of its profile.
+fn plays(claude: &Path, kit: &Installed, hook: &[String]) {
+    let folder = kit.folder().to_str().expect("a path of text");
+    let mut vars = vec![(HOME, folder), (DIALECT, HARNESS)];
+    let hook = (!hook.is_empty()).then(|| command_text(hook));
+    vars.extend(hook.as_deref().map(|hook| (HOOK_COMMAND, hook)));
+    put_beside(claude, &vars).expect("its variables");
+}
+
+/// Sends `request`, and reads the one answer to it: its status and its body.
+fn answer(stream: &mut BufReader<TcpStream>, request: &str) -> io::Result<(u16, Value)> {
+    stream.get_mut().write_all(request.as_bytes())?;
+    let mut line = String::new();
+    stream.read_line(&mut line)?;
+    let status = line.split(' ').nth(1).and_then(|code| code.parse().ok());
+    let status = status.ok_or(io::ErrorKind::UnexpectedEof)?;
+    let mut length = 0;
+    loop {
+        line.clear();
+        stream.read_line(&mut line)?;
+        let Some((name, value)) = line.trim_end().split_once(':') else {
+            break;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().map_err(io::Error::other)?;
+        }
+    }
+    let mut body = String::new();
+    let came = stream.take(length).read_to_string(&mut body)?;
+    if u64::try_from(came) != Ok(length) {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let read = serde_json::from_str(&body).unwrap_or_else(|_| json!(body));
+    Ok((status, read))
+}
+
+/// Whether a line of a stream is one of the person with this text.
+fn is_prompt(line: &Value, text: &str) -> bool {
+    line["type"] == "user" && line["message"]["content"].to_string().contains(text)
+}
+
+/// A turn that ends, after which the session waits for a prompt.
+fn turn() -> [Step; 2] {
+    [Step::Stop, Step::Await(Awaited::FollowUp)]
+}
+
+/// The person launches a session, reads what it asks, lets the call run, gives it a prompt and ends it. Each
+/// goes in once, and the end leaves neither the harness nor what a call of it left behind.
+#[test]
+fn a_session_is_launched_asks_is_answered_is_prompted_and_ends_with_its_whole_tree() {
+    let whole = Whole::steered("launched-whole");
+    let mut steps = vec![
+        Step::Orphan { new_session: false },
+        Step::Permission {
+            id: "call-1".into(),
+            tool: "Bash".into(),
+            input: "git push".into(),
+        },
+        Step::Await(Awaited::Answer),
+        Step::Tool {
+            id: "call-1".into(),
+            name: "Bash".into(),
+            input: "git push".into(),
+            takes_ms: 10,
+            ends: ToolEnd::Result {
+                text: "pushed".into(),
+            },
+        },
+    ];
+    steps.extend(turn());
+    steps.extend(turn());
+    let session = whole.launch("Mend the total of the till.", steps);
+
+    // It asks, and the item names the call. The answer of the person goes into the session.
+    let item = whole.asks(&session, (1, "call-1"), "git push");
+    let id = item["item"].as_str().expect("the id of the item");
+    whole.done(&["answer", id, "yes", "--yes"]);
+    whole.within("the call ran", || {
+        whole
+            .stream(&session)
+            .iter()
+            .any(|line| line.to_string().contains("pushed"))
+    });
+
+    // A prompt goes in once the turn ended.
+    whole.finishes(&session, 1);
+    whole.within("the session waits", || whole.state(&session) == "idle");
+    whole.done(&["steer", "prompt", &session, "Now the tests."]);
+    whole.takes(&session, "Now the tests.", 2);
+    whole.finishes(&session, 2);
+    whole.within("its turn ended", || {
+        whole.count(&session, "turn.ended") == 2 && whole.state(&session) == "idle"
+    });
+
+    let orphans = whole.orphans.ids().expect("the orphans");
+    assert_eq!(orphans.len(), 1, "the session left one process behind");
+    assert_eq!(orphan::runs(orphans[0]), Ok(true), "which still runs");
+    whole.ends(&session);
+    whole.within("what a call of it left behind ended with it", || {
+        orphan::runs(orphans[0]) == Ok(false)
+    });
+    for (kind, count) in [
+        ("session.launched", 1),
+        ("session.prompted", 1),
+        ("permission.requested", 1),
+        ("session.ended", 1),
+    ] {
+        assert_eq!(whole.count(&session, kind), count, "{kind}");
+    }
+}
+
+/// The daemon is killed while three launched sessions run, each in the middle of a turn. They run on. The turn of
+/// two ends while no daemon runs, and the third waits for a permission that the person was not asked for yet, which
+/// its stream alone tells. The next daemon holds all three again: it asks the person for that permission, a prompt
+/// reaches each, each asks for a permission then and gets the answer, and the log has each turn once.
+#[test]
+fn the_daemon_is_killed_while_three_launched_sessions_run_and_none_loses_a_turn() {
+    let mut whole = Whole::steered("launched-whole-killed");
+    let briefs = ["Pick the apples.", "Pick the pears.", "Pick the plums."];
+    let (early, late) = (("call-1", "git push"), ("call-2", "git status"));
+    let asks = |(id, call): (&str, &str)| [asks_for(id, "Bash", call), turn().to_vec()].concat();
+    let sessions = briefs.map(|brief| {
+        let second = if brief == briefs[2] {
+            asks(early)
+        } else {
+            turn().to_vec()
+        };
+        let steps = [turn().to_vec(), second, asks(late)].concat();
+        let session = whole.launch(brief, steps);
+        whole.finishes(&session, 1);
+        session
+    });
+    let [apples, pears, plums] = &sessions;
+    for session in &sessions {
+        whole.done(&["steer", "prompt", session, "Count the baskets."]);
+        whole.takes(session, "Count the baskets.", 2);
+    }
+    whole.kills();
+    for session in &sessions {
+        let runs = orphan::runs(whole.harness(session));
+        assert_eq!(runs, Ok(true), "the session runs on without a daemon");
+    }
+    whole.finishes(apples, 2);
+    whole.finishes(pears, 2);
+    whole.calls(plums, 2, early.0);
+    whole.starts();
+    let item = whole.asked_for(plums, early.1);
+    whole.allows(plums, &item, early.0);
+    whole.finishes(plums, 2);
+    for session in &sessions {
+        whole.done(&["steer", "prompt", session, "Carry them in."]);
+        whole.takes(session, "Carry them in.", 3);
+        let item = whole.asks(session, (3, late.0), late.1);
+        whole.allows(session, &item, late.0);
+        whole.finishes(session, 3);
+    }
+    for session in &sessions {
+        whole.within("each turn is in the log", || {
+            whole.count(session, "turn.ended") == 3 && whole.state(session) == "idle"
+        });
+        let read = whole.stream(session);
+        let prompts = ["Count the baskets.", "Carry them in."];
+        let brief = briefs.iter().filter(|brief| whole.read(session, brief));
+        assert_eq!(brief.count(), 1, "each session has a brief of its own");
+        for prompt in prompts {
+            let of_it = read.iter().filter(|line| is_prompt(line, prompt)).count();
+            assert_eq!(of_it, 1, "the session read {prompt:?} once");
+        }
+        let asked = 1 + usize::from(session == plums);
+        let events = whole.events(session);
+        for (kind, count) in [
+            ("session.launched", 1),
+            ("session.prompted", 2),
+            ("turn.started", 3),
+            ("permission.requested", asked),
+        ] {
+            let of_it = events.iter().filter(|event| event["kind"] == kind);
+            assert_eq!(of_it.count(), count, "{kind}");
+        }
+    }
+    for session in &sessions {
+        whole.ends(session);
+    }
+}
+
+/// A client that lost the answer to its launch sends it again by the same id, and meanwhile the daemon was
+/// killed. It gets the event of the first one, and no second session starts on the brief. So does a prompt, which goes
+/// into its session once. What would come of the second sending comes before the launch and the prompt that follow it,
+/// so the test looks once those came.
+#[test]
+fn a_launch_that_is_sent_again_after_a_kill_starts_no_second_session() {
+    let mut whole = Whole::steered("launched-whole-again");
+    let session = whole.launch("Count the jars.", [turn(), turn(), turn(), turn()].concat());
+    whole.finishes(&session, 1);
+    let view = whole.asked(&format!("/v1/sessions/{session}"));
+    let view = view.expect("the session of the launch");
+    let workspace = &view["item"]["session"]["placement"]["workspace"];
+    let launch = |brief: &str| {
+        json!({
+            "project": SHOP,
+            "run": null,
+            "role": null,
+            "brief": brief,
+            "workspace": workspace,
+        })
+        .to_string()
+    };
+    let id = || draw(&SystemClock, &SystemEntropy).expect("an id").uuid();
+    let (launched, prompted) = (id().to_string(), id().to_string());
+    let prompt = format!("/v1/sessions/{session}/prompt");
+    let text = json!({ "text": "Now the lids." }).to_string();
+
+    whole.scripts(turn().to_vec());
+    let (status, first) = whole.sends(&launched, "/v1/sessions", &launch("Wash the jars."));
+    assert_eq!(status, 202, "{first}");
+    whole.within("the second session starts", || whole.started() == 2);
+    let (status, gave) = whole.sends(&prompted, &prompt, &text);
+    assert_eq!(status, 202, "{gave}");
+    whole.takes(&session, "Now the lids.", 2);
+    whole.kills();
+    whole.starts();
+
+    let (status, again) = whole.sends(&launched, "/v1/sessions", &launch("Wash the jars."));
+    assert_eq!((status, &again["event"]), (202, &first["event"]), "{again}");
+    let (status, other) = whole.sends(&launched, "/v1/sessions", &launch("Fill the jars."));
+    assert_eq!(status, 409, "another launch under the id: {other}");
+    let (status, again) = whole.sends(&prompted, &prompt, &text);
+    assert_eq!((status, &again["event"]), (202, &gave["event"]), "{again}");
+
+    whole.launch("Stack the jars.", turn().to_vec());
+    assert_eq!(whole.started(), 3, "no second session on the brief");
+    let page = whole.asked("/v1/sessions?limit=100").unwrap_or_default();
+    let sessions = page["items"].as_array().map_or(0, Vec::len);
+    assert_eq!(sessions, 3, "{page}");
+    whole.finishes(&session, 2);
+    whole.within("the session waits", || whole.state(&session) == "idle");
+    whole.done(&["steer", "prompt", &session, "And the rims."]);
+    whole.takes(&session, "And the rims.", 3);
+    let lines = whole.stream(&session);
+    let lids = (lines.iter()).filter(|line| is_prompt(line, "Now the lids."));
+    assert_eq!(lids.count(), 1, "the prompt went in once: {lines:?}");
+    assert_eq!(whole.count(&session, "session.prompted"), 2);
+}
+
+/// The router enforces, and the project has a budget of two dollars a day, which lets a session start. The
+/// person then caps it at nothing while the session runs. The session goes on, and its next worker is refused,
+/// in words that name the budget. So is the next launch.
+#[test]
+fn a_budget_that_is_used_up_refuses_the_worker_of_a_session_that_runs() {
+    let mut whole = Whole::steered("launched-whole-budget");
+    whole.stops();
+    whole.routes("enforce", 2);
+    whole.starts();
+    let worker = json!({
+        "subagent_type": "reviewer",
+        "description": "a review",
+        "prompt": "Read the change.",
+    });
+    let mut steps = turn().to_vec();
+    steps.push(Step::Tool {
+        id: "call-1".into(),
+        name: "Agent".into(),
+        input: worker.to_string(),
+        takes_ms: 10,
+        ends: ToolEnd::Result {
+            text: "the worker ran".into(),
+        },
+    });
+    steps.extend(turn());
+    let session = whole.launch("Prepare the review.", steps);
+    whole.finishes(&session, 1);
+    whole.within("the session waits", || whole.state(&session) == "idle");
+    whole.stops();
+    whole.routes("enforce", 0);
+    whole.starts();
+    whole.done(&["steer", "prompt", &session, "Have it reviewed."]);
+    whole.takes(&session, "Have it reviewed.", 2);
+    whole.finishes(&session, 2);
+    let stream = whole.stream(&session);
+    let said: Vec<String> = stream.iter().map(Value::to_string).collect();
+    let refused = said
+        .iter()
+        .any(|line| line.contains("call-1") && line.contains("budget"));
+    assert!(refused, "the call reads why: {}", whole.stands());
+    assert!(
+        !said.iter().any(|line| line.contains("the worker ran")),
+        "{said:#?}"
+    );
+    let words = whole.refused("One more.");
+    assert!(words.contains("budget"), "{words}");
+    whole.ends(&session);
+}
+
+/// The budget of the project leaves two dollars, and the harness of the session is told so. The turn that
+/// spends more is its last one: a prompt is refused in words that say why, after a restart of the daemon as
+/// well. The session has not failed, and it runs until the person ends it.
+#[test]
+fn a_session_stops_at_what_its_budget_left_it() {
+    let mut whole = Whole::steered("launched-whole-cap");
+    whole.stops();
+    whole.routes("enforce", 2);
+    whole.starts();
+    let request = |output| {
+        Step::Request(Usage {
+            input: 100,
+            cache_read: 0,
+            cache_write: 0,
+            output,
+            takes_ms: 10,
+            model: None,
+        })
+    };
+    // The fake harness takes ten micro-dollars for a token, so the second request costs two and a half dollars.
+    let mut steps = vec![request(100)];
+    steps.extend(turn());
+    steps.push(request(250_000));
+    steps.extend(turn());
+    steps.extend(turn());
+    let session = whole.launch("Write the story.", steps);
+    let told = whole.kit.reached().join("\n");
+    assert!(
+        told.contains("--max-budget-usd") && told.contains("2.000000"),
+        "{told}"
+    );
+    whole.finishes(&session, 1);
+    whole.within("the session waits", || whole.state(&session) == "idle");
+    whole.done(&["steer", "prompt", &session, "Write it to its end."]);
+    whole.takes(&session, "Write it to its end.", 2);
+    whole.finishes(&session, 2);
+    let last = whole.stream(&session).pop().unwrap_or_default();
+    assert_eq!(last["subtype"], "error_max_budget_usd", "{last}");
+    whole.within("the daemon says it", || {
+        whole.said().contains("has spent what its budget left it")
+    });
+    for again in [false, true] {
+        if again {
+            whole.stops();
+            whole.starts();
+        }
+        let ran = whole.hive(&["steer", "prompt", &session, "Go on."]);
+        let words = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert_ne!(ran.status.code(), Some(0), "{words}");
+        assert!(
+            words.contains("has spent what its budget left it"),
+            "{words}"
+        );
+        assert!(
+            !whole.read(&session, "Go on."),
+            "it is not given to the harness"
+        );
+    }
+    assert_eq!(whole.count(&session, "session.prompted"), 1);
+    assert_eq!(
+        whole.count(&session, "session.ended"),
+        0,
+        "it has not failed"
+    );
+    whole.ends(&session);
+}
+
+/// While the router only advises, a launch under a budget goes, its harness is told where to stop, and Hive
+/// says in one sentence what the budget does not hold there. Under one that is used up nothing is launched.
+#[test]
+fn while_the_router_only_advises_a_launch_says_what_its_budget_does_not_hold() {
+    let mut whole = Whole::steered("launched-whole-advise");
+    whole.stops();
+    whole.routes("advise", 2);
+    whole.starts();
+    let session = whole.launch("Count the jars.", turn().to_vec());
+    whole.within("the daemon says what the budget does not hold", || {
+        let said = whole.said();
+        said.contains("The router only advises") && !said.contains("No budget holds this session")
+    });
+    let told = whole.kit.reached().join("\n");
+    assert!(told.contains("2.000000"), "{told}");
+    whole.ends(&session);
+    whole.stops();
+    whole.routes("advise", 0);
+    whole.starts();
+    let words = whole.refused("One more.");
+    assert!(words.contains("budget"), "{words}");
+}
+
+/// While the router only watches, no budget is asked. A launch under one is refused then, in words that name
+/// the budget and what makes it hold, and one without a budget goes, and Hive says that nothing holds it.
+#[test]
+fn while_the_router_only_watches_nothing_is_launched_under_a_budget() {
+    let mut whole = Whole::steered("launched-whole-shadow");
+    whole.stops();
+    whole.project("\n[limits]\nbudget_per_day_usd = 2\n");
+    whole.starts();
+    let words = whole.refused("Count the jars.");
+    for part in ["budget", "[router]", "level = \"enforce\""] {
+        assert!(words.contains(part), "{part}: {words}");
+    }
+    whole.stops();
+    whole.project("");
+    whole.starts();
+    let session = whole.launch("Count the jars.", turn().to_vec());
+    whole.within("the daemon says that nothing holds it", || {
+        whole.said().contains("No budget holds this session")
+    });
+    let told = whole.kit.reached().join("\n");
+    assert!(!told.contains("--max-budget-usd"), "{told}");
+    whole.ends(&session);
+}
+
+/// With the setting steer off the daemon launches nothing, and the words name the setting. So a home is
+/// never one step from a launch that the person did not turn on.
+#[test]
+fn nothing_is_launched_while_steer_is_off() {
+    let whole = Whole::new("launched-whole-off");
+    let shop = whole.shop().display().to_string();
+    let ran = whole.hive(&["steer", "launch", &shop, "--brief", "Go on.", "--yes"]);
+    let errors = String::from_utf8_lossy(&ran.stderr).into_owned();
+    assert_ne!(ran.status.code(), Some(0), "{errors}");
+    assert!(errors.contains("steer"), "{errors}");
+    assert_eq!(whole.started(), 0, "{:#?}", whole.kit.reached());
+    let client = Client::find(&whole.home()).expect("the daemon");
+    let body = json!({ "project": SHOP, "run": null, "role": null, "brief": "Go on." });
+    let commanded = client.command("/v1/sessions", body.to_string().as_bytes(), WAIT);
+    let refused = matches!(commanded, Ok(Commanded::Refused(_)));
+    assert!(refused, "the door refuses it as well");
+}
+
+/// One model request of the fake harness.
+fn request() -> Step {
+    Step::Request(Usage {
+        input: 100,
+        cache_read: 0,
+        cache_write: 0,
+        output: 10,
+        takes_ms: 10,
+        model: None,
+    })
+}
+
+/// A turn of a chat: an answer, its end, and the wait for the next prompt.
+fn says() -> Vec<Step> {
+    vec![request(), Step::Stop, Step::Await(Awaited::FollowUp)]
+}
+
+/// A call that waits for the word of the person and then runs.
+fn asks_for(id: &str, tool: &str, input: &str) -> Vec<Step> {
+    vec![
+        Step::Permission {
+            id: id.into(),
+            tool: tool.into(),
+            input: input.into(),
+        },
+        Step::Await(Awaited::Answer),
+        Step::Tool {
+            id: id.into(),
+            name: tool.into(),
+            input: input.into(),
+            takes_ms: 10,
+            ends: ToolEnd::Result {
+                text: format!("done {id}"),
+            },
+        },
+    ]
+}
+
+/// The input of a question of the session, with two choices.
+const ASKED: &str = r#"{"questions":[{"question":"Which basket?","header":"Basket","options":[{"label":"Red","description":"The large one"},{"label":"Green","description":"The small one"}],"multiSelect":false}]}"#;
+
+/// Whose credential the person chats with: the token, as the command line and the terminal UI, or that of a page
+/// of the web UI.
+fn credentials(whole: &Whole) -> [(&'static str, String); 2] {
+    [("the token", whole.token()), ("a page", whole.page())]
+}
+
+/// The words with which a prompt is refused that would begin the conversation anew.
+const ANEW: &str =
+    "Hive does not follow a session through /clear yet. Start a new session instead.";
+
+/// The person starts a session, reads its reply as a whole message, writes to it and reads the next, on the
+/// command line, with the token and with the credential of a page, and ends it.
+#[test]
+fn a_chat_goes_on_from_prompt_to_reply() {
+    let whole = Whole::chats("chat-replies");
+    let session = whole.launch(
+        "Count the apples.",
+        [says(), says(), says(), says()].concat(),
+    );
+    whole.writes(&session, "user", "Count the apples.");
+    whole.answers_with(
+        &session,
+        "Twelve apples lie in the **first** basket.",
+        (1, 1),
+    );
+    let credentials = credentials(&whole);
+    for (_, bearer) in &credentials {
+        whole.reads(
+            bearer,
+            &session,
+            "agent",
+            "Twelve apples lie in the **first** basket.",
+        );
+    }
+    let printed = whole.done(&["transcript", &session]);
+    assert!(
+        printed.contains("Twelve apples lie"),
+        "hive transcript: {printed}"
+    );
+
+    whole.done(&["steer", "prompt", &session, "Now the pears."]);
+    whole.replies(&session, "Now the pears.", "Seven pears.", (2, 2));
+    // `/clear` would take the session to an id that nobody here follows: it is refused in words, and the session
+    // goes on as if it had not been sent.
+    let folder = whole.folder(&session);
+    let ran = whole.hive(&["steer", "prompt", &session, "/clear"]);
+    let words = String::from_utf8_lossy(&ran.stderr).into_owned();
+    assert!(!ran.status.success(), "hive steer prompt /clear is refused");
+    assert!(words.contains(ANEW), "hive steer prompt /clear: {words}");
+    for (which, bearer) in &credentials {
+        let id = draw(&SystemClock, &SystemEntropy)
+            .expect("an id")
+            .uuid()
+            .to_string();
+        let target = format!("/v1/sessions/{session}/prompt");
+        let body = json!({ "text": "/clear" }).to_string();
+        let (status, said) = whole.sends_by(bearer, ("POST", &target), Some(&id), &body);
+        assert_eq!(status, 422, "/clear by {which}: {said}");
+        assert!(said.to_string().contains(ANEW), "/clear by {which}: {said}");
+    }
+    assert_eq!(whole.state(&session), "idle", "the session waits as before");
+    for (n, (which, bearer)) in (3..).zip(&credentials) {
+        let (asked, said) = (
+            format!("Count again, by {which}."),
+            format!("Again, for {which}."),
+        );
+        whole.commands(
+            bearer,
+            &format!("/v1/sessions/{session}/prompt"),
+            &json!({ "text": asked }),
+        );
+        whole.replies(&session, &asked, &said, (n, n));
+        for (_, bearer) in &credentials {
+            whole.reads(bearer, &session, "agent", &said);
+            whole.reads(bearer, &session, "person", &asked);
+        }
+    }
+    let sent = whole
+        .stream(&session)
+        .iter()
+        .any(|line| line.to_string().contains("/clear"));
+    assert!(!sent, "no /clear went into the session");
+    assert_eq!(
+        whole.folder(&session),
+        folder,
+        "it is the session of before"
+    );
+    whole.ends(&session);
+}
+
+/// The person allows one call and refuses another, on the command line and with either credential.
+#[test]
+fn a_permission_in_a_chat_is_answered_from_each_surface() {
+    let whole = Whole::chats("chat-permission");
+    let calls = ["git status", "git add one", "git add two", "git add three"];
+    let ids = ["call-1", "call-2", "call-3", "call-4"];
+    let mut steps: Vec<Step> = (ids.iter().zip(calls))
+        .flat_map(|(id, call)| asks_for(id, "Bash", call))
+        .collect();
+    steps.extend(says());
+    let session = whole.launch("Show me the state.", steps);
+    let ran = |id: &str| {
+        let done = format!("done {id}");
+        whole.within(&format!("the call {id} ran"), || {
+            whole
+                .stream(&session)
+                .iter()
+                .any(|line| line.to_string().contains(&done))
+        });
+    };
+    let item = whole.asks(&session, (1, ids[0]), calls[0]);
+    let id = item["item"]
+        .as_str()
+        .expect("the id of the item")
+        .to_owned();
+    whole.done(&["answer", &id, "yes", "--yes"]);
+    ran(ids[0]);
+    let mut n = 1;
+    for (which, bearer) in credentials(&whole) {
+        let item = whole.asks(&session, (1, ids[n]), calls[n]);
+        assert_eq!(
+            item["said"]["options"][0]["text"]["text"], "allow",
+            "{which}: {item}"
+        );
+        let id = item["item"]
+            .as_str()
+            .expect("the id of the item")
+            .to_owned();
+        let yes = json!({ "choice": 0, "text": null, "seen": null });
+        whole.commands(&bearer, &format!("/v1/inbox/{id}/answer"), &yes);
+        ran(ids[n]);
+        n += 1;
+    }
+    // A no is said to the session, and the call does not run.
+    let item = whole.asks(&session, (1, ids[n]), calls[n]);
+    let id = item["item"]
+        .as_str()
+        .expect("the id of the item")
+        .to_owned();
+    let no = json!({ "choice": 1, "text": null, "seen": null });
+    whole.commands(&whole.token(), &format!("/v1/inbox/{id}/answer"), &no);
+    whole.within("the turn ends", || {
+        whole
+            .stream(&session)
+            .iter()
+            .any(|line| line["type"] == "result")
+    });
+    let (refused, done) = (ids[n], format!("done {}", ids[n]));
+    let lines = whole.stream(&session);
+    let of_it = |words: &str| lines.iter().any(|line| line.to_string().contains(words));
+    assert!(!of_it(&done), "the refused call {refused} ran: {lines:?}");
+    let told = lines.iter().map(Value::to_string);
+    let told = told.filter(|line| line.contains(refused) && line.contains("tool_result"));
+    let told: Vec<String> = told.collect();
+    assert!(
+        told.iter()
+            .any(|line| line.contains("the permission was denied")),
+        "the session is told of the refusal: {told:?}"
+    );
+    whole.answers_with(&session, "It is clean.", (1, 1));
+    whole.reads(&whole.token(), &session, "agent", "It is clean.");
+    whole.ends(&session);
+}
+
+/// The person answers a question of the session in words, which reach it as the answer, with either credential.
+#[test]
+fn a_question_in_a_chat_is_answered_in_words() {
+    let whole = Whole::chats("chat-question");
+    let mut steps = Vec::new();
+    for id in ["ask-1", "ask-2"] {
+        steps.extend(asks_for(id, "AskUserQuestion", ASKED));
+    }
+    steps.extend(says());
+    let session = whole.launch("Pack the baskets.", steps);
+    let ran = |id: &str| {
+        let done = format!("done {id}");
+        whole.within(&format!("the question {id} was answered"), || {
+            whole
+                .stream(&session)
+                .iter()
+                .any(|line| line.to_string().contains(&done))
+        });
+    };
+    for ((which, bearer), id) in credentials(&whole).into_iter().zip(["ask-1", "ask-2"]) {
+        let item = whole.asks(&session, (1, id), "Which basket?");
+        assert_eq!(item["kind"]["kind"], "permission", "{which}: {item}");
+        assert_eq!(
+            item["said"]["options"][0]["text"]["text"], "answer",
+            "{which}: {item}"
+        );
+        let answer = format!("/v1/inbox/{}/answer", item["item"].as_str().expect("an id"));
+        let bare = json!({ "choice": 0, "text": null, "seen": null }).to_string();
+        let sent = draw(&SystemClock, &SystemEntropy)
+            .expect("an id")
+            .uuid()
+            .to_string();
+        let (status, said) = whole.sends_by(&bearer, ("POST", &answer), Some(&sent), &bare);
+        assert_eq!(status, 422, "{which}: an answer without words: {said}");
+        whole.commands(
+            &bearer,
+            &answer,
+            &json!({ "choice": 0, "text": "Red, and by hand", "seen": null }),
+        );
+        ran(id);
+    }
+    whole.answers_with(&session, "Packed.", (1, 1));
+    whole.ends(&session);
+}
+
+/// The person interrupts a turn, on the command line and with either credential, and the session takes the next
+/// prompt each time. Then they stop it with the credential of a page.
+#[test]
+fn a_chat_goes_on_after_an_interrupt_and_is_stopped() {
+    let whole = Whole::chats("chat-interrupt");
+    let broken = || {
+        vec![
+            Step::Await(Awaited::Interrupt),
+            Step::Await(Awaited::FollowUp),
+        ]
+    };
+    let steps = [broken(), says(), broken(), says(), broken(), says()].concat();
+    let session = whole.launch("Count slowly to two hundred.", steps);
+    whole.writes(&session, "user", "Count slowly to two hundred.");
+    let interrupt = format!("/v1/sessions/{session}/interrupt");
+    let credentials = credentials(&whole);
+    let mut turn = 1;
+    for by in 0..3 {
+        whole.within("a turn runs", || whole.state(&session) == "running");
+        let which = match by {
+            0 => {
+                whole.done(&["steer", "pause", &session]);
+                "hive steer pause"
+            }
+            _ => {
+                let (which, bearer) = &credentials[by - 1];
+                whole.commands(bearer, &interrupt, &Value::Null);
+                which
+            }
+        };
+        // The session answers the interrupt on its stream, and Claude Code then says by its hook that the turn ended.
+        whole.within(
+            &format!("the interrupt by {which} reaches the session"),
+            || {
+                let lines = whole.stream(&session);
+                lines
+                    .iter()
+                    .filter(|line| line["type"] == "control_response")
+                    .count()
+                    > by
+            },
+        );
+        whole.fires(&session, INTERRUPTED, turn, "");
+        whole.within(&format!("the interrupt by {which} ends the turn"), || {
+            whole.state(&session) == "idle"
+        });
+        turn += 1;
+        let asked = format!("Stop at {turn}, after {which}.");
+        whole.done(&["steer", "prompt", &session, &asked]);
+        whole.replies(&session, &asked, "Stopped.", (turn, by + 1));
+        turn += 1;
+        if by < 2 {
+            whole.done(&["steer", "prompt", &session, "Count on."]);
+            whole.takes(&session, "Count on.", turn);
+        }
+    }
+    let harness = whole.harness(&session);
+    let (_, page) = &credentials[1];
+    whole.commands(page, &format!("/v1/sessions/{session}/stop"), &Value::Null);
+    whole.within("the session ended", || whole.state(&session) == "ended");
+    whole.within("its harness ended", || orphan::runs(harness) == Ok(false));
+}
+
+/// The cells that a terminal shows, as far as the terminal UI and the pseudo console of Windows draw them.
+struct Cells {
+    rows: Vec<Vec<char>>,
+    at: (usize, usize),
+    rest: Vec<u8>,
+}
+
+impl Cells {
+    fn new(columns: u16, rows: u16) -> Self {
+        Self {
+            rows: vec![vec![' '; columns.into()]; rows.into()],
+            at: (0, 0),
+            rest: Vec::new(),
+        }
+    }
+
+    /// Takes what the program wrote. What ends within a sequence or a letter waits for the rest of it.
+    fn takes(&mut self, bytes: &[u8]) {
+        self.rest.extend_from_slice(bytes);
+        let whole = match std::str::from_utf8(&self.rest) {
+            Ok(_) => self.rest.len(),
+            Err(why) => why.valid_up_to(),
+        };
+        let text = String::from_utf8_lossy(&self.rest[..whole]).into_owned();
+        let mut left = text.as_str();
+        while let Some(first) = left.chars().next() {
+            let after = &left[first.len_utf8()..];
+            left = match first {
+                '\u{1b}' => match self.sequence(after) {
+                    Some(after) => after,
+                    None => break,
+                },
+                _ => {
+                    self.draws(first);
+                    after
+                }
+            };
+        }
+        self.rest.drain(..whole - left.len());
+    }
+
+    fn draws(&mut self, one: char) {
+        let (rows, columns) = (self.rows.len(), self.rows[0].len());
+        let (row, column) = &mut self.at;
+        match one {
+            '\r' => *column = 0,
+            '\n' => *row = (*row + 1).min(self.rows.len() - 1),
+            '\u{8}' => *column = column.saturating_sub(1),
+            one if one.is_control() => {}
+            one => {
+                // A row that is full goes on in the next one with the next letter, and not before.
+                if *column >= columns {
+                    (*row, *column) = ((*row + 1).min(rows - 1), 0);
+                }
+                self.rows[*row][*column] = one;
+                *column += 1;
+            }
+        }
+    }
+
+    /// One sequence after its ESC: what stands after it, or nothing where it is not whole yet.
+    fn sequence<'a>(&mut self, text: &'a str) -> Option<&'a str> {
+        let kind = text.chars().next()?;
+        let body = &text[kind.len_utf8()..];
+        match kind {
+            '[' => {
+                let end = body.find(|one: char| ('@'..='~').contains(&one))?;
+                let last = body[end..].chars().next()?;
+                self.control(&body[..end], last);
+                Some(&body[end + last.len_utf8()..])
+            }
+            // A title or a link: it ends with BEL or with ESC and a backslash.
+            ']' | 'P' => match (body.find('\u{7}'), body.find("\u{1b}\\")) {
+                (Some(bell), other) if other.is_none_or(|other| bell < other) => {
+                    Some(&body[bell + 1..])
+                }
+                (_, Some(ends)) => Some(&body[ends + 2..]),
+                _ => None,
+            },
+            '(' | ')' => body.chars().next().map(|one| &body[one.len_utf8()..]),
+            _ => Some(body),
+        }
+    }
+
+    fn control(&mut self, given: &str, last: char) {
+        let of = |n: usize, other: usize| {
+            let one = given.split(';').nth(n).and_then(|one| one.parse().ok());
+            one.unwrap_or(other)
+        };
+        let (rows, columns) = (self.rows.len(), self.rows[0].len());
+        let (row, column) = self.at;
+        let wipe = |cells: &mut [char]| cells.fill(' ');
+        match last {
+            'H' | 'f' => self.at = (of(0, 1).max(1) - 1, of(1, 1).max(1) - 1),
+            'A' => self.at.0 = row.saturating_sub(of(0, 1).max(1)),
+            'B' => self.at.0 = row + of(0, 1).max(1),
+            'C' => self.at.1 = column + of(0, 1).max(1),
+            'D' => self.at.1 = column.min(columns - 1).saturating_sub(of(0, 1).max(1)),
+            'G' => self.at.1 = of(0, 1).max(1) - 1,
+            'd' => self.at.0 = of(0, 1).max(1) - 1,
+            'X' => {
+                let from = column.min(columns);
+                let to = (from + of(0, 1).max(1)).min(columns);
+                wipe(&mut self.rows[row][from..to]);
+            }
+            'K' => {
+                let at = column.min(columns);
+                match of(0, 0) {
+                    0 => wipe(&mut self.rows[row][at..]),
+                    1 => wipe(&mut self.rows[row][..at]),
+                    _ => wipe(&mut self.rows[row]),
+                }
+            }
+            'J' => {
+                let from = if of(0, 0) == 0 { row } else { 0 };
+                for one in &mut self.rows[from..] {
+                    wipe(one);
+                }
+            }
+            _ => {}
+        }
+        self.at.0 = self.at.0.min(rows - 1);
+        if matches!(last, 'A'..='D' | 'G' | 'H' | 'd' | 'f') {
+            self.at.1 = self.at.1.min(columns - 1);
+        }
+    }
+
+    /// The rows as text.
+    fn text(&self) -> String {
+        let rows = self.rows.iter().map(|row| row.iter().collect::<String>());
+        rows.map(|row| row.trim_end().to_owned() + "\n").collect()
+    }
+
+    /// The words in sight with one blank between two, so that a sentence is found over the end of a row.
+    fn words(&self) -> String {
+        let text = self.text();
+        let words = text
+            .split_whitespace()
+            .filter(|word| !matches!(*word, "|" | ":" | "│"));
+        words.collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// The pseudo console of Windows writes a full row and the next one with no line break between them.
+#[test]
+fn a_full_row_of_the_small_screen_goes_on_in_the_next() {
+    let mut cells = Cells::new(4, 3);
+    cells.takes(b"\x1b[H+--+|\x1b[2C||ab|");
+    assert_eq!(cells.text(), "+--+\n|  |\n|ab|\n");
+    cells.takes(b"\x1b[1;4H+\x1b[m\r\nx");
+    assert_eq!(cells.text(), "+--+\nx  |\n|ab|\n");
+}
+
+/// `hive tui` in a pseudo-terminal, ended with the test.
+struct Terminal {
+    _master: Box<dyn portable_pty::MasterPty + Send>,
+    writer: Box<dyn std::io::Write + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    output: mpsc::Receiver<Vec<u8>>,
+    cells: Cells,
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        eprintln!("the terminal showed last:\n{}", self.cells.text());
+    }
+}
+
+impl Terminal {
+    /// Longer than a panel rests before it takes a key, and than an Enter waits after a paste.
+    const RESTS: Duration = Duration::from_millis(1100);
+
+    fn starts(whole: &Whole) -> Self {
+        let (columns, rows) = (140, 50);
+        let size = portable_pty::PtySize {
+            rows,
+            cols: columns,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let pair = portable_pty::native_pty_system()
+            .openpty(size)
+            .expect("a pseudo-terminal");
+        let asked = whole.command(&["tui"]);
+        let mut command = hive_testkit::pty::command(asked.get_program());
+        command.args(asked.get_args());
+        command.cwd(whole.root.folder());
+        for (name, value) in asked.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            }
+        }
+        command.env("TERM", "xterm-256color");
+        let child = pair.slave.spawn_command(command).expect("hive tui starts");
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().expect("its output");
+        let writer = pair.master.take_writer().expect("its input");
+        let (piece, output) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buffer = vec![0; 64 * 1024];
+            while let Ok(n @ 1..) = reader.read(&mut buffer) {
+                if piece.send(buffer[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            _master: pair.master,
+            writer,
+            child,
+            output,
+            cells: Cells::new(columns, rows),
+        }
+    }
+
+    /// `hive tui` with the conversation open that holds `words`, by the key that a person presses for it.
+    fn opens(whole: &Whole, words: &str) -> Self {
+        let mut terminal = Self::starts(whole);
+        terminal.reads("shop");
+        terminal.looks(Self::RESTS);
+        terminal.converses(words);
+        terminal
+    }
+
+    /// Goes from the page to the conversation that holds `words`.
+    fn converses(&mut self, words: &str) {
+        // The row of the session is marked, or a row near it.
+        for _ in 0..6 {
+            self.writes("c");
+            if self.shows(words) {
+                break;
+            }
+            self.writes("j");
+        }
+        self.reads(words);
+    }
+
+    /// Reads what the terminal shows for `wait`.
+    fn looks(&mut self, wait: Duration) {
+        let deadline = Deadline::after(wait);
+        while !deadline.passed() {
+            if let Ok(bytes) = self.output.recv_timeout(Duration::from_millis(20)) {
+                // The pseudo console of Windows asks where the cursor stands, and waits for it.
+                if bytes.windows(4).any(|four| four == b"\x1b[6n") {
+                    self.types("\u{1b}[1;1R");
+                }
+                self.cells.takes(&bytes);
+            }
+        }
+    }
+
+    fn types(&mut self, keys: &str) {
+        self.writer
+            .write_all(keys.as_bytes())
+            .expect("the terminal takes keys");
+        self.writer.flush().expect("the terminal takes keys");
+    }
+
+    fn shows(&self, words: &str) -> bool {
+        self.cells.words().contains(words)
+    }
+
+    /// Waits until the terminal shows `words`.
+    fn reads(&mut self, words: &str) {
+        let deadline = Deadline::after(WAIT);
+        while !self.shows(words) {
+            assert!(!deadline.passed(), "the terminal UI shows {words:?}");
+            self.looks(Duration::from_millis(50));
+        }
+    }
+
+    /// Presses `key`, which opens a panel or its next question, and rests once `words` stand there: the panel passes
+    /// over a key that comes sooner after its frame, however long the frame took to come.
+    fn opens_panel(&mut self, key: &str, words: &[&str]) {
+        self.types(key);
+        for words in words {
+            self.reads(words);
+        }
+        self.looks(Self::RESTS);
+    }
+
+    /// Waits until the terminal shows `words` no more.
+    fn loses(&mut self, words: &str) {
+        let deadline = Deadline::after(WAIT);
+        while self.shows(words) {
+            assert!(!deadline.passed(), "the terminal UI still shows {words:?}");
+            self.looks(Duration::from_millis(50));
+        }
+    }
+
+    /// Types one key after the other, as a person does, and rests.
+    fn writes(&mut self, text: &str) {
+        for one in text.chars() {
+            self.types(&one.to_string());
+            self.looks(Duration::from_millis(40));
+        }
+        self.looks(Self::RESTS);
+    }
+
+    /// Writes a prompt in the field of the conversation and sends it.
+    fn prompts(&mut self, text: &str) {
+        self.writes("w");
+        self.writes(text);
+        self.types("\r");
+        self.looks(Self::RESTS);
+        // Esc alone leads back to the reading, whose keys move the conversation.
+        self.types("\x1b");
+        self.looks(Self::RESTS);
+    }
+}
+
+/// What a session asks is answered in its conversation in `hive tui`: a permission allowed, one refused, whose call
+/// does not run, and a question in words.
+#[test]
+fn what_a_session_asks_is_answered_in_the_terminal_ui() {
+    let whole = Whole::chats("chat-terminal-asks");
+    let steps = [
+        asks_for("call-1", "Bash", "git status"),
+        asks_for("call-2", "Bash", "git push"),
+        asks_for("ask-1", "AskUserQuestion", ASKED),
+        says(),
+    ]
+    .concat();
+    let session = conversing(&whole, steps);
+    let mut terminal = Terminal::opens(&whole, "Twelve apples lie in the first basket.");
+
+    let ran = |terminal: &mut Terminal, id: &str| {
+        let done = format!("done {id}");
+        let deadline = Deadline::after(WAIT);
+        while !whole
+            .stream(&session)
+            .iter()
+            .any(|line| line.to_string().contains(&done))
+        {
+            assert!(!deadline.passed(), "the call {id} ran");
+            terminal.looks(Duration::from_millis(50));
+        }
+    };
+    terminal.prompts("Show me the state.");
+    whole.takes(&session, "Show me the state.", 2);
+    whole.writes(&session, "user", "Show me the state.");
+    whole.asks(&session, (2, "call-1"), "git status");
+    // The row over the field holds the first line of the item, and its panel all of them.
+    terminal.reads("The session asks for your permission.");
+    terminal.opens_panel("a", &["git status", "allow"]);
+    terminal.writes("1");
+    terminal.types("\r");
+    ran(&mut terminal, "call-1");
+    terminal.loses("The session asks for your permission.");
+    // The next call is refused, and does not run.
+    whole.asks(&session, (2, "call-2"), "git push");
+    terminal.reads("The session asks for your permission.");
+    terminal.opens_panel("a", &["git push", "deny"]);
+    terminal.writes("2");
+    terminal.types("\r");
+    let told = |session: &str| {
+        let lines = whole.stream(session);
+        let of_it = |line: &&Value| line.to_string().contains("call-2");
+        let lines: Vec<String> = lines.iter().filter(of_it).map(Value::to_string).collect();
+        lines
+    };
+    let deadline = Deadline::after(WAIT);
+    while !told(&session)
+        .iter()
+        .any(|line| line.contains("the permission was denied"))
+    {
+        assert!(
+            !deadline.passed(),
+            "the refusal reaches the session: {:?}",
+            told(&session)
+        );
+        terminal.looks(Duration::from_millis(50));
+    }
+    assert!(
+        !told(&session)
+            .iter()
+            .any(|line| line.contains("done call-2")),
+        "the refused call ran"
+    );
+    terminal.loses("The session asks for your permission.");
+
+    whole.asks(&session, (2, "ask-1"), "Which basket?");
+    terminal.reads("The session asks you.");
+    terminal.opens_panel("a", &["Which basket?"]);
+    terminal.writes("w");
+    terminal.writes("Red, and by hand");
+    // One Enter ends the writing, and the person sees the answer as it goes out. The next one sends it.
+    terminal.opens_panel("\r", &["enter sends the answer"]);
+    terminal.types("\r");
+    ran(&mut terminal, "ask-1");
+    whole.answers_with(&session, "Packed.", (2, 2));
+    terminal.reads("Packed.");
+}
+
+/// The person interrupts a turn in `hive tui`, after which the session waits, and stops the session.
+#[test]
+fn a_session_is_interrupted_and_stopped_from_the_terminal_ui() {
+    let whole = Whole::chats("chat-terminal-stops");
+    let steps = vec![
+        Step::Await(Awaited::Interrupt),
+        Step::Await(Awaited::FollowUp),
+    ];
+    let session = conversing(&whole, steps);
+    let mut terminal = Terminal::opens(&whole, "Twelve apples lie in the first basket.");
+
+    terminal.prompts("Count slowly.");
+    whole.takes(&session, "Count slowly.", 2);
+    whole.writes(&session, "user", "Count slowly.");
+    terminal.looks(Terminal::RESTS);
+    terminal.writes("z");
+    whole.within("the interrupt reaches the session", || {
+        let lines = whole.stream(&session);
+        lines.iter().any(|line| line["type"] == "control_response")
+    });
+    whole.fires(&session, INTERRUPTED, 2, "");
+    whole.within("the interrupt ends the turn", || {
+        whole.state(&session) == "idle"
+    });
+    terminal.opens_panel("s", &["This cannot be undone."]);
+    terminal.types("\r");
+    whole.within("the session ended", || whole.state(&session) == "ended");
+}
+
+/// A session whose first turn came to its end with a reply, and which plays `steps` after it.
+fn conversing(whole: &Whole, steps: Vec<Step>) -> String {
+    let session = whole.launch("Count the apples.", [says(), steps].concat());
+    whole.writes(&session, "user", "Count the apples.");
+    whole.answers_with(&session, "Twelve apples lie in the first basket.", (1, 1));
+    session
+}
+
+/// The person launches the session itself in `hive tui`, with a folder and a tier of their own, and goes on to its
+/// conversation there: they read the replies of the agent and write the next prompt, and `/clear` goes into no session.
+/// No command line is needed for a chat.
+#[test]
+fn a_session_is_launched_from_the_terminal_ui() {
+    let whole = Whole::chats("chat-form");
+    whole.scripts([says(), says()].concat());
+    let mut terminal = Terminal::starts(&whole);
+    terminal.reads("RUNS");
+    terminal.looks(Terminal::RESTS);
+    terminal.opens_panel("n", &["a new session of Claude Code", "project shop ("]);
+    // From the project to the folder, which is typed as the project file names it.
+    terminal.writes("\t");
+    terminal.writes(&whole.named());
+    terminal.writes("\t");
+    // The first tier after the router's own.
+    terminal.writes(" ");
+    terminal.reads("tier deep");
+    terminal.writes("\t");
+    terminal.writes("Count the apples.");
+    terminal.opens_panel("\r", &["enter launches it"]);
+    assert_eq!(
+        whole.started(),
+        0,
+        "nothing starts before the person says so"
+    );
+    terminal.types("\r");
+    let deadline = Deadline::after(WAIT);
+    // The log holds the launch a moment after the harness runs.
+    let listed = loop {
+        let listed = whole.asked("/v1/sessions").expect("the sessions");
+        let listed = listed["items"].as_array().cloned().unwrap_or_default();
+        if whole.started() > 0 && !listed.is_empty() {
+            break listed;
+        }
+        assert!(
+            !deadline.passed(),
+            "the session starts: {}\n{}",
+            terminal.cells.text(),
+            whole.said()
+        );
+        terminal.looks(Duration::from_millis(50));
+    };
+    assert_eq!(listed.len(), 1, "one launch is one session: {listed:?}");
+    let session = listed[0]["session"]["id"].as_str();
+    let session = session.expect("the id of the session").to_owned();
+    whole.takes(&session, "Count the apples.", 1);
+    // Without a tier it would run at the standard one, on another model.
+    let told = whole.kit.reached().join("\n");
+    assert!(
+        told.contains("claude-opus-5-6"),
+        "the model of deep: {told}"
+    );
+    assert!(!told.contains("claude-sonnet-5-6"), "no other one: {told}");
+    whole.writes(&session, "user", "Count the apples.");
+    whole.answers_with(&session, "Twelve apples lie in the first basket.", (1, 1));
+
+    terminal.types("\x1b");
+    terminal.looks(Terminal::RESTS);
+    terminal.converses("Twelve apples lie in the first basket.");
+    terminal.prompts("Now the pears.");
+    whole.replies(&session, "Now the pears.", "Seven pears.", (2, 2));
+    terminal.reads("Seven pears.");
+    terminal.prompts("/clear");
+    terminal.reads(ANEW);
+    let sent = whole
+        .stream(&session)
+        .iter()
+        .any(|line| line.to_string().contains("/clear"));
+    assert!(!sent, "no /clear went into the session");
+}
