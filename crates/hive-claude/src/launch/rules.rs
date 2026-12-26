@@ -23,6 +23,18 @@
 //! program of Hive ends with 0 in each of its own ways, also where it refuses, so the harness stops only
 //! what the program could not answer.
 //!
+//! A session can write the settings files of its folder and of its person, and the harness takes one over that
+//! changed while the session runs. `disableAllHooks` in it would take the hooks of the launch away. So this
+//! file says `false` there: the file that `--settings` names ranks above all of them but the managed ones,
+//! and the harness reads it once, at the start. On Windows the managed ones are not the administrator's alone:
+//! where there are none of theirs, the harness takes those that the user can set. No part of a launch reads
+//! these yet, so there it does not hold a session. What else such a file adds is not held back by that: a hook
+//! of its own runs beside this one.
+//!
+//! A command that stands in a skill or in a command file runs as the harness loads it, and the harness asks no
+//! hook of a call about it. So no rule would judge it, and no rule would search what it prints. The file says
+//! `disableSkillShellExecution`, and the harness then puts words in the place of each such command.
+//!
 //! The file is written whole at each start of a process of the session, a resume and a fork among
 //! them, in a folder made for its user alone ([`write`]): it names a program that the session
 //! runs, so no one else may write it. It holds no secret.
@@ -93,7 +105,9 @@ pub fn write(folder: &Path, hook: &Hook) -> io::Result<()> {
 }
 
 /// The text of the settings of a launched session: one group at each point where a rule can act,
-/// with one handler, which the harness waits for, and whose failure stops a call and a prompt ([`stops`]).
+/// with one handler, which the harness waits for, and whose failure stops a call and a prompt ([`stops`]). It
+/// says as well that hooks run and that the commands in a skill do not, which no other settings file of the
+/// session can take back (the module doc).
 ///
 /// # Errors
 ///
@@ -130,5 +144,10 @@ pub fn settings(hook: &Hook) -> io::Result<String> {
     let hooks: Map<String, Value> = points()
         .map(|point| (point.name().to_owned(), group(point)))
         .collect();
-    Ok(json!({ "hooks": hooks }).to_string())
+    let settings = json!({
+        "disableAllHooks": false,
+        "disableSkillShellExecution": true,
+        "hooks": hooks,
+    });
+    Ok(settings.to_string())
 }
