@@ -14,6 +14,10 @@
 // failed, is looked at again after a pause that grows. After ten minutes neither is asked for any more, and
 // a stop says what the looks said together. Nothing that the page asks here waits without an end.
 //
+// An answer that the person gave in the place of another one may come too late. So once the daemon took it, or brought no
+// reply, it stands apart from the last command on its item, and is followed (`late.ts`): no other command takes its
+// place, it makes room for none, and the person puts it away once it is known which answer the session goes on by.
+//
 // A command that brought no answer in half a minute is given up (`Press.giveUp`): the page says that it is
 // not known, and from then on the client sends it no second time. So nothing goes out behind the person
 // who put those words away, or who asked for another command of the session.
@@ -26,7 +30,8 @@ import type { Press } from "../../../api/press.ts";
 import type { Shell } from "../../../shell/context.ts";
 import type { PanelName } from "../parts.ts";
 import { AGAIN_MS, Follow, type Given, sessionOf } from "./follow.ts";
-import { broke, type Deed, openOf, saidOf, type Stand, titleOf } from "./steer.ts";
+import { type Followed, Late, type Over, TELLS } from "./late.ts";
+import { broke, type Deed, MAY_STAND, openOf, saidOf, type Stand, titleOf } from "./steer.ts";
 
 /** How long a command waits for its answer before it reads as not known, in milliseconds. */
 export const SEND_MS = 30_000;
@@ -46,6 +51,8 @@ export interface Held {
   stand: Stand;
   /** What more is said of it, whatever becomes of it. */
   note?: string;
+  /** The answers to the item, where this is what became of one in the place of another. */
+  follows?: Followed;
 }
 
 /** The words that a reader of the screen is told next. */
@@ -78,23 +85,39 @@ export class Commands {
   readonly #over = new WeakSet<Held>();
   readonly #given: Given;
   readonly #follow: Follow;
+  readonly #late: Late;
 
   constructor(given: Given) {
     this.#given = given;
+    this.#late = new Late(
+      given,
+      () => [...this.held.value.values()].filter(isFollowed),
+      (follows, stand) => {
+        const held = this.held.value.get(followedOf(follows.item));
+        // The answers may have changed since that read began, and the next one looks at them.
+        if (held?.follows === follows) this.#stands(followedOf(follows.item), { ...held, stand });
+      },
+    );
     this.#follow = new Follow(given, () => this.#look(), AGAIN_MS);
   }
 
   /** Sends the command for `press`, unless one on the same session or item is on its way. Where it brings no
    * answer in time it is not known, and what comes later still is said, unless the person put it away or
-   * asked another one meanwhile. */
-  async send(press: Press, order: Order, asked: Pick<Held, "who" | "panel" | "note">): Promise<void> {
+   * asked another one meanwhile. `over` is an answer in the place of another one. Gives whether the daemon took it. */
+  async send(press: Press, order: Order, asked: Pick<Held, "who" | "panel" | "note">, over?: Over): Promise<boolean> {
     const { action, on } = order;
-    if (this.held.value.get(on)?.stand.at === "sending") return;
-    let held: Held = { ...asked, action, stand: { at: "sending" } };
+    if (this.held.value.get(on)?.stand.at === "sending") return false;
+    let held: Held | undefined = { ...asked, action, stand: { at: "sending" } };
     this.#stands(on, held);
-    const says = (stand: Stand): void => {
+    const says = (stand: Stand, event: string | null = null): void => {
       // The person put it away or asked another meanwhile, or the session ended.
-      if (this.held.value.get(on) !== held) return;
+      const isLast = this.held.value.get(on) === held;
+      if (over !== undefined && this.#follows(on, asked, over, stand, event)) {
+        if (isLast) this.putAway(on);
+        held = undefined;
+        return;
+      }
+      if (!isLast) return;
       held = { ...asked, action, stand };
       this.#since.set(held, this.#given.clock.now());
       this.#follow.renews();
@@ -105,14 +128,46 @@ export class Commands {
       says(broke(action, new Unreached("the daemon gave no answer in time")));
     });
     let stand: Stand;
+    let event: string | null = null;
     try {
-      await this.#command(press, order);
+      event = (await this.#command(press, order)).event;
       stand = { at: "taken" };
     } catch (error) {
-      stand = broke(action, error);
+      stand = broke(action, error, over?.before);
     }
     cancel();
-    says(stand);
+    says(stand, event);
+    return stand.at === "taken";
+  }
+
+  /** Follows an answer in the place of another one from `stand` on, and gives whether it is one that is followed: the
+   * daemon took it, as `event`, or brought no reply. One that was refused after all is no answer to the item. */
+  #follows(item: string, asked: Pick<Held, "who" | "panel" | "note">, { before, now, told }: Over, stand: Stand, event: string | null): boolean {
+    const key = followedOf(item);
+    const held = this.held.value.get(key);
+    const known = held?.follows?.answers ?? [];
+    const isKnown = known.includes(now);
+    if (stand.at !== "taken" && stand.at !== "unknown") {
+      if (!isKnown || !isFollowed(held)) return false;
+      const answers = known.filter((one) => one !== now);
+      if (answers.length > 1) this.#stands(key, { ...held, stand: known.at(-1) === now ? { at: "taken" } : held.stand, follows: { ...held.follows, answers } });
+      else this.#drops(key);
+      this.#late.waits();
+      return false;
+    }
+    now.event ??= event;
+    // What the session goes on by is known already.
+    if (isKnown && !isFollowed(held)) return true;
+    const answers = isKnown ? known : [...known, ...(known.some((one) => one.event === before.event) ? [] : [before]), now];
+    const said: Stand = stand.at === "unknown" ? { at: "unknown", why: `${stand.why} ${MAY_STAND}` } : stand;
+    this.#stands(key, {
+      ...asked,
+      action: "answer",
+      stand: answers.at(-1) === now ? said : held!.stand,
+      follows: { item, answers, told: told || held?.follows?.told === true, sure: this.#given.clock.now(), wait: AGAIN_MS },
+    });
+    this.#late.waits();
+    return true;
   }
 
   #command(press: Press, order: Order): Promise<Accepted> {
@@ -130,8 +185,13 @@ export class Commands {
     }
   }
 
-  /** The person read what became of the command on the session or the item. */
+  /** The person read what became of the command on the session or the item, or of the answers to it. What is followed
+   * still stands. */
   putAway(on: string): void {
+    if (!isFollowed(this.held.value.get(on))) this.#drops(on);
+  }
+
+  #drops(on: string): void {
     const held = new Map(this.held.value);
     held.delete(on);
     this.#holds(held);
@@ -152,7 +212,15 @@ export class Commands {
 
   /** The commands of `panel` that no row of it says any more, by their sessions and items. */
   alone(panel: Place): [string, Held][] {
-    return [...this.held.value].filter(([on, held]) => held.panel === panel && (this.#rows.value.get(`${panel} ${on}`) ?? 0) === 0);
+    return [...this.held.value].filter(([on, held]) => held.panel === panel && (this.#rows.value.get(`${panel} ${held.follows?.item ?? on}`) ?? 0) === 0);
+  }
+
+  /** What became of the answers to an item that are followed, and of the last command on it. */
+  ofItem(item: string): [string, Held][] {
+    return [followedOf(item), item].flatMap((on) => {
+      const held = this.held.value.get(on);
+      return held === undefined ? [] : [[on, held]];
+    });
   }
 
   #stands(on: string, held: Held): void {
@@ -217,10 +285,20 @@ export class Commands {
   }
 }
 
+/** Under what the answers to an item that are followed are held, beside the last command on it. */
+export const followedOf = (item: string): string => `answers to ${item}`;
+
+/** Whether it is not known yet which answer the session goes on by. */
+function isFollowed(held: Held | undefined): held is Held & { follows: Followed } {
+  return held?.follows !== undefined && (held.stand.at === "taken" || held.stand.at === "unknown");
+}
+
+/** Whether the person may put away what is said of a command. */
+export const isOver = (held: Held): boolean => held.stand.at !== "sending" && !isFollowed(held);
+
 /** What the page says of a command, with what more is said of it. */
 export function wordsOf(held: Held): string {
-  const said = saidOf(held.action, held.stand);
-  return held.note === undefined ? said : `${said} ${held.note}`;
+  return [saidOf(held.action, held.stand), isFollowed(held) && held.follows.told ? TELLS : "", held.note ?? ""].filter((said) => said !== "").join(" ");
 }
 
 /** Whether a command acts on a session. */
@@ -231,7 +309,7 @@ function onSession(held: Held): boolean {
 /** Whether a command is one on an item of the inbox that the daemon took, of which nothing is left to
  * say. */
 function settled(held: Held): boolean {
-  return !onSession(held) && held.stand.at === "taken";
+  return !onSession(held) && !isFollowed(held) && (held.stand.at === "taken" || held.stand.at === "arrived");
 }
 
 /** The commands of each shell. They outlive the tab, which the person may leave and come back to. */

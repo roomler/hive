@@ -74,7 +74,7 @@ function page(...answers: (Accepted | Error | Promise<Accepted>)[]) {
     await moved(RELOAD_GAP_MS);
   };
   const stand = (session = SESSION): Stand | undefined => commands.held.value.get(session)?.stand;
-  const send = (action: Action, session = SESSION, panel: Held["panel"] = "needs"): Promise<void> => commands.send(press(), { action, on: session }, { who: WHO, panel });
+  const send = (action: Action, session = SESSION, panel: Held["panel"] = "needs"): Promise<boolean> => commands.send(press(), { action, on: session }, { who: WHO, panel });
   return { commands, question, sent, asked, daemon, marked, moved, stand, send, listeners, clock };
 }
 
@@ -313,7 +313,7 @@ test("a command that hung until the page gave it up is sent no second time, what
         return new Promise((_, fail) => (breaks = () => fail(new TypeError("network"))));
       }, { token: () => "t1" });
       const commands = new Commands({ api, live: { subscribe: () => () => undefined }, clock });
-      const send = (order: Order): Promise<void> => commands.send(press(), order, { who: WHO, panel: "needs" });
+      const send = (order: Order): Promise<boolean> => commands.send(press(), order, { who: WHO, panel: "needs" });
       const sending = send(first);
       clock.move(SEND_MS);
       assert.equal(commands.held.value.get(first.on)?.stand.at, "unknown");

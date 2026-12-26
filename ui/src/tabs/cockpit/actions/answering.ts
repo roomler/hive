@@ -2,10 +2,11 @@
 // opened it, and draws it outside the list (`Item.vue`), so that no move, change or leaving of a row
 // touches it.
 //
-// The item is read as it opens, and again as the live stream marks something stale. Where it was
-// withdrawn, has expired or was answered meanwhile, the dialog says so and takes no answer. A read that
-// fails is tried again after a pause that grows, and closes nothing. What the person writes stands until
-// it was sent and taken, also where the dialog closes.
+// The item is read as it opens, and again as the live stream marks something stale, or as its row
+// says something new of it, since how far an answer came changes with no event. Where it was withdrawn, has
+// expired or was answered meanwhile, the dialog says so and takes no answer. A read that fails is tried
+// again after a pause that grows, and closes nothing. What the person writes stands until it was sent and
+// taken, also where the dialog closes.
 
 import { computed, type ComputedRef, type ShallowRef, shallowRef } from "vue";
 
@@ -13,7 +14,7 @@ import { type Api, Refused } from "../../../api/client.ts";
 import type { InboxItemView } from "../../../api/generated.ts";
 import type { Press } from "../../../api/press.ts";
 import type { Shell } from "../../../shell/context.ts";
-import { answerOf, asideOf, type ItemDeed, type ItemRow, itemSaid, NO_ITEM, NOT_SENT, overOf } from "./answer.ts";
+import { answerOf, asideOf, type ItemDeed, type ItemRow, itemSaid, NO_ITEM, NOT_SENT, overAnswer, overOf, withAnswerOf } from "./answer.ts";
 import { type Commands, commandsOf, FOLLOW_MINUTES, type Order, type Place } from "./commands.ts";
 import { Follow, type Given, inTime } from "./follow.ts";
 import { NODE_ASKED, Nodes } from "./nodes.ts";
@@ -80,6 +81,11 @@ export class Answering {
     this.#follow.ends();
   }
 
+  /** The row of an item says something new of it, or left. */
+  hears(item: string): void {
+    if (this.asked.value?.row.item === item) this.#follow.asks();
+  }
+
   /** Why the item takes no answer now, or `null` where it takes one. */
   waits(): string | null {
     return this.over.value ?? (this.where.value === "asking" ? NODE_ASKED : null);
@@ -117,10 +123,9 @@ export class Answering {
   async #send(press: Press, order: Order | null, note: string | undefined): Promise<boolean> {
     const { asked, stand } = { asked: this.asked.value, stand: this.stand.value };
     if (order === null || asked === null || stand.at !== "read" || this.waits() !== null) return false;
-    const sending = this.#commands.send(press, order, { who: itemSaid(asked.row, stand.item.number, this.where.value), panel: asked.place, note });
+    const sending = this.#commands.send(press, order, { who: itemSaid(asked.row, stand.item.number, this.where.value), panel: asked.place, note }, order.action === "answer" ? overAnswer(stand.item, order.body.choice ?? null) : undefined);
     this.close();
-    await sending;
-    return this.#commands.held.value.get(order.on)?.stand.at === "taken";
+    return sending;
   }
 
   #keeps(item: string, text: string): void {
@@ -140,8 +145,10 @@ export class Answering {
       if (asked.value !== opened) return null;
       // What the person reads stands: nothing in it is swapped under their eyes.
       const read = this.stand.value.at === "read" ? this.stand.value.item : item;
-      this.stand.value = { at: "read", item: read, daemon: Date.parse(at), page: clock.now() };
-      this.#ends(overOf(item, read));
+      const over = overOf(item, read, opened.deed);
+      // How far the same answer came is said as it is now, where that changes nothing of what the item takes.
+      this.stand.value = { at: "read", item: over === null ? withAnswerOf(item, read) : read, daemon: Date.parse(at), page: clock.now() };
+      this.#ends(over);
       return null;
     } catch (error) {
       if (asked.value !== opened) return null;

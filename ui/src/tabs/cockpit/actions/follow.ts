@@ -14,8 +14,8 @@ export const READ_MS = 10_000;
 export const AGAIN_MS = 2_000;
 export const AGAIN_MOST_MS = 60_000;
 
-/** What the actions take of the shell. */
-export type Given = { api: Pick<Api, "command" | "get">; live: Pick<Shell["live"], "subscribe">; clock: Shell["clock"] };
+/** What the actions take of the shell. Where it does not say whether the page is hidden, it is shown. */
+export type Given = { api: Pick<Api, "command" | "get">; live: Pick<Shell["live"], "subscribe"> & Partial<Pick<Shell["live"], "isHidden">>; clock: Shell["clock"] };
 
 /** What `read` gives, or an error where it gives nothing in time, so that nothing that the page asks
  * waits without an end. */
@@ -54,6 +54,11 @@ export class Follow {
   begins(): void {
     this.#leave ??= this.#given.live.subscribe(() => this.#marked());
     this.#pacer.want(all());
+  }
+
+  /** Something else than an event says that what is looked at may have changed. */
+  asks(): void {
+    if (this.#leave !== null) this.#marked();
   }
 
   /** The pause before a look with no event begins anew. */

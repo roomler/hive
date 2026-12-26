@@ -10,7 +10,7 @@ import { useShell } from "../../../shell/context.ts";
 import type { PanelName } from "../parts.ts";
 import { answeringOf } from "./answering.ts";
 import Ask from "./Ask.vue";
-import { commandsOf, wordsOf } from "./commands.ts";
+import { commandsOf, isOver, wordsOf } from "./commands.ts";
 import { leaves } from "./focus.ts";
 import { questionOf } from "./question.ts";
 import { ALARMS, nameOf, titleOf } from "./steer.ts";
@@ -52,7 +52,7 @@ function away(event: Event, change: () => void): void {
     <ul v-if="alone.length > 0" aria-label="What became of what you asked for">
       <li v-for="[on, held] in alone" :key="on" :data-on="on">
         <p :class="{ alarm: ALARMS.includes(held.stand.at) }">{{ titleOf(held.action) }} <bdi>{{ held.who }}</bdi>: {{ wordsOf(held) }}</p>
-        <button v-if="held.stand.at !== 'sending'" type="button" :aria-label="`Put away what became of the ${nameOf(held.action, held.who)}`" @click="(event) => away(event, () => commands.putAway(on))">Put away</button>
+        <button v-if="isOver(held)" type="button" :aria-label="`Put away what became of the ${nameOf(held.action, held.who)}`" @click="(event) => away(event, () => commands.putAway(on))">Put away</button>
       </li>
     </ul>
     <Ask v-if="asked !== null" :asked="asked" :where="question.where.value" :waits="question.waits()" @keep="question.keep()" @confirm="(press) => question.confirm(press)" />

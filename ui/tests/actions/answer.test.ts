@@ -5,16 +5,21 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 
+import { ref } from "vue";
+
 import { Refused, Unreached } from "../../src/api/client.ts";
 import { Press } from "../../src/api/press.ts";
 import type { Accepted, InboxItemView, Words } from "../../src/api/generated.ts";
-import { aboutOf, answerOf, asideOf, BY_PLACE, type ItemDeed, itemNames, type ItemRow, itemSaid, NO_ITEM, NO_REFUSAL, NOT_KNOWN, NOT_SENT, offerOf, REFUSAL_ALONE, TERMINAL, wordsWait } from "../../src/tabs/cockpit/actions/answer.ts";
+import { aboutOf, answerOf, asideOf, BY_PLACE, GIVEN, type ItemDeed, itemNames, type ItemRow, itemSaid, MAY_BE_LATE, NO_ITEM, NO_REFUSAL, NO_YES, NOT_KNOWN, NOT_SENT, offerOf, overAnswer, REFUSAL_ALONE, TERMINAL, wordsWait } from "../../src/tabs/cockpit/actions/answer.ts";
 import { Answering, type Read } from "../../src/tabs/cockpit/actions/answering.ts";
-import { Commands, type Held, type Order, SEND_MS } from "../../src/tabs/cockpit/actions/commands.ts";
+import { Commands, followedOf, type Held, isOver, type Order, SEND_MS, wordsOf } from "../../src/tabs/cockpit/actions/commands.ts";
 import { AGAIN_MS } from "../../src/tabs/cockpit/actions/follow.ts";
 import { all, type Mark } from "../../src/shell/live/marks.ts";
 import { RELOAD_GAP_MS } from "../../src/shell/live/pacer.ts";
 import { inside, RESTS_MS, Sight } from "../../src/tabs/cockpit/actions/sight.ts";
+import { ANOTHER, ARRIVED, NONE, NOT_KNOWN as NOT_SURE, OTHER, SURE_MS, TELLS } from "../../src/tabs/cockpit/actions/late.ts";
+import { ALARMS, CONFLICT, MAY_STAND, TOO_LATE } from "../../src/tabs/cockpit/actions/steer.ts";
+import { wentSaid, type WentWord } from "../../src/tabs/cockpit/model/went.ts";
 import { cutHere, MISSING, NO_TEXT, NO_THEN, PARTIAL, READ_FIRST } from "../../src/tabs/cockpit/model/rows.ts";
 import { HandClock } from "../kit/clock.ts";
 import { Renderer } from "../kit/render.ts";
@@ -62,11 +67,20 @@ function permission(question: string | null, ...texts: (string | null)[]): Inbox
 const IN_FORCE = { event: "e1", at: AT, by: { kind: "person" }, choice: 1 } as unknown as NonNullable<InboxItemView["answer"]>;
 const BY_RULE = { ...IN_FORCE, by: { kind: "rule", rule: "late-yes" } } as unknown as NonNullable<InboxItemView["answer"]>;
 
+/** A permission that was answered with an option, by its place, and whose answer came as far as `word`. */
+function answered(word: string, choice = 0, by: "person" | "rule" = "person", of = permission("rm -r build", "allow", "deny")): InboxItemView {
+  const answer = { ...(by === "rule" ? BY_RULE : IN_FORCE), choice, went: { kind: word } } as unknown as NonNullable<InboxItemView["answer"]>;
+  return { ...of, state: "answered", answer };
+}
+
+/** What the dialog says of an item that has another answer in force than the one that the person reads. */
+const MEANWHILE = "This item was answered meanwhile. Close it and open it again to read that answer before you give another.";
+
 /** The page over a daemon that holds one item, and answers each command as the test says. */
 function page(first: InboxItemView = item()) {
   const clock = new HandClock();
   const listeners = new Set<(mark: Mark) => void>();
-  const daemon = { item: first as InboxItemView | Error | Promise<InboxItemView>, command: TAKEN as Accepted | Error | Promise<Accepted>, nodes: 1 };
+  const daemon = { item: first as InboxItemView | Error | Promise<InboxItemView>, command: TAKEN as Accepted | Error | Promise<Accepted>, nodes: 1, isMoving: false };
   const sent: string[] = [];
   let reads = 0;
   const api = {
@@ -75,7 +89,8 @@ function page(first: InboxItemView = item()) {
       assert.equal(id, "inbox.get");
       reads += 1;
       if (daemon.item instanceof Error) throw daemon.item;
-      return { at: AT, cursor: "m1.ab.8", item: await daemon.item };
+      // The daemon's time stands still but where a test counts by it.
+      return { at: daemon.isMoving ? new Date(Date.parse(AT) + clock.now()).toISOString() : AT, cursor: "m1.ab.8", item: await daemon.item };
     },
     command: async (press: Press, id: string, path: { item: string }, body: object) => {
       press.use();
@@ -85,6 +100,7 @@ function page(first: InboxItemView = item()) {
     },
   };
   const live = {
+    isHidden: ref(false),
     subscribe: (listener: (mark: Mark) => void) => {
       listeners.add(listener);
       return () => void listeners.delete(listener);
@@ -117,13 +133,15 @@ function page(first: InboxItemView = item()) {
     await settles();
   };
   const said = (): string | undefined => commands.news.value?.text;
-  return { answering, commands, daemon, sent, said, open, answer, press, moved, marked, settles, clock, listeners, reads: () => reads };
+  return { answering, commands, daemon, live, sent, said, open, answer, press, moved, marked, settles, clock, listeners, reads: () => reads };
 }
 
 const WHO = 'item 3 of "reviewer", "shop/export-214", session 00000000, node "w2"';
 const sent = (body: object): string => `inbox.answer ${ITEM} ${JSON.stringify(body)}`;
 const refused = (status: number, message: string, again = false): Refused =>
   new Refused(status, { error: status === 409 ? "command_conflict" : "command_refused", message, parameter: null, cursor: null }, again);
+
+const refusedCredential = (): Refused => new Refused(401, { error: "token_refused", message: "the credential is refused", parameter: null, cursor: null } as ConstructorParameters<typeof Refused>[1], false);
 
 test("an answer is read first, and sent with an option by its place", async () => {
   const { answering, open, answer, said, sent: bodies } = page();
@@ -233,11 +251,534 @@ test("an answer names the one in force that the person saw, and the next one is 
   await open();
   await answer(0);
   assert.equal(bodies[0], sent({ choice: 0, text: null, seen: "e1" }));
-  assert.equal(said(), `Answer to ${WHO}: Not answered. Another answer is in force.`);
+  assert.equal(said(), `Answer to ${WHO}: Not answered. ${CONFLICT}`);
   daemon.item = item({ answer: { ...IN_FORCE, event: "e2" } });
   await open();
   await answer(0);
   assert.equal(bodies[1], sent({ choice: 0, text: null, seen: "e2" }), "the person answers over the one that was shown");
+});
+
+test("an answered item whose session may wait takes another answer, never the same one of the person again, and only a refusal where a yes is of no use", () => {
+  const offers = (view: InboxItemView): number[] => offerOf(view).options.map((option) => option.number);
+  const said = (view: InboxItemView): string | null => offerOf(view).only;
+  for (const word of ["on_its_way", "not_reached", "unknown"]) {
+    assert.deepEqual([offers(answered(word)), offers(answered(word, 1))], [[2], [1]], word);
+    assert.equal(said(answered(word)), `This item was answered with option 1: ${wentSaid(word as WentWord)}. ${GIVEN} ${MAY_BE_LATE}`);
+    // The yes of a rule may become the person's own.
+    assert.deepEqual(offers(answered(word, 0, "rule")), [1, 2], word);
+  }
+  assert.deepEqual(offers(answered("rule_over", 0, "rule")), [1, 2]);
+  assert.equal(said(answered("rule_over", 0, "rule")), "This item was answered with option 1 by the rule late-yes: not given, as the rule stands no more as you confirmed it: you answer.");
+  for (const word of ["needs_words", "another_call"]) {
+    for (const by of ["person", "rule"] as const) assert.deepEqual(offers(answered(word, 0, by)), [2], `${word}, ${by}`);
+    assert.equal(said(answered(word)), `This item was answered with option 1: ${wentSaid(word as WentWord)}. ${NO_YES}`);
+    assert.equal(answerOf(answered(word), 0, ""), null, "the yes is sent by no press");
+    assert.deepEqual(answerOf(answered(word), 1, ""), { action: "answer", on: ITEM, body: { choice: 1, text: null, seen: "e1" } });
+  }
+  // What was not shown whole is allowed here by no second answer either.
+  const cut = permission(null, "allow", "deny");
+  assert.deepEqual(offers(answered("rule_over", 0, "rule", cut)), [2]);
+  assert.deepEqual(offers(answered("on_its_way", 1, "person", cut)), []);
+  assert.ok(said(answered("on_its_way", 1, "person", cut))?.endsWith(`${GIVEN} ${REFUSAL_ALONE}`), "nothing is offered, so nothing comes too late");
+  assert.equal(said(answered("another_call", 0, "person", cut)), `This item was answered with option 1: ${wentSaid("another_call")}. ${NO_YES}`, "one reason is enough");
+  assert.ok(said(answered("needs_words", 0, "person", permission("rm -r build", "allow", null)))?.endsWith(`${NO_YES} ${BY_PLACE}`));
+  // Where no refusal is offered either, no word says that one is.
+  for (const [of, only] of [[permission("rm -r build", "allow once", "deny"), NOT_KNOWN], [permission("rm -r build", "allow", null, null), NO_REFUSAL], [{ ...permission("rm -r build", "allow", "deny"), way: { kind: "attach", command: null } } as InboxItemView, TERMINAL]] as const) {
+    assert.deepEqual([offers(answered("another_call", 0, "person", of)), said(answered("another_call", 0, "person", of))], [[], `This item was answered with option 1: ${wentSaid("another_call")}. ${only}`]);
+  }
+  // A question of the session takes other words while its answer may not have arrived, and none where no yes goes in.
+  const asks = (word: string): [number[], boolean] => {
+    const { options, words: writes } = offerOf(answered(word, 0, "person", permission("Which?", "answer", "deny")));
+    return [options.map((option) => option.number), writes];
+  };
+  assert.deepEqual([asks("on_its_way"), asks("another_call")], [[[2], true], [[2], false]]);
+  // An answer that the session has, and a word that the page does not know, leave nothing to offer, also at the first read.
+  for (const word of ["reached", "earlier", "gone", "handed_on"]) {
+    const { options, words: writes, only } = offerOf(answered(word, 0, "person", permission("Which?", "answer", "deny")));
+    assert.deepEqual([options, writes, only], [[], false, `This item was answered with option 1: ${wentSaid(word as WentWord)}.`], word);
+  }
+  // What a rule took is offered as before, and that the session may have it is said first.
+  const taken = (word: string): InboxItemView => ({ ...answered(word, 0, "rule"), state: "taken" });
+  assert.deepEqual([offers(taken("on_its_way")), said(taken("on_its_way")), said(taken("rule_over"))], [[1, 2], MAY_BE_LATE, null]);
+  for (const word of ["reached", "earlier"]) assert.deepEqual([offers(taken(word)), said(taken(word))], [[1, 2], MAY_BE_LATE], word);
+  // With no word of how far it came everything is as it was.
+  assert.equal(offerOf({ ...answered("x"), answer: IN_FORCE }).only, null);
+  assert.equal(offerOf({ ...taken("x"), answer: BY_RULE }).only, null);
+});
+
+test("another answer names the one that was shown, and a refusal of it says in plain words what stands", async () => {
+  const { daemon, open, answer, said, sent: bodies } = page(answered("not_reached"));
+  await open();
+  await answer(0);
+  assert.deepEqual(bodies, [], "the same answer is not sent again");
+  daemon.command = refused(409, "The answer in force, 019af463, is not the one that was read: read the item again.");
+  await answer(1);
+  assert.deepEqual(bodies, [sent({ choice: 1, text: null, seen: "e1" })]);
+  assert.equal(said(), `Answer to ${WHO.replace("question", "permission")}: Not answered. ${CONFLICT}`);
+  daemon.command = refused(422, "The item no longer waits.");
+  await open();
+  await answer(1);
+  assert.equal(said(), `Answer to ${WHO}: Not answered. The answer before yours stands. The item no longer waits.`);
+});
+
+test("an item that is open is read again as its row says something new of it, though no event came", async () => {
+  const { answering, daemon, open, answer, moved, reads, sent: bodies, listeners } = page(answered("on_its_way"));
+  /** The row hears of `later`, and the page reads it. */
+  const hears = async (later: InboxItemView): Promise<InboxItemView | null> => {
+    daemon.item = later;
+    answering.hears(ITEM);
+    await moved(RELOAD_GAP_MS);
+    const stand = answering.stand.value as Read;
+    return stand.at === "read" ? stand.item : null;
+  };
+  answering.hears(ITEM);
+  await moved(RELOAD_GAP_MS);
+  assert.equal(reads(), 0, "nothing is open");
+  await open();
+  const first = reads();
+  answering.hears(`${ITEM}2`);
+  await moved(RELOAD_GAP_MS);
+  assert.equal(reads(), first, "the row of another item");
+
+  // The same answer came no further, and the item takes what it took: the page says so, and what was read stands.
+  const now = await hears(answered("not_reached"));
+  assert.deepEqual([now?.answer?.went?.kind, now?.said?.question?.text, answering.waits()], ["not_reached", "rm -r build", null]);
+  assert.equal(await hears(answered("not_reached", 0, "person", permission("rm -r build", null, "deny"))).then(() => answering.waits()), null, "a later read may hold less of its words");
+  // Its call takes no yes, which the item did not say as it was opened with a rule's.
+  const rules = page(answered("on_its_way", 0, "rule"));
+  const heard = async (later: InboxItemView): Promise<string | null> => {
+    rules.daemon.item = later;
+    rules.answering.hears(ITEM);
+    await rules.moved(RELOAD_GAP_MS);
+    return rules.answering.waits();
+  };
+  await rules.open();
+  assert.equal(await heard(answered("not_reached", 0, "rule", permission(null, "allow", "deny"))), null, "a yes goes to the words that were read");
+  await heard(answered("another_call", 0, "rule"));
+  assert.match(rules.answering.waits() ?? "", /is not the one that this item shows\. Close the item and open it again to see what it takes now\.$/);
+  await rules.answer(0);
+  assert.deepEqual(rules.sent, [], "a yes of no use is not sent");
+  // It arrived, and the item takes no other answer.
+  await hears(answered("reached"));
+  assert.equal(answering.waits(), "This item was answered: the session was given it. It takes no other answer.");
+  await answer(1);
+  assert.deepEqual([bodies, listeners.size], [[], 0]);
+  const last = reads();
+  answering.hears(ITEM);
+  await moved(RELOAD_GAP_MS);
+  assert.equal(reads(), last, "nothing can change any more");
+});
+
+test("an open item that was answered, a new answer and a word that the page does not know end what the person reads", async () => {
+  const newer = (of: InboxItemView): InboxItemView => ({ ...of, answer: { ...of.answer!, event: "e2" } });
+  for (const [first, later, want] of [
+    [permission("rm -r build", "allow", "deny"), answered("on_its_way"), MEANWHILE],
+    [answered("on_its_way"), newer(answered("on_its_way", 1)), MEANWHILE],
+    [answered("on_its_way"), answered("handed_on"), "This item was answered: how far it came is not known to this page, so look at the session. It takes no other answer."],
+  ] as const) {
+    const { answering, daemon, open, marked } = page(first);
+    await open();
+    assert.equal(answering.waits(), null);
+    daemon.item = later;
+    await marked();
+    assert.equal(answering.waits(), want);
+  }
+  // The answer of a rule that the person could overturn closed its item, and is on its way.
+  const { answering, daemon, open, marked } = page(answered("x", 0, "rule"));
+  daemon.item = { ...answered("x", 0, "rule"), state: "taken", answer: BY_RULE };
+  await open();
+  daemon.item = { ...answered("on_its_way", 0, "rule") };
+  await marked();
+  assert.equal(answering.waits(), null);
+});
+
+test("an item whose words are others than those that were read takes no answer, and one that takes no yes any more is put aside still", async () => {
+  const { answering, daemon, open, answer, marked, sent: bodies } = page(permission("rm -r build", "allow", "deny"));
+  await open();
+  daemon.item = permission("rm -r other", "allow", "deny");
+  await marked();
+  assert.equal(answering.waits(), "This item says something else now. Close it and open it again to read that before you answer.");
+  await answer(0);
+  assert.deepEqual(bodies, []);
+
+  const aside = page(answered("on_its_way", 0, "rule"));
+  await aside.open("aside");
+  aside.daemon.item = answered("another_call", 0, "rule");
+  await aside.marked();
+  assert.equal(aside.answering.waits(), null);
+  aside.answering.aside(aside.press(), 30);
+  await aside.settles();
+  assert.equal(aside.sent.length, 1);
+});
+
+/** What is said where the session had the yes of the person before their refusal. */
+const LATE = "The session had your yes before this refusal, and goes on by it.";
+
+/** The page after the person refused what was answered with a yes that had come as far as `word`. The daemon records
+ * that refusal as the event `e`, and `comes` says how far it came. */
+async function refusedOver(word: string | null, by: "person" | "rule" = "person", command: Accepted | Error | Promise<Accepted> = TAKEN) {
+  const first = answered(word ?? "x", 0, by);
+  if (word === null) Object.assign(first, { state: "taken", answer: { ...first.answer, went: undefined } });
+  const rig = page(first);
+  rig.daemon.isMoving = true;
+  await rig.open();
+  rig.daemon.command = command;
+  await rig.answer(1);
+  const comes = (went: object | null, more: Partial<InboxItemView> = {}, event = "e"): void => {
+    const { by: _, ...rest } = IN_FORCE;
+    rig.daemon.item = { ...answered("x"), answer: { ...rest, by: { kind: "person" }, event, at: new Date(Date.parse(AT) + RELOAD_GAP_MS).toISOString(), choice: 1, went } as unknown as NonNullable<InboxItemView["answer"]>, ...more };
+  };
+  comes({ kind: "on_its_way" });
+  const before = rig.reads();
+  /** The seconds after the answer at which the item was read, until `until` of them passed. */
+  let second = 0;
+  const readsUntil = async (until: number): Promise<number[]> => {
+    const at: number[] = [];
+    while (second < until) {
+      const count = rig.reads();
+      await rig.moved(1_000);
+      second += 1;
+      for (let more = rig.reads(); more > count; more -= 1) at.push(second);
+    }
+    return at;
+  };
+  /** What the page says of the answers that are followed, and how it stands. */
+  const held = (): Held | undefined => rig.commands.held.value.get(followedOf(ITEM));
+  const words = (): string => (held() === undefined ? "" : wordsOf(held()!));
+  return { ...rig, comes, readsUntil, words, held, before };
+}
+
+test("a refusal in the place of a yes is followed until the session has one of them, and one that came too late is said plainly", async () => {
+  const { comes, readsUntil, words: told, commands, clock, held, said } = await refusedOver("on_its_way");
+  assert.equal(told(), `The answer is sent. ${TELLS}`);
+  assert.deepEqual(await readsUntil(50), [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 40, 50], "in the rhythm of the contract");
+  assert.equal(told(), `The answer is sent. ${TELLS}`);
+  comes({ kind: "earlier", event: "e1" });
+  assert.deepEqual(await readsUntil(200), [60], "and no more once it is known");
+  assert.equal(told(), "The session had your yes before this refusal, and goes on by it.");
+  assert.equal(said(), `Answer to ${WHO.replace("question", "permission")}: ${told()}`, "a reader of the screen is told it");
+  assert.deepEqual([held()?.stand.at, commands.held.value.size], ["late", 1]);
+  assert.ok(ALARMS.includes("late"));
+  assert.equal(clock.waiting, 0);
+
+  const rule = await refusedOver("unknown", "rule");
+  rule.comes({ kind: "earlier", event: "e1" });
+  await rule.readsUntil(2);
+  assert.equal(rule.words(), "The session had the yes of the rule late-yes before this refusal, and goes on by it.");
+});
+
+test("every other end of an answer in the place of another one is said as what it is", async () => {
+  for (const [went, more, event, want, at] of [
+    [{ kind: "reached" }, {}, "e", ARRIVED, "arrived"],
+    [{ kind: "earlier", event: "e0" }, {}, "e", OTHER, "late"],
+    [{ kind: "gone" }, {}, "e", NONE, "late"],
+    [{ kind: "on_its_way" }, {}, "e3", ANOTHER, "late"],
+    [null, {}, "e", NOT_SURE, "late"],
+    [{ kind: "on_its_way" }, { state: "withdrawn" }, "e", NOT_SURE, "late"],
+  ] as const) {
+    const { comes, readsUntil, words: told, held, clock } = await refusedOver("on_its_way");
+    comes(went, more, event);
+    assert.deepEqual(await readsUntil(30), [2], want);
+    assert.deepEqual([told(), held()?.stand.at, clock.waiting], [want, at, 0]);
+  }
+  // The item may hold the answer before it for a moment, and never without an end.
+  const lags = await refusedOver("on_its_way");
+  lags.comes({ kind: "on_its_way" }, {}, "e1");
+  assert.deepEqual(await lags.readsUntil(4), [2, 4]);
+  lags.comes({ kind: "reached" });
+  await lags.readsUntil(6);
+  assert.equal(lags.words(), ARRIVED);
+  const stays = await refusedOver("on_its_way");
+  stays.comes({ kind: "not_reached" }, {}, "e1");
+  await stays.readsUntil(SURE_MS / 1_000 + 20);
+  assert.equal(stays.words(), NOT_SURE);
+  stays.commands.putAway(followedOf(ITEM));
+  assert.equal(stays.held(), undefined);
+  // A word that was told once and is missing then says nothing any more, also where none was told of the answer before.
+  const once = await refusedOver(null, "rule");
+  once.comes({ kind: "on_its_way" });
+  await once.readsUntil(2);
+  once.comes(null);
+  await once.readsUntil(4);
+  assert.equal(once.words(), NOT_SURE);
+  // The daemon knows it no more, or takes the credential of the page no more.
+  for (const error of [new Refused(404, null), refusedCredential()]) {
+    const gone = await refusedOver("on_its_way");
+    gone.daemon.item = error;
+    assert.deepEqual(await gone.readsUntil(60), [2]);
+    assert.equal(gone.words(), NOT_SURE);
+  }
+});
+
+test("a word that never says which answer the session has ends after ten minutes, and one of an answer that waits does not", async () => {
+  const long = SURE_MS / 1_000;
+  for (const [word, isOver] of [["unknown", true], ["handed_on", true], ["not_reached", false]] as const) {
+    const { comes, readsUntil, words: told } = await refusedOver("on_its_way");
+    comes({ kind: word });
+    await readsUntil(long - 11);
+    assert.equal(told(), `The answer is sent. ${TELLS}`, word);
+    await readsUntil(long + 20);
+    assert.equal(told(), isOver ? NOT_SURE : `The answer is sent. ${TELLS}`, word);
+    assert.equal((await readsUntil(long + 50)).length, isOver ? 0 : 3, word);
+  }
+  // The ten minutes count from the last word by which the call waits, so one read that fails ends nothing.
+  const waited = await refusedOver("on_its_way");
+  waited.comes({ kind: "not_reached" });
+  await waited.readsUntil(long + 100);
+  waited.daemon.item = new Unreached("gone");
+  await waited.readsUntil(long + 112);
+  waited.comes({ kind: "earlier", event: "e1" });
+  await waited.readsUntil(long + 130);
+  assert.equal(waited.words(), LATE);
+  // Nor does the page ask without an end where the daemon gives no answer, and it asks less often.
+  const { daemon, readsUntil, words: told } = await refusedOver("on_its_way");
+  daemon.item = new Unreached("gone");
+  assert.deepEqual(await readsUntil(40), [2, 12, 22, 32]);
+  await readsUntil(long + 20);
+  assert.equal(told(), NOT_SURE);
+  assert.deepEqual(await readsUntil(long + 60), []);
+});
+
+test("one timer follows every such answer, none while the page is hidden, and none once the person put the words away", async () => {
+  const { commands, live, readsUntil, reads, settles, press, comes, clock, words: told } = await refusedOver("on_its_way");
+  const second = `${ITEM}2`;
+  await commands.send(press(), { action: "answer", on: second, body: { choice: 1, text: null, seen: "e1" } }, { who: "another", panel: "needs" }, overAnswer(answered("on_its_way"), 1));
+  assert.equal(commands.held.value.size, 2, "an answer that is followed makes room for no other");
+  assert.equal(clock.waiting, 1);
+  assert.deepEqual(await readsUntil(4), [2, 2, 4, 4]);
+  live.isHidden.value = true;
+  assert.equal(clock.waiting, 0);
+  assert.deepEqual(await readsUntil(100), []);
+  // What is followed cannot be put away, and has no button for it.
+  for (const on of [ITEM, second].map(followedOf)) {
+    commands.putAway(on);
+    assert.equal(isOver(commands.held.value.get(on)!), false);
+  }
+  comes({ kind: "earlier", event: "e1" });
+  const before = reads();
+  live.isHidden.value = false;
+  await settles();
+  assert.equal(reads() - before, 2, "at once as it is shown again");
+  assert.deepEqual(await readsUntil(200), []);
+  assert.equal(told(), LATE);
+  // Each alarm stands until the person puts it away, whatever the daemon takes after it.
+  await commands.send(press(), { action: "answer", on: "another", body: { choice: 0, text: null, seen: null } }, { who: "another", panel: "needs" });
+  await commands.send(press(), { action: "aside", on: "a third", body: { until: AT } }, { who: "a third", panel: "needs" });
+  assert.deepEqual([...commands.held.value.keys()], [followedOf(ITEM), followedOf(second), "a third"]);
+  assert.deepEqual(commands.alone("needs").map(([on]) => on), [followedOf(ITEM), followedOf(second), "a third"]);
+  const leave = commands.beside("needs", ITEM);
+  assert.deepEqual([commands.alone("needs").map(([on]) => on), commands.ofItem(ITEM).map(([on]) => on)], [[followedOf(second), "a third"], [followedOf(ITEM)]]);
+  leave();
+  commands.putAway(followedOf(ITEM));
+  assert.deepEqual([...commands.held.value.keys()], [followedOf(second), "a third"]);
+  live.isHidden.value = true;
+  live.isHidden.value = false;
+  assert.deepEqual([await readsUntil(260), clock.waiting], [[], 0]);
+  // It is hidden while a read is under way, whose end sets no timer.
+  const under = await refusedOver("on_its_way");
+  let ends = (_: InboxItemView): void => undefined;
+  const now = under.daemon.item as InboxItemView;
+  under.daemon.item = new Promise((done) => (ends = done));
+  await under.readsUntil(2);
+  under.live.isHidden.value = true;
+  ends(now);
+  await under.settles();
+  assert.equal(under.clock.waiting, 0);
+  // A read that hangs has an end, and no other one begins beside it as the page is hidden and shown.
+  const hangs = await refusedOver("on_its_way");
+  hangs.daemon.item = new Promise(() => undefined);
+  assert.deepEqual(await hangs.readsUntil(4), [2]);
+  hangs.live.isHidden.value = true;
+  hangs.live.isHidden.value = false;
+  await hangs.settles();
+  assert.equal(hangs.clock.waiting, 1, "the end of that read alone");
+  await hangs.commands.send(hangs.press(), { action: "answer", on: second, body: { choice: 1, text: null, seen: "e1" } }, { who: "another", panel: "needs" }, overAnswer(answered("on_its_way"), 1));
+  assert.equal(hangs.clock.waiting, 1, "also where another answer is followed meanwhile");
+  assert.deepEqual(await hangs.readsUntil(40), [14, 14, 34, 34]);
+  // An answer that arrived makes room for the next one that the daemon takes.
+  const arrives = await refusedOver("on_its_way");
+  arrives.comes({ kind: "reached" });
+  await arrives.readsUntil(2);
+  assert.equal(isOver(arrives.held()!), true);
+  await arrives.commands.send(arrives.press(), { action: "aside", on: "another", body: { until: AT } }, { who: "another", panel: "needs" });
+  assert.equal(arrives.held(), undefined);
+});
+
+test("no other command on the item ends the following of its answers, and what each came to stands beside it", async () => {
+  // The item is put aside while it waits still.
+  const aside = await refusedOver("on_its_way");
+  aside.comes({ kind: "not_reached" });
+  await aside.open("aside");
+  aside.answering.aside(aside.press(), 30);
+  await aside.settles();
+  assert.deepEqual(aside.commands.ofItem(ITEM).map(([, held]) => wordsOf(held)), [`The answer is sent. ${TELLS}`, "The item is put aside."]);
+  aside.comes({ kind: "earlier", event: "e1" });
+  await aside.readsUntil(12);
+  assert.deepEqual(aside.commands.ofItem(ITEM).map(([, held]) => wordsOf(held)), [LATE, "The item is put aside."]);
+
+  // A third answer that did not go in.
+  const id = "019af463-8f9b-7961-8203-040506070899";
+  for (const [error, want] of [
+    [refused(422, `The item no longer waits: it was answered, and the answer in force is ${id}.`), `Not answered. ${TOO_LATE}`],
+    [refused(422, "The item has expired."), "Not answered. The answer before yours stands. The item has expired."],
+    [refused(409, `The answer in force is ${id}.`), `Not answered. ${CONFLICT}`],
+    [new Refused(503, { error: "busy", message: "The daemon is busy.", parameter: null, cursor: null } as ConstructorParameters<typeof Refused>[1], false), "Not answered. The answer before yours stands. The daemon is busy."],
+  ] as const) {
+    const rig = await refusedOver("on_its_way");
+    rig.daemon.command = error;
+    await rig.open();
+    await rig.answer(0);
+    assert.equal(rig.sent.length, 2);
+    rig.comes({ kind: "earlier", event: "e1" });
+    await rig.readsUntil(4);
+    assert.deepEqual(rig.commands.ofItem(ITEM).map(([, held]) => wordsOf(held)), [LATE, want]);
+  }
+});
+
+test("a session goes on by whichever answer it had, and the page names that one of all that were given", async () => {
+  /** Yes, refusal, and a yes that the daemon answered with `command`. */
+  const third = async (command: Accepted | Error) => {
+    const rig = await refusedOver("on_its_way");
+    rig.daemon.command = command;
+    await rig.open();
+    await rig.answer(0);
+    return rig;
+  };
+  const taken: Accepted = { ...TAKEN, event: "e9" };
+  for (const [command, went, event, choice, want] of [
+    [taken, { kind: "earlier", event: "e1" }, "e9", 0, "The session had your yes before this one, and goes on by it."],
+    [taken, { kind: "earlier", event: "e" }, "e9", 0, "The session had your refusal before this yes, and goes on by it."],
+    [taken, { kind: "reached" }, "e9", 0, ARRIVED],
+    // No reply, and the daemon has not recorded it, or has.
+    [new Unreached("gone"), { kind: "reached" }, "e", 1, "The session had your refusal before this yes, and goes on by it."],
+    [new Unreached("gone"), { kind: "earlier", event: "e1" }, "e", 1, "The session had your yes before this one, and goes on by it."],
+    [new Unreached("gone"), { kind: "earlier", event: "e" }, "e7", 0, "The session had your refusal before this yes, and goes on by it."],
+    [new Unreached("gone"), { kind: "reached" }, "e7", 0, ARRIVED],
+    [new Unreached("gone"), { kind: "reached" }, "e7", 1, ANOTHER],
+  ] as const) {
+    const rig = await third(command);
+    assert.deepEqual([rig.commands.held.value.size, rig.held()?.follows?.answers.length], [1, 3]);
+    rig.comes(went, { }, event);
+    const item = rig.daemon.item as InboxItemView;
+    item.answer!.choice = choice;
+    assert.deepEqual(await rig.readsUntil(30), [2], want);
+    assert.equal(rig.words(), want);
+  }
+});
+
+test("a refusal that brought no reply is followed too, and says that the answer before it may stand", async () => {
+  const NO_REPLY = `The daemon did not answer, so the item may be answered all the same. ${MAY_STAND}`;
+  const unanswered = (word: string | null, by: "person" | "rule" = "person") => refusedOver(word, by, new Unreached("gone"));
+  const late = await unanswered("on_its_way");
+  assert.deepEqual([late.words(), late.held()?.stand.at], [`${NO_REPLY} ${TELLS}`, "unknown"]);
+  // The daemon recorded it: it is an answer as any other from then on.
+  assert.deepEqual(await late.readsUntil(2), [2]);
+  assert.equal(late.words(), `The answer is sent. ${TELLS}`);
+  late.comes({ kind: "earlier", event: "e1" });
+  await late.readsUntil(4);
+  assert.deepEqual([late.words(), late.held()?.stand.at], [LATE, "late"]);
+  // It did not, and the session was given the yes. That may take longer than ten minutes.
+  const lost = await unanswered("on_its_way");
+  lost.comes({ kind: "not_reached" }, {}, "e1");
+  (lost.daemon.item as InboxItemView).answer!.choice = 0;
+  await lost.readsUntil(SURE_MS / 1_000 + 60);
+  assert.equal(lost.words(), `${NO_REPLY} ${TELLS}`);
+  lost.comes({ kind: "reached" }, {}, "e1");
+  await lost.readsUntil(SURE_MS / 1_000 + 80);
+  assert.equal(lost.words(), LATE);
+  // An answer of a rule, or with another option, is not the one that was sent.
+  for (const other of [{ choice: 0 }, { by: { kind: "rule", rule: "late-yes" } }]) {
+    const rig = await unanswered("on_its_way");
+    Object.assign((rig.daemon.item as InboxItemView).answer!, other);
+    await rig.readsUntil(2);
+    assert.equal(rig.words(), ANOTHER);
+  }
+  // A daemon that says no word is asked once, and the words stay.
+  for (const [event, want, at] of [["e1", NO_REPLY, "late"], ["e", "The answer is sent.", "arrived"]] as const) {
+    const rig = await unanswered(null, "rule");
+    assert.equal(rig.words(), NO_REPLY);
+    rig.comes(null, {}, event);
+    assert.deepEqual(await rig.readsUntil(60), [2]);
+    assert.deepEqual([rig.words(), rig.held()?.stand.at], [want, at]);
+  }
+});
+
+test("a read that was under way as the answers changed says nothing of them", async () => {
+  // A third answer goes in, and the session was given the second.
+  const rig = await refusedOver("on_its_way");
+  let gives = (_: InboxItemView): void => undefined;
+  const slow = (): void => void (rig.daemon.item = new Promise<InboxItemView>((done) => (gives = done)));
+  const second = { ...answered("on_its_way"), answer: { ...answered("on_its_way").answer!, event: "e", choice: 1, went: { kind: "reached" } } } as InboxItemView;
+  slow();
+  await rig.readsUntil(2);
+  const over = overAnswer(second, 0);
+  rig.daemon.command = { ...TAKEN, event: "e9" };
+  await rig.commands.send(rig.press(), { action: "answer", on: ITEM, body: { choice: 0, text: null, seen: "e" } }, { who: WHO, panel: "needs" }, over);
+  gives(second);
+  await rig.settles();
+  assert.deepEqual([rig.held()?.stand.at, rig.held()?.follows?.answers.length], ["taken", 3]);
+  rig.comes({ kind: "earlier", event: "e" }, {}, "e9");
+  await rig.readsUntil(4);
+  assert.equal(rig.words(), "The session had your refusal before this yes, and goes on by it.");
+
+  // The one that is followed is refused after all.
+  let fails = (_: Error): void => undefined;
+  const late = await refusedOver("on_its_way", "person", new Promise<Accepted>((_, no) => (fails = no)));
+  await late.moved(SEND_MS);
+  let brings = (_: InboxItemView): void => undefined;
+  late.daemon.item = new Promise<InboxItemView>((done) => (brings = done));
+  await late.readsUntil(2);
+  fails(refused(422, "The item has expired."));
+  await late.settles();
+  brings(second);
+  await late.settles();
+  assert.deepEqual([late.held(), late.clock.waiting], [undefined, 0]);
+});
+
+test("a reply that comes after half a minute counts for the answers that are followed", async () => {
+  for (const [reply, words, size] of [
+    [TAKEN, [`The answer is sent. ${TELLS}`], 1],
+    [refused(422, "The item has expired."), ["Not answered. The answer before yours stands. The item has expired."], 0],
+  ] as const) {
+    let takes = (_: Accepted): void => undefined;
+    let fails = (_: Error): void => undefined;
+    const rig = await refusedOver("on_its_way", "person", new Promise<Accepted>((done, no) => ([takes, fails] = [done, no])));
+    rig.comes({ kind: "on_its_way" }, {}, "e1");
+    assert.equal(rig.commands.held.value.get(ITEM)?.stand.at, "sending");
+    await rig.readsUntil(30);
+    assert.equal(rig.held()?.stand.at, "unknown");
+    if (reply instanceof Error) fails(reply);
+    else takes(reply);
+    await rig.settles();
+    assert.deepEqual(rig.commands.ofItem(ITEM).map(([, held]) => wordsOf(held)), words);
+    assert.equal(rig.clock.waiting, size, "nothing is followed any more where it was refused");
+  }
+  // It is refused after all while the refusal before it is followed still.
+  let fails = (_: Error): void => undefined;
+  const rig = await refusedOver("on_its_way");
+  rig.daemon.command = new Promise<Accepted>((_, no) => (fails = no));
+  await rig.open();
+  await rig.answer(0);
+  await rig.moved(SEND_MS);
+  assert.equal(rig.held()?.stand.at, "unknown");
+  fails(refused(422, "The item has expired."));
+  await rig.settles();
+  assert.deepEqual([rig.words(), rig.held()?.follows?.answers.map((one) => one.event)], [`The answer is sent. ${TELLS}`, ["e1", "e"]]);
+});
+
+test("a daemon that says nothing of how far an answer came is asked once after an answer in the place of a rule's, and the words are as they were", async () => {
+  const { comes, readsUntil, words: told, held, clock } = await refusedOver(null, "rule");
+  comes(null);
+  assert.equal(told(), "The answer is sent.");
+  assert.deepEqual(await readsUntil(60), [2]);
+  assert.deepEqual([told(), held()?.stand.at, clock.waiting], ["The answer is sent.", "arrived", 0]);
+  // The first answer to an item takes the place of none, and is not followed.
+  const first = page(permission("rm -r build", "allow", "deny"));
+  await first.open();
+  await first.answer(1);
+  const reads = first.reads();
+  await first.moved(60_000);
+  assert.deepEqual([first.reads(), first.clock.waiting], [reads, 0]);
 });
 
 test("an item is put aside until a time counted from the daemon's time at the press", async () => {
@@ -513,8 +1054,12 @@ const DIALOGS: [string, Read, Parameters<typeof dialog>[1]?][] = [
   ["the terminal alone", READ(item({ way: { kind: "attach", command: "claude --resume abc" } }))],
   ["an answer in force", READ(item({ options: [], answer: IN_FORCE, said: { question: words("Go on?"), options: [], answer: words("Not yet.") } }))],
   ["an answer of a rule", READ(item({ state: "taken", answer: BY_RULE }))],
+  ["answered, and on its way", READ(answered("on_its_way"))],
+  ["answered with a yes of no use", READ(answered("another_call"))],
+  ["answered, and the session has it, at the first read", READ(answered("reached")), { waits: "This item was answered: the session was given it. It takes no other answer." }],
   ["withdrawn", READ(item()), { waits: "This item was withdrawn." }],
   ["the times", READ(item()), { deed: "aside" }],
+  ["the times of an answered item", READ(answered("not_reached")), { deed: "aside" }],
 ];
 for (const [name, stand, more] of DIALOGS) {
   test(`the dialog of an item: ${name}`, async (t) => {
@@ -614,6 +1159,13 @@ test("a permission of which any part is missing or was cut offers its refusal al
   assert.doesNotMatch(question, /A refusal need not wait/);
 });
 
+test("the choices of a question have a button only where the person's words are taken", async () => {
+  const asked = permission(`A session asks the person a question with the tool AskUserQuestion, for this call:\n${JSON.stringify({ questions: [{ question: "Which?", header: "Kind", multiSelect: false, options: [{ label: "Red", description: "" }, { label: "Blue", description: "" }] }] })}`, "answer", "deny");
+  const buttons = async (word: string): Promise<string[]> => buttonsOf(await dialog(READ(answered(word, 0, "person", asked))));
+  assert.deepEqual(await buttons("on_its_way"), ["Choose 1", "Choose 2", "Give no answer", "Send", "Close"]);
+  assert.deepEqual(await buttons("another_call"), ["Give no answer", "Close"]);
+});
+
 test("neither markup nor a control character in the words of an option is acted on", async () => {
   const evil = words("<img src=x onerror=alert(1)>\u001b[2J\u202eyes");
   const html = await dialog(READ(item({ said: { question: evil, options: [{ text: evil, then: evil }], answer: null } })));
@@ -625,9 +1177,10 @@ test("neither markup nor a control character in the words of an option is acted 
 test("a row draws the answer where it has an item and stop and pause where it has a session, under one element", async () => {
   const { part } = await renderer.module<typeof import("../../src/tabs/cockpit/actions/part.ts")>("/src/tabs/cockpit/actions/part.ts");
   assert.deepEqual((part as { name: string }[]).map((one) => one.name), ["actions/needs", "actions/needs-became", "actions/rules", "actions/runs", "actions/runs-became", "actions/launch"]);
-  const row = async (id: string | null, of: string | null, state: string | null = of === null ? null : "open"): Promise<string[]> => {
-    const html = await under(renderer, "/src/tabs/cockpit/actions/Needs.vue", { id, item: of, state, name: "reviewer", run: "shop/export-214", node: null });
+  const row = async (id: string | null, of: string | null, state: string | null = of === null ? null : "open", went: string | null = null): Promise<string[]> => {
+    const html = await under(renderer, "/src/tabs/cockpit/actions/Needs.vue", { id, item: of, state, went, name: "reviewer", run: "shop/export-214", node: null });
     assert.match(html, /^<div class="actions"/);
+    assert.doesNotMatch(html, / went=/);
     const buttons = [...html.matchAll(/<button([^>]*)>([^<]*)</g)].map((found) => ({ gone: found[1]!.includes(`class="gone" disabled`), words: found[2]! }));
     // The room of the two buttons of an item stays where the item takes no answer.
     const stand = buttons.filter((one) => !one.gone).map((one) => one.words);
@@ -643,4 +1196,7 @@ test("a row draws the answer where it has an item and stop and pause where it ha
   // the page does not know, takes no answer, while its session is steered as before.
   assert.deepEqual(await row(session, ITEM, "taken"), ["Answer", "Put aside", "Stop", "Pause"]);
   for (const state of ["answered", "expired", "withdrawn", "other", "on_hold", null]) assert.deepEqual(await row(session, ITEM, state), ["Stop", "Pause"], String(state));
+  // An answered one takes another answer while its session may wait, and none by a word that the page does not know.
+  for (const word of ["on_its_way", "not_reached", "needs_words", "another_call", "rule_over", "unknown"]) assert.deepEqual(await row(session, ITEM, "answered", word), ["Answer", "Put aside", "Stop", "Pause"], word);
+  for (const word of ["reached", "earlier", "gone", "handed_on"]) assert.deepEqual(await row(session, ITEM, "answered", word), ["Stop", "Pause"], word);
 });
