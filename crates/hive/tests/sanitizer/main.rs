@@ -9,8 +9,9 @@
 //! - `allow.rs`: a command that a session runs allows no text.
 //! - `keeper.rs`: a planted secret that a launched session writes, on its output or among its errors, stands
 //!   in no file of the session. It starts the keeper of a session and no daemon.
+//! - `yes.rs`: what `hive sanitize` says of an allowed text without a yes of the person.
 //!
-//! But for `program.rs` the daemon serves its socket in the process of the test, with a vault of invented values
+//! But for `program.rs` and `yes.rs` the daemon serves its socket in the process of the test, with a vault of invented values
 //! (`daemon.rs`), since the launches of a home are said by the test. No test opens a store of the system.
 
 mod allow;
@@ -19,3 +20,4 @@ mod daemon;
 mod doors;
 mod keeper;
 mod program;
+mod yes;
