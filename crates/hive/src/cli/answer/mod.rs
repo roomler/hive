@@ -58,6 +58,11 @@
 //! the number of a row of `hive inbox` is its place in the list of the sessions: the command says so
 //! and ends with 5.
 //!
+//! An answered item whose session may wait still takes another answer, which goes to the session in the
+//! place of the one in force. The command shows how far that one came, and sends no answer that changes
+//! nothing: the yes or the no that the person gave already, which the daemon gives to the session by itself,
+//! and a yes to a call that takes none ([`no_use`]).
+//!
 //! What the words of an answer mean, and what `--defer` takes, says [`says`]. The command reads no
 //! clock: a wait counts from the time at which the daemon read the item.
 //!
@@ -81,12 +86,13 @@ use std::path::{Path, PathBuf};
 use hive_api::contract::command::Accepted;
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::inbox::{
-    AnswerRequest, DeferRequest, InboxItemView, InboxPage, ItemState, ItemWords, Said,
+    AnswerRequest, DeferRequest, InboxItemView, InboxPage, ItemState, ItemWords, Said, Went,
     Words as Text,
 };
 use hive_api::contract::query::Paging;
 use hive_api::contract::resource::Resource;
 use hive_api::contract::views::{One, RunTree};
+use hive_core::decider::Decider;
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::needs::NeedsYouId;
 use hive_core::time::Timestamp;
@@ -409,9 +415,17 @@ fn to_the_end(look: &Look<'_>, mut item: InboxItemView) -> InboxItemView {
 
 /// Why `item` takes no answer and no deferral any more, or `None` where it waits.
 fn closed(item: &InboxItemView) -> Option<String> {
+    if item.answerable() {
+        return None;
+    }
     let why = match item.state {
-        ItemState::Open | ItemState::Taken => return None,
-        ItemState::Answered => "it was answered",
+        ItemState::Answered if item.listed() => {
+            return Some(format!(
+                "Item {} was answered, and how far that came is not known to this build: look at its session, or run the hive of the daemon's version.",
+                item.number
+            ));
+        }
+        ItemState::Open | ItemState::Taken | ItemState::Answered => "it was answered",
         ItemState::Expired => "it expired",
         ItemState::Withdrawn => "what it asked about went away",
         ItemState::Other => {
@@ -425,6 +439,36 @@ fn closed(item: &InboxItemView) -> Option<String> {
         "Item {} no longer waits: {why}. hive answer {} shows it.",
         item.number, item.item
     ))
+}
+
+/// Why `asks` changes nothing for the call of the answered `item`, or `None` where it may. The call that
+/// waits takes no yes, as the answer in force found, whoever gave that: only its refusal goes in. Or the
+/// person gave the same yes or no before, and the daemon gives it to the session by itself.
+fn no_use(item: &InboxItemView, asks: &Asks) -> Option<String> {
+    let (Asks::Answer(answer), ItemState::Answered) = (asks, item.state) else {
+        return None;
+    };
+    let (number, id) = (item.number, item.item);
+    let in_force = item.answer.as_ref()?;
+    let verdict = asks.verdict(item);
+    let why = match in_force.went {
+        Some(Went::NeedsWords) => {
+            format!("the call of item {number} asks a question, which a yes does not answer")
+        }
+        Some(Went::AnotherCall) => {
+            format!("the call that waits is not the one that item {number} shows")
+        }
+        _ => {
+            let same = answer.choice == in_force.choice && verdict.is_some();
+            return (same && matches!(in_force.by, Decider::Person { .. })).then(|| {
+                format!(
+                    "Nothing was sent: you gave this answer to item {number} already, and Hive gives it to the session by itself while the request waits. hive answer {id} shows how far it came."
+                )
+            });
+        }
+    };
+    (verdict != Some(PermissionVerdict::Deny))
+        .then(|| format!("Nothing was sent: {why}. hive answer {id} no refuses it."))
 }
 
 /// What the words of `call` ask of `item`, which the daemon read at `at`: `None` where they give no
@@ -506,7 +550,7 @@ fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> Code {
         }
         Err(sentence) => return said(call, Code::Words, &sentence),
     };
-    if let Some(sentence) = closed(item) {
+    if let Some(sentence) = closed(item).or_else(|| no_use(item, &asks)) {
         return said(call, Code::Failed, &sentence);
     }
     if !yes && !(here.terminal.answers() && here.terminal.shows()) {
