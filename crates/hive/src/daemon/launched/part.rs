@@ -3706,7 +3706,12 @@ impl Worker {
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert((session, call.clone()), by);
             if by == record {
+                // Told first: of an answer whose request ended before anything was told, nobody would know whether it
+                // arrived. Where the daemon stops in between, the next one hears it from the keeper again.
                 answer.tell(Outcome::Reached);
+                if !matches!(answer.judged, Judged::No) {
+                    self.allowed(session, &holding, answer, tested);
+                }
                 return Tried::Done;
             }
             answer.tell(Outcome::AlreadyAnswered(by));
@@ -3791,6 +3796,25 @@ impl Worker {
                 }
                 again(&error.to_string())
             }
+        }
+    }
+
+    /// Keeps that the call of `answer` may run, since the session `session` was given that yes, or the words of
+    /// the person to its question. The harness says so itself only as the call ends, and the session would show
+    /// until then as one that waits. Where it cannot be kept, that end says it.
+    fn allowed(&self, session: SessionId, holding: &Holding, answer: &Answer, tested: &Tested) {
+        let reach = Reach::new(holding.kept.reach.clone());
+        let Some(observed) = self.control.allowed(&reach, &answer.call, tested) else {
+            return;
+        };
+        if observed.events.is_empty() {
+            return;
+        }
+        if let Err(error) = self.shared.given.intake.take(session, observed) {
+            self.diagnostics.say(format!(
+                "launched: the session {session} was given the answer to its call {}, and that the call may run is not kept ({error}); the session shows as waiting until the call ends",
+                answer.call.reported()
+            ));
         }
     }
 
