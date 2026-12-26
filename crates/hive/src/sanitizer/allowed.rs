@@ -83,6 +83,11 @@ impl AllowKey {
         }
     }
 
+    /// Its bytes, for the keeper of a session, which knows an allowed text by them too.
+    pub(super) fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// The print of `text`, which the pattern `pattern` found.
     pub fn print(&self, pattern: &PatternName, text: &[u8]) -> TextPrint {
         // No name holds a zero, so no text goes on where a name ends.
@@ -120,6 +125,12 @@ impl Allowed {
         is_asked
             .then(print)
             .and_then(|text| self.texts.get(&text).copied())
+    }
+
+    /// The key, with each text by the pattern that found it and by its print, for whoever hands them to another
+    /// process.
+    pub(super) fn parts(&self) -> (&AllowKey, impl Iterator<Item = &(PatternName, TextPrint)>) {
+        (&self.key, self.texts.keys())
     }
 }
 
