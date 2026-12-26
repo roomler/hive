@@ -357,7 +357,7 @@ const DB: Command = Command {
     run: Run::Passed(db),
 };
 
-/// `hive hook <harness> [--home <home>] [--launched]`, the shim of the hooks (B07, then B12).
+/// `hive hook <harness> [--home <home>] [--launched] [--keep-settings]`, the shim of the hooks (B07, then B12).
 const HOOK: Command = Command {
     name: "hook",
     phase: 1,
@@ -386,6 +386,13 @@ const HOOK: Command = Command {
             required: false,
             about: "The hook is one that a launch of Hive gave its session.",
         },
+        Word {
+            name: "--keep-settings",
+            value: Value::Flag,
+            many: false,
+            required: false,
+            about: "The hook holds its session to the settings of its start.",
+        },
     ],
     clashes: &[],
     subcommands: &[],
@@ -396,7 +403,7 @@ const HOOK: Command = Command {
 /// never fails its harness ([`hook`]), and a harness reads the code 2 as a block of what its hook
 /// was about. The shim runs for the first harness named and passes over every word after it but
 /// `--launched`, the word of the hook that a launch gave its session ([`hook::launched`]),
-/// and a home after `--home` ([`hook::named_home`]), which stands before the home of the
+/// `--keep-settings`, at which it answers by itself ([`hook::settings`]), and a home after `--home` ([`hook::named_home`]), which stands before the home of the
 /// environment, as it does for the status line: setup names the home so where it ran under one
 /// other than the default (`setup/claude`). `hook` alone names no harness to post for: it ends
 /// with the code 0 and writes nothing, as the shim does where it finds no home.

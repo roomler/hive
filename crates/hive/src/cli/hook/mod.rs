@@ -78,6 +78,9 @@
 //! session of that id. The daemon then answers `503` with the code `not_found`, and the shim does as after any other
 //! `503` and says why.
 //!
+//! At the point before the harness takes changed settings over, the hook of a launch asks nobody and says no
+//! ([`settings`]).
+//!
 //! # Where the daemon does not answer in time
 //!
 //! The harness waits for the hook of the launch, and reads its answer. Where such a hook states a
@@ -146,7 +149,7 @@ use hive_api::contract::proof::{NONCE, Nonce, PROOF};
 use hive_claude::adapter::{ClaudeCode, HARNESS as CLAUDE_CODE};
 use hive_claude::hooks::point::HookPoint;
 use hive_claude::setup::launched::Launched;
-use hive_claude::setup::{LAUNCHED_VERSION, LAUNCHED_WORD, TIMEOUT};
+use hive_claude::setup::{KEEPS_WORD, LAUNCHED_VERSION, LAUNCHED_WORD, TIMEOUT};
 use hive_core::clock::Clock;
 use hive_core::name::RuleName;
 use hive_core::time::Timestamp;
@@ -173,6 +176,7 @@ use crate::sanitizer::guards::unsearched;
 pub mod launched;
 #[cfg(test)]
 mod orders;
+pub mod settings;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -727,8 +731,8 @@ pub fn named_home(words: &[&str]) -> Option<PathBuf> {
         .map(|pair| PathBuf::from(pair[1]))
 }
 
-/// Runs the shim with the words `words`: the input of the hook in, the answer of the daemon out. It
-/// always succeeds.
+/// Runs the shim with the words `words`: the input of the hook in, the answer of the daemon out, or the shim's own
+/// where the words say that it answers by itself ([`settings`]). It always succeeds.
 pub fn run(
     harness: &str,
     words: &[&str],
@@ -736,6 +740,10 @@ pub fn run(
     input: &mut dyn Read,
     output: &mut dyn Write,
 ) -> ExitCode {
+    if words.contains(&KEEPS_WORD) {
+        settings::keep(input, output);
+        return ExitCode::SUCCESS;
+    }
     let _ = deliver(harness, home, input, output, &Around::here(harness, words));
     ExitCode::SUCCESS
 }

@@ -113,6 +113,15 @@ pub const HOME_WORD: &str = "--home";
 /// takes one for its own ([`is_hives_own_handler`]).
 pub const LAUNCHED_WORD: &str = "--launched";
 
+/// The word of a hook that holds the session of a launch to the settings of its start, at the point at which the
+/// harness is about to take changed ones over ([`KEEPS_AT`]). The program then answers by itself, whatever its
+/// input holds.
+pub const KEEPS_WORD: &str = "--keep-settings";
+
+/// The point of Claude Code before it takes over a settings file, a skill or an agent file that changed while a
+/// session runs. No event comes of it, so the adapter reads it nowhere else.
+pub const KEEPS_AT: &str = "ConfigChange";
+
 /// The variable in which a launch of Hive says to the hooks of its session at which points it gave
 /// the session a hook of its own ([`launched::Launched`]). The launch sets it only where it gave
 /// those hooks, and takes an inherited one out of the environment of its session otherwise.
