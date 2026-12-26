@@ -16,7 +16,7 @@ const Form = defineAsyncComponent(() => import("./Form.vue"));
 const shell = useShell();
 const views = useViews();
 const launching = launchingOf(shell);
-const { draft, stand, open } = launching;
+const { draft, named, stand, open } = launching;
 const projects = computed(() => shell.projects.value);
 const failed = computed(() => stand.value?.at === "refused" || stand.value?.at === "unknown" || stand.value?.at === "away");
 
@@ -43,7 +43,7 @@ watch(stand, (now) => {
       <template v-if="stand.at === 'there'">{{ " " }}<Door :whose="{ session: stand.session, agent: null }" of="the new session" /></template>
       <template v-if="stand.at !== 'sending'">{{ " " }}<button type="button" @click="launching.putAway()">Put away</button></template>
     </p>
-    <Form v-if="open" :draft="draft" :stand="stand" :projects="projects" @write="(change) => launching.writes(change)" @close="launching.closes()" @launch="(press) => launching.send(press, projects)" />
+    <Form v-if="open" :draft="draft" :named="named" :stand="stand" :projects="projects" @write="(change) => launching.writes(change)" @close="launching.closes()" @launch="(press) => launching.send(press, projects)" />
   </div>
 </template>
 
