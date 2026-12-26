@@ -427,6 +427,91 @@ fn the_hook_of_a_launch_says_how_long_it_waits_and_no_other_does() {
     }
 }
 
+/// An input of the point `name`, with what the hook of that point holds.
+fn input_of(name: &str) -> Vec<u8> {
+    let more = match name {
+        "UserPromptSubmit" => r#","prompt":"go on""#,
+        "PreToolUse" | "PermissionRequest" => {
+            r#","tool_name":"Bash","tool_input":{"command":"ls"}"#
+        }
+        "PostToolUse" => {
+            r#","tool_name":"Bash","tool_input":{"command":"ls"},"tool_response":{"stdout":"a"}"#
+        }
+        _ => "",
+    };
+    format!(r#"{{"hook_event_name":"{name}","session_id":"one"{more}}}"#).into_bytes()
+}
+
+/// The hook of a launch says the wait of its own input. The one for a point that a rule closes and the one for a text
+/// that the sanitizer searches count only where such a thing can be.
+#[test]
+fn the_hook_of_a_launch_says_the_wait_of_its_own_input() {
+    let [wait, closed, waited] = [5, 7, 9].map(Duration::from_secs);
+    for (name, version, wanted) in [
+        ("SessionStart", TESTED, wait),
+        ("SessionEnd", TESTED, waited),
+        ("UserPromptSubmit", TESTED, waited),
+        ("PreToolUse", TESTED, closed),
+        ("PostToolUse", TESTED, waited),
+        ("PreToolUse", "1.0.0", wait),
+    ] {
+        let around = Around {
+            wait,
+            waited,
+            closed,
+            ..of_the_launch(1, version)
+        };
+        let daemon = Daemon::start(Some(answer("200 OK", GO_ON)));
+        let _ = shim_of(daemon.home.folder(), &input_of(name), &around);
+        let heard = daemon.heard();
+        let said = heard
+            .split("\r\n")
+            .find_map(|line| line.strip_prefix(WAITS)?.strip_prefix(": "));
+        let wanted = wanted.as_millis().to_string();
+        assert_eq!(said, Some(wanted.as_str()), "{name} {version}: {heard}");
+    }
+}
+
+/// What it says is never less than it waits, by whatever table the daemon published, and it is what it waits by the
+/// strictest one: where a rule closes the point, and the sanitizer searches what it can.
+#[test]
+fn the_hook_waits_no_longer_than_it_says_by_any_table() {
+    let version = HarnessVersion::from_reported(TESTED).expect("a version");
+    let (searched, closed) = (Duration::from_secs(7), Duration::from_secs(9));
+    let mut longer = Vec::new();
+    for point in HookPoint::READ {
+        let input = input_of(point.name());
+        let short = Duration::from_secs(5);
+        for (searched, closed) in [(searched, closed), (closed, searched)] {
+            let says = comes_to_wait(&version, &input, (short, searched, closed));
+            let waits = |home: &Path| {
+                let searches = Searches::of(home, &version, &input).map(|_| searched);
+                let closes = Closed::of(home, &version, &input).map(|_| closed);
+                waits_on(short, searches, closes).max(short)
+            };
+            let bare = Home::new("says-bare").expect("a home of the test");
+            assert_eq!(waits(bare.folder()), short, "{point:?}");
+            let guarded = Home::new("says-guarded").expect("a home of the test");
+            publish_the_sanitizer(guarded.folder());
+            let mut most = waits(guarded.folder());
+            let hooked = ClaudeCode::observing().hooked(&input, Some(&version));
+            if let Some((at, Some(_))) = hooked {
+                let closing = Home::new("says-closing").expect("a home of the test");
+                publish_at(closing.folder(), at, When::default(), Unreachable::Closed);
+                most = most.max(waits(closing.folder()));
+            }
+            assert_eq!(says, most, "{point:?}");
+            if says > short {
+                longer.push(point.name());
+            }
+        }
+    }
+    for name in ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"] {
+        assert!(longer.contains(&name), "{name}: {longer:?}");
+    }
+    assert!(!longer.contains(&"SessionEnd"), "{longer:?}");
+}
+
 /// A hook reads the version of the variable of the launch only where its words say that the launch
 /// gave it, for Claude Code alone, and only where the variable reads as a version.
 #[test]
