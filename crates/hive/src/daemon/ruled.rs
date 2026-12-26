@@ -43,13 +43,19 @@
 //! [`ASK_MOST`](hive_rules::list::asker::ASK_MOST) of it at the most.
 //!
 //! - Where the bound has passed before the ask, no rule is asked. The answer is the one of a list
-//!   that cannot be reached ([`unasked`]), and what passes goes on: the point is one that no rule
-//!   closes, since this bound ends sooner than the wait of the shim there alone.
+//!   that cannot be reached ([`unasked`]), and what passes goes on. So it is only at a point that no rule closes
+//!   and at which the sanitizer searches nothing. At every other the bound ends with the line below, however short
+//!   the wait of the shim is, so nothing goes on there that nobody judged ([`Due::next`]).
 //! - Where only the last third of the shim's wait is left, which the commit and the way back to
 //!   the shim need, no rule is asked either, and nothing is answered but `503 busy`. The log holds
 //!   no decision, and the shim, or the frame that it left in the spool, stands. The same holds
 //!   where the shim's wait passed while the list was asked. So the log never says of an answer that
 //!   it was applied where the daemon knew it to be too late.
+//!
+//! The start of the shim's process counts in the budget that the harness gives a hook. Where it took so long that the
+//! shim cannot wait as long as it would, the shim says in a header of the request how long it does
+//! ([`waited_by_the_shim`]), and all lines follow that. A shorter wait moves the lines of a point and makes it no
+//! other point: which of them end the bound there stays as it is.
 //!
 //! At a point that a rule closes, both lines follow the longer wait of the shim: a queue that is
 //! longer than the wait at an open point refuses no call there that the rules let go. The ask gets
@@ -175,7 +181,7 @@ use serde::Deserialize;
 use super::sources::Deadline;
 use super::spool::Note;
 use super::stamp::{Stamp, StampClock};
-use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION, WAITED_ANSWER_WAIT};
+use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION, WAITED_ANSWER_WAIT, WAITS};
 use crate::rules::fallback::CLOSED_WAIT;
 use crate::rules::hook::{self as way_back, Decided, decisions};
 use crate::rules::ids::RuleEntropy;
@@ -243,6 +249,14 @@ pub fn closed_by(asker: &Asker, point: Point, can: Can) -> Option<RuleName> {
 /// version of the harness of its launch, which the shim of a launch alone does (`cli/hook`).
 pub fn is_of_a_launch(headers: &[(&str, &str)]) -> bool {
     (headers.iter()).any(|(name, _)| name.eq_ignore_ascii_case(HARNESS_VERSION))
+}
+
+/// How long the shim of a posted hook waits for the answer at the most, where it says so in these headers. The shim of
+/// an earlier build says nothing, and neither does a hook of setup.
+pub fn waited_by_the_shim(headers: &[(&str, &str)]) -> Option<Duration> {
+    let of = |(name, _): &&(&str, &str)| name.eq_ignore_ascii_case(WAITS);
+    let (_, waits) = headers.iter().find(of)?;
+    waits.parse().ok().map(Duration::from_millis)
 }
 
 /// The version of the harness that the shim of a posted hook states in these headers, by which it says itself what it
@@ -375,6 +389,20 @@ impl Pause {
 pub struct Due {
     since: Since,
     shim: Duration,
+    /// Whether the shim waits longer at this point than at most others, so that its line ends the bound. It is a
+    /// thing of the point: a shim that says that it waits for less changes nothing of it.
+    is_longer: bool,
+}
+
+/// What there is time for at an ask ([`Due::next`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Next {
+    /// The list is asked.
+    Asks,
+    /// Nobody is asked, and the answer is what each rule declared for that ([`unasked`]).
+    Declared,
+    /// Nobody is asked, and nothing is decided or answered.
+    Late,
 }
 
 impl Due {
@@ -386,14 +414,23 @@ impl Due {
         (point, longer): (Point, bool),
         is_closed: bool,
     ) -> Self {
+        let shim = shim_waits(harness, (point, longer), is_closed);
         Self {
             since,
-            shim: shim_waits(harness, (point, longer), is_closed),
+            shim,
+            is_longer: shim > ANSWER_WAIT,
         }
     }
 
+    /// The same for a shim that waits `most` at the most ([`waited_by_the_shim`]). A longer one changes nothing: each
+    /// point has its own wait.
+    pub fn within(self, most: Option<Duration>) -> Self {
+        let shim = most.map_or(self.shim, |most| most.min(self.shim));
+        Self { shim, ..self }
+    }
+
     /// How long ago the request came at `now`, and nothing where the clock went back.
-    fn gone(&self, now: Timestamp) -> Duration {
+    pub fn gone(&self, now: Timestamp) -> Duration {
         now.since(self.since.at).map_or(Duration::ZERO, |gone| {
             Duration::from_millis(gone.as_millis())
         })
@@ -408,7 +445,7 @@ impl Due {
     /// What is left at `now` for the ask, and after it for the wait for the sync: of the bound of
     /// the request, or up to the line of a shim that waits longer than at most points.
     pub fn left(&self, now: Timestamp) -> Duration {
-        let most = if self.shim > ANSWER_WAIT {
+        let most = if self.is_longer {
             self.line()
         } else {
             self.since.most
@@ -425,7 +462,7 @@ impl Due {
     pub fn asks_within(&self, now: Timestamp, most: Duration) -> Duration {
         let left = self.left(now);
         #[cfg(test)]
-        if self.shim > ANSWER_WAIT && !left.is_zero() && most > hive_rules::list::asker::ASK_MOST {
+        if self.is_longer && !left.is_zero() && most > hive_rules::list::asker::ASK_MOST {
             return most;
         }
         left.min(most)
@@ -454,6 +491,20 @@ impl Due {
     /// Whether at `now` the shim has given up.
     pub fn is_over(&self, now: Timestamp) -> bool {
         self.gone(now) >= self.shim
+    }
+
+    /// What there is time for at `now`. `is_held` says that nothing goes on at the point which nobody judged,
+    /// since a rule closes it or the sanitizer searches what passes: it is never answered there by what a rule
+    /// declared for a list that is not reached, whatever the two lines say.
+    pub fn next(&self, now: Timestamp, is_held: bool) -> Next {
+        let nothing_left = self.left(now).is_zero();
+        if self.is_late(now) || nothing_left && is_held {
+            Next::Late
+        } else if nothing_left {
+            Next::Declared
+        } else {
+            Next::Asks
+        }
     }
 }
 
@@ -568,6 +619,9 @@ pub struct NotReached {
     why: Unreached,
     point: Point,
     then: Then,
+    /// How long before the last ask gave no answer the request came, and how often the list was asked by then, where
+    /// that is known.
+    after: Option<(Duration, AskedBefore)>,
 }
 
 /// What became of what passed a point at which no rule answered.
@@ -613,7 +667,13 @@ impl NotReached {
                     .or_else(|| did(Outcome::Applied).map(Then::HeardAfterAll))
                     .unwrap_or(Then::WentOn),
             },
+            after: None,
         })
+    }
+
+    /// Has the line say that the request came `gone` before, and that the list was asked `asks` times.
+    pub fn after(&mut self, gone: Duration, asks: AskedBefore) {
+        self.after = Some((gone, asks));
     }
 
     /// An ask at `point` that came too late for the list, and to which nothing was answered. The
@@ -629,6 +689,7 @@ impl NotReached {
                 Some(rule) if is_let_go => Then::LetGo(rule),
                 Some(rule) => Then::LeftToTheShim(rule),
             },
+            after: None,
         }
     }
 
@@ -711,7 +772,15 @@ impl NotReached {
                 "the end is let go without the rule {rule}, which fails closed, since an end was refused before"
             ),
         };
-        format!("hive daemon: {who} {what} at {point}, so {then}")
+        // Whether the time went by in the queue or in the asks tells a busy machine from a rule that hangs.
+        let after = self.after.map_or_else(String::new, |(gone, asks)| {
+            let gone = gone.as_millis();
+            format!(
+                " (ms since its hook came: {gone}, asks of the list: {})",
+                asks.0
+            )
+        });
+        format!("hive daemon: {who} {what} at {point}, so {then}{after}")
     }
 }
 
@@ -1328,6 +1397,16 @@ mod tests {
         let closed = Due::of(since, HARNESS, (Point::ToolAboutToRun, false), true);
         let workers = Due::of(since, HARNESS, (Point::ToolAboutToRun, true), false);
         let end = Due::of(since, HARNESS, (Point::AgentSaysDone, false), false);
+        let started_late = workers.within(Some(ms(90)));
+        // The least that a shim says, and one that waits for nothing.
+        let least = workers.within(Some(ANSWER_WAIT));
+        let hardly = workers.within(Some(Duration::ZERO));
+        assert_eq!(workers.within(Some(ms(60_000))), workers);
+        assert_eq!(workers.within(None), workers);
+        let shim = CLOSED_WAIT.as_millis();
+        // The last whole millisecond before two thirds of the wait are gone.
+        let line = shim * 2 / 3;
+        let after = |ms: u128| i64::try_from(ms).expect("a time");
         for (due, now, left, late, over) in [
             (call, -5, 10, false, false),
             (call, 0, 10, false, false),
@@ -1337,13 +1416,22 @@ mod tests {
             (call, 20, 0, true, false),
             (call, 29, 0, true, false),
             (call, 30, 0, true, true),
-            (closed, 0, 166, false, false),
-            (closed, 30, 136, false, false),
-            (closed, 166, 0, false, false),
-            (closed, 167, 0, true, false),
-            (closed, 250, 0, true, true),
+            (closed, 0, line, false, false),
+            (closed, 30, line - 30, false, false),
+            (closed, after(line), 0, false, false),
+            (closed, after(line + 1), 0, true, false),
+            (closed, after(shim), 0, true, true),
             (workers, 30, 636, false, false),
             (workers, 667, 0, true, false),
+            (started_late, 30, 30, false, false),
+            (started_late, 61, 0, true, false),
+            (started_late, 90, 0, true, true),
+            (least, 0, 20, false, false),
+            (least, 10, 10, false, false),
+            (least, 19, 1, false, false),
+            (least, 20, 0, true, false),
+            (least, 30, 0, true, true),
+            (hardly, 0, 0, true, true),
             (end, 30, 636, false, false),
             (end, 667, 0, true, false),
             (end, 1_000, 0, true, true),
@@ -1357,6 +1445,53 @@ mod tests {
         assert_eq!(workers.reads_within(at(30)).as_millis(), 318);
         assert_eq!(workers.reads_within(at(667)), Duration::ZERO);
         assert_eq!(call.reads_within(at(4)), ms(3));
+        assert_eq!(started_late.reads_within(at(30)), ms(15));
+    }
+
+    /// Whatever a shim says of its wait, and however old its request is: at a point that a rule closes, and where
+    /// the sanitizer searches what passes, nobody is answered by what the rules declared for a list that is not
+    /// reached. There the list is asked, or it is too late. Where the shim waits longer, its line ends the bound
+    /// to the millisecond, so nothing lies between the two.
+    #[test]
+    fn nothing_goes_on_unasked_where_it_is_held_whatever_the_shim_says() {
+        let since = Since {
+            at: at(0),
+            most: ms(10),
+        };
+        let most = WAITED_ANSWER_WAIT.max(CLOSED_WAIT).as_millis() + 5;
+        let most = u64::try_from(most).expect("a wait");
+        let held = [
+            (Point::ToolAboutToRun, false, true),
+            (Point::ToolAboutToRun, true, true),
+            (Point::PromptSubmitted, true, false),
+            (Point::ToolResultBack, true, false),
+            (Point::AgentSaysDone, false, true),
+        ];
+        for says in 0..=most {
+            for (point, longer, is_closed) in held {
+                let due = Due::of(since, HARNESS, (point, longer), is_closed);
+                let due = due.within(Some(ms(says)));
+                for gone in 0..=most {
+                    let now = at(i64::try_from(gone).expect("a time"));
+                    let said = (point, says, gone);
+                    let is_late = due.is_late(now);
+                    assert_eq!(due.left(now).is_zero(), is_late, "{said:?}");
+                    let next = if is_late { Next::Late } else { Next::Asks };
+                    assert_eq!(due.next(now, true), next, "{said:?}");
+                }
+            }
+        }
+        // At any other point what is left ends first, and the rules declared what becomes of it.
+        let open = Due::of(since, HARNESS, (Point::ToolAboutToRun, false), false);
+        for (gone, next, held) in [
+            (9, Next::Asks, Next::Asks),
+            (10, Next::Declared, Next::Late),
+            (19, Next::Declared, Next::Late),
+            (20, Next::Late, Next::Late),
+        ] {
+            let both = (open.next(at(gone), false), open.next(at(gone), true));
+            assert_eq!(both, (next, held), "{gone}");
+        }
     }
 
     /// The list is asked again as long as the time of the hook has room for a pause, which grows, and each time
@@ -1401,13 +1536,15 @@ mod tests {
         );
         let workers = (Point::ToolAboutToRun, true);
         let line = CLOSED_WAIT - CLOSED_WAIT / 3;
+        let line_ms = u64::try_from(line.as_millis()).expect("a wait");
+        let before = |ms: u64| i64::try_from(line_ms - ms).expect("a time");
         let of_workers = WAITED_ANSWER_WAIT - WAITED_ANSWER_WAIT / 3;
         for (point, is_closed, now, within) in [
             (call, false, 0, ms(10)),
             (call, false, 15, ms(5)),
             (call, true, 0, ms(10)),
-            (call, true, 100, ms(10)),
-            (call, true, 160, line - ms(160)),
+            (call, true, before(60), ms(10)),
+            (call, true, before(6), line - ms(line_ms - 6)),
             (workers, false, 0, ms(10)),
             (workers, false, 660, of_workers - ms(660)),
             (end, false, 0, ms(10)),
@@ -1419,8 +1556,8 @@ mod tests {
         // The bound of a test holds up to the line, and nothing is waited for past it.
         let closed = Due::of(since, HARNESS, call, true);
         let test = Duration::from_secs(30);
-        assert_eq!(closed.asks_within(at(160), test), test);
-        assert_eq!(closed.asks_within(at(167), test), Duration::ZERO);
+        assert_eq!(closed.asks_within(at(before(6)), test), test);
+        assert_eq!(closed.asks_within(at(before(0) + 1), test), Duration::ZERO);
         let open = Due::of(since, HARNESS, call, false);
         assert_eq!(
             open.asks_within(at(15), test),
@@ -1486,6 +1623,7 @@ mod tests {
             why,
             point: Point::ToolAboutToRun,
             then: Then::WentOn,
+            after: None,
         };
         let slow = not(Some("slow"), Unreached::TooLong);
         let mut unasked = Unasked::default();
@@ -1506,6 +1644,22 @@ mod tests {
                 .is_some()
         );
         assert!(unasked.line(&busy, at(60_000)).is_some(), "a minute later");
+    }
+
+    /// The line says how long the hook waited and how often the list was asked, and is no other line for that: it is
+    /// said once a minute all the same.
+    #[test]
+    fn a_line_says_how_long_the_hook_waited_and_how_often_the_list_was_asked() {
+        let mut not = NotReached::too_late(Point::ToolAboutToRun, Some(name("slow")), false);
+        let without = not.line();
+        assert!(!without.contains("asks of the list"), "{without}");
+        not.after(ms(187), AskedBefore::default().next().next());
+        let mut unasked = Unasked::default();
+        let line = unasked.line(&not, at(0)).expect("the first is said");
+        let more = line.strip_prefix(&without).expect("what it said before");
+        assert_eq!(more, " (ms since its hook came: 187, asks of the list: 2)");
+        not.after(ms(190), AskedBefore::default());
+        assert_eq!(unasked.line(&not, at(59_999)), None);
     }
 
     /// The line says of a point that a rule closes that it is refused, by whom, and never that what

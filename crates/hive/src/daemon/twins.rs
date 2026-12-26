@@ -56,6 +56,7 @@ use std::sync::LazyLock;
 
 use hive_claude::adapter::HARNESS;
 use hive_claude::hooks::point::HookPoint;
+use hive_claude::launch::rules::STOPS_AFTER;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -64,9 +65,9 @@ use super::stamp::Stamp;
 #[cfg(test)]
 mod tests;
 
-/// The most milliseconds between the times of two twins: the seconds that the harness gives a hook
-/// that is a command (`hive_claude::setup::TIMEOUT`), within which both have begun.
-pub const WITHIN_MS: u64 = 5_000;
+/// The most milliseconds between the times of two twins: the most seconds that the harness gives a hook that is a
+/// command, within which both have begun. That is what the hook of a launch has at a call.
+pub const WITHIN_MS: u64 = STOPS_AFTER as u64 * 1_000;
 
 /// The most inputs that the record holds. The oldest goes first: far more than the harnesses of a
 /// node fire within [`WITHIN_MS`], and than a spool brings between two twins.

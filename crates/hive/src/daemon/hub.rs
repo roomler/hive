@@ -3641,7 +3641,8 @@ where
 
     /// What is to be read of the disk for `call`, a call of a worker in a session of `harness`, before the
     /// hub takes its hook and with no lock held (`placing/laid.rs`), and how long the hook waits for it, whose
-    /// request came at `since`. `None` where the list in force holds neither the rule of the router nor one
+    /// request came at `since` and whose shim says that it `waits` for so long
+    /// ([`ruled::waited_by_the_shim`]). `None` where the list in force holds neither the rule of the router nor one
     /// that reads what a worker starts on, which alone ask for it, and for a session about whose calls no
     /// list is asked: one that the person started, and one in a version that Hive was not tested with. A hook
     /// of the spool gives what its frame states of that version as `framed`, and a hook that is posted gives
@@ -3650,7 +3651,7 @@ where
         &self,
         harness: &str,
         call: laid::Call,
-        since: Since,
+        (since, waits): (Since, Option<core::time::Duration>),
         framed: Option<&Option<HarnessVersion>>,
     ) -> Option<laid::Ahead> {
         let of = self.asked_about(harness, &call, framed)?;
@@ -3670,7 +3671,7 @@ where
         );
         let point = Point::ToolAboutToRun;
         let is_closed = ruled::closes(asker, point, point.most());
-        let due = ruled::Due::of(since, harness, (point, true), is_closed);
+        let due = ruled::Due::of(since, harness, (point, true), is_closed).within(waits);
         Some(laid::Ahead {
             reading: reading.counted(&placing.under_way),
             within: due.reads_within(self.clock.now()),
@@ -5343,6 +5344,7 @@ where
         let is_live = matches!(origin, Origin::Posted(..));
         let is_of_a_launch = is_live && ruled::is_of_a_launch(request.headers);
         let stated_by_the_shim = ruled::stated_by_the_shim(request.headers);
+        let shim_waits = ruled::waited_by_the_shim(request.headers);
         let reading = match origin.reading() {
             Some(reading) => reading.clone(),
             None if is_live => {
@@ -5620,9 +5622,11 @@ where
             });
             let due = since.zip(ask.as_ref()).map(|(since, ask)| {
                 let point = (ask.point, step::is_of_workers(ask) || searched.is_some());
-                ruled::Due::of(since, &harness, point, closed.is_some())
+                ruled::Due::of(since, &harness, point, closed.is_some()).within(shim_waits)
             });
-            let mut not_reached = None;
+            let mut not_reached: Option<NotReached> = None;
+            // How often the list was asked of this hook and gave no answer.
+            let mut without_answer = before.unwrap_or_default();
             let does_not_read =
                 is_of_a_launch && ask.is_none() && home_guards::does_not_read(&body);
             // Of a hook that nobody judges the harness reads what the shim says by itself, or nothing. That
@@ -5662,12 +5666,13 @@ where
                 let now = hub_clock.now();
                 let of_router = step::is_asked(&ask, &rules.asker().in_force());
                 // What becomes of a call that nobody answered goes out as long as its shim may read it.
-                let says = of_router && closed.is_none() && !due.is_over(now);
-                let decided = if due.is_late(now) && !says {
+                let is_held = closed.is_some() || searched.is_some();
+                let says = of_router && !is_held && !due.is_over(now);
+                let next = due.next(now, is_held);
+                let decided = if next == ruled::Next::Late && !says {
                     None
-                } else if due.left(now).is_zero() {
-                    // At a point that a rule closes nothing is left only once it is late, so this
-                    // refuses no end that would have to go ([`ruled::let_go`]).
+                } else if next != ruled::Next::Asks {
+                    // No rule closes the point, so this refuses no end that would have to go ([`ruled::let_go`]).
                     let mut decided = ruled::unasked(rules.asker(), ask, now);
                     if of_router {
                         step::unanswered(&mut decided, level);
@@ -5694,10 +5699,11 @@ where
                             project: run.map(|run| run.project),
                             before: in_text.clone(),
                         };
-                        guards.put(beside, &ask.subject);
+                        guards.put(beside, &ask);
                     }
                     let within = due.asks_within(hub_clock.now(), asks_within);
                     let mut decided = rules.decide(ask, cache, within, hub_clock.as_ref());
+                    without_answer = without_answer.next();
                     ruled::let_go(&mut decided, &harness, &body);
                     ruled::refuses_what_nobody_is_asked(&mut decided, &harness, &body);
                     // A call that a rule closes would be refused for want of an answer alone, and so would a
@@ -5734,6 +5740,9 @@ where
                 }
                 decided
             });
+            if let Some((not, due)) = not_reached.as_mut().zip(due) {
+                not.after(due.gone(hub_clock.now()), without_answer);
+            }
             if let Some((point, rule)) = of_no_launch {
                 nothing = Some(NoAnswer::OfNoLaunch);
                 not_reached = Some(NotReached::of_no_launch(point, rule));

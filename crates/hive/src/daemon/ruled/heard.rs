@@ -81,7 +81,7 @@ mod tests {
                 project: None,
                 before: Some(sanitizer.sees(&ask.subject)),
             };
-            guards.put(beside, &ask.subject);
+            guards.put(beside, &ask);
             let mut answer = Answer::go_on();
             if point == Point::ToolAboutToRun {
                 let reason = "No answer came.".to_owned();

@@ -109,9 +109,9 @@ fn two_inputs_of_one_call_are_twins_through_one_door() {
 #[test]
 fn an_input_of_something_else_is_no_twin() {
     let mut twins = Twins::default();
-    let taken = stamp(1, 10_000);
+    let taken = stamp(1, 2 * WITHIN_MS);
     twins.take(call("t1"), Door::Key, taken);
-    let near = stamp(2, 10_010);
+    let near = stamp(2, 2 * WITHIN_MS + 10);
     for (case, other, at) in [
         ("another call", call("t2"), near),
         (
@@ -124,17 +124,27 @@ fn an_input_of_something_else_is_no_twin() {
             name("PreToolUse", "one", "t1").expect("a call"),
             near,
         ),
-        ("later", call("t1"), stamp(2, 10_001 + WITHIN_MS)),
-        ("earlier", call("t1"), stamp(2, 9_999 - WITHIN_MS)),
+        ("later", call("t1"), stamp(2, 3 * WITHIN_MS + 1)),
+        ("earlier", call("t1"), stamp(2, WITHIN_MS - 1)),
         ("the same input", call("t1"), taken),
     ] {
         assert!(!twins.found(&other, Door::Token, &at).is_some(), "{case}");
     }
     assert!(
         twins
-            .found(&call("t1"), Door::Token, &stamp(2, 10_000 - WITHIN_MS))
+            .found(&call("t1"), Door::Token, &stamp(2, WITHIN_MS))
             .is_some()
     );
+}
+
+/// The hook of a launch has longer at a call than the one of setup, and may begin as late as that.
+#[test]
+fn the_hook_of_a_launch_that_began_late_is_still_a_twin() {
+    let mut twins = Twins::default();
+    twins.take(call("t1"), Door::Key, stamp(1, 0));
+    let late = u64::from(hive_claude::launch::rules::STOPS_AFTER) * 1_000;
+    let found = twins.found(&call("t1"), Door::Token, &stamp(2, late));
+    assert!(found.is_some());
 }
 
 /// An input whose group was not kept is the twin of none, and the record is bounded.

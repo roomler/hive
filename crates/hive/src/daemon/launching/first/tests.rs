@@ -136,10 +136,21 @@ impl Placed {
             said.is_empty() || (said.contains("have no key") && !said.contains("; ")),
             "the files of the test have no problem: {said}"
         );
+        let policy = self.policy();
         First {
             files: watching.files(),
             managed: vec![self.home.folder().join("managed.json")],
+            policy: Box::new(move || match std::fs::read_to_string(&policy) {
+                Ok(text) => Ok(Some(text)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }),
         }
+    }
+
+    /// The file that stands for the policy which the keys of the user hold.
+    fn policy(&self) -> PathBuf {
+        self.home.folder().join("policy.json")
     }
 
     /// Sets up the profile in the folder `profile` for the home, as `hive setup claude` does.
@@ -319,6 +330,17 @@ fn a_launch_without_an_account_gets_the_default_profile_that_setup_did() {
             r#"{"allowManagedHooksOnly":true}"#,
             "keep Hive's hooks from running",
         ),
+        (
+            default.join("remote-settings.json"),
+            r#"{"strictPluginOnlyCustomization":["hooks"]}"#,
+            "`strictPluginOnlyCustomization` in the profile's remote-settings.json",
+        ),
+        (
+            here.policy(),
+            r#"{"disableAllHooks":true}"#,
+            "`disableAllHooks` in the policy in the registry of the user",
+        ),
+        (here.policy(), "{,}", "does not read as JSON"),
     ] {
         std::fs::write(&file, text).expect("a file of settings");
         let refused = words(asked());
@@ -330,6 +352,28 @@ fn a_launch_without_an_account_gets_the_default_profile_that_setup_did() {
         std::fs::remove_file(file).expect("the file goes");
     }
     assert_eq!(asked().expect("the default profile"), default);
+    // A folder in place of the file: nobody can say whether there is a policy.
+    std::fs::create_dir(here.policy()).expect("a folder");
+    let refused = words(asked());
+    assert!(refused.contains("the registry of the user"), "{refused}");
+    assert!(refused.contains("does not read, and it could"), "{refused}");
+}
+
+/// The seams of a launch read the policy from the key of the user that they are given.
+#[cfg(windows)]
+#[test]
+fn the_look_before_a_launch_reads_the_key_of_the_user() {
+    let here = Placed::new("first-policy");
+    let workspace = places(&here.first())["shop"].workspace;
+    here.set_up(&here.person().join(".claude"));
+    let key = crate::setup::registry::Throwaway::new("first-policy");
+    let seams = seams_with(here.first().files, None, Vec::new(), key.key().to_owned());
+    let profiles = seams.profile.expect("a seam of the profile");
+    let asked = || profiles.profile(&placed(node(0x11), workspace, None));
+    asked().expect("a key that is not there holds none");
+    key.write("Settings", r#"{"disableAllHooks":true}"#);
+    let refused = words(asked());
+    assert!(refused.contains("the registry of the user"), "{refused}");
 }
 
 /// An account of the person's list brings its profile on this node. One without a profile, one that is not

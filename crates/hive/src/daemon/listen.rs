@@ -563,7 +563,7 @@ use super::placing::desk::Desk;
 use super::placing::laid::{self, Call, Laid, SoFar};
 use super::placing::step::holds_from;
 use super::readings;
-use super::ruled::{AskedBefore, Pause, Since, stated_in};
+use super::ruled::{AskedBefore, Pause, Since, stated_in, waited_by_the_shim};
 use super::served::{Aside, Beside, Flight, Reading, Through, Write};
 use super::sources::{Deadline, created, pause, proof_bytes, token_bytes};
 use super::spool::aside::{Asides, Back};
@@ -2217,7 +2217,7 @@ impl Drain {
                 most: Duration::ZERO,
             };
             let holds = holds_from(hook.stamp.at, since.at);
-            holds.then(|| hub.reads_ahead(&hook.harness, call, since, Some(&framed)))?
+            holds.then(|| hub.reads_ahead(&hook.harness, call, (since, None), Some(&framed)))?
         })?;
         let read = |reading: laid::Reading| reading.read(&SoFar::default());
         let laid = ahead.reading.map_or(Laid::Late, read);
@@ -4501,7 +4501,8 @@ where
         let (call, harness) = (Call::of(body)?, harness.to_owned());
         let of = (harness.clone(), call.clone());
         let needs = move |hub: &Hub<S>| hub.reads_for(&of.0, &of.1, None);
-        let reads = move |hub: &mut Hub<S>| hub.reads_ahead(&harness, call, since, None);
+        let came = (since, waited_by_the_shim(&owned.headers()));
+        let reads = move |hub: &mut Hub<S>| hub.reads_ahead(&harness, call, came, None);
         on_the_hub_where(hub, needs, reads).await??
     } else if (owned.method.as_str(), owned.path.as_str()) == (method, path) {
         let (owned, body) = (Arc::clone(owned), Arc::clone(body));
@@ -15198,7 +15199,7 @@ mod tests {
                 };
                 let input = call("Agent", &format!("hangs-{n}"));
                 let input = Call::of(input.as_bytes()).expect("the call of a worker");
-                let ahead = hub.reads_ahead("claude-code", input, since, None);
+                let ahead = hub.reads_ahead("claude-code", input, (since, None), None);
                 let reading = ahead.expect("the router is asked").reading;
                 reading.expect("so many may be under way")
             })
