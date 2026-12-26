@@ -68,6 +68,12 @@ pub fn gives(inbox: &Inbox) -> Vec<Give> {
         .collect()
 }
 
+/// Whether the answer in force of an item goes into its session: its request waits still, and [`gives`] holds
+/// it. Whether the session has it already the log does not say.
+pub fn to_be_given(inbox: &Inbox, entry: &Entry) -> bool {
+    give(inbox, entry).is_some()
+}
+
 /// What goes into the session of one answered item, as the module says.
 fn give(inbox: &Inbox, entry: &Entry) -> Option<Give> {
     let NeedsYouKind::Permission { request } = &entry.raised.kind else {
