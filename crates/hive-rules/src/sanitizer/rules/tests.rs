@@ -762,6 +762,119 @@ fn a_long_result_that_was_not_searched_goes_on_as_a_short_one_of_its_shape() {
     }
 }
 
+/// An image whose data holds a value, is too long to be searched or was searched by nobody is still an image as it goes
+/// on, and one in which nothing was found goes on as it came.
+#[test]
+fn an_image_in_a_result_stays_an_image() {
+    let image = |data: &str| json!({"type": "image", "file": {"base64": data, "type": "image/png", "originalSize": 7}});
+    let shown = |result: &serde_json::Value| {
+        let is = &result["file"]["base64"];
+        is.as_str().expect("its data").to_owned()
+    };
+    let clean = "iVBORw0KGgo".repeat(9);
+    let point = {
+        let ask = gave(&image(&clean));
+        assert_eq!(answer(&ask, true), None);
+        let seen = Seen::nobody(&ask.subject);
+        let with = seen.masked().expect("another goes on").get();
+        shown(&serde_json::from_str(with).expect("JSON"))
+    };
+    let long = format!("{}{VALUE}", clean.repeat(SEARCHED_MOST / 90));
+    for data in [format!("{clean}{VALUE}{clean}"), long] {
+        let ask = gave(&image(&data));
+        let Some((_, Action::Rewrite { with })) = answer(&ask, true) else {
+            panic!("a rewrite")
+        };
+        let is: serde_json::Value = serde_json::from_str(with.get()).expect("JSON");
+        assert_eq!(is, image(&shown(&is)));
+        let begins = shown(&is).starts_with("iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB");
+        assert!(begins && shown(&is).len() < 200, "{is}");
+        assert_eq!(shown(&is), point);
+    }
+    // The forms of a tool that reads, of a provider and of a connector, of which nobody searched one.
+    let forms: [fn(&str) -> serde_json::Value; 3] = [
+        |data| json!({"type": "image", "file": {"base64": data, "type": "image/png"}}),
+        |data| json!([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}]),
+        |data| json!({"content": [{"type": "image", "data": data, "mimeType": "image/png"}]}),
+    ];
+    for form in forms {
+        let ask = gave(&form(&clean));
+        for seen in [Seen::nobody(&ask.subject), Seen::nothing(&ask.subject)] {
+            let with = seen.masked().expect("another goes on").get();
+            let is: serde_json::Value = serde_json::from_str(with).expect("JSON");
+            assert_eq!(is, form(&point));
+            assert!(seen.is_without_an_image());
+        }
+    }
+}
+
+/// The model is told of an image that gave way, since one of a single point says nothing of what it stands for: of one
+/// that holds a value, of one in which nothing was found and which is too long, and of one that nobody searched.
+#[test]
+fn a_result_without_its_image_says_so() {
+    let image = |data: &str| json!([{"type": "image", "data": data, "mimeType": "image/png"}]);
+    let clean = "iVBORw0KGgo".repeat(9);
+    let long = clean.repeat(SEARCHED_MOST / clean.len() + 1);
+    let told = |ask: &Ask, seen| {
+        let guards = Before::of(ask, seen);
+        let answer = list(&guards).answer(ask);
+        says_it_is_cut(&guards, ask, answer).context
+    };
+    let holds = format!("{clean}{VALUE}");
+    for (data, is_searched, is_told) in [
+        (&holds, true, true),
+        (&long, true, true),
+        (&clean, false, true),
+        (&clean, true, false),
+    ] {
+        let mut ask = gave(&image(data));
+        for can in [true, false] {
+            ask.can.add_context = can;
+            let seen = if is_searched {
+                searched(&ask)
+            } else {
+                Seen::nobody(&ask.subject)
+            };
+            let context = told(&ask, seen);
+            assert_eq!(context.len(), usize::from(is_told && can), "{}", data.len());
+            let is_said = |text: &String| text.contains("withheld an image or a document");
+            assert!(context.iter().all(is_said));
+        }
+    }
+    // One that is cut besides says both.
+    let both = json!({"rows": vec![7; SEARCHED_MOST], "of": image(&clean)});
+    let ask = gave(&both);
+    assert_eq!(told(&ask, Seen::nobody(&ask.subject)).len(), 2);
+    // Beside a prompt nothing is said.
+    let prompt = unsearched(&typed("Say hello.").subject, Unsearched::Nobody);
+    assert_eq!(prompt.expect("a hold").1, [""; 0]);
+}
+
+/// A long result with a value in its words has an image beside them: whether its data stays or gives way, it is that of
+/// an image.
+#[test]
+fn an_image_beside_a_value_in_a_long_result_stays_an_image() {
+    let block = |data: &str| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}});
+    for times in [1, SEARCHED_MOST / 11 + 9, SEARCHED_MOST / 4] {
+        let data = "iVBORw0KGgo".repeat(times);
+        let words = json!({"type": "text", "text": format!("a {VALUE} b")});
+        let Some((_, Action::Rewrite { with })) =
+            answer(&gave(&json!([words, block(&data)])), true)
+        else {
+            panic!("a rewrite")
+        };
+        assert!(!with.get().contains(VALUE), "{times}");
+        let is: serde_json::Value = serde_json::from_str(with.get()).expect("JSON");
+        let shown = is[1]["source"]["data"].as_str().expect("its data");
+        assert_eq!(is[1], block(shown), "{times}");
+        let is_an_image = |sign: u8| sign.is_ascii_alphanumeric() || b"+/=".contains(&sign);
+        assert!(
+            !shown.is_empty() && shown.bytes().all(is_an_image),
+            "{times}"
+        );
+    }
+}
+
 /// Each string of it was searched to its end, and the whole was not: a value can still stand across two of them.
 #[test]
 fn a_result_whose_strings_alone_were_searched_is_not_said_to_be_searched() {
@@ -1185,8 +1298,8 @@ fn who_answers_for_the_list_says_what_its_rules_say_of_an_unsearched_text() {
     let result = gave(&json!({"stdout": VALUE, "code": 1}));
     for (ask, rule) in [(typed("Say hello."), PROMPT), (result, RESULT)] {
         let answered = answer_by(&ask, nobody, true);
-        let said =
-            unsearched(&ask.subject, Unsearched::Nobody).map(|action| (rule.to_owned(), action));
+        let said = unsearched(&ask.subject, Unsearched::Nobody)
+            .map(|(action, _)| (rule.to_owned(), action));
         assert!(said.is_some() && said == answered, "{said:?}: {answered:?}");
         assert_eq!(searched_at(ask.point).as_deref(), Some(rule));
     }

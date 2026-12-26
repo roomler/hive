@@ -18,6 +18,7 @@ use std::sync::LazyLock;
 use hive_core::handle::SecretRef;
 use serde_json::value::RawValue;
 
+use super::super::images::mended;
 use super::super::input::{Within, input_within, shortened, unread};
 use super::super::mask::mask_in;
 use super::super::{Finder, Masked, Place, Rewritten, Why, mask};
@@ -98,8 +99,17 @@ pub struct Seen {
     stands: String,
     /// The result that goes on in the place of the one that came.
     masked: Option<Box<RawValue>>,
+    /// What it does not say itself.
+    unsaid: Unsaid,
+}
+
+/// What is to be said beside a result that was written over, since it does not say so itself.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub(super) struct Unsaid {
     /// Whether it was cut.
-    cut: bool,
+    pub(super) cut: bool,
+    /// Whether an image or a document in it gave way.
+    pub(super) image: bool,
 }
 
 /// Why a text was not searched to its end.
@@ -163,7 +173,7 @@ impl Seen {
             secrets: Vec::new(),
             stands: String::new(),
             masked: None,
-            cut: false,
+            unsaid: Unsaid::default(),
         }
     }
 
@@ -175,12 +185,12 @@ impl Seen {
 
     /// The same, where it is known `why` nobody did.
     pub(super) fn not_searched(subject: &Subject, why: Unsearched) -> Self {
-        let (masked, cut) = unread_in(subject, why).unzip();
+        let (masked, unsaid) = unread_in(subject, why).unzip();
         Self {
             of: Some(OfText::of(subject)),
             unsearched: Some(why),
             masked,
-            cut: cut.unwrap_or_default(),
+            unsaid: unsaid.unwrap_or_default(),
             ..Self::clean()
         }
     }
@@ -189,15 +199,17 @@ impl Seen {
     /// little time is left. In the place of a result that is longer than [`WRITTEN_MOST`] stand words alone, for which
     /// a harness may give the one that came. A shorter one is written over as in [`Seen::nobody`].
     pub fn nothing(subject: &Subject) -> Self {
-        let masked = match subject {
+        let (masked, unsaid) = match subject {
             Subject::ToolResult { output, .. } if output.get().len() > WRITTEN_MOST => {
-                Some(words_alone(&unsearched_for(Unsearched::Nobody)))
+                let words = words_alone(&unsearched_for(Unsearched::Nobody));
+                (Some(words), None)
             }
-            _ => unread_in(subject, Unsearched::Nobody).map(|(masked, _)| masked),
+            _ => unread_in(subject, Unsearched::Nobody).unzip(),
         };
         Self {
             unsearched: Some(Unsearched::Nobody),
             masked,
+            unsaid: unsaid.unwrap_or_default(),
             ..Self::clean()
         }
     }
@@ -210,7 +222,13 @@ impl Seen {
     /// Whether lists of the result that goes on end before their end, or objects of many members do. It says so
     /// nowhere itself, since a harness may take no other member.
     pub fn is_cut(&self) -> bool {
-        self.cut
+        self.unsaid.cut
+    }
+
+    /// Whether an image or a document of the result that goes on gave way. An image of one point that stands in its
+    /// place says so nowhere.
+    pub fn is_without_an_image(&self) -> bool {
+        self.unsaid.image
     }
 
     /// Whether all of it was searched, and nothing was found.
@@ -254,30 +272,31 @@ fn unsearched_for(why: Unsearched) -> String {
     format!("[withheld: it {}{again}]", why.words())
 }
 
-/// The result that `subject` carries with these words over all of it that could hold a value, and whether it was cut,
+/// The result that `subject` carries with these words over all of it that could hold a value, and what is said beside it,
 /// or `None` where nothing in it could.
-fn unread_in(subject: &Subject, why: Unsearched) -> Option<(Box<RawValue>, bool)> {
+fn unread_in(subject: &Subject, why: Unsearched) -> Option<(Box<RawValue>, Unsaid)> {
     let Subject::ToolResult { output, .. } = subject else {
         return None;
     };
     let came = output.get().as_bytes();
     let is = unread(came, &unsearched_for(why));
     (is != came).then(|| {
-        let (is, cut) = short(is);
-        (as_json(is), cut)
+        let (is, unsaid) = short(is);
+        (as_json(is), unsaid)
     })
 }
 
-/// The result `text`, which was written over the one that came, as it goes on. It is copied within the ask, once for
-/// the rules after this one and once for the answer, so that of a long one the first [`SEARCHED_MOST`] bytes stay.
-/// With it goes whether anything was left out.
-fn short(text: Vec<u8>) -> (Vec<u8>, bool) {
+/// The result `text`, which was written over the one that came, as it goes on. An image whose data was written over
+/// gives way to one that is an image. The result is copied within the ask, once for the rules after this one and once
+/// for the answer, so that of a long one the first [`SEARCHED_MOST`] bytes stay. With it goes what is said beside it.
+fn short(text: Vec<u8>) -> (Vec<u8>, Unsaid) {
+    let (text, image) = mended(text);
     if text.len() <= SEARCHED_MOST {
-        return (text, false);
+        return (text, Unsaid { cut: false, image });
     }
     let short = shortened(&text, SEARCHED_MOST);
-    let is_cut = short.len() < text.len();
-    (short, is_cut)
+    let cut = short.len() < text.len();
+    (short, Unsaid { cut, image })
 }
 
 /// `text`, which was written over a text of JSON and is one, or words in its place where it is none.
@@ -373,7 +392,7 @@ fn of_a_result(output: &RawValue, finder: &dyn Finder) -> Seen {
     // A harness gives the result that came where the one in its place has other names.
     if !input.names_stand() {
         let words = format!("[withheld: it {}]", Unsearched::Long.words());
-        let (text, cut) = short(unread(output.get().as_bytes(), &words));
+        let (text, unsaid) = short(unread(output.get().as_bytes(), &words));
         let mut secrets = input.found().to_vec();
         // A name that stays there can be a value.
         let masked = match mask_in(&text, finder, LAYERS_MOST) {
@@ -398,7 +417,7 @@ fn of_a_result(output: &RawValue, finder: &dyn Finder) -> Seen {
             stands: names(&secrets, finder),
             secrets,
             masked: Some(masked),
-            cut,
+            unsaid,
             ..Seen::clean()
         };
     }
@@ -406,14 +425,14 @@ fn of_a_result(output: &RawValue, finder: &dyn Finder) -> Seen {
     // Where one string has too many layers beside the others, the text was not searched across two of them.
     let across = (!input.searched()).then_some(Why::Layers);
     let unsearched = input.unread().or(across).map(Unsearched::from);
-    let (text, cut) = short(input.into_text());
+    let (text, unsaid) = short(input.into_text());
     Seen {
         of: None,
         unsearched,
         stands: names(&secrets, finder),
         secrets,
         masked: Some(as_json(text)),
-        cut,
+        unsaid,
     }
 }
 
