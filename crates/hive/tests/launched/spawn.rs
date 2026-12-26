@@ -21,20 +21,28 @@ use std::time::Duration;
 
 use hive::daemon::diagnostics::Diagnostics;
 use hive::daemon::launched::keeper::{Ask, REACH, Reach, STREAM, TREE, Tell, write_tell};
-use hive::daemon::launched::spawn::{AGAIN_PACE, Given, KeeperSpawn};
+use hive::daemon::launched::spawn::{AGAIN_PACE, Given, KeeperSpawn, seek};
 use hive::daemon::sources::SystemClock;
+use hive::sanitizer::allowed::AllowKey;
+use hive::sanitizer::{Closed, Guarded, HomeSanitizer, Mark, VaultOf};
 use hive_api::contract::proof::{Nonce, ProofKey};
 use hive_claude::launch::env::{EnvPlan, EnvValue};
 use hive_claude::launch::spawn::{Lines, Plan, Spawn};
 use hive_core::clock::SimulatedClock;
 use hive_core::id::ExternalId;
 use hive_core::time::Timestamp;
+use hive_registry::kinds::sanitizer::InForce;
 use hive_testkit::fake::args::{DIALECT, HOME, VARIABLES};
 use hive_testkit::fake::orphan::{Orphans, kill, runs};
+use hive_testkit::fake::script::{Awaited, Step};
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::Deadline;
+use hive_vault::matcher::Matcher;
 
-use super::keeper::{HELPER, HELPER_MOST, ONE_THREAD, ROLE, end_the_line_of_the_harness, waiting};
+use super::keeper::{
+    HANDLE, HELPER, HELPER_MOST, ONE_THREAD, PLANTED, ROLE, Vault, end_the_line_of_the_harness,
+    waiting,
+};
 use super::tree::{SESSION, WAIT, gone, gone_within, installed, the_orphan};
 
 /// The lines that a spawn gives, each with its byte, as the test hears them. The channel closes
@@ -387,6 +395,260 @@ fn a_session_outlives_its_spawn_and_a_spawn_made_again_loses_no_line_of_it() {
         ids.iter().all(|&id| gone_within(id)),
         "an orphan of the session runs on after it ended"
     );
+}
+
+/// How often the harness of [`repeating`] repeats what it is told.
+const TURNS: usize = 100;
+
+/// The plan of a session whose harness repeats each follow-up, installed in `home`.
+fn repeating(home: &Home) -> Plan {
+    let mut steps = vec![Step::Start { resumed_from: None }];
+    steps.extend((0..TURNS).map(|_| Step::Await(Awaited::FollowUp)));
+    plan(&installed(home, steps), home)
+}
+
+/// Tells the session [`PLANTED`], and gives the line in which the harness repeats it, as it is stored.
+fn repeated(process: &str, heard: &Hears) -> String {
+    spawn()
+        .send(process, &follow_up(&format!("Pick {PLANTED}.")))
+        .expect("the follow-up is sent");
+    loop {
+        let (_, line) = heard.recv_timeout(WAIT).expect("the harness repeats it");
+        let line = String::from_utf8(line).expect("a text");
+        if line.contains("Pick ") {
+            return line;
+        }
+    }
+}
+
+/// Whether the keeper masks [`PLANTED`] before the harness said it half as often as it can. It is told on a
+/// thread of its own what to search by, so the value may stand in the first lines.
+fn masks_soon(process: &str, heard: &Hears) -> bool {
+    let (_open, pause) = mpsc::channel::<()>();
+    (0..TURNS / 2).any(|_| {
+        let _ = pause.recv_timeout(Duration::from_millis(20));
+        let line = repeated(process, heard);
+        line.contains(HANDLE) && !line.contains(PLANTED)
+    })
+}
+
+/// The keeper of a session that is taken up again takes what the vault holds then: a value that came into it
+/// while no daemon ran is masked in what the session writes from there on.
+#[test]
+fn a_session_that_is_taken_up_again_is_searched_by_what_the_vault_holds_now() {
+    let home = Home::new("launched-spawn-seeks").expect("a folder");
+    let plan = repeating(&home);
+    let (lines, first) = heard();
+    let process = spawn().start(&plan, lines).expect("the session starts");
+    assert!(
+        repeated(&process, &first).contains(PLANTED),
+        "no vault guards it yet"
+    );
+    let guarding = HomeSanitizer::over(Box::new(Vault), Arc::new(SystemClock));
+    let (lines, again) = heard();
+    let from = std::fs::metadata(plan.folder.join(STREAM)).expect("the stream");
+    let takes_up = spawn().with_sanitizer(guarding);
+    takes_up
+        .attach(&process, from.len(), lines)
+        .expect("the session is taken up again");
+    takes_up.seeks_again(&plan.folder);
+    assert!(
+        masks_soon(&process, &again),
+        "the keeper goes on by what it was given at its start: look at seeks_again in crates/hive/src/daemon/launched/spawn.rs"
+    );
+    assert!(repeated(&process, &again).contains(HANDLE));
+    spawn().end(&process).expect("the session ends");
+}
+
+/// A vault that guards nothing until its file is there, and then what [`Vault`] does.
+struct Filled(PathBuf);
+
+impl Guarded for Filled {
+    /// The files of a home without a vault are another mark than none.
+    fn mark(&self) -> Mark {
+        if self.0.exists() {
+            VaultOf("no-home".into()).mark()
+        } else {
+            Mark::default()
+        }
+    }
+
+    fn matcher(&self) -> Result<Matcher, Closed> {
+        if self.0.exists() {
+            Vault.matcher()
+        } else {
+            Ok(Matcher::empty())
+        }
+    }
+
+    fn keeps_a_short_one(&self) -> Result<bool, Closed> {
+        Ok(false)
+    }
+
+    fn allow_key(&self) -> std::io::Result<Option<AllowKey>> {
+        Ok(None)
+    }
+}
+
+/// A value that comes into the vault while a session starts finds no keeper yet that could be told of it: the
+/// start looks once more, and tells its own.
+#[test]
+fn a_value_that_comes_while_a_session_starts_is_masked_in_it() {
+    let home = Home::new("launched-spawn-meanwhile").expect("a folder");
+    let plan = repeating(&home);
+    // The keeper makes this file, so it is there once what it searches by was put together.
+    let filled = Filled(plan.folder.join(STREAM));
+    let sanitizer = HomeSanitizer::over(Box::new(filled), Arc::new(SystemClock));
+    let (lines, heard) = heard();
+    let process = spawn()
+        .with_sanitizer(sanitizer)
+        .start(&plan, lines)
+        .expect("the session starts");
+    assert!(
+        masks_soon(&process, &heard),
+        "look at start in crates/hive/src/daemon/launched/spawn.rs"
+    );
+    spawn().end(&process).expect("the session ends");
+}
+
+/// What is handed to a keeper while the vault changes is not the last: another may have handed over the newer
+/// before it, so the newer is handed over once more behind it.
+#[test]
+fn a_keeper_is_left_with_what_the_vault_holds_last() {
+    let home = Home::new("launched-spawn-last").expect("a folder");
+    let folder = home.folder().join("sessions").join("one");
+    std::fs::create_dir_all(&folder).expect("the folder of the session");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let key = ProofKey::from_bytes([0x5a; 32]);
+    let reach = Reach {
+        port: listener
+            .local_addr()
+            .expect("the address of the port")
+            .port(),
+        token: "b3".repeat(32),
+        proof: key.clone(),
+        keeper: 41,
+        since: Timestamp::MIN,
+    };
+    let text = serde_json::to_vec(&reach).expect("the reach as JSON");
+    std::fs::write(folder.join(REACH), text).expect("the reach is written");
+    let file = home.folder().join("filled");
+    let sanitizer = HomeSanitizer::over(Box::new(Filled(file.clone())), Arc::new(SystemClock));
+    let before = sanitizer.sought().expect("no vault is one that is read");
+    let (asked, asks) = mpsc::channel();
+    std::thread::spawn(move || {
+        for (stream, _) in std::iter::from_fn(|| listener.accept().ok()) {
+            let _ = stream.set_read_timeout(Some(WAIT));
+            let Some(Ask::Seek { sought }) = ask_heard(&stream, &key) else {
+                return;
+            };
+            // The vault changes after the first was handed over.
+            let _ = std::fs::write(&file, "");
+            let _ = asked.send(sought);
+            let _ = write_tell(&mut &stream, &Tell::Seeks { gave_way: false }, &[]);
+        }
+    });
+    seek(&folder, &sanitizer).expect("the keeper takes it");
+    let handed: Vec<_> = asks.try_iter().collect();
+    let after = sanitizer.sought().expect("the vault is read");
+    assert!(before != after && handed == [before, after]);
+}
+
+/// While the file `sanitizer.toml` does not read, a value that comes into the vault goes to the keeper all the
+/// same, and whoever hands it over learns that the rest is still to come.
+#[test]
+fn a_new_value_is_masked_while_the_file_of_the_home_does_not_read() {
+    let home = Home::new("launched-spawn-unread").expect("a folder");
+    let plan = repeating(&home);
+    let file = home.folder().join("filled");
+    let sanitizer = HomeSanitizer::over(Box::new(Filled(file.clone())), Arc::new(SystemClock));
+    let (lines, heard) = heard();
+    let process = spawn()
+        .with_sanitizer(sanitizer.clone())
+        .start(&plan, lines)
+        .expect("the session starts");
+    assert!(repeated(&process, &heard).contains(PLANTED));
+    sanitizer.adds(InForce {
+        unread: Some(3),
+        ..InForce::default()
+    });
+    std::fs::write(&file, "").expect("the vault is filled");
+    let why = seek(&plan.folder, &sanitizer).expect_err("the file does not read");
+    let why = why.to_string();
+    assert!(
+        why.contains("the values of the vault alone") && why.contains("line 3"),
+        "{why}"
+    );
+    let line = repeated(&process, &heard);
+    assert!(
+        line.contains(HANDLE) && !line.contains(PLANTED),
+        "the value stands in the clear: look at seek in crates/hive/src/daemon/launched/spawn.rs"
+    );
+    sanitizer.adds(InForce::default());
+    let taken = seek(&plan.folder, &sanitizer);
+    assert!(matches!(taken, Ok(false)), "{taken:?}");
+    spawn().end(&process).expect("the session ends");
+}
+
+/// While the vault cannot be read no session starts, since nobody could take its values out of what the
+/// session writes: no keeper runs and no folder of the session is made.
+#[test]
+fn no_session_starts_while_the_vault_cannot_be_read() {
+    struct Shut;
+
+    impl Guarded for Shut {
+        fn mark(&self) -> Mark {
+            Mark::default()
+        }
+
+        fn matcher(&self) -> Result<Matcher, Closed> {
+            Err(Closed("the store of the system does not answer".to_owned()))
+        }
+
+        fn keeps_a_short_one(&self) -> Result<bool, Closed> {
+            Ok(false)
+        }
+
+        fn allow_key(&self) -> std::io::Result<Option<AllowKey>> {
+            Ok(None)
+        }
+    }
+
+    let home = Home::new("launched-spawn-shut").expect("a folder");
+    let plan = plan(home.folder(), &home);
+    let (lines, _heard) = heard();
+    let shut = HomeSanitizer::over(Box::new(Shut), Arc::new(SystemClock));
+    let refused = spawn()
+        .with_sanitizer(shut)
+        .start(&plan, lines)
+        .expect_err("it starts");
+    assert!(
+        refused.to_string().contains("the vault cannot be read")
+            && refused.to_string().contains("does not answer"),
+        "{refused}"
+    );
+    assert!(!plan.folder.exists(), "something of the session was begun");
+}
+
+/// A spawn that is given no sanitizer takes the vault of the home in which the session stands, here one of
+/// which a part is left, and starts none that stands in no home.
+#[test]
+fn a_spawn_without_a_sanitizer_searches_by_the_vault_of_the_home() {
+    let home = Home::new("launched-spawn-of-home").expect("a folder");
+    let mut plan = plan(home.folder(), &home);
+    let refused = |plan: &Plan| {
+        let started = spawn().start(plan, heard().0);
+        assert!(!plan.folder.exists(), "something of the session was begun");
+        started.expect_err("it starts").to_string()
+    };
+    let vault = hive::vault::folder(home.folder());
+    std::fs::create_dir_all(&vault).expect("the folder of the vault");
+    std::fs::write(vault.join("known.json"), "").expect("a file of the vault");
+    let why = refused(&plan);
+    assert!(why.contains("the vault cannot be read"), "{why}");
+    plan.folder = home.folder().join("elsewhere").join("one");
+    let why = refused(&plan);
+    assert!(why.contains("stands in no home"), "{why}");
 }
 
 #[test]
@@ -1165,6 +1427,32 @@ fn a_take_up_again_takes_a_refused_port_for_a_keeper_gone_on_windows_only_where_
             assert_eq!(next(&heard, 1), vec![(0, b"{\"count\":1}".to_vec())]);
         }
     }
+}
+
+/// Nobody takes the newer values for a session whose keeper is gone. That is done where its tree ended, since
+/// nothing more is written, and an error where a process of it may run.
+#[test]
+fn the_values_for_a_session_whose_keeper_is_gone_are_refused_while_its_tree_may_run() {
+    let home = Home::new("launched-spawn-no-keeper").expect("a folder");
+    let folder = home.folder().join("sessions").join("one");
+    std::fs::create_dir_all(&folder).expect("the session's folder");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let reach = Reach {
+        port: listener.local_addr().expect("the port's address").port(),
+        token: "d4".repeat(32),
+        proof: ProofKey::from_bytes([0x3c; 32]),
+        keeper: NO_PROCESS,
+        since: Timestamp::MIN,
+    };
+    drop(listener);
+    let reach = serde_json::to_vec(&reach).expect("the reach as JSON");
+    std::fs::write(folder.join(REACH), reach).expect("the reach is written");
+    let guarding = HomeSanitizer::over(Box::new(Vault), Arc::new(SystemClock));
+    let taken = seek(&folder, &guarding);
+    assert!(matches!(taken, Ok(false)), "{taken:?}");
+    std::fs::write(folder.join(TREE), b"{}").expect("the record of a tree");
+    let why = seek(&folder, &guarding).expect_err("a process of the tree may run");
+    assert!(why.to_string().contains("may still run"), "{why}");
 }
 
 #[test]
