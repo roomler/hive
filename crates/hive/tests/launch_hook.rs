@@ -31,7 +31,7 @@ use hive_api::contract::door::ApiFile;
 use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
 use hive_claude::hooks::point::HookPoint;
 use hive_claude::launch::rules::{self, Hook};
-use hive_claude::setup::{LAUNCHED_SESSION, LAUNCHED_VERSION};
+use hive_claude::setup::{KEEPS_AT, LAUNCHED_SESSION, LAUNCHED_VERSION};
 use hive_claude::versions::TESTED;
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::Deadline;
@@ -86,14 +86,21 @@ impl Place {
 
     /// What the hook of a launch prints of `input` at `point`, started as the file of the launch says.
     fn says(&self, point: HookPoint, input: &[u8], case: &str) -> Option<Value> {
+        self.says_at(point.name(), input, case)
+    }
+
+    /// The same at the point of this name, which may be one that the adapter does not read.
+    fn says_at(&self, point: &str, input: &[u8], case: &str) -> Option<Value> {
         let hook = Hook {
             binary: HIVE.into(),
             home: self.home.clone(),
         };
         let settings = rules::settings(&hook).expect("the settings of a launch");
         let settings: Value = serde_json::from_str(&settings).expect("they read");
-        let handler = &settings["hooks"][point.name()][0]["hooks"][0];
-        assert_eq!(handler["onFailure"], "block", "{}", point.name());
+        let group = &settings["hooks"][point][0];
+        assert_eq!(group.get("matcher"), None, "{point}: some come by no hook");
+        let handler = &group["hooks"][0];
+        assert_eq!(handler["onFailure"], "block", "{point}");
         let program = handler["command"].as_str().expect("a program");
         let words = handler["args"].as_array().expect("its words");
         let (_, release) = TESTED.last().expect("a release that was tested");
@@ -115,16 +122,27 @@ impl Place {
         assert_eq!(
             ended.status.code(),
             Some(0),
-            "{case}, {}: another code stops the session: {errors}",
-            point.name()
+            "{case}, {point}: another code stops the session: {errors}"
         );
         if ended.stdout.is_empty() {
             return None;
         }
         let said: Value = serde_json::from_slice(&ended.stdout)
-            .unwrap_or_else(|why| panic!("{case}, {}: {why}", point.name()));
-        assert!(said.is_object(), "{case}, {}: {said}", point.name());
+            .unwrap_or_else(|why| panic!("{case}, {point}: {why}"));
+        assert!(said.is_object(), "{case}, {point}: {said}");
         Some(said)
+    }
+
+    /// Holds that the hook leaves out what changed in the settings of the session, whatever becomes of its input.
+    fn keeps_the_settings(&self, case: &str) {
+        for input in [
+            &br#"{"hook_event_name":"ConfigChange","source":"skills"}"#[..],
+            b"not json",
+        ] {
+            let said = self.says_at(KEEPS_AT, input, case);
+            let said = said.unwrap_or_else(|| panic!("{case}: the change came in"));
+            assert_eq!(said["decision"], "block", "{case}: {said}");
+        }
     }
 
     /// Holds that the hook itself refuses the call, in its own words, and says what it does of the prompt.
@@ -349,11 +367,13 @@ fn the_hook_of_a_launch_ends_with_0_on_each_of_its_ordinary_ways() {
     let held = place.refuses_the_call("a daemon that refuses");
     assert_eq!(held.expect("a prompt that is held")["decision"], "block");
     place.takes_what_does_not_read("a daemon that refuses");
+    place.keeps_the_settings("a daemon that refuses");
     daemon.stop();
 
     let went_on = place.refuses_the_call("no daemon");
     assert_eq!(went_on, None, "a prompt goes on once the spool keeps it");
     place.takes_what_does_not_read("no daemon");
+    place.keeps_the_settings("no daemon");
     let long = "a".repeat(HOOK_MOST + 1);
     for (point, input) in [
         (HookPoint::PreToolUse, call(&long)),

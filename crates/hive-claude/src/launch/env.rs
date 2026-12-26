@@ -45,6 +45,11 @@
 //! ([`sets_git`]) go along together, or are left out together where one of them holds a secret, since git
 //! refuses every command where one of them is missing.
 //!
+//! Two variables start the harness without the hooks of the launch, as its flags `--safe-mode` and `--bare` do,
+//! so a launch removes them with the others of [`OVERRIDES`]. One it sets, so that the harness loads no mod
+//! again as its code changes ([`WATCHES`]): a mod can answer a call before a hook is asked, and no hook is
+//! asked about the change of one. A settings file that gives it another value refuses the launch.
+//!
 //! It states two things to the hooks of the session: the tested version of the harness
 //! ([`LAUNCHED_VERSION`]), and the session that Hive launched, with its folder and the points at
 //! which the launch gave it a hook ([`LAUNCHED_SESSION`]). A settings file that sets either refuses
@@ -92,8 +97,8 @@ pub const ANTHROPIC_CONFIG: &str = "ANTHROPIC_CONFIG_DIR";
 pub const ANTHROPIC_FOLDER: &str = "anthropic";
 
 /// Variables that would override the model or the effort that a launch sets in one place, for the
-/// session or for every worker in it, each with what it would override. A launch removes each
-/// from the environment of its process.
+/// session or for every worker in it, or that would start the harness without the hooks of the launch,
+/// each with what it would do. A launch removes each from the environment of its process.
 pub const OVERRIDES: &[(&str, &str)] = &[
     (
         "CLAUDE_CODE_EFFORT_LEVEL",
@@ -160,7 +165,22 @@ pub const OVERRIDES: &[(&str, &str)] = &[
         "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
         "turns the reasoning that the effort sets into a fixed budget",
     ),
+    (
+        "CLAUDE_CODE_SAFE_MODE",
+        "starts the harness in its safe mode, in which no hook runs but a managed one",
+    ),
+    (
+        "CLAUDE_CODE_SIMPLE",
+        "starts the harness in its bare mode, which skips the hooks",
+    ),
 ];
+
+/// The variable that says whether the harness loads a mod again as its code changes: a plugin with code of its
+/// own that runs in the harness. No hook is asked about such a change, so a launch sets it to [`UNWATCHED`].
+pub const WATCHES: &str = "CLAUDE_CODE_PLUGIN_DIR_WATCH";
+
+/// The value of [`WATCHES`] by which no mod is loaded again while the session runs.
+pub const UNWATCHED: &str = "0";
 
 /// Variables that would put the session on another account than the placement's, each with what
 /// it names. A launch removes each, and then sets the one that its login needs.
@@ -281,15 +301,15 @@ pub const LOGINS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The name of the variable of [`OVERRIDES`] or [`LOGINS`], or of one that the launch states to the
-/// hooks ([`LAUNCHED_VERSION`], [`LAUNCHED_SESSION`]), that this name is, in any case, as the
-/// environment of Windows reads a name in any case. `None` for every other name.
+/// The name of the variable of [`OVERRIDES`] or [`LOGINS`], of one that the launch states to the
+/// hooks ([`LAUNCHED_VERSION`], [`LAUNCHED_SESSION`]), or of [`WATCHES`], that this name is, in any case, as
+/// the environment of Windows reads a name in any case. `None` for every other name.
 pub fn overriding(name: &str) -> Option<&'static str> {
     OVERRIDES
         .iter()
         .chain(LOGINS)
         .map(|(known, _)| *known)
-        .chain([LAUNCHED_VERSION, LAUNCHED_SESSION])
+        .chain([LAUNCHED_VERSION, LAUNCHED_SESSION, WATCHES])
         .find(|known| known.eq_ignore_ascii_case(name))
 }
 
@@ -611,14 +631,18 @@ impl EnvPlan {
 /// The environment of a launch on the profile of the folder `profile`, or on the default one of the user
 /// where that is `None` ([`is_default`]), with this login: every override and every login removed, the
 /// profile named where it is not the default one, the folder of Anthropic profiles named as `anthropic`, the
-/// session's own ([`anthropic_folder`]), and the key set where the login is an API account's.
+/// session's own ([`anthropic_folder`]), no mod loaded again while the session runs ([`WATCHES`]), and the key
+/// set where the login is an API account's.
 pub fn plan(profile: Option<&Path>, anthropic: &Path, login: &Login) -> EnvPlan {
     let mut remove: Vec<&'static str> = OVERRIDES
         .iter()
         .chain(LOGINS)
         .map(|(name, _)| *name)
         .collect();
-    let mut set = vec![(ANTHROPIC_CONFIG, EnvValue::Path(anthropic.to_path_buf()))];
+    let mut set = vec![
+        (ANTHROPIC_CONFIG, EnvValue::Path(anthropic.to_path_buf())),
+        (WATCHES, EnvValue::Text(UNWATCHED.to_owned())),
+    ];
     match profile {
         Some(folder) => set.insert(0, (CONFIG_DIR, EnvValue::Path(folder.to_path_buf()))),
         None => remove.push(CONFIG_DIR),
@@ -992,10 +1016,11 @@ mod tests {
                 .get_envs()
                 .filter(|(_, value)| value.is_some())
                 .count(),
-            2,
-            "the profile and the folder of Anthropic profiles are the variables set on the \
-             person's own login"
+            3,
+            "the profile, the folder of Anthropic profiles and the word on the mods are the \
+             variables set on the person's own login"
         );
+        assert_eq!(of(&command, WATCHES), Some(Some(OsStr::new("0"))));
     }
 
     /// The default profile is named by no variable, and one that the daemon has does not reach the
@@ -1013,7 +1038,7 @@ mod tests {
             "{removed:?}"
         );
         let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, [ANTHROPIC_CONFIG]);
+        assert_eq!(names, [ANTHROPIC_CONFIG, WATCHES]);
     }
 
     #[test]
@@ -1330,6 +1355,7 @@ mod tests {
             Some("CLAUDE_CODE_EFFORT_LEVEL")
         );
         assert_eq!(overriding(API_KEY), Some(API_KEY));
+        assert_eq!(overriding("claude_code_plugin_dir_watch"), Some(WATCHES));
         for name in [
             CONFIG_DIR,
             "PATH",
