@@ -79,7 +79,7 @@ pub const FOLDER: &str = ".hive";
 pub const PROJECTS: &str = "projects";
 /// The longest file that is read, in bytes.
 pub const MOST_BYTES: u64 = 262_144;
-/// The most files that are taken from one root.
+/// The most files that are taken from one root, those of a name of their own first ([`walk_first`]).
 pub const MOST_FILES: usize = 4_096;
 /// The deepest a root is walked, in folders.
 pub const MOST_DEPTH: usize = 16;
@@ -833,8 +833,21 @@ pub(crate) fn walk(
     enter: &dyn Fn(&FilePath) -> bool,
     within: Option<&Checkout>,
 ) -> Walk {
+    walk_first(files, folder, &|_| false, enter, within)
+}
+
+/// Walks a folder as [`walk`] does, and takes in each folder the entries of which `first` says so before
+/// the others: at the top, no number of other files hides one of them past [`MOST_FILES`].
+pub(crate) fn walk_first(
+    files: &dyn Files,
+    folder: &Path,
+    first: &dyn Fn(&FilePath) -> bool,
+    enter: &dyn Fn(&FilePath) -> bool,
+    within: Option<&Checkout>,
+) -> Walk {
     let mut walker = Walker {
         files,
+        first,
         enter,
         within,
         entered: BTreeSet::new(),
@@ -872,6 +885,7 @@ pub(crate) fn walk(
 /// A walk under way.
 struct Walker<'a> {
     files: &'a dyn Files,
+    first: &'a dyn Fn(&FilePath) -> bool,
     enter: &'a dyn Fn(&FilePath) -> bool,
     within: Option<&'a Checkout>,
     /// The folders entered: by their canonical path, or within a checkout by their place.
@@ -898,16 +912,23 @@ impl Walker<'_> {
             self.walk.stops.push(Stop::Unreadable(below.cloned()));
             return;
         };
-        for item in items {
+        let path_of = |item: &Item| {
             let text = match below {
                 Some(above) => format!("{}/{}", above.as_str(), item.name),
                 None => item.name.clone(),
             };
-            let path = if item.lossy {
-                None
-            } else {
-                FilePath::new(&text)
-            };
+            (!item.lossy).then(|| FilePath::new(&text)).flatten()
+        };
+        let mut items: Vec<(Option<FilePath>, Item)> = items
+            .into_iter()
+            .map(|item| (path_of(&item), item))
+            .collect();
+        // Which files a bound leaves out does not hang on the order in which the system lists a folder.
+        items.sort_by_cached_key(|(path, item)| {
+            let is_first = path.as_ref().is_some_and(|path| (self.first)(path));
+            (!is_first, item.name.clone())
+        });
+        for (path, item) in items {
             let Some(path) = path else {
                 self.walk.unheld.push(Unheld {
                     folder: below.cloned(),

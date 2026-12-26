@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use hive_core::plan::DefinitionVersion;
 
-use super::load::{self, Said};
+use super::load::{self, Listed, Said};
+use super::spent::Spent;
 use super::{FileChange, FileState, Origin, Snapshot};
 use crate::file::{FilePath, Files, Lies, Root, Stamp};
-use crate::kind::Kinds;
+use crate::kind::{Erased, Kinds};
 use crate::problem::Code;
 use crate::version::digest_of;
 
@@ -85,44 +86,75 @@ pub(super) fn refresh(
             let old = earlier(path);
             read_files.extend(old.filter(|old| old.loaded.is_some()).cloned());
         }
+        let mut spent = Spent::of(root);
         for listed in listing.files {
             let Some(kind) = kinds.built().get(listed.kind) else {
                 continue;
             };
-            let origin = origin.clone();
+            let kind = kind.as_ref();
             let old = earlier(&listed.path);
-            // A read that failed is tried again at the next scan, whatever the stamp says: the
-            // failure may have passed, as a file that an editor or a scanner held a moment.
-            if let Some(old) = old
-                && !every
-                && listed.stamp.is_some()
-                && old.stamp == listed.stamp
-                && old.settled.load(Ordering::Relaxed)
-                && !old
-                    .problems
-                    .iter()
-                    .any(|problem| problem.code == Code::Unreadable)
-            {
-                read_files.push(Arc::clone(old));
-                continue;
-            }
-            let bytes = load::read_listed(files, root, &listed);
-            if let Some(old) = old
-                && holds_what_it_held(old, &bytes)
-            {
-                read_files.push(restamped(old, listed.stamp));
-                continue;
-            }
-            let fresh = load::read(kind.as_ref(), origin, listed.path, listed.stamp, bytes);
-            read_files.push(kept(old, fresh));
+            let state = if let Some(why) = spent.over() {
+                let (path, stamp) = (listed.path, listed.stamp);
+                let fresh = load::left_out(kind, origin.clone(), path, stamp, why);
+                left_out_again(old, fresh)
+            } else {
+                again(kind, root, listed, old, files, every)
+            };
+            spent.take(state.weight);
+            read_files.push(state);
         }
     }
     let checkouts = roots
         .iter()
         .filter_map(|root| lies(root, before, files, every))
         .collect();
-    let snapshot = load::assemble(kinds, roots, checkouts, read_files, said);
+    let snapshot = load::assemble(kinds, roots, checkouts, read_files, said, Some(before));
     (snapshot, places)
+}
+
+/// A file at a scan: as it was where it is passed over or holds the bytes that it held, and read again
+/// otherwise.
+fn again(
+    kind: &dyn Erased,
+    root: &Root,
+    listed: Listed,
+    old: Option<&Arc<FileState>>,
+    files: &dyn Files,
+    every: bool,
+) -> Arc<FileState> {
+    // A read that failed is tried again at the next scan, whatever the stamp says: the
+    // failure may have passed, as a file that an editor or a scanner held a moment.
+    if let Some(old) = old
+        && !every
+        && listed.stamp.is_some()
+        && old.stamp == listed.stamp
+        && old.settled.load(Ordering::Relaxed)
+        && !old
+            .problems
+            .iter()
+            .any(|problem| problem.code == Code::Unreadable)
+    {
+        return Arc::clone(old);
+    }
+    let bytes = load::read_listed(files, root, &listed);
+    if let Some(old) = old
+        && holds_what_it_held(old, &bytes)
+    {
+        return restamped(old, listed.stamp);
+    }
+    let origin = Origin::Root(root.clone());
+    let fresh = load::read(kind, origin, listed.path, listed.stamp, bytes);
+    kept(old, fresh)
+}
+
+/// A file that a scan left out (`super::spent`): as it was where the scan before left it out for the same
+/// reason, and otherwise with the definition that it gave last, where it gave one. It holds no bytes that a
+/// later scan takes it by, so it is read once there is room for it.
+fn left_out_again(old: Option<&Arc<FileState>>, fresh: FileState) -> Arc<FileState> {
+    match old {
+        Some(old) if old.stamp == fresh.stamp && old.problems == fresh.problems => Arc::clone(old),
+        old => kept(old, fresh),
+    }
 }
 
 /// Whether a file holds the bytes that it held when it was read last.
@@ -140,6 +172,7 @@ fn restamped(old: &Arc<FileState>, stamp: Option<Stamp>) -> Arc<FileState> {
     }
     Arc::new(FileState {
         kind: old.kind,
+        rank: old.rank.clone(),
         origin: old.origin.clone(),
         path: old.path.clone(),
         shown: old.shown.clone(),
@@ -150,6 +183,7 @@ fn restamped(old: &Arc<FileState>, stamp: Option<Stamp>) -> Arc<FileState> {
         loaded: old.loaded.clone(),
         places: old.places.clone(),
         problems: old.problems.clone(),
+        weight: old.weight,
     })
 }
 
@@ -202,7 +236,8 @@ pub(super) fn with_roots(
         read_files.extend(alone.files);
         said.extend(alone.said);
     }
-    load::assemble(kinds, load::in_order(roots), checkouts, read_files, said)
+    let roots = load::in_order(roots);
+    load::assemble(kinds, roots, checkouts, read_files, said, Some(before))
 }
 
 /// A file that was read again and holds other bytes, against what the snapshot before held of it. Where

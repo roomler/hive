@@ -114,6 +114,9 @@ pub struct Unread {
     pub code: Code,
     /// What it expected there, in the words of the reader.
     pub message: String,
+    /// How many entries the reader met before it stopped (`crate::place`). A text of TOML whose grammar
+    /// breaks tells none, and counts as many as its length can hold.
+    pub entries: usize,
 }
 
 /// Reads a text in a format into the fields of a kind, with the places of its values.
@@ -161,11 +164,12 @@ pub fn yaml_options() -> serde_saphyr::Options {
 
 /// The problem of a text that holds more than a definition may, in the words of `crate::place`: it is about
 /// the file as a whole.
-fn too_large(message: String) -> Unread {
+fn too_large((entries, message): (usize, String)) -> Unread {
     Unread {
         at: Place::START,
         code: Code::TooLarge,
         message,
+        entries,
     }
 }
 

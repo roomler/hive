@@ -39,7 +39,7 @@ const POLICY_HINT: &str = ", set DuplicateKeyPolicy in Options if acceptable";
 pub(super) fn read<T: DeserializeOwned>(text: &str, before: u32) -> Result<Read<T>, Unread> {
     let places = places(text, before)?;
     let fields = serde_saphyr::from_str_with_options::<T>(text, super::yaml_options())
-        .map_err(|error| unread(&error, before))?;
+        .map_err(|error| unread(&error, before, places.len()))?;
     Ok(Read {
         fields,
         places,
@@ -47,8 +47,8 @@ pub(super) fn read<T: DeserializeOwned>(text: &str, before: u32) -> Result<Read<
     })
 }
 
-/// The problem of an error of the typing.
-fn unread(error: &Error, before: u32) -> Unread {
+/// The problem of an error of the typing of a text of so many entries.
+fn unread(error: &Error, before: u32, entries: usize) -> Unread {
     let at = error.location().map_or(
         Place {
             line: before.saturating_add(1),
@@ -79,6 +79,7 @@ fn unread(error: &Error, before: u32) -> Unread {
                 "the aliases of the file repeat more than they may, so nothing of it is read: {MOST_ENTRIES} events of the reader, which are each key and value and the start and the end of each list and mapping, or {} bytes of text",
                 super::MOST_TEXT
             ),
+            entries,
         };
     }
     let formatted = DefaultMessageFormatter.format_message(error.without_snippet());
@@ -115,7 +116,12 @@ fn unread(error: &Error, before: u32) -> Unread {
             Code::Syntax
         },
     );
-    Unread { at, code, message }
+    Unread {
+        at,
+        code,
+        message,
+        entries,
+    }
 }
 
 /// The error behind the wrappers of a snippet and of an alias.
@@ -144,6 +150,7 @@ pub(super) fn places(text: &str, before: u32) -> Result<Places, Unread> {
             at: place(error.marker(), before),
             code: Code::Syntax,
             message: error.info(),
+            entries: entries.met(),
         })?;
         let at = place(&span.start, before);
         match event {

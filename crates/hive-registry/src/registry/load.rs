@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use super::{FileState, Origin, Snapshot};
+use super::spent::{Spent, Weight};
+use super::{FileState, Origin, Snapshot, near};
 use crate::file::{
     self, Checkout, FilePath, Files, Lies, MOST_BYTES, MOST_DEPTH, MOST_FILES, MOST_LINKS, Root,
     Stamp, Stop, Unheld,
@@ -39,7 +40,7 @@ pub(super) fn load(kinds: &Kinds, roots: &[Root], files: &dyn Files) -> Snapshot
     }
     let lying = roots.iter().filter_map(|root| lies(root, files));
     let checkouts = lying.collect();
-    assemble(kinds, roots, checkouts, read_files, said)
+    assemble(kinds, roots, checkouts, read_files, said, None)
 }
 
 /// Where the checkout of a repository lies in git, by its root. The other roots lie in none.
@@ -59,19 +60,21 @@ pub(crate) fn read_root(
 ) -> (Vec<Arc<FileState>>, Vec<Said>) {
     let listing = list(kinds, root, &[], files);
     let mut read_files = Vec::new();
+    let mut spent = Spent::of(root);
     for listed in listing.files {
         let Some(kind) = kinds.built().get(listed.kind) else {
             continue;
         };
+        let kind = kind.as_ref();
         let origin = Origin::Root(root.clone());
-        let bytes = read_listed(files, root, &listed);
-        read_files.push(Arc::new(read(
-            kind.as_ref(),
-            origin,
-            listed.path,
-            listed.stamp,
-            bytes,
-        )));
+        let state = if let Some(why) = spent.over() {
+            left_out(kind, origin, listed.path, listed.stamp, why)
+        } else {
+            let bytes = read_listed(files, root, &listed);
+            read(kind, origin, listed.path, listed.stamp, bytes)
+        };
+        spent.take(state.weight);
+        read_files.push(Arc::new(state));
     }
     (read_files, listing.said)
 }
@@ -113,7 +116,8 @@ pub(crate) fn read_listed(files: &dyn Files, root: &Root, listed: &Listed) -> io
 /// The files of one root that kinds read, and what is said of the others.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Listing {
-    /// The files to read, in the order of their paths.
+    /// The files to read, in the order in which they are read: those that a pattern names one by one, and
+    /// then the others, each by their paths.
     pub(crate) files: Vec<Listed>,
     /// The problems of the files that are not read, and of the walk.
     pub(crate) said: Vec<Said>,
@@ -131,25 +135,17 @@ pub(crate) fn shown(origin: &Origin, path: &FilePath) -> String {
     }
 }
 
+/// Where an origin stands in the order of a snapshot.
+pub(super) type Rank = (u8, PathBuf);
+
 /// Where an origin stands in the order of a snapshot: shipped, then the home, then the kept
 /// projects and the repositories by their folder.
-fn rank(origin: &Origin) -> (u8, PathBuf) {
+pub(super) fn rank(origin: &Origin) -> Rank {
     match origin {
         Origin::Shipped => (0, PathBuf::new()),
         Origin::Root(Root::Home(folder)) => (1, folder.clone()),
         Origin::Root(root) => (2, root.folder()),
     }
-}
-
-/// The key of a file in the order of a snapshot.
-fn order(origin: &Origin, path: Option<&FilePath>) -> (u8, PathBuf, String) {
-    let (rank, folder) = rank(origin);
-    (
-        rank,
-        folder,
-        path.map(|path| path.as_str().to_owned())
-            .unwrap_or_default(),
-    )
 }
 
 /// The roots asked for, each once, with the kept projects of each home, in the order of a
@@ -444,6 +440,17 @@ pub(crate) fn list(kinds: &Kinds, root: &Root, before: &[&FilePath], files: &dyn
                     .is_some_and(|rest| rest.starts_with('/'))
         })
     };
+    // What a pattern names one by one is listed first, so that no number of other files hides it.
+    let one_by_one: Vec<crate::kind::Pattern> = kinds
+        .patterns()
+        .iter()
+        .map(|(_, pattern)| *pattern)
+        .filter(|pattern| pattern.is_one())
+        .collect();
+    let first = |path: &FilePath| {
+        let mut patterns = one_by_one.iter();
+        patterns.any(|pattern| pattern.fits(scope, path))
+    };
     let origin = Origin::Root(root.clone());
     // A repository's files stay within its checkout, which is known by its canonical path and by
     // the spelling that named the root: the home and a kept folder are the person's own, and their
@@ -452,7 +459,7 @@ pub(crate) fn list(kinds: &Kinds, root: &Root, before: &[&FilePath], files: &dyn
         Root::Repository(checkout) => Some(Checkout::named(files, checkout)),
         Root::Home(_) | Root::Kept { .. } => None,
     };
-    let walk = file::walk(files, &root.folder(), &enter, within.as_ref());
+    let walk = file::walk_first(files, &root.folder(), &first, &enter, within.as_ref());
     let mut listing = Listing::default();
     let seen: BTreeSet<&FilePath> = walk.files.iter().map(|found| &found.path).collect();
     let missed = before.iter().copied();
@@ -582,6 +589,8 @@ pub(crate) fn list(kinds: &Kinds, root: &Root, before: &[&FilePath], files: &dyn
     for stop in walk.stops {
         listing.said.push(said_of_stop(&origin, stop, |path| path));
     }
+    // A stable sort of what the walk gave by path.
+    listing.files.sort_by_key(|listed| !first(&listed.path));
     listing
 }
 
@@ -630,6 +639,42 @@ pub(crate) fn shipped(kinds: &Kinds) -> (Vec<Arc<FileState>>, Vec<Said>) {
     (read_files, refused)
 }
 
+/// The state of a file of which nothing is known but where it stands.
+fn unread(kind: &dyn Erased, origin: Origin, path: FilePath, stamp: Option<Stamp>) -> FileState {
+    let shown = shown(&origin, &path);
+    FileState {
+        kind: kind.name(),
+        rank: rank(&origin),
+        origin,
+        path,
+        shown,
+        stamp,
+        settled: AtomicBool::new(false),
+        bytes: None,
+        version: None,
+        loaded: None,
+        places: Places::new(),
+        problems: Vec::new(),
+        weight: Weight::default(),
+    }
+}
+
+/// A file that is not read, since those before it reached a bound of a checkout (`super::spent`): it does not
+/// load, and its one problem says why.
+pub(super) fn left_out(
+    kind: &dyn Erased,
+    origin: Origin,
+    path: FilePath,
+    stamp: Option<Stamp>,
+    why: String,
+) -> FileState {
+    let mut state = unread(kind, origin, path, stamp);
+    let at = Place::START;
+    let problem = Problem::error(&state.shown, at.line, at.column, Code::TooLarge, why);
+    state.problems.push(problem);
+    state
+}
+
 /// Reads one file of a kind from its bytes (the module doc of `crate::registry`, step 3): its
 /// text, its version, its fields in its format and the definition its kind makes. A problem keeps
 /// it out, and the state says so, with no more problems than are said of one file ([`bounded`]).
@@ -640,20 +685,10 @@ pub(crate) fn read(
     stamp: Option<Stamp>,
     bytes: io::Result<Vec<u8>>,
 ) -> FileState {
-    let shown = shown(&origin, &path);
-    let mut state = FileState {
-        kind: kind.name(),
-        origin,
-        path,
-        shown,
-        stamp,
-        settled: AtomicBool::new(false),
-        bytes: bytes.as_deref().ok().map(digest_of),
-        version: None,
-        loaded: None,
-        places: Places::new(),
-        problems: Vec::new(),
-    };
+    let mut state = unread(kind, origin, path, stamp);
+    state.bytes = bytes.as_deref().ok().map(digest_of);
+    let length = bytes.as_deref().map_or(0, <[u8]>::len);
+    state.weight = Weight::of(length, 0);
     let whole = |code: Code, at: Place, message: String| {
         Problem::error(&state.shown, at.line, at.column, code, message)
     };
@@ -695,7 +730,10 @@ pub(crate) fn read(
         path: &state.path,
         shown: &state.shown,
     };
-    match kind.load(&text, &source, &version) {
+    let tried = kind.load(&text, &source, &version);
+    // The text has one kind of line end, so a checkout weighs the same whichever its files have.
+    state.weight = Weight::of(text.len(), tried.entries);
+    match tried.made {
         Ok(made) => {
             state.version = Some(version);
             state.loaded = Some(made.loaded);
@@ -708,44 +746,51 @@ pub(crate) fn read(
 
 /// The snapshot of the files that were read and what was said of the others (the module doc of
 /// `crate::registry`, steps 4 and 5): the files and the problems in the order of a snapshot, then
-/// the problems of every kind's checks across files, in the order of the kinds, no more of one file
-/// than are said ([`bounded`]). The snapshot keeps what was said, for a checkout that is added later (`scan::with_root`).
-pub(crate) fn assemble(
+/// the problems of the checks near each root, in the order of the roots, then those of every kind's checks
+/// over all roots, in the order of the kinds, no more of one file than are said ([`bounded`]). The snapshot
+/// keeps what was said, for a checkout that is added later (`scan::with_roots`). `before` is the snapshot
+/// that it follows, where there is one: what the checks near a root said there stands where they would see
+/// the same files (`super::near`).
+pub(super) fn assemble(
     kinds: &Kinds,
     roots: Vec<Root>,
     checkouts: BTreeMap<Root, Lies>,
     mut read_files: Vec<Arc<FileState>>,
     said: Vec<Said>,
+    before: Option<&Snapshot>,
 ) -> Snapshot {
-    read_files.sort_by_cached_key(|file| order(&file.origin, Some(&file.path)));
-    let mut problems: Vec<((u8, PathBuf, String), Problem)> = read_files
-        .iter()
-        .flat_map(|file| {
-            let key = order(&file.origin, Some(&file.path));
-            file.problems
-                .iter()
-                .map(move |problem| (key.clone(), problem.clone()))
-        })
-        .chain(said.iter().map(|said| {
-            (
-                order(&said.origin, said.path.as_ref()),
-                said.problem.clone(),
-            )
-        }))
-        .collect();
+    read_files.sort_by(|one, other| (&one.rank, &one.path).cmp(&(&other.rank, &other.path)));
+    let ranks: Vec<Rank> = said.iter().map(|said| rank(&said.origin)).collect();
+    let of_files = read_files.iter().flat_map(|file| {
+        let place = (&file.rank, file.path.as_str());
+        file.problems.iter().map(move |problem| (place, problem))
+    });
+    let of_said = said.iter().zip(&ranks).map(|(said, rank)| {
+        let path = said.path.as_ref().map_or("", FilePath::as_str);
+        ((rank, path), &said.problem)
+    });
+    let mut problems: Vec<((&Rank, &str), &Problem)> = of_files.chain(of_said).collect();
     // A stable sort: the problems of one file stay in the order its reader found them.
-    problems.sort_by(|one, other| one.0.cmp(&other.0));
+    problems.sort_by_key(|(place, _)| *place);
+    let problems = problems.into_iter().map(|(_, problem)| problem.clone());
     let mut snapshot = Snapshot {
+        problems: problems.collect(),
         files: read_files,
-        problems: problems.into_iter().map(|(_, problem)| problem).collect(),
         roots,
         checkouts,
         said,
+        near: near::Said::new(),
     };
     let mut across = Vec::new();
     for kind in kinds.built() {
         kind.check(&snapshot, &mut across);
     }
+    snapshot.near = near::said(kinds, &snapshot, before);
+    let roots = [Origin::Shipped].into_iter();
+    let roots = roots.chain(snapshot.roots.iter().cloned().map(Origin::Root));
+    let of_near = roots.filter_map(|origin| snapshot.near.get(&origin));
+    let of_near: Vec<Problem> = of_near.flat_map(|said| said.iter().cloned()).collect();
+    snapshot.problems.extend(of_near);
     snapshot.problems.extend(bounded(across));
     snapshot
 }

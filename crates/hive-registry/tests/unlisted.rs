@@ -17,7 +17,7 @@ use hive_registry::kind::{FileOf, Kind, Kinds, Layout, Pattern};
 use hive_registry::kinds::every;
 use hive_registry::kinds::project::ProjectKind;
 use hive_registry::problem::{Code, Problem, Severity};
-use hive_registry::registry::{Registry, Snapshot};
+use hive_registry::registry::{CHECKOUT_FILES, Registry, Snapshot};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -481,18 +481,19 @@ fn more_files_than_are_read_push_no_file_out_that_loaded_before() {
     }
     let mut registry = registry(&files);
     let all = loaded(&registry.current());
-    // The notes of the checkout stand before its project file, and the one that loaded is the first.
+    // The new notes stand before the one that loaded: the walk ends before it, and the reading long before.
     for number in 0..MOST_FILES {
-        let file = format!("work/app/.hive/notes/d{number:05}.toml");
+        let file = format!("work/app/.hive/notes/a{number:05}.toml");
         files.write(&file, "title = \"one of many\"\n");
     }
     scan(&mut registry, &files, 60);
     let now = loaded(&registry.current());
     assert!(all.is_subset(&now), "{:?}", all.difference(&now));
-    assert_eq!(
-        problems(&registry.current()),
-        [("work/app/.hive".to_owned(), Code::Unreadable)]
-    );
+    let (left_out, others): (Vec<_>, Vec<_>) = problems(&registry.current())
+        .into_iter()
+        .partition(|(_, code)| *code == Code::TooLarge);
+    assert_eq!(others, [("work/app/.hive".to_owned(), Code::Unreadable)]);
+    assert_eq!(left_out.len(), MOST_FILES - CHECKOUT_FILES);
 }
 
 #[test]

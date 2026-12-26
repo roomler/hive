@@ -31,7 +31,7 @@ use crate::file::{FilePath, Scope};
 use crate::format::Format;
 use crate::place::{Name, Places};
 use crate::problem::{Code, Problem};
-use crate::registry::{Origin, Snapshot};
+use crate::registry::{Near, Origin, Snapshot};
 
 /// A pattern of the files of a kind below a root of a scope. Its names are joined by `/`, and in
 /// a name `*` stands for any characters but `/`, none among them: `project.toml`, `roles/*.md`.
@@ -56,6 +56,11 @@ impl Pattern {
         let names = path.as_str().split('/');
         globs.clone().count() == names.clone().count()
             && globs.zip(names).all(|(glob, name)| name_fits(glob, name))
+    }
+
+    /// Whether the pattern names one file, as `project.toml` does, and not every file of a folder.
+    pub(crate) fn is_one(&self) -> bool {
+        !self.glob.contains('*')
     }
 
     /// The folder that the pattern names below its root, as `roles` of `roles/*.md`, or `None`
@@ -135,9 +140,17 @@ pub trait Kind: Send + Sync + 'static {
         &[]
     }
 
-    /// The checks across files, once every root is loaded. None by default.
+    /// The checks across files, once every root is loaded. None by default. They run over every root at each
+    /// change and at each checkout that is added, and a hook waits for the second, so a check that a root,
+    /// its home and what ships answer is one of [`Kind::check_near`].
     fn check(&self, snapshot: &Snapshot, problems: &mut Vec<Problem>) {
         let _ = (snapshot, problems);
+    }
+
+    /// The checks of the files of one root against those near it. None by default. They run again for a root
+    /// only where a file that they see changed ([`Near`]).
+    fn check_near(&self, near: &Near<'_>, problems: &mut Vec<Problem>) {
+        let _ = (near, problems);
     }
 }
 
@@ -303,6 +316,15 @@ pub(crate) struct Made {
     pub(crate) places: Places,
 }
 
+/// The reading of a text by a kind: what it made of it or every problem that kept it out, and how much the
+/// text held either way.
+pub(crate) struct Tried {
+    /// How many entries the reader met (`crate::place`).
+    pub(crate) entries: usize,
+    /// What the kind made, or its problems.
+    pub(crate) made: Result<Made, Vec<Problem>>,
+}
+
 /// A kind without its types, as the registry holds it.
 pub(crate) trait Erased: Send + Sync {
     /// The name of the kind.
@@ -319,18 +341,15 @@ pub(crate) trait Erased: Send + Sync {
     fn loaded_type(&self) -> TypeId;
     /// Reads the fields of a file's text and makes its definition, as a `Loaded`: the one
     /// problem of a text that does not read, or every problem of the kind's checks of one file.
-    fn load(
-        &self,
-        text: &str,
-        source: &Source<'_>,
-        version: &DefinitionVersion,
-    ) -> Result<Made, Vec<Problem>>;
+    fn load(&self, text: &str, source: &Source<'_>, version: &DefinitionVersion) -> Tried;
     /// The kind's JSON Schema, for editors (`crate::schema`).
     fn schema(&self) -> schemars::Schema;
     /// The files that Hive ships of it.
     fn shipped(&self) -> &'static [Shipped];
     /// Its checks across files.
     fn check(&self, snapshot: &Snapshot, problems: &mut Vec<Problem>);
+    /// Its checks of the files of one root against those near it.
+    fn check_near(&self, near: &Near<'_>, problems: &mut Vec<Problem>);
 }
 
 struct Wrapped<K>(K);
@@ -352,27 +371,28 @@ impl<K: Kind> Erased for Wrapped<K> {
         TypeId::of::<Loaded<K::Definition>>()
     }
 
-    fn load(
-        &self,
-        text: &str,
-        source: &Source<'_>,
-        version: &DefinitionVersion,
-    ) -> Result<Made, Vec<Problem>> {
+    fn load(&self, text: &str, source: &Source<'_>, version: &DefinitionVersion) -> Tried {
         let format = self.layout().format;
-        let read = crate::format::read::<K::Fields>(format, text).map_err(|unread| {
-            let message = if unread.code == Code::UnknownKey {
-                unknown_key::<K>(format, text, unread.at)
-            } else {
-                unread.message
-            };
-            vec![Problem::error(
-                source.shown,
-                unread.at.line,
-                unread.at.column,
-                unread.code,
-                message,
-            )]
-        })?;
+        let read = match crate::format::read::<K::Fields>(format, text) {
+            Ok(read) => read,
+            Err(unread) => {
+                let message = if unread.code == Code::UnknownKey {
+                    unknown_key::<K>(format, text, unread.at)
+                } else {
+                    unread.message
+                };
+                return Tried {
+                    entries: unread.entries,
+                    made: Err(vec![Problem::error(
+                        source.shown,
+                        unread.at.line,
+                        unread.at.column,
+                        unread.code,
+                        message,
+                    )]),
+                };
+            }
+        };
         let file = FileOf {
             origin: source.origin,
             path: source.path,
@@ -380,16 +400,19 @@ impl<K: Kind> Erased for Wrapped<K> {
             places: &read.places,
             body: read.body.as_deref(),
         };
-        let definition = self.0.make(read.fields, &file)?;
-        Ok(Made {
-            loaded: Arc::new(Loaded {
-                origin: source.origin.clone(),
-                path: source.path.clone(),
-                version: version.clone(),
-                definition,
+        let definition = self.0.make(read.fields, &file);
+        Tried {
+            entries: read.places.len(),
+            made: definition.map(|definition| Made {
+                loaded: Arc::new(Loaded {
+                    origin: source.origin.clone(),
+                    path: source.path.clone(),
+                    version: version.clone(),
+                    definition,
+                }),
+                places: read.places,
             }),
-            places: read.places,
-        })
+        }
     }
 
     fn schema(&self) -> schemars::Schema {
@@ -402,6 +425,10 @@ impl<K: Kind> Erased for Wrapped<K> {
 
     fn check(&self, snapshot: &Snapshot, problems: &mut Vec<Problem>) {
         self.0.check(snapshot, problems);
+    }
+
+    fn check_near(&self, near: &Near<'_>, problems: &mut Vec<Problem>) {
+        self.0.check_near(near, problems);
     }
 }
 
@@ -646,6 +673,7 @@ mod tests {
         ] {
             let problems = Wrapped(Plan)
                 .load(&text, &source, &version)
+                .made
                 .err()
                 .unwrap_or_default();
             let said: Vec<(u32, Code, &str)> = problems
