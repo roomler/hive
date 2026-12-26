@@ -28,8 +28,8 @@ use hive::daemon::sources::{Variable, pause};
 use hive_api::contract::door::API_FILE;
 
 use super::commands::{
-    COMMAND_MOST, Harness, Ran, Started, end_process, held, hive, run, run_below, until,
-    variable_of,
+    COMMAND_MOST, Harness, Ran, Started, daemon_of, end_process, held, hive, is_another, run,
+    run_below, until, variable_of,
 };
 
 /// The variable that lets these tests register entries with the system.
@@ -328,20 +328,75 @@ enum Failure {
 /// The pause between two looks of [`comes_again`].
 const LOOK: Duration = Duration::from_millis(100);
 
-/// Ends the daemon of the entry of a new home by `failure`, and gives after how many looks the home
-/// has another one, which answers and which nothing but the system started: `None` where none came
-/// within `looks`.
-fn comes_again(failure: Failure, looks: u32) -> Option<u32> {
-    let home = Installed::new("comes-again");
-    let process = || {
-        let kept = read_kept(home.folder()).ok().flatten();
-        kept.map(|kept| kept.process)
+/// What the Task Scheduler says of the task of the home, and Windows of the processes whose command names
+/// the home.
+#[cfg(windows)]
+fn tasks_and_processes(home: &Path) -> String {
+    // The names come through the environment, so that the command of this look names no home itself.
+    const LOOK: &str = "\
+        $task = Get-ScheduledTask -TaskName $env:HIVE_LOOK_TASK -ErrorAction SilentlyContinue; \
+        if ($task) { \
+            $last = $task | Get-ScheduledTaskInfo; \
+            'the task: {0}, its last result 0x{1:X}, its last run {2:o}' -f \
+                $task.State, $last.LastTaskResult, $last.LastRunTime \
+        } else { 'no task' }; \
+        Get-CimInstance Win32_Process | \
+            Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:HIVE_LOOK_HOME) } | \
+            ForEach-Object { 'the process {0} of {1} in the session {2}, made {3:o}' -f \
+                $_.ProcessId, $_.ParentProcessId, $_.SessionId, $_.CreationDate }";
+    let entry = Entry::of(hive(), home).expect("the entry of the home");
+    let asked = Command::new("powershell")
+        .args(["-NoProfile", "-Command", LOOK])
+        .env("HIVE_LOOK_TASK", entry.name())
+        .env("HIVE_LOOK_HOME", home)
+        .output();
+    asked.map_or_else(
+        |why| why.to_string(),
+        |asked| {
+            let said = [asked.stdout, asked.stderr].concat();
+            let said = String::from_utf8_lossy(&said);
+            said.lines().collect::<Vec<_>>().join("; ")
+        },
+    )
+}
+
+/// What the home says of its daemons and of what starts them, for a test in which no daemon came: a
+/// starter that waits for the end of a daemon names its process, and one that pauses names none. On
+/// Windows the look tells the starter to start none any more, so it is the last of a test.
+fn said(home: &Path) -> String {
+    let (kept, held) = (daemon_of(home), held(home));
+    #[cfg(windows)]
+    let starter = {
+        let stands = hive::daemon::again::stands(home);
+        let system = tasks_and_processes(home);
+        let runs = hive::daemon::again::Starter::of(home).map(|mut starter| {
+            let runs = starter.runs();
+            runs.map(|runs| (runs.starter, runs.daemon))
+        });
+        format!(
+            "{system}; a starter stands: {stands}, it and the daemon that it waits for: {runs:?}, "
+        )
     };
+    #[cfg(not(windows))]
+    let starter = "";
+    // Read at the end, so that it says what came while the others were asked.
+    let log = std::fs::read_to_string(home.join("logs").join("daemon.log"));
+    format!(
+        "{starter}the home is held: {held}, its daemon.json: {kept:?}, its log: {}",
+        log.unwrap_or_else(|why| why.to_string())
+    )
+}
+
+/// Ends the daemon of the entry of a new home by `failure`, and gives after how many looks the home
+/// has another one, which answers and which nothing but the system started. Where none came within
+/// `looks`, it gives what the home says.
+fn comes_again(failure: Failure, looks: u32) -> Result<u32, String> {
+    let home = Installed::new("comes-again");
     let done = run(home.folder(), &["daemon", "install"]);
     assert_eq!(done.code(), Some(0), "{done:?}");
-    let first = process().expect("the entry has a daemon");
+    let first = daemon_of(home.folder()).expect("the entry has a daemon");
     match failure {
-        Failure::Killed => end_process(first),
+        Failure::Killed => end_process(first.process),
         Failure::Held => {
             let stopped = run(home.folder(), &["daemon", "stop"]);
             assert_eq!(stopped.code(), Some(0), "{stopped:?}");
@@ -357,13 +412,19 @@ fn comes_again(failure: Failure, looks: u32) -> Option<u32> {
     }
     let look = (1..=looks).find(|_| {
         pause(LOOK);
-        process().is_some_and(|process| process != first)
-    })?;
+        daemon_of(home.folder()).is_some_and(|now| is_another(&now, &first))
+    });
+    let Some(look) = look else {
+        return Err(format!(
+            "the one before: {first:?}, {}",
+            said(home.folder())
+        ));
+    };
     assert!(
         until(|| run(home.folder(), &["daemon", "status"]).code() == Some(0)),
         "the daemon that came answers"
     );
-    Some(look)
+    Ok(look)
 }
 
 /// A daemon that was killed, and one that ended since its home was held and not served, comes again
@@ -375,9 +436,10 @@ fn a_daemon_that_failed_comes_again() {
         return;
     }
     for failure in [Failure::Killed, Failure::Held] {
+        let came = comes_again(failure, 600);
         assert!(
-            comes_again(failure, 600).is_some(),
-            "{failure:?}: another daemon comes within a minute"
+            came.is_ok(),
+            "{failure:?}: another daemon comes within a minute: {came:?}"
         );
     }
 }
@@ -407,10 +469,6 @@ fn starts_by_the_entry() {
     let home = Installed::new("by-entry");
     let done = run(home.folder(), &["daemon", "install"]);
     assert_eq!(done.code(), Some(0), "{done:?}");
-    let process = || {
-        let kept = read_kept(home.folder()).expect("daemon.json reads");
-        kept.map(|kept| kept.process)
-    };
     let stopped = run(home.folder(), &["daemon", "stop"]);
     assert_eq!(stopped.code(), Some(0), "{stopped:?}");
     for word in ["start", "restart"] {
@@ -420,12 +478,15 @@ fn starts_by_the_entry() {
             hive::daemon::again::stands(home.folder()),
             "{word}: a starter waits for the end of the daemon"
         );
-        let first = process().expect("a daemon");
-        end_process(first);
+        let first = daemon_of(home.folder()).expect("a daemon");
+        end_process(first.process);
         assert!(
-            until(|| process() != Some(first)
-                && run(home.folder(), &["daemon", "status"]).code() == Some(0)),
-            "{word}: another daemon comes after a kill"
+            until(
+                || daemon_of(home.folder()).is_some_and(|now| is_another(&now, &first))
+                    && run(home.folder(), &["daemon", "status"]).code() == Some(0)
+            ),
+            "{word}: another daemon comes after a kill: {}",
+            said(home.folder())
         );
     }
 }

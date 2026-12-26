@@ -16,7 +16,7 @@ use hive::cli::client::Client;
 use hive::daemon::command::{NOT_RUNNING, START_IN_SESSION};
 use hive::daemon::harness::{Role, of_the_system};
 use hive::daemon::home::{HOME_VAR, write_api_file};
-use hive::daemon::kept::{KEPT_FILE, read_kept};
+use hive::daemon::kept::{KEPT_FILE, Kept, read_kept};
 use hive::daemon::lock::HomeLock;
 use hive::daemon::logs::{LOG_FILE, LOGS};
 use hive::daemon::sources::{Variable, pause, process, variable};
@@ -195,6 +195,34 @@ impl Drop for Started {
             }
         }
     }
+}
+
+/// The daemon that the `daemon.json` of the home names, where that reads.
+pub(crate) fn daemon_of(home: &Path) -> Option<Kept> {
+    read_kept(home).ok().flatten()
+}
+
+/// Whether `now` is another daemon than `before`. The time of its start tells it, since the system may
+/// give the id of a process that ended to the next one, as Windows does.
+pub(crate) fn is_another(now: &Kept, before: &Kept) -> bool {
+    (now.process, now.started_at) != (before.process, before.started_at)
+}
+
+/// A daemon that has the id of the one before it is another one, and the same one stays itself.
+#[test]
+fn a_daemon_is_another_one_by_the_time_of_its_start() {
+    let at = |millis| hive_core::time::Timestamp::from_unix_millis(millis).expect("a time");
+    let before = Kept {
+        port: 4317,
+        process: 8,
+        started_at: at(1_893_456_000_000),
+    };
+    let later = Kept {
+        started_at: at(1_893_456_009_000),
+        ..before
+    };
+    assert!(is_another(&later, &before), "the same id, given out again");
+    assert!(!is_another(&before, &before));
 }
 
 /// Whether a process holds the lock of the home.
@@ -430,15 +458,15 @@ esac
     };
     let kept = || {
         let kept = read_kept(&home.folder).expect("daemon.json reads");
-        kept.expect("a daemon wrote it").process
+        kept.expect("a daemon wrote it")
     };
     let started = in_a_session("start");
     assert_eq!(started.code(), Some(0), "{started:?}");
     let first = kept();
-    assert_eq!(variable_of(first, "CLAUDE_PID"), Variable::Unset);
+    assert_eq!(variable_of(first.process, "CLAUDE_PID"), Variable::Unset);
     let again = in_a_session("restart");
     assert_eq!(again.code(), Some(0), "{again:?}");
-    assert_ne!(kept(), first, "another daemon serves");
+    assert!(is_another(&kept(), &first), "another daemon serves");
 
     std::fs::write(at("away"), "").expect("the manager answers no more");
     let second = kept();
