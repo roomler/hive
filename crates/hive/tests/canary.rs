@@ -26,6 +26,12 @@
 //!   it nothing. The second value reaches it another way: the person pastes it into the prompt,
 //!   and the call prints the `.env` file of its workspace, which holds it.
 //!
+//! The person turned the setting steer on while the first daemon ran, so the second one serves the
+//! inbox. A file of the home declares two standing rules, one that answers and one that asks, and each
+//! holds a value in a pattern, as a person writes who copies a command. The surfaces of the inbox, of
+//! its rules and of its items are asked with that, on the API and with `hive steer rules` and
+//! `hive answer`. The rule file is the person's own, and the one file of the home that holds a value.
+//!
 //! The telemetry of the second session is posted as Claude Code posts it with the text of its
 //! prompts logged, so the receiver of telemetry is given the value as well. The export of
 //! telemetry runs to a collector of the test on the loopback address.
@@ -144,6 +150,7 @@ use hive::daemon::home::{HOME_VAR, others_may_write, read_api_file};
 use hive::daemon::hub::HOOK_MOST;
 use hive::daemon::kept::listen_on;
 use hive::daemon::listen::{self, Config};
+use hive::daemon::paths::STEER_ON;
 use hive::daemon::sources::{SystemClock, SystemEntropy, pause};
 use hive::daemon::spool::waiting;
 use hive::daemon::taken::TAKEN;
@@ -229,11 +236,6 @@ const CASE_NOTE: &str = "A note on the orders.";
 /// The routes that read and that the daemon may not serve yet, by their ids, each with the reason. One
 /// that it serves is searched as every other route is.
 const UNSERVED: &[(&str, &str)] = &[
-    ("inbox.list", NO_INBOX),
-    ("inbox.rules", NO_INBOX),
-    ("inbox.rules.declared", NO_INBOX),
-    ("inbox.get", NO_INBOX),
-    ("inbox.words", NO_INBOX),
     (
         "titles.list",
         "the daemon of this build reads no title of a session",
@@ -260,10 +262,6 @@ const UNSERVED: &[(&str, &str)] = &[
 
 /// Why no proposal is searched.
 const NO_PROPOSAL: &str = "the daemon of this build makes no proposal";
-
-/// Why no item of the inbox is searched. Once the daemon raises one for the call of [`ASKS`], it is
-/// asked for by the routes and by `hive answer`.
-const NO_INBOX: &str = "no daemon of this build raises an item";
 
 /// The routes whose list may hold no item, by their ids, each with the reason. Every other list that
 /// is served holds one, but for those of [`UNSERVED`].
@@ -2040,6 +2038,21 @@ fn no_planted_value_reaches_what_hive_keeps_also_after_a_forced_crash() {
         said.push((format!("the errors of the add of {handle}"), added.stderr));
     }
 
+    // The standing rules of the person, and the setting steer, which the next start of the daemon reads.
+    let rules = place.home.join("inbox.toml");
+    let declared = format!(
+        "# {pasted}\n[[rule]]\nname = \"the-tracker\"\nyes = {{ classes = [\"execute\"], patterns = [\"curl -H TRACKER_API_KEY={pasted}*\"] }}\n\n[[rule]]\nname = \"never-quietly\"\nask = {{ patterns = [\"* TRACKER_API_KEY={pasted}*\"] }}\n"
+    );
+    fs::write(&rules, declared).unwrap_or_else(|why| panic!("the rules are written: {why}"));
+    let (status, body) = ask(&place.home, "POST", STEER_ON, b"");
+    assert_eq!(
+        status,
+        200,
+        "the setting steer is turned on: {}",
+        shown(&body)
+    );
+    said.push(("the answer to the turn of steer".to_owned(), body));
+
     // The grant of the session with a grant, as the launcher of B32 makes it; the fake stands in
     // for the launcher, and the token goes into the environment of that session alone.
     let node = hive::vault::node(&place.home).unwrap_or_else(|why| panic!("the node: {why}"));
@@ -2102,7 +2115,7 @@ fn no_planted_value_reaches_what_hive_keeps_also_after_a_forced_crash() {
         "the errors of the daemon that crashed",
         first.said().as_bytes(),
     );
-    search.tree(&place.home, &[place.home.join("spool")]);
+    search.tree(&place.home, &[place.home.join("spool"), rules.clone()]);
 
     // A daemon started again on the same home takes the spool.
     let api = read_api_file(&place.home).unwrap_or_else(|why| panic!("api.json reads: {why}"));
@@ -2277,10 +2290,12 @@ fn no_planted_value_reaches_what_hive_keeps_also_after_a_forced_crash() {
     said.push(("every event of the log".to_owned(), pages));
     place.archives(&pasted);
     let ids = Ids::of(&place, &logged);
-    assert!(
-        ids.serves.contains(&Resource::Secrets),
-        "GET /v1/installation names secrets"
-    );
+    for of in [Resource::Secrets, Resource::Inbox] {
+        assert!(
+            ids.serves.contains(&of),
+            "GET /v1/installation names {of:?}"
+        );
+    }
     let mut wrong = search.routes(&place.home, &ids);
     wrong.extend(search.commands(&place, &ids));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -2332,7 +2347,7 @@ fn no_planted_value_reaches_what_hive_keeps_also_after_a_forced_crash() {
     for (place, bytes) in &said {
         search.bytes(place, bytes);
     }
-    search.tree(&place.home, &[]);
+    search.tree(&place.home, &[rules]);
     search.tree(&place.root.join("user"), &[]);
     search.harness(&place, &[WITH_GRANT, WITHOUT_GRANT, AFTER_TELEMETRY, ASKS]);
     owners_alone(&place.home.join("spool"));
