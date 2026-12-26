@@ -54,7 +54,7 @@ An adapter declares what its harness can do, by the rows of this table and by no
 | answer a permission from outside | yes | app-server | by extension | yes | yes |
 | answer a question from outside | to confirm | to confirm | to confirm | to confirm | to confirm |
 | hooks that can block or rewrite | yes | yes | extensions | extensions | plugins |
-| a hook can change the result of the harness's own tools | MCP tools only, to confirm | to confirm | to confirm | to confirm | to confirm |
+| a hook can change the result of the harness's own tools | yes by its page, to confirm | to confirm | to confirm | to confirm | to confirm |
 | sub-agents with their own model | yes | yes | no sub-agents | yes | yes |
 | tells which sub-agent did what | yes | to confirm | n/a | to confirm | to confirm |
 | reports money, not only tokens | estimate | tokens only | yes | yes | yes |

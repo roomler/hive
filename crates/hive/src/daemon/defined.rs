@@ -138,6 +138,7 @@ use hive_core::place::{Spelling, System, links};
 use hive_core::placement::DialSetting;
 use hive_core::time::Timestamp;
 use hive_registry::file::{Files, Root, Standing, repository_of};
+use hive_registry::kinds::sanitizer::{self, InForce};
 use hive_registry::kinds::{self, accounts, prices, project, role, router};
 use hive_registry::registry::{Changed, Origin, Registry, Snapshot};
 use hive_registry::version::SCAN_EVERY_MS;
@@ -183,6 +184,8 @@ pub struct Defined {
     pub rules: Result<RuleDefinitions, Unread>,
     /// What the files declare of the standing rules of the inbox (`inbox/confirmed.rs`).
     pub standing: Arc<Declares>,
+    /// What the file `sanitizer.toml` of the home adds to the sanitizer.
+    pub sanitizer: InForce,
 }
 
 impl Defined {
@@ -234,6 +237,7 @@ impl Defined {
             policies: Arc::new(Policied::of(snapshot, ids.unfiled, places)),
             rules: rules_file::of_snapshot(snapshot, folder),
             standing: Arc::new(standing),
+            sanitizer: sanitizer::in_force(snapshot),
         }
     }
 }

@@ -235,9 +235,10 @@ use hive_orch::inbox::record::Inbox;
 use hive_orch::timers::book::Book;
 use hive_orch::timers::drive::{Answer as JobAnswer, Outside, Pending, Stopped};
 use hive_orch::timers::plan::LOOK_EVERY;
+use hive_registry::kinds::sanitizer::InForce;
 use hive_router::shadow::ledger::Ledger as ShadowLedger;
 use hive_rules::contract::{Answer as RuleAnswer, Ask, Go, Point};
-use hive_rules::list::asker::ASK_MOST;
+use hive_rules::list::asker::{ASK_MOST, Asked as RulesAsked};
 use hive_store::contract::{
     Appended, Blobs, NoSanitizer, Position, ReadError, Reader, Sanitizer, Scope, Stale, Store,
     StoreError,
@@ -308,7 +309,7 @@ use super::quiet::{Due, Look, Quiet, Spent};
 use super::router::{Asks, NoPolicies, Policies, Routed, Routing, Writing, decisions};
 use super::ruled::late::Late;
 use super::ruled::{
-    self, Answers, AskedBefore, ByTheShim, Launches, NotReached, Ruled, Since, Unasked,
+    self, Answers, AskedBefore, ByTheShim, Launches, LaunchesNow, NotReached, Ruled, Since, Unasked,
 };
 use super::served::{
     self, Aside, Command, Decided, Deciding, Flight, Found, Handing, Ledger, On, PartJob, Reading,
@@ -336,6 +337,7 @@ use crate::rules::daemon::Rules;
 use crate::rules::hook as way_back;
 use crate::rules::ids::RuleEntropy;
 use crate::sanitizer::HomeSanitizer;
+use crate::sanitizer::guards::{self as home_guards, HomeGuards};
 use crate::scheduler::{self, Scheduler, Seams};
 
 /// What the daemon says where a fold of the log into the projections failed after one that passed,
@@ -550,8 +552,10 @@ pub struct Hub<S: Store> {
     /// The rules that the daemon keeps ([`Given::rules`]), which the job of a hook asks (the module
     /// doc, The rules), and which take their file again after a scan (`listen.rs`).
     rules: Option<Arc<Rules>>,
+    /// What the rules of the sanitizer ask ([`Given::guards`]).
+    guards: Option<Arc<HomeGuards>>,
     /// The sessions that this home launched ([`Given::launches`]).
-    launches: Option<Arc<dyn Launches>>,
+    launches: LaunchesNow,
     /// The answers on their way into the sessions that asked (`inbox/send.rs`), or `None` until the part
     /// that holds the launched sessions said what takes them ([`Hub::answers_into`]).
     sends: Option<Sends>,
@@ -653,6 +657,9 @@ pub struct Given {
     /// the log (`through.rs`), or `None` to take each as it came. It passes the words of the items
     /// too, where `sanitizer` names no other.
     pub guard: Option<HomeSanitizer>,
+    /// What the rules of the sanitizer ask (`crate::sanitizer::guards`), to which the job of a hook says
+    /// what it knows beside its ask, or `None` where `rules` holds none of them.
+    pub guards: Option<Arc<HomeGuards>>,
     /// The word of the start of the daemon (`starting.rs`), to which the read of the whole log says
     /// how far it is, or `None` to say nothing.
     pub starting: Option<Arc<Starting>>,
@@ -1240,9 +1247,42 @@ struct Read {
     not_reached: Option<NotReached>,
     /// When the answer to `ask` is due.
     due: Option<ruled::Due>,
-    /// Whether the time of the answer had passed, so that no rule answered and nothing goes out.
-    late: bool,
+    /// Why no answer goes out, where none does.
+    nothing: Option<NoAnswer>,
     tested: Option<Tested>,
+}
+
+/// Why a hook gets no answer of the rules, so that its shim does what it does without a daemon.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NoAnswer {
+    /// The time of the answer had passed (`ruled.rs`, The time of an answer).
+    Late,
+    /// It is of a session that no launch of this home has (`ruled.rs`, A session that no launch has).
+    OfNoLaunch,
+    /// It is of a launch, and what the rules would be asked about does not read.
+    Unread,
+}
+
+impl NoAnswer {
+    /// What the shim is answered.
+    fn answer(self) -> Answer {
+        match self {
+            Self::Late => refused(
+                ErrorCode::Busy,
+                "The rules were not asked in the time of this hook.",
+            ),
+            // The shim takes it for a daemon that does not answer, and says why by the code.
+            Self::OfNoLaunch => Answer {
+                status: 503,
+                headers: headers(503, &[]),
+                ..refused(
+                    ErrorCode::NotFound,
+                    "No launch of this home has the session that this hook names.",
+                )
+            },
+            Self::Unread => refused(ErrorCode::BadBody, "The input of this hook does not read."),
+        }
+    }
 }
 
 /// The job of a request that the writer of the store runs, as the hub handed it over. The socket
@@ -2218,7 +2258,8 @@ where
             guard: given.guard,
             says,
             rules: given.rules,
-            launches: given.launches,
+            guards: given.guards,
+            launches: LaunchesNow::of(given.launches),
             sends: None,
             asks_within: ASK_MOST,
             #[cfg(test)]
@@ -2438,7 +2479,8 @@ where
     /// What reads an input before the hub is asked. Whoever hands the hub a text has it make its matcher
     /// first, off the lock of the hub.
     pub fn doors(&self) -> Doors {
-        Doors::new(self.guard.clone(), self.says.clone())
+        let launches = self.launches.clone();
+        Doors::new(self.guard.clone(), self.says.clone(), launches)
     }
 
     /// The sanitizer of the home.
@@ -2665,7 +2707,7 @@ where
 
     /// Knows the launches of `launches` from now on, in place of those that it knew.
     pub fn launched_by(&mut self, launches: Arc<dyn Launches>) {
-        self.launches = Some(launches);
+        self.launches.becomes(launches);
     }
 
     /// Takes telemetry of a harness through `receiver`, in place of the receiver of
@@ -3126,6 +3168,27 @@ where
         self.confirming = confirmed::Comparisons::new(confirming);
     }
 
+    /// What the file `sanitizer.toml` of the home adds from now on, as the registry gives it after a scan that
+    /// changed a definition. The log says where the file does not read, at which lines an entry does not hold, and that
+    /// nothing passes of what the file allows, once for each file.
+    pub fn define_sanitizer(&self, file: InForce) {
+        let Some(guard) = &self.guard else {
+            return;
+        };
+        if guard.adds(file) {
+            for line in guard.for_the_log() {
+                self.diagnostics.say(format!("hive daemon: {line}"));
+            }
+        }
+    }
+
+    /// The sanitizer of the home and what the rules ask of it, for a test.
+    #[cfg(test)]
+    pub(crate) fn guarded_by(&mut self, guard: HomeSanitizer, guards: Arc<HomeGuards>) {
+        self.guard = Some(guard);
+        self.guards = Some(guards);
+    }
+
     /// The standing rules of the inbox in force.
     #[cfg(test)]
     pub(crate) fn standing(&self) -> Arc<items::InForce> {
@@ -3521,8 +3584,8 @@ where
 
     /// [`Hub::serve_ready`], with what was read of the disk for the hook in `request`
     /// ([`Hub::reads_ahead`]). The list was asked of it `asks` times before: where it gives no answer in time
-    /// to a call that starts workers, the job says after which pause to hand the hook in again
-    /// ([`Kept::again`]).
+    /// to a call that starts workers, or that a rule closes, the job says after which pause to hand the hook in
+    /// again ([`Kept::again`]).
     pub fn serve_laid(
         &mut self,
         request: &Request<'_>,
@@ -3613,9 +3676,9 @@ where
         }
         let mut adapters = self.adapters.iter().map(|adapter| adapter.declaration());
         let of = adapters.find(|of| of.harness.as_str() == harness)?;
-        let launches = self.launches.as_deref()?;
+        let launches = self.launches.now()?;
         let session = call.session.as_str();
-        of.tested(&ruled::launched_with(harness, session, framed, launches)?)
+        of.tested(&ruled::launched_with(harness, session, framed, &*launches)?)
             .ok()?;
         Some(of)
     }
@@ -4265,7 +4328,7 @@ where
         let back = self.back();
         let settle = fold::Back::settle(back.as_ref(), |_| {});
         let (hub_clock, hub_entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
-        let launches = self.launches.clone();
+        let launches = self.launches.now();
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
@@ -5238,11 +5301,17 @@ where
         }
         // What the log and the record of the ends take is read from the masked input, and what decides
         // from the input as it came (`through.rs`).
-        let (through, masked) = match origin.reading() {
+        let is_live = matches!(origin, Origin::Posted(..));
+        let is_of_a_launch = is_live && ruled::is_of_a_launch(request.headers);
+        let reading = match origin.reading() {
             Some(reading) => reading.clone(),
+            None if is_live => {
+                AsRead::posted(self.through(), (harness, request.body), &self.launches)
+            }
             None => AsRead::of(self.through(), request.body),
-        }
-        .into_parts();
+        };
+        let (in_text, launched) = (reading.seen(), reading.launched());
+        let (through, masked) = reading.into_parts();
         if let Some(withheld) = masked.as_ref().and_then(|masked| masked.withheld.as_ref()) {
             self.diagnostics.say(withheld_line(harness, withheld));
         }
@@ -5306,7 +5375,6 @@ where
             Origin::Posted(since, _, _, before, _) => (None, Some(since), before),
         };
         let laid = origin.laid().cloned();
-        let is_live = matches!(origin, Origin::Posted(..));
         // The frame of the spool says the process of the harness, or that the harness named none, where its
         // shim wrote it (`spool.rs`): one that does not say it may be of a harness that names itself. A hook that
         // comes live says so where a command of Hive posts it and names no process, and neither the status line
@@ -5331,6 +5399,7 @@ where
         // doc, The rules).
         let rules = self.rules.clone().zip(since);
         let list = self.rules.clone();
+        let guards = self.guards.clone();
         let shim = match origin {
             Origin::Spooled(note, ..) => Some(ruled::Shim::of(note)),
             Origin::Posted(..) => None,
@@ -5339,17 +5408,27 @@ where
         let asks_within = self.asks_within;
         #[cfg(test)]
         let pauses = self.pauses.clone();
-        let launches = self.launches.clone();
+        let launches = self.launches.now();
+        // The version of the launch that the adapter and the rules are told. Of a hook that was posted it is the one
+        // that was asked for as its input was read, by which the text was searched for the rules or was not.
+        let stated_by = {
+            let (harness, body) = (harness.clone(), Arc::clone(&body));
+            let launches = launches.clone();
+            move || match &framed {
+                Some(_) => ruled::known(&harness, &body, framed.as_ref(), launches.as_deref()),
+                None => launched.clone(),
+            }
+        };
         // Whether the input gives an event or a question, with ids that nobody keeps: one that gives neither
         // brings no session back.
         let gives = {
-            let (adapter, harness) = (Arc::clone(&adapter), harness.clone());
+            let (adapter, stated_by) = (Arc::clone(&adapter), stated_by.clone());
             let (source, body) = (source.clone(), Arc::clone(&body));
-            let (framed, launches) = (framed.clone(), launches.clone());
+            let launches = launches.clone();
             let seed = stamp.map_or([0; 16], |stamp| stamp.seed);
             let sources = Drawn::of(Some(Stamp { at: fired, seed }), &hub_clock, &hub_entropy);
             move |viewed: &Viewed| {
-                let stated = ruled::known(&harness, &body, framed.as_ref(), launches.as_deref());
+                let stated = stated_by();
                 let input = Input::new(&source, &body).with_stated(stated.as_ref());
                 observed_beside(
                     (adapter.as_ref(), input),
@@ -5366,7 +5445,7 @@ where
             self.look_at(back, harness, &body, Box::new(gives))
         });
         let job = move |writer: &mut S, view: Viewing<S>| {
-            let stated = ruled::known(&harness, &body, framed.as_ref(), launches.as_deref());
+            let stated = stated_by();
             let mut taking = taking;
             let read = masked.as_ref().map_or(&body[..], |masked| &masked.text);
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
@@ -5486,12 +5565,26 @@ where
                 .and_then(|first| lock(&answers).of(&first));
             let closed = (rules.as_ref().zip(ask.as_ref()))
                 .and_then(|((rules, _), ask)| ruled::closed_by(rules.asker(), ask.point, ask.can));
+            // A hook of a launch whose session no launch has: its point, of which no rule is asked, and the rule for
+            // which its shim holds what passes.
+            let of_no_launch = (rules.as_ref())
+                .filter(|_| is_of_a_launch && stated.is_none())
+                .and_then(|(rules, _)| {
+                    let (point, _) = adapter.hooked(&body, None)?;
+                    Some((point, ruled::of_no_launch(rules.asker(), point)?))
+                });
+            // The rule of the sanitizer that searches the text of the ask, which goes on by no silence.
+            let searched = (rules.as_ref().zip(ask.as_ref())).and_then(|((rules, _), ask)| {
+                ruled::searched_by(rules.asker(), ask.point, ask.can)
+            });
             let due = since.zip(ask.as_ref()).map(|(since, ask)| {
-                let point = (ask.point, step::is_of_workers(ask));
+                let point = (ask.point, step::is_of_workers(ask) || searched.is_some());
                 ruled::Due::of(since, &harness, point, closed.is_some())
             });
             let mut not_reached = None;
-            let mut too_late = false;
+            let does_not_read =
+                is_of_a_launch && ask.is_none() && home_guards::does_not_read(&body);
+            let mut nothing = does_not_read.then_some(NoAnswer::Unread);
             let mut asked_again = None;
             // At which level the router asks about the call, and the rule that closes it, where no other does.
             let level = (spawned.as_ref().zip(rules.as_ref()).zip(ask.as_ref()))
@@ -5511,7 +5604,10 @@ where
             {
                 spawned.refused_by_its_shim(&events);
             }
-            let asks = rules.filter(|_| known.is_none()).zip(due).zip(ask.clone());
+            let asks = rules
+                .filter(|_| known.is_none() && of_no_launch.is_none())
+                .zip(due)
+                .zip(ask.clone());
             let mut decided = asks.and_then(|(((rules, _), due), mut ask)| {
                 let point = ask.point;
                 let now = hub_clock.now();
@@ -5541,10 +5637,25 @@ where
                         let views = (&viewed.tree, &viewed.told);
                         ask.starts_on = spawned.open(&ask, &rules, input, &events, views);
                     }
+                    // What takes time for the sanitizer is done here, and the ask has what is left.
+                    let guards = guards.as_ref().filter(|_| stated.is_some());
+                    if let Some(guards) = guards {
+                        let run = ask.run.and_then(|run| viewed.tree.run(run));
+                        let beside = home_guards::Beside {
+                            project: run.map(|run| run.project),
+                            before: in_text.clone(),
+                        };
+                        guards.put(beside, &ask.subject);
+                    }
                     let within = due.asks_within(hub_clock.now(), asks_within);
                     let mut decided = rules.decide(ask, cache, within, hub_clock.as_ref());
                     ruled::let_go(&mut decided, &harness, &body);
-                    if of_router && step::is_missed(&decided.asked) {
+                    ruled::refuses_what_nobody_is_asked(&mut decided, &harness, &body);
+                    // A call that a rule closes would be refused for want of an answer alone, and so would a
+                    // text that is searched be held back.
+                    let is_closed = closed.is_some() && point == Point::ToolAboutToRun;
+                    let is_asked_again = of_router || is_closed || searched.is_some();
+                    if is_asked_again && step::is_missed(&decided.asked) {
                         asked_again = before.and_then(|asks| due.asks_again(hub_clock.now(), asks));
                     }
                     if of_router {
@@ -5553,17 +5664,31 @@ where
                             spawned.words(&mut decided);
                         }
                     }
+                    // What the sanitizer knew before the ask is said all the same.
+                    if let Some(guards) = guards {
+                        ruled::heard::heard_after_all(guards, &mut decided);
+                    }
                     not_reached = NotReached::of(&decided, rules.asker().last_asked());
-                    // The shim gave up while the list was asked.
-                    (!due.is_over(hub_clock.now())).then_some(decided)
+                    // The shim gave up while the list was asked, or holds back a text that nobody judged.
+                    let is_unjudged = guards.is_none()
+                        && searched.is_some()
+                        && matches!(decided.asked, RulesAsked::Unreached { .. });
+                    (!is_unjudged && !due.is_over(hub_clock.now())).then_some(decided)
                 };
                 if decided.is_none() {
-                    too_late = true;
+                    nothing = Some(NoAnswer::Late);
                     let is_let_go = ruled::is_let_go(point, &harness, &body);
-                    not_reached = Some(NotReached::too_late(point, closed_at, is_let_go));
+                    not_reached = Some(match (closed_at, searched.clone()) {
+                        (None, Some(searches)) => NotReached::unsearched(point, searches),
+                        (closed_at, _) => NotReached::too_late(point, closed_at, is_let_go),
+                    });
                 }
                 decided
             });
+            if let Some((point, rule)) = of_no_launch {
+                nothing = Some(NoAnswer::OfNoLaunch);
+                not_reached = Some(NotReached::of_no_launch(point, rule));
+            }
             if let Some(decided) = &mut decided {
                 where_logged(&mut decided.ask);
             }
@@ -5769,7 +5894,7 @@ where
                         ruled,
                         not_reached,
                         due,
-                        late: too_late,
+                        nothing,
                         tested,
                     })),
                 });
@@ -5896,7 +6021,7 @@ where
                     ruled,
                     not_reached,
                     due,
-                    late: too_late,
+                    nothing,
                     tested,
                 })),
             })
@@ -6011,7 +6136,7 @@ where
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let back = self.back();
         let settle = fold::Back::settle(back.as_ref(), |_| {});
-        let launches = self.launches.clone();
+        let launches = self.launches.now();
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
@@ -6824,13 +6949,9 @@ where
                 if let Some(not) = &read.not_reached {
                     self.count_late(not);
                 }
-                // The time of the answer passed, so none goes out (`ruled.rs`, The time of an
-                // answer). The input is taken all the same.
-                if read.late {
-                    return refused(
-                        ErrorCode::Busy,
-                        "The rules were not asked in the time of this hook.",
-                    );
+                // The input is taken all the same.
+                if let Some(nothing) = read.nothing {
+                    return nothing.answer();
                 }
                 // A hook that waits is answered with what the list in force answered, in the form
                 // of its harness, and a hook that waits for nothing is answered with nothing.

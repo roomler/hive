@@ -3468,7 +3468,7 @@ fn a_call_that_the_hook_and_the_stream_of_a_launched_session_ask_of_is_one_item(
 /// Posts the hook as [`post`] does, stating the version `version` of its harness.
 fn post_stating(hubbed: &mut Hubbed, ms: u64, seed: u8, point: &str, more: &str, version: &str) {
     let input = format!(
-        r#"{{"hook_event_name":"{point}","session_id":"s1","prompt_id":"p1","cwd":"/work/shop"{more}}}"#
+        r#"{{"hook_event_name":"{point}","session_id":"s1","prompt_id":"p1","permission_mode":"default","cwd":"/work/shop"{more}}}"#
     );
     let stamp = format!("{}.{}", T0 + ms, format!("{seed:02x}").repeat(16));
     let token = hubbed.token.clone();
