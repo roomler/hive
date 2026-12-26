@@ -15,10 +15,12 @@
 //! that runs nothing else of them.
 
 use std::collections::BTreeSet;
-use std::io::{self, Read as _, Write as _};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -77,9 +79,11 @@ const WAIT: Duration = Duration::from_secs(60);
 /// The pause between two looks for what nothing signals, a channel timeout.
 const TICK: Duration = Duration::from_millis(10);
 
-/// The budget of one hook of the form `command`, at the 99th percentile: Hive's share of its round
-/// trip, from the start of the shim's process to its end, above the start of an empty process of
-/// the system measured in turn with it (the doc of the load test).
+/// The budget of one hook at the 99th percentile: Hive's share of its round trip. Of the form `command`
+/// it is the time from the start of the shim's process to its end, above the start of an empty process
+/// of the system. Of the form `http` it is the time from the connect to the whole answer, above that of
+/// a stand-in for the daemon ([`stand_in`]). Both are measured in turn with the hook (the doc of the load
+/// tests).
 const BUDGET: Duration = Duration::from_millis(50);
 
 /// The bound of the round trip of one hook at the 99th percentile, the start of its process
@@ -87,8 +91,30 @@ const BUDGET: Duration = Duration::from_millis(50);
 /// start of an empty process took beside it.
 const HANG: Duration = Duration::from_secs(1);
 
-/// The calls of the budget, in each case.
+/// The calls of the budget of a hook of the form `command`, in each case.
 const CALLS: usize = 100;
+
+/// The calls of the budget of a hook of the form `http`, in each case: more than of the form `command`,
+/// since a second in which the disk is slow holds a few of them, and the second slowest of a hundred is
+/// the 99th percentile already.
+const HTTP_CALLS: usize = 1000;
+
+/// How many calls of the form `http` go over one connection before the next opens a new one. The
+/// documents of the harness do not say whether it keeps a connection for its next hook, so both are
+/// measured: one call in ten holds a connect and the first request of a connection, far more than the one
+/// in a hundred that the 99th percentile passes over. With a connection for each call a run would take
+/// thousands of ports. Windows and macOS have 16,384 for all that runs there, and hold that of a closed
+/// connection for a while.
+const KEPT: usize = 10;
+
+/// What the stand-in for the daemon writes for each hook: a page of the journal of the store.
+const PAGE: [u8; 4096] = [0; 4096];
+
+/// What the share of a hook of the form `command` is above.
+const EMPTY: &str = "an empty process";
+
+/// What the share of a hook of the form `http` is above.
+const STAND_IN: &str = "a stand-in for the daemon";
 
 /// How long the stand-in for a slow daemon holds each request of a hook before it closes the
 /// connection unanswered ([`slow_daemon`]): far above the budget, and far below [`HANG`].
@@ -266,7 +292,7 @@ fn empty(work: &Path) -> Command {
 
 /// `calls` calls of `hook` and of `floor` in turn, one of each in each call, `hook` first in one
 /// call and `floor` first in the next, so that what slows the machine for a while slows both alike:
-/// the round trip of the hook and the start of the empty process of each call.
+/// the round trip of the hook and the floor of each call.
 fn in_turn(
     calls: usize,
     mut hook: impl FnMut(usize) -> Duration,
@@ -285,24 +311,26 @@ fn in_turn(
         .collect()
 }
 
-/// The round trips of the hooks of a case and the starts of an empty process in turn with them, and
-/// what the budget reads of them.
+/// The round trips of the hooks of a case and what was measured in turn with them, the floor, which
+/// holds nothing of Hive, and what the budget reads of them.
 struct Share {
+    /// What the floor is: [`EMPTY`] or [`STAND_IN`].
+    beside: &'static str,
     /// The 50th, the 90th and the 99th percentiles and the most of the round trips of the hooks.
     hook: [Duration; 4],
-    /// The same of the starts of the empty process.
+    /// The same of the floor.
     floor: [Duration; 4],
-    /// The 99th percentile of the hooks less that of the empty process.
+    /// The 99th percentile of the hooks less that of the floor.
     apart: Duration,
-    /// The 99th percentile of the differences of the calls: each hook less the empty process of its
-    /// own call, where a difference below nothing counts as nothing.
+    /// The 99th percentile of the differences of the calls: each hook less the floor of its own call,
+    /// where a difference below nothing counts as nothing.
     paired: Duration,
 }
 
 impl Share {
-    /// What the budget reads of `calls`: the round trip of a hook and the start of an empty process
-    /// in each call ([`in_turn`]).
-    fn of(calls: &[(Duration, Duration)]) -> Self {
+    /// What the budget reads of `calls`: the round trip of a hook and the floor, which is `beside`, in
+    /// each call ([`in_turn`]).
+    fn of(calls: &[(Duration, Duration)], beside: &'static str) -> Self {
         let hook = percentiles(calls.iter().map(|&(hook, _)| hook).collect());
         let floor = percentiles(calls.iter().map(|&(_, floor)| floor).collect());
         let [_, _, paired, _] = percentiles(
@@ -312,6 +340,7 @@ impl Share {
                 .collect(),
         );
         Self {
+            beside,
             hook,
             floor,
             apart: hook[2].saturating_sub(floor[2]),
@@ -336,8 +365,9 @@ impl Share {
         }
         if holds == Holds::Share && self.held() > BUDGET {
             return Err(format!(
-                "Hive's share of a hook with {case} is {:?} at the 99th percentile, over the budget of {BUDGET:?}: the round trip took {at_99:?} and the start of an empty process {:?}",
+                "Hive's share of a hook with {case} is {:?} at the 99th percentile, over the budget of {BUDGET:?}: the round trip took {at_99:?} and {} in turn with it {:?}",
                 self.held(),
+                self.beside,
                 self.floor[2]
             ));
         }
@@ -350,9 +380,9 @@ impl Share {
         let [floor_half, floor_ninety, floor_99, floor_all] = self.floor;
         format!(
             "{case}: p50 {half:?}, p90 {ninety:?}, p99 {at_99:?}, most {all:?} over {calls} calls\n\
-             \x20 an empty process in turn: p50 {floor_half:?}, p90 {floor_ninety:?}, p99 {floor_99:?}, most {floor_all:?}\n\
+             \x20 {} in turn: p50 {floor_half:?}, p90 {floor_ninety:?}, p99 {floor_99:?}, most {floor_all:?}\n\
              \x20 Hive's share at p99: {:?} the difference of the two p99, {:?} the p99 of the differences of the calls",
-            self.apart, self.paired
+            self.beside, self.apart, self.paired
         )
     }
 }
@@ -386,6 +416,112 @@ fn slow_daemon(home: &Path) {
             });
         }
     });
+}
+
+/// Reads a message of HTTP whole: its head, and its body, as long as the head says.
+fn message(from: &mut impl BufRead) -> io::Result<(String, Vec<u8>)> {
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        if from.read_line(&mut head)? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    let length = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0; length];
+    from.read_exact(&mut body)?;
+    Ok((head, body))
+}
+
+/// A stand-in for the daemon that answers a hook of the form `http` with what every daemon has to do
+/// for it on this machine, and with nothing of Hive: it reads the hook whole, a thread that writes for
+/// all of them writes a [`PAGE`] to the end of `file`, as the writer of the store writes a commit to its
+/// journal, and it answers once the page is written. Behind the answer a third thread syncs the file, as
+/// the store syncs its journal. The answer waits for no sync, but the system may have the write wait for
+/// the end of a sync of the same file, for as long as the disk takes. So `file` stands in the home of
+/// the daemon, on the disk of its journal. The writer holds the hook of the number `n`, from 0 on, for as
+/// long as `holds` says.
+fn stand_in(file: &Path, holds: impl Fn(usize) -> Duration + Send + 'static) -> StandIn {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the stand-in binds a port");
+    let address = listener.local_addr().expect("the port of the stand-in");
+    let mut written = File::create(file).expect("the file of the stand-in is made");
+    // A handle of its own, as the syncer of the store has one: Windows has one handle do one thing at a time.
+    let synced = OpenOptions::new().write(true).open(file);
+    let synced = synced.expect("the file of the stand-in opens again");
+    let (wakes, woken) = mpsc::channel::<()>();
+    let syncs = thread::spawn(move || {
+        while woken.recv().is_ok() {
+            // One sync is for every page before it.
+            while woken.try_recv().is_ok() {}
+            synced.sync_data().expect("the stand-in syncs its file");
+        }
+    });
+    let (hands, handed) = mpsc::channel::<mpsc::Sender<()>>();
+    let writes = thread::spawn(move || {
+        let (_never, nothing) = mpsc::channel::<()>();
+        for (n, done) in handed.into_iter().enumerate() {
+            let _ = nothing.recv_timeout(holds(n));
+            written
+                .write_all(&PAGE)
+                .expect("the stand-in writes a page");
+            let _ = done.send(());
+            let _ = wakes.send(());
+        }
+    });
+    let ends = Arc::new(AtomicBool::new(false));
+    let ended = Arc::clone(&ends);
+    let takes = thread::spawn(move || {
+        for stream in listener.incoming() {
+            if ended.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(stream) = stream else { continue };
+            let hands = hands.clone();
+            thread::spawn(move || {
+                let mut hooks = BufReader::new(&stream);
+                // Until the connection is closed. Whoever posts says so where an answer does not come.
+                while message(&mut hooks).is_ok() {
+                    let (tells, told) = mpsc::channel();
+                    hands.send(tells).expect("the writer of the stand-in runs");
+                    told.recv().expect("the page of the hook is written");
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+                    if (&stream).write_all(answer).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    StandIn {
+        address,
+        ends,
+        threads: vec![takes, writes, syncs],
+    }
+}
+
+/// A stand-in that runs ([`stand_in`]), until this goes: then its threads end, and nothing holds its
+/// file, so that the folder of the file can go. Its writer ends once every connection to it is closed,
+/// so what posts to it is made after it, and goes first.
+struct StandIn {
+    address: SocketAddr,
+    ends: Arc<AtomicBool>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        self.ends.store(true, Ordering::SeqCst);
+        // The connection has the thread that takes them look whether the stand-in ends.
+        if TcpStream::connect(self.address).is_ok() {
+            for thread in self.threads.drain(..) {
+                let _ = thread.join();
+            }
+        }
+    }
 }
 
 /// The events of the log of the daemon of `home`, through the API, in the order of the log.
@@ -1738,7 +1874,7 @@ fn the_budget_holds_the_share_of_hive_and_not_the_start_of_a_process() {
     let slow_floor: Vec<_> = (0..100)
         .map(|n| (ms(200 + n + 10 + n % 10), ms(200 + n)))
         .collect();
-    let share = Share::of(&slow_floor);
+    let share = Share::of(&slow_floor, EMPTY);
     assert!(
         share.hook[2] > BUDGET,
         "{}",
@@ -1749,7 +1885,7 @@ fn the_budget_holds_the_share_of_hive_and_not_the_start_of_a_process() {
     let slow_hive: Vec<_> = (0..100)
         .map(|n| (ms(10 + n % 10 + 90), ms(10 + n % 10)))
         .collect();
-    let slow_hive = Share::of(&slow_hive);
+    let slow_hive = Share::of(&slow_hive, EMPTY);
     let why = slow_hive
         .judged("a slow hook", Holds::Share)
         .expect_err("a hook that Hive makes slow fails");
@@ -1759,7 +1895,7 @@ fn the_budget_holds_the_share_of_hive_and_not_the_start_of_a_process() {
     let hangs: Vec<_> = (0..100)
         .map(|n| (ms(1200 + n + 10), ms(1200 + n)))
         .collect();
-    let hangs = Share::of(&hangs);
+    let hangs = Share::of(&hangs, EMPTY);
     for holds in [Holds::Share, Holds::Bound] {
         let why = hangs
             .judged("a hook that hangs", holds)
@@ -1769,8 +1905,8 @@ fn the_budget_holds_the_share_of_hive_and_not_the_start_of_a_process() {
 }
 
 /// The share of a hook of the form `command` is held everywhere but on a runner that GitHub
-/// hosts, of any system, and the round trip of a hook of the form `http` everywhere but on a
-/// runner of Windows that GitHub hosts: both are held where the variable is not set, as on a
+/// hosts, of any system, and that of a hook of the form `http` everywhere but on a runner of
+/// Windows that GitHub hosts: both are held where the variable is not set, as on a
 /// person's machine, and where it names a runner that GitHub does not host.
 #[test]
 fn the_share_is_held_everywhere_but_on_a_runner_hosted_by_github() {
@@ -1824,13 +1960,14 @@ fn the_share_is_held_everywhere_but_on_a_runner_hosted_by_github() {
 /// nothing of it. The test knows a runner that GitHub hosts by the variable `RUNNER_ENVIRONMENT`,
 /// which GitHub sets to `github-hosted` on such a runner, as the load test of the daemon does.
 ///
-/// The round trip of a hook of the form `http` is held within the budget on every runner but a
-/// runner of Windows that GitHub hosts, those of Linux and macOS that GitHub hosts included. It
-/// starts no process and makes no keep of the spool, so it is the daemon's own path of an answer.
-/// On those runners of Linux it went past the budget at the 99th percentile in 12 rounds of 18, at
+/// Hive's share of a hook of the form `http` is held within the budget on every runner but a
+/// runner of Windows that GitHub hosts, those of Linux and macOS that GitHub hosts included. Such a hook
+/// starts no process and makes no keep of the spool, so its round trip is the daemon's own path of an
+/// answer, and its share is above that of a stand-in for the daemon ([`stand_in`]).
+/// On those runners of Linux the round trip went past the budget at the 99th percentile in 12 rounds of 18, at
 /// 92 to 266 ms, while each answer of a hook waited for a sync of the store, and in none, at 1 to
 /// 42 ms, once none did (block B14). On a runner of Windows that GitHub hosts its test prints the
-/// 99th percentile and holds each round trip within [`HANG`] alone: it was past the budget there
+/// share and holds each round trip within [`HANG`] alone: the round trip was past the budget there
 /// while each answer waited for a sync of the store.
 mod load {
     use super::*;
@@ -1864,9 +2001,8 @@ mod load {
     /// each other. The test prints both.
     ///
     /// The round trip itself is held to [`HANG`], far above the start of any process, so that a
-    /// hook that hangs fails whatever the start of a process took beside it. The budget of the
-    /// form `http`, which starts no process, is its round trip (block B12, design item 7), and no
-    /// hook of that form exists yet.
+    /// hook that hangs fails whatever the start of a process took beside it. A hook of the form
+    /// `http` starts no process, and has a test of its own below.
     ///
     /// The binary that the checks of a change test is built with coverage measured (`cargo
     /// llvm-cov`), and such a binary writes the counts of its run into a file at its end: the file
@@ -1985,7 +2121,7 @@ mod load {
             ("the daemon up", up, true),
             ("an end with hooks beside it, the daemon up", at_ends, true),
         ] {
-            let share = Share::of(&calls);
+            let share = Share::of(&calls, EMPTY);
             println!("{}", share.said(case, CALLS));
             if holds && let Err(why) = share.judged(case, here) {
                 over.push(why);
@@ -2023,7 +2159,7 @@ mod load {
         let floor = |n: usize| timed(empty(&work), &waited[n % waited.len()]);
         // The first hook makes the folders of the spool.
         let _ = hook(0);
-        let share = Share::of(&in_turn(SLOW_CALLS, hook, floor));
+        let share = Share::of(&in_turn(SLOW_CALLS, hook, floor), EMPTY);
         let case = format!("a daemon that holds each hook for {SLOW:?}");
         println!("{}", share.said(&case, SLOW_CALLS));
         assert!(
@@ -2065,55 +2201,71 @@ mod load {
         Some((address, head))
     }
 
-    /// Posts the input of `fired` as the harness posts a hook of the form `http`, on a connection
-    /// of its own, and gives how long the round trip took on the real clock that the budget is
-    /// about: from the connect to the whole answer, which is `200`.
-    fn posted(settings: &Settings, fired: &Fired) -> Duration {
-        let (address, head) = http_of(settings, fired).expect("a hook of the form http");
-        let deadline = Deadline::after(WAIT);
-        let mut stream = TcpStream::connect(address)
-            .unwrap_or_else(|why| panic!("no connection to the daemon: {why}"));
-        stream.set_read_timeout(Some(WAIT)).expect("a timeout");
-        stream
-            .write_all(head.as_bytes())
-            .and_then(|()| stream.write_all(fired.input.as_bytes()))
-            .unwrap_or_else(|why| panic!("the hook is not sent: {why}"));
-        let mut answer = Vec::new();
-        let mut byte = [0_u8; 1];
-        while !answer.ends_with(b"\r\n\r\n") {
-            stream
-                .read_exact(&mut byte)
-                .unwrap_or_else(|why| panic!("the head of the answer does not come: {why}"));
-            answer.push(byte[0]);
-        }
-        let head = String::from_utf8_lossy(&answer).into_owned();
-        let length = head
-            .split("\r\n")
-            .filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-            .unwrap_or(0);
-        let mut body = vec![0; length];
-        stream
-            .read_exact(&mut body)
-            .unwrap_or_else(|why| panic!("the body of the answer does not come: {why}"));
-        let took = WAIT.saturating_sub(deadline.left());
-        assert!(
-            head.starts_with("HTTP/1.1 200"),
-            "the daemon takes the hook at {}: {head}{}",
-            fired.point,
-            String::from_utf8_lossy(&body)
-        );
-        took
+    /// Where hooks of the form `http` are posted, each once the one before it is answered: over a
+    /// connection that is kept for [`KEPT`] of them.
+    struct Posts {
+        address: SocketAddr,
+        kept: Option<BufReader<TcpStream>>,
+        posted: usize,
     }
 
-    /// How long the points of `beat`, fired together, took until the daemon answered each: the
-    /// harness waits for every hook of the form `http`.
-    fn together(settings: &Settings, beat: &[Fired]) -> Duration {
+    impl Posts {
+        fn to(address: SocketAddr) -> Self {
+            Self {
+                address,
+                kept: None,
+                posted: 0,
+            }
+        }
+
+        /// Posts `input` behind `head` and gives how long the round trip took on the real clock that the
+        /// budget is about: from the connect, where a new connection is due, to the whole answer, which
+        /// is `200`.
+        fn post(&mut self, head: &str, input: &str) -> Duration {
+            if self.posted.is_multiple_of(KEPT) {
+                self.kept = None;
+            }
+            self.posted += 1;
+            let hook = [head, input].concat();
+            let deadline = Deadline::after(WAIT);
+            let on = self.kept.get_or_insert_with(|| {
+                let stream = TcpStream::connect(self.address)
+                    .unwrap_or_else(|why| panic!("no connection for the hook: {why}"));
+                stream.set_nodelay(true).expect("no delay");
+                stream.set_read_timeout(Some(WAIT)).expect("a timeout");
+                BufReader::new(stream)
+            });
+            on.get_mut()
+                .write_all(hook.as_bytes())
+                .unwrap_or_else(|why| panic!("the hook is not sent: {why}"));
+            let (head, body) =
+                message(on).unwrap_or_else(|why| panic!("the answer does not come whole: {why}"));
+            let took = WAIT.saturating_sub(deadline.left());
+            assert!(
+                head.starts_with("HTTP/1.1 200"),
+                "the hook is taken: {head}{}",
+                String::from_utf8_lossy(&body)
+            );
+            took
+        }
+
+        /// Posts the input of `fired` as the harness posts a hook of the form `http`, with the head that
+        /// the settings give it.
+        fn posted(&mut self, settings: &Settings, fired: &Fired) -> Duration {
+            let (_, head) = http_of(settings, fired).expect("a hook of the form http");
+            self.post(&head, &fired.input)
+        }
+    }
+
+    /// How long the points of `beat`, fired together, each over the connection of its place in `over`,
+    /// took until each was answered: the harness waits for every hook of the form `http`.
+    fn together(settings: &Settings, beat: &[Fired], over: &mut [Posts]) -> Duration {
+        assert!(beat.len() <= over.len(), "a connection for each hook");
         thread::scope(|scope| {
             let posts: Vec<_> = beat
                 .iter()
-                .map(|fired| scope.spawn(move || posted(settings, fired)))
+                .zip(over)
+                .map(|(fired, over)| scope.spawn(move || over.posted(settings, fired)))
                 .collect();
             posts
                 .into_iter()
@@ -2123,18 +2275,37 @@ mod load {
         })
     }
 
-    /// The round trip of a hook of the form `http`, which the harness posts itself with no process
-    /// and so with no start of a process beneath it: within [`BUDGET`] at the 99th percentile over
-    /// a hundred calls with the daemon up, and at the ends of a turn and of a call the hooks of
-    /// that form of the points fired together there, each round trip within [`HANG`]. The end of
-    /// a turn itself is a command, as every point that a rule can close is. On a runner of Windows
-    /// that GitHub hosts the 99th percentile is printed and not held, and on every other runner it
-    /// is held, those of Linux and macOS that GitHub hosts included: it is the daemon's own path
-    /// of an answer (the doc of the module). Each call posts the input of a point of a case of the
-    /// fake harness to the URL that the settings name, with the headers of its handler and so the
-    /// key of the daemon, as the fake harness posts it.
+    /// Hive's share of the round trip of a hook of the form `http`, which the harness posts itself with
+    /// no process and so with no start of a process beneath it: within [`BUDGET`] at the 99th percentile
+    /// over [`HTTP_CALLS`] calls with the daemon up, and at the ends of a turn and of a call the hooks of
+    /// that form of the points fired together there, each round trip within [`HANG`]. The end of a turn
+    /// itself is a command, as every point that a rule can close is. On a runner of Windows that GitHub
+    /// hosts the share is printed and not held, and on every other runner it is held, those of Linux and
+    /// macOS that GitHub hosts included (the doc of the module). Each call posts the input of a point of
+    /// a case of the fake harness to the URL that the settings name, with the headers of its handler and
+    /// so the key of the daemon, as the fake harness posts it. The calls go over connections that are kept
+    /// for [`KEPT`] of them.
+    ///
+    /// Each call goes in turn with the same request to a stand-in that holds nothing of Hive
+    /// ([`stand_in`]), and the share is the difference of the two 99th percentiles, as that of the form
+    /// `command` is. The daemon answers once the commit of the hook is written and waits for no sync. But
+    /// where the hook before it left a sync of the journal running, the system may have the write of the
+    /// commit wait for the end of it. On a machine of Linux with ext4 whose disk other work shares, calls
+    /// took 30 ms and more in 3 of 100 rounds of 1,000. In the one of them that was measured inside the
+    /// store, the disk took 28 to 172 ms for each sync over 0.7 s: a commit took 101 ms beside a sync of
+    /// 172, and 45 beside one of 60, and nothing else of the daemon was slow. The stand-in took up to
+    /// 56 ms there, and 2.5 at the most with no file to write. Of those calls, the 99th percentile of a
+    /// hundred was past the budget 2 times in 1,000, and the share over 1,000 calls was 5 ms at the most.
+    /// Over 400 calls the share was past it once in 150 rounds, while a gigabyte was written to that disk
+    /// beside it. Over 1,000 calls it was 24 ms at the most in eight rounds beside such a gigabyte, and
+    /// 16 ms in 100 rounds without one.
+    ///
+    /// On such a disk a daemon that syncs before it answers may be as slow as the stand-in, so no time tells
+    /// the two apart. That an answer waits for no sync is held with the sync held open, by
+    /// `a_job_handed_as_written_is_answered_with_no_sync_between_its_commit_and_its_answer` of the store
+    /// and by `an_answer_that_holds_a_call_back_waits_for_no_sync` of the daemon.
     #[test]
-    fn the_round_trip_of_a_hook_of_the_form_http_stays_within_fifty_ms_at_p99_over_100_calls() {
+    fn the_share_of_hive_in_a_hook_of_the_form_http_stays_within_fifty_ms_at_p99_over_1000_calls() {
         let _turn = turn();
         let mut daemon = Daemon::start(Path::new(HIVE), WAIT)
             .unwrap_or_else(|why| panic!("the daemon of the test does not start: {why}"));
@@ -2149,9 +2320,16 @@ mod load {
             .filter(|fired| http_of(&settings, fired).is_some())
             .collect();
         assert!(!points.is_empty(), "the case holds hooks of the form http");
-        let up: Vec<Duration> = (0..CALLS)
-            .map(|n| posted(&settings, &points[n % points.len()]))
-            .collect();
+        // In the home, so on the disk of the journal of the daemon.
+        let floor = stand_in(&daemon.home().join("stand-in"), |_| Duration::ZERO);
+        let (daemons, _) = http_of(&settings, &points[0]).expect("a hook of the form http");
+        let point = |n: usize| &points[n % points.len()];
+        let (mut hive, mut beside) = (Posts::to(daemons), Posts::to(floor.address));
+        let up = in_turn(
+            HTTP_CALLS,
+            |n| hive.posted(&settings, point(n)),
+            |n| beside.posted(&settings, point(n)),
+        );
         let ends: Vec<(bool, Vec<Fired>)> = Case::all()
             .flat_map(|case| case.beats(&run))
             .filter_map(|beat| match beat {
@@ -2174,28 +2352,71 @@ mod load {
             "an end of a turn with hooks of the form http beside it: {ends:#?}"
         );
         let ends: Vec<Vec<Fired>> = ends.into_iter().map(|(_, posted)| posted).collect();
-        let at_ends: Vec<Duration> = (0..CALLS)
-            .map(|n| together(&settings, &ends[n % ends.len()]))
-            .collect();
+        let end = |n: usize| &ends[n % ends.len()];
+        let most = ends.iter().map(Vec::len).max().unwrap_or_default();
+        let all = |address| -> Vec<Posts> { (0..most).map(|_| Posts::to(address)).collect() };
+        let (mut hive, mut beside) = (all(daemons), all(floor.address));
+        let at_ends = in_turn(
+            HTTP_CALLS,
+            |n| together(&settings, end(n), &mut hive),
+            |n| together(&settings, end(n), &mut beside),
+        );
         let stopped = daemon
             .stop(WAIT)
             .unwrap_or_else(|why| panic!("the daemon does not stop: {why}"));
         assert!(!stopped.api_file_left, "{stopped:?}");
-        let holds = Holds::here(Hooked::Http);
-        for (case, took) in [
-            ("with the daemon up", up),
-            ("at an end with hooks beside it", at_ends),
+        let here = Holds::here(Hooked::Http);
+        let mut over = Vec::new();
+        for (case, calls) in [
+            ("the form http and the daemon up", up),
+            ("the form http at an end with hooks beside it", at_ends),
         ] {
-            let [p50, p90, p99, most] = percentiles(took);
-            let said = format!(
-                "the form http, {case}, over {CALLS} calls: p50 {p50:?}, p90 {p90:?}, p99 {p99:?}, the most {most:?}"
-            );
-            println!("{said}");
-            assert!(most <= HANG, "a round trip past {HANG:?}: {said}");
-            if holds == Holds::Share {
-                assert!(p99 <= BUDGET, "over the budget of {BUDGET:?}: {said}");
+            let share = Share::of(&calls, STAND_IN);
+            println!("{}", share.said(case, HTTP_CALLS));
+            if share.hook[3] > HANG {
+                over.push(format!(
+                    "{case}: a round trip took {:?}, past {HANG:?}",
+                    share.hook[3]
+                ));
+            }
+            if let Err(why) = share.judged(case, here) {
+                over.push(why);
             }
         }
+        assert!(over.is_empty(), "{}", over.join("\n"));
+    }
+
+    /// Where the first hook of each connection is held for [`SLOW`], and no other, the share of the form
+    /// `http` fails, while the stand-in in turn with it answers as before. The daemon that holds them is a
+    /// second stand-in, to which one hook goes at a time, so the first of each connection is one in [`KEPT`].
+    #[test]
+    fn a_hook_of_the_form_http_that_is_held_fails_its_share_while_the_stand_in_answers() {
+        let _turn = turn();
+        let place = Home::new("budget-held").expect("a folder of the test");
+        let floor = stand_in(&place.folder().join("floor"), |_| Duration::ZERO);
+        let slow = stand_in(&place.folder().join("slow"), |n| {
+            if n.is_multiple_of(KEPT) {
+                SLOW
+            } else {
+                Duration::ZERO
+            }
+        });
+        let input = "{}";
+        let head = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", input.len());
+        let (mut held, mut beside) = (Posts::to(slow.address), Posts::to(floor.address));
+        let calls = in_turn(
+            CALLS,
+            |_| held.post(&head, input),
+            |_| beside.post(&head, input),
+        );
+        let share = Share::of(&calls, STAND_IN);
+        let case = format!("the first hook of each connection held for {SLOW:?}");
+        println!("{}", share.said(&case, CALLS));
+        let why = share
+            .judged(&case, Holds::Share)
+            .expect_err("a hook that is held fails its share");
+        assert!(why.contains("over the budget"), "{why}");
+        assert!(share.hook[0] < SLOW, "{}", share.said(&case, CALLS));
     }
 }
 
