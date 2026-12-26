@@ -25,8 +25,8 @@ use hive_claude::adapter::{declaration, harness};
 use hive_claude::hooks::point::HookPoint;
 use hive_claude::launch::args::{Arg, Asked, Definition, Effect, Mode, Widening, render};
 use hive_claude::launch::control::{
-    AsksAQuestion, ClaudeControl, Definitions, Judged, Logins, Observing, Raised, Seams,
-    ShownAnother, Unheard, settings,
+    AsksAQuestion, ClaudeControl, Definitions, HoldsASecret, Judged, Logins, Observing, Raised,
+    Seams, ShownAnother, Unheard, settings,
 };
 use hive_claude::launch::env::{
     ANTHROPIC_CONFIG, CONFIG_DIR, EnvPlan, EnvValue, LOGINS, Login, OVERRIDES, anthropic_folder,
@@ -36,6 +36,7 @@ use hive_claude::launch::profile::{HELPER, LOCAL, PROJECT, Settings, Where};
 use hive_claude::launch::root::repository_root;
 use hive_claude::launch::rules::{self, Hook};
 use hive_claude::launch::spawn::{Held, Lines, Plan as SpawnPlan, Spawn};
+use hive_claude::launch::stream::{MASKED, UNSEARCHED};
 use hive_claude::launch::{
     COMMAND_LINE_MOST, Refused, Start, command_line_length, folder, is_uuid, native, plan,
 };
@@ -3363,6 +3364,54 @@ fn a_yes_grants_the_call_that_was_shown_and_no_other() {
             .any(|word| printed.contains(word));
         assert!(!quotes, "{printed}");
     }
+}
+
+/// The input of a call in which a secret was masked is not the one that the session asked for: no yes goes
+/// to it, whatever the person was shown, and it waits on for a no. A question takes its answer as ever.
+#[test]
+fn a_yes_to_a_call_in_which_a_secret_was_masked_is_refused_and_the_call_waits_on() {
+    let scratch = Scratch::new("control-masked");
+    let (control, spawn, tested, reach) = answering(&scratch);
+    let input = json!({ "command": "deploy --with vault:shop/api" });
+    let mut line = can_use("req-1", "Bash", "toolu_1", &input);
+    line[MASKED] = json!(true);
+    spawn.write(&line);
+    let question =
+        json!({ "questions": [{ "question": "Is vault:shop/api the key?", "options": [] }] });
+    let mut line = can_use("req-2", QUESTION_TOOL, "toolu_2", &question);
+    line[MASKED] = json!(true);
+    spawn.write(&line);
+    let before = spawn.seen().len();
+    let shown = Judged::Yes {
+        shown: input.to_string(),
+    };
+    let answer = |judged: &Judged| {
+        control.answer_permission(&reach, &id("toolu_1"), judged, &tested, "record-1")
+    };
+    // One of which a part could not be searched is refused as well, in words that name no secret.
+    let mut line = can_use("req-3", "Bash", "toolu_3", &input);
+    line[MASKED] = json!(UNSEARCHED);
+    spawn.write(&line);
+    let words = "the call holds a secret";
+    for (refused, says) in [
+        (answer(&shown), words),
+        (control.steer(&reach, yes("toolu_1"), &tested), words),
+        (
+            control.steer(&reach, yes("toolu_3"), &tested),
+            "a part of the call could not be searched for secrets",
+        ),
+    ] {
+        assert!(
+            matches!(&refused, Err(ControlError::Harness(why)) if why.is::<HoldsASecret>() && why.to_string().starts_with(says)),
+            "look at Waiting::masked in crates/hive-claude/src/launch/stream/mod.rs: {refused:?}"
+        );
+    }
+    assert_eq!(spawn.seen().len(), before, "a yes to another call is sent");
+    answer(&Judged::No).unwrap();
+    control
+        .steer(&reach, reply("toolu_2", "Yes, that one."), &tested)
+        .unwrap();
+    assert_eq!(spawn.seen().len(), before + 2);
 }
 
 /// The result of a call, its denial and the end of the turn close what waits, so that no answer

@@ -21,6 +21,7 @@
 //! | logins | how the session signs in to its account | B29, the vault |
 //! | definitions | the person's definition of the launch, its role rendered | B11, the registry |
 //! | runs | the versions of the definitions that stand for a run of a project | B11, the registry |
+//! | sanitizer | what the keeper of the session searches by, so that no secret is stored of what it writes | B30, the sanitizer |
 //!
 //! The placement says as well what the budgets leave the session to spend, and the harness holds the session to
 //! that amount ([`Launch::cap`]): no budget of Hive reaches into a turn that runs. A session that a budget
@@ -93,6 +94,7 @@ use crate::daemon::parts::Serve;
 use crate::daemon::served::{Command, Decided, Deciding, Reply, Serving, Writing};
 use crate::daemon::through::Appends;
 use crate::enforce::launch::Left;
+use crate::sanitizer::HomeSanitizer;
 
 /// Where a launched session runs, as the router's enforcement decides it (B36), and what started its
 /// agent.
@@ -249,6 +251,10 @@ pub struct LaunchSeams {
     pub managed: Vec<PathBuf>,
     /// The store of bodies, in which the text of a prompt is kept: B08 behind B30.
     pub bodies: Option<Arc<dyn Bodies>>,
+    /// The sanitizer of the home, by which the keeper of a session masks what the session writes: B30. It has
+    /// to be the one that is given what the file `sanitizer.toml` adds. Without one a session is searched by the
+    /// vault of the home and by the patterns that ship with Hive.
+    pub sanitizer: Option<HomeSanitizer>,
 }
 
 /// A seam that a command needs and the daemon was not given.

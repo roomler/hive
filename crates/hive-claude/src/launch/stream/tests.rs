@@ -19,8 +19,9 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use super::{
-    ANOTHER_SESSION, NO_CALL, NO_SESSION, NO_TYPE, NOT_A_LINE, NOT_OPEN, SPENT, Waiting, Waits,
-    begun, init_version, limits, observe, observe_begun, observe_named, spent, waits,
+    ANOTHER_SESSION, MASKED, Masked, NO_CALL, NO_SESSION, NO_TYPE, NOT_A_LINE, NOT_OPEN, SPENT,
+    UNSEARCHED, Waiting, Waits, begun, init_version, limits, observe, observe_begun, observe_named,
+    spent, waits,
 };
 use crate::adapter::{declaration, harness};
 
@@ -807,9 +808,22 @@ fn a_request_waits_under_its_call_with_its_id_and_its_input() {
                 tool: "Bash".into(),
                 input: raw(r#"{"command":"ls"}"#),
                 whole: true,
+                masked: None,
             }
         ))
     );
+    for (says, masked) in [
+        (json!(true), Masked::Secret),
+        (json!(UNSEARCHED), Masked::Unsearched),
+    ] {
+        let mut line = asked("Bash", CALL);
+        line[MASKED] = says;
+        let Some(Waits::Asked(_, waiting)) = waits(&bytes(&line)) else {
+            panic!("a request with something masked in it waits");
+        };
+        assert!(waiting.whole);
+        assert_eq!(waiting.masked, Some(masked));
+    }
     let mut odd = Vec::new();
     for field in [
         "/request_id",

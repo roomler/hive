@@ -47,7 +47,9 @@
 //! input that the answer names; the `tool_result` of the call, its `permission_denied` or a
 //! `control_cancel_request` under its `request_id` closes it, and the `result` of the turn closes
 //! every one. The input stays as the session wrote it, byte for byte, so that a yes lets that call
-//! run and no other.
+//! run and no other. Whoever keeps the stream masks the secrets in it, and says so on the line
+//! ([`MASKED`]): the input of such a request is not the one that the session wrote, and no yes goes to it
+//! ([`Waiting::masked`]).
 //!
 //! Half of a character, which the harness writes as an escape where a text was cut, is read as U+FFFD
 //! wherever it stands in a line, and hides nothing that stands beside it.
@@ -78,6 +80,22 @@ pub mod limits;
 
 #[cfg(test)]
 mod tests;
+
+/// The member by which a line of the stream says that something in it was masked before it was stored, and
+/// that is [`UNSEARCHED`] where no secret was found. The harness writes no such member.
+pub const MASKED: &str = "hive_masked";
+
+/// What [`MASKED`] is in a line of which a part could not be searched, and in which no secret was found.
+pub const UNSEARCHED: &str = "unsearched";
+
+/// Why a line is not as the harness wrote it ([`MASKED`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Masked {
+    /// A secret was found in it, and its name stands there.
+    Secret,
+    /// None was found, and a part of it could not be searched. Words stand in the place of that part.
+    Unsearched,
+}
 
 /// The skip of a line that does not read as a line of the stream.
 pub const NOT_A_LINE: Skipped = Skipped::Unreadable {
@@ -203,6 +221,9 @@ pub struct Waiting {
     /// Whether the line has all that an answer needs: the id of the request, the tool, the id of the call
     /// and its input. No answer goes to a request that is not whole.
     pub whole: bool,
+    /// Whether something in the line was masked, and why. A yes sends the input back, and would let another
+    /// call run than the one that asked.
+    pub masked: Option<Masked>,
     /// Whether the request names a worker of the session. One that names none counts as the main
     /// thread's.
     pub worker: bool,
@@ -297,6 +318,13 @@ pub fn waits(line: &[u8]) -> Option<Waits> {
                 tool: tool.unwrap_or_default(),
                 input: input.filter(|_| whole).unwrap_or_else(|| asked.to_owned()),
                 whole,
+                masked: told.hive_masked.map(|says| {
+                    if read::<String>(says).is_some_and(|says| says == UNSEARCHED) {
+                        Masked::Unsearched
+                    } else {
+                        Masked::Secret
+                    }
+                }),
                 worker: agent.is_some(),
             };
             Some(Waits::Asked(call.unwrap_or_default(), waiting))
@@ -346,6 +374,9 @@ struct Told<'a> {
     message: Option<&'a RawValue>,
     #[serde(borrow)]
     tool_use_id: Option<&'a RawValue>,
+    /// [`MASKED`].
+    #[serde(borrow)]
+    hive_masked: Option<&'a RawValue>,
 }
 
 /// The message of a `user` line.

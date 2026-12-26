@@ -18,7 +18,11 @@ use hive::daemon::launched::keeper::{
 };
 use hive::daemon::launched::tree::Bounds;
 use hive::daemon::sources::SystemClock;
+use hive::sanitizer::allowed::AllowKey;
+use hive::sanitizer::keeping::Sought;
+use hive::sanitizer::{Closed, Guarded, HomeSanitizer, Mark};
 use hive_api::contract::proof::{Nonce, ProofKey};
+use hive_core::handle::Handle;
 use hive_core::id::ExternalId;
 use hive_core::time::Timestamp;
 use hive_testkit::fake::args::{DIALECT, HOME, VARIABLES};
@@ -26,6 +30,7 @@ use hive_testkit::fake::orphan::{Orphans, runs};
 use hive_testkit::fake::script::{Awaited, Step};
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::Deadline;
+use hive_vault::matcher::{Known, MatchKey, Matcher};
 
 use super::tree::{SESSION, WAIT, gone_within, installed};
 
@@ -65,11 +70,23 @@ pub(crate) fn end_the_line_of_the_harness() {
 /// The variable that makes [`noisy`] play a harness that writes a line of megabytes.
 const NOISY_ROLE: &str = "HIVE_LAUNCHED_NOISY";
 
+/// The value of a vault of the tests, invented, and its handle.
+pub(crate) const PLANTED: &str = "planted-value-of-the-vault";
+pub(crate) const HANDLE: &str = "vault:shop/planted";
+
 /// The name of [`noisy`] among the tests of the executable.
 const NOISY: &str = "keeper::noisy";
 
 /// The length of the long line of [`noisy`]: three mebibytes.
 const LONG: usize = 3 * 1024 * 1024;
+
+/// The long line of [`noisy`]: a string of JSON, since a keeper stores of any other line its length alone.
+fn long_line() -> Vec<u8> {
+    let mut line = vec![b'a'; LONG];
+    line[0] = b'"';
+    line[LONG - 1] = b'"';
+    line
+}
 
 /// The short line of [`noisy`], which it writes after its long ones.
 const SHORT_LINE: &[u8] = b"{\"short\":true}";
@@ -153,7 +170,8 @@ const BEGUN: &str = r#"{"begun":true}"#;
 
 /// A program of the tests below, which plays a harness that writes a line of [`LONG`] bytes, or
 /// sixteen as `many` and none as `quiet`, `deaf` or `late`, and a short one, and waits for the end of
-/// its input, or as `deaf` reads none of it. As `late` it says once a line began to reach it ([`BEGUN`]),
+/// its input, or as `deaf` reads none of it. As `leaky` it writes [`PLANTED`] first, on its output and
+/// among its errors, each cut in two. As `late` it says once a line began to reach it ([`BEGUN`]),
 /// reads it once the file [`WAKE`] is in its folder, and writes for each line how long it is and whether it
 /// is of one letter alone. Without its variable it passes at once.
 #[test]
@@ -162,14 +180,29 @@ fn noisy() {
     let Some(role) = std::env::var_os(NOISY_ROLE) else {
         return;
     };
+    // What stands before the first line of the program on the same line would make it no JSON.
+    end_the_line_of_the_harness();
     let mut output = std::io::stdout().lock();
-    let mut long = vec![b'a'; LONG];
+    let mut long = long_line();
     long.push(b'\n');
     let longs = match role.to_str() {
         Some("many") => 16,
-        Some("quiet" | "deaf" | "late") => 0,
+        Some("quiet" | "deaf" | "late" | "leaky") => 0,
         _ => 1,
     };
+    if role == "leaky" {
+        let (before, behind) = PLANTED.split_at(PLANTED.len() / 2);
+        for part in ["{\"said\":\"", before, behind, "\"}\n"] {
+            output.write_all(part.as_bytes()).expect("a part of a line");
+            output.flush().expect("a part of a line");
+        }
+        for part in ["it does not open with ", before, behind, "\n"] {
+            let mut errors = std::io::stderr().lock();
+            errors
+                .write_all(part.as_bytes())
+                .expect("a part of the errors");
+        }
+    }
     for _ in 0..longs {
         output.write_all(&long).expect("the long line");
     }
@@ -289,6 +322,12 @@ impl Started {
     }
 }
 
+/// What a home without a vault hands its keepers.
+fn sought() -> Sought {
+    let sanitizer = HomeSanitizer::of(Path::new("no-home"), Arc::new(SystemClock));
+    sanitizer.sought().expect("no vault is one that is read")
+}
+
 /// The spec of a session of the fake harness installed in `installed`, whose own folder is
 /// `folder`.
 fn spec(installed: &Path, home: &Home) -> KeepSpec {
@@ -303,6 +342,7 @@ fn spec(installed: &Path, home: &Home) -> KeepSpec {
         ],
         dir: home.folder().to_owned(),
         folder: home.folder().join("sessions").join("one"),
+        sought: sought(),
     }
 }
 
@@ -617,6 +657,7 @@ fn playing(role: &str, home: &Home) -> (Started, Reach, BufReader<TcpStream>) {
         set: vec![(NOISY_ROLE.into(), role.into())],
         dir: home.folder().to_owned(),
         folder: home.folder().join("sessions").join("one"),
+        sought: sought(),
     };
     let started = Started::start(&spec);
     let reach = started.reach();
@@ -867,6 +908,7 @@ fn a_line_of_megabytes_is_kept_whole() {
         set: vec![(NOISY_ROLE.into(), "noisy".into())],
         dir: home.folder().to_owned(),
         folder: home.folder().join("sessions").join("long"),
+        sought: sought(),
     };
     let started = Started::start(&spec);
     let reach = started.reach();
@@ -882,9 +924,7 @@ fn a_line_of_megabytes_is_kept_whole() {
         }
     }
     assert!(
-        lines
-            .iter()
-            .any(|(_, line)| line.len() == LONG && line.iter().all(|&byte| byte == b'a')),
+        lines.iter().any(|(_, line)| *line == long_line()),
         "the line of {LONG} bytes was not given whole: look at take_lines in crates/hive/src/daemon/launched/keeper.rs"
     );
     let mut end = asked(&reach, &Ask::End);
@@ -916,6 +956,85 @@ fn an_ask_without_the_token_is_refused() {
     }
     let mut end = asked(&reach, &Ask::End);
     assert!(matches!(told(&mut end).0, Tell::Ended { .. }));
+}
+
+/// A vault that guards [`PLANTED`] under the handle [`HANDLE`].
+pub(crate) struct Vault;
+
+impl Guarded for Vault {
+    fn mark(&self) -> Mark {
+        Mark::default()
+    }
+
+    fn matcher(&self) -> Result<Matcher, Closed> {
+        let key = MatchKey::from_bytes([7; 32]);
+        let handle = Handle::try_from(HANDLE.to_owned()).expect("a handle");
+        let prints = Known::prints_of(&key, &handle, PLANTED.as_bytes());
+        let mut known = Known::under(key.id());
+        known.put(&handle, prints.expect("a long value"));
+        Ok(Matcher::of(key, known))
+    }
+
+    fn keeps_a_short_one(&self) -> Result<bool, Closed> {
+        Ok(false)
+    }
+
+    fn allow_key(&self) -> std::io::Result<Option<AllowKey>> {
+        Ok(None)
+    }
+}
+
+/// A harness that writes a value of the vault on its output and among its errors, each in parts, leaves no
+/// part of it in the files of its session: the handle stands there, and what stands beside it is whole.
+#[test]
+fn what_a_harness_writes_is_stored_with_the_handle_in_the_place_of_a_value() {
+    let home = Home::new("launched-keeper-leaky").expect("a folder");
+    let sanitizer = HomeSanitizer::over(Box::new(Vault), Arc::new(SystemClock));
+    let spec = KeepSpec {
+        program: std::env::current_exe().expect("the path of the test executable"),
+        args: [NOISY, "--exact", "--ignored", "--nocapture", ONE_THREAD]
+            .map(str::to_owned)
+            .to_vec(),
+        remove: vec![ROLE.into()],
+        set: vec![(NOISY_ROLE.into(), "leaky".into())],
+        dir: home.folder().to_owned(),
+        folder: home.folder().join("sessions").join("leaky"),
+        sought: sanitizer.sought().expect("the vault is read"),
+    };
+    let mut started = Started::start(&spec);
+    let reach = started.reach();
+    let mut follower = asked(&reach, &Ask::Follow { from: 0 });
+    let mut given = Vec::new();
+    loop {
+        let (tell, line) = told(&mut follower);
+        assert!(matches!(tell, Tell::Line { .. }), "{tell:?}");
+        let last = line.ends_with(SHORT_LINE);
+        given.push(String::from_utf8(line).expect("a text"));
+        if last {
+            break;
+        }
+    }
+    let masked = format!(r#"{{"said":"{HANDLE}","hive_masked":true}}"#);
+    assert!(given.contains(&masked), "{given:?}");
+    let mut end = asked(&reach, &Ask::End);
+    assert!(matches!(told(&mut end).0, Tell::Ended { .. }));
+    assert!(
+        started.ended().is_some(),
+        "the keeper goes on after its end"
+    );
+    let read = |name: &str| {
+        let bytes = std::fs::read(spec.folder.join(name));
+        String::from_utf8(bytes.expect("a file of the session")).expect("a text")
+    };
+    let (stored, errors) = (read(STREAM), read(keeper::ERRORS));
+    assert!(stored.contains(&masked), "{stored}");
+    assert!(
+        errors.contains(&format!("it does not open with {HANDLE}\n")),
+        "look at read_errors in crates/hive/src/daemon/launched/keeper.rs: {errors}"
+    );
+    for text in [&stored, &errors] {
+        assert!(!text.contains(PLANTED), "{text}");
+    }
 }
 
 /// Holds that each file of the keeper in `folder` is its user's alone, on Linux and macOS.
@@ -1029,6 +1148,7 @@ fn a_follower_that_stops_reading_holds_back_no_end() {
         set: vec![(NOISY_ROLE.into(), "many".into())],
         dir: home.folder().to_owned(),
         folder: home.folder().join("sessions").join("stalled"),
+        sought: sought(),
     };
     let mut started = Started::start(&spec);
     let reach = started.reach();
@@ -1232,6 +1352,7 @@ fn a_follow_whose_daemon_went_gives_its_place_back_while_the_session_writes_noth
         set: vec![(NOISY_ROLE.into(), "quiet".into())],
         dir: home.folder().to_owned(),
         folder: home.folder().join("sessions").join("left"),
+        sought: sought(),
     };
     let mut started = Started::start(&spec);
     let reach = started.reach();
@@ -1299,6 +1420,7 @@ fn each_follower_that_reads_only_after_the_keeper_ended_is_told_the_end_whole() 
         set: vec![(NOISY_ROLE.into(), "quiet".into())],
         dir: home.folder().to_owned(),
         folder: home.folder().join("sessions").join("late"),
+        sought: sought(),
     };
     // The keeper runs on one processor, so that a connection that it closes only after the count
     // of its answers fell is still open as it exits, as on a busy runner of the forge.

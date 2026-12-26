@@ -117,6 +117,7 @@ use super::profile::{LOCAL, PROJECT, SETTINGS, Settings, Where};
 use super::root::{NoRoot, repository_root, settings_file};
 use super::rules::{self, Hook};
 use super::spawn::{Held, Lines, Spawn};
+use super::stream::Masked;
 use super::stream::{Waiting, Waits, limits};
 use super::{Refused, Start, native, plan, stream};
 use crate::carry::{Carried, carried};
@@ -729,8 +730,8 @@ impl ClaudeControl {
     ///
     /// # Errors
     ///
-    /// Those of [`Control::steer`], and [`ShownAnother`], with nothing sent and the request still
-    /// waiting, where the call that waits has another input.
+    /// Those of [`Control::steer`], and with nothing sent and the request still waiting [`ShownAnother`],
+    /// where the call that waits has another input, and [`HoldsASecret`], where something in it was masked.
     pub fn answer_permission(
         &self,
         reach: &Reach,
@@ -747,7 +748,9 @@ impl ClaudeControl {
         }))?;
         self.answer(&held, call, None, Some(by), |waiting| match judged {
             Judged::Yes { shown } if waiting.tool != steer::QUESTION_TOOL => {
-                if shown == waiting.input.get() {
+                if let Some(masked) = waiting.masked {
+                    Err(ControlError::Harness(Box::new(HoldsASecret(masked))))
+                } else if shown == waiting.input.get() {
                     Ok(steer::allow(&waiting.request, &waiting.input))
                 } else {
                     Err(ControlError::Harness(Box::new(ShownAnother)))
@@ -776,7 +779,10 @@ impl ClaudeControl {
             PermissionVerdict::Allow if waiting.tool == steer::QUESTION_TOOL => {
                 Err(ControlError::Harness(Box::new(AsksAQuestion)))
             }
-            PermissionVerdict::Allow => Ok(steer::allow(&waiting.request, &waiting.input)),
+            PermissionVerdict::Allow => match waiting.masked {
+                Some(masked) => Err(ControlError::Harness(Box::new(HoldsASecret(masked)))),
+                None => Ok(steer::allow(&waiting.request, &waiting.input)),
+            },
             PermissionVerdict::Deny => Ok(steer::deny(&waiting.request)),
         })
     }
@@ -952,6 +958,27 @@ impl std::fmt::Display for ShownAnother {
 }
 
 impl std::error::Error for ShownAnother {}
+
+/// The refusal of a yes to a call in whose input something was masked ([`Waiting::masked`]): Hive holds no
+/// value of a secret, so it cannot send the input back as the session wrote it. What could not be searched
+/// for secrets is not kept either.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HoldsASecret(pub Masked);
+
+impl std::fmt::Display for HoldsASecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            Masked::Secret => {
+                "the call holds a secret, which Hive masks before it keeps it, and a yes would let the call run with the name of the secret in the place of its value: say no"
+            }
+            Masked::Unsearched => {
+                "a part of the call could not be searched for secrets, so Hive keeps words in its place, and a yes would let the call run with those words: say no"
+            }
+        })
+    }
+}
+
+impl std::error::Error for HoldsASecret {}
 
 /// The refusal of a yes to the call by which the agent asks the person a question: the call takes
 /// the text of an answer ([`Steer::AnswerQuestion`]) or a no.

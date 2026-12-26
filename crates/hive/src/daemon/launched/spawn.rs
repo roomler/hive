@@ -19,6 +19,11 @@
 //!   the rule of the next paragraph on Windows, it gives the lines of the stream's file from that
 //!   byte, and then the error that the process no longer runs, so that a session that ended while
 //!   the daemon was down loses none of its lines.
+//! - **seek:** gives a running keeper what the output of its session is searched by from then on
+//!   ([`seek`]). A start hands it over with the spec, and starts nothing while the vault
+//!   cannot be read: nobody could take its values out of what the session writes. Whoever takes a session
+//!   up again hands it over as well ([`KeeperSpawn::seeks_again`]), since the vault may have changed while
+//!   no daemon ran.
 //! - **version:** runs the program with `--version`, with the environment of the plan, and reads
 //!   its answer within [`ANSWER_WAIT`]; a program that still runs then is killed.
 //!
@@ -72,7 +77,10 @@ use hive_core::clock::Clock;
 use hive_core::time::Duration;
 
 use super::keeper::{self, Ask, KeepSpec, REACH, Reach, STREAM, TREE, Tell, read_tell};
+use super::part::SESSIONS;
 use crate::daemon::diagnostics::Diagnostics;
+use crate::sanitizer::keeping::Sought;
+use crate::sanitizer::{Closed, HomeSanitizer};
 
 /// How long the daemon waits for a keeper's answer to a line or an end: longer than the grace and the
 /// hard bound of the end of a tree together ([`keeper::bounds`]), so that an end is answered once
@@ -119,6 +127,9 @@ pub struct KeeperSpawn {
     clock: Arc<dyn Clock>,
     /// The daemon's log, in which a follower says that it gave up.
     diagnostics: Diagnostics,
+    /// What says what a keeper searches the output of its session by, where one was given
+    /// ([`KeeperSpawn::with_sanitizer`]).
+    sanitizer: Option<HomeSanitizer>,
     /// How long, in milliseconds by the clock, a follower asks again a keeper that closes its asks
     /// unanswered: [`AGAIN_MOST`] unless a test makes it shorter.
     again_most: u64,
@@ -157,12 +168,40 @@ impl KeeperSpawn {
             vars: Vec::new(),
             clock,
             diagnostics,
+            sanitizer: None,
             again_most: AGAIN_MOST,
             answer_wait: ANSWER_WAIT,
             given: Arc::default(),
             read: Arc::default(),
             ends: None,
         }
+    }
+
+    /// Each keeper searches what its session writes by what `sanitizer` gives it. A spawn that is given none
+    /// makes one of the vault of the home in which the session stands. That one does not know what the file
+    /// `sanitizer.toml` adds.
+    #[must_use]
+    pub fn with_sanitizer(mut self, sanitizer: HomeSanitizer) -> Self {
+        self.sanitizer = Some(sanitizer);
+        self
+    }
+
+    /// The sanitizer for the session in `folder`.
+    ///
+    /// # Errors
+    ///
+    /// Where none was given and the folder stands in no home, so nobody says which vault counts.
+    fn sanitizer_for(&self, folder: &Path) -> io::Result<HomeSanitizer> {
+        if let Some(given) = &self.sanitizer {
+            return Ok(given.clone());
+        }
+        let sessions = folder.parent().filter(|one| one.ends_with(SESSIONS));
+        let home = sessions.and_then(Path::parent).ok_or_else(|| {
+            io::Error::other(
+                "the session's folder stands in no home, so nobody says which vault its output is searched by",
+            )
+        })?;
+        Ok(HomeSanitizer::of(home, Arc::clone(&self.clock)))
     }
 
     /// Its followers tell `ends` of each session that ended, once they gave each line of its stream and before
@@ -177,6 +216,29 @@ impl KeeperSpawn {
     fn ended(&self, process: &str, code: Option<i32>) {
         if let Some(ends) = &self.ends {
             ends(process, code);
+        }
+    }
+
+    /// Hands the keeper of the session in `folder` what it searches by now, on a thread of its own, and says
+    /// in the daemon's log where it did not take it.
+    pub fn seeks_again(&self, folder: &Path) {
+        let (spawn, of) = (self.clone(), folder.to_owned());
+        let begun = std::thread::Builder::new().spawn(move || {
+            let sought = spawn.sanitizer_for(&of);
+            match sought.and_then(|sanitizer| seek(&of, &sanitizer)) {
+                Ok(false) => {}
+                Ok(true) => spawn.diagnostics.say(gave_way(&of.display())),
+                Err(why) => spawn.diagnostics.say(format!(
+                    "launched: what the session in {} writes is searched for secrets by what its keeper was given before, and not by what the vault holds now: {why}",
+                    of.display()
+                )),
+            }
+        });
+        if let Err(error) = begun {
+            self.diagnostics.say(format!(
+                "launched: no thread could give the keeper of the session in {} what it searches by: {error}",
+                folder.display()
+            ));
         }
     }
 
@@ -379,6 +441,84 @@ fn reach_line(mut output: impl Read) -> io::Result<Reach> {
     reach
 }
 
+/// What the output of a session is searched by now.
+///
+/// # Errors
+///
+/// While the vault cannot be read.
+fn sought_of(sanitizer: &HomeSanitizer) -> io::Result<Sought> {
+    sanitizer.sought().map_err(|why| unread(&why))
+}
+
+/// The error of a vault that cannot be read.
+fn unread(why: &Closed) -> io::Error {
+    io::Error::other(format!(
+        "the vault cannot be read, so its values could not be taken out of what a session writes: {}",
+        why.0
+    ))
+}
+
+/// What the daemon's log says where the keeper of `session` was given more than it searches by.
+pub(super) fn gave_way(session: &dyn core::fmt::Display) -> String {
+    format!(
+        "launched: the keeper of the session {session} was given more vaults or patterns than it searches by, so a part of what it was given before is looked for no more; a session that starts anew is searched by all that the vault and sanitizer.toml hold"
+    )
+}
+
+/// Has the keeper of the session in `folder` search what the session writes by what `sanitizer` holds now, and
+/// by what it was given before. Gives whether something of before had to give way. Where the keeper is gone
+/// and its tree ended, nothing more is written, and it is done.
+///
+/// # Errors
+///
+/// Where the keeper did not take it: what the session writes is then searched by what the keeper had. So it is
+/// where the file `sanitizer.toml` does not read, though the keeper took the values of the vault then
+/// ([`HomeSanitizer::sought_in_part`]): whoever asks tries again until it has all of it.
+pub fn seek(folder: &Path, sanitizer: &HomeSanitizer) -> io::Result<bool> {
+    let process = (folder.to_str()).ok_or_else(|| {
+        io::Error::other("the session's folder is no text, so it is of no session of this build")
+    })?;
+    let holds = || sanitizer.sought_in_part().map_err(|why| unread(&why));
+    let mut given = holds()?;
+    let mut lost = false;
+    loop {
+        let ask = Ask::Seek {
+            sought: given.0.clone(),
+        };
+        match reach_of(process).and_then(|reach| answered(&reach, &ask)) {
+            Ok(Tell::Seeks { gave_way }) => lost |= gave_way,
+            Ok(other) => {
+                return Err(io::Error::other(format!(
+                    "the keeper answered what it is to search by with {other:?}"
+                )));
+            }
+            Err(error) if gone(&error) => {
+                return ended_without_keeper(process, &error).map(|()| lost);
+            }
+            Err(error) => return Err(error),
+        }
+        // Another may have handed over what is newer in between, and this came behind it. Each time round
+        // takes a change of the vault.
+        let now = holds()?;
+        if now != given {
+            given = now;
+            continue;
+        }
+        let Some(why) = given.1 else {
+            return Ok(lost);
+        };
+        let gave_way = if lost {
+            ", for which a part of what it was given before gave way"
+        } else {
+            ""
+        };
+        return Err(io::Error::other(format!(
+            "it took the values of the vault alone{gave_way}, since {}",
+            why.0
+        )));
+    }
+}
+
 /// The reach of the session whose folder is `process`, as its keeper wrote it, its bytes wiped once
 /// read.
 fn reach_of(process: &str) -> io::Result<Reach> {
@@ -458,7 +598,7 @@ fn follow(
                         }
                         paused(&*clock, AGAIN_PACE);
                     }
-                    other @ (Tell::Sent | Tell::LeftBehind { .. } | Tell::Before { .. } | Tell::Proof { .. }) => {
+                    other @ (Tell::Sent | Tell::Seeks { .. } | Tell::LeftBehind { .. } | Tell::Before { .. } | Tell::Proof { .. }) => {
                         return gave_up(format!(
                             "its keeper told {other:?} in place of a line of the stream"
                         ));
@@ -834,6 +974,9 @@ impl Spawn for KeeperSpawn {
         let process = plan.folder.to_str().map(str::to_owned).ok_or_else(|| {
             io::Error::other("the session's folder is no text, which its reach must be")
         })?;
+        let sanitizer = self.sanitizer_for(&plan.folder)?;
+        let sought = sought_of(&sanitizer)?;
+        let given = sought.clone();
         let (remove, set) = plan.env.handed()?;
         if !plan.env.left_out.is_empty() {
             self.diagnostics.say(format!(
@@ -851,6 +994,7 @@ impl Spawn for KeeperSpawn {
                 .collect(),
             dir: plan.dir.clone(),
             folder: plan.folder.clone(),
+            sought,
         };
         let started = self.keeper(&spec);
         // Each value is overwritten here.
@@ -863,7 +1007,12 @@ impl Spawn for KeeperSpawn {
             let _ = child.kill();
         }
         reaped(child);
-        followed.map(|()| process)
+        followed?;
+        // Whoever put a value into the vault meanwhile found no keeper to hand it to.
+        if !sought_of(&sanitizer).is_ok_and(|now| now == given) {
+            self.seeks_again(&plan.folder);
+        }
+        Ok(process)
     }
 
     fn send(&self, process: &str, line: &str) -> io::Result<()> {

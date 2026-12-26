@@ -213,8 +213,8 @@ use hive_adapter::{
     Launch, Observed, Reach, Sink, Standing, Steer, Tested, Tree,
 };
 use hive_claude::launch::control::{
-    AsksAQuestion, Came, ClaudeControl, Definitions, Judged, Logins, Observing, Raised, Seams,
-    ShownAnother, Unheard, account, id_of,
+    AsksAQuestion, Came, ClaudeControl, Definitions, HoldsASecret, Judged, Logins, Observing,
+    Raised, Seams, ShownAnother, Unheard, account, id_of,
 };
 use hive_claude::launch::rules::Hook;
 use hive_claude::launch::spawn::{Held, Spawn, Untold, WrittenBefore};
@@ -233,10 +233,11 @@ use super::commands::{Commands, LaunchSeams, Recorded, text_of};
 #[cfg(target_os = "linux")]
 use super::keeper::boot;
 use super::keeper::{REACH, Record, STREAM, TREE, arrived, once, the_prompt};
-use super::spawn::{AGAIN_MOST, AGAIN_PACE, Ends, Given as Gave, KeeperSpawn};
+use super::spawn::{AGAIN_MOST, AGAIN_PACE, Ends, Given as Gave, KeeperSpawn, seek};
 use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::parts::{Part, With};
 use crate::daemon::served::Write;
+use crate::sanitizer::HomeSanitizer;
 
 /// The word of the program's mode `keep`, in which it runs the keeper of one session
 /// ([`super::keeper::run`]).
@@ -773,6 +774,9 @@ pub enum Outcome {
     /// run than the one that was shown. The session was given nothing and the call waits on. The same
     /// yes handed again is refused again: the person refuses the call, or answers in the session.
     ShownAnother,
+    /// The call holds a secret, or a part that could not be searched for one, and Hive keeps its input masked,
+    /// so a yes would let another call run than the one that asked. The session was given nothing and the call waits on: the person refuses it.
+    HoldsASecret,
     /// The session was not given it, and the call may wait still: the log does not hold its event,
     /// the session was stopped first, its keeper took no ask, or the part stopped.
     NotReached,
@@ -838,7 +842,11 @@ impl Answer {
     /// withheld or as not reached.
     fn tell(&self, answered: Outcome) -> bool {
         let answered = match answered {
-            Outcome::Gone | Outcome::ShownAnother | Outcome::NotReached | Outcome::Withheld
+            Outcome::Gone
+            | Outcome::ShownAnother
+            | Outcome::HoldsASecret
+            | Outcome::NotReached
+            | Outcome::Withheld
                 if self.may_have_reached() =>
             {
                 Outcome::Unknown
@@ -1595,11 +1603,16 @@ impl Part for Launched {
         let given = &self.shared.given;
         let sessions = with.home.join(SESSIONS);
         let (ends_told, finished) = mpsc::channel();
+        let sanitizer = given.seams.sanitizer.clone();
+        let is_given = sanitizer.is_some();
         let mut spawn = KeeperSpawn::new(
             given.keeper.program.clone(),
             given.keeper.words.clone(),
             Arc::clone(with.clock),
             with.diagnostics.clone(),
+        )
+        .with_sanitizer(
+            sanitizer.unwrap_or_else(|| HomeSanitizer::of(with.home, Arc::clone(with.clock))),
         )
         .with_again_most(given.keeper.again_most)
         .with_ends(self.tells_ends(ends_told.clone(), Arc::clone(with.clock)));
@@ -1660,6 +1673,12 @@ impl Part for Launched {
             );
         }
         let kept: Vec<SessionId> = held.keys().copied().collect();
+        if !is_given && !kept.is_empty() {
+            with.diagnostics.say(format!(
+                "launched: this daemon is not given the seam of the sanitizer (B30, the sanitizer), so what the {} sessions that it takes up again write is searched for the values of the vault and for the patterns that ship with Hive, and not for what sanitizer.toml adds",
+                kept.len()
+            ));
+        }
         let (acts, taken) = mpsc::channel();
         // What the commands kept and the part did not do before the daemon went, done first.
         let launching = with.home.join(LAUNCHING);
@@ -1706,6 +1725,7 @@ impl Part for Launched {
             control,
             clock: Arc::clone(with.clock),
             diagnostics: with.diagnostics.clone(),
+            spawn: Arc::clone(&worker.spawn),
             open: Arc::clone(&open),
         };
         // The part runs before any of its threads starts, so that each finds what it holds.
@@ -2037,6 +2057,53 @@ fn kept_in(sessions: &Path, diagnostics: &Diagnostics) -> io::Result<Vec<(PathBu
         ));
     }
     Ok(kept)
+}
+
+/// A session whose keeper did not take what the output is searched by now ([`seek_in`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NotTaken {
+    /// The folder of the session.
+    pub folder: PathBuf,
+    /// The session, where the record in its folder reads.
+    pub session: Option<SessionId>,
+    /// Why, in words that hold no value.
+    pub why: String,
+}
+
+/// Has the keeper of each session that Hive launched in `home` search what the session writes by what
+/// `sanitizer` holds now, and gives those that did not take it. It asks the keepers and no daemon, so it
+/// does the same whether one runs or not. They are asked beside one another, so it takes no longer than the
+/// one that answers last. Whoever puts a value into the vault asks for this before it says that it is done.
+///
+/// # Errors
+///
+/// Where the folder of the sessions does not list ([`unlisted`]).
+pub fn seek_in(home: &Path, sanitizer: &HomeSanitizer) -> io::Result<Vec<NotTaken>> {
+    let runs = |folder: &PathBuf| !absent(&folder.join(REACH)) || !absent(&folder.join(TREE));
+    let folders: Vec<_> = (folders_in(&home.join(SESSIONS))?.into_iter())
+        .filter(runs)
+        .collect();
+    Ok(std::thread::scope(|scope| {
+        let asked: Vec<_> = (folders.iter())
+            .map(|folder| {
+                std::thread::Builder::new().spawn_scoped(scope, move || seek(folder, sanitizer))
+            })
+            .collect();
+        let taken = (folders.iter().zip(asked)).filter_map(|(folder, asked)| {
+            let taken = asked.and_then(|asked| {
+                let stopped = |_| Err(io::Error::other("the ask stopped on a fault"));
+                asked.join().unwrap_or_else(stopped)
+            });
+            let record = fs::read(folder.join(KEPT)).ok();
+            let record = record.and_then(|bytes| serde_json::from_slice::<Kept>(&bytes).ok());
+            Some(NotTaken {
+                folder: folder.clone(),
+                session: record.map(|record| record.session),
+                why: taken.err()?.to_string(),
+            })
+        });
+        taken.collect()
+    }))
 }
 
 /// The folder of the sessions does not list, for this reason, so which sessions Hive launched is not known.
@@ -3703,6 +3770,9 @@ impl Worker {
             ControlError::Harness(why) if why.is::<ShownAnother>() => {
                 return ended(Outcome::ShownAnother, &why.to_string());
             }
+            ControlError::Harness(why) if why.is::<HoldsASecret>() => {
+                return ended(Outcome::HoldsASecret, &why.to_string());
+            }
             error => error,
         };
         let Some(met) = met_by(&error) else {
@@ -4342,6 +4412,8 @@ struct Attacher {
     control: Arc<ClaudeControl>,
     clock: Arc<dyn Clock>,
     diagnostics: Diagnostics,
+    /// The spawn of the control, which hands a keeper what it searches by.
+    spawn: Arc<KeeperSpawn>,
     open: Arc<AtomicBool>,
 }
 
@@ -4477,6 +4549,8 @@ impl Attacher {
         }
         match attached {
             Ok(()) => {
+                // The vault may have changed while no daemon ran.
+                self.spawn.seeks_again(&holding.folder);
                 if let Some(times) = asked.get(&session) {
                     self.diagnostics.say(format!(
                         "launched: the session {session} is taken up again, after {times} asks that its keeper did not answer"
@@ -4786,7 +4860,12 @@ mod tests {
     #[test]
     fn an_answer_that_may_have_reached_the_session_is_told_as_not_known() {
         let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
-        for refused in [Outcome::Gone, Outcome::ShownAnother, Outcome::NotReached] {
+        for refused in [
+            Outcome::Gone,
+            Outcome::ShownAnother,
+            Outcome::HoldsASecret,
+            Outcome::NotReached,
+        ] {
             for (out, expected) in [(false, refused), (true, Outcome::Unknown)] {
                 let (told, became) = mpsc::channel();
                 let answer = Answer {
