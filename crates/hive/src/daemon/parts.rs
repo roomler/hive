@@ -34,9 +34,11 @@ use hive_core::clock::Clock;
 use hive_core::cost::PriceTable;
 use hive_store::contract::Reader;
 
+use super::defined::OfFiles;
 use super::live::Watch;
 use super::served::{Reply, Serving, Write};
 use super::telemetry::Receiver;
+use crate::sanitizer::HomeSanitizer;
 
 /// Whether the home of the daemon is still at its path ([`Part::home_stands`]).
 pub type Stands = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -101,6 +103,13 @@ pub trait Part: Send {
     /// For a part that is not told, the home stays ([`stays`]).
     fn home_stands(&mut self, stands: &Stands) {
         let _ = stands;
+    }
+
+    /// Is told before its start what the definition files say (`defined.rs`), where the setting steer of the
+    /// installation is on: with it off the daemon starts no session, and no part is told. A part that starts
+    /// none leaves it. `guard` is the sanitizer of the home, by which it searches what it sends.
+    fn may_launch_by(&mut self, files: &OfFiles, guard: Option<&HomeSanitizer>) {
+        let _ = (files, guard);
     }
 
     /// Starts it. A part that cannot start ends the start of the daemon with its error.

@@ -1,0 +1,553 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+
+use hive_api::contract::launch::LaunchBody;
+use hive_core::clock::{Clock, SimulatedClock};
+use hive_core::cost::Money;
+use hive_core::event::run::Ended;
+use hive_core::event::{Event, EventFields, EventId, Source};
+use hive_core::id::{AgentId, NodeId, PersonId, RANDOM_BYTES, RunId, SessionId};
+use hive_core::place::System;
+use hive_core::placement::{PlacementFields, Tier};
+use hive_core::spine::RunOutcome;
+use hive_core::time::Timestamp;
+use hive_orch::inbox::record::Inbox;
+use hive_registry::file::Disk as FilesOnDisk;
+use hive_store::contract::{Blobs, Reader, StoreError};
+use hive_store::ingest::Home;
+use hive_store::ingest::places::Disk;
+use hive_testkit::runner::home::Home as TestHome;
+
+use super::*;
+use crate::daemon::defined::{ProjectFolder, Watching};
+use crate::daemon::ids::write_ids;
+use crate::daemon::served::Writing;
+use crate::daemon::through::Appends;
+use crate::enforce::launch::{Left, NoLaunch};
+use crate::setup::claude::files::OsFiles;
+use crate::setup::claude::{Context, OsDaemon, run as setup};
+
+/// The project of the tests, and another one.
+const SHOP: &str = "019af463-8f9b-7001-8203-040506070809";
+const FARM: &str = "019af463-8f9b-7002-8203-040506070809";
+
+/// An account that pays by a login, and one that pays by a key.
+const BY_LOGIN: &str = "019af463-8f9b-7003-8203-040506070809";
+const BY_KEY: &str = "019af463-8f9b-7004-8203-040506070809";
+
+/// The first time of the tests.
+fn start() -> Timestamp {
+    Timestamp::from_unix_millis(1_893_456_000_000).expect("a time")
+}
+
+/// The id of a test, by its bytes.
+fn node(n: u8) -> NodeId {
+    NodeId::new(start(), [n; RANDOM_BYTES])
+}
+
+/// A home with the projects `shop` and `farm`, each with a folder, the person's folder, and what the
+/// files of the home say.
+struct Placed {
+    home: TestHome,
+    clock: Arc<SimulatedClock>,
+}
+
+impl Placed {
+    fn new(label: &str) -> Self {
+        let home = TestHome::new(label).expect("a home of the test");
+        let placed = Self {
+            home,
+            clock: Arc::new(SimulatedClock::new(start())),
+        };
+        let ids = placed.ids();
+        write_ids(&placed.hive(), &ids).unwrap_or_else(|error| panic!("the ids: {error}"));
+        for (name, id) in [("shop", SHOP), ("farm", FARM)] {
+            std::fs::create_dir_all(placed.folder(name)).expect("a folder of a project");
+            placed.write(
+                &format!("hive/projects/{name}/project.toml"),
+                &format!(
+                    "id = \"{id}\"\n\n[[workspace]]\npath = '{}'\n",
+                    placed.named(name).display()
+                ),
+            );
+        }
+        std::fs::create_dir_all(placed.person()).expect("the person's folder");
+        placed
+    }
+
+    /// Writes the file `path` below the folder of the test, its folders made.
+    fn write(&self, path: &str, text: &str) {
+        let file =
+            (path.split('/')).fold(self.home.folder().to_owned(), |file, name| file.join(name));
+        std::fs::create_dir_all(file.parent().expect("a folder")).expect("the folders of a file");
+        std::fs::write(file, text).expect("a file of the test");
+    }
+
+    fn ids(&self) -> Home {
+        Home {
+            node: node(0x11),
+            person: PersonId::new(start(), [0x12; RANDOM_BYTES]),
+            unfiled: ProjectId::new(start(), [0x13; RANDOM_BYTES]),
+        }
+    }
+
+    fn hive(&self) -> PathBuf {
+        let home = self.home.folder().join("hive");
+        std::fs::create_dir_all(&home).expect("the home of Hive");
+        home
+    }
+
+    fn person(&self) -> PathBuf {
+        self.home.folder().join("person")
+    }
+
+    fn folder(&self, name: &str) -> PathBuf {
+        self.home.folder().join("work").join(name)
+    }
+
+    /// How the project file of `name` names its folder: by a link where the system lets every user make one.
+    fn named(&self, name: &str) -> PathBuf {
+        #[cfg(unix)]
+        {
+            let link = self.home.folder().join(format!("link-{name}"));
+            std::os::unix::fs::symlink(self.folder(name), &link).expect("a link");
+            link
+        }
+        #[cfg(not(unix))]
+        self.folder(name)
+    }
+
+    /// The seams over the files as they stand now.
+    fn first(&self) -> First {
+        let watching = Watching::load(
+            &self.hive(),
+            self.ids(),
+            Arc::clone(&self.clock) as Arc<dyn Clock>,
+            Arc::new(FilesOnDisk),
+            Arc::new(Disk),
+            Some(self.person()),
+        );
+        // A profile whose folder is not there has no key, which the daemon says and which is no problem.
+        let said = watching.said().unwrap_or_default();
+        assert!(
+            said.is_empty() || (said.contains("have no key") && !said.contains("; ")),
+            "the files of the test have no problem: {said}"
+        );
+        First {
+            files: watching.files(),
+            managed: vec![self.home.folder().join("managed.json")],
+        }
+    }
+
+    /// Sets up the profile in the folder `profile` for the home, as `hive setup claude` does.
+    fn set_up(&self, profile: &Path) {
+        std::fs::create_dir_all(profile).expect("the folder of a profile");
+        let (home, person) = (self.hive(), self.person());
+        let binary = self.home.folder().join("hive.exe");
+        let cx = Context {
+            home: &home,
+            files: &OsFiles,
+            env: &|_: &str| -> Option<OsString> { None },
+            user: Some(&person),
+            binary: &binary,
+            node: Some(self.ids().node),
+            system: System::here(),
+            daemon: &OsDaemon {
+                home: &home,
+                binary: &binary,
+            },
+        };
+        let words = ["--config-dir", profile.to_str().expect("text")];
+        let mut errors = Vec::new();
+        let code = setup(&words, &cx, &mut Vec::new(), &mut errors);
+        assert_eq!(
+            format!("{code:?}"),
+            format!("{:?}", std::process::ExitCode::SUCCESS),
+            "{}",
+            String::from_utf8_lossy(&errors)
+        );
+    }
+}
+
+/// The project of this id.
+fn project(id: &str) -> ProjectId {
+    id.parse().expect("an id of a project")
+}
+
+/// The account of this id in the person's list.
+fn account_of(id: &str) -> AccountRef {
+    AccountRef::Listed {
+        account: id.parse().unwrap_or_else(|_| panic!("an id of an account")),
+    }
+}
+
+/// A session placed in `place`, on `account`.
+fn placed(node: NodeId, workspace: WorkspaceId, account: Option<AccountRef>) -> Placement {
+    Placement::new(PlacementFields::Observed {
+        harness: harness(),
+        node,
+        workspace,
+        model: None,
+        effort: None,
+        account,
+    })
+    .expect("a placement")
+}
+
+/// The words in which `refused` says what is missing.
+fn words<T>(refused: io::Result<T>) -> String {
+    let error = refused.err().expect("a refusal");
+    let not = error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<NotLaunched>());
+    not.expect("words for the person").to_string()
+}
+
+/// The places of the files by the name of their folder.
+fn places(first: &First) -> BTreeMap<String, ProjectFolder> {
+    let places = first.files.folders(&first.files.snapshot()).into_iter();
+    places
+        .map(|place| {
+            let folder = PathBuf::from(place.folder.as_str());
+            let name = folder.file_name().expect("a name").to_string_lossy();
+            (name.into_owned(), place)
+        })
+        .collect()
+}
+
+/// A session is launched in a folder that a project file declares for its project on this node, and the
+/// folder is the one of which the harness will report the workspace. Every other one is refused in words
+/// that name the project and no folder.
+#[test]
+fn a_launch_gets_the_folder_that_its_project_declares_and_no_other() {
+    let here = Placed::new("first-workspace");
+    let first = here.first();
+    let of = places(&first);
+    assert_eq!(of.len(), 2, "the premise");
+    let shop = &of["shop"];
+    assert_eq!(shop.project, project(SHOP));
+    assert_eq!(shop.workspace, shop.folder.workspace(node(0x11)));
+    let asked = |project, node, workspace| {
+        Workspaces::workspace(&first, project, &placed(node, workspace, None))
+    };
+    let given = asked(project(SHOP), node(0x11), shop.workspace).expect("the folder");
+    assert_eq!(given, PathBuf::from(shop.folder.as_str()));
+    let unknown = WorkspaceId::derived(node(0x11), "elsewhere");
+    for (refused, says) in [
+        (
+            asked(project(SHOP), node(0x12), shop.workspace),
+            "on another node",
+        ),
+        (
+            asked(project(SHOP), node(0x11), unknown),
+            "No project file on this node declares the folder of this launch, and a session is launched in a folder of the project shop alone",
+        ),
+        (
+            asked(project(SHOP), node(0x11), of["farm"].workspace),
+            "belongs to the project farm, and the launch names the project shop",
+        ),
+    ] {
+        let words = words(refused);
+        assert!(words.contains(says), "{words}");
+        let folder = here.home.folder().display().to_string();
+        assert!(!words.contains(&folder), "{words} names a folder");
+    }
+    std::fs::remove_dir(here.folder("shop")).expect("the folder goes");
+    let gone = words(asked(project(SHOP), node(0x11), shop.workspace));
+    assert!(gone.contains("is not there any more"), "{gone}");
+    link_to_folder(&here.folder("farm"), &here.folder("shop"));
+    let moved = words(asked(project(SHOP), node(0x11), shop.workspace));
+    assert!(moved.contains("leads to another folder now"), "{moved}");
+}
+
+/// Makes `link` a link to the folder `target`: a junction on Windows, which needs no right of its own.
+fn link_to_folder(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("the link is made");
+    #[cfg(windows)]
+    {
+        // `mklink` reads a `/` as the start of a switch, so each path is written with the separator
+        // of the system alone.
+        let made = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(link.components().collect::<PathBuf>())
+            .arg(target.components().collect::<PathBuf>())
+            .output()
+            .expect("mklink runs");
+        assert!(made.status.success(), "a junction is made: {made:?}");
+    }
+}
+
+/// With no account a session runs on the default profile of the user, once setup has set it up for this
+/// home, and not where its settings or those of the workspace would keep Hive out of it.
+#[test]
+fn a_launch_without_an_account_gets_the_default_profile_that_setup_did() {
+    let here = Placed::new("first-profile");
+    let workspace = places(&here.first())["shop"].workspace;
+    let asked = || Profiles::profile(&here.first(), &placed(node(0x11), workspace, None));
+    let default = here.person().join(".claude");
+    let bare = words(asked());
+    assert!(bare.contains("run hive setup claude first"), "{bare}");
+    here.set_up(&default);
+    assert_eq!(asked().expect("the default profile"), default);
+    let settings = here.folder("shop").join(".claude").join("settings.json");
+    std::fs::create_dir_all(settings.parent().expect("a folder")).expect("its folder");
+    for (file, text, says) in [
+        (
+            settings.clone(),
+            r#"{"disableAllHooks":true}"#,
+            "turns every hook off",
+        ),
+        (settings, r#"{"apiKeyHelper":"key"}"#, "sets `apiKeyHelper`"),
+        (
+            here.home.folder().join("managed.json"),
+            r#"{"allowManagedHooksOnly":true}"#,
+            "keep Hive's hooks from running",
+        ),
+    ] {
+        std::fs::write(&file, text).expect("a file of settings");
+        let refused = words(asked());
+        assert!(refused.contains(says), "{refused}");
+        assert!(
+            refused.starts_with("The session cannot start there: "),
+            "{refused}"
+        );
+        std::fs::remove_file(file).expect("the file goes");
+    }
+    assert_eq!(asked().expect("the default profile"), default);
+}
+
+/// An account of the person's list brings its profile on this node. One without a profile, one that is not
+/// in the list, one that is known by its fingerprint alone and one whose folder is gone launch nothing, and
+/// the login of each is the one that the harness keeps in its profile.
+#[test]
+fn a_launch_on_an_account_gets_the_profile_that_the_accounts_file_names() {
+    let here = Placed::new("first-account");
+    let entry = |id: &str, name: &str, kind: &str, more: &str| {
+        format!(
+            "[[account]]\nid = \"{id}\"\nname = \"{name}\"\nprovider = \"anthropic\"\nkind = \"{kind}\"\n{more}\n"
+        )
+    };
+    let profile = |harness: &str, folder: &str| {
+        format!("\n  [[account.profile]]\n  harness = \"{harness}\"\n  config_dir = \"{folder}\"\n")
+    };
+    let list = |of_login: &str| {
+        let text = entry(BY_LOGIN, "studio", "subscription", of_login)
+            + &entry(
+                BY_KEY,
+                "metered",
+                "api",
+                &profile("claude-code", "~/.claude-key"),
+            );
+        here.write("hive/accounts.toml", &text);
+    };
+    list(&(profile("codex", "~/.codex") + &profile("claude-code", "~/.claude-studio")));
+    let studio = here.person().join(".claude-studio");
+    here.set_up(&studio);
+    let first = here.first();
+    let workspace = places(&first)["shop"].workspace;
+    let asked = |first: &First, account| {
+        Profiles::profile(first, &placed(node(0x11), workspace, Some(account)))
+    };
+    let given = asked(&first, account_of(BY_LOGIN)).expect("the profile of the account");
+    assert_eq!(given, studio);
+    for account in [None, Some(account_of(BY_LOGIN))] {
+        Logins::stands(&first, account.as_ref()).expect("a login of its own");
+        let login = first.login(account.as_ref()).expect("a login");
+        assert!(matches!(login, Login::Profile));
+    }
+    let by_key = words(Logins::stands(&first, Some(&account_of(BY_KEY))));
+    assert!(
+        by_key.contains("The account metered pays by an API key"),
+        "{by_key}"
+    );
+    let print = serde_json::from_str(r#"{"kind":"fingerprint","fingerprint":"3f9a0c12b7e4d561"}"#);
+    let not_listed = words(asked(&first, account_of(SHOP)));
+    assert!(
+        not_listed.contains("does not hold the account"),
+        "{not_listed}"
+    );
+    let by_print = words(asked(&first, print.expect("a fingerprint")));
+    assert!(
+        by_print.contains("in which profile it is signed in"),
+        "{by_print}"
+    );
+    list(&profile("claude-code", "~/.claude-gone"));
+    let gone = words(asked(&here.first(), account_of(BY_LOGIN)));
+    assert!(
+        gone.contains("for the account studio is not there"),
+        "{gone}"
+    );
+    list(&profile("codex", "~/.codex"));
+    let none = words(asked(&here.first(), account_of(BY_LOGIN)));
+    assert!(
+        none.contains("names no profile of Claude Code for the account studio"),
+        "{none}"
+    );
+}
+
+/// A role is refused before the launch is recorded, and a session without one gets no definition. What the
+/// run is defined by is what a run that a hook opens is.
+#[test]
+fn a_launch_in_a_role_is_refused_and_a_run_names_what_the_files_define() {
+    let here = Placed::new("first-role");
+    let first = here.first();
+    Definitions::stands(&first, None).expect("no role");
+    let role: RoleName = "reviewer".parse().expect("a role");
+    let refused = words(Definitions::stands(&first, Some(&role)));
+    assert!(
+        refused.contains("the role reviewer is not given to it"),
+        "{refused}"
+    );
+    let shop = first.defined(project(SHOP)).expect("the definitions");
+    assert!(
+        !shop.definitions.is_empty(),
+        "the file of the project counts for its run"
+    );
+}
+
+/// A program that needs a shell is none, so a launch is refused before it is recorded and not by its keeper
+/// after it.
+#[test]
+fn a_program_that_hive_cannot_start_by_itself_is_none() {
+    let folder = TestHome::new("first-program").expect("a folder");
+    let named = |name: &str| Some(folder.folder().join(name));
+    assert_eq!(startable(None), None, "none is installed");
+    for script in ["claude.cmd", "claude.ps1"] {
+        assert_eq!(startable(named(script)), None, "{script}");
+    }
+    let native = named("claude.exe");
+    assert_eq!(startable(native.clone()), native);
+    let relative = Some(PathBuf::from("claude.exe"));
+    assert_eq!(startable(relative), None, "by no whole path");
+}
+
+/// A router that says the same of each launch, and keeps what it was asked. The placement reads and writes
+/// nothing by itself.
+struct Says {
+    became: launch::Became,
+    asked: Vec<launch::ToPlace>,
+}
+
+impl Writing for Says {
+    fn view(&self, _: &mut dyn FnMut(&dyn Reader)) {
+        panic!("the placement read the store");
+    }
+
+    fn writer(&mut self) -> Appends<'_> {
+        panic!("the placement wrote an event");
+    }
+}
+
+impl Deciding for Says {
+    fn inbox(&mut self, _: &mut dyn FnMut(&Inbox)) -> Result<(), StoreError> {
+        panic!("the placement read the inbox");
+    }
+
+    fn blobs(&mut self) -> &mut dyn Blobs {
+        panic!("the placement asked for a body");
+    }
+
+    fn places(&mut self, asked: &launch::ToPlace) -> Result<launch::Became, StoreError> {
+        self.asked.push(asked.clone());
+        Ok(self.became.clone())
+    }
+}
+
+/// A launch by the person goes to the router with the tier that they named, and what the router decided, the
+/// events of it and what the budgets leave the session come back whole. A tier that nobody but a person may name
+/// is refused, and the router is not asked.
+#[test]
+fn the_router_places_a_launch_and_says_what_the_budgets_leave_it() {
+    let bytes = |n| [n; RANDOM_BYTES];
+    let person = PersonId::new(start(), bytes(1));
+    let run = RunId::new(start(), bytes(2));
+    let asked = ToPlace {
+        body: LaunchBody {
+            project: project(SHOP),
+            run: None,
+            role: None,
+            brief: "Pick the apples.".to_owned(),
+            workspace: None,
+            tier: Some(Tier::Fast),
+        },
+        actor: Some(Actor::Person { person }),
+        node: node(7),
+        at: start(),
+        run,
+        opens: true,
+        agent: AgentId::new(start(), bytes(3)),
+        session: SessionId::new(start(), bytes(4)),
+    };
+    let event = Event::new(EventFields {
+        id: EventId::new(start(), bytes(5)),
+        at: start(),
+        node: node(7),
+        source: Source::Hive,
+        run: Some(run),
+        agent: None,
+        session: None,
+        turn: None,
+        actor: None,
+        data: Ended {
+            outcome: RunOutcome::Met,
+        }
+        .into(),
+    })
+    .expect("an event");
+    let folder = Folder::new("/work/shop").expect("a folder");
+    let placement = placed(node(7), folder.workspace(node(7)), None);
+    let left = Left::Within(Money::from_micros(250_000).expect("an amount"));
+    let mut says = Says {
+        became: launch::Became {
+            placed: Ok(placement.clone()),
+            kind: None,
+            events: vec![event.clone()],
+            unasked: None,
+            left: left.clone(),
+        },
+        asked: Vec::new(),
+    };
+
+    let answer = ByTheRouter.place(&asked, &mut says).expect("it is placed");
+    assert_eq!(answer.placement, placement);
+    assert_eq!(answer.events, std::slice::from_ref(&event));
+    assert_eq!(answer.left, left);
+    assert!(answer.parent.is_none() && answer.step.is_none());
+    let [to_place] = says.asked.as_slice() else {
+        panic!("the router was asked {} times", says.asked.len());
+    };
+    assert_eq!(to_place.tier, Some((Tier::Fast, person)));
+    assert_eq!(to_place.project, project(SHOP));
+    assert_eq!((to_place.node, to_place.run), (asked.node, run));
+    assert_eq!(
+        (to_place.agent, to_place.session),
+        (asked.agent, asked.session)
+    );
+    assert!(to_place.opens && to_place.role.is_none() && to_place.cap.is_none());
+
+    // What the router refuses is said in its words, with its events for the log.
+    says.became = launch::Became {
+        events: vec![event.clone()],
+        ..launch::Became::refused(NoLaunch::saying("The budget is spent.".to_owned()))
+    };
+    let refused = ByTheRouter.place(&asked, &mut says).expect_err("a refusal");
+    let not = refused.get_ref().and_then(|error| error.downcast_ref());
+    let not: &NotLaunched = not.expect("words for the person");
+    assert_eq!(not.to_string(), "The budget is spent.");
+    assert!(
+        format!("{not:?}").contains(&event.id.to_string()),
+        "{not:?}"
+    );
+
+    let by_an_agent = ToPlace {
+        actor: Some(Actor::Agent { agent: asked.agent }),
+        ..asked.clone()
+    };
+    let refused = words(ByTheRouter.place(&by_an_agent, &mut says));
+    assert!(
+        refused.contains("Only a person names the tier"),
+        "{refused}"
+    );
+    assert_eq!(says.asked.len(), 2, "the router was not asked for it");
+}

@@ -524,7 +524,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use super::command;
-use super::defined::{Defined, Watching};
+use super::defined::{Defined, OfFiles, Watching};
 use super::diagnostics::Diagnostics;
 use super::ends::Ends;
 use super::holder::{self, Connection, OwnEnd};
@@ -1450,6 +1450,15 @@ pub fn serve(
     serve_within(started, stopped, Bounds::DAEMON)
 }
 
+/// What the definition files say, for a part that starts sessions by them: while the setting steer is on, and
+/// `None` without it.
+fn to_launch_by(hub: &Mutex<Hub<SqliteStore>>, watching: Option<&Watching>) -> Option<OfFiles> {
+    let steer = (hub.lock().unwrap_or_else(PoisonError::into_inner))
+        .door()
+        .steer;
+    watching.filter(|_| steer).map(Watching::files)
+}
+
 /// Serves a started daemon within `bounds` until `stopped` ends or a client asks for the stop
 /// (`POST /daemon/stop`), and then stops it (the module doc, The stop): `api.json` is removed
 /// first and the live streams end, what is under way is answered within the grace, the parts stop
@@ -1507,7 +1516,16 @@ pub fn serve_within(
         Arc::new(move || standing.stands())
     };
     door_of_the_hooks.while_stands(Arc::clone(&stands));
-    let started = started_parts(&home, &stands, &diagnostics, port, &hub, bounds.grace);
+    let files = to_launch_by(&hub, watching.as_ref());
+    let started = started_parts(
+        &home,
+        &stands,
+        files.as_ref(),
+        &diagnostics,
+        port,
+        &hub,
+        bounds.grace,
+    );
     let mut parts = match started {
         Ok(parts) => parts,
         Err(error) => return Err(unstarted(error, &standing, running, &takes)),
@@ -3544,18 +3562,23 @@ fn drained_line(home: &Path, drained: Result<&Drained, &io::Error>) -> Option<St
 /// Starts the parts of the daemon (`parts.rs`) in the order of their list, each told to ask
 /// `stands` whether the home is still the daemon's, and given the writer of the store through
 /// `hub`, the clock of the hub, the port on which the daemon serves and the log as `hub` lends it,
-/// and the grace of the stop. A part that does not start stops those that started before it, in the
+/// and the grace of the stop, with what the definition files say, `files`, where a part may start sessions by
+/// them. A part that does not start stops those that started before it, in the
 /// reverse order, and its error ends the start.
 fn started_parts(
     home: &Path,
     stands: &Stands,
+    files: Option<&OfFiles>,
     diagnostics: &Diagnostics,
     port: u16,
     hub: &Arc<Mutex<Hub<SqliteStore>>>,
     grace: Duration,
 ) -> io::Result<Vec<Box<dyn Part>>> {
     let writer: Arc<dyn Write> = Arc::new(Through(Arc::clone(hub)));
-    let clock = hub.lock().unwrap_or_else(PoisonError::into_inner).clock();
+    let (clock, guard) = {
+        let hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
+        (hub.clock(), hub.guard())
+    };
     let with = With {
         home,
         diagnostics,
@@ -3568,6 +3591,9 @@ fn started_parts(
     let mut started: Vec<Box<dyn Part>> = Vec::new();
     for mut part in parts::parts() {
         part.home_stands(stands);
+        if let Some(files) = files {
+            part.may_launch_by(files, guard.as_ref());
+        }
         if let Err(error) = part.start(&with) {
             for begun in started.iter_mut().rev() {
                 begun.stop();
@@ -4374,25 +4400,39 @@ enum Again {
 /// What the files of the place say for the hook `body` to `path`, where it is of a call of a worker about
 /// which the rules ask the router: read before the hub takes the hook, on a thread that may block and
 /// with no lock held (`placing/laid.rs`). What is not read in the time that the hook has, which came at `since`,
-/// is late: the rules answer without it. The hub reads no file by itself.
+/// is late: the rules answer without it. The hub reads no file by itself. So it is for a launch, which waits
+/// for its files as long as [`laid::LAUNCH_WAITS`] says.
 async fn read_ahead<S>(
     hub: &Arc<Mutex<Hub<S>>>,
-    path: &str,
-    body: &[u8],
+    owned: &Arc<Owned>,
+    body: &Arc<Vec<u8>>,
     since: Since,
 ) -> Option<Arc<Laid>>
 where
     S: Store + Send + 'static,
     S::Reader: Reader + Send + Sync,
 {
-    let Some(Own::Hook { harness }) = Own::of(path) else {
+    let (method, path, _) = laid::LAUNCHES;
+    let ahead = if let Some(Own::Hook { harness }) = Own::of(&owned.path) {
+        let (call, harness) = (Call::of(body)?, harness.to_owned());
+        let of = (harness.clone(), call.clone());
+        let needs = move |hub: &Hub<S>| hub.reads_for(&of.0, &of.1, None);
+        let reads = move |hub: &mut Hub<S>| hub.reads_ahead(&harness, call, since, None);
+        on_the_hub_where(hub, needs, reads).await??
+    } else if (owned.method.as_str(), owned.path.as_str()) == (method, path) {
+        let (owned, body) = (Arc::clone(owned), Arc::clone(body));
+        let reads = move |hub: &mut Hub<S>| {
+            let asked = Asked {
+                method: &owned.method,
+                path: &owned.path,
+                headers: &owned.headers(),
+            };
+            hub.reads_launch(&asked, &body)
+        };
+        on_the_hub(hub, reads).await??
+    } else {
         return None;
     };
-    let (call, harness) = (Call::of(body)?, harness.to_owned());
-    let of = (harness.clone(), call.clone());
-    let needs = move |hub: &Hub<S>| hub.reads_for(&of.0, &of.1, None);
-    let reads = move |hub: &mut Hub<S>| hub.reads_ahead(&harness, call, since, None);
-    let ahead = on_the_hub_where(hub, needs, reads).await??;
     let deadline = ahead.deadline();
     let Some(reading) = ahead.reading else {
         return Some(Arc::new(Laid::Late));
@@ -4446,7 +4486,7 @@ where
     // request and not the task, so the views catch up and the live streams wake after every kept
     // job (the module doc).
     let body = Arc::new(body);
-    let laid = read_ahead(&hub, &owned.path, &body, since).await;
+    let laid = read_ahead(&hub, &owned, &body, since).await;
     let posted = Posted {
         owned,
         body,
@@ -9934,6 +9974,20 @@ mod tests {
         stop(started).expect("the daemon stops");
     }
 
+    /// The parts are told what the definition files say while the setting steer is on, and not without it.
+    #[test]
+    fn a_part_is_told_what_the_files_say_only_while_steer_is_on() {
+        let home = TestHome::new("files-to-launch-by").expect("a home of the test");
+        let started = started(&home);
+        let watching = started.watching.as_ref();
+        assert!(watching.is_some(), "the daemon reads its definition files");
+        assert!(to_launch_by(&started.hub, watching).is_none());
+        (started.hub.lock().unwrap_or_else(PoisonError::into_inner)).steers();
+        assert!(to_launch_by(&started.hub, watching).is_some());
+        assert!(to_launch_by(&started.hub, None).is_none());
+        stop(started).expect("the daemon stops");
+    }
+
     /// The start of the parts tells each how to ask whether the home stands: the part of the launched
     /// sessions, which asks as it starts, and the importer, which asks on its own thread before each of its
     /// looks, ask by what the start was given.
@@ -9947,8 +10001,16 @@ mod tests {
             let _ = asked.send(std::thread::current().id());
             false
         });
-        let mut parts = started_parts(home.folder(), &stands, &diagnostics, 9, &started.hub, WAIT)
-            .expect("the parts start");
+        let mut parts = started_parts(
+            home.folder(),
+            &stands,
+            None,
+            &diagnostics,
+            9,
+            &started.hub,
+            WAIT,
+        )
+        .expect("the parts start");
         let here = std::thread::current().id();
         let (mut starts, mut importer) = (false, false);
         while !(starts && importer) {
@@ -14465,6 +14527,128 @@ mod tests {
         ) -> crate::daemon::placing::types::Types {
             crate::daemon::placing::types::Types::default()
         }
+
+        /// Each project has the one folder `/work/shop`.
+        fn folders(
+            &self,
+            _: hive_core::id::ProjectId,
+            here: hive_core::id::NodeId,
+        ) -> Vec<hive_store::projections::tree::places::Place> {
+            let folder = "/work/shop";
+            vec![hive_store::projections::tree::places::Place {
+                node: here,
+                key: folder.to_owned(),
+                folder: hive_core::place::Folder::new(folder.to_owned()).expect("a folder"),
+                resolved: true,
+                workspace: hive_core::id::WorkspaceId::derived(here, folder),
+                checkout: None,
+                repository: None,
+            }]
+        }
+    }
+
+    /// The files of a launch are read once, before the hub takes it: while they are read, the hub and the
+    /// writer of the log take a hook. Where the read does not end, the launch is refused once its time is over.
+    #[test]
+    fn the_files_of_a_launch_are_read_once_and_hold_up_no_hook() {
+        use super::super::hub::first_world;
+        use crate::daemon::parts::Serve;
+        use crate::daemon::placing::launch::ToPlace;
+        use crate::daemon::placing::world::{self, World as Homely, tree_of_projects};
+        use crate::daemon::served::{Command, Decided, Reply, Serving};
+        use hive_api::contract::error::{ErrorCode, Problem};
+        use hive_api::contract::resource::Resource;
+        use hive_api::server::read::World;
+        use hive_api::server::{Asking, problem};
+
+        /// The commands of the sessions, which place a launch and make none.
+        struct Asks;
+        impl Serve for Asks {
+            fn resources(&self) -> &'static [Resource] {
+                &[Resource::Sessions]
+            }
+
+            fn answer(&self, _: Asking<'_>, serving: &Serving<'_>) -> Reply {
+                let asked = ToPlace {
+                    project: world::project_id(2),
+                    role: None,
+                    tier: None,
+                    node: serving.state.installation.node,
+                    run: world::run_id(101),
+                    opens: true,
+                    cap: None,
+                    agent: world::agent_id(101),
+                    session: world::session_id(101),
+                };
+                let says = |words: &str| {
+                    let problem_of = Problem::new(ErrorCode::CommandRefused, words);
+                    problem(&problem_of, &[])
+                };
+                let conflict = says("the id is of another command");
+                let job = move |deciding: &mut dyn crate::daemon::served::Deciding| {
+                    let became = deciding.places(&asked)?;
+                    let placed = |_| "it is placed".to_owned();
+                    let words = became.placed.map_or_else(|no| no.words, placed);
+                    Ok(Decided::Refused(says(&words)))
+                };
+                Reply::Command(Command::deciding(job, conflict))
+            }
+        }
+
+        let over = OverHttp::started("http-launch");
+        let files = Homely::new("http-launch-of");
+        let ahead = super::super::sources::Hand::default();
+        let ((began, begins), (go, goes)) = (mpsc::channel(), mpsc::channel());
+        {
+            let mut hub = lock(&over.hub);
+            let world = World {
+                projects: vec![(None, tree_of_projects())],
+                ..first_world()
+            };
+            hub.define(world, Some(files.prices()));
+            let slow = SlowGrounds {
+                snapshot: files.registry().current(),
+                began: Mutex::new(began),
+                goes: Mutex::new(goes),
+                passes: Arc::default(),
+            };
+            hub.place_workers(Arc::default(), Arc::new(slow));
+            hub.reads_ahead_until(ahead.clone());
+            hub.steers();
+            hub.steered_by(Box::new(Asks));
+        }
+        let launches = |n: u8| {
+            let (project, none) = (world::project_id(2), serde_json::Value::Null);
+            let body = serde_json::json!({
+                "project": project, "run": none, "role": none, "brief": "go",
+            })
+            .to_string();
+            let id = format!("Hive-Command: 019af463-8f9b-7001-8203-0405060708{n:02}\r\n");
+            let of = ("POST", laid::LAUNCHES.1, body.as_str());
+            asking_with(over.port, &over.token, of, &id)
+        };
+        let answer = |asked: &TcpStream| {
+            let answer = rest_of(asked).expect("the launch is answered");
+            String::from_utf8_lossy(&answer).into_owned()
+        };
+        let asked = launches(1);
+        assert_eq!(begins.recv_timeout(WAIT), Ok(true), "a read begins");
+        let beside = over.hook(&over.token, &session_start("beside"), "");
+        rest_of(&beside).expect("a hook is answered meanwhile");
+        go.send(()).expect("the read waits");
+        let read = answer(&asked);
+        assert!(read.contains("it is placed"), "{read}");
+        assert_eq!(begins.try_iter().count(), 0, "no second read");
+        // No launch is taken while a session lives whose process the daemon does not know.
+        let ended = over.hook(&over.token, &session_end("beside"), "");
+        rest_of(&ended).expect("the end of the session is taken");
+        ahead.pass();
+        let asked = launches(2);
+        assert_eq!(begins.recv_timeout(WAIT), Ok(true), "a read begins");
+        let read = answer(&asked);
+        assert!(read.contains("were not read in time"), "{read}");
+        go.send(()).expect("the read still waits");
+        stop_serving(over.stop, &over.served);
     }
 
     /// No first call of a worker waits for the places of the runs that the log holds, and none passes for it:

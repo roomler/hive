@@ -44,10 +44,10 @@
 //!
 //! # What stays off
 //!
-//! Nothing launches a session yet. The door refuses the four commands of a session while the setting
-//! steer of the installation is off, and no daemon of this build turns it on. With the setting on, a
-//! launch would be refused for the first seam that no block gave (`launched/commands.rs`). So the
-//! part holds nothing, and its start reads one folder of the home that is not there.
+//! The door refuses the four commands of a session while the setting steer of the installation is off, as it is
+//! until the person turns it on. The part holds nothing then, and its start reads one folder of the home that is
+//! not there. With the setting on, the part is told what the definition files say and gives the commands the seams
+//! of a first launch (`launching/first.rs`).
 //!
 //! # Where the part does not start
 //!
@@ -77,8 +77,8 @@ use hive_core::id::{ExternalId, SessionId};
 use hive_core::name::HarnessName;
 use hive_store::contract::{Entry, Reader, Scope};
 
+use super::defined::OfFiles;
 use super::launched;
-use super::launched::commands::LaunchSeams;
 use super::launched::keeper::REACH;
 use super::launched::part::{
     Given, Intake, KEPT, Keeper, Launched, SESSIONS, Versions, folders_in, paused, unlisted,
@@ -89,8 +89,11 @@ use super::ruled::Launches;
 use super::served::Write;
 use super::sources::SystemEntropy;
 use super::through::LineRead;
+use crate::sanitizer::HomeSanitizer;
 
+mod first;
 pub mod off;
+mod texts;
 
 /// The words of this program before the word of the mode `keep`.
 const DAEMON: &str = "daemon";
@@ -106,6 +109,8 @@ pub struct Launching {
     held: Arc<Mutex<Place>>,
     /// What it was told of its home ([`Part::home_stands`]).
     stands: Option<Stands>,
+    /// The definition files and the sanitizer of the home that it was told of ([`Part::may_launch_by`]).
+    by: Option<(OfFiles, Option<HomeSanitizer>)>,
     /// The thread that tries the start again, where one does.
     again: Option<Again>,
 }
@@ -398,6 +403,10 @@ impl Part for Launching {
         self.stands = Some(Arc::clone(stands));
     }
 
+    fn may_launch_by(&mut self, files: &OfFiles, guard: Option<&HomeSanitizer>) {
+        self.by = Some((files.clone(), guard.cloned()));
+    }
+
     /// Where another home is at the path, or none, it holds nothing: the sessions there are another
     /// daemon's, and this one stops. A part that does not start, as over a store that does not read, says so
     /// and holds nothing until the next start (`launching/off.rs`): the daemon serves without it, as without
@@ -415,6 +424,7 @@ impl Part for Launching {
         let again = Self {
             held: Arc::clone(&self.held),
             stands: self.stands.clone(),
+            by: self.by.clone(),
             again: None,
         };
         match again.once_it_lists(with) {
@@ -575,7 +585,9 @@ impl Launching {
             }),
             entropy: Arc::new(SystemEntropy),
             declaration,
-            seams: LaunchSeams::default(),
+            seams: (self.by.clone())
+                .map(|(files, guard)| first::seams(files, guard))
+                .unwrap_or_default(),
         });
         // Read before the part lets go of those that ended, and before the log, so that the reason that is
         // said is the folder where both fail.
@@ -1152,7 +1164,7 @@ mod tests {
                 }),
                 entropy: Arc::new(SystemEntropy),
                 declaration: declaration(),
-                seams: LaunchSeams::default(),
+                seams: super::super::launched::commands::LaunchSeams::default(),
             })
             .versions();
             known.not_taken_over(home.folder(), &nothing);

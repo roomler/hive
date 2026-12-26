@@ -56,6 +56,8 @@ use crate::enforce::{Becomes, Spawn, Spawns};
 use crate::rules::making::{Definitions, NoProfiles};
 use crate::rules::order::Settings;
 
+mod launches;
+
 /// Where the rules are stated.
 const RULES: &str = "the module doc of crates/hive/src/daemon/hub/spawned.rs";
 
@@ -101,6 +103,25 @@ impl Grounds for Ground {
     fn types(&self, place: Option<&Place>, config: Option<&Path>) -> Types {
         types::of(&Disk, place, config, &[])
     }
+
+    fn folders(&self, project: ProjectId, here: NodeId) -> Vec<Place> {
+        of_shop(project, here)
+    }
+}
+
+/// The folder that [`Shop`] declares for the project 2, and none for any other.
+fn of_shop(project: ProjectId, here: NodeId) -> Vec<Place> {
+    let folder = Folder::new("/work/shop".to_owned()).expect("a folder");
+    let place = Place {
+        node: here,
+        key: folder.as_str().to_owned(),
+        workspace: hive_core::id::WorkspaceId::derived(here, folder.as_str()),
+        folder,
+        resolved: true,
+        checkout: None,
+        repository: None,
+    };
+    Vec::from_iter((project == project_id(2)).then_some(place))
 }
 
 /// The files of a place as the daemon reads them (`files::stands`): it starts with those of the home, and
@@ -145,6 +166,10 @@ impl Grounds for Checkouts {
     fn types(&self, place: Option<&Place>, config: Option<&Path>) -> Types {
         types::of(&Disk, place, config, &[])
     }
+
+    fn folders(&self, project: ProjectId, here: NodeId) -> Vec<Place> {
+        of_shop(project, here)
+    }
 }
 
 /// The folder `/work/shop`, as the system of the node spells it, declares the project 2 of the home,
@@ -168,6 +193,8 @@ impl Declarations for Shop {
 struct Played {
     hubbed: Hubbed<ReadsFail>,
     desk: Arc<Desk>,
+    /// The clock of the hub.
+    clock: Arc<SimulatedClock>,
     asked: Arc<AtomicUsize>,
     appends_fail: Arc<AtomicUsize>,
     home: Homely,
@@ -292,6 +319,7 @@ fn played_over(
     let mut played = Played {
         hubbed,
         desk,
+        clock,
         asked,
         appends_fail,
         home,
@@ -501,6 +529,19 @@ impl Played {
 
     /// [`Self::requested_by`], of the model `ran`.
     fn requested_as(&mut self, worker: &str, call: Option<&str>, n: u8, ran: &str) {
+        self.requested_but(Some(worker), (call, n), |request| {
+            request["model"] = json!(ran)
+        });
+    }
+
+    /// [`Self::requested_by`], with what `changes` makes of the data of the request. Where no worker is named,
+    /// it is a request of the agent that made the call.
+    fn requested_but(
+        &mut self,
+        worker: Option<&str>,
+        (call, n): (Option<&str>, u8),
+        changes: impl FnOnce(&mut Value),
+    ) {
         let seed = GoldenLog::read(&hive_testkit::mock_api::seed::folder());
         let seed = seed.unwrap_or_else(|why| panic!("{why}"));
         let read = |text: &String| -> Value { serde_json::from_str(text).expect("a line of JSON") };
@@ -513,16 +554,19 @@ impl Played {
         };
         let called = of_kind(&texts, "tool.called", call);
         let mut request = of_kind(&seed.texts, "model_request.completed", None);
-        for field in ["at", "node", "run", "session", "turn"] {
+        for field in ["at", "node", "run", "session", "turn", "agent"] {
             request[field] = called[field].clone();
         }
         let session: SessionId = serde_json::from_value(called["session"].clone()).expect("an id");
-        let worker = ExternalId::from_reported(worker).expect("an id");
-        request["agent"] = json!(AgentId::worker(session, &worker));
+        if let Some(worker) = worker {
+            let worker = ExternalId::from_reported(worker).expect("an id");
+            request["agent"] = json!(AgentId::worker(session, &worker));
+        }
         request["id"] = json!(format!("01a24aff-0000-700e-80ff-{n:012x}"));
         request["data"]["harness_id"] = Value::Null;
-        request["data"]["model"] = json!(ran);
+        request["data"]["model"] = json!(model("opus"));
         request["data"]["tokens"]["output"] = json!(10_000_000);
+        changes(&mut request["data"]);
         self.keeps(&request);
     }
 
@@ -582,6 +626,23 @@ impl Played {
         };
         self.events().iter().filter_map(name).collect()
     }
+}
+
+/// A short name gives the model of its family that the calling agent runs on, and that is the one that answered it
+/// last, whatever the session started on. The name `opus` gives an older one then than the tier has, so the router
+/// does not write it into the call.
+#[test]
+fn the_router_reads_a_call_by_the_model_that_answered_its_agent_last() {
+    let mut played = played(Homely::new("hub-answered"), Some(Level::Enforce));
+    let told = played.spawns("toolu_1");
+    assert_eq!(told["updatedInput"]["model"], "opus", "{RULES}: {told}");
+    played.requested_but(None, (None, 1), |request| {
+        request["model"] = json!("claude-opus-4-7");
+    });
+    // The hub reads what was answered with the next hook.
+    played.posts(result("toolu_1", "a1", model("opus").as_str()));
+    let told = played.spawns("toolu_2");
+    assert_eq!(told["updatedInput"], Value::Null, "{RULES}: {told}");
 }
 
 /// The hook before the call `call` of a reviewer.
@@ -1687,7 +1748,7 @@ fn a_place_that_two_readings_name_is_asked_once() {
     let readings = [reading(), reading()];
     for reading in readings {
         let reading = reading.expect("the place of the session is to be asked");
-        assert!(reading.learns(), "{RULES}");
+        assert_eq!(reading.learns(), Some(true), "{RULES}");
     }
     assert_eq!(played.asked.load(Ordering::SeqCst), 1, "{RULES}");
 }
@@ -1800,6 +1861,10 @@ impl Grounds for Halts {
     fn types(&self, place: Option<&Place>, config: Option<&Path>) -> Types {
         self.ground.types(place, config)
     }
+
+    fn folders(&self, project: ProjectId, here: NodeId) -> Vec<Place> {
+        self.ground.folders(project, here)
+    }
 }
 
 /// While the place of another run is read, the router judges a worker by what is known, and its call says
@@ -1856,7 +1921,10 @@ fn is_judged_while_another_place_is_read(name: &str, level: Level) {
         .recv_timeout(WITHIN)
         .expect("the place of s2 is read");
     let known = so_far.taken();
-    assert!(known.files().is_ok_and(|files| !files.all), "{RULES}");
+    assert!(
+        known.files().is_ok_and(|files| !files.all && files.late),
+        "{RULES}"
+    );
     played.laid = Some(Arc::new(known));
     let told = played.spawns("toolu_1");
     if level == Level::Advise {
@@ -1867,7 +1935,10 @@ fn is_judged_while_another_place_is_read(name: &str, level: Level) {
     }
 
     let second = reading(&played, "toolu_2").read(&SoFar::default());
-    assert!(second.files().is_ok_and(|files| !files.all), "{RULES}");
+    assert!(
+        second.files().is_ok_and(|files| !files.all && files.late),
+        "{RULES}"
+    );
     assert!(begins.try_recv().is_err(), "one reading of it: {RULES}");
     played.laid = Some(Arc::new(second));
     let told = played.spawns("toolu_2");
@@ -1877,10 +1948,16 @@ fn is_judged_while_another_place_is_read(name: &str, level: Level) {
 
     go.send(()).expect("the reading waits");
     let whole = learner.join().expect("the reading ends");
-    assert!(whole.files().is_ok_and(|files| files.all), "{RULES}");
+    assert!(
+        whole.files().is_ok_and(|files| files.all && !files.late),
+        "{RULES}"
+    );
     assert!(played.hubbed.hub.learns_ahead().is_none(), "{RULES}");
     let third = reading(&played, "toolu_3").read(&SoFar::default());
-    assert!(third.files().is_ok_and(|files| files.all), "{RULES}");
+    assert!(
+        third.files().is_ok_and(|files| files.all && !files.late),
+        "{RULES}"
+    );
     assert!(begins.try_recv().is_err(), "it is asked once: {RULES}");
 }
 
@@ -1929,7 +2006,7 @@ fn what_was_spent_in_a_checkout_that_a_new_daemon_has_not_read_counts_in_the_pro
         if is_read_ahead {
             let reading = played.hubbed.hub.learns_ahead();
             let reading = reading.expect("the places of the log are to be asked");
-            assert!(reading.learns(), "{case}");
+            assert_eq!(reading.learns(), Some(true), "{case}");
             assert!(played.hubbed.hub.learns_ahead().is_none(), "{case}");
         }
         let told = played.spawns("toolu_1");

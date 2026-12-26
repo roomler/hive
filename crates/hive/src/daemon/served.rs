@@ -12,9 +12,10 @@
 //! to the keeper beside the jobs of the hooks (`keep.rs`), and answers `202` with
 //! [`Accepted`](hive_api::contract::command::Accepted) once what it wrote is kept and the
 //! projections reflect it: the command, its event, and the cursor of that event. A job that
-//! refuses the command writes nothing, and its answer is the route's own (`422 command_refused` of
-//! the contract). A job whose write the store does not keep is answered as a hook whose write is
-//! not kept is.
+//! refuses the command writes nothing of it, and its answer is the route's own (`422
+//! command_refused` of the contract). What refused it may stand in the log all the same: a launch that
+//! a budget refuses writes the events of that budget ([`Deciding::places`]). A job whose write the
+//! store does not keep is answered as a hook whose write is not kept is.
 //!
 //! The hub reads the id of the command from the header
 //! [`COMMAND`](hive_api::contract::command::COMMAND): a command without it, or with an id that is
@@ -156,10 +157,12 @@ use super::inbox::sender::Sender;
 use super::inbox::serve::Shown;
 use super::live::OwnReader;
 use super::parts::Serve;
+use super::placing::launch::{Became, ToPlace};
 use super::quiet::Look;
 use super::ruled::Launches;
 use super::sources::Deadline;
 use super::through::{Appends, JobDoor, LineRead};
+use crate::enforce::launch::NoLaunch;
 
 /// What a served resource is given with a request: the state of the daemon as the server of phase 1
 /// is given it, and the actor of the credential that passed the door, which is `None` for the one
@@ -326,6 +329,20 @@ pub trait Deciding: Writing {
 
     /// The bodies of the store.
     fn blobs(&mut self) -> &mut dyn Blobs;
+
+    /// Places the launch `asked` by the router and holds its price until it spends (`placing/launch.rs`). It
+    /// is asked once in a job. The job writes the events of the answer. Where it then refuses the launch, the
+    /// hub gives back what is held. Where it is not kept, that stays until the log says that it has no such launch.
+    ///
+    /// A job of no hub places nothing.
+    ///
+    /// # Errors
+    ///
+    /// Where the writer's own view does not read, or an event cannot be made. Nothing is held then.
+    fn places(&mut self, _asked: &ToPlace) -> Result<Became, StoreError> {
+        let words = "Hive launched nothing, since no router is here that could place it.";
+        Ok(Became::refused(NoLaunch::saying(words.to_owned())))
+    }
 }
 
 /// How a job reads the store as the writer sees it (`keep.rs`, `Keeper::own_view`).
@@ -390,8 +407,8 @@ pub enum Decided {
         /// Its position in the log.
         at: Position,
     },
-    /// A check refused the command before any write: it is answered with this answer, the route's
-    /// own `422 command_refused`.
+    /// A check refused the command before any write of it: it is answered with this answer, the route's
+    /// own `422 command_refused`. What a budget that refused a launch became may be written (the module doc).
     Refused(Answer),
 }
 

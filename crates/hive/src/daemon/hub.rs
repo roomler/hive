@@ -298,6 +298,7 @@ use super::placing::desk::{Desk, Went};
 use super::placing::files::Grounds;
 use super::placing::kept::Moved;
 use super::placing::laid::{self, Laid};
+use super::placing::launch::{Became, ToPlace};
 use super::placing::learning::Learning;
 use super::placing::{budgets, step};
 use super::quiet::{Due, Look, Quiet, Spent};
@@ -327,6 +328,7 @@ use super::unseen::{Fate, UNSEEN_FOR_MS, Unended, Unseen, held_past};
 use super::watch::{self, HARNESS_PROCESS, Held, Lost, Start, Watched, harness_process};
 use super::{parts, ui};
 use crate::cli::hook::Dropped;
+use crate::enforce::launch::NoLaunch;
 use crate::rules::daemon::Rules;
 use crate::rules::hook as way_back;
 use crate::rules::ids::RuleEntropy;
@@ -1531,6 +1533,14 @@ fn not_taken(not: NotTaken) -> StoreError {
 struct Decides<'a, S> {
     on: On<'a, S>,
     viewed: &'a Mutex<Viewed>,
+    /// The enforcement of the router, which places a launch, where the hub has it.
+    spawned: Option<&'a Spawned>,
+    /// The rules in force.
+    rules: Option<&'a Rules>,
+    /// The clock and the source of randomness of the events of a placement.
+    made: (&'a dyn Clock, &'a dyn Entropy),
+    /// What was read of the disk for the launch.
+    laid: Option<&'a Laid>,
 }
 
 impl<S: Store> super::served::Writing for Decides<'_, S> {
@@ -1553,6 +1563,19 @@ impl<S: Store> Deciding for Decides<'_, S> {
 
     fn blobs(&mut self) -> &mut dyn Blobs {
         self.on.writer
+    }
+
+    fn places(&mut self, asked: &ToPlace) -> Result<Became, StoreError> {
+        let Some(spawned) = self.spawned else {
+            let words =
+                "Hive launched nothing, since this daemon has no router that could place it.";
+            return Ok(Became::refused(NoLaunch::saying(words.to_owned())));
+        };
+        let mut viewed = lock(self.viewed);
+        viewed.catch_up(&*self.on.writer, self.on.view)?;
+        let views = (&viewed.tree, &viewed.told);
+        let became = spawned.launch(asked, self.rules, self.laid, views, self.made);
+        became.map_err(StoreError::new)
     }
 }
 
@@ -2385,7 +2408,6 @@ where
     }
 
     /// The sanitizer of the home.
-    #[cfg(test)]
     pub(crate) fn guard(&self) -> Option<HomeSanitizer> {
         self.guard.clone()
     }
@@ -3570,6 +3592,45 @@ where
         self.pauses = Some(pauses);
     }
 
+    /// What is to be read of the disk for the launch that `asked` with the body `body` asks for, before the
+    /// hub takes it and with no lock held (`placing/laid.rs`), at every level of the router. `None` for any other
+    /// request, for one that is refused before a launch is placed, and in a hub that has no router.
+    pub fn reads_launch(&self, asked: &Asked<'_>, body: &[u8]) -> Option<laid::Ahead> {
+        let placing = self.placing.as_ref()?;
+        let passed = admit(&self.door, asked).ok()?;
+        let Reached::Credential { route, .. } = passed.reach() else {
+            return None;
+        };
+        if route.id != laid::LAUNCHES.2 || self.steered.is_none() {
+            return None;
+        }
+        let launch: launch::LaunchBody = serde_json::from_slice(body).ok()?;
+        let here = self.installation.node;
+        // The places of the other runs are for the budgets, which shadow does not ask.
+        let others = self.asks_the_router().then(|| {
+            let projections = self.projections();
+            let above = launch
+                .run
+                .map(|run| placing.unread_above(run, &projections));
+            laid::Others {
+                above: above.unwrap_or_default(),
+                learning: placing.learning(self.through(), one_of(&projections), here),
+            }
+        });
+        let reading = laid::Reading::of_launch(
+            (Arc::clone(&placing.grounds), self.through()),
+            others,
+            (launch.project, here),
+            launch.workspace,
+        );
+        Some(laid::Ahead {
+            reading: reading.counted(&placing.under_way),
+            within: laid::LAUNCH_WAITS,
+            #[cfg(test)]
+            hand: placing.hand.clone(),
+        })
+    }
+
     /// No time ends the wait for a reading ahead from now on, but `hand` does.
     #[cfg(test)]
     pub(crate) fn reads_ahead_until(&mut self, hand: Hand) {
@@ -3786,11 +3847,14 @@ where
                         request,
                         route.id,
                         Command::refused(answer, conflict),
+                        origin,
                         by_steer,
                     )
                 }
                 Reply::Whole(answer) => Served::Whole(answer),
-                Reply::Command(command) => self.command(request, route.id, command, by_steer),
+                Reply::Command(command) => {
+                    self.command(request, route.id, command, origin, by_steer)
+                }
                 Reply::Aside(aside) => Served::Aside(aside, self.room.of(route.id)),
                 Reply::Reading(reading) => Served::Reading(reading, self.room.of(route.id)),
             };
@@ -3871,13 +3935,15 @@ where
     /// commands by its id (`served.rs`, A command): the wait for what it decided, which
     /// [`Hub::answer_kept`] answers `202` once it is kept, or the answer at once to a command
     /// without its id, or whose job the keeper does not take. The command of a `route` that acts each
-    /// time that it runs is judged by the file of the home as well (`once.rs`). One that is taken
+    /// time that it runs is judged by the file of the home as well (`once.rs`). The job places a launch by
+    /// what was read ahead for the request, which `origin` has (`hub/spawned.rs`). One that is taken
     /// `by_steer` alone is refused where the person turned steer off before its job.
     fn command(
         &mut self,
         request: &Request<'_>,
         route: &str,
         command: Command,
+        origin: Origin<'_>,
         by_steer: bool,
     ) -> Served {
         let Some(id) = request
@@ -3912,6 +3978,9 @@ where
         let (ends, begins) = (once.clone(), Arc::clone(&began));
         let (unwritten, unended) = (self.diagnostics.clone(), self.diagnostics.clone());
         let withdrawn = by_steer.then(|| Arc::clone(&self.withdrawn));
+        let (laid, rules) = (origin.laid().cloned(), self.rules.clone());
+        let (clock, entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
+        let spawned = self.spawned(&through);
         let job = move |writer: &mut S, view: Viewing<S>| {
             // Held to the end, so that a turn off waits for the write and nothing is answered after it.
             let withdrawn = withdrawn.as_deref().map(lock);
@@ -3983,6 +4052,7 @@ where
                             *lock(&begins) = Some(None);
                         }
                     }
+                    let made: (&dyn Clock, &dyn Entropy) = (clock.as_ref(), entropy.as_ref());
                     let decided = job(&mut Decides {
                         on: On {
                             writer,
@@ -3990,7 +4060,15 @@ where
                             through: &through,
                         },
                         viewed: &viewed,
+                        spawned: spawned.as_ref(),
+                        rules: rules.as_deref(),
+                        made,
+                        laid: laid.as_deref(),
                     })?;
+                    // What was held for a launch that a later check refused is given back.
+                    if let (Decided::Refused(_), Some(spawned)) = (&decided, &spawned) {
+                        spawned.refuses();
+                    }
                     if let (Decided::Recorded { event, .. }, Some(began)) =
                         (&decided, lock(&begins).as_mut())
                     {
@@ -4005,7 +4083,8 @@ where
             };
             Ok(Took::Command { id, decided })
         };
-        // A write that is not kept leaves no answer under its id.
+        // A write that is not kept leaves no answer under its id. What is held for a launch stays, as the log may
+        // have it all the same (`hub/spawned.rs`).
         let settle = move |kept: bool| {
             // The event is named also where the store does not say that it kept it: the next start may find
             // it in the log all the same, and whoever reads the line asks the log.

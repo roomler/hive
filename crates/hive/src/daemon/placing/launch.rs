@@ -25,16 +25,20 @@
 //!   its session and its agent. It ends with the first request of them that is counted, with their end, with a
 //!   launch that did not begin, or by its time. It is in memory, so a daemon that starts holds nothing.
 //! - **What nobody can judge** is refused with what helps: while the places of the other runs are still being
-//!   read and a budget holds the launch ([`unread_yet`]), and while the file of rules is refused
-//!   ([`without_rules`]). A budget that nobody could weigh, as one of an account while none is listed, refuses
-//!   the launch at `enforce`. At `advise` it does not, and what was spent in a place whose folder nobody knows,
-//!   which no wait mends, does at no level. The words for whoever launches say it then ([`Became::unasked`]).
-//! - **A run above the launch** may have a cap that only a file in its own folder says. Where no file of its
-//!   project was read, the launch is refused at `enforce`, with the folder and what helps ([`Uncapped`]). At any
-//!   other level it goes and says so.
+//!   read and a budget holds the launch, or may hold the run that it joins at `enforce` ([`Facts::as_read`]), and
+//!   while the file of rules is refused ([`without_rules`]). A budget that nobody could weigh, as one of an account
+//!   while none is listed, refuses the launch at `enforce`. At `advise` it does not, and what was spent in a place
+//!   whose folder nobody knows, which no wait mends, does at no level. The words for whoever launches say it then
+//!   ([`Became::unasked`]).
+//! - **A run above the launch** may have a cap that only a file in its own folder says. So where no file of its
+//!   project was read, its places are read with the folder of the launch (`super::laid::Others`). At `enforce`
+//!   the launch waits for them ([`Facts::as_read`]), and it is refused where they give no such file, with the
+//!   folder and what helps ([`Uncapped`]). At any other level it goes and says so.
 //! - **What the log gets** ([`events`]) is `placement.decided` in the envelope of the session, and of a
 //!   refusal by a budget what a worker's has (`super::step`). Where the launch would have opened its run, no
 //!   event names that run.
+
+use std::collections::BTreeSet;
 
 use hive_adapter::Declaration;
 use hive_api::contract::cost::CostLine;
@@ -65,6 +69,7 @@ use hive_store::projections::tree::places::Place as Folder;
 
 use super::budgets::Told;
 use super::came::is_masked;
+use super::laid::Said;
 use super::learning::places_of;
 use super::prices::Prices;
 use super::runs::Runs;
@@ -200,8 +205,14 @@ pub struct Facts {
     harnesses: Vec<Declaration>,
     /// Whether the place of each run that may count in a budget was asked, which in shadow is none.
     all: bool,
-    /// The projects of the runs above the launch of which no file was read.
+    /// The runs above the launch of whose projects no file was read.
+    unread: Vec<RunId>,
+    /// Those projects.
     uncapped: Vec<Uncapped>,
+    /// The folders in which the runs above the launch work, as the log shows them.
+    above: BTreeSet<Path>,
+    /// What the launch says that goes while other places are still being read ([`Self::as_read`]).
+    reads: Option<String>,
 }
 
 /// The facts of the launch `asked` in the folder `folder`, whose files `around` holds. `had` is the place that its
@@ -250,13 +261,18 @@ pub fn facts(
     let of = weighing((run, asked.project), (&runs, runs_whole), at, around)?;
     let all = around.all || level == Level::Shadow;
     let of_run = |run: &RunId| Some((*run, known.started(*run)?.project));
-    let above: Vec<_> = runs.iter().skip(1).filter_map(of_run).collect();
+    let mut unread: Vec<_> = runs.iter().skip(1).filter_map(of_run).collect();
+    unread.retain(|(_, project)| of.uncapped.contains(project));
     let looked = |project: &ProjectId| {
-        let runs = above.iter().filter(|(_, of)| of == project);
+        let runs = unread.iter().filter(|(_, of)| of == project);
         let places = runs.flat_map(|(run, _)| places_of(around.tree, *run));
-        looked_for(*project, places, (asked.node, all))
+        looked_for(*project, places, (asked.node, around.unnamed))
     };
     let uncapped = of.uncapped.iter().map(looked).collect();
+    let above = (runs.iter().skip(1))
+        .flat_map(|run| places_of(around.tree, *run))
+        .map(|place| place.folder)
+        .collect();
     let stands = around.stands;
     Ok(Facts {
         asked: asked.clone(),
@@ -272,23 +288,26 @@ pub fn facts(
         prices: around.prices.cloned(),
         harnesses: around.harnesses.to_vec(),
         all,
+        unread: unread.into_iter().map(|(run, _)| run).collect(),
         uncapped,
+        above,
+        reads: None,
     })
 }
 
 /// Where Hive looked for a file of `project`, of which runs above a launch on the node `here` work in `places`.
-/// `all` says whether the daemon knew the folder of each place.
+/// `unnamed` are the places whose folder the daemon did not know.
 fn looked_for(
     project: ProjectId,
     places: impl Iterator<Item = Folder>,
-    (here, all): (NodeId, bool),
+    (here, unnamed): (NodeId, &BTreeSet<WorkspaceId>),
 ) -> Uncapped {
     let mut one = Uncapped::of(project);
     for place in places {
         let folder = place.folder.as_str().to_owned();
         if place.node != here {
             one.elsewhere = true;
-        } else if !all && is_masked(&folder) {
+        } else if unnamed.contains(&place.workspace) && is_masked(&folder) {
             one.hidden = true;
         } else {
             one.looked.insert(folder);
@@ -340,8 +359,60 @@ impl Facts {
     }
 
     /// Whether a budget holds the launch.
-    pub fn has_budgets(&self) -> bool {
+    fn has_budgets(&self) -> bool {
         !self.of.budgets.is_empty()
+    }
+
+    /// The facts by which the launch is judged at `level`, where the other places, of which `files` says what was
+    /// read, need no wait. `at` is the folder that is being read now, where one is.
+    ///
+    /// Those that are still being read may say more in a while: what a budget of the launch has spent, and which
+    /// budgets hold the run that it joins. That a file of the project of a run above was read elsewhere says nothing
+    /// of the latter, since each checkout may have its own. So at `enforce` each launch into a run waits for them. At
+    /// `advise` one that no budget holds goes, and says that they are still being read.
+    ///
+    /// A run above that came since they were read was not looked at. In shadow nothing is waited for, since a launch
+    /// that a budget holds is refused there whatever it has left (`crate::enforce::launch`).
+    ///
+    /// # Errors
+    ///
+    /// The refusal of a launch that is to be asked for again.
+    pub fn as_read(self, files: &Said, level: Level, at: Option<&Path>) -> Result<Self, NoLaunch> {
+        let is_enforced = level == Level::Enforce;
+        let is_new = self.unread.iter().any(|run| !files.above.contains(run));
+        let joins = files.late && !self.asked.opens;
+        let is_late = files.late && self.has_budgets() || joins && is_enforced;
+        if level != Level::Shadow && is_late || is_enforced && is_new {
+            return Err(self.unread_yet(at));
+        }
+        let reads = (joins && level == Level::Advise).then(|| still_reads(at));
+        Ok(Self { reads, ..self })
+    }
+
+    /// Why nothing is launched while the places of the other runs are still being read (`super::learning`): what was
+    /// spent there may count in a budget of this one, and a file there may cap a run above it. `at` is the folder
+    /// that is being read, where one is: a disk that does not answer holds up each launch there, and the person has
+    /// to know which one it is.
+    fn unread_yet(&self, at: Option<&Path>) -> NoLaunch {
+        let mut said = vec![
+            "Hive launched nothing yet, since it still reads where each run works, so nobody knows which budgets hold this session and what they have spent."
+                .to_owned(),
+        ];
+        said.extend(at.map(reads_now));
+        said.push("You can ask again in some seconds.".to_owned());
+        if at.is_some() {
+            said.push(
+                "Where it still reads that one then, the disk of that folder may not answer."
+                    .to_owned(),
+            );
+        }
+        // The folder of a run above is read anew for each launch below it, and where no budget holds the launch a run
+        // of its own waits for no folder at all.
+        let is_above = at.is_some_and(|at| self.above.contains(at));
+        if !self.asked.opens && (is_above || !self.has_budgets()) {
+            said.push("You can launch this into a run of its own.".to_owned());
+        }
+        NoLaunch::saying(said.join(" "))
     }
 
     /// The places whose budgets hold the session on `account`.
@@ -391,6 +462,14 @@ impl Facts {
             .collect();
         node.workspaces = vec![self.folder];
         let nodes = [node];
+        // While places are still being read nobody knows yet which budgets hold the run that is joined, so the router
+        // does not say that none does. It refuses nothing for it at `advise`.
+        let joined = [Uncapped::of(asked.project)];
+        let uncapped = if self.reads.is_some() && self.uncapped.is_empty() {
+            &joined[..]
+        } else {
+            &self.uncapped
+        };
         let launch = outcome(&Known {
             level,
             request: &request,
@@ -419,12 +498,12 @@ impl Facts {
                 price: &price,
             },
             files: &self.of.files,
-            uncapped: &self.uncapped,
+            uncapped,
             own: &|account| listed.is_own(account),
             price_by: &|model| prices.by(model, None),
         })?;
-        let lacks = self.without_a_place();
-        let said: Vec<String> = lacks.into_iter().chain(launch.unasked).collect();
+        let lacks = self.reads.clone().into_iter().chain(self.without_a_place());
+        let said: Vec<String> = lacks.chain(launch.unasked).collect();
         Ok(Launch {
             unasked: (!said.is_empty()).then(|| said.join(" ")),
             ..launch
@@ -432,11 +511,81 @@ impl Facts {
     }
 }
 
+/// Which kind of reason refuses a launch. The code knows it, so it is said also where the words of the refusal may
+/// not be, since nobody can say whether a value of the vault stands in them (`crate::daemon::through`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// There is no folder to launch in ([`folder`]).
+    Folder,
+    /// Nobody could judge it ([`unjudged`]).
+    Unjudged,
+    /// The places of other runs are still being read ([`Facts::as_read`]).
+    Reads,
+    /// The file of rules is refused ([`without_rules`]).
+    Rules,
+    /// Money of a budget is held for other work.
+    Held,
+    /// A budget is reached, or has too little left.
+    Budget,
+    /// Anything else for which the router refuses it.
+    Router,
+}
+
+impl Kind {
+    /// The kind of a refusal of the router. It says of a budget by what it gives for the log and for the wait, and
+    /// of one that the log does not hold it gives neither.
+    pub fn of(no: &NoLaunch) -> Self {
+        if no.since.is_some() {
+            Self::Held
+        } else if no.record.is_some() {
+            Self::Budget
+        } else {
+            Self::Router
+        }
+    }
+
+    /// The kind in words, which name nothing of the launch, of a file or of a person.
+    pub const fn says(self) -> &'static str {
+        match self {
+            Self::Folder => {
+                "Hive launched nothing, since its project has no folder here to launch in, or more than one."
+            }
+            Self::Unjudged => {
+                "Hive launched nothing, since it could not ask which budgets and limits hold the session."
+            }
+            Self::Reads => {
+                "Hive launched nothing yet, since it still reads where each run works. You can ask again in some seconds."
+            }
+            Self::Rules => {
+                "Hive launched nothing, since its file of rules is refused. The command hive rules says why."
+            }
+            Self::Held => {
+                "Hive launched nothing yet, since money of a budget is held for other work. You can launch this again in a while."
+            }
+            Self::Budget => {
+                "Hive launched nothing, since a budget is reached or leaves too little for this session."
+            }
+            Self::Router => {
+                "Hive launched nothing, since the router refuses this session by a budget, by a limit, by the accounts or by a file."
+            }
+        }
+    }
+}
+
+/// The fixed words of a launch that goes and is not held to something ([`Became::unasked`]).
+pub const NOT_HELD: &str =
+    "This session may be held by no budget, or not in every way that its budgets ask for.";
+
+/// The fixed words of a budget of which nobody knows what it has left ([`Left::Unknown`]).
+pub const NOT_KNOWN: &str = "Nobody knows what is left of a budget of this session.";
+
 /// What became of a launch in its job.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Became {
     /// What the session starts with, or why nothing is launched.
     pub placed: Result<Placement, NoLaunch>,
+    /// Which kind of reason refuses it, where one does.
+    pub kind: Option<Kind>,
     /// What the log gets of it ([`events`]). The job writes it in its own append: before
     /// `session.launched` where the launch goes on, and alone where it is refused.
     pub events: Vec<Event>,
@@ -448,10 +597,16 @@ pub struct Became {
 }
 
 impl Became {
-    /// Nothing is launched, and the log gets nothing of it.
+    /// Nothing is launched, and the log gets nothing of it. The kind is the one of a refusal of the router.
     pub fn refused(no: NoLaunch) -> Self {
+        Self::refused_as(Kind::of(&no), no)
+    }
+
+    /// [`Self::refused`], by a reason of this `kind`.
+    pub fn refused_as(kind: Kind, no: NoLaunch) -> Self {
         Self {
             placed: Err(no),
+            kind: Some(kind),
             events: Vec::new(),
             unasked: None,
             left: Left::Unheld,
@@ -487,23 +642,20 @@ pub fn unjudged(why: &NoFacts) -> NoLaunch {
     ))
 }
 
-/// Why nothing is launched while the places of the other runs are still being read (`super::learning`): what was
-/// spent there may count in a budget of this one, and a file there may cap a run above it. `at` is the folder that
-/// is being read, where one is: a disk that does not answer holds up each launch there, and the person has to know
-/// which one it is.
-pub fn unread_yet(at: Option<&Path>) -> NoLaunch {
-    let helps = at.map_or_else(
-        || "You can ask again in some seconds.".to_owned(),
-        |at| {
-            format!(
-                "It reads the folder {} now. You can ask again in some seconds. Where it still reads that one then, the disk of that folder may not answer.",
-                at.as_str()
-            )
-        },
-    );
-    NoLaunch::saying(format!(
-        "Hive launched nothing yet, since it still reads where each run works, so nobody knows which budgets hold this session and what they have spent. {helps}"
-    ))
+/// Which folder is being read now, in words.
+fn reads_now(at: &Path) -> String {
+    format!("It reads the folder {} now.", at.as_str())
+}
+
+/// What a launch into a run says that no budget holds as far as anybody knows, while the places of the other runs are
+/// still being read, the folder `at` now.
+fn still_reads(at: Option<&Path>) -> String {
+    let says = "Hive still reads where each run works, so nobody knows yet whether a budget holds this session.";
+    let said: Vec<String> = [says.to_owned()]
+        .into_iter()
+        .chain(at.map(reads_now))
+        .collect();
+    said.join(" ")
 }
 
 /// Why nothing is launched while the list in force stands in for a file of rules that is refused

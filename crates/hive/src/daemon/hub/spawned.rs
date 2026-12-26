@@ -37,12 +37,22 @@
 //! - **A job that is not kept** takes its steps back ([`Spawned::settle`]), so that its input finds the
 //!   desk as it stood when it comes again.
 //!
+//! **A launch** is placed in the job of its command ([`Spawned::launch`]), over the same facts and the same desk,
+//! at every level: nobody else says on which model it starts, so it is placed in shadow too. What is held for
+//! it is given back where the job refuses the launch after all ([`Spawned::refuses`]). A session that was
+//! launched and whose start no hook reported yet is not over, unless its launch wrote its end
+//! ([`Spawned::is_over`]). Of a job that is not kept nobody knows whether the log has its launch, since a commit may
+//! end in an error once it is written, and the session is started then. So what is held for it stays until the
+//! next ask, which reads the log and lets it go where that has no such launch.
+//!
 //! An input that the hub took before writes none of this, since its first take did, and the desk keeps
 //! what it held for it. The second of the two hooks of one firing writes what the first could not
 //! (`twins.rs`): the first may come before the hub knows that Hive launched the session, and is then
 //! asked nothing.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 use std::sync::atomic::AtomicUsize;
 
 use hive_adapter::HarnessVersion;
@@ -50,12 +60,13 @@ use hive_api::contract::query::Day;
 use hive_api::server::read::Unmade;
 use hive_claude::versions::worker;
 use hive_core::account::Account;
+use hive_core::event::ReadEvent;
 use hive_core::event::placement::{Decided as Placed, Level};
-use hive_core::id::{ProjectId, SessionId};
+use hive_core::id::{AgentId, ProjectId, RunId, SessionId};
 use hive_core::name::RuleName;
 use hive_rules::contract::{Ask, Go, StartsOn};
 use hive_rules::list::asker::Asked;
-use hive_store::contract::Blobs;
+use hive_store::contract::{Blobs, Entry, Scope};
 use hive_store::projections::cost::day::Zone;
 use hive_store::projections::tree::places::Place;
 
@@ -69,10 +80,13 @@ use crate::daemon::inbox::{self as items, Unwritten};
 use crate::daemon::placing::budgets::Told;
 use crate::daemon::placing::came::Came;
 use crate::daemon::placing::desk::{Back, Desk, Ends, Went};
-use crate::daemon::placing::files::Grounds;
+use crate::daemon::placing::files::{Grounds, Stands};
 use crate::daemon::placing::item;
 use crate::daemon::placing::kept::{Keeper, Moved};
 use crate::daemon::placing::laid::{Laid, Said};
+use crate::daemon::placing::launch::{
+    self, Became, Kind, NOT_HELD, NOT_KNOWN, NoneListed, ToPlace, unjudged, without_rules,
+};
 use crate::daemon::placing::learning::{Learning, Unlearned};
 use crate::daemon::placing::line::Lines;
 use crate::daemon::placing::runs::Runs;
@@ -83,6 +97,7 @@ use crate::daemon::ruled::NotReached;
 #[cfg(test)]
 use crate::daemon::sources::Hand;
 use crate::daemon::through::JobDoor;
+use crate::enforce::launch::Left;
 use crate::enforce::worker::Record;
 use crate::enforce::{Becomes, Spawn, spawned};
 use crate::rules::daemon::Rules;
@@ -146,6 +161,23 @@ impl Placing {
         let kept = lock(&self.sums).bring_up(moved, reached, state, runs);
         kept.err()
             .and_then(|_| lock(&self.unplaced).of_no_sums(state.at))
+    }
+
+    /// The runs above `run` by `followers` of whose projects no file was read, whose places the next reading asks
+    /// once more (`placing/learning.rs`), so that what a file there says holds a launch into `run`.
+    pub(super) fn unread_above(&self, run: RunId, followers: &Followers) -> BTreeSet<RunId> {
+        let runs = Runs {
+            tree: one_of(followers),
+            told: one_of(followers),
+        };
+        let mut above: BTreeSet<RunId> = runs.line(run).into_iter().skip(1).collect();
+        {
+            let held = lock(&self.held);
+            let is_unread = |run| runs.started(run).is_some_and(|of| !held.gives(of.project));
+            above.retain(|run| is_unread(*run));
+        }
+        lock(&self.unlearned).again(&above, runs.tree);
+        above
     }
 
     /// The places that are to be read before a budget is weighed, by `tree`, on the node `here`, by their folders
@@ -272,7 +304,8 @@ impl Spawned {
         }
     }
 
-    /// What the settling of the job does: where the job is not kept its steps are taken back.
+    /// What the settling of the job of a hook does: where the job is not kept its steps are taken back. The job of
+    /// a command, which may launch, settles nothing (the module doc).
     pub(super) fn settle(&self) -> impl FnOnce(bool) + Send + 'static {
         let (desk, steps) = (Arc::clone(&self.placing.desk), Arc::clone(&self.steps));
         move |kept| {
@@ -390,18 +423,74 @@ impl Spawned {
         let no_caller = || ask.agent.is_none().then_some(NoFacts::NoCaller);
         let unjudged = laid.as_ref().err().cloned().or_else(no_caller);
         let before;
-        let Said { stands, types, all } = match laid {
+        let Said {
+            stands, types, all, ..
+        } = match laid {
             Ok(files) => files,
             Err(_) => {
                 before = Said {
                     stands: self.placing.grounds.stands(None),
                     types: Types::default(),
                     all: false,
+                    late: true,
+                    above: BTreeSet::new(),
                 };
                 &before
             }
         };
         let types = || types.clone();
+        // Files that came too late say nothing of the run.
+        let run = tree
+            .run_and_agent(session)
+            .and_then(|(run, _)| tree.run(run));
+        let run = run.map(|run| (run.id, run.project));
+        let of = (stands, *all);
+        let laid: Result<(), NoFacts> = self.around((tree, told), of, run, now, |around, cost| {
+            let around = Around {
+                launched,
+                agent: ask.agent,
+                answered,
+                tested,
+                types: &types,
+                ..around
+            };
+            let facts = facts(session, now, &around)?;
+            self.says_of("worker", facts.left(), around.projects, now);
+            if !facts.knows_its_runs() {
+                self.say(lock(&self.placing.unplaced).of_unknown_run(now));
+            }
+            self.placing.desk.open(
+                facts,
+                (spawn.clone(), step::called(observed)),
+                |session, agent| is_done((cost, tree), session, agent),
+                |session| self.is_over(tree, session),
+            );
+            Ok(())
+        });
+        match laid {
+            Ok(()) => {
+                self.laid.set(true);
+                if let Some(why) = unjudged {
+                    self.knows_nothing(spawn, &why);
+                }
+            }
+            Err(why) => self.knows_nothing(spawn, &why),
+        }
+        on
+    }
+
+    /// Gives `ask` what the daemon knows around a piece of work of the run `run` at `now`, whose files say
+    /// `stands`, where the place of each run was asked for them if `all` says so, with the projection of
+    /// cost. Of the worker or the launch itself it says nothing.
+    fn around<T>(
+        &self,
+        (tree, told): (&Tree, &Told),
+        (stands, all): (&Stands, bool),
+        run: Option<(RunId, ProjectId)>,
+        now: Timestamp,
+        ask: impl FnOnce(Around<'_>, &Cost) -> T,
+    ) -> T {
+        let taken = &self.taken;
         let harnesses: Vec<_> = (taken.adapters.iter())
             .map(|adapter| adapter.declaration().clone())
             .collect();
@@ -439,61 +528,177 @@ impl Spawned {
             trees.as_slice()
         };
         let projects = trees.last().map_or(&[][..], |(_, tree)| tree.as_slice());
+        self.placing.desk.follow(Runs { tree, told });
+        let unnamed = lock(&self.placing.unlearned).unnamed();
         let mut held = lock(&self.placing.held);
         held.learn(trees.iter().map(|(_, tree)| tree.as_slice()), stands);
-        // Files that came too late say nothing of the run.
-        let run = tree.run_and_agent(session);
-        if let Some(run) = run.and_then(|(run, _)| tree.run(run)) {
-            held.learn_run(run.id, run.project, stands);
+        if let Some((run, project)) = run {
+            held.learn_run(run, project, stands);
         }
         let sums = lock(&self.placing.sums);
         let around = Around {
-            launched,
+            launched: false,
             tree,
             told,
             gives: None,
             stands,
             projects,
             held: &held,
-            all: *all,
+            all,
+            unnamed: &unnamed,
             accounts: &taken.world.accounts,
             prices: Some(cost.prices()),
             zone: cost.zone(),
             harnesses: &harnesses,
-            agent: ask.agent,
-            answered,
-            tested,
+            agent: None,
+            answered: None,
+            tested: None,
             kept: sums.at(followers.at(), one_of(&followers), &taken.world.accounts),
             lines: &lines,
-            types: &types,
+            types: &Types::default,
         };
-        match facts(session, now, &around) {
-            Ok(facts) => {
-                let name = |of: &ProjectId| {
-                    let named = projects.iter().find(|one| one.id == *of);
-                    named.map_or_else(|| of.to_string(), |one| one.name.as_str().to_owned())
-                };
-                let left: Vec<String> = facts.left().iter().map(name).collect();
-                self.say(lock(&self.placing.unplaced).of_left(&left, now));
-                if !facts.knows_its_runs() {
-                    self.say(lock(&self.placing.unplaced).of_unknown_run(now));
-                }
-                self.placing.desk.open(
-                    facts,
-                    (spawn.clone(), step::called(observed)),
-                    |session, agent| {
-                        step::is_counted(cost, session, agent) || has_ended(tree, agent)
-                    },
-                    |session| is_over(tree, session),
-                );
-                self.laid.set(true);
-                if let Some(why) = unjudged {
-                    self.knows_nothing(spawn, &why);
-                }
-            }
-            Err(why) => self.knows_nothing(spawn, &why),
+        ask(around, cost)
+    }
+
+    /// Says of a piece of `work`, a worker or a launch, which of the projects that hold it no file names there
+    /// now. `projects` gives the names.
+    fn says_of(&self, work: &str, left: &[ProjectId], projects: &[Project], now: Timestamp) {
+        let name = |of: &ProjectId| {
+            let named = projects.iter().find(|one| one.id == *of);
+            named.map_or_else(|| of.to_string(), |one| one.name.as_str().to_owned())
+        };
+        let left: Vec<String> = left.iter().map(name).collect();
+        self.say(lock(&self.placing.unplaced).of_left(work, &left, now));
+    }
+
+    /// Places the launch `asked` ([`Self::places`]). What the person reads of it names files and folders, so it
+    /// passes the door of the job.
+    pub(super) fn launch(
+        &self,
+        asked: &ToPlace,
+        rules: Option<&Rules>,
+        laid: Option<&Laid>,
+        (tree, told): (&Tree, &Told),
+        made: (&dyn Clock, &dyn Entropy),
+    ) -> Result<Became, NotRecorded> {
+        let mut became = self.places(asked, rules, laid, (tree, told), made)?;
+        let pass = |words: &mut String, fixed: &str| {
+            *words = self.taken.through.of_launch(std::mem::take(words), fixed);
+        };
+        if let Err(no) = &mut became.placed {
+            pass(&mut no.words, became.kind.unwrap_or(Kind::Router).says());
         }
-        on
+        if let Some(unasked) = &mut became.unasked {
+            pass(unasked, NOT_HELD);
+            let now = self.taken.clock.now();
+            self.say(lock(&self.placing.unplaced).of_launch(unasked, now));
+        }
+        if let Left::Unknown(why) = &mut became.left {
+            pass(why, NOT_KNOWN);
+        }
+        Ok(became)
+    }
+
+    /// Places the launch `asked`, for which `laid` was read ahead, at the level of the router in the list of
+    /// `rules`, and holds its price (the module doc). `tree` and `told` are those that the writer sees.
+    fn places(
+        &self,
+        asked: &ToPlace,
+        rules: Option<&Rules>,
+        laid: Option<&Laid>,
+        (tree, told): (&Tree, &Told),
+        made: (&dyn Clock, &dyn Entropy),
+    ) -> Result<Became, NotRecorded> {
+        let taken = &self.taken;
+        let now = taken.clock.now();
+        let (folder, files) = match laid {
+            Some(Laid::Read {
+                place: Some(place),
+                files,
+            }) => (place, files),
+            Some(Laid::Nowhere(no)) => return Ok(Became::refused_as(Kind::Folder, no.clone())),
+            other => {
+                let why = other.and_then(|laid| laid.files().err());
+                let why = why.unwrap_or(NoFacts::Late);
+                return Ok(Became::refused_as(Kind::Unjudged, unjudged(&why)));
+            }
+        };
+        let desk = &self.placing.desk;
+        let list = rules.map(|rules| rules.asker().in_force());
+        let level = list.map_or(Some(Level::Shadow), |list| {
+            step::level_of_launch(asked, now, &list, desk)
+        });
+        let Some(level) = level else {
+            return Ok(Became::refused_as(Kind::Rules, without_rules()));
+        };
+        let of = (&files.stands, files.all);
+        // Of a run that it joins the tree says the project, and no request does. One of another project is
+        // refused, so nothing is learned of it from these files.
+        let run = if asked.opens {
+            Some((asked.run, asked.project))
+        } else {
+            let run = tree.run(asked.run);
+            let run = run.filter(|run| run.project == asked.project);
+            run.map(|run| (run.id, run.project))
+        };
+        let had = self.placing.grounds.stood(asked.project);
+        let reads = lock(&self.placing.unlearned).reads();
+        let placed = self.around((tree, told), of, run, now, |around, cost| {
+            let facts = launch::facts(asked, (folder, had.as_ref()), (now, level), &around);
+            let facts = facts.map_err(|why| (Kind::Unjudged, unjudged(&why)))?;
+            let facts = facts.as_read(files, level, reads.as_ref());
+            let facts = facts.map_err(|no| (Kind::Reads, no))?;
+            if level != Level::Shadow {
+                self.says_of("launch", facts.left(), around.projects, now);
+            }
+            desk.launch(
+                (&facts, level),
+                &NoneListed,
+                |session, agent| is_done((cost, tree), session, agent),
+                |session| self.is_over(tree, session),
+            )
+            .map_err(|no| (Kind::of(&no), no))
+        });
+        let placed = placed.map(|(launch, back)| {
+            lock(&self.steps).extend(back);
+            launch
+        });
+        let zone: Zone = one_of::<Cost>(&taken.followers.lock()).zone().clone();
+        let around = (told, &zone, &taken.world.accounts[..]);
+        let of = placed.as_ref().map_err(|(_, no)| no);
+        let events = launch::events(asked, now, of, around, made);
+        if events.is_err() {
+            self.refuses();
+        }
+        let events = events?;
+        Ok(match placed {
+            Ok(launch) => Became {
+                placed: Ok(launch.placement),
+                kind: None,
+                events,
+                unasked: launch.unasked,
+                left: launch.left,
+            },
+            Err((kind, no)) => Became {
+                events,
+                ..Became::refused_as(kind, no)
+            },
+        })
+    }
+
+    /// The job refuses the launch that it had placed: what is held for it is given back.
+    pub(super) fn refuses(&self) {
+        let steps = std::mem::take(&mut *lock(&self.steps));
+        self.placing.desk.take_back(steps);
+    }
+
+    /// Whether `session` ended or is lost, or the tree holds it no more. The tree holds nothing of the end of
+    /// a session that was launched and did not start, so the log is asked for that.
+    fn is_over(&self, tree: &Tree, session: SessionId) -> bool {
+        if tree.run_and_agent(session).is_none() && tree.launched(session) {
+            return ended_unstarted(self.taken.log.as_ref(), session);
+        }
+        is_over(tree, session)
     }
 
     /// Lays on the desk that the router is not asked of `spawn`, and `why`.
@@ -701,8 +906,28 @@ fn is_over(tree: &Tree, session: SessionId) -> bool {
     !(sessions.iter()).any(|one| one.id == session && one.end.is_none())
 }
 
+/// Whether a request of `agent` in `session` is counted, or the agent ended.
+fn is_done((cost, tree): (&Cost, &Tree), session: SessionId, agent: AgentId) -> bool {
+    step::is_counted(cost, session, agent) || has_ended(tree, agent)
+}
+
+/// Whether the log holds an end of `session`, of which it holds no start. The few events of a launch stand
+/// there and no more. Where they do not read, what is held for it stands until its time.
+fn ended_unstarted(log: &dyn Reader, session: SessionId) -> bool {
+    let read = log.read(&Scope::Session(session), None, UNSTARTED);
+    read.is_ok_and(|page| {
+        let mut events = page.entries.iter().filter_map(Entry::event);
+        events.any(|stored| {
+            matches!(&stored.event, ReadEvent::Read(event) if matches!(event.data, Data::SessionEnded(_)))
+        })
+    })
+}
+
+/// How many events of a session without a start are read for its end.
+const UNSTARTED: NonZeroUsize = NonZeroUsize::new(64).expect("not zero");
+
 /// Whether an agent ended, by the tree.
-fn has_ended(tree: &Tree, agent: hive_core::id::AgentId) -> bool {
+fn has_ended(tree: &Tree, agent: AgentId) -> bool {
     tree.agent(agent)
         .is_some_and(|node| node.agent.end.is_some())
 }

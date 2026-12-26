@@ -151,6 +151,8 @@ pub struct World {
     pub no_spend: bool,
     /// Whether the place of each run was asked.
     pub all: bool,
+    /// The places that were not, since nobody knows their folder.
+    pub unnamed: BTreeSet<WorkspaceId>,
     /// From when the lines of cost were asked for, each time that they were, or `None` for every one.
     pub asked: RefCell<Vec<Option<Timestamp>>>,
 }
@@ -184,6 +186,7 @@ impl World {
             lost: Vec::new(),
             no_spend: false,
             all: true,
+            unnamed: BTreeSet::new(),
             asked: RefCell::default(),
         };
         let tier = |tier: &str, family: &str, effort: &str| {
@@ -535,6 +538,7 @@ impl World {
                 projects: trees.last().expect("the tree of the files"),
                 held: &held,
                 all: self.all,
+                unnamed: &self.unnamed,
                 accounts: &Self::accounts(),
                 prices: Some(&self.prices()),
                 zone: &Zone::utc(),

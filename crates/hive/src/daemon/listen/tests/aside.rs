@@ -1877,8 +1877,16 @@ fn no_route_asks_who_sent_a_request_while_a_session_can_be_told_as_the_person() 
     let started = started(&home);
     let (diagnostics, _said) = Diagnostics::new();
     let stands: Stands = Arc::new(|| true);
-    let mut parts = started_parts(home.folder(), &stands, &diagnostics, 9, &started.hub, WAIT)
-        .expect("the parts start");
+    let mut parts = started_parts(
+        home.folder(),
+        &stands,
+        None,
+        &diagnostics,
+        9,
+        &started.hub,
+        WAIT,
+    )
+    .expect("the parts start");
     let host = format!("127.0.0.1:{}", started.port);
     let bearer = format!("Bearer {}", started.token.as_str());
     let headers = [("Host", host.as_str()), ("Authorization", bearer.as_str())];
