@@ -162,6 +162,11 @@ impl Places {
         Self::default()
     }
 
+    /// How many entries have a place.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
     /// Records the place of a path. The first place of a path stays.
     pub fn insert(&mut self, path: String, at: Place) {
         self.0.entry(path).or_insert(at);
@@ -257,20 +262,27 @@ impl Entries {
         self.met > MOST_ENTRIES
     }
 
-    /// The places, or what the text holds too much of, in the words of a problem.
-    pub(crate) fn done(self) -> Result<Places, String> {
+    /// How many entries the reader met.
+    pub(crate) fn met(&self) -> usize {
+        self.met
+    }
+
+    /// The places, or how many entries the text holds and what it holds too much of, in the words of a
+    /// problem.
+    pub(crate) fn done(self) -> Result<Places, (usize, String)> {
         let met = self.met;
-        if self.are_too_many() {
-            Err(format!(
+        let too_much = if self.are_too_many() {
+            format!(
                 "the file holds {met} keys and items of lists, more than the {MOST_ENTRIES} that a definition may hold, so nothing of it is read"
-            ))
+            )
         } else if self.paths > MOST_PATHS {
-            Err(format!(
+            format!(
                 "the file holds {met} keys and items of lists below names that are too long: with the names above each they take more than the {MOST_PATHS} bytes that they may, so nothing of it is read"
-            ))
+            )
         } else {
-            Ok(self.places)
-        }
+            return Ok(self.places);
+        };
+        Err((met, too_much))
     }
 }
 

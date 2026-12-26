@@ -13,14 +13,28 @@
 //!    is not read. A file of a personal kind inside a repository is a `personal_file` error, and
 //!    is not read. A file whose name is not UTF-8, or holds a `\`, is an `unknown_file` warning
 //!    where a file of a definition could stand, with its name made printable, and is not read.
-//! 3. Each other file is read, versioned (`crate::version`), parsed in its format, and made into
+//! 3. Each other file is read, up to a bound on the files of a checkout together (The files of a
+//!    checkout together), versioned (`crate::version`), parsed in its format, and made into
 //!    its definition by its kind. A problem keeps that file out, and the others load.
 //! 4. The files that each kind ships are loaded as files of the origin [`Origin::Shipped`].
-//! 5. Every kind's checks across files run on the snapshot, and add their problems.
+//! 5. Every kind's checks across files run on the snapshot, and add their problems: those of each root
+//!    against the files near it ([`Near`]), and then those over all roots.
 //!
 //! The order of everything a snapshot gives is the order of its origin (shipped, then the home,
 //! then kept projects and repositories by their folder) and then of the path, so that one set of
 //! files gives one snapshot, whatever order a folder lists them in.
+//!
+//! # The files of a checkout together
+//!
+//! The files of a checkout are read in one order: those that a pattern names one by one, as
+//! `project.toml`, by their paths, and then those that a folder holds, by theirs. Once those that were read
+//! are [`CHECKOUT_FILES`], or reach [`CHECKOUT_BYTES`] or [`CHECKOUT_ENTRIES`], the rest are not read. Each
+//! of the rest is a `too_large` error that names the bound, and counts as a file that does not load: what it
+//! gave last holds on, and one that gave nothing gives nothing. So what a checkout forbids in a file is
+//! never left out in silence, and the same files give the same snapshot whatever order a folder lists them in,
+//! whether they are read at once or a scan at a time. Two files that change places in that order, or one that
+//! is added before the others, may leave out another one at the next start: its error says so from the
+//! scan on. The home and the projects kept there have no such bound.
 //!
 //! # Watching
 //!
@@ -134,7 +148,9 @@
 //! the scan makes the two one.
 
 mod load;
+mod near;
 mod scan;
+mod spent;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -144,6 +160,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use hive_core::plan::DefinitionVersion;
 use hive_core::time::{Duration, Timestamp};
 
+pub use self::near::Near;
+pub use self::spent::{CHECKOUT_BYTES, CHECKOUT_ENTRIES, CHECKOUT_FILES};
 use crate::version::{Digest, SCAN_EVERY_MS, VERIFY_EVERY};
 
 use crate::file::{FilePath, Files, Lies, Root, Stamp};
@@ -172,6 +190,9 @@ pub struct Snapshot {
     /// path is none, which `problems` holds too: a checkout that is added takes it over for the
     /// other roots (A checkout added in two phases).
     said: Vec<load::Said>,
+    /// What the checks near each root said, which `problems` holds too: the next snapshot takes it over for
+    /// the roots that did not change (`near`).
+    near: near::Said,
 }
 
 /// One file of a snapshot that a kind read: what it made of it, or the problems that kept it out.
@@ -180,6 +201,8 @@ struct FileState {
     /// The name of the kind that read it.
     kind: &'static str,
     origin: Origin,
+    /// Where its origin stands in the order of a snapshot.
+    rank: load::Rank,
     path: FilePath,
     /// The file as a problem names it.
     shown: String,
@@ -199,6 +222,17 @@ struct FileState {
     places: Places,
     /// The problems of the file's last reading, in the order its reader and its kind found them.
     problems: Vec<Problem>,
+    /// How much the file held at its last reading, whether it loaded or not (`spent`).
+    weight: spent::Weight,
+}
+
+impl FileState {
+    /// The definition of the file, where it is one of a kind and loaded.
+    fn loaded_as<K: Kind>(&self) -> Option<&Loaded<K::Definition>> {
+        self.loaded
+            .as_ref()?
+            .downcast_ref::<Loaded<K::Definition>>()
+    }
 }
 
 impl Snapshot {
@@ -207,11 +241,7 @@ impl Snapshot {
         self.files
             .iter()
             .filter(|file| file.kind == K::NAME)
-            .filter_map(|file| {
-                file.loaded
-                    .as_ref()?
-                    .downcast_ref::<Loaded<K::Definition>>()
-            })
+            .filter_map(|file| file.loaded_as::<K>())
             .collect()
     }
 
@@ -221,9 +251,9 @@ impl Snapshot {
         origin: &Origin,
         path: &FilePath,
     ) -> Option<&Loaded<K::Definition>> {
-        self.all::<K>()
-            .into_iter()
-            .find(|loaded| &loaded.origin == origin && &loaded.path == path)
+        self.file(origin, path)
+            .filter(|file| file.kind == K::NAME)?
+            .loaded_as::<K>()
     }
 
     /// The version of a file, where it loaded once.
@@ -280,17 +310,34 @@ impl Snapshot {
         }
     }
 
-    /// How many files were read, shipped ones among them.
+    /// How many files a kind reads, shipped ones among them, and those of a checkout that a bound left out
+    /// ([`CHECKOUT_FILES`]).
     pub fn files(&self) -> usize {
         self.files.len()
     }
 
-    /// The file of a snapshot.
+    /// The file of a snapshot, looked for by its place in the order.
     fn file(&self, origin: &Origin, path: &FilePath) -> Option<&FileState> {
-        self.files
-            .iter()
-            .find(|file| &file.origin == origin && &file.path == path)
-            .map(AsRef::as_ref)
+        let files = self.at_rank(origin);
+        let start = files.partition_point(|file| file.path < *path);
+        let mut met = files[start..].iter().take_while(|file| file.path == *path);
+        met.find(|file| file.origin == *origin).map(AsRef::as_ref)
+    }
+
+    /// The files of an origin, in the order of their paths.
+    fn of_origin(&self, origin: &Origin) -> impl Iterator<Item = &FileState> {
+        let files = self.at_rank(origin).iter().map(AsRef::as_ref);
+        files.filter(move |file: &&FileState| file.origin == *origin)
+    }
+
+    /// The files that stand where those of an origin do in the order of a snapshot, by their paths: those of
+    /// the origin, and of a root of another sort whose files lie in the same folder.
+    fn at_rank(&self, origin: &Origin) -> &[Arc<FileState>] {
+        let rank = load::rank(origin);
+        let start = self.files.partition_point(|file| file.rank < rank);
+        let rest = &self.files[start..];
+        let end = rest.partition_point(|file| file.rank <= rank);
+        &rest[..end]
     }
 }
 

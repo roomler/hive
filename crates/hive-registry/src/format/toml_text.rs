@@ -22,6 +22,9 @@ use super::{Read, Unread};
 use crate::place::{Entries, Lines, Place, Places};
 use crate::problem::Code;
 
+/// The fewest bytes that an entry takes in a text, as an item of a list with its comma.
+const SHORTEST_ENTRY: usize = 2;
+
 /// Reads a TOML text into the fields of a kind.
 pub(super) fn read<T: DeserializeOwned>(text: &str) -> Result<Read<T>, Unread> {
     let places = places(text)?;
@@ -31,6 +34,7 @@ pub(super) fn read<T: DeserializeOwned>(text: &str) -> Result<Read<T>, Unread> {
             at: start_of(text, &error),
             code,
             message,
+            entries: places.len(),
         }
     })?;
     Ok(Read {
@@ -46,6 +50,7 @@ pub(super) fn places(text: &str) -> Result<Places, Unread> {
         at: start_of(text, &error),
         code: Code::Syntax,
         message: error.message().to_owned(),
+        entries: text.len() / SHORTEST_ENTRY,
     })?;
     let mut entries = Entries::default();
     walk_table(&Lines::of(text), "", table.get_ref(), &mut entries);

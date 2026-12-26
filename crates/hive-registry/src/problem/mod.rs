@@ -57,7 +57,9 @@ pub enum Code {
     Unreadable,
     /// The file is over a bound of a definition file, which the message names: it is longer than
     /// [`crate::file::MOST_BYTES`], holds more keys and items of lists than
-    /// [`crate::place::MOST_ENTRIES`], or takes more to check than its kind allows. Nothing of it is read.
+    /// [`crate::place::MOST_ENTRIES`], or takes more to check than its kind allows. Or the files of its
+    /// checkout before it reached a bound of a checkout ([`crate::registry::CHECKOUT_FILES`] and the two
+    /// beside it). Nothing of it is read.
     TooLarge,
     /// The file is not UTF-8.
     NotText,

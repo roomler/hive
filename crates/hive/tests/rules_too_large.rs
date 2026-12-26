@@ -14,7 +14,7 @@ use hive::rules::making::NoProfiles;
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::id::NodeId;
 use hive_core::time::Timestamp;
-use hive_registry::file::Memory;
+use hive_registry::file::{MOST_FILES, Memory};
 use hive_registry::kinds::every;
 use hive_registry::place::MOST_ENTRIES;
 use hive_registry::registry::Registry;
@@ -73,6 +73,30 @@ fn a_start_with_a_file_over_a_bound_holds_what_it_would_deny_and_says_so() {
     assert!(names_the_bound(&said), "{said:?}");
     let go = at_a_call(&rules);
     assert!(matches!(go, Go::Held { .. }), "{go:?}");
+}
+
+/// The walk of the home ends at a number of files. The file of rules is taken before all others, so the rule
+/// that denies is in force from the start, however many files stand in a folder whose name comes first.
+#[test]
+fn a_rule_that_denies_is_in_force_however_many_files_stand_beside_its_own() {
+    let home = Home::new("rules-too-large-beside").expect("a home of the test");
+    let files = Memory::new();
+    files.write(&home.folder().join(FILE), DENIES.as_bytes());
+    for n in 0..MOST_FILES + 10 {
+        let role = home.folder().join("roles").join(format!("r{n}.md"));
+        files.write(&role, b"---\ndescription: one\n---\nThe body.\n");
+    }
+    let mut registry = Registry::new(every(), home.folder());
+    let snapshot = registry.load(&files, Timestamp::MIN);
+    let read = of_snapshot(&snapshot, home.folder());
+    let (rules, said) = Rules::start(home.folder(), read, Arc::new(NoProfiles), false)
+        .unwrap_or_else(|why| panic!("the asker does not start: {why}"));
+    assert_eq!(said, Vec::<String>::new());
+    let go = at_a_call(&rules);
+    assert!(
+        matches!(&go, Go::Refused { by, .. } if by.as_str() == "no"),
+        "{go:?}"
+    );
 }
 
 #[test]

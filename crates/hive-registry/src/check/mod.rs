@@ -23,7 +23,8 @@ use crate::registry::Snapshot;
 /// The report of one check.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub struct Report {
-    /// How many files were read.
+    /// How many definition files there are, those among them that do not load or that a bound of their checkout
+    /// left out ([`Snapshot::files`]).
     pub files: usize,
     /// How many problems are errors.
     pub errors: usize,

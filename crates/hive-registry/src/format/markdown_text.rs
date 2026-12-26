@@ -37,6 +37,7 @@ fn split(text: &str) -> Result<(&str, &str), Unread> {
         at: Place::START,
         code: Code::FrontMatter,
         message: "expected a front matter: a first line `---`, YAML, and a line `---`".to_owned(),
+        entries: 0,
     };
     let rest = match text.strip_prefix(FENCE) {
         Some(rest) if rest.is_empty() || rest.starts_with('\n') => rest,
