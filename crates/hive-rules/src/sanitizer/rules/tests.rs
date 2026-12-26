@@ -1306,6 +1306,10 @@ fn who_answers_for_the_list_says_what_its_rules_say_of_an_unsearched_text() {
     for ask in [runs(&json!({"command": VALUE})), gave(&json!({"code": 1}))] {
         assert_eq!(unsearched(&ask.subject, Unsearched::Nobody), None);
     }
+    let stands = |point: Point| list.rules().any(|(rule, _)| rule.points().contains(&point));
+    for point in Point::ALL {
+        assert_eq!(stand_at(*point), stands(*point), "{point:?}");
+    }
     let searches = |point: &Point| searched_at(*point).is_some();
     let named: Vec<Point> = Point::ALL.iter().copied().filter(searches).collect();
     assert_eq!(named, [Point::PromptSubmitted, Point::ToolResultBack]);
