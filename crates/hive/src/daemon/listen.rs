@@ -423,8 +423,10 @@
 //! request that was not served. A connection that the daemon closes after an answer is closed in
 //! stages (RFC 9112, 9.6), so that an answer given before the end of its request arrives rather
 //! than a reset: the daemon stops writing, then reads on and drops what comes until the client
-//! closes, [`DRAIN_MOST`] bytes came, or [`Bounds::drain`] passed. Each deadline is a timer of real
-//! time from `sources.rs` ([`Deadline`]).
+//! closes, [`DRAIN_MOST`] bytes came, or [`Bounds::drain`] passed. One that idles as the daemon
+//! stops is closed at once instead, as no request of it is under way whose answer a reset could
+//! lose (the module doc, The stop). Each deadline is a timer of real time from `sources.rs`
+//! ([`Deadline`]).
 //!
 //! # The stop
 //!
@@ -453,10 +455,13 @@
 //! The first act of every stop is the removal of `api.json`, so that a client that looks for the
 //! daemon from then on finds none, however the rest of the stop goes. Each live stream then ends
 //! after the frame under way (`live.rs`), and a body of telemetry under way gives way to the hooks
-//! no more ([`stop_begins`]). The daemon takes no new connection, answers the requests under way,
-//! and ends with the code 0 once they are answered or once its grace has passed
-//! ([`Bounds::grace`]), whichever comes first: a connection that is still under way then is closed
-//! unanswered. The waits of the handings ahead of the hooks that end a turn, which poll the timers
+//! no more ([`stop_begins`]). The daemon takes no new connection, and closes each one that idles
+//! between two requests at once, without the stages of a close, so that a client that keeps one and
+//! does not look at it holds no stop for [`Bounds::drain`]. A request on its way then, of which the
+//! daemon read no byte, is not served, as where a connection is closed to make room. The daemon
+//! answers the requests under way, and ends with the code 0 once they are answered or once its
+//! grace has passed ([`Bounds::grace`]), whichever comes first: a connection that is still under
+//! way then is closed unanswered. The waits of the handings ahead of the hooks that end a turn, which poll the timers
 //! of the runtime of the serving from threads outside it, end before that runtime shuts down
 //! (`Stopping`), and the handings and the drain leave the rest of the spool to the next start.
 //! The drain is told to end then, and waited for within what is left of the grace alone. It
@@ -3852,6 +3857,7 @@ async fn carried(
     connections: Arc<Connections>,
     next: Option<Next>,
 ) -> (io::Result<()>, Option<Deadline>) {
+    let ending = Arc::clone(&connections);
     let listener = match listener
         .set_nonblocking(true)
         .and_then(|()| tokio::net::TcpListener::from_std(listener))
@@ -3867,6 +3873,8 @@ async fn carried(
     let (began, beginning) = oneshot::channel::<()>();
     let stopped = async move {
         stopped.await;
+        // Before the transport is told, which then ends the connections that idle.
+        ending.stop();
         let _ = began.send(());
     };
     let serving = axum::serve(listener, app.into_make_service_with_connect_info::<Pace>())
@@ -5376,6 +5384,8 @@ struct Connections {
     held: Mutex<Vec<Weak<Slot>>>,
     /// The last order in which a connection went idle.
     order: AtomicU64,
+    /// Whether the serving stops: a connection that idles is then closed at once ([`Paced`]).
+    stops: AtomicBool,
 }
 
 impl Connections {
@@ -5407,6 +5417,13 @@ impl Connections {
             .iter()
             .filter_map(Weak::upgrade)
             .any(|slot| !slot.is_closed() && slot.pace.load(Ordering::SeqCst) == 0)
+    }
+
+    /// Begins the stop of the serving. The transport, told next, ends each connection on which no
+    /// byte of a request came since its last answer, and [`Paced::closes_at_once`] closes it. The
+    /// transport judges that, and not this call, so no request that it read goes unanswered.
+    fn stop(&self) {
+        self.stops.store(true, Ordering::SeqCst);
     }
 
     /// The order of a connection that goes idle now: later than every order given before.
@@ -5755,6 +5772,13 @@ impl Paced {
         self.passed || self.pace.0.is_closed()
     }
 
+    /// Whether a close of the connection leaves the stages out: it [`Paced::ended`], or it idles as
+    /// the serving stops, so that no answer is on its way that a reset could lose.
+    fn closes_at_once(&self) -> bool {
+        self.ended()
+            || (self.connections.stops.load(Ordering::SeqCst) && self.pace.0.idle_since().is_some())
+    }
+
     /// Closes the connection in stages (RFC 9112, 9.6): it stops writing, then reads on and drops
     /// what comes until the client closes, [`DRAIN_MOST`] bytes came, or [`Bounds::drain`] passed.
     /// Its drop closes the connection then.
@@ -5887,11 +5911,11 @@ impl AsyncWrite for Paced {
         paced.written(cx, polled)
     }
 
-    /// Closes the connection in stages, or at once where a deadline passed or it was closed to make
-    /// room.
+    /// Closes the connection in stages, or at once where a deadline passed, it was closed to make
+    /// room, or it idles as the serving stops.
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let paced = self.get_mut();
-        if paced.ended() {
+        if paced.closes_at_once() {
             return Poll::Ready(Ok(()));
         }
         paced.close_in_stages(cx)
