@@ -152,6 +152,7 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use std::net::{Ipv4Addr, TcpListener};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
 
@@ -162,7 +163,7 @@ mod tests {
     use hive_core::time::Timestamp;
     use hive_testkit::runner::home::Home;
 
-    use super::super::{NotTheDaemon, broke};
+    use super::super::{NotTheDaemon, broke, whole_millis};
     use super::*;
     use crate::daemon::home::write_api_file;
     use crate::daemon::lock::HomeLock;
@@ -190,8 +191,25 @@ mod tests {
         SaysMore,
         /// It closes the connection with no answer.
         Closes,
+        /// It says nothing, and keeps the connection open until its client closes it.
+        SaysNothing,
         /// It sends the first byte of an answer once the clock of the look is past its deadline.
         Dribbles(Arc<SimulatedClock>),
+    }
+
+    /// The clock of a look whose connection closes once its wait is over: it stands at 0 for the
+    /// readings of the look over that connection, which are its deadline, the write and the read of
+    /// the answer, and stands at the end of [`WAIT`] from the next one on.
+    struct Over(AtomicUsize);
+
+    impl Clock for Over {
+        fn now(&self) -> Timestamp {
+            let passed = match self.0.fetch_add(1, Ordering::SeqCst) {
+                0..3 => 0,
+                _ => whole_millis(WAIT),
+            };
+            Timestamp::from_unix_millis(i64::try_from(passed).expect("a wait")).expect("a time")
+        }
     }
 
     /// The value of the field `name` in the head of a request.
@@ -268,6 +286,7 @@ mod tests {
                         Does::ProvesNothing => answer(200, "", 2, "{}"),
                         Does::SaysMore => answer(200, &proven(8), 2, "{}{}"),
                         Does::Closes => break,
+                        Does::SaysNothing => String::new(),
                         Does::Dribbles(clock) => {
                             clock.set(Timestamp::MAX);
                             "H".to_owned()
@@ -474,6 +493,63 @@ mod tests {
         assert_eq!(connections(&heard), [0, 0], "the look was sent once");
         answered(&mut keeping);
         assert_eq!(connections(&heard), [1]);
+    }
+
+    #[test]
+    fn a_look_whose_wait_ended_in_a_read_is_not_asked_again() {
+        // The clock stands, so the wait ends in the timeout of the socket alone, and the deadline
+        // has time left for a second ask.
+        let clock = SimulatedClock::new(Timestamp::MIN);
+        let (port, heard) = server(vec![
+            vec![Does::Proves(8), Does::SaysNothing, Does::SaysNothing],
+            vec![Does::Proves(8)],
+        ]);
+        let mut keeping = keeping(port, None);
+        answered(&mut keeping);
+        let wait = Duration::from_millis(200);
+        let ended = keeping.look_by(&clock, TARGET, wait);
+        assert_eq!(
+            ended.as_ref().err().and_then(Silent::of),
+            Some(Silent { port, wait }),
+            "{ended:?}"
+        );
+        assert_eq!(connections(&heard), [0, 0], "the look was sent once");
+    }
+
+    #[test]
+    fn the_second_connection_of_a_look_has_no_wait_of_its_own() {
+        // A second connection with a wait of its own would have all of it left, and be answered.
+        let clock = Over(AtomicUsize::new(0));
+        let (port, heard) = server(vec![
+            vec![Does::Proves(8), Does::Closes],
+            vec![Does::Proves(8)],
+        ]);
+        let mut keeping = keeping(port, None);
+        answered(&mut keeping);
+        let ended = keeping.look_by(&clock, TARGET, WAIT);
+        assert_eq!(
+            ended.as_ref().err().and_then(Silent::of),
+            Some(Silent { port, wait: WAIT }),
+            "{ended:?}"
+        );
+        assert_eq!(connections(&heard), [0, 0], "the look was sent once");
+    }
+
+    #[test]
+    fn a_request_of_the_client_says_that_its_connection_closes_and_a_look_does_not() {
+        let (port, heard) = server(vec![vec![Does::Proves(8)], vec![Does::Proves(8)]]);
+        let mut keeping = keeping(port, None);
+        let asked = keeping
+            .client()
+            .ask("GET", TARGET, b"", WAIT)
+            .unwrap_or_else(|why| panic!("the request is answered: {why}"));
+        assert_eq!(asked.status, 200);
+        answered(&mut keeping);
+        let says: Vec<(usize, Option<String>)> = heard
+            .try_iter()
+            .map(|(number, head)| (number, field(&head, "Connection")))
+            .collect();
+        assert_eq!(says, [(0, Some("close".to_owned())), (1, None)]);
     }
 
     #[test]
