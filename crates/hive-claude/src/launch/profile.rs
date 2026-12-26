@@ -34,10 +34,29 @@
 //! The managed settings of an administrator (the files of managed settings, the property list of
 //! macOS, the registry of Windows and the settings that a server manages) are outside this check by
 //! design: they are the policy of whoever runs the machine, which ranks above every file of the
-//! person and of the workspace. One thing is asked of the files of them: where one turns every hook
-//! off, or lets no hook run but its own (`allowManagedHooksOnly`), the launch is refused and says
-//! so, since no hook would report the session and no rule would act in it. A file of them that does
-//! not read is passed over.
+//! person and of the workspace. One thing is asked of those that a launch reads: whether they take back what it
+//! gives its session. Where one keeps the hooks of the launch or of the profile from running, or lets a skill
+//! run commands as it loads, the launch is refused and says so ([`TAKES`]). It is refused as well where one sets
+//! a variable that does the like ([`UNHOOKS`]). A file of an administrator that does not read is passed over,
+//! since the harness itself does not start over one.
+//!
+//! Two sources of managed settings are not the administrator's. The user can write them, and so can a session:
+//!
+//! - on Windows the policy in the registry of the user, which the harness takes where the administrator manages
+//!   nothing ([`super::spawn::Spawn::policy`]);
+//! - on every system the copy that the harness keeps in the profile of the settings that a server manages
+//!   ([`SERVED`]), which it takes at its start, before the server answers.
+//!
+//! Both rank above the file of a launch. A launch reads them at each start and holds them against the same
+//! table. A variable of the model or the login refuses there too, and so does one of the two that does not
+//! read. A launch is stricter here than the harness on purpose. The harness passes over the policy where an
+//! administrator manages anything, and over one that does not read. A launch cannot see all that an
+//! administrator manages, so it goes by the policy as if it counted.
+//!
+//! What a launch does not look at: the harness reads each of these again while a session runs. The files that
+//! an administrator may put beside `managed-settings.json` are not read, and in WSL the user can often write
+//! there. A harness in WSL can also be told to take the policy of Windows, which a launch there does not see.
+//! What else managed settings bring, such as a hook of their own, refuses nothing here.
 //!
 //! A file that reads as JSON and is not an object is refused as one that does not read: Claude
 //! Code passes over such a file, and a launch never guesses what it meant.
@@ -50,7 +69,7 @@ use std::fmt;
 use serde_json::Value;
 
 use super::Refused;
-use super::env::{UNWATCHED, WATCHES, overriding};
+use super::env::{UNHOOKS, UNWATCHED, WATCHES, overriding};
 use crate::hooks::point::HookPoint;
 use crate::setup::is_hive_handler;
 
@@ -59,6 +78,13 @@ const HOOKS_OFF: &str = "disableAllHooks";
 
 /// The managed setting that lets no hook run but those of the managed settings.
 const MANAGED_ONLY: &str = "allowManagedHooksOnly";
+
+/// The managed setting that takes skills, agents, hooks and MCP servers from plugins and managed settings
+/// alone: all of them, or those that it lists.
+const PLUGINS_ONLY: &str = "strictPluginOnlyCustomization";
+
+/// The setting that switches the commands off that stand in a skill or in a command file.
+pub(super) const SKILL_SHELL_OFF: &str = "disableSkillShellExecution";
 
 /// The file of the profile's user settings, under the profile.
 pub const SETTINGS: &str = "settings.json";
@@ -90,6 +116,10 @@ pub enum Where {
     RootLocal,
     /// A file of the settings that the administrator of the machine manages.
     Managed,
+    /// The copy that the harness keeps in the profile of the settings that a server manages, [`SERVED`].
+    Served,
+    /// The policy in the registry of the user ([`super::spawn::Spawn::policy`]).
+    OfUser,
 }
 
 impl fmt::Display for Where {
@@ -100,6 +130,10 @@ impl fmt::Display for Where {
             Self::Local => write!(f, "the workspace's {LOCAL}"),
             Self::RootLocal => write!(f, "the {LOCAL} at the root of the workspace's repository"),
             Self::Managed => write!(f, "the managed settings of the machine"),
+            Self::Served => write!(f, "the profile's {SERVED}"),
+            Self::OfUser => f.write_str(
+                r"the policy in the registry of the user (HKCU\SOFTWARE\Policies\ClaudeCode)",
+            ),
         }
     }
 }
@@ -119,10 +153,47 @@ pub struct Settings {
     pub root_local: Option<Vec<u8>>,
     /// The files of managed settings that are there.
     pub managed: Vec<Vec<u8>>,
+    /// The harness's copy of the settings that a server manages, [`SERVED`].
+    pub served: Option<Vec<u8>>,
+    /// The policy that the keys of the user hold ([`super::spawn::Spawn::policy`]).
+    pub policy: Option<String>,
     /// Whether the profile is the default one of the user, which the harness takes where no variable
     /// names another ([`super::env::is_default`]).
     pub default: bool,
 }
+
+/// The copy that the harness keeps of the settings that a server manages, under the folder of the profile: the
+/// settings themselves, or `{}` where the organisation has none.
+pub const SERVED: &str = "remote-settings.json";
+
+/// A key of managed settings, with whether this value of it takes back what a launch gives its session.
+pub type Taking = (&'static str, fn(&Value) -> bool);
+
+/// The keys by which managed settings take back what a launch gives its session. A key that is not there takes
+/// nothing back.
+///
+/// The harness does not drop every value that it cannot read. A key with one restrictive value reads as that
+/// value, and the texts `"true"` and `"false"` read as what they say; `null` takes the key away. The one that
+/// turns every hook off is dropped where it is no Boolean. The rules stand on the vendor's page
+/// `managed-settings.md`, "Keys that fail closed", as read on 2026-12-26.
+///
+/// The last key is a member of the file of the launch ([`super::rules::settings`]), and managed settings rank
+/// above that file.
+pub const TAKES: [Taking; 4] = [
+    (HOOKS_OFF, |value| *value == Value::Bool(true)),
+    (MANAGED_ONLY, |value| {
+        !(value.is_null() || *value == Value::Bool(false) || value == "false")
+    }),
+    // Of a list the harness passes over each name that it does not know, and any other value locks all.
+    (PLUGINS_ONLY, |value| match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::Array(locked) => locked.iter().any(|one| one == "hooks"),
+        _ => true,
+    }),
+    (SKILL_SHELL_OFF, |value| {
+        !(value.is_null() || *value == Value::Bool(true))
+    }),
+];
 
 /// Reads one file's bytes as a JSON object, passing over a byte order mark. Text that is not JSON,
 /// and JSON that is not an object, does not read.
@@ -141,7 +212,10 @@ fn read(bytes: &[u8], at: Where) -> Result<Value, Refused> {
 /// ([`Refused::HooksOff`]), and no file's `env` names a variable that
 /// overrides the model, the effort or the login, that starts the session without its hooks or that has a mod
 /// loaded again, in any case ([`Refused::Overridden`]), and no file of the workspace sets `apiKeyHelper`
-/// ([`Refused::Helper`]).
+/// ([`Refused::Helper`]). Of the managed settings none holds a key that takes back what the launch gives
+/// ([`TAKES`], [`Refused::Takes`]) or sets such a variable, and those that the user can write read. One with
+/// nothing in it refuses nothing. An administrator may name the model and the login, so in their files only
+/// the variables of [`UNHOOKS`] refuse.
 pub fn check(settings: &Settings) -> Result<(), Refused> {
     let profile = settings.profile.as_deref().ok_or(Refused::NotSetUp)?;
     let mut read_all = vec![(Where::Profile, read(profile, Where::Profile)?)];
@@ -160,28 +234,33 @@ pub fn check(settings: &Settings) -> Result<(), Refused> {
     {
         return Err(Refused::NotSetUp);
     }
-    let on = |value: &Value, key: &str| value.get(key).and_then(Value::as_bool) == Some(true);
-    let kept_off = settings
-        .managed
-        .iter()
+    let mut managed: Vec<(Where, Value)> = (settings.managed.iter())
         .filter_map(|bytes| read(bytes, Where::Managed).ok())
-        .any(|value| on(&value, HOOKS_OFF) || on(&value, MANAGED_ONLY));
-    if kept_off {
-        return Err(Refused::HooksOff(Where::Managed));
+        .map(|value| (Where::Managed, value))
+        .collect();
+    let policy = settings.policy.as_deref().map(str::as_bytes);
+    for (at, bytes) in [
+        (Where::Served, settings.served.as_deref()),
+        (Where::OfUser, policy),
+    ] {
+        if let Some(bytes) = bytes.filter(|bytes| !bytes.trim_ascii().is_empty()) {
+            managed.push((at, read(bytes, at)?));
+        }
+    }
+    for (at, value) in &managed {
+        let taken = |(key, takes): &&Taking| value.get(key).is_some_and(takes);
+        if let Some((key, _)) = TAKES.iter().find(taken) {
+            return Err(Refused::Takes(*at, key));
+        }
+        if let Some(name) = overridden(*at, value) {
+            return Err(Refused::Overridden(*at, name));
+        }
     }
     for (at, value) in &read_all {
-        if on(value, HOOKS_OFF) {
+        if value.get(HOOKS_OFF) == Some(&Value::Bool(true)) {
             return Err(Refused::HooksOff(*at));
         }
-        let named = value
-            .get("env")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .find_map(|(name, value)| {
-                overriding(name).filter(|known| *known != WATCHES || value != UNWATCHED)
-            });
-        if let Some(name) = named {
+        if let Some(name) = overridden(*at, value) {
             return Err(Refused::Overridden(*at, name));
         }
     }
@@ -191,6 +270,16 @@ pub fn check(settings: &Settings) -> Result<(), Refused> {
         }
     }
     Ok(())
+}
+
+/// The first variable in the `env` of these settings that they may not set for a launched session.
+fn overridden(at: Where, settings: &Value) -> Option<&'static str> {
+    let env = settings.get("env").and_then(Value::as_object);
+    env.into_iter().flatten().find_map(|(name, value)| {
+        overriding(name)
+            .filter(|known| at != Where::Managed || UNHOOKS.contains(known))
+            .filter(|known| *known != WATCHES || value != UNWATCHED)
+    })
 }
 
 /// Whether a group of the point holds a handler of Hive's hook.

@@ -114,6 +114,17 @@ pub trait Spawn: Send + Sync {
     /// plan. It starts no session. `None` where the program reports none.
     fn version(&self, program: &Path, env: &super::env::EnvPlan) -> io::Result<Option<String>>;
 
+    /// The policy of the harness that the keys of the user hold, which on Windows is the value `Settings` of
+    /// `HKCU\SOFTWARE\Policies\ClaudeCode`. The harness takes it for managed settings, and any process of the
+    /// user can write it. `None`, as here, where there is none, and on every other system.
+    ///
+    /// # Errors
+    ///
+    /// Where nobody can say whether one is there. It is never told as none.
+    fn policy(&self) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Starts the process of a session as the plan says, and gives what reaches it again. What it
     /// writes on its standard output goes to `lines`.
     fn start(&self, plan: &Plan, lines: Arc<dyn Lines>) -> io::Result<String>;

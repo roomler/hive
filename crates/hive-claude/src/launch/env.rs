@@ -182,6 +182,17 @@ pub const WATCHES: &str = "CLAUDE_CODE_PLUGIN_DIR_WATCH";
 /// The value of [`WATCHES`] by which no mod is loaded again while the session runs.
 pub const UNWATCHED: &str = "0";
 
+/// The variables that take from a session what a launch puts in front of its calls, or that tell its hooks of
+/// another session. One of them refuses a launch in whatever settings it stands, those of an administrator
+/// too, who may name a model and a login of their own.
+pub const UNHOOKS: [&str; 5] = [
+    "CLAUDE_CODE_SAFE_MODE",
+    "CLAUDE_CODE_SIMPLE",
+    WATCHES,
+    LAUNCHED_VERSION,
+    LAUNCHED_SESSION,
+];
+
 /// Variables that would put the session on another account than the placement's, each with what
 /// it names. A launch removes each, and then sets the one that its login needs.
 pub const LOGINS: &[(&str, &str)] = &[

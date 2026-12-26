@@ -26,9 +26,10 @@
 //! A session can write the settings files of its folder and of its person, and the harness takes one over that
 //! changed while the session runs. `disableAllHooks` in it would take the hooks of the launch away. So this
 //! file says `false` there: the file that `--settings` names ranks above all of them but the managed ones,
-//! and the harness reads it once, at the start. On Windows the managed ones are not the administrator's alone:
-//! where there are none of theirs, the harness takes those that the user can set. No part of a launch reads
-//! these yet, so there it does not hold a session.
+//! and the harness reads it once, at the start. The managed ones are not the administrator's alone: the user
+//! can write some of them. A launch reads these at each start and refuses where managed settings take back a
+//! member of this file ([`super::profile::TAKES`]). It does not look again while the session runs, and the
+//! harness does.
 //!
 //! What else such a file adds would reach the session all the same: a hook of its own can change the words of a
 //! call after this one judged them, and the variables in it come to this one as well. So the file has one hook
@@ -52,7 +53,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::env::make_own_folder;
-use super::profile::SETTINGS;
+use super::profile::{SETTINGS, SKILL_SHELL_OFF};
 use crate::hooks::point::HookPoint;
 use crate::render::write_own;
 use crate::setup::{HOME_WORD, HOOK_ARGS, KEEPS_AT, KEEPS_WORD, LAUNCHED_WORD, TIMEOUT};
@@ -156,7 +157,7 @@ pub fn settings(hook: &Hook) -> io::Result<String> {
     hooks.insert(KEEPS_AT.to_owned(), keeps);
     let settings = json!({
         "disableAllHooks": false,
-        "disableSkillShellExecution": true,
+        (SKILL_SHELL_OFF): true,
         "hooks": hooks,
     });
     Ok(settings.to_string())
