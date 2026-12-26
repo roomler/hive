@@ -4789,13 +4789,15 @@ where
             .collect()
     }
 
-    /// Whether `passed` is a command that starts a session, the turn of the setting steer on, or a route that
-    /// asks who sent it, which come after every hook that the spool holds (`listen.rs`, The serving): the
-    /// question whose it is looks at the live sessions, and one whose start waits there is none of them.
+    /// Whether `passed` is a command that starts a session, a confirmation of the standing rules, the turn of the
+    /// setting steer on, or a route that asks who sent it, which come after every hook that the spool holds
+    /// (`listen.rs`, The serving): the question whose it is looks at the live sessions, and one whose start waits
+    /// there is none of them.
     pub fn comes_after_the_spool(&self, passed: &Passed<'_>) -> bool {
         self.asks_sender(&passed.clone().reach())
             || self.persons(passed).is_some_and(|persons| {
-                persons == Persons::Steer { on: true } || persons.starts_a_session()
+                matches!(persons, Persons::Rules | Persons::Steer { on: true })
+                    || persons.starts_a_session()
             })
     }
 

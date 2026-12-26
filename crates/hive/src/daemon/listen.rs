@@ -181,13 +181,18 @@
 //! reads it, after the ends that passed over it. Once a read gave the session of the file, an end
 //! of that session hands it ahead of itself, or waits for the one that hands it, as for any file of
 //! its session, marked or not: the reading of the sessions reads no file whose session it knows, so
-//! later passes that the system does not let read it may mark it again.
+//! later passes that the system does not let read it may mark it again. A segment that does not read, as one
+//! that another user wrote, is marked in the same way, and no read of it gives a session. An end asks for a
+//! marked one once, and passes over it where it still does not read. `open.log` is never passed over, since
+//! every session writes to it.
 //!
-//! A folder of a harness that the system does not let the daemon list is held to the same: the passes mark it,
-//! and from the mark on an end passes over it, since the hook of that end could not be kept there either and
-//! would be lost. Until then the end asks for it again within its budget. The folders of other harnesses hold up
-//! no end, as their hooks need not come before it. What comes after every hook, a read or a start, never passes
-//! over a folder: a read is cut at its budget, and a start is refused.
+//! A folder of a harness that the system does not let the daemon enter or list is held to the same: the passes
+//! mark it, and from the mark on an end passes over it, since the hook of that end could not be kept there either
+//! and would be lost. Until then the end asks for it again within its budget. The first pass or handing that
+//! enters and lists the folder forgets the mark, and a file that is refused in an open folder is no closed
+//! folder. The folders of other harnesses hold up no end, as their hooks need not come before it. What comes
+//! after every hook, a read, a start, a confirmation of the standing rules or the turn of steer on, never passes
+//! over a folder: a read is cut at its budget, and the others are refused.
 //!
 //! Where the budget runs out first, or the hub refuses a hook ahead of it for anything but what it
 //! holds, the rest waits for a pass, and the hook is answered `503 busy` and not taken, which its
@@ -257,15 +262,15 @@
 //! nothing costs a read the listing of its folders. A page of the web UI, a hook and the other
 //! paths of the daemon's own are no such read.
 //!
-//! A command that starts a session, the turn of the setting steer on, and a request to a route that asks
-//! who sent it, come after every hook that the spool holds in the same way (`Hub::comes_after_the_spool`),
-//! before the question whose it is. That one looks at the live sessions,
-//! and one whose start waits in the spool is none of them, so what it sends would be taken for the
-//! person's. Such a request is not served with less: where its budget runs out, where a hook
+//! A command that starts a session, a confirmation of the standing rules, the turn of the setting steer on, and a
+//! request to a route that asks who sent it, come after every hook that the spool holds in the same way
+//! (`Hub::comes_after_the_spool`), before the question whose they are. That one looks at the live sessions, and
+//! one whose start waits in the spool is none of them, so what it sends would be taken for the person's. None of
+//! them is served with less: where its budget runs out, where a hook
 //! stays for a pass, and where the spool does not read, it is answered `503 busy`, and nothing is done.
 //! Two hooks do not hold it, as they hold no end of a turn, and a session whose start stands in one of them
-//! is none that may have sent it: the hook of a file that the passes marked, as above, and one that its
-//! writer left half written.
+//! is none that may have sent it: the hook of a file or of a segment that the passes marked, as above, and one
+//! that its writer left half written.
 //!
 //! No read of the whole log holds the lock of the hub but in two cases: the catch up of the
 //! projections after a fold that failed, which the next kept job asks for (the module doc of
@@ -557,7 +562,7 @@ use super::ruled::{AskedBefore, Pause, Since, stated_in};
 use super::served::{Aside, Beside, Flight, Reading, Through, Write};
 use super::sources::{Deadline, created, pause, proof_bytes, token_bytes};
 use super::spool::aside::{Asides, Back};
-use super::spool::{self, Cut, Drained, Held, SPOOL, Spooled, UNREAD};
+use super::spool::{self, Cut, Drained, Got, Held, OPEN, SPOOL, Spooled, UNREAD};
 use super::stamp::{SEED_BYTES, STAMP, Stamp};
 use super::starting::{self, Starting, Step};
 use super::steered;
@@ -2256,8 +2261,9 @@ impl Drain {
     /// hooks of that session that another hands now, which the end waits for. A file that the
     /// drain knows to be of another session is not read, and no file is read once `within`, the
     /// deadline of the budget of `end`, has passed, which cuts the handing: the rest waits for a
-    /// pass. A file that the passes marked is passed over, ahead of a command that starts a session
-    /// too. A hook for which the queue of the keeper has no room waits for room, and a read that
+    /// pass. A file that the passes marked is passed over, and so is such a segment, ahead of a command that
+    /// starts a session, a confirmation of the standing rules and the turn of steer on too. A hook for which the queue of the keeper
+    /// has no room waits for room, and a read that
     /// the system refuses now is tried again, until `within`. A spool that holds nothing of the
     /// session from before the hook is `None`, and so is one that does not read, but for what comes
     /// after every hook, which is told that it is cut. It runs on a thread of the runtime that may block.
@@ -2272,6 +2278,11 @@ impl Drain {
         };
         let handed = spool::hand_until(&self.home, &end.stamp, &mut hands);
         let HandsAhead { flying, waits, .. } = hands;
+        if let Ok((handed, _)) = &handed {
+            // What the handing got is missed no more in a row, whatever a pass counted.
+            let mut missed = self.missed.lock().unwrap_or_else(PoisonError::into_inner);
+            missed.retain(|path, _| !handed.got().holds(path));
+        }
         match handed {
             Ok((handed, _)) if handed.is_empty() && waits.is_empty() => {
                 handed_line(&self.cut, end.what(), None, false);
@@ -2430,12 +2441,23 @@ impl spool::Handing<Served> for HandsAhead<'_> {
         // The hooks of other harnesses need not come before an end ([`HandsAhead::look`]), so nothing in
         // their folders holds it up. Nor does its own folder once the system did not let the passes into it
         // in each of `MISSES` passes in a row: its hook could not be kept there either, and would be lost.
+        // That goes for the folder as it is refused now, and not for a file in one that opened since.
         // What comes after every hook never passes over one.
         if matches!(self.end.whose, Whose::Session(_))
             && let Some((harness, folder)) = self.of_harness(segment)
             && (harness != HARNESS
-                || (matches!(held, Held::BySystem(_)) && self.drain.marked(&folder)))
+                || (segment == folder
+                    && matches!(held, Held::BySystem(_))
+                    && self.drain.marked(&folder)))
         {
+            return Ok(false);
+        }
+        // One that the passes marked is asked for once, as it may read by now, and is left to a pass where it
+        // still does not. Every session writes to `open.log`, so that one is never left.
+        let a_segment = segment
+            .extension()
+            .is_some_and(|ending| ending == spool::SEGMENT);
+        if held != Held::Not && a_segment && self.drain.marked(segment) {
             return Ok(false);
         }
         // No segment is read past the budget. One whose lock writers hold is asked for again after
@@ -2724,16 +2746,17 @@ enum Whose {
     Every,
 }
 
-/// The most that a read of the API, or a command that starts a session, waits for the hooks of the
-/// spool that the drain hands ahead of it (the module doc, The serving): half the wait of a command of the command line for a whole
-/// request (`cli/client`, `WAIT`), so that the read is answered within that wait whatever the spool
-/// holds. Under a disk that other programs kept busy with synced writes, the daemon answered a hook
-/// within half a second, its slowest commit among it (`cli/hook`, `WAITED_ANSWER_WAIT`).
+/// The most that a read of the API, a command that starts a session, a confirmation of the standing rules or the
+/// turn of steer on waits for the hooks of the spool that the drain hands ahead of it (the module doc, The serving): half the
+/// wait of a command of the command line for a whole request (`cli/client`, `WAIT`), so that the read is
+/// answered within that wait whatever the spool holds. Under a disk that other programs kept busy with
+/// synced writes, the daemon answered a hook within half a second, its slowest commit among it (`cli/hook`, `WAITED_ANSWER_WAIT`).
 const READ_BUDGET: Duration = Duration::from_secs(5);
 
 impl End {
-    /// A read of the API or another request that comes after every hook that the
-    /// spool holds (`Hub::comes_after_the_spool`): its stamp is the latest that a stamp can be, and its budget is [`READ_BUDGET`].
+    /// A read of the API or another request that comes after every hook that the spool holds
+    /// (`Hub::comes_after_the_spool`): its stamp is the latest that a stamp can be, and its budget is
+    /// [`READ_BUDGET`].
     fn read() -> Self {
         Self {
             stamp: Stamp {
@@ -2880,17 +2903,19 @@ fn passes(
             say(line);
         }
         // A pass that a take ended counts what it left before its end (the module doc, The start).
-        let (did, whole) = match &drained {
-            Ok(drained) => (drained, true),
-            Err(cut) => (&cut.drained, false),
+        let (did, cut) = match &drained {
+            Ok(drained) => (drained, None),
+            Err(cut) => (&cut.drained, Some(&*cut.got)),
         };
         let mut lines = missed(
             &mut misses.lock().unwrap_or_else(PoisonError::into_inner),
             &did.left,
-            whole,
+            cut,
             unread_line,
         );
-        lines.extend(missed(&mut keeps, &did.kept, whole, kept_line));
+        // That a file or a folder was there says nothing of what could not be set aside.
+        let none = Got::default();
+        lines.extend(missed(&mut keeps, &did.kept, cut.map(|_| &none), kept_line));
         for line in lines {
             say(line);
         }
@@ -2904,7 +2929,7 @@ fn passes(
                 say(stay_line(home, stays, &why));
             }
             stay = Some(why);
-        } else if whole {
+        } else if cut.is_none() {
             stay = None;
         }
         left = line.filter(|_| drained.is_err());
@@ -2936,8 +2961,9 @@ const MISSES: u32 = 3;
 
 /// Counts one more pass in a row for each file that the pass left unread, `left`, and gives the
 /// line that says a file once it did not read in [`MISSES`] passes in a row (the module doc, The
-/// start). A pass that went through the spool, `whole`, forgets the files that it did not leave:
-/// it read them, or they went. One that a take ended forgets none, as it did not reach every file.
+/// start). A pass that went through the spool forgets the files that it did not leave: it read them, or
+/// they went. One that a take ended, `cut`, did not reach every file. It forgets what the system let it have
+/// ([`Cut::got`]), such as a folder that opened, and nothing else.
 /// A file that is read is forgotten at its read all the same ([`Drain::learned`]). The count goes
 /// on past [`MISSES`], so that the file stays marked ([`Drain::marked`]) until it reads. The work
 /// grows with the files counted and left, and not with their product: it is done under the lock
@@ -2945,12 +2971,14 @@ const MISSES: u32 = 3;
 fn missed(
     misses: &mut HashMap<PathBuf, u32>,
     left: &[(PathBuf, io::ErrorKind)],
-    whole: bool,
+    cut: Option<&Got>,
     says: fn(&Path, io::ErrorKind) -> String,
 ) -> Vec<String> {
-    if whole {
+    if !misses.is_empty() {
         let unread: HashSet<&Path> = left.iter().map(|(file, _)| file.as_path()).collect();
-        misses.retain(|file, _| unread.contains(file.as_path()));
+        misses.retain(|file, _| {
+            unread.contains(file.as_path()) || cut.is_some_and(|got| !got.holds(file))
+        });
     }
     let mut lines = Vec::new();
     for (file, kind) in left {
@@ -3413,9 +3441,21 @@ fn scanned(
 /// The line that says a file or a folder of the spool that [`MISSES`] passes in a row did not read.
 fn unread_line(path: &Path, kind: io::ErrorKind) -> String {
     let shown = path.display();
+    if path.file_name().is_some_and(|name| name == OPEN) {
+        let folder = path.parent().and_then(Path::file_name);
+        let ends = if folder.is_some_and(|name| name == HARNESS) {
+            "a hook that ends a turn or a session is held up"
+        } else {
+            "no hook that ends a turn or a session waits for them"
+        };
+        return format!(
+            "hive daemon: the system did not let the drain move the file {shown} of the spool in {MISSES} passes in a row ({kind}), so the hooks in it stay for a later pass. Until it moves, a command that starts a session, confirms the standing rules or turns steer on is refused as busy, a read of the API waits up to {} seconds and goes without those hooks, and {ends}",
+            READ_BUDGET.as_secs()
+        );
+    }
     if !path.is_dir() {
         return format!(
-            "hive daemon: the system did not let the drain read or move the file {shown} of the spool in {MISSES} passes in a row ({kind}), so it stays for a later pass, and no hook that ends a turn or a session waits for it until it reads"
+            "hive daemon: the system did not let the drain read or move the file {shown} of the spool in {MISSES} passes in a row ({kind}), so it stays for a later pass, and no command and no hook that ends a turn or a session waits for it until it reads"
         );
     }
     let folder = format!(
@@ -3427,7 +3467,7 @@ fn unread_line(path: &Path, kind: io::ErrorKind) -> String {
         );
     }
     format!(
-        "{folder}, so what it holds stays for a later pass. Until the folder opens, a command that starts a session is refused as busy, a read of the API waits up to {} seconds and goes without its hooks, and a hook that ends a turn or a session no longer waits for them",
+        "{folder}, so what it holds stays for a later pass. Until the folder opens, a command that starts a session, confirms the standing rules or turns steer on is refused as busy, a read of the API waits up to {} seconds and goes without its hooks, and a hook that ends a turn or a session no longer waits for them",
         READ_BUDGET.as_secs()
     )
 }
@@ -4112,22 +4152,41 @@ where
 /// Hands every hook that the spool holds to the hub ahead of a read of the API, or of a command that
 /// starts a session, through `before`, on a thread that may block, and waits for their jobs and for the
 /// hooks that another hands now, so that the views that answer it hold them (the module doc, The
-/// serving). All of it has one deadline, [`READ_BUDGET`] from the start, past which the read is
+/// serving). All of it has one deadline, `READ_BUDGET` from the start, past which the read is
 /// answered with what the hub holds. What was not handed by then is left to a pass. The jobs handed
 /// go on in a task of their own, which answers each on the hub and settles the files of the spool as
 /// they end, and for which nobody waits longer. It says whether the hub holds every hook that the
 /// spool held.
-async fn after_every_hook<S>(hub: Arc<Mutex<Hub<S>>>, before: HandAhead) -> bool
+///
+/// The handing looks at the deadline `within` itself, between its reads. One that hangs inside a call of the
+/// system does not, so `over`, of the same moment, ends the wait for the handing too.
+async fn after_every_hook<S>(
+    hub: Arc<Mutex<Hub<S>>>,
+    before: HandAhead,
+    (mut within, over): (Deadline, Deadline),
+) -> bool
 where
     S: Store + Send + 'static,
     S::Reader: Reader + Send + Sync,
 {
-    let mut within = Deadline::after(READ_BUDGET);
-    let handed = tokio::task::spawn_blocking(move || {
+    let mut handing = tokio::task::spawn_blocking(move || {
         let ahead = before(&End::read(), &mut within);
         (ahead, within)
     });
-    let (ahead, within) = match handed.await {
+    let handed = tokio::select! {
+        biased;
+        handed = &mut handing => handed,
+        () = over => {
+            // What it hands once it comes back is settled all the same, or its files stayed in flight.
+            tokio::spawn(async move {
+                if let Ok((Some(ahead), _)) = handing.await {
+                    ahead.kept(&hub).await.settled().await;
+                }
+            });
+            return false;
+        }
+    };
+    let (ahead, within) = match handed {
         Ok((Some(ahead), within)) => (ahead, within),
         // The spool holds nothing.
         Ok((None, _)) => return true,
@@ -4927,16 +4986,20 @@ where
     let body = read_body(&head.headers, body, most).await;
     let answering = pace.begin(Phase::Answer);
     // A read of the API comes after every hook that the spool holds, and so do a command that starts a
-    // session, the turn of steer on and a request to a route that asks who sent it, which are served by no
-    // less. The drain hands the hooks to the hub ahead of them within the budget of a read (the module doc, The
-    // serving). The handing runs as a task of its own, which the request awaits, as the handing ahead
-    // of a hook does.
+    // session, a confirmation of the standing rules, the turn of steer on and a request to a route that asks who
+    // sent it, which are served by no less. The drain hands the hooks to the hub ahead of them within the budget
+    // of a read (the module doc, The serving). The handing runs as a task of its own, which the request awaits,
+    // as the handing ahead of a hook does.
     if let Some(before) = before
         .as_ref()
         .filter(|_| needs_every_hook || reads(own.as_ref(), &owned.method))
     {
-        let handing = tokio::runtime::Handle::current()
-            .spawn(after_every_hook(Arc::clone(hub), Arc::clone(before)));
+        let within = (Deadline::after(READ_BUDGET), Deadline::after(READ_BUDGET));
+        let handing = tokio::runtime::Handle::current().spawn(after_every_hook(
+            Arc::clone(hub),
+            Arc::clone(before),
+            within,
+        ));
         let holds_all = handing.await.unwrap_or(false);
         if needs_every_hook && !holds_all {
             let says = "The daemon did not take every hook yet that waits in its spool, so it does not know every session that runs, and one of those may have sent this. Nothing was done. Ask again in a moment. Where it says so each time, it cannot read the folder spool of Hive's home: the log of the daemon says why.";
@@ -10455,10 +10518,11 @@ mod tests {
             .collect()
     }
 
-    /// The path of each command that comes after the spool: those that start a session, and the turn of the
-    /// setting steer on.
+    /// The path of each command that comes after the spool: those that start a session, the confirmation of the
+    /// standing rules, and the turn of the setting steer on.
     fn that_come_after_the_spool() -> Vec<String> {
         let mut paths = that_start_one();
+        paths.push("/v1/inbox/rules/confirm".to_owned());
         paths.push(crate::daemon::paths::STEER_ON.to_owned());
         paths
     }
@@ -10468,10 +10532,11 @@ mod tests {
         body.contains("does not know which process runs the session")
     }
 
-    /// A command that starts a session, and the turn of steer on, come after every hook that the spool holds,
-    /// before the question whose they are (the module doc, The serving): a session whose start waits in the
-    /// spool counts as one that may have sent it, over a real port and though no pass of the drain came.
-    /// Without it, that session could launch another in the time before the pass, or turn steer on by itself.
+    /// A command that starts a session, a confirmation of the standing rules, and the turn of steer on come after
+    /// every hook that the spool holds, before the question whose they are (the module doc, The serving): a
+    /// session whose start waits in the spool counts as one that may have sent it, over a real port and though no
+    /// pass of the drain came. Without it, that session could launch another in the time before the pass, confirm
+    /// rules of its own, or turn steer on by itself.
     #[test]
     fn a_command_that_any_session_may_have_sent_comes_after_the_hooks_that_the_spool_holds() {
         for path in &that_come_after_the_spool() {
@@ -12582,7 +12647,7 @@ mod tests {
 
     /// The count of the misses of one pass (the third narrow check of #365, N2 and N3): a pass that
     /// went through the spool forgets each file that it did not leave, one that a take ended
-    /// forgets none, and each counts the files that it left.
+    /// forgets what it got alone, and each counts the files that it left.
     #[test]
     fn a_pass_counts_what_it_left_and_only_a_whole_pass_forgets() {
         let [a, b, c] = ["a.hook", "b.hook", "c.hook"].map(PathBuf::from);
@@ -12593,14 +12658,28 @@ mod tests {
                 .collect()
         };
         let mut misses = HashMap::from([(a.clone(), 1), (b.clone(), 2)]);
-        let lines = missed(&mut misses, &left(&[&a, &c]), false, unread_line);
+        let lines = missed(
+            &mut misses,
+            &left(&[&a, &c]),
+            Some(&Got::default()),
+            unread_line,
+        );
         assert_eq!(
             misses,
             HashMap::from([(a.clone(), 2), (b.clone(), MISSES - 1), (c.clone(), 1)]),
             "a pass that a take ended counts what it left, and forgets none"
         );
         assert!(lines.is_empty(), "no file reached {MISSES}: {lines:?}");
-        let lines = missed(&mut misses, &left(&[&b, &c]), true, unread_line);
+        let got = Got::of([b.clone(), c.clone()]);
+        let mut opened = misses.clone();
+        let none = missed(&mut opened, &left(&[&c]), Some(&got), unread_line);
+        assert_eq!(
+            opened,
+            HashMap::from([(a.clone(), 2), (c.clone(), 2)]),
+            "a pass that a take ended forgets what it got, but for what it left all the same"
+        );
+        assert!(none.is_empty(), "{none:?}");
+        let lines = missed(&mut misses, &left(&[&b, &c]), None, unread_line);
         assert_eq!(
             misses,
             HashMap::from([(b.clone(), MISSES), (c.clone(), 2)]),
@@ -12729,6 +12808,108 @@ mod tests {
             spool::waiting(home.folder()).map(|hooks| hooks.len()).ok(),
             Some(1),
             "the file stays for a pass"
+        );
+        drain.stopping.stop();
+        drop(tick);
+        let ended = draining.join();
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+        assert!(ended.is_ok(), "the drain ends at the stop");
+    }
+
+    /// A segment that the system never lets the daemon read, as one that a harness run by another user wrote,
+    /// holds up a command that comes after the spool only until the passes marked it. Before that the command
+    /// waits for its whole budget and is answered `503`. After it the hooks beside the segment are handed ahead
+    /// of the command, and those of the segment too once it reads again, marked or not.
+    #[test]
+    fn a_segment_that_never_reads_holds_a_command_only_until_the_passes_marked_it() {
+        let home = TestHome::new("segment-never-reads").expect("a home of the test");
+        let started = started_reading(&home, Arc::new(ClaudeCode::observing()));
+        (started.hub.lock().unwrap_or_else(PoisonError::into_inner)).steers();
+        spooled_at(&home, &stamp_at(1), &session_start("unread"));
+        // A pass that takes nothing leaves the hook in a segment.
+        let nothing = spool::drain(home.folder(), |_, _| Err(io::Error::other("not yet")));
+        assert!(nothing.is_err(), "{nothing:?}");
+        // The files that hold hooks.
+        let files = || -> Vec<PathBuf> {
+            fs::read_dir(home.folder().join(SPOOL).join("claude-code"))
+                .expect("the folder of the spool")
+                .filter_map(|file| Some(file.ok()?.path()))
+                .filter(|file| {
+                    let ending = file.extension();
+                    ending.is_some_and(|ending| ending == spool::SEGMENT || ending == "log")
+                })
+                .collect()
+        };
+        let [segment] = files().try_into().expect("one segment");
+        let shut = spool::testing::shut(&segment);
+        let drain = drain_of(&home, &started);
+        let runtime = runtime_of_the_test();
+        let ask = |path: &str, budget: &Hand| {
+            let request = axum::extract::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("Host", format!("127.0.0.1:{}", started.port))
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", started.token.as_str()),
+                )
+                .header("Content-Type", "application/json")
+                .body(Body::from("{}"))
+                .expect("a request of the test");
+            let before = before_of(&drain, budget);
+            ruled_answer(&runtime, &started, &before, ruling(), request)
+        };
+        // No tick waits: a send ends once the thread of the drain waits for it, after its pass.
+        let (tick, ticks) = mpsc::sync_channel::<()>(0);
+        let draining = {
+            let drain = Arc::clone(&drain);
+            thread::spawn(move || drain.run(&ticks))
+        };
+        let paths = that_come_after_the_spool();
+        for pass in 1..MISSES {
+            assert!(
+                comes(|| misses_of(&drain, &segment) == pass),
+                "pass {pass} missed the segment: {} passes in a row",
+                misses_of(&drain, &segment)
+            );
+            for path in &paths {
+                let budget = Hand::default();
+                let answers = ask(path, &budget);
+                assert!(answers.try_recv().is_err(), "{path}: it waits");
+                budget.pass();
+                let (status, body) = answers.recv_timeout(WAIT).expect("it is answered");
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+            }
+            tick.send(()).expect("the drain waits for its tick");
+        }
+        assert!(
+            comes(|| misses_of(&drain, &segment) == MISSES),
+            "pass {MISSES} missed the segment"
+        );
+        spooled_at(&home, &stamp_at(2), &session_start("beside"));
+        for path in &paths {
+            // The budget never passes, so the command waits for nothing.
+            let (status, body) = ask(path, &Hand::default())
+                .recv_timeout(WAIT)
+                .expect("it is answered");
+            // No process holds the connection of the test, which is asked about after the spool.
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {body}");
+            assert!(
+                comes(|| files() == [segment.clone()]),
+                "{path}: the hook beside it was handed: {:?}",
+                files()
+            );
+        }
+        drop(shut);
+        let (status, body) = ask(&paths[0], &Hand::default())
+            .recv_timeout(WAIT)
+            .expect("it is answered");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            comes(|| files().is_empty()),
+            "the hook of the segment was handed once it read: {:?}",
+            files()
         );
         drain.stopping.stop();
         drop(tick);
@@ -16921,11 +17102,31 @@ mod tests {
             Ok((true, 0)),
             "a writer that holds a segment through the budget ends the handing"
         );
+        let mark = |file: PathBuf| {
+            let mut missed = drain.missed.lock().unwrap_or_else(PoisonError::into_inner);
+            missed.insert(file, MISSES);
+        };
+        mark(segment);
+        assert_eq!(
+            handed(WAIT, false),
+            Ok((false, 0)),
+            "one that the passes marked is left to them, and waited for by nobody"
+        );
         drop(writer);
         assert_eq!(
             spool::waiting(home.folder()).map(|hooks| hooks.len()).ok(),
             Some(1),
             "the hook stays for a pass"
+        );
+        spooled_at(&home, &stamp_at(2), &session_start("s"));
+        mark(folder.join(spool::OPEN));
+        spool::testing::refuse_seals(u32::MAX);
+        let every_session = handed(Duration::from_millis(50), false);
+        spool::testing::refuse_seals(0);
+        assert_eq!(
+            every_session,
+            Ok((true, 0)),
+            "the file that every session writes to is never passed over"
         );
         drop(runtime);
         closed(started.running).expect("the store of the test closes");

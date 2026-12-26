@@ -36,8 +36,9 @@
 //!   the person's user can end it without Hive: a stop is the brake of the person. A
 //!   confirmation of the standing rules is about no session either: every live one may have written the
 //!   file that declares them. So it is refused while the watch knows no process of any one of them, and the
-//!   two kinds that do not count for a launch count for it. So is a turn of the setting steer that turns it
-//!   on. One that turns it off takes a right away and is not refused for that (`steered.rs`);
+//!   two kinds that do not count for a launch count for it. It comes after the hooks of the spool as well.
+//!   All of this goes for a turn of the setting steer that turns it on too. One that turns it off takes a right
+//!   away, so it is not refused for that and waits for no hook (`steered.rs`);
 //! - the climb from the sender broke off, the system does not give its environment, and a session
 //!   runs whose own process the system does not show the daemon either (`Watched::closed`), as one
 //!   that the person started in the terminal of an administrator. What such a session starts has more
