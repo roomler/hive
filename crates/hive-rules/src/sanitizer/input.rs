@@ -86,9 +86,20 @@ pub struct Input {
     text: Vec<u8>,
     withheld: Vec<Withheld>,
     found: Vec<SecretRef>,
+    stood: Vec<Stood>,
     searched: bool,
     /// Whether each name of a member that was not read to its end stands there, and no words in its place.
     names_stand: bool,
+}
+
+/// Where the value of a secret stood in the line that came.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Stood {
+    /// The bytes of the line that hold it, or `None` where they are not known: it goes over several strings of a line
+    /// that was read string by string.
+    pub at: Option<Range<usize>>,
+    /// The secret.
+    pub secret: SecretRef,
 }
 
 /// A string that was withheld, or in which words were put that are alike for different values.
@@ -124,9 +135,22 @@ impl Input {
         &self.withheld
     }
 
-    /// The secrets that were found in the line, each once.
+    /// The secrets of which a value was found in the line, each once, in the order in which they were
+    /// found: those whose handle stands in the text, and those that are told with what was withheld.
     pub fn found(&self) -> &[SecretRef] {
         &self.found
+    }
+
+    /// Where each of these secrets stood in the line that came, so that whoever asks in which part of the line one was
+    /// searches nothing again. A secret that stood in several places is told of each.
+    pub fn stood(&self) -> impl Iterator<Item = Stood> + '_ {
+        let is_placed = |secret: &SecretRef| self.stood.iter().any(|stood| stood.secret == *secret);
+        let others = (self.found.iter()).filter(move |secret| !is_placed(secret));
+        let others = others.map(|secret| Stood {
+            at: None,
+            secret: secret.clone(),
+        });
+        self.stood.iter().cloned().chain(others)
     }
 
     /// Whether the text was searched to its end as a whole, so that no part of it holds a value.
@@ -187,7 +211,9 @@ pub(super) fn input_within(line: &[u8], finder: &dyn Finder, within: Within) -> 
     let held = match masked {
         Masked::Clean => return None,
         Masked::Rewritten(rewritten) => {
-            return Some(told(rewritten, Vec::new(), Vec::new()));
+            let stood = rewritten.places.iter().flat_map(|place| stood_at(0, place));
+            let stood = stood.collect();
+            return Some(told(rewritten, Vec::new(), (Vec::new(), stood)));
         }
         Masked::Held(held) => held,
     };
@@ -207,6 +233,7 @@ pub(super) fn input_within(line: &[u8], finder: &dyn Finder, within: Within) -> 
             text,
             withheld: vec![withheld],
             found: held.found().to_vec(),
+            stood: Vec::new(),
             searched: true,
             names_stand: false,
         }
@@ -340,6 +367,7 @@ fn string_by_string(
         text: Vec::with_capacity(line.len().min(within.bytes)),
         withheld: Vec::new(),
         found,
+        stood: Vec::new(),
         searched: true,
         names_stand: true,
     };
@@ -358,6 +386,8 @@ fn string_by_string(
                     &mut input.found,
                     part.places.iter().flat_map(|place| &place.secrets),
                 );
+                let stood = (part.places.iter()).flat_map(|place| stood_at(was.start, place));
+                input.stood.extend(stood);
                 let at = start..start + part.text.len();
                 let alike = part
                     .places
@@ -368,6 +398,10 @@ fn string_by_string(
             }
             Masked::Held(held) => {
                 adds(&mut input.found, held.found());
+                input.stood.extend(held.found().iter().map(|secret| Stood {
+                    at: Some(was.clone()),
+                    secret: secret.clone(),
+                }));
                 let is_unread = held.why() == Why::Size;
                 unread += usize::from(is_unread && !token.scalar);
                 let mut words = if unread > WORDS_MOST {
@@ -438,6 +472,14 @@ fn adds<'s>(found: &mut Vec<SecretRef>, secrets: impl IntoIterator<Item = &'s Se
     }
 }
 
+/// Each secret of `place`, which stands in a text that begins at the byte `from` of the line that came.
+fn stood_at(from: usize, place: &Place) -> impl Iterator<Item = Stood> + '_ {
+    place.secrets.iter().map(move |secret| Stood {
+        at: Some(from + place.was.start..from + place.was.end),
+        secret: secret.clone(),
+    })
+}
+
 /// Whether what follows a string says that it is the name of a member.
 fn is_name(behind: &[u8]) -> bool {
     behind.trim_ascii_start().first() == Some(&b':')
@@ -467,11 +509,7 @@ fn put_in<'p>(
         if !words.iter().any(|word| word == put) {
             words.push(put.to_owned());
         }
-        for secret in &place.secrets {
-            if !secrets.contains(secret) {
-                secrets.push(secret.clone());
-            }
-        }
+        adds(&mut secrets, &place.secrets);
     }
     (!words.is_empty()).then(|| Withheld {
         at,
@@ -482,9 +520,13 @@ fn put_in<'p>(
     })
 }
 
-/// The line `rewritten` of which `withheld` and the secrets `found` are known, and in which places were masked:
-/// each string in which words were put there that are alike for different values is withheld as well.
-fn told(rewritten: Rewritten, mut withheld: Vec<Withheld>, mut found: Vec<SecretRef>) -> Input {
+/// The line `rewritten` of which `withheld`, the secrets `found` and where they `stood` are known, and in which places
+/// were masked: each string in which words were put there that are alike for different values is withheld as well.
+fn told(
+    rewritten: Rewritten,
+    mut withheld: Vec<Withheld>,
+    (mut found, stood): (Vec<SecretRef>, Vec<Stood>),
+) -> Input {
     let Rewritten { text, places } = rewritten;
     adds(&mut found, places.iter().flat_map(|place| &place.secrets));
     let alike: Vec<&Place> = places
@@ -513,6 +555,7 @@ fn told(rewritten: Rewritten, mut withheld: Vec<Withheld>, mut found: Vec<Secret
         text,
         withheld,
         found,
+        stood,
         searched: true,
         names_stand: true,
     }
@@ -536,7 +579,7 @@ fn moved(input: Input, rewritten: Rewritten) -> Option<Input> {
         }
         one.at = start..start + one.at.len();
     }
-    Some(told(rewritten, withheld, input.found))
+    Some(told(rewritten, withheld, (input.found, input.stood)))
 }
 
 /// What stands for a text that is held: why, and the secrets that were found in it, unless their
@@ -664,6 +707,68 @@ mod tests {
             panic!("one string: {:?}", now.withheld());
         };
         assert_eq!(withheld.secrets, [handle(HANDLE), handle("vault:b/c")]);
+    }
+
+    /// Each secret of the line is told once, wherever its values stand and whether the line is masked as
+    /// one or string by string.
+    #[test]
+    fn each_secret_of_a_line_is_told_once() {
+        let finder = Planted::new(&[(VALUE, HANDLE), ("another-planted", "vault:b/c")])
+            .and_pattern("a key-one", "api-key");
+        let two = [handle(HANDLE), pattern("api-key")];
+        for (beside, all) in [
+            ("a word".to_owned(), false),
+            (deep(), false),
+            (deep(), true),
+        ] {
+            let last = if all { "another-planted" } else { "" };
+            let came = json!([
+                VALUE,
+                format!("{VALUE} a key-one"),
+                format!("{last}{beside}")
+            ]);
+            let now = given(&came.to_string(), &finder);
+            let mut found = two.to_vec();
+            found.extend(all.then(|| handle("vault:b/c")));
+            assert_eq!(now.found(), found, "{came}");
+        }
+        // One of which nothing is left is told as well.
+        let now = given(&format!("{VALUE} {}", deep()), &finder);
+        assert_eq!(now.found(), [handle(HANDLE)]);
+    }
+
+    /// Where a secret stood is told by the bytes of the line that came, whether the line is masked as one or string by
+    /// string, and a value that stood over two strings of the second is told without a place.
+    #[test]
+    fn where_a_secret_stood_is_told_by_the_line_that_came() {
+        let finder = Planted::new(&[(VALUE, HANDLE), ("over\",\"two", "vault:b/c")]);
+        for beside in ["a word".to_owned(), deep()] {
+            let is_whole = beside == "a word";
+            let came = json!([format!("a {VALUE}"), beside, "over", "two", VALUE]).to_string();
+            let now = given(&came, &finder);
+            let (mut placed, mut unplaced) = (Vec::new(), Vec::new());
+            for stood in now.stood() {
+                match stood.at {
+                    Some(at) => placed.push((came[at].to_owned(), stood.secret)),
+                    None => unplaced.push(stood.secret),
+                }
+            }
+            let over = handle("vault:b/c");
+            let mut is = vec![(VALUE.to_owned(), handle(HANDLE)); 2];
+            if is_whole {
+                // Each string of the two holds a part of it.
+                is.insert(1, ("two".to_owned(), over.clone()));
+                is.insert(1, ("over".to_owned(), over.clone()));
+            }
+            assert_eq!(placed, is, "{is_whole}");
+            assert_eq!(unplaced, if is_whole { vec![] } else { vec![over] });
+        }
+        // One of which nothing is left is told by the whole string.
+        let came = json!([format!("{VALUE} {}", deep())]).to_string();
+        let now = given(&came, &finder);
+        let stood: Vec<_> = now.stood().collect();
+        assert_eq!(stood.len(), 1);
+        assert_eq!(stood[0].at, Some(1..came.len() - 1));
     }
 
     /// Two patterns that find texts which overlap have one place and the words of the one that found more,
