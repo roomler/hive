@@ -447,6 +447,9 @@ test("one key that scrolls to the end of a long item frees no answer, what Hive 
     assert.match((await foot(".more"))[0]!, /^Not seen long enough: the question.*\. Scroll up to it\.$/);
     assert.deepEqual(await foot(".hidden"), [""]);
 
+    // The view goes to the top before the size changes: at the end of the item, where the key left it, that end
+    // could rest in sight anew before the first scroll of the reading.
+    await tab.run(`document.querySelector(${JSON.stringify(`${OPEN} > .body`)}).scrollTop = 0`);
     await tab.size(390, 520);
     await reads(tab, true);
     assert.equal(await tab.attribute(option(1), "aria-disabled"), "true", "that words are missing stands behind the foot");
