@@ -299,6 +299,9 @@ fn what_the_log_knows_is_asked_again_after_each_load() {
     mark_card(&mut cockpit, "reviewer");
     opened(&mut cockpit, at);
     assert_eq!(again(&mut cockpit), [Talk::State]);
+    // A read of the inbox alone says of no event.
+    cockpit.asking.inbox = true;
+    assert_eq!(again(&mut cockpit), []);
 }
 
 /// A part of another block that gives each conversation a field.
