@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
+use hive_api::contract::inbox::{InboxItemView, Went};
 use hive_core::event::permission::{Decided, PermissionVerdict, ReportOn, Reported, Requested};
 use hive_core::event::{EventKey, KindName, ReportKey, session};
 use hive_core::id::{AgentId, ExternalId, SessionId, TurnId};
@@ -14,12 +15,13 @@ use serde_json::json;
 
 use super::super::testing::hub_over;
 use super::confirmed::{confirms, files, settles};
-use super::turned::{self, posts};
+use super::served::get;
+use super::turned::{self, posts, posts_what};
 use super::*;
 use crate::daemon::diagnostics::{Diagnostics, Queue};
 use crate::daemon::hub::with_the_log_followed;
 use crate::daemon::inbox::confirmed::Declares;
-use crate::daemon::inbox::send::{HeldSessions, Now, Says, Sends, ToSession, Told};
+use crate::daemon::inbox::send::{HeldSessions, KEPT, Now, Says, Sends, ToSession, Told};
 use crate::daemon::launched::part::{NotHeld, Outcome};
 use crate::daemon::paths::STEER_OFF;
 use hive_orch::inbox::give::{Give, gives};
@@ -290,6 +292,85 @@ impl Case {
         serde_json::from_value(answered[0]["id"].clone()).expect("an id")
     }
 
+    /// How far the answer in force of the item `item` came, as its own page says it, and whether the list of
+    /// the inbox gives the item.
+    fn went(&mut self, item: NeedsYouId) -> (serde_json::Value, bool) {
+        let (status, page) = get(&mut self.hubbed, &format!("/v1/inbox/{item}"));
+        assert_eq!(status, 200, "{page}");
+        let (_, listed) = get(&mut self.hubbed, "/v1/inbox");
+        let items = listed["items"].as_array().expect("the items");
+        let went = page["item"]["answer"]["went"].clone();
+        (went, items.iter().any(|one| one["item"] == json!(item)))
+    }
+
+    /// The harness decides the request with `verdict`, as its stream says it.
+    fn decides(&mut self, verdict: PermissionVerdict) {
+        let decided = Decided {
+            harness_id: Some(external(ID)),
+            tool: external("Bash"),
+            verdict,
+        };
+        let id = EventId::derived(&EventKey {
+            session: session(),
+            kind: KindName::of::<Decided>(),
+            harness_id: external(ID),
+        });
+        let decided = Data::PermissionDecided(decided);
+        let text = self.event(Source::LaunchStream, Some(id), 0, true, decided);
+        self.hubbed.hub.grow(vec![text]).expect("the log grows");
+    }
+
+    /// The person puts the item `item` aside until `until` as their command `n`: its status.
+    fn puts_aside(&mut self, item: NeedsYouId, n: u8, until: Option<Timestamp>) -> u16 {
+        let token = self.hubbed.token.clone();
+        let command = format!("019af463-8f9b-7000-8000-0000000000{n}");
+        let aside = self.hubbed.ask(
+            "POST",
+            &format!("/v1/inbox/{item}/defer"),
+            &token,
+            &[("Hive-Command", &command)],
+            json!({ "until": until }).to_string().as_bytes(),
+        );
+        aside.status
+    }
+
+    /// Holds the routes to what the contract says of the answered item `item`, whose request `waits` or not:
+    /// the list gives it where [`InboxItemView::listed`] says so and its request waits, and there it is put
+    /// aside and another answer is taken, as [`InboxItemView::answerable`] says. An answer that names one of
+    /// before or none is a conflict there, and every command is refused where the list does not give the item.
+    /// The refusal is in force after it where the item took one. It gives how far the answer came.
+    fn by_the_contract(&mut self, item: NeedsYouId, waits: bool, of: &str) -> serde_json::Value {
+        let (_, page) = get(&mut self.hubbed, &format!("/v1/inbox/{item}"));
+        let view: InboxItemView = serde_json::from_value(page["item"].clone()).expect("an item");
+        let (went, listed) = self.went(item);
+        assert_eq!(listed, view.listed() && waits, "{of}: in the list, {went}");
+        let takes = view.answerable() && waits;
+        assert_eq!(
+            listed, takes,
+            "{of}: what is listed takes an answer, {went}"
+        );
+        let until = self.clock.now().checked_add(ms(3_600_000));
+        let aside = self.puts_aside(item, 90, until);
+        assert_eq!(aside, if takes { 202 } else { 422 }, "{of}: aside, {went}");
+        let (_, page) = get(&mut self.hubbed, &format!("/v1/inbox/{item}"));
+        let shows = json!(until.filter(|_| takes));
+        assert_eq!(page["item"]["aside_until"], shows, "{of}: {went}");
+        assert_eq!(self.went(item), (went.clone(), listed), "{of}: put aside");
+        let in_force = view.answer.as_ref().expect("an answer in force").event;
+        let before = EventId::new(Timestamp::MIN, [41; RANDOM_BYTES]);
+        for (n, seen) in [(91, None), (92, Some(before)), (93, Some(in_force))] {
+            let answer = json!({ "choice": 1, "seen": seen });
+            let (status, body) = self.commands(n, item, &answer);
+            let expected = match (takes, seen == Some(in_force)) {
+                (false, _) => 422,
+                (true, false) => 409,
+                (true, true) => 202,
+            };
+            assert_eq!(status, expected, "{of}: {went}, seen {seen:?}: {body}");
+        }
+        went
+    }
+
     /// The answer of the standing rule `runs` to the item `item`, as an event of now.
     fn of_the_rule(&self, item: NeedsYouId, choice: u32) -> String {
         let answered = Data::NeedsYouAnswered(Answered::new(item, Some(choice), None));
@@ -297,6 +378,28 @@ impl Case {
         let mut event: serde_json::Value = serde_json::from_str(&text).expect("an event");
         event["actor"] = json!({ "kind": "rule", "rule": "runs", "project": null });
         event.to_string()
+    }
+
+    /// The standing rule `runs` answers the item `item` with a yes, in a job of this daemon, which so knows the
+    /// answer as its own: the event that records it.
+    fn rule_says_yes(&mut self, item: NeedsYouId) -> EventId {
+        let answered = self.of_the_rule(item, 0);
+        let event: serde_json::Value = serde_json::from_str(&answered).expect("an event");
+        let record = serde_json::from_value(event["id"].clone()).expect("an id");
+        let sends = self.hubbed.hub.sends.as_ref().expect("the send");
+        sends.recorded(record);
+        self.hubbed.hub.grow(vec![answered]).expect("the log grows");
+        record
+    }
+
+    /// The person confirms the standing rules anew, as they are.
+    fn confirms_again(&mut self) {
+        let mut again = of_kind(&self.hubbed, "needs_you.rules_confirmed").remove(0);
+        let now = self.clock.now();
+        again["id"] = json!(EventId::new(now, [7; RANDOM_BYTES]));
+        again["at"] = json!(now);
+        let grown = self.hubbed.hub.grow(vec![again.to_string()]);
+        grown.expect("the log grows");
     }
 
     /// Whether the answer that `record` records may go into its session still, as the part asks it before
@@ -353,8 +456,8 @@ fn a_yes_goes_into_its_session_with_the_words_that_the_person_read() {
 
 /// A question of the agent is raised with an option for the words of the person and none that says yes. The
 /// daemon refuses an answer without words, and says how to answer. The words go into the session once, with
-/// the question that the person read, and where the call that waits is another one the log says so and
-/// what to do.
+/// the question that the person read. Where the call that waits is another one the log says so and what to
+/// do, and the item stays in the list for it.
 #[test]
 fn the_words_of_the_person_go_into_the_session_that_asked_a_question() {
     let mut case = case(true, None);
@@ -390,7 +493,7 @@ fn the_words_of_the_person_go_into_the_session_that_asked_a_question() {
     told(Outcome::ShownAnother);
     let said = case.said.taken();
     assert!(
-        said.contains("until the person interrupts the session"),
+        said.contains("The person may refuse it in place of this answer"),
         "{said}"
     );
     assert!(
@@ -399,6 +502,19 @@ fn the_words_of_the_person_go_into_the_session_that_asked_a_question() {
     );
     case.tick();
     assert!(case.holds.took().is_empty(), "it goes in once");
+
+    // The item stays in the list, and there the person refuses the question that waits, whatever it asks.
+    let another = json!({ "kind": "another_call" });
+    assert_eq!(case.went(item), (another, true));
+    let words = of_kind(&case.hubbed, "needs_you.answered")[0]["id"].clone();
+    let refuses = json!({ "choice": 1, "seen": words });
+    let (status, said) = case.commands(7, item, &refuses);
+    assert_eq!(status, 202, "{said}");
+    let (given, told) = case.holds.one();
+    assert!(given.says == Says::Deny && given.words.is_none());
+    told(Outcome::Reached);
+    let reached = json!({ "kind": "reached" });
+    assert_eq!(case.went(item), (reached, false));
 }
 
 /// Words that look like a secret go into no session and are not recorded. At a question the refusal says to
@@ -532,8 +648,12 @@ fn a_yes_of_a_rule_goes_in_only_while_the_rule_stands_as_it_was_confirmed() {
         let item = case.item();
         case.clock.advance(ms(1_000));
         case.holds.none.store(true, Ordering::SeqCst);
-        let answered = case.of_the_rule(item, choice);
-        case.hubbed.hub.grow(vec![answered]).expect("the log grows");
+        if choice == 0 {
+            case.rule_says_yes(item);
+        } else {
+            let answered = case.of_the_rule(item, choice);
+            case.hubbed.hub.grow(vec![answered]).expect("the log grows");
+        }
         case.said.taken();
         case.holds.none.store(false, Ordering::SeqCst);
         let queue = waits.then(|| turned::Queue::under(&mut case.hubbed));
@@ -545,14 +665,7 @@ fn a_yes_of_a_rule_goes_in_only_while_the_rule_stands_as_it_was_confirmed() {
         match since {
             Since::Nothing => {}
             Since::Declared(rules) => case.declares(rules),
-            Since::ConfirmedAgain => {
-                let mut again = of_kind(&case.hubbed, "needs_you.rules_confirmed").remove(0);
-                let now = case.clock.now();
-                again["id"] = json!(EventId::new(now, [7; RANDOM_BYTES]));
-                again["at"] = json!(now);
-                let grown = case.hubbed.hub.grow(vec![again.to_string()]);
-                grown.expect("the log grows");
-            }
+            Since::ConfirmedAgain => case.confirms_again(),
             Since::NotCompared => case.hubbed.hub.standing.hold(true),
         }
         match &queue {
@@ -568,11 +681,26 @@ fn a_yes_of_a_rule_goes_in_only_while_the_rule_stands_as_it_was_confirmed() {
         let over = "the standing rule that said yes does not stand now";
         assert_eq!(said.contains(over), is_over, "{of}: {said}");
 
+        if is_over && queue.is_none() {
+            let rule = of_kind(&case.hubbed, "needs_you.answered").remove(0)["id"].clone();
+            assert_eq!(
+                case.went(item),
+                (json!({ "kind": "rule_over" }), true),
+                "{of}"
+            );
+            let own = json!({ "choice": 0, "seen": rule });
+            let (status, body) = case.commands(3, item, &own);
+            assert_eq!(status, 202, "{of}: {body}");
+            let (given, _) = case.holds.one();
+            assert!(given.says == allows(CALL), "{of}: the person's own yes");
+        }
         if since == Since::NotCompared {
             assert!(
                 said.contains("the standing rules are not held against"),
                 "{said}"
             );
+            // Nobody knows whether the rule is over, so nothing says that it is.
+            assert_eq!(case.went(item), (kind("not_reached"), true), "{of}");
             case.hubbed.hub.standing.hold(false);
             case.tick();
             assert_eq!(case.holds.took().len(), 1, "{of}: it stands after all");
@@ -581,7 +709,7 @@ fn a_yes_of_a_rule_goes_in_only_while_the_rule_stands_as_it_was_confirmed() {
 }
 
 /// An answer that the writer has yet to hand over as the person turns steer off goes into no session, not
-/// on a later tick either.
+/// on a later tick either, and is said to be in none.
 #[test]
 fn after_a_turn_off_no_answer_that_waits_goes_into_a_session() {
     for off in [false, true] {
@@ -604,6 +732,13 @@ fn after_a_turn_off_no_answer_that_waits_goes_into_a_session() {
         assert!(!off || case.hubbed.hub.fall_due().is_none());
         queue.run();
         assert!(case.holds.took().is_empty(), "off: {off}");
+        // The job that was to hand it over handed nothing, so it is not on its way any more. The inbox is read
+        // only while steer is on, so this is what the person reads who turns it on again. The reads wait for
+        // the writer in this thread.
+        queue.holds_no_more();
+        case.hubbed.hub.door.steer = true;
+        let word = if off { "not_reached" } else { "on_its_way" };
+        assert_eq!(case.went(item), (kind(word), true), "off: {off}");
     }
 }
 
@@ -727,26 +862,769 @@ fn an_answer_that_did_not_arrive_goes_in_again_on_the_tick_while_its_request_wai
         assert!(!said.contains("rm -r"), "{said}");
     }
 
-    let decided = Decided {
-        harness_id: Some(external(ID)),
-        tool: external("Bash"),
-        verdict: PermissionVerdict::Allow,
-    };
-    let id = EventId::derived(&EventKey {
-        session: session(),
-        kind: KindName::of::<Decided>(),
-        harness_id: external(ID),
-    });
-    let text = case.event(
-        Source::LaunchStream,
-        Some(id),
-        0,
-        true,
-        Data::PermissionDecided(decided),
-    );
-    case.hubbed.hub.grow(vec![text]).expect("the log grows");
+    case.decides(PermissionVerdict::Allow);
     case.tick();
     assert!(case.holds.took().is_empty(), "it waits no longer");
+    assert_eq!(case.went(item).0, json!({ "kind": "gone" }));
+}
+
+/// The word `of` of an answer in force.
+fn kind(of: &str) -> serde_json::Value {
+    json!({ "kind": of })
+}
+
+/// The API says how far the answer in force came. While the session may not have the answer the item stays in
+/// the list and the person may change it, and where the session had the first one, that one stands.
+#[test]
+fn the_api_says_how_far_an_answer_came_and_takes_another_until_it_arrived() {
+    for (outcome, went, listed) in [
+        (Outcome::Reached, kind("reached"), false),
+        (Outcome::Gone, kind("gone"), false),
+        (Outcome::NotReached, kind("not_reached"), true),
+        (Outcome::AsksAQuestion, kind("needs_words"), true),
+        (Outcome::ShownAnother, kind("another_call"), true),
+        (Outcome::HoldsASecret, kind("another_call"), true),
+        (Outcome::Unknown, kind("unknown"), true),
+    ] {
+        let mut case = case(true, None);
+        case.asks_on_stream();
+        let item = case.item();
+        let first = case.answers(item, 0);
+        assert_eq!(case.went(item), (kind("on_its_way"), true));
+        let (_, told) = case.holds.one();
+        case.said.taken();
+        told(outcome);
+        assert_eq!(case.went(item), (went, listed), "{outcome:?}");
+        // The log names what the API has one word for.
+        let said = case.said.taken();
+        for (words, of) in [
+            ("is not the one that its item showed", Outcome::ShownAnother),
+            ("since it holds a secret", Outcome::HoldsASecret),
+        ] {
+            assert_eq!(said.contains(words), outcome == of, "{outcome:?}: {said}");
+        }
+
+        let (status, body) = case.commands(3, item, &json!({ "choice": 1, "seen": first }));
+        assert_eq!(
+            status,
+            if listed { 202 } else { 422 },
+            "{outcome:?}: {body}"
+        );
+        if listed {
+            let (given, told) = case.holds.one();
+            assert!(given.says == Says::Deny, "{outcome:?}: the newest answer");
+            told(Outcome::AlreadyAnswered(first));
+            let earlier = json!({ "kind": "earlier", "event": first });
+            assert_eq!(case.went(item), (earlier, false), "{outcome:?}");
+        }
+    }
+}
+
+/// What came of an answer, for a row of the contract.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Came {
+    /// Nothing was told of it.
+    Nothing,
+    Told(Outcome),
+    /// A standing rule gave it, and stands no more since.
+    RuleOver(Over),
+}
+
+/// How a standing rule stands no more as the person had confirmed it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Over {
+    TakenOut,
+    Changed,
+    ConfirmedAnew,
+}
+
+impl Over {
+    /// What the files declare once the rule is over.
+    fn declares(self) -> &'static str {
+        match self {
+            Self::TakenOut => "",
+            Self::Changed => CHANGED,
+            Self::ConfirmedAnew => YES,
+        }
+    }
+}
+
+/// Each word of the contract, with what the routes then do: while the request waits and once the harness
+/// decided it, before the daemon looks at the answers again and after, and the same where a daemon before
+/// this one recorded the answer and the session may have it. No word of a request that ended says that it
+/// waits. Of an answer that this daemon did not record none says that it was given to nobody, and none that
+/// it was held back since its rule is over.
+#[test]
+fn the_routes_do_what_the_contract_says_of_each_word() {
+    let first = EventId::new(Timestamp::MIN, [40; RANDOM_BYTES]);
+    let earlier = json!({ "kind": "earlier", "event": first });
+    let told = Came::Told;
+    // The words of an answer of this daemon while its request waits and once it ended, and of one of before.
+    for (came, [waits, ended], [waits_of_before, ended_of_before]) in [
+        (
+            Came::Nothing,
+            [kind("on_its_way"), kind("unknown")],
+            [kind("on_its_way"), kind("unknown")],
+        ),
+        (
+            told(Outcome::Reached),
+            [kind("reached"), kind("reached")],
+            [kind("reached"), kind("reached")],
+        ),
+        (
+            told(Outcome::AlreadyAnswered(first)),
+            [earlier.clone(), earlier.clone()],
+            [earlier.clone(), earlier],
+        ),
+        (
+            told(Outcome::Gone),
+            [kind("gone"), kind("gone")],
+            [NOTHING, NOTHING],
+        ),
+        (
+            told(Outcome::NotReached),
+            [kind("not_reached"), kind("gone")],
+            [kind("not_reached"), NOTHING],
+        ),
+        (
+            told(Outcome::Withheld),
+            [kind("not_reached"), kind("gone")],
+            [kind("not_reached"), NOTHING],
+        ),
+        (
+            told(Outcome::AsksAQuestion),
+            [kind("needs_words"), kind("gone")],
+            [kind("needs_words"), kind("gone")],
+        ),
+        (
+            told(Outcome::ShownAnother),
+            [kind("another_call"), kind("gone")],
+            [kind("another_call"), kind("gone")],
+        ),
+        (
+            told(Outcome::HoldsASecret),
+            [kind("another_call"), kind("gone")],
+            [kind("another_call"), kind("gone")],
+        ),
+        (
+            told(Outcome::Unknown),
+            [kind("unknown"), kind("unknown")],
+            [kind("unknown"), kind("unknown")],
+        ),
+        (
+            Came::RuleOver(Over::TakenOut),
+            [kind("rule_over"), kind("gone")],
+            [kind("unknown"), NOTHING],
+        ),
+        (
+            Came::RuleOver(Over::Changed),
+            [kind("rule_over"), kind("gone")],
+            [kind("unknown"), NOTHING],
+        ),
+        (
+            Came::RuleOver(Over::ConfirmedAnew),
+            [kind("rule_over"), kind("gone")],
+            [kind("unknown"), NOTHING],
+        ),
+    ] {
+        for (restarts, ends, ticks) in [
+            (false, false, false),
+            (false, false, true),
+            (false, true, false),
+            (false, true, true),
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let of = format!("{came:?}, restarts {restarts}, ends {ends}, ticks {ticks}");
+            let mut case = answered_so(came, restarts);
+            let item = items_of(&case)[0];
+            if ends {
+                case.decides(PermissionVerdict::Allow);
+            }
+            if ticks {
+                case.tick();
+            }
+            let word = match (restarts, ends) {
+                (false, false) => &waits,
+                (false, true) => &ended,
+                (true, false) => &waits_of_before,
+                (true, true) => &ended_of_before,
+            };
+            // What did not arrive is on its way again after a tick.
+            if !(ticks && !ends && !case.holds.took().is_empty()) {
+                assert_eq!(&case.went(item).0, word, "{of}");
+            }
+            case.by_the_contract(item, !ends, &of);
+        }
+    }
+}
+
+/// What the API gives of `went` where it says nothing.
+const NOTHING: serde_json::Value = serde_json::Value::Null;
+
+/// The items about the request of the session of `case`.
+fn items_of(case: &Case) -> Vec<NeedsYouId> {
+    let inbox = case.hubbed.hub.projections();
+    super::super::one_of::<Inbox>(&inbox).items_about(request())
+}
+
+/// A case whose session asks, and whose answer came as `came` says, where `restarts` says so after a daemon
+/// that gave the session the answer went.
+fn answered_so(came: Came, restarts: bool) -> Case {
+    let mut case = case(true, None);
+    if matches!(came, Came::RuleOver(_)) {
+        case.hubbed.hub.define_standing(files(YES));
+        confirms(&mut case.hubbed, 1);
+    }
+    case.asks_on_stream();
+    let item = case.item();
+    case.clock.advance(ms(1_000));
+    let over = match came {
+        Came::RuleOver(over) => {
+            case.rule_says_yes(item);
+            Some(over)
+        }
+        _ => {
+            case.answers(item, 0);
+            None
+        }
+    };
+    let (_, mut told) = case.holds.one();
+    if let Some(over) = over {
+        // The one that is there held it back before the session had it, and the one before gave it.
+        told(if restarts {
+            Outcome::Reached
+        } else {
+            Outcome::Withheld
+        });
+        case.clock.advance(ms(1_000));
+        if over == Over::ConfirmedAnew {
+            case.confirms_again();
+        }
+        if restarts {
+            let store = case.hubbed.hub.into_store().expect("the store");
+            case = declaring(true, Some(store), files(over.declares()));
+            case.clock.advance(ms(60_000));
+        } else {
+            case.declares(over.declares());
+            case.tick();
+        }
+        assert!(case.holds.took().is_empty(), "{over:?}: it is not given");
+        return case;
+    }
+    if restarts {
+        let store = case.hubbed.hub.into_store().expect("the store");
+        case = self::case(true, Some(store));
+        // It goes on from there, as a clock does. The ids of a test are drawn anew from its first moment.
+        case.clock.advance(ms(60_000));
+        told = case.holds.one().1;
+    }
+    if let Came::Told(outcome) = came {
+        told(outcome);
+    }
+    case
+}
+
+/// On each tick a job is to ask anew whether the rule behind a yes stands. Until the writer ran it, nothing says
+/// that the yes is on its way: nobody gives it. Nor where that job was not taken, or handed nothing over.
+#[test]
+fn a_yes_of_a_rule_that_is_over_is_told_as_such_while_the_writer_is_to_look_again() {
+    for (restarts, waits, word) in [
+        (false, true, Some(Went::RuleOver)),
+        (false, false, Some(Went::Gone)),
+        (true, true, Some(Went::Unknown)),
+        (true, false, None),
+    ] {
+        let mut case = answered_so(Came::RuleOver(Over::TakenOut), restarts);
+        let yes = of_kind(&case.hubbed, "needs_you.answered").remove(0)["id"].clone();
+        let yes: EventId = serde_json::from_value(yes).expect("an id");
+        let sends = case.hubbed.hub.sends.clone().expect("the send");
+        let queue = turned::Queue::under(&mut case.hubbed);
+        for step in ["before", "as the job waits", "after", "not taken"] {
+            match step {
+                "before" => {}
+                "after" => queue.run(),
+                "not taken" => {
+                    let followers = case.hubbed.hub.projections();
+                    let all = gives(super::super::one_of::<Inbox>(&followers));
+                    assert_eq!(sends.due(all, true).len(), 1, "a job is to look again");
+                    sends.put_back(&[yes]);
+                }
+                _ => assert!(case.hubbed.hub.fall_due().is_none(), "nothing is due"),
+            }
+            let went = sends.look().went(yes, [], waits);
+            assert_eq!(went, word, "restarts {restarts}, waits {waits}: {step}");
+        }
+        assert!(case.holds.took().is_empty(), "nobody gives it");
+    }
+}
+
+/// A standing rule said yes, and the call runs on it as the daemon starts again. By then the rule stands no
+/// more, so nobody gives the yes again and nobody asks the keeper. The person is not told that it was held
+/// back. They answer the item, and the keeper then names the yes.
+#[test]
+fn a_yes_of_a_rule_that_the_session_may_have_is_not_told_as_held_back() {
+    for over in [Over::TakenOut, Over::Changed, Over::ConfirmedAnew] {
+        let mut case = answered_so(Came::RuleOver(over), true);
+        let item = items_of(&case)[0];
+        for ticks in [false, true] {
+            if ticks {
+                case.tick();
+            }
+            assert_eq!(case.went(item), (kind("unknown"), true), "{over:?}");
+        }
+        let said = case.said.taken();
+        assert!(!said.contains("the call waits on"), "{over:?}: {said}");
+        let of_it = said.matches("does not know whether").count();
+        assert_eq!(of_it, 1, "{over:?}: said once: {said}");
+
+        let yes = of_kind(&case.hubbed, "needs_you.answered").remove(0)["id"].clone();
+        let (status, body) = case.commands(3, item, &json!({ "choice": 1, "seen": yes }));
+        assert_eq!(status, 202, "{over:?}: {body}");
+        let (given, told) = case.holds.one();
+        assert!(given.says == Says::Deny, "{over:?}: the no goes in");
+        let yes: EventId = serde_json::from_value(yes).expect("an id");
+        told(Outcome::AlreadyAnswered(yes));
+        let earlier = json!({ "kind": "earlier", "event": yes });
+        assert_eq!(case.went(item), (earlier, false), "{over:?}");
+    }
+}
+
+/// The session had the yes before the daemon went. The person takes it back at the next daemon, before that
+/// one knows. Whatever is told of the yes and in whatever order, the no is not told as given to nobody.
+#[test]
+fn a_no_after_a_restart_is_never_told_as_given_to_nobody() {
+    for of_the_yes in [Outcome::Gone, Outcome::Withheld, Outcome::NotReached] {
+        for decided_first in [false, true] {
+            let of = format!("the yes {of_the_yes:?}, decided first: {decided_first}");
+            let mut before = case(true, None);
+            before.asks_on_stream();
+            let item = before.item();
+            let yes = before.answers(item, 0);
+            let (_, told) = before.holds.one();
+            told(Outcome::Reached);
+            let store = before.hubbed.hub.into_store().expect("the store");
+
+            let mut after = case(true, Some(store));
+            let (_, told_yes) = after.holds.one();
+            let (status, body) = after.commands(2, item, &json!({ "choice": 1, "seen": yes }));
+            assert_eq!(status, 202, "{of}: {body}");
+            let (_, told_no) = after.holds.one();
+            told_yes(of_the_yes);
+            if decided_first {
+                after.decides(PermissionVerdict::Allow);
+            }
+            told_no(Outcome::Gone);
+            // The list says what the page says, also before the log holds the decision.
+            let unknown = (kind("unknown"), !decided_first);
+            assert_eq!(after.went(item), unknown, "{of}");
+            if !decided_first {
+                after.decides(PermissionVerdict::Allow);
+            }
+            after.tick();
+            assert_eq!(after.went(item), (kind("unknown"), false), "{of}");
+        }
+    }
+}
+
+/// An answer that was handed over is put back by nobody, as where the writer did not keep what it wrote beside
+/// that job. Where two tries of one answer are under way all the same, what the keeper said stands: nothing
+/// that is told of the other try later takes it back.
+#[test]
+fn what_the_keeper_said_of_an_answer_stands() {
+    let first = EventId::new(Timestamp::MIN, [40; RANDOM_BYTES]);
+    let earlier = json!({ "kind": "earlier", "event": first });
+    for (says, went) in [
+        (Outcome::Reached, kind("reached")),
+        (Outcome::AlreadyAnswered(first), earlier),
+    ] {
+        for later in [
+            Outcome::Gone,
+            Outcome::Withheld,
+            Outcome::NotReached,
+            Outcome::Unknown,
+        ] {
+            let of = format!("{says:?}, then {later:?}");
+            let mut case = case(true, None);
+            case.asks_on_stream();
+            let item = case.item();
+            // A no needs no word of the store.
+            let record = case.answers(item, 1);
+            let (_, told) = case.holds.one();
+            let sends = case.hubbed.hub.sends.clone().expect("the send");
+            sends.put_back(&[record]);
+            assert_eq!(case.went(item), (kind("on_its_way"), true), "{of}");
+            case.tick();
+            assert!(case.holds.took().is_empty(), "{of}: it is given once");
+
+            {
+                let hub = &case.hubbed.hub;
+                let followers = hub.projections();
+                let now = Now {
+                    inbox: super::super::one_of::<Inbox>(&followers),
+                    standing: &hub.standing,
+                    node: hub.installation.node,
+                };
+                let again = gives(now.inbox);
+                let blobs = ReadsLater {
+                    chosen: again[0].chosen.clone(),
+                    reads: false,
+                };
+                sends.hand(again, &now, &blobs, &hub.diagnostics);
+            }
+            let (_, told_again) = case.holds.one();
+            told(says);
+            let said = case.said.taken();
+            told_again(later);
+            assert_eq!(case.went(item), (went.clone(), false), "{of}: {said}");
+            assert_eq!(case.said.taken(), "", "{of}: nothing more is said");
+            case.tick();
+            assert!(case.holds.took().is_empty(), "{of}: nor given again");
+        }
+    }
+}
+
+/// A yes that the session had before the daemon went is not told as given to nobody by the next daemon,
+/// though the call that it let run ended and the part holds it no more, whichever of the two comes first.
+#[test]
+fn an_answer_of_the_daemon_before_is_never_told_as_given_to_nobody() {
+    for (later, decided_first) in [
+        (Outcome::Gone, false),
+        (Outcome::Gone, true),
+        (Outcome::Withheld, true),
+        (Outcome::NotReached, true),
+    ] {
+        let of = format!("{later:?}, decided first: {decided_first}");
+        let mut before = case(true, None);
+        before.asks_on_stream();
+        let item = before.item();
+        before.answers(item, 0);
+        let (_, told) = before.holds.one();
+        told(Outcome::Reached);
+        assert_eq!(before.went(item), (kind("reached"), false));
+        let store = before.hubbed.hub.into_store().expect("the store");
+
+        let mut after = case(true, Some(store));
+        let (_, told) = after.holds.one();
+        assert_eq!(after.went(item), (kind("on_its_way"), true), "{of}");
+        if decided_first {
+            after.decides(PermissionVerdict::Allow);
+        }
+        told(later);
+        if !decided_first {
+            after.decides(PermissionVerdict::Allow);
+        }
+        for ticks in [false, true] {
+            if ticks {
+                after.tick();
+            }
+            let silent = (serde_json::Value::Null, false);
+            assert_eq!(after.went(item), silent, "{of}, ticks: {ticks}");
+        }
+        let said = after.said.taken();
+        assert!(!said.contains("to nobody"), "{of}: {said}");
+        assert_eq!(
+            said.contains("does not know"),
+            later == Outcome::Gone,
+            "{said}"
+        );
+    }
+}
+
+/// The person takes a yes back while it is on its way. Where the yes arrived, the no is told as one that came
+/// after it, where it may have, nobody knows, and only where it did not is the no told as given to nobody.
+#[test]
+fn an_answer_that_came_after_another_says_what_became_of_that_one() {
+    for (of_the_yes, of_the_no) in [
+        (Some(Outcome::Reached), Outcome::Withheld),
+        (Some(Outcome::Reached), Outcome::Gone),
+        (Some(Outcome::Unknown), Outcome::Withheld),
+        (Some(Outcome::Unknown), Outcome::Gone),
+        (None, Outcome::Gone),
+        (Some(Outcome::Withheld), Outcome::Gone),
+        (Some(Outcome::Withheld), Outcome::Withheld),
+    ] {
+        let of = format!("the yes {of_the_yes:?}, the no {of_the_no:?}");
+        let mut case = case(true, None);
+        case.asks_on_stream();
+        let item = case.item();
+        let yes = case.answers(item, 0);
+        let (_, told_yes) = case.holds.one();
+        case.clock.advance(ms(1_000));
+        let (status, body) = case.commands(2, item, &json!({ "choice": 1, "seen": yes }));
+        assert_eq!(status, 202, "{of}: {body}");
+        let (given, told_no) = case.holds.one();
+        assert!(given.says == Says::Deny);
+        if let Some(outcome) = of_the_yes {
+            told_yes(outcome);
+        }
+        let went = match of_the_yes {
+            Some(Outcome::Reached) => json!({ "kind": "earlier", "event": yes }),
+            Some(Outcome::Withheld) => kind("gone"),
+            _ => kind("unknown"),
+        };
+        if of_the_no == Outcome::Gone {
+            // The part knows of the end before the log does.
+            told_no(of_the_no);
+            let listed = went == kind("unknown");
+            assert_eq!(case.went(item), (went.clone(), listed), "{of}: not yet");
+            case.decides(PermissionVerdict::Allow);
+        } else {
+            case.decides(PermissionVerdict::Allow);
+            assert_eq!(case.lets(given.record), Some(false), "{of}: it ended");
+            told_no(of_the_no);
+        }
+        for ticks in [false, true] {
+            if ticks {
+                case.tick();
+            }
+            assert_eq!(
+                case.went(item),
+                (went.clone(), false),
+                "{of}, ticks: {ticks}"
+            );
+        }
+    }
+}
+
+/// What the person says last is in force, also where the clock of the machine was set back in between: the
+/// no to an item that they had allowed, and the later of two times until which they put it aside.
+#[test]
+fn what_the_person_says_last_is_in_force_also_where_the_clock_was_set_back() {
+    let mut case = case(true, None);
+    case.asks_on_stream();
+    let item = case.item();
+    case.clock.advance(ms(60_000));
+    let back = |case: &Case| {
+        let now = case.clock.now().unix_millis();
+        let now = Timestamp::from_unix_millis(now - 5_000).expect("a time");
+        case.clock.set(now);
+    };
+    for (n, minutes) in [(81, 60), (82, 30)] {
+        let until = case.clock.now().checked_add(ms(minutes * 60_000));
+        assert_eq!(case.puts_aside(item, n, until), 202);
+        let (_, page) = get(&mut case.hubbed, &format!("/v1/inbox/{item}"));
+        assert_eq!(page["item"]["aside_until"], json!(until), "the last one");
+        back(&case);
+    }
+
+    let yes = case.answers(item, 0);
+    let (_, told) = case.holds.one();
+    told(Outcome::NotReached);
+    back(&case);
+    let (status, body) = case.commands(2, item, &json!({ "choice": 1, "seen": yes }));
+    assert_eq!(status, 202, "{body}");
+    let (given, told) = case.holds.one();
+    assert!(given.says == Says::Deny, "the no goes in at once");
+    told(Outcome::NotReached);
+    let (_, page) = get(&mut case.hubbed, &format!("/v1/inbox/{item}"));
+    assert_eq!(
+        page["item"]["answer"]["choice"],
+        json!(1),
+        "they said no last"
+    );
+    case.tick();
+    let (given, _) = case.holds.one();
+    assert!(
+        given.says == Says::Deny,
+        "the yes that they took back stays out"
+    );
+}
+
+/// Whether the session was given the answer in force is asked as the writer takes the new one: where it
+/// arrived while the command waited, the person is told so and nothing is recorded.
+#[test]
+fn an_answer_that_arrives_while_another_waits_for_the_writer_stands() {
+    for arrives in [false, true] {
+        let mut case = case(true, None);
+        case.asks_on_stream();
+        let item = case.item();
+        let yes = case.answers(item, 0);
+        let (_, told) = case.holds.one();
+        let queue = turned::Queue::under(&mut case.hubbed);
+        let path = format!("/v1/inbox/{item}/answer");
+        let no = json!({ "choice": 1, "seen": yes }).to_string();
+        let waiting = posts_what(&mut case.hubbed, &path, 2, no.as_bytes());
+        let waiting = waiting.expect("the command waits for the writer");
+        if arrives {
+            told(Outcome::Reached);
+        }
+        queue.run();
+        let answer = case.hubbed.hub.answer_kept(waiting.kept_now());
+        let status = if arrives { 422 } else { 202 };
+        assert_eq!(answer.status, status, "arrives: {arrives}");
+        let answered = of_kind(&case.hubbed, "needs_you.answered").len();
+        assert_eq!(answered, if arrives { 1 } else { 2 });
+    }
+}
+
+/// Two clients change one answer at one moment, and both name the one in force. The second is told that another
+/// answer is in force by then, before the hub looked at the first: the item waits on, and nothing says that it
+/// does not.
+#[test]
+fn of_two_answers_that_name_the_same_one_the_second_is_a_conflict() {
+    let mut case = case(true, None);
+    case.asks_on_stream();
+    let item = case.item();
+    let yes = case.answers(item, 0);
+    let (_, told) = case.holds.one();
+    told(Outcome::NotReached);
+    let queue = turned::Queue::under(&mut case.hubbed);
+    let path = format!("/v1/inbox/{item}/answer");
+    let no = json!({ "choice": 1, "seen": yes }).to_string();
+    let both = [2, 3].map(|n| {
+        let waiting = posts_what(&mut case.hubbed, &path, n, no.as_bytes());
+        waiting.expect("the command waits for the writer")
+    });
+    queue.run();
+    let status = both.map(|waiting| case.hubbed.hub.answer_kept(waiting.kept_now()).status);
+    assert_eq!(status, [202, 409]);
+    assert_eq!(of_kind(&case.hubbed, "needs_you.answered").len(), 2);
+}
+
+/// The person takes a yes back while the job that is to hand it over waits for the writer. The job asks the log
+/// as it runs, and hands nothing over. The no goes in by itself.
+#[test]
+fn a_yes_that_the_person_took_back_is_not_handed_over_by_a_job_that_waited() {
+    let mut case = case(true, None);
+    case.asks_on_stream();
+    let item = case.item();
+    let queue = turned::Queue::under(&mut case.hubbed);
+    let path = format!("/v1/inbox/{item}/answer");
+    let yes = posts(&mut case.hubbed, &path, 1).expect("the yes waits for the writer");
+    queue.run();
+    let kept = yes.kept_now();
+    let recorded = of_kind(&case.hubbed, "needs_you.answered").remove(0)["id"].clone();
+    // The writer takes the no before the job of the yes, which the hub asks for only now.
+    let no = json!({ "choice": 1, "seen": recorded }).to_string();
+    let no = posts_what(&mut case.hubbed, &path, 2, no.as_bytes());
+    let no = no.expect("the no waits for the writer");
+    assert_eq!(case.hubbed.hub.answer_kept(kept).status, 202, "the yes");
+    queue.run();
+    assert!(case.holds.took().is_empty(), "the yes goes to nobody");
+    let kept = no.kept_now();
+    assert_eq!(case.hubbed.hub.answer_kept(kept).status, 202, "the no");
+    queue.run();
+    let (given, _) = case.holds.one();
+    assert!(given.says == Says::Deny, "the no alone goes in");
+}
+
+/// An answer that arrived is kept for as long as its request waits, however many others come after it, so
+/// that it is not given again.
+#[test]
+fn an_answer_that_arrived_is_not_forgotten_while_its_request_waits() {
+    let mut case = case(true, None);
+    case.asks_on_stream();
+    let item = case.item();
+    let record = case.answers(item, 0);
+    let (_, told) = case.holds.one();
+    told(Outcome::Reached);
+    let hub = &case.hubbed.hub;
+    let arrived = gives(super::super::one_of::<Inbox>(&hub.projections()));
+    assert_eq!(arrived.len(), 1, "its request waits");
+    let sends = hub.sends.clone().expect("the send");
+    let kept = i64::try_from(KEPT).expect("a number");
+    for n in 0..kept + 3 {
+        let later = case.clock.now().checked_add(ms(1_000 + n.unsigned_abs()));
+        let other = no_of(EventId::new(later.expect("a time"), [31; RANDOM_BYTES]));
+        let mut all = arrived.clone();
+        all.push(other.clone());
+        assert_eq!(sends.due(all, true), std::slice::from_ref(&other));
+        sends.put_back(&[other.record]);
+    }
+    case.tick();
+    assert!(case.holds.took().is_empty(), "it is given once");
+    assert_eq!(sends.look().went(record, [], true), Some(Went::Reached));
+}
+
+/// The answer that a standing rule gives on the tick is one that this daemon recorded, so it may be told as
+/// given to nobody. One that the daemon does not know as its own is not.
+#[test]
+fn what_a_rule_answers_is_recorded_by_this_daemon() {
+    let (mut hubbed, clock) = hubbed(true, None);
+    hubbed.hub.answers_into(Arc::new(Holds::default()));
+    hubbed.hub.put_in_force(Arc::new(after_minutes(30)));
+    post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
+    post(&mut hubbed, 1, 2, "UserPromptSubmit", r#","prompt":"Go.""#);
+    let turn = of_kind(&hubbed, "turn.started").pop().expect("a turn");
+    let (text, _) = recommending(&hubbed, &clock, None, None);
+    let mut asked: serde_json::Value = serde_json::from_str(&text).expect("an event reads");
+    for id in ["run", "agent", "session", "turn"] {
+        asked[id] = turn[id].clone();
+    }
+    let launched = launch_of(&turn, clock.now());
+    let grown = hubbed.hub.grow(vec![launched, asked.to_string()]);
+    grown.expect("the log grows");
+    clock.advance(ms(31 * 60_000));
+    ticks(&mut hubbed);
+    let answered = of_kind(&hubbed, "needs_you.answered");
+    assert_eq!(answered.len(), 1, "the rule answered: {answered:?}");
+    let by_the_rule = serde_json::from_value(answered[0]["id"].clone()).expect("an id");
+    let other = EventId::new(Timestamp::MIN, [31; RANDOM_BYTES]);
+    let sends = hubbed.hub.sends.clone().expect("the send");
+    for (record, went) in [(by_the_rule, Some(Went::Gone)), (other, None)] {
+        assert_eq!(sends.due(vec![no_of(record)], false).len(), 1);
+        sends.put_back(&[record]);
+        assert_eq!(sends.look().went(record, [], false), went);
+    }
+}
+
+/// The page of one item says of it what the list says, also of one that was put aside before it was answered or
+/// after.
+#[test]
+fn the_page_of_an_item_under_way_says_what_the_list_says() {
+    for (before, after) in [(false, false), (true, false), (false, true)] {
+        let aside = before || after;
+        let mut case = case(true, None);
+        case.asks_on_stream();
+        let item = case.item();
+        let until = case.clock.now().checked_add(ms(3_600_000));
+        if before {
+            assert_eq!(case.puts_aside(item, 81, until), 202);
+        }
+        case.clock.advance(ms(1_000));
+        case.answers(item, 0);
+        let (_, told) = case.holds.one();
+        told(Outcome::NotReached);
+        if after {
+            assert_eq!(case.puts_aside(item, 81, until), 202);
+        }
+        let (_, page) = get(&mut case.hubbed, &format!("/v1/inbox/{item}"));
+        let (_, list) = get(&mut case.hubbed, "/v1/inbox");
+        assert_eq!(list["items"][0], page["item"], "aside: {aside}");
+        assert_eq!(page["item"]["blocked"], json!(1), "aside: {aside}");
+        assert_eq!(page["item"]["aside_until"].is_null(), !aside);
+        case.decides(PermissionVerdict::Allow);
+        let (_, page) = get(&mut case.hubbed, &format!("/v1/inbox/{item}"));
+        assert_eq!(page["item"]["blocked"], json!(0), "it ended");
+        assert!(page["item"]["aside_until"].is_null(), "it ended");
+    }
+}
+
+/// An answer that may have arrived stays unknown to the API while it is given again, whatever is told of a
+/// later time, until something says that the session has it.
+#[test]
+fn the_api_says_unknown_of_an_answer_until_something_tells_whether_it_arrived() {
+    let unknown = || (json!({ "kind": "unknown" }), true);
+    let mut case = case(true, None);
+    case.asks_on_stream();
+    let item = case.item();
+    let first = case.answers(item, 0);
+    let (_, told) = case.holds.one();
+    told(Outcome::Unknown);
+    for later in [Outcome::NotReached, Outcome::Withheld] {
+        case.tick();
+        let (_, told) = case.holds.one();
+        assert_eq!(case.went(item), unknown(), "it is on its way again");
+        told(later);
+        assert_eq!(case.went(item), unknown(), "{later:?}");
+    }
+    case.tick();
+    let (_, told) = case.holds.one();
+    told(Outcome::AlreadyAnswered(first));
+    assert_eq!(case.went(item), (json!({ "kind": "reached" }), false));
 }
 
 /// An answer of which nothing tells whether it arrived goes in again on the tick, and the second time says
@@ -897,7 +1775,8 @@ fn after_a_restart_a_yes_of_a_rule_goes_in_where_the_rule_stands_still() {
 /// A yes carries the words of the question that the person read, also where the report of the request
 /// holds others. An item that did not show its call offers no yes. Should one stand in the log all the
 /// same, as from another build, nothing goes into the session, and neither where the option that was
-/// chosen is not Hive's own word for a yes, which the log gives to nobody (`give.rs`).
+/// chosen is not Hive's own word for a yes, which the log gives to nobody (`give.rs`). Where a daemon before
+/// recorded such a yes nobody here knows whether that one read a call there and gave it.
 #[test]
 fn a_yes_carries_what_its_item_showed_and_goes_nowhere_where_that_was_no_call() {
     let shows = |tool: &str, call: &str| {
@@ -911,7 +1790,7 @@ fn a_yes_carries_what_its_item_showed_and_goes_nowhere_where_that_was_no_call() 
             "A session asks for the permission to use the tool Bash.\nThe rule guard leaves the call to you, for this reason: {reason}\nThis is the call:\n{call}"
         )
     };
-    for (question, first, goes) in [
+    let cases = [
         (shows("Bash", CALL), "allow", Some(CALL)),
         (shows("Bash", other), "allow", Some(other)),
         (held(CALL), "allow", Some(CALL)),
@@ -923,11 +1802,15 @@ fn a_yes_carries_what_its_item_showed_and_goes_nowhere_where_that_was_no_call() 
             "allow",
             None,
         ),
-    ] {
+    ];
+    for ((question, first, goes), is_ours) in
+        (cases.iter()).flat_map(|of| [true, false].map(|is_ours| (of, is_ours)))
+    {
+        let goes = *goes;
         let mut case = case(true, None);
         case.asks_on_stream();
-        let is_a_yes = first == "allow";
-        let (question, first, last) = (case.body(&question), case.body(first), case.body("deny"));
+        let is_a_yes = *first == "allow";
+        let (question, first, last) = (case.body(question), case.body(first), case.body("deny"));
         let option = |text: BodyRef| NeedsYouOption {
             then: text.clone(),
             text,
@@ -953,6 +1836,11 @@ fn a_yes_carries_what_its_item_showed_and_goes_nowhere_where_that_was_no_call() 
                 Data::NeedsYouAnswered(answered),
             ),
         ];
+        if is_ours {
+            let answered: serde_json::Value = serde_json::from_str(&texts[1]).expect("an event");
+            let record = serde_json::from_value(answered["id"].clone()).expect("an id");
+            (case.hubbed.hub.sends.as_ref().expect("the send")).recorded(record);
+        }
         case.hubbed.hub.grow(texts).expect("the log grows");
         let took = case.holds.took();
         let says: Vec<Says> = took.into_iter().map(|(given, _)| given.says).collect();
@@ -962,8 +1850,23 @@ fn a_yes_carries_what_its_item_showed_and_goes_nowhere_where_that_was_no_call() 
         let unsaid = said.contains("did not show the call");
         assert_eq!(unsaid, is_a_yes && goes.is_none(), "{said}");
         assert!(!said.contains("rm -r"), "{said}");
+        let of_before = said.contains("does not know whether the one before it gave");
+        assert_eq!(of_before, unsaid && !is_ours, "{said}");
+        let (waits, ended) = if is_ours {
+            (kind("another_call"), kind("gone"))
+        } else {
+            (kind("unknown"), NOTHING)
+        };
+        if unsaid {
+            assert_eq!(case.went(item), (waits.clone(), true));
+        }
         case.tick();
         assert!(case.holds.took().is_empty(), "nor on the tick");
+        if unsaid {
+            assert_eq!(case.went(item), (waits, true), "after the tick");
+            case.decides(PermissionVerdict::Allow);
+            assert_eq!(case.went(item), (ended, false), "once its request ended");
+        }
     }
 }
 
@@ -1042,6 +1945,8 @@ fn a_yes_whose_question_did_not_read_once_goes_in_on_the_next_tick() {
     assert!(case.holds.took().is_empty(), "nobody knows what it showed");
     let said = said.taken();
     assert!(said.contains("the store did not read"), "{said}");
+    let went = sends.look().went(record, [], true);
+    assert_eq!(went, Some(Went::NotReached));
     assert!(
         sends.due(all.clone(), false).is_empty(),
         "not before the tick"
@@ -1053,29 +1958,93 @@ fn a_yes_whose_question_did_not_read_once_goes_in_on_the_next_tick() {
     assert!(given.says == allows(CALL), "with the words that it showed");
 }
 
-/// An answer whose job the writer did not take goes in on the next tick, and one that is no longer to be
-/// given is forgotten.
-#[test]
-fn an_answer_that_was_not_handed_over_waits_for_the_tick() {
+/// A no to the request of the session, whose event `record` is.
+fn no_of(record: EventId) -> Give {
     let body =
         || BodyRef::try_from(format!("{WITHHELD}:{}", "cd".repeat(20))).expect("a reference");
-    let give = Give {
+    Give {
         item: NeedsYouId::new(Timestamp::MIN, [30; RANDOM_BYTES]),
-        record: EventId::new(Timestamp::MIN, [31; RANDOM_BYTES]),
+        record,
         session: session(),
         call: external(ID),
         tool: external("Bash"),
         verdict: PermissionVerdict::Deny,
         question: body(),
         chosen: body(),
-    };
+    }
+}
+
+/// An answer whose job the writer did not take goes in on the next tick, and one that is no longer to be
+/// given is forgotten.
+#[test]
+fn an_answer_that_was_not_handed_over_waits_for_the_tick() {
+    let give = no_of(EventId::new(Timestamp::MIN, [31; RANDOM_BYTES]));
     let sends = Sends::new(Arc::new(Holds::default()));
+    sends.recorded(give.record);
+    let recorded = [true, false].map(|waits| sends.look().went(give.record, [], waits));
+    assert_eq!(recorded, [Some(Went::OnItsWay), None]);
     let all = || vec![give.clone()];
     assert_eq!(sends.due(all(), false), all());
     assert!(sends.due(all(), true).is_empty(), "it is on its way");
     sends.put_back(&[give.record]);
     assert!(sends.due(all(), false).is_empty(), "not before the tick");
     assert_eq!(sends.due(all(), true), all());
+    sends.put_back(&[give.record]);
     assert!(sends.due(Vec::new(), true).is_empty());
-    assert_eq!(sends.due(all(), false), all(), "it was forgotten");
+    assert_eq!(
+        sends.look().went(give.record, [], false),
+        Some(Went::Gone),
+        "it came too late"
+    );
+    assert_eq!(
+        sends.due(all(), false),
+        all(),
+        "its request waits after all"
+    );
+}
+
+/// Of the answers of which nothing more is given the daemon keeps the last ones alone, and of those that are
+/// to be given every one.
+#[test]
+fn what_became_of_an_old_answer_is_forgotten() {
+    let give = |n: i64| {
+        let at = Timestamp::from_unix_millis(n).expect("a time");
+        no_of(EventId::new(at, [31; RANDOM_BYTES]))
+    };
+    let sends = Sends::new(Arc::new(Holds::default()));
+    let kept = i64::try_from(KEPT).expect("a number");
+    // The first is to be given all the time, and each other one came too late.
+    for n in 0..kept + 3 {
+        sends.recorded(give(n).record);
+        assert_eq!(sends.due(vec![give(0), give(n)], false).len(), 1);
+        if n > 0 {
+            sends.put_back(&[give(n).record]);
+        }
+    }
+    assert!(sends.due(vec![give(0)], false).is_empty());
+    let went = |n: i64| sends.look().went(give(n).record, [], n == 0);
+    assert_eq!(went(0), Some(Went::OnItsWay));
+    assert_eq!((went(1), went(2), went(3)), (None, None, None));
+    assert_eq!(went(4), Some(Went::Gone));
+    assert_eq!(went(kept + 2), Some(Went::Gone));
+    // Nobody knows any more what became of the second one, so a later answer to its item was not given to
+    // nobody for all that is known.
+    let last = give(kept + 2).record;
+    let after = |other: i64| sends.look().went(last, [give(other).record, last], false);
+    assert_eq!(
+        (after(4), after(1)),
+        (Some(Went::Gone), Some(Went::Unknown))
+    );
+
+    // With the setting off nothing asks what is to be given, and what is recorded then is bounded too.
+    let sends = Sends::new(Arc::new(Holds::default()));
+    for n in 0..kept + 3 {
+        sends.recorded(give(n).record);
+    }
+    for (n, is_ours) in [(2, false), (3, true)] {
+        assert_eq!(sends.due(vec![give(n)], false).len(), 1);
+        sends.put_back(&[give(n).record]);
+        let went = sends.look().went(give(n).record, [], false);
+        assert_eq!(went, is_ours.then_some(Went::Gone), "{n}");
+    }
 }

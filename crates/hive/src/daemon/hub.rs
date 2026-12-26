@@ -1662,6 +1662,8 @@ struct Switched {
     standing: items::Standing,
     clock: Arc<dyn Clock>,
     withdrawn: Arc<Mutex<bool>>,
+    /// The send of the answers, which is told of each answer that a rule gives.
+    sends: Option<Sends>,
 }
 
 /// Raises an item of the inbox for each budget that the job of a hook wrote as reached, where the
@@ -1752,6 +1754,7 @@ fn inboxed<S: Store>(
         standing,
         clock,
         withdrawn,
+        sends,
     }) = switched
     else {
         return Ok(Vec::new());
@@ -1838,6 +1841,9 @@ fn inboxed<S: Store>(
     }
     let taken = items::rule_takes(&viewed.inbox, (standing, &viewed.tree), now, &words)
         .map_err(unwritten)?;
+    if let Some(sends) = sends {
+        (taken.iter()).for_each(|event| sends.recorded(event.id));
+    }
     if !taken.is_empty() {
         appended.extend(
             ingest
@@ -2418,6 +2424,7 @@ where
             standing: self.standing.clone(),
             clock: Arc::clone(&self.clock),
             withdrawn: Arc::clone(&self.withdrawn),
+            sends: self.sends.clone(),
         })
     }
 
@@ -3960,6 +3967,7 @@ where
                         confirming: self.confirming.now(),
                         sanitizer: &self.sanitizer,
                         entropy: &self.entropy,
+                        sends: self.sends.as_ref(),
                     },
                 },
             );
@@ -7143,8 +7151,6 @@ where
         let diagnostics = self.diagnostics.clone();
         let (viewed, withdrawn) = (Arc::clone(&self.viewed), Arc::clone(&self.withdrawn));
         let (standing, node) = (self.standing.clone(), self.installation.node);
-        let given = Arc::new(AtomicBool::new(false));
-        let gave = Arc::clone(&given);
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = lock(&viewed);
             viewed.catch_up(writer, view)?;
@@ -7156,16 +7162,12 @@ where
             // Held to the end, so that a turn off waits for what is handed now and nothing is after it.
             let withdrawn = lock(&withdrawn);
             if !*withdrawn {
-                gave.store(true, Ordering::Release);
                 sends.hand(due, &now, writer, &diagnostics);
             }
             Ok(Took::Written)
         };
-        let settle = move |kept: bool| {
-            if !kept || !given.load(Ordering::Acquire) {
-                back.put_back(&records);
-            }
-        };
+        // Whatever the job came to, also where the writer did not keep what it wrote beside it.
+        let settle = move |_kept: bool| back.put_back(&records);
         let _ = self.hand_off_counted(job, settle, Durability::Written, false);
     }
 
