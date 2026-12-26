@@ -95,6 +95,34 @@ impl Said {
             pause(Duration::from_millis(20));
         }
     }
+
+    /// Waits within [`WAIT`] until the daemon said of `files` definition files that they changed, and gives
+    /// the lines. The daemon scans by itself too, so what a test writes one file after the other may be taken
+    /// by one scan or by two, and each file is counted once.
+    fn changed(&self, files: usize) -> String {
+        let bound = Deadline::after(WAIT);
+        loop {
+            let text = self.text();
+            let lines: Vec<&str> = text
+                .lines()
+                .filter(|line| line.contains("the definition files changed"))
+                .collect();
+            let counted: usize = lines.iter().map(|line| counted_in(line)).sum();
+            if counted >= files || bound.passed() {
+                assert_eq!(counted, files, "within {WAIT:?} the daemon said: {text}");
+                return lines.join("\n");
+            }
+            pause(Duration::from_millis(20));
+        }
+    }
+}
+
+/// The number of files in `line`, by which the daemon says that definition files changed.
+fn counted_in(line: &str) -> usize {
+    line.split_once("changed (")
+        .and_then(|(_, rest)| rest.split_once(" of them)"))
+        .and_then(|(files, _)| files.parse().ok())
+        .unwrap_or_else(|| panic!("a number of files: {line}"))
 }
 
 /// A daemon of a test, serving on a thread, with its clock and what it says.
@@ -292,7 +320,10 @@ fn write(folder: &Path, path: &str, text: &str) {
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent).expect("the folders of a file of a test");
     }
-    std::fs::write(&file, text).expect("a file of a test");
+    // Moved into its place whole, so that a scan beside the test finds no half of it.
+    let whole = folder.join("a-file-of-the-test");
+    std::fs::write(&whole, text).expect("a file of a test");
+    std::fs::rename(&whole, &file).expect("the file comes into its place");
 }
 
 /// A project file kept in the home under `name`, with the id of its number `n`.
@@ -320,8 +351,7 @@ fn the_projects_of_the_home_are_in_the_views_and_a_scan_adds_a_new_one() {
     );
     keep_project(serving.home.folder(), "lab", 2);
     serving.past_the_next_scan();
-    let said = serving.said.line_with("the definition files changed");
-    assert!(said.contains("(1 of them)"), "{said}");
+    let said = serving.said.changed(1);
     assert!(
         !said.contains("lab") && !said.contains("019af463"),
         "what the daemon says names nothing that a file holds: {said}"
@@ -468,8 +498,7 @@ fn a_scan_that_changes_the_prices_and_the_declarations_prices_the_sessions_and_f
         ),
     );
     serving.past_the_next_scan();
-    let said = serving.said.line_with("the definition files changed");
-    assert!(said.contains("(2 of them)"), "{said}");
+    serving.said.changed(2);
     let golden: Vec<(String, Value)> = log
         .views
         .checkpoints
@@ -625,8 +654,7 @@ fn a_run_keeps_the_files_that_stood_at_its_start_and_a_new_run_takes_the_new_one
     write(serving.home.folder(), "roles/reviewer.md", ROLE_AFTER);
     let lab_after = version_in(serving.home.folder(), "projects/lab/project.toml");
     serving.past_the_next_scan();
-    let said = serving.said.line_with("the definition files changed");
-    assert!(said.contains("(3 of them)"), "{said}");
+    serving.said.changed(3);
     let bound = Deadline::after(WAIT);
     while serving.declared(&work) != Some(lab) && !bound.passed() {
         pause(Duration::from_millis(20));

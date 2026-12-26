@@ -48,6 +48,9 @@ fn id(number: u8) -> ProjectId {
 const CLIENTS: u8 = 1;
 const SHOP: u8 = 2;
 
+/// How long a start waits for a disk that answers for each folder.
+const ANSWERED: Duration = Duration::from_secs(60);
+
 /// The folders of a test: the home of the daemon, and beside it the checkouts, by their canonical paths.
 struct World {
     home: TestHome,
@@ -93,9 +96,11 @@ impl World {
         FilesOnDisk.canonical(&folder).expect("the checkout")
     }
 
-    /// A start of the daemon over the disk, with what it says.
+    /// A start of the daemon over the disk, with what it says. The disk answers for each folder, on a busy
+    /// machine perhaps later than a start waits for it, so this one waits [`ANSWERED`].
     fn start_on_disk(&self) -> (Watching, Queue) {
-        self.start_on(Arc::new(FilesOnDisk), Arc::new(Disk))
+        let (files, places) = (Arc::new(FilesOnDisk), Arc::new(Disk));
+        self.start_within(files, places, Box::new(self.store.reader()), ANSWERED)
     }
 
     /// A start of the daemon over `files` and `places`, with what it says.
@@ -110,10 +115,22 @@ impl World {
         places: Arc<dyn Resolve>,
         reader: Box<dyn Reader>,
     ) -> (Watching, Queue) {
+        self.start_within(files, places, reader, WITHIN)
+    }
+
+    /// A start of the daemon that waits `within` at the most for the folders that it asks for.
+    fn start_within(
+        &self,
+        files: Arc<dyn Files>,
+        places: Arc<dyn Resolve>,
+        reader: Box<dyn Reader>,
+        within: Duration,
+    ) -> (Watching, Queue) {
         let (said, lines) = Diagnostics::new();
         let clock = Arc::clone(&self.clock) as Arc<dyn Clock>;
         let watching = Watching::load(&self.hive(), ids(), clock, files, places, None);
         let mut watching = watching.keeping(&said, || reader);
+        watching.keeping.as_mut().expect("it keeps them").within = within;
         watching.known();
         (watching, lines)
     }

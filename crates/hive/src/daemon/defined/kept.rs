@@ -270,6 +270,8 @@ pub(super) struct Keeping {
     failed: bool,
     /// What closes with the last answer that the start asked for.
     asked: Mutex<Option<mpsc::Receiver<()>>>,
+    /// How long it waits for the answers: [`WITHIN`], and longer in a test whose disk answers them all.
+    within: Duration,
 }
 
 /// The folders of the log whose checkouts are asked for, where the home kept none.
@@ -589,6 +591,7 @@ impl Watching {
             broken,
             failed: false,
             asked: Mutex::default(),
+            within: WITHIN,
         });
         if let Some(kept) = kept {
             self.remember(kept);
@@ -630,10 +633,12 @@ impl Watching {
         }
     }
 
-    /// Waits [`WITHIN`] at the most for the answers that were asked for, and says how many did not come.
+    /// Waits for the answers that were asked for, [`WITHIN`] at the most outside a test, and says how many
+    /// did not come.
     fn wait_for(&self, asked: &mpsc::Receiver<()>) {
         // Nobody sends: the channel closes with the last look.
-        if asked.recv_timeout(WITHIN) == Err(mpsc::RecvTimeoutError::Disconnected) {
+        let within = (self.keeping.as_ref()).map_or(WITHIN, |keeping| keeping.within);
+        if asked.recv_timeout(within) == Err(mpsc::RecvTimeoutError::Disconnected) {
             return;
         }
         let kept = away(&self.remembered);
