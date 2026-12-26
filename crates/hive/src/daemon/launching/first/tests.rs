@@ -21,6 +21,7 @@ use hive_testkit::runner::home::Home as TestHome;
 use super::*;
 use crate::daemon::defined::{ProjectFolder, Watching};
 use crate::daemon::ids::write_ids;
+use crate::daemon::placing::world::link_to_folder;
 use crate::daemon::served::Writing;
 use crate::daemon::through::Appends;
 use crate::enforce::launch::{Left, NoLaunch};
@@ -260,22 +261,34 @@ fn a_launch_gets_the_folder_that_its_project_declares_and_no_other() {
     assert!(moved.contains("leads to another folder now"), "{moved}");
 }
 
-/// Makes `link` a link to the folder `target`: a junction on Windows, which needs no right of its own.
-fn link_to_folder(target: &Path, link: &Path) {
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, link).expect("the link is made");
-    #[cfg(windows)]
-    {
-        // `mklink` reads a `/` as the start of a switch, so each path is written with the separator
-        // of the system alone.
-        let made = std::process::Command::new("cmd")
-            .args(["/D", "/C", "mklink", "/J"])
-            .arg(link.components().collect::<PathBuf>())
-            .arg(target.components().collect::<PathBuf>())
-            .output()
-            .expect("mklink runs");
-        assert!(made.status.success(), "a junction is made: {made:?}");
-    }
+/// Two projects name one folder, one of them through a link. Its sessions are filed under the project of the first
+/// file that names it, so a launch into it is one of that project. One that names the other project is refused in
+/// words that name both.
+#[test]
+fn a_folder_that_two_projects_name_is_launched_in_for_the_one_that_files_it() {
+    let here = Placed::new("first-two-names");
+    let link = here.home.folder().join("link-to-farm");
+    link_to_folder(&here.folder("farm"), &link);
+    here.write(
+        "hive/projects/shop/project.toml",
+        &format!(
+            "id = \"{SHOP}\"\n\n[[workspace]]\npath = '{}'\n",
+            link.display()
+        ),
+    );
+    let first = here.first();
+    let of = places(&first);
+    let farm = &of["farm"];
+    assert_eq!((of.len(), farm.project), (1, project(FARM)), "the premise");
+    let asked = |project| {
+        let placed = placed(node(0x11), farm.workspace, None);
+        Workspaces::workspace(&first, project, &placed)
+    };
+    let given = asked(project(FARM)).expect("the folder");
+    assert_eq!(given, PathBuf::from(farm.folder.as_str()));
+    let words = words(asked(project(SHOP)));
+    let says = "belongs to the project farm, and the launch names the project shop";
+    assert!(words.contains(says), "{words}");
 }
 
 /// With no account a session runs on the default profile of the user, once setup has set it up for this

@@ -148,6 +148,7 @@ use hive_router::rules::ways::{Ways, Why};
 use hive_router::shadow::decide::{Facts, request};
 use hive_router::shadow::writer::OfRoutes;
 use hive_router::tiers::{UNPRICED, cost_of};
+use hive_store::contract::Reader;
 use hive_store::ingest::Home;
 use hive_store::ingest::attribute::Declarations;
 use hive_store::ingest::places::{Disk as OnDisk, Resolution, Resolve};
@@ -525,6 +526,23 @@ fn folders_of(
         });
     }
     folders
+}
+
+/// The key of the folder that `snapshot` declares for `project` on the node `here` in the spelling whose id is
+/// `named`, as it resolves (`Grounds::spelled`).
+fn spelled_in(
+    snapshot: &Snapshot,
+    (project, here): (ProjectId, NodeId),
+    named: WorkspaceId,
+    places: &dyn Resolve,
+) -> Option<String> {
+    let mut declared = project::declarations(snapshot).into_iter();
+    let declaration = declared.find(|one| {
+        one.project == project && one.node.is_none() && one.folder.workspace(here) == named
+    })?;
+    let found = resolution(snapshot, &roots_of(snapshot), &declaration, places);
+    let folder = found.resolved.unwrap_or(declaration.folder);
+    Some(Spelling::of(places.system(), &folder).key().to_owned())
 }
 
 /// The folders of the roots whose project files name the folder of `declaration` for its project.
@@ -1367,6 +1385,25 @@ impl Grounds for OfPlaces {
         folders_of(&snapshot, (project, here), self.places.as_ref())
     }
 
+    fn spelled(
+        &self,
+        (project, here): (ProjectId, NodeId),
+        named: WorkspaceId,
+        log: Option<&dyn Reader>,
+    ) -> Option<String> {
+        let places = self.places.as_ref();
+        let by_a_file = {
+            let registry = self.registry.lock();
+            let snapshot = registry.unwrap_or_else(PoisonError::into_inner).current();
+            spelled_in(&snapshot, (project, here), named, places)
+        };
+        by_a_file.or_else(|| {
+            let files = (self.files.as_ref(), self.home.as_path());
+            let folder = kept::led(log?, (named, here), files, places)?;
+            Some(Spelling::of(places.system(), &folder).key().to_owned())
+        })
+    }
+
     fn met(&self, place: &Place) {
         self.known.hears(place);
     }
@@ -1430,6 +1467,7 @@ mod tests {
 
     use super::*;
     use crate::daemon::hub::testing::Noted;
+    use crate::daemon::placing::world::{link_to_folder, unlink};
 
     /// The first time of the tests.
     fn start() -> Timestamp {
@@ -2063,6 +2101,77 @@ mod tests {
         }
     }
 
+    /// The id of a folder is made of its spelling, and a person who names a folder writes it as the project file
+    /// does. So the folder is found by the id of that spelling, where the disk has it now: through a link, and on
+    /// Windows with `/` for `\` and in another case.
+    #[test]
+    fn a_folder_of_a_project_is_found_by_the_id_of_the_spelling_of_its_file() {
+        let home = TestHome::new("spelled").expect("a home of the test");
+        let [work, other, away] = ["work", "other", "away"].map(|name| {
+            let folder = home.folder().join(name);
+            std::fs::create_dir_all(&folder).expect("a folder of the work");
+            folder
+        });
+        let link = home.folder().join("link");
+        link_to_folder(&work, &link);
+        let mut spellings = vec![link.display().to_string()];
+        if cfg!(windows) {
+            let work = work.display().to_string();
+            spellings.extend([work.replace('\\', "/"), work.to_uppercase()]);
+        }
+        let here = ids().node;
+        let shop = project_id(1).parse().expect("an id");
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let key = |folder: &std::path::Path| spelled(folder).key().to_owned();
+        for spelling in spellings {
+            let text = format!(
+                "id = \"{}\"\n\n[[workspace]]\npath = '{spelling}'\n[[workspace]]\npath = {}\n",
+                project_id(1),
+                toml_text(&other)
+            );
+            write(home.folder(), "projects/shop/project.toml", &text);
+            let grounds = watching(home.folder(), &clock).grounds(None);
+            let named = WorkspaceId::derived(here, &spelling);
+            let folders = grounds.folders(shop, here);
+            let given: Vec<_> = folders.iter().map(|one| one.key.clone()).collect();
+            assert_eq!(given, [key(&work), key(&other)], "{spelling}");
+            assert_ne!(folders[0].workspace, named, "the premise of {spelling}");
+            assert_eq!(
+                grounds.spelled((shop, here), named, None),
+                Some(key(&work)),
+                "{spelling}"
+            );
+            let farm = project_id(2).parse().expect("an id");
+            assert_eq!(
+                grounds.spelled((farm, here), named, None),
+                None,
+                "of another project"
+            );
+            let neither = WorkspaceId::derived(here, &format!("{spelling}/."));
+            assert_eq!(
+                grounds.spelled((shop, here), neither, None),
+                None,
+                "{spelling}"
+            );
+        }
+        // The file names the link, so it declares the folder to which that leads by now, and none once it is gone.
+        let text = format!(
+            "id = \"{}\"\n\n[[workspace]]\npath = {}\n",
+            project_id(1),
+            toml_text(&link)
+        );
+        write(home.folder(), "projects/shop/project.toml", &text);
+        let grounds = watching(home.folder(), &clock).grounds(None);
+        let named = WorkspaceId::derived(here, &link.display().to_string());
+        unlink(&link);
+        link_to_folder(&away, &link);
+        assert_eq!(grounds.spelled((shop, here), named, None), Some(key(&away)));
+        assert_eq!(grounds.folders(shop, here)[0].key, key(&away));
+        unlink(&link);
+        assert_eq!(grounds.spelled((shop, here), named, None), Some(key(&link)));
+        assert!(!grounds.folders(shop, here)[0].resolved, "it is gone");
+    }
+
     /// No session starts in a folder of another node. One that is gone is given as one that does not resolve.
     #[test]
     fn a_folder_that_does_not_stand_on_this_node_is_none_to_launch_in() {
@@ -2085,6 +2194,13 @@ mod tests {
         let given: Vec<_> = folders.map(|one| (one.key, one.resolved)).collect();
         let of = |folder: &std::path::Path| spelled(folder).key().to_owned();
         assert_eq!(given, [(of(&gone), false), (of(&work), true)]);
+        // Nor is a folder of this node found by what the file says of the other one.
+        let leads = |folder: &std::path::Path| {
+            let named = WorkspaceId::derived(ids().node, &folder.display().to_string());
+            grounds.spelled((shop, ids().node), named, None)
+        };
+        assert_eq!(leads(&work), Some(of(&work)));
+        assert_eq!(leads(home.folder()), None);
     }
 
     /// The first session of a daemon starts in a project below another one of its repository. Nothing above

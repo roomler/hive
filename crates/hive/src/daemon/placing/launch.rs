@@ -8,6 +8,14 @@
 //! - **The folder** of the session is one that a project file declares on this node ([`folder`]). It is
 //!   resolved, and its files are read, before the job, as those of a worker are (`super::laid`). One that
 //!   does not resolve is none to launch in, and no other is taken in its place.
+//! - **A folder is named by an id** that is made of a spelling of it, byte for byte, and one folder has many: with
+//!   a link in it, a short name of Windows, another case, or `/` for `\`. So the id is taken where it is that of the
+//!   folder as the system spells it, as a project file spells it, or as a session reported it that was there
+//!   ([`among`]). What counts is where that spelling leads now: to a folder that a file declares, or the launch is
+//!   refused. An id does not say which kind of spelling it is of. Where the file writes a folder as the system does,
+//!   and a link takes its name after somebody was shown the folder, the launch follows that link to another folder of
+//!   the project. So `hive steer launch` looks again right before it sends, and what happens between that look and
+//!   this reading nobody sees.
 //! - **The work** is of the run that the launch opens, or of the one that it joins and each above it, and
 //!   of each project that holds it (`super::line`). A run that the launch opens has spent nothing, and the
 //!   cap for each run of its project's files holds it from the start. So does the cap that the launch itself
@@ -137,6 +145,22 @@ pub struct ToPlace {
 /// Where the person finds the folders of a project, which a refusal does not name (the module doc).
 const DECLARED: &str = "The folders of a project are its checkouts that hold a .hive/project.toml, and those that a [[workspace]] of its project file names. The page docs/concepts/project.md of Hive describes both.";
 
+/// The id by which `declared`, the folders of the project as the disk has them now, holds the folder that a launch
+/// names by `id`, or `id` as it came where they do not hold it. `leads` gives the key ([`Folder::key`]) of the folder
+/// to which the spelling with this id leads now (`Grounds::spelled`), and is asked where no folder has the id itself.
+pub fn among(
+    id: WorkspaceId,
+    declared: &[Folder],
+    leads: impl FnOnce(WorkspaceId) -> Option<String>,
+) -> WorkspaceId {
+    if declared.iter().any(|one| one.workspace == id) {
+        return id;
+    }
+    let key = leads(id);
+    let one = key.and_then(|key| declared.iter().find(|one| one.key == key));
+    one.map_or(id, |one| one.workspace)
+}
+
 /// The folder in which a launch runs, of those that the files of its project declare on this node. `named`
 /// is the one that the person named, where they named one. One that is not there now counts as declared, so
 /// that no launch goes to another folder for it.
@@ -165,7 +189,7 @@ pub fn folder(declared: Vec<Folder>, named: Option<WorkspaceId>) -> Result<Folde
         return named
             .ok_or_else(|| {
                 of_the_declared(
-                    "no project file declares the folder of this launch for its project on this node. You can name one that a file declares.",
+                    "no project file declares the folder of this launch for its project on this node. You can name one that a file declares, written as the file writes it or as the system does.",
                 )
             })
             .and_then(there);

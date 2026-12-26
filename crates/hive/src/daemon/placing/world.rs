@@ -631,6 +631,33 @@ pub fn node() -> NodeId {
     NodeId::new(at(0), random(5))
 }
 
+/// Makes `link` a link to the folder `target`: a junction on Windows, which needs no right of its own.
+pub fn link_to_folder(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("the link is made");
+    #[cfg(windows)]
+    {
+        // `mklink` reads a `/` as the start of a switch.
+        let made = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(link.components().collect::<std::path::PathBuf>())
+            .arg(target.components().collect::<std::path::PathBuf>())
+            .output()
+            .expect("mklink runs");
+        assert!(made.status.success(), "a junction is made: {made:?}");
+    }
+}
+
+/// Takes such a link away, and nothing of the folder to which it leads.
+pub fn unlink(link: &Path) {
+    let gone = if cfg!(windows) {
+        std::fs::remove_dir(link)
+    } else {
+        std::fs::remove_file(link)
+    };
+    gone.expect("the link goes");
+}
+
 pub fn declares(project: u8, limits: &str) -> String {
     format!("id = \"{}\"\n{limits}", project_id(project))
 }

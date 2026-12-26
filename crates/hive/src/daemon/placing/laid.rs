@@ -34,7 +34,8 @@
 //! **A launch** is read for in the same way, as its request comes: the folder that the files of its project
 //! declare on this node (`super::launch::folder`), and then what the files say there. Where there is no such
 //! folder nothing more is read, and the launch says why ([`Laid::Nowhere`]). Nobody else waits for it, so it
-//! waits longer ([`LAUNCH_WAITS`]). The folder is the one that a file names, so it is the one that the disk has.
+//! waits longer ([`LAUNCH_WAITS`]). The folder is the one that a file names, so it is the one that the disk has,
+//! in whichever spelling the launch names it (`super::launch::among`).
 //! Where it joins a run, a run above that one may have a cap that only a file in its own folder says. So the
 //! places of those of whose projects no file was read are read then too ([`Others::above`]).
 //!
@@ -50,11 +51,12 @@ use std::time::Duration;
 
 use hive_core::id::{ExternalId, NodeId, ProjectId, RunId, WorkspaceId};
 use hive_core::place::Folder;
+use hive_store::contract::Reader;
 use hive_store::projections::tree::places::Place;
 use serde::Deserialize;
 
 use super::files::{Grounds, Stands};
-use super::launch::folder;
+use super::launch::{among, folder};
 use super::learning::Learning;
 use super::step::{ASKED, config_of};
 use super::types::Types;
@@ -150,7 +152,15 @@ enum Of {
     /// A session, in this place.
     Session(Option<Place>),
     /// A launch into the project on this node, in the folder that the person named where they named one.
-    Launch(ProjectId, NodeId, Option<WorkspaceId>),
+    Launch(ProjectId, NodeId, Option<Named>),
+}
+
+/// The folder that the person named for a launch.
+pub struct Named {
+    /// Its id, which is made of one spelling of it.
+    pub workspace: WorkspaceId,
+    /// The log, where it holds the record of a folder with this id: one in which a session was.
+    pub log: Option<Arc<dyn Reader + Send + Sync>>,
 }
 
 /// What is read for a launch beside its own folder, for the budgets that may hold it.
@@ -207,7 +217,7 @@ impl Reading {
         (grounds, through): (Arc<dyn Grounds>, JobDoor),
         others: Option<Others>,
         (project, here): (ProjectId, NodeId),
-        named: Option<WorkspaceId>,
+        named: Option<Named>,
     ) -> Self {
         let passes = others.is_none();
         let Others { learning, above } = others.unwrap_or_default();
@@ -253,7 +263,14 @@ impl Reading {
                 (place, stood, true)
             }
             Of::Launch(project, here, named) => {
-                match folder(self.grounds.folders(project, here), named) {
+                let declared = self.grounds.folders(project, here);
+                let named = named.map(|named| {
+                    let log = named.log.as_deref().map(|log| log as &dyn Reader);
+                    among(named.workspace, &declared, |id| {
+                        self.grounds.spelled((project, here), id, log)
+                    })
+                });
+                match folder(declared, named) {
                     Ok(place) => (Some(place.clone()), place, false),
                     Err(no) => return Laid::Nowhere(no),
                 }

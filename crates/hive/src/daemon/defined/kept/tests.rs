@@ -24,6 +24,7 @@ use serde_json::json;
 
 use super::*;
 use crate::daemon::diagnostics::Queue;
+use crate::daemon::placing::world::{link_to_folder, unlink};
 
 /// Where the rule is stated.
 const RULE: &str = "the module doc of crates/hive/src/daemon/defined/kept.rs";
@@ -179,25 +180,103 @@ impl World {
 
     /// The log records that a session was in `folder` on this node.
     fn recorded(&mut self, number: u16, folder: &Path) {
-        self.recorded_on(ids().node, number, (folder, true));
+        self.recorded_on(ids().node, number, (folder, Some(folder)));
     }
 
-    fn recorded_on(&mut self, node: NodeId, number: u16, (folder, resolved): (&Path, bool)) {
-        let folder = folder.to_str().expect("a text");
+    fn recorded_on(
+        &mut self,
+        node: NodeId,
+        number: u16,
+        (folder, resolved): (&Path, Option<&Path>),
+    ) {
+        let text = |folder: &Path| folder.to_str().expect("a text").to_owned();
+        let (folder, resolved) = (text(folder), resolved.map(text));
         let system = serde_json::to_value(Disk.system()).expect("a system");
         let event = json!({
             "id": format!("01b90000-0000-7000-8ffd-{number:012}"),
             "at": at(0), "node": node, "source": "hive",
             "run": null, "agent": null, "session": null, "turn": null, "actor": null,
             "kind": "workspace.recorded", "version": 1,
-            "data": {"workspace": Folder::new(folder).expect("a folder").workspace(node),
-                "system": system, "folder": folder, "resolved": resolved.then_some(folder),
+            "data": {"workspace": Folder::new(folder.clone()).expect("a folder").workspace(node),
+                "system": system, "folder": folder, "resolved": resolved,
                 "source": null, "checkout": null, "repository": null},
         });
         self.store
             .append(vec![event.to_string()])
             .expect("the log takes the record");
     }
+}
+
+/// A session names its folder as its harness spells it, through a link here, and its id is made of that. The daemon
+/// asks where that spelling leads now, so a link that was turned since leads elsewhere, and one that is gone leads
+/// nowhere. A folder of another node, one that did not resolve then, and one that no record names lead nowhere too.
+/// So does one that had no link on its way: one that is there now took its place. That holds in whichever way the
+/// harness wrote it, and a folder whose name got another case since is the same folder, where the system knows no case.
+#[test]
+fn a_folder_of_the_log_leads_where_the_disk_says_now() {
+    let mut world = World::new("kept-led");
+    let [work, away] = ["work", "away"].map(|name| {
+        world.write(&format!("{name}/a.txt"), "");
+        world.home.folder().join(name)
+    });
+    let [link, other, unresolved, unknown, taken] =
+        ["link", "other", "unresolved", "unknown", "taken"]
+            .map(|name| world.home.folder().join(name));
+    for link in [&link, &other, &unresolved, &unknown, &taken] {
+        link_to_folder(&work, link);
+    }
+    let here = ids().node;
+    let node = NodeId::new(at(0), [0x77; RANDOM_BYTES]);
+    world.recorded_on(here, 1, (&link, Some(&work)));
+    world.recorded_on(node, 2, (&other, Some(&work)));
+    world.recorded_on(here, 3, (&unresolved, None));
+    world.recorded(4, &taken);
+    // As the system spells the folder, and with its name in capitals.
+    let spelled_of = |folder: &Path| {
+        let there = Disk.resolve(&text(folder)).resolved.expect("it stands");
+        PathBuf::from(there.as_str())
+    };
+    let in_capitals = |folder: &Path| {
+        let name = folder.file_name().and_then(|name| name.to_str());
+        folder.with_file_name(name.expect("a name").to_uppercase())
+    };
+    let stood = spelled_of(&away).with_file_name("taken");
+    let [shouted, renamed] = [&work, &away].map(|folder| in_capitals(&spelled_of(folder)));
+    let shouted_taken = in_capitals(&stood);
+    let [slashed, slashed_taken] =
+        [&spelled_of(&work), &stood].map(|folder| PathBuf::from(format!("{}/", folder.display())));
+    world.recorded_on(here, 5, (&shouted, Some(&spelled_of(&work))));
+    world.recorded_on(here, 6, (&renamed, Some(&renamed)));
+    world.recorded_on(here, 7, (&shouted_taken, Some(&stood)));
+    world.recorded_on(here, 8, (&slashed, Some(&spelled_of(&work))));
+    world.recorded_on(here, 9, (&slashed_taken, Some(&stood)));
+    let (watching, _said) = world.start_on_disk();
+    let grounds = watching.grounds(None);
+    let log = world.store.reader();
+    let spelled = |folder: &Path, log: Option<&dyn Reader>| {
+        grounds.spelled((id(1), here), text(folder).workspace(here), log)
+    };
+    let key = |folder: &Path| {
+        let folder = Disk.resolve(&text(folder)).resolved.expect("it stands");
+        Some(Spelling::of(Disk.system(), &folder).key().to_owned())
+    };
+    assert_eq!(spelled(&link, Some(&log)), key(&work));
+    assert_eq!(spelled(&link, None), None, "without the log");
+    let taken = [&taken, &shouted_taken, &slashed_taken];
+    for no in [&other, &unresolved, &unknown].into_iter().chain(taken) {
+        assert_eq!(spelled(no, Some(&log)), None, "{}", no.display());
+    }
+    assert_eq!(spelled(&slashed, Some(&log)), key(&work));
+    for (named, folder) in [(&shouted, &work), (&renamed, &away)] {
+        // Where the system tells the case apart, no folder stands there.
+        let leads = named.exists().then(|| key(folder)).flatten();
+        assert_eq!(spelled(named, Some(&log)), leads, "{}", named.display());
+    }
+    unlink(&link);
+    link_to_folder(&away, &link);
+    assert_eq!(spelled(&link, Some(&log)), key(&away));
+    unlink(&link);
+    assert_eq!(spelled(&link, Some(&log)), None, "it is gone");
 }
 
 /// A checkout since the first minute, whose file declared `project` last.
@@ -501,10 +580,10 @@ fn a_file_that_does_not_read_is_said_and_filled_from_the_log() {
     // One of another node is a folder of its own there.
     let other = world.declare("other", (CLIENTS, "clients"), None);
     let node = NodeId::new(at(0), [0x31; RANDOM_BYTES]);
-    world.recorded_on(node, 1_003, (&other, true));
+    world.recorded_on(node, 1_003, (&other, Some(&other)));
     // One that did not resolve when it was recorded is not asked for.
     let unresolved = world.declare("unresolved", (CLIENTS, "clients"), None);
-    world.recorded_on(ids().node, 1_004, (&unresolved, false));
+    world.recorded_on(ids().node, 1_004, (&unresolved, None));
     let filled = |watching: &Watching| {
         assert_eq!(
             watching.registry().repositories(),
@@ -1183,6 +1262,31 @@ fn nothing_on_another_machine_is_asked_for_because_of_the_file() {
     let mut watching = start(&world);
     world.scan(&mut watching);
     asks_near_alone();
+}
+
+/// A launch names a folder of the log by its id, and the daemon asks the disk for that folder then. One that the
+/// transcript of somebody else puts on another machine is asked for no more than at the start.
+#[test]
+fn a_launch_asks_for_no_folder_of_the_log_on_another_machine() {
+    let mut world = World::new("kept-led-share");
+    let [near, share, was] =
+        [r"C:\work\shop", r"\\server\share\shop", r"C:\work\farm"].map(Path::new);
+    for (number, folder) in [(1, near), (2, share)] {
+        world.recorded_on(ids().node, number, (folder, Some(was)));
+    }
+    let places = Arc::new(Noted(Mutex::default()));
+    let on = Arc::clone(&places) as Arc<dyn Resolve>;
+    let (watching, _) = world.start_on(Arc::new(FilesOnDisk), on);
+    let grounds = watching.grounds(None);
+    let log = world.store.reader();
+    for (folder, is_asked) in [(near, true), (share, false)] {
+        places.0.lock().expect("the questions").clear();
+        let named = text(folder).workspace(ids().node);
+        let leads = grounds.spelled((id(SHOP), ids().node), named, Some(&log));
+        assert_eq!(leads, None, "nothing stands on this double: {RULE}");
+        let asked = places.0.lock().expect("the questions");
+        assert_eq!(!asked.is_empty(), is_asked, "{RULE}: {folder:?}: {asked:?}");
+    }
 }
 
 /// The disk, of which some checkouts do not answer until the sender is dropped.

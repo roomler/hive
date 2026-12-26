@@ -57,11 +57,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use hive_core::id::{NodeId, ProjectId};
+use hive_core::id::{NodeId, ProjectId, WorkspaceId};
 use hive_core::place::Folder;
 use hive_registry::file::{Files, Root, Standing, repository_of};
 use hive_registry::registry::{Origin, Registry, Snapshot};
 use hive_router::rules::stood::Stood;
+use hive_store::contract::Reader;
 use hive_store::projections::tree::places::Place;
 
 use super::types::Types;
@@ -101,6 +102,19 @@ pub trait Grounds: Send + Sync {
     /// starts in it.
     fn folders(&self, _project: ProjectId, _here: NodeId) -> Vec<Place> {
         Vec::new()
+    }
+
+    /// The key ([`Place::key`]) of the folder to which the spelling whose id on the node `here` is `named` leads as the
+    /// disk stands now: the spelling of a file read so far that declares it for the project, or else one that a
+    /// session reported, of which `log` holds the record. `None` where nobody spelled a folder so, or where it does
+    /// not resolve on the word of the log.
+    fn spelled(
+        &self,
+        (_project, _here): (ProjectId, NodeId),
+        _named: WorkspaceId,
+        _log: Option<&dyn Reader>,
+    ) -> Option<String> {
+        None
     }
 
     /// The place that the project had, where the home keeps one (`hive_router::rules::stood`). A launch waits

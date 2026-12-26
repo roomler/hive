@@ -97,7 +97,7 @@ use std::time::Duration;
 
 use hive_core::clock::Clock;
 use hive_core::event::{Data, Kind as _, KindName, ReadEvent, workspace};
-use hive_core::id::{NodeId, ProjectId};
+use hive_core::id::{NodeId, ProjectId, WorkspaceId};
 use hive_core::place::links::{Stands, Way};
 use hive_core::place::{Folder, Spelling};
 use hive_core::time::{Duration as Span, Timestamp};
@@ -529,8 +529,40 @@ fn asked_of(recorded: &Mutex<Recorded>) -> MutexGuard<'_, Recorded> {
     recorded.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The folders of the node `node` that the log records and that resolved then, each once.
-fn recorded(reader: &dyn Reader, node: NodeId) -> io::Result<Vec<Folder>> {
+/// The folder of the home as the system resolves it, or `None` where it is no text.
+fn beside(files: &dyn Files, home: &Path) -> Option<Folder> {
+    let resolved = files.canonical(home);
+    folder(resolved.as_deref().unwrap_or(home))
+}
+
+/// The folder to which the one leads now that the log records with the id `named` on the node `here`, asked for
+/// beside the home as every folder of the log is (the module doc, What the file may name). `None` where it does
+/// not resolve, and where a link took the place of the folder since: the key of the spelling was that of the folder
+/// itself, so no link was on the way then, and it leads to a folder with another key now. A person who was shown the
+/// folder did not mean that one. The key and not the text says it, so that a harness which wrote `/` or another case
+/// is no link, and a folder whose name got another case is the same one.
+///
+/// So a folder that moved, with a link left at its old place, is not reached by its old spelling, also for a session
+/// that started through that link: the log keeps the first record of each spelling alone.
+///
+/// A log that does not read is one without the record, so a launch there is refused.
+pub(super) fn led(
+    log: &dyn Reader,
+    (named, here): (WorkspaceId, NodeId),
+    (files, home): (&dyn Files, &Path),
+    places: &dyn Resolve,
+) -> Option<Folder> {
+    let mut recorded = recorded(log, here).ok()?.into_iter();
+    let (folder, was) = recorded.find(|(folder, _)| folder.workspace(here) == named)?;
+    let beside = beside(files, home)?;
+    let now = places.resolve_named(&folder, &beside).resolved?;
+    let key = |one: &Folder| Spelling::of(places.system(), one).key().to_owned();
+    (key(&folder) != key(&was) || key(&now) == key(&was)).then_some(now)
+}
+
+/// The folders of the node `node` that the log records and that resolved then, each once, with what the system
+/// made of it.
+fn recorded(reader: &dyn Reader, node: NodeId) -> io::Result<BTreeMap<Folder, Folder>> {
     let kind =
         KindName::try_from(workspace::Recorded::NAME.to_owned()).map_err(io::Error::other)?;
     let mut folders = BTreeMap::new();
@@ -544,13 +576,13 @@ fn recorded(reader: &dyn Reader, node: NodeId) -> io::Result<Vec<Folder>> {
                 && let ReadEvent::Read(event) = &stored.event
                 && event.node == node
                 && let Data::WorkspaceRecorded(recorded) = &event.data
-                && recorded.resolved.is_some()
+                && let Some(resolved) = &recorded.resolved
             {
-                folders.insert(recorded.folder.as_str().to_owned(), recorded.folder.clone());
+                folders.insert(recorded.folder.clone(), resolved.clone());
             }
         }
         if !page.more {
-            return Ok(folders.into_values().collect());
+            return Ok(folders);
         }
         after = page.until;
     }
@@ -689,8 +721,7 @@ impl Watching {
 
     /// The home as the system resolves it, beside which what its file names is asked for.
     fn beside(&self) -> Option<Folder> {
-        let home = self.files.canonical(&self.home);
-        folder(home.as_ref().unwrap_or(&self.home))
+        beside(self.files.as_ref(), &self.home)
     }
 
     /// Asks for the remembered checkouts whose time came and for the folders of the log, a few side by side, each
@@ -805,7 +836,7 @@ impl Watching {
                 }
                 // A home whose folder is no text names no folder beside it, and its checkouts come by sessions.
                 if self.beside().is_some() {
-                    asked_of(&self.recorded).left.extend(folders);
+                    asked_of(&self.recorded).left.extend(folders.into_keys());
                     self.wait_for(&self.ask_for_the_kept());
                 }
             }
