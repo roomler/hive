@@ -246,8 +246,8 @@ impl Orchard {
             definitions: Some(Arc::clone(&own) as Arc<dyn Definitions>),
             runs: Some(Arc::clone(&own) as Arc<dyn Runs>),
             program: Some(self.program.clone()),
-            managed: Vec::new(),
             bodies: Some(own),
+            ..LaunchSeams::default()
         }
     }
 }
