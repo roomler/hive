@@ -32,8 +32,9 @@
 //! (`SqliteStore::commit_group`): it moves it to itself where the store is synced through the
 //! commit before it, and otherwise the writer answers the jobs of its group, which asked for a
 //! sync, once a pass of the syncer covered it, and wakes the syncer at once for it
-//! (`crate::log::writer`). A slow sync holds no answer but those, and on Linux and macOS no commit;
-//! on Windows it holds the commits beside it (# A commit beside a sync).
+//! (`crate::log::writer`). No other answer waits for a sync. But the system may have the write of a
+//! commit wait for a sync that runs beside it, on Windows and on Linux, and the answer of that commit
+//! with it (# A commit beside a sync).
 //!
 //! What a loss of power may take is the observations answered since the last sync: a tail of the
 //! commits, never one in the middle, since SQLite reads the journal up to the first frame that
@@ -65,8 +66,17 @@
 //! 922 ms beside a sync of 927 ms, and in an hour of a stalling disk for commits that met neither
 //! as well. No flush of Windows spares the commit. A journal opened to write through to the disk is
 //! not held by a flush beside it, but each of its writes of four frames took 0.10 ms at the median
-//! in the probe, against 0.005 ms, and the store does not open it so. On Linux, in the same bench,
-//! no commit beside a sync took longer than 32 ms.
+//! in the probe, against 0.005 ms, and the store does not open it so.
+//!
+//! On Linux a sync may hold a commit as well. In the same bench there no commit beside a sync took longer
+//! than 32 ms. But on ext4, on a machine of Linux 6.8 whose disk other work shares, the disk was slow for
+//! 0.7 s in one of 60 rounds of 1,000 hooks. Six commits took 25 to 101 ms then, five of them wholly
+//! beside a sync of the journal of 36 to 172 ms, the longest beside the longest. In a probe there of 42
+//! syncs of 19 to 165 ms, each beside one writer of single pages, 16 held a write for longer than 10 ms.
+//! The longest write took 134 ms at the end of the file that was synced, 89 ms over pages that the file
+//! had, 98 ms in another file of the same disk, and 1.3 ms with no sync beside it. So a journal that is
+//! written over and not grown is not spared there, and neither is a commit that meets the sync of another
+//! file. On macOS it was not measured.
 //!
 //! # A sync that fails
 //!
