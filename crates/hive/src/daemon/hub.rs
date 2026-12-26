@@ -280,6 +280,7 @@ use super::ends::{Ends, Gone, KeptEnd, needed};
 use super::findings::{Found as Findings, Recorded};
 use super::holder::{self, Whose};
 use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
+use super::inbox::allowed;
 use super::inbox::called::{Called, CalledIn};
 use super::inbox::confirmed::{self, Confirming, Declares};
 use super::inbox::held::Holds;
@@ -337,9 +338,10 @@ use crate::enforce::launch::NoLaunch;
 use crate::rules::daemon::Rules;
 use crate::rules::hook as way_back;
 use crate::rules::ids::RuleEntropy;
-use crate::sanitizer::HomeSanitizer;
+use crate::sanitizer::consent::Yes;
 use crate::sanitizer::guards::{self as home_guards, HomeGuards};
 use crate::sanitizer::noticed::{self, FoundIds, Noticed};
+use crate::sanitizer::{HomeSanitizer, at_lines, without_a_yes};
 use crate::scheduler::{self, Scheduler, Seams};
 
 /// What the daemon says where a fold of the log into the projections failed after one that passed,
@@ -549,6 +551,10 @@ pub struct Hub<S: Store> {
     sanitizer: Arc<dyn Sanitizer>,
     /// The sanitizer of the home, which every text passes on its way into the log (`through.rs`).
     guard: Option<HomeSanitizer>,
+    /// The line of the log that last said which entries of `sanitizer.toml` wait for a yes ([`Hub::fall_due`]).
+    waits_said: Option<String>,
+    /// Each yes to an entry of `sanitizer.toml` that holds and that no job recorded yet ([`Hub::take_the_yeses`]).
+    yeses: Vec<allowed::Allowance>,
     /// How the doors of the jobs say what they could not check (`through.rs`).
     says: Says,
     /// The rules that the daemon keeps ([`Given::rules`]), which the job of a hook asks (the module
@@ -1169,8 +1175,9 @@ enum Took {
     Shadow,
     /// The ends of the sessions whose harness is gone ([`Hub::lose_gone`]).
     Lost,
-    /// What fell due in the inbox ([`Hub::fall_due`]).
-    Fell,
+    /// What fell due in the inbox ([`Hub::fall_due`]), with each yes of the person to an entry of `sanitizer.toml`
+    /// that it recorded, and each that it recorded as spent.
+    Fell(Vec<Yes>, Vec<Yes>),
     /// What the standing rules asked of the writer ([`Hub::settle_rules`]): the body of a
     /// confirmation with its text, where they asked for one.
     Rules(Option<(BodyRef, Option<String>)>),
@@ -1437,7 +1444,7 @@ impl std::fmt::Debug for Took {
             Self::Steer(_) => "Steer",
             Self::Lost => "Lost",
             Self::Timers(_) => "Timers",
-            Self::Fell => "Fell",
+            Self::Fell(..) => "Fell",
             Self::Folded => "Folded",
         })
     }
@@ -1853,6 +1860,53 @@ fn inboxed<S: Store>(
         viewed.catch_up(writer, view)?;
     }
     Ok(appended)
+}
+
+/// Records each of `yeses` to an entry of `sanitizer.toml`, and each of `spent` as spent, which the store keeps once
+/// where the log has it already, and asks the person about the entries that nobody asked about, where the setting of the
+/// inbox is on (`inbox/allowed.rs`). It goes by the inbox as the writer sees it, so that no entry is asked about
+/// twice.
+fn asks_about_the_allowed<S: Store>(
+    (guard, switched, (yeses, spent)): (
+        &HomeSanitizer,
+        Option<&Switched>,
+        (&[allowed::Allowance], &[Yes]),
+    ),
+    viewed: &mut Viewed,
+    writer: &mut S,
+    view: Viewing<S>,
+    (ingest, node): (Ingest, NodeId),
+    around: &Around<'_>,
+) -> Result<(), StoreError> {
+    viewed.catch_up(writer, view)?;
+    let waits = guard.asks().unwrap_or_default();
+    let look = allowed::Look::of(waits, &viewed.inbox, around.clock.now(), |asking| {
+        allowed::is_shown(asking, guard)
+    });
+    let words = items::Around {
+        node,
+        clock: around.clock,
+        entropy: around.entropy,
+        sanitizer: guard,
+    };
+    let unwritten = |error: Unwritten| StoreError::new(error);
+    let mut events = Vec::new();
+    let given = (yeses.iter()).map(|(asking, given)| allowed::records(asking, given, &words));
+    // The end of a yes comes behind the yes.
+    let ends = spent.iter().map(|yes| allowed::ends(*yes, &words));
+    for recorded in given.chain(ends) {
+        events.push(recorded.map_err(unwritten)?);
+    }
+    for entry in look.unasked.iter().filter(|_| switched.is_some()) {
+        events.push(allowed::asks(entry, guard, writer, &words).map_err(unwritten)?);
+    }
+    if !events.is_empty() {
+        ingest
+            .take_given(events.into(), &viewed.tree, writer, around)
+            .map_err(not_taken)?;
+        viewed.catch_up(writer, view)?;
+    }
+    Ok(())
 }
 
 /// The sessions that an input names, each with its folder as the log holds it, behind the door that knows the
@@ -2284,6 +2338,8 @@ where
             rows: None,
             sanitizer,
             guard: given.guard,
+            waits_said: None,
+            yeses: Vec::new(),
             says,
             rules: given.rules,
             guards: given.guards,
@@ -2327,7 +2383,19 @@ where
         let seeded = Viewed::of(&hub.projections(), seed);
         *hub.viewed.lock().unwrap_or_else(PoisonError::into_inner) = seeded;
         hub.settle_rules_at_the_start();
+        hub.tell_the_guard();
         hub
+    }
+
+    /// Tells the sanitizer which yeses the log holds and which are spent, and what the person said since, so that a text
+    /// which they allowed passes from the first hook on and not from the first tick.
+    fn tell_the_guard(&mut self) {
+        if let Some(guard) = &self.guard {
+            let followers = self.projections();
+            let log = one_of::<allowed::Allowances>(&followers);
+            guard.log_has(log.given(), log.spent());
+        }
+        self.take_the_yeses();
     }
 
     /// Takes `taken`, the record of the hooks that the daemon of the home took (`taken.rs`), in
@@ -3200,15 +3268,16 @@ where
     /// What the file `sanitizer.toml` of the home adds from now on, as the registry gives it after a scan that
     /// changed a definition. The log says where the file does not read, at which lines an entry does not hold, and that
     /// nothing passes of what the file allows, once for each file.
-    pub fn define_sanitizer(&self, file: InForce) {
+    pub fn define_sanitizer(&mut self, file: InForce) {
         let Some(guard) = &self.guard else {
             return;
         };
         if guard.adds(file) {
-            for line in guard.for_the_log() {
+            for line in guard.log_lines() {
                 self.diagnostics.say(format!("hive daemon: {line}"));
             }
         }
+        self.take_the_yeses();
     }
 
     /// The sanitizer of the home and what the rules ask of it, for a test.
@@ -3216,6 +3285,7 @@ where
     pub(crate) fn guarded_by(&mut self, guard: HomeSanitizer, guards: Arc<HomeGuards>) {
         self.guard = Some(guard);
         self.guards = Some(guards);
+        self.tell_the_guard();
     }
 
     /// The standing rules of the inbox in force.
@@ -3809,6 +3879,18 @@ where
             }
             _ => true,
         }
+    }
+
+    /// Whether the door of the socket needs the projections for `asked` (`turn.rs`): for a hook as
+    /// [`Hub::needs_projections`] says, and for a command on an item of the inbox, since what the item is about says
+    /// whether the command comes after the spool ([`Hub::comes_after_the_spool`]).
+    pub fn door_needs_projections(&self, asked: &Asked<'_>) -> bool {
+        if matches!(Own::of(asked.path), Some(Own::Hook { .. })) {
+            return self.needs_projections(asked);
+        }
+        let passed = admit(&self.door, asked).ok();
+        let persons = passed.and_then(|passed| self.persons(&passed));
+        matches!(persons, Some(Persons::Item(_)))
     }
 
     /// Serves the hook of the spool in `request`, which its frame says `note` of, as
@@ -4747,6 +4829,10 @@ where
                 }
                 // The person sees to all of them at once, and is not sent back for the next one.
                 NotThePersons::SteerUnheld(_) => sender::steer_unheld(&unheld, self.learns()),
+                // No session asked it, and each of them may have written the entry.
+                NotThePersons::AskerUnheld(_) if self.is_about_any_session(&persons) => {
+                    sender::allowed_unheld(&unheld, self.learns())
+                }
                 not => not.refuses(),
             };
             server::problem(&refusal, &[])
@@ -4848,7 +4934,7 @@ where
         if persons.starts_a_session() {
             return self.may_have_started_one();
         }
-        if matches!(persons, Persons::Rules | Persons::Steer { on: true }) {
+        if self.is_about_any_session(&persons) {
             return self.live();
         }
         let followers = self.projections();
@@ -4898,15 +4984,28 @@ where
     }
 
     /// Whether `passed` is a command that starts a session, a confirmation of the standing rules, the turn of the
-    /// setting steer on, or a route that asks who sent it, which come after every hook that the spool holds
-    /// (`listen.rs`, The serving): the question whose it is looks at the live sessions, and one whose start waits
-    /// there is none of them.
+    /// setting steer on, the answer to a question about an allowed text, or a route that asks who sent it, which come
+    /// after every hook that the spool holds (`listen.rs`, The serving): the question whose it is looks at the live
+    /// sessions, and one whose start waits there is none of them. It takes the projections where
+    /// [`Hub::door_needs_projections`] says so.
     pub fn comes_after_the_spool(&self, passed: &Passed<'_>) -> bool {
         self.asks_sender(&passed.clone().reach())
             || self.persons(passed).is_some_and(|persons| {
-                matches!(persons, Persons::Rules | Persons::Steer { on: true })
-                    || persons.starts_a_session()
+                self.is_about_any_session(&persons) || persons.starts_a_session()
             })
+    }
+
+    /// Whether `persons` is about what any live session may have written: the standing rules, the turn of the setting
+    /// steer on, and the answer to a question about a text that `sanitizer.toml` allows (`inbox/allowed.rs`).
+    fn is_about_any_session(&self, persons: &Persons) -> bool {
+        match persons {
+            Persons::Rules | Persons::Steer { on: true } => true,
+            Persons::Item(item) => {
+                let entry = one_of::<Inbox>(&self.projections()).entry(*item);
+                entry.is_some_and(|entry| allowed::is_about_one(&entry))
+            }
+            _ => false,
+        }
     }
 
     /// Whether the socket asks the system whose a request is that the door passed as `passed`: it is for what
@@ -6904,28 +7003,94 @@ where
     /// Writes what falls due in the inbox at the time of the clock of the daemon, where its setting
     /// is on (`inbox.rs`): the expiry of an item whose deadline passed with no answer, at its
     /// deadline, the withdrawal of an item whose cause went away, at the time of that cause, and
-    /// the answer of a standing rule that takes the recommendation of an item after its wait. Each
+    /// the answer of a standing rule that takes the recommendation of an item after its wait. It asks the person about
+    /// what `sanitizer.toml` allows, too, and records what they said yes to, also where the setting is off
+    /// ([`asks_about_the_allowed`]). Each
     /// answer that did not arrive in its session is given again first ([`Hub::give_answers`]). The
     /// socket asks for it on the tick of the ends (`listen.rs`), so the tick bounds only how late
     /// it is written; the job of each hook writes the expiries and the withdrawals after its events, and
     /// leaves the rules to the tick. It is
-    /// `None` where the setting is off, where the projections hold nothing due, or where the keeper
+    /// `None` where the setting is off and nothing is taken in, where the projections hold nothing due, or where the keeper
     /// takes no job now, and the next tick looks again; otherwise it is the wait for the job, which
     /// reads the inbox as the writer sees it, and which the caller hands back to [`Hub::fell_due`].
     /// Whether a rule may answer where an item was asked is asked of the disk, so the job asks it and not
     /// the hub.
     pub fn fall_due(&mut self) -> Option<Waiting> {
         self.give_answers(true);
-        let inbox = self.inbox()?;
-        let now = self.clock.now();
+        if let Some(guard) = &self.guard
+            && guard.reads_the_key()
+            && let Some(line) = guard.lifts_nothing()
         {
+            self.diagnostics.say(format!("hive daemon: {line}"));
+        }
+        self.take_the_yeses();
+        let inbox = self.inbox();
+        let now = self.clock.now();
+        let guard = self.guard.clone();
+        let waits = guard.as_ref().map(HomeSanitizer::waits).unwrap_or_default();
+        let line = without_a_yes(waits.iter());
+        let spent = guard
+            .as_ref()
+            .map(HomeSanitizer::unwritten)
+            .unwrap_or_default();
+        let (waits, line) = match guard.as_ref().map(HomeSanitizer::asks).transpose() {
+            Ok(asks) => (asks.unwrap_or_default(), line),
+            // Nobody can say the code of an entry, so nobody is asked about one.
+            Err(why) => (Vec::new(), line.map(|line| format!("{line}: {why}"))),
+        };
+        let yeses = self.yeses.clone();
+        let mut hidden = Vec::new();
+        let full;
+        let (guard, falls) = {
             let followers = self.projections();
             let items = one_of::<Inbox>(&followers);
-            if hive_orch::inbox::due::due(items, now).is_empty()
-                && !inbox.standing.is_due(items, tree_of(&followers), now)
-            {
-                return None;
+            let look = allowed::Look::of(waits, items, now, |asking| {
+                (guard.as_ref()).is_some_and(|guard| allowed::is_shown(asking, guard))
+            });
+            full = look.full.filter(|_| inbox.is_some());
+            // A closed sanitizer passes no words, and says so itself.
+            if guard.as_ref().is_some_and(|guard| guard.closed().is_none()) {
+                hidden = look.hidden;
             }
+            let asks = inbox.is_some() && !look.unasked.is_empty();
+            let guard = guard.filter(|_| asks || !yeses.is_empty() || !spent.is_empty());
+            let falls = inbox.as_ref().is_some_and(|inbox| {
+                !hive_orch::inbox::due::due(items, now).is_empty()
+                    || inbox.standing.is_due(items, tree_of(&followers), now)
+            });
+            (guard, falls)
+        };
+        let line = line.map(|line| {
+            if hidden.is_empty() {
+                return line;
+            }
+            format!(
+                "{line}: nobody can be asked about the entry {}, since the sanitizer masks a part of its note, of the name \
+                 of its pattern or of the question",
+                at_lines(hidden.into_iter())
+            )
+        });
+        let line = line.map(|line| match full {
+            None => line,
+            Some(allowed::Full::Most) => format!(
+                "{line}. {} questions about entries wait in the inbox already, so the next one waits for an answer to one \
+                 of them",
+                allowed::ASKED_MOST
+            ),
+            Some(allowed::Full::Day) => format!(
+                "{line}. The person was asked about {} entries within a day, so the next question waits: something may be \
+                 filling the file",
+                allowed::ASKED_A_DAY
+            ),
+        });
+        if line != self.waits_said {
+            if let Some(line) = &line {
+                self.diagnostics.say(format!("hive daemon: {line}"));
+            }
+            self.waits_said = line;
+        }
+        if !falls && guard.is_none() {
+            return None;
         }
         let taking = self.taking(None);
         let declarations = Arc::clone(&self.declarations);
@@ -6934,8 +7099,13 @@ where
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             let around = taking.around(declarations.as_ref());
+            if let Some(guard) = &guard {
+                let to = (ingest, node);
+                let asks = (guard, inbox.as_ref(), (yeses.as_slice(), spent.as_slice()));
+                asks_about_the_allowed(asks, &mut viewed, writer, view, to, &around)?;
+            }
             inboxed(
-                Some(&inbox),
+                inbox.as_ref(),
                 &mut viewed,
                 writer,
                 view,
@@ -6943,19 +7113,63 @@ where
                 &around,
                 (None, (&taking.through, &[]), true),
             )?;
-            Ok(Took::Fell)
+            let recorded = yeses.iter().map(|(asking, _)| asking.yes);
+            Ok(Took::Fell(recorded.collect(), spent))
         };
         self.hand_off(job).ok()
+    }
+
+    /// [`Hub::fall_due`] at once, where the file that the hub took last had the entry of a yes no more, so that a daemon
+    /// that stops before the next tick does not forget the end. `None` where no yes ended.
+    pub fn end_yeses(&mut self) -> Option<Waiting> {
+        let ends = |guard: &HomeSanitizer| !guard.unwritten().is_empty();
+        let ends = self.guard.as_ref().is_some_and(ends);
+        ends.then(|| self.fall_due()).flatten()
     }
 
     /// Brings the projections up to what fell due in the inbox, once its job is kept, and says why
     /// where it was not: the next tick asks again.
     pub fn fell_due(&mut self, kept: Kept) {
-        if let Err(not) = self.follow_kept(kept) {
-            self.diagnostics.say(format!(
+        match self.follow_kept(kept) {
+            Ok(Took::Fell(recorded, spent)) => {
+                (self.yeses).retain(|(asking, _)| !recorded.contains(&asking.yes));
+                for yes in spent {
+                    if let Some(guard) = &self.guard {
+                        guard.is_written(yes);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(not) => self.diagnostics.say(format!(
                 "hive daemon: what fell due in the inbox was not written, and the next tick tries again: {not}"
-            ));
+            )),
         }
+    }
+
+    /// Has each entry of `sanitizer.toml` hold from here on to which the person said yes in the inbox, as the log says
+    /// it (`inbox/allowed.rs`), and keeps the yes for the next tick, which records it ([`Hub::fall_due`]). An answer
+    /// that was kept comes here before it is told to whoever gave it, so what they do next is judged by it.
+    fn take_the_yeses(&mut self) {
+        let Some(guard) = self.guard.clone() else {
+            return;
+        };
+        let waits = guard.asks().unwrap_or_default();
+        if waits.is_empty() {
+            return;
+        }
+        let given = allowed::given(waits, one_of::<Inbox>(&self.projections()));
+        if given.is_empty() {
+            return;
+        }
+        if guard.person_said(
+            given
+                .iter()
+                .map(|(asking, given)| (asking.yes, given.answer.at)),
+        ) && let Some(line) = guard.lifts_nothing()
+        {
+            self.diagnostics.say(format!("hive daemon: {line}"));
+        }
+        self.yeses.extend(given);
     }
 
     /// The answer to a request whose job on the writer of the store is kept, or why it was not:
@@ -7095,14 +7309,17 @@ where
                 "A pass of shadow mode answers no request.",
             ),
             Took::Command { id, decided } => match decided {
-                Decided::Recorded { event, at } => server::json(
-                    202,
-                    &Accepted {
-                        command: id,
-                        event,
-                        cursor: self.cursor_at(Some(&at)),
-                    },
-                ),
+                Decided::Recorded { event, at } => {
+                    self.take_the_yeses();
+                    server::json(
+                        202,
+                        &Accepted {
+                            command: id,
+                            event,
+                            cursor: self.cursor_at(Some(&at)),
+                        },
+                    )
+                }
                 Decided::Refused(answer) => answer,
             },
             Took::Read(..) => refused(ErrorCode::Internal, "A step of a read answers no request."),
@@ -7115,7 +7332,7 @@ where
                 ErrorCode::Internal,
                 "An end of the sessions whose harness is gone answers no request.",
             ),
-            Took::Fell => refused(
+            Took::Fell(..) => refused(
                 ErrorCode::Internal,
                 "What fell due in the inbox answers no request.",
             ),
@@ -7418,6 +7635,7 @@ fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
         followers.add_parted(Inbox::new())?;
         followers.add(budgets::Told::default())?;
         followers.add(Moved::default())?;
+        followers.add(allowed::Allowances::default())?;
         scheduler::follow(&mut followers)
     })();
     added.unwrap_or_else(|Twice(name)| unreachable!("the projection {name} is added once"));
@@ -8650,6 +8868,9 @@ pub(crate) mod inboxed;
 mod again;
 
 #[cfg(test)]
+mod allows;
+
+#[cfg(test)]
 mod found;
 
 #[cfg(test)]
@@ -9569,7 +9790,11 @@ mod tests {
                 ("closed", super::Took::Closed, Hub::closed),
                 ("lost", super::Took::Lost, Hub::lost),
                 ("lost_quiet", super::Took::Lost, Hub::lost_quiet),
-                ("fell_due", super::Took::Fell, Hub::fell_due),
+                (
+                    "fell_due",
+                    super::Took::Fell(Vec::new(), Vec::new()),
+                    Hub::fell_due,
+                ),
                 (
                     "timers_written",
                     super::Took::Timers(Vec::new()),
