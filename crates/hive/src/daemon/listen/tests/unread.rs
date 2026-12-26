@@ -67,6 +67,7 @@ fn hooks_that_stay_in_the_spool_are_said_once_for_each_reason() {
                 None => Err(Cut {
                     error: io::ErrorKind::ResourceBusy.into(),
                     drained,
+                    got: Box::default(),
                 }),
             }
         },

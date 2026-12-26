@@ -606,6 +606,8 @@ pub struct Cut {
     pub error: io::Error,
     /// What the drain did before it ended.
     pub drained: Drained,
+    /// What the system let it have before it ended.
+    pub got: Box<Got>,
 }
 
 impl From<io::Error> for Cut {
@@ -614,6 +616,7 @@ impl From<io::Error> for Cut {
         Self {
             error,
             drained: Drained::default(),
+            got: Box::default(),
         }
     }
 }
@@ -1168,6 +1171,18 @@ fn listed(folder: &Path) -> io::Result<fs::ReadDir> {
     fs::read_dir(folder)
 }
 
+/// Lists the folder of a harness that the system lets the daemon enter. A folder with the right to read and
+/// without the one to enter lists on Unix, and nothing in it reads: the search for a name in it fails, also
+/// where nothing bears that name.
+///
+/// # Errors
+///
+/// The error of the search or of the listing.
+fn entered(folder: &Path) -> io::Result<fs::ReadDir> {
+    folder.join("none").try_exists()?;
+    listed(folder)
+}
+
 /// The bytes of the files of a harness's folder, but those set aside.
 fn bytes_of(folder: &Path) -> io::Result<u64> {
     let mut bytes = 0_u64;
@@ -1218,21 +1233,27 @@ fn new_segment(folder: &Path) -> io::Result<PathBuf> {
 /// holds nothing: a writer has just made it and is about to write, and a rename would send it to
 /// open the file again, as often as passes come between its open and its lock. A rename that the
 /// system refuses for now, or the search for its name ([`new_segment`]), leaves the file for the next
-/// pass, and gives the file with the kind of the error.
+/// pass, and gives the file with the kind of the error. Where the system does not let the daemon into
+/// `folder` itself ([`entered`]), it gives the folder instead, as nothing in it reads.
 fn sealed(folder: &Path) -> Option<(PathBuf, io::ErrorKind)> {
     let open = folder.join(OPEN);
+    let refused = |error: &io::Error| {
+        let closed = entered(folder).is_err();
+        let what = if closed { folder } else { open.as_path() };
+        Some((what.to_owned(), error.kind()))
+    };
     match fs::metadata(&open) {
         Ok(metadata) if metadata.len() == 0 => return None,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         _ => {}
     }
     #[cfg(test)]
-    if let Some(refused) = testing::seal() {
-        return Some((open, refused.kind()));
+    if let Some(error) = testing::seal() {
+        return refused(&error);
     }
     let _lock = SEGMENTS.lock().unwrap_or_else(PoisonError::into_inner);
     match new_segment(folder).and_then(|name| fs::rename(&open, name)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Some((open, error.kind())),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => refused(&error),
         _ => None,
     }
 }
@@ -1424,6 +1445,25 @@ fn found(harness: &str, path: PathBuf) -> Found {
     }
 }
 
+/// What the system let a scan have of what it may refuse: the folders that the scan entered and listed, each
+/// `open.log` that it could rename or that was not there, and the segments that it read.
+#[derive(Debug, Default)]
+pub struct Got(BTreeSet<PathBuf>);
+
+impl Got {
+    /// Whether the scan had the folder or the file at `path`.
+    #[must_use]
+    pub fn holds(&self, path: &Path) -> bool {
+        self.0.contains(path)
+    }
+
+    /// The folders and the files `paths`, for a test.
+    #[cfg(test)]
+    pub(crate) fn of<const N: usize>(paths: [PathBuf; N]) -> Self {
+        Self(BTreeSet::from(paths))
+    }
+}
+
 /// What a scan of the spool of a home found.
 #[derive(Debug, Default)]
 struct Scan {
@@ -1436,6 +1476,8 @@ struct Scan {
     /// The segments that the system did not let it read now, those whose lock writers held, and the
     /// folders that the system did not let it list, with the kind of the error.
     left: Vec<(PathBuf, io::ErrorKind)>,
+    /// What the system let it have.
+    got: Got,
     /// The error with which its [`Policy`] ended it, before the segments after it.
     ended: Option<io::Error>,
 }
@@ -1497,27 +1539,27 @@ fn read_segment(harness: &str, file: &Path, policy: Option<&mut Asks<'_>>) -> Re
 /// the system refused now asks the policy again, as writers that held the lock of a segment do, so
 /// that the handing ahead of an end never passes over the hooks of `open.log` (the module doc,
 /// Before a hook that ends a turn or a session). It gives the file that is left, with the kind of
-/// the error, where the policy leaves it, as a pass does.
+/// the error, where the policy leaves it, as a pass does, or `folder` where the system lets nobody into it.
 ///
 /// # Errors
 ///
 /// The error with which the policy ended the scan.
 fn sealed_as(folder: &Path, policy: &mut Asks<'_>) -> io::Result<Option<(PathBuf, io::ErrorKind)>> {
     loop {
-        let Some((open, kind)) = sealed(folder) else {
+        let Some((refused, kind)) = sealed(folder) else {
             return Ok(None);
         };
-        if !policy(&open, Held::BySystem(kind))? {
-            return Ok(Some((open, kind)));
+        if !policy(&refused, Held::BySystem(kind))? {
+            return Ok(Some((refused, kind)));
         }
     }
 }
 
 /// The files of `folder`, the folder of a harness, listed under the lock of the renames of this process
 /// ([`SEGMENTS`]), as a listing that a rename runs beside may name neither name of the file on Windows.
-/// With `policy`, a listing that the system refused now asks the policy again, as [`sealed_as`] does. Where the
-/// policy leaves the folder, and without one, this gives the kind of the error. A folder that went meanwhile
-/// holds nothing.
+/// With `policy`, a listing that the system refused now asks the policy again, as [`sealed_as`] does, and so does
+/// a folder that lists and that nobody enters ([`entered`]). Where the policy leaves the folder, and without one,
+/// this gives the kind of the error. A folder that went meanwhile holds nothing.
 ///
 /// # Errors
 ///
@@ -1529,7 +1571,7 @@ fn files_of(
     loop {
         let files = {
             let _renames = SEGMENTS.lock().unwrap_or_else(PoisonError::into_inner);
-            listed(folder).and_then(|files| {
+            entered(folder).and_then(|files| {
                 files
                     .map(|file| file.map(|file| file.path()))
                     .collect::<io::Result<Vec<PathBuf>>>()
@@ -1594,8 +1636,15 @@ fn scanned(home: &Path, mut seal: Option<Policy<'_>>) -> io::Result<Scan> {
         let folder = folder.path();
         if let Some(policy) = seal.as_deref_mut() {
             match sealed_as(&folder, policy) {
+                // Nothing in a folder that lets nobody in reads, so it waits whole.
+                Ok(Some((refused, kind))) if refused == folder => {
+                    scan.left.push((refused, kind));
+                    continue;
+                }
                 Ok(Some(refused)) => scan.left.push(refused),
-                Ok(None) => {}
+                Ok(None) => {
+                    scan.got.0.insert(folder.join(OPEN));
+                }
                 Err(error) => {
                     scan.ended = Some(error);
                     ordered(&mut scan.hooks);
@@ -1621,6 +1670,7 @@ fn scanned(home: &Path, mut seal: Option<Policy<'_>>) -> io::Result<Scan> {
                     return Ok(scan);
                 }
             };
+            scan.got.0.insert(folder.clone());
             #[cfg(test)]
             testing::folder_listed(&folder);
             let mut gone = false;
@@ -1651,6 +1701,7 @@ fn scanned(home: &Path, mut seal: Option<Policy<'_>>) -> io::Result<Scan> {
                             Read::Whole(segment) => {
                                 scan.hooks.extend(segment.hooks.iter().cloned());
                                 scan.segments.push(segment);
+                                scan.got.0.insert(path);
                             }
                             Read::Gone => {
                                 // A later file of its name, as a new `open.log`, is read.
@@ -2163,7 +2214,11 @@ pub fn drain_batched<W, G>(
     let tidied = aside::tidied(home, asides, &mut drained);
     match ended.and(settled).and(tidied) {
         Ok(()) => Ok(drained),
-        Err(error) => Err(Cut { error, drained }),
+        Err(error) => Err(Cut {
+            error,
+            drained,
+            got: Box::new(scan.got),
+        }),
     }
 }
 
@@ -2491,11 +2546,11 @@ pub trait Handing<W> {
     /// not wait for them (`LOCK_TRIES`), or that the system refused its lock or its read now; and
     /// with `held`, as `segment`, `open.log` each time that the system refused its rename now, as
     /// while another program holds it without the share of deletion, and the folder of a harness each
-    /// time that the system refused its listing now. `Ok(true)` asks for the lock, the read, the rename or the
-    /// listing (again), `Ok(false)` passes over it, where no hook in it has to come before, and an error ends
-    /// the handing before that segment, and the rest waits for a pass. So the reads of the segments
-    /// stop at a budget, and a writer that stopped inside its write holds the handing no longer
-    /// than the budget.
+    /// time that the system did not let the handing into it now, whatever it holds. `Ok(true)` asks
+    /// for the lock, the read, the rename or the listing (again), `Ok(false)` passes over it, where
+    /// no hook in it has to come before, and an error ends the handing before that segment, and the
+    /// rest waits for a pass. So the reads of the segments stop at a budget, and a writer that
+    /// stopped inside its write holds the handing no longer than the budget.
     ///
     /// # Errors
     ///
@@ -2525,7 +2580,8 @@ pub trait Handing<W> {
 /// [`there`] still finds, as a pass wrote it again under another name, ends the handing, so that
 /// no hook still in the spool is passed over. Each segment is read only where `handing` goes on to
 /// it ([`Handing::segment`]), and so is `open.log` after a rename that the system refused now;
-/// where it does not, the handing ends before any hook is handed, and every hook waits for a pass.
+/// where it ends there, no hook is handed, and every hook waits for a pass. A segment that it leaves stays
+/// for a pass with its hooks, and the others are handed.
 pub fn hand_until<W>(
     home: &Path,
     last: &Stamp,
@@ -2538,6 +2594,7 @@ pub fn hand_until<W>(
     let cut = scan.ended.is_some();
     let mut handed = Handed {
         ended: scan.ended,
+        got: scan.got,
         ..Handed::default()
     };
     let mut given = Vec::new();
@@ -2608,9 +2665,17 @@ pub struct Handed {
     segments: Vec<Segment>,
     /// What ended the handing before the last hook: the rest waits for a pass.
     ended: Option<io::Error>,
+    /// What the system let it have.
+    got: Got,
 }
 
 impl Handed {
+    /// What the system let the handing have.
+    #[must_use]
+    pub fn got(&self) -> &Got {
+        &self.got
+    }
+
     /// Whether the spool held nothing from before the hook: no hook was handed, and nothing is
     /// left to settle.
     #[must_use]
@@ -2924,6 +2989,16 @@ pub(crate) mod testing {
         closed
     }
 
+    /// Lets nobody enter `folder`, which every listing still shows.
+    #[cfg(unix)]
+    pub(crate) fn unentered(folder: &Path) -> Closed {
+        rights(folder, 0o600);
+        let closed = Closed(folder.to_owned());
+        assert!(std::fs::read_dir(folder).is_ok(), "it lists");
+        assert!(folder.join("none").try_exists().is_err(), "nobody enters");
+        closed
+    }
+
     impl Drop for Closed {
         fn drop(&mut self) {
             #[cfg(windows)]
@@ -2951,6 +3026,47 @@ pub(crate) mod testing {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode))
             .expect("the rights change");
+    }
+
+    /// A file that nobody reads for as long as this stands: held by a program without a share of it on
+    /// Windows, and without a right to read it on the other systems, as one that another user wrote.
+    pub(crate) struct Shut {
+        #[cfg(windows)]
+        _held: std::fs::File,
+        #[cfg(unix)]
+        file: PathBuf,
+    }
+
+    /// Shuts `file` against every read.
+    pub(crate) fn shut(file: &Path) -> Shut {
+        #[cfg(windows)]
+        let shut = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let mut options = std::fs::OpenOptions::new();
+            Shut {
+                _held: (options.read(true).share_mode(0).open(file)).expect("the file opens"),
+            }
+        };
+        #[cfg(unix)]
+        let shut = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let none = std::fs::Permissions::from_mode(0o000);
+            std::fs::set_permissions(file, none).expect("the rights change");
+            Shut {
+                file: file.to_owned(),
+            }
+        };
+        assert!(std::fs::read(file).is_err(), "nobody reads it");
+        shut
+    }
+
+    #[cfg(unix)]
+    impl Drop for Shut {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let own = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(&self.file, own).expect("the rights change back");
+        }
     }
 
     /// Refuses the next `seals` renames of `open.log` by the drain on this thread, as the system

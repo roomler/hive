@@ -209,32 +209,230 @@ fn an_end_passes_over_its_own_folder_once_the_passes_missed_it() {
     closed(started.running).expect("the store of the test closes");
 }
 
-/// The drain learns the sessions of the hooks that it can read beside a folder that it cannot enter, and keeps
-/// what it knows of the files in that folder.
+/// The ways to close a folder: nobody lists it, and on Unix also that it lists and nobody enters it.
+fn ways_to_close() -> Vec<fn(&Path) -> spool::testing::Closed> {
+    vec![
+        spool::testing::closed,
+        #[cfg(unix)]
+        spool::testing::unentered,
+    ]
+}
+
+/// A folder that nobody enters is missed as the folder, whether it lists or not and whatever it holds: an
+/// end passes over it once the passes missed it so often in a row, and the log names it and no file in it. The
+/// first handing that enters it forgets the mark.
 #[test]
-fn the_sessions_are_learned_beside_a_closed_folder() {
-    let home = TestHome::new("closed-learn").expect("a home of the test");
+fn a_folder_that_nobody_enters_is_missed_whole_whatever_it_holds() {
+    for (close, holds) in ways_to_close()
+        .into_iter()
+        .flat_map(|close| [(close, false), (close, true)])
+    {
+        let home = TestHome::new("closed-whole").expect("a home of the test");
+        let started = started(&home);
+        let drain = drain_of(&home, &started);
+        let own = folder_of(&home, HARNESS);
+        if holds {
+            spooled_at(&home, &stamp_at(1), &session_start("s"));
+        }
+        let shut = close(&own);
+        let said = said_by(&home, &drain, MISSES);
+        drain.learn();
+        let over = handed(&drain, an_end(), Duration::from_secs(20));
+        let read = handed(&drain, Whose::Every, SHORT).expect("it is told that it is cut");
+        let missed = [own.clone(), own.join(spool::OPEN)].map(|path| misses_of(&drain, &path));
+        drop(shut);
+        assert_eq!(missed, [MISSES, 0], "the folder alone is missed: {said:#?}");
+        let of_the_folder = format!("into the folder {} of the spool", own.display());
+        assert_eq!(hold(&said, &of_the_folder), 1, "{said:#?}");
+        assert_eq!(hold(&said, spool::OPEN), 0, "{said:#?}");
+        assert_eq!(over, None, "the end is not cut, and has nothing to hand");
+        assert!(read.0, "a read never passes over a folder");
+        let open = handed(&drain, an_end(), Duration::from_secs(20));
+        assert_eq!(open, holds.then_some((false, 1)));
+        assert_eq!(misses_of(&drain, &own), 0, "the handing entered it");
+        drop(drain);
+        closed(started.running).expect("the store of the test closes");
+    }
+}
+
+/// The mark is of the folder and not of what lies in it: where the folder opened and no pass saw it yet, an end
+/// asks again for an `open.log` that the system does not let go for a moment, and hands the hook before it.
+#[test]
+fn an_end_asks_again_for_a_file_in_a_folder_that_opened() {
+    let home = TestHome::new("closed-opened").expect("a home of the test");
     let started = started(&home);
     let drain = drain_of(&home, &started);
-    let other = folder_of(&home, OTHER);
-    let shut = spool::testing::closed(&other);
+    let own = folder_of(&home, HARNESS);
+    let shut = spool::testing::closed(&own);
+    said_by(&home, &drain, MISSES);
+    drop(shut);
+    assert_eq!(misses_of(&drain, &own), MISSES, "no pass saw it open");
     spooled_at(&home, &stamp_at(1), &session_start("s"));
-    drain.learn();
-    let known: Vec<Option<String>> = drain
-        .sessions
-        .lock()
-        .expect("the sessions")
-        .values()
-        .cloned()
-        .collect();
-    drop(shut);
-    assert_eq!(known, [Some("s".to_owned())]);
-    let shut = spool::testing::closed(&folder_of(&home, HARNESS));
-    drain.learn();
-    let known = drain.sessions.lock().expect("the sessions").len();
-    drop(shut);
-    assert_eq!(known, 1, "its folder is closed, and the file may be there");
+    spool::testing::refuse_seals(1);
+    let end = handed(&drain, an_end(), Duration::from_secs(20));
+    spool::testing::refuse_seals(0);
+    assert_eq!(end, Some((false, 1)));
     drop(drain);
+    closed(started.running).expect("the store of the test closes");
+}
+
+/// Passes that a busy keeper cuts count the closings of a folder in a row, and forget them once they enter it.
+#[test]
+fn a_pass_that_is_cut_forgets_a_folder_that_opened() {
+    let home = TestHome::new("closed-cut").expect("a home of the test");
+    let own = folder_of(&home, HARNESS);
+    folder_of(&home, OTHER);
+    let body = b"{}";
+    spool::keep(home.folder(), OTHER, &stamp_at(1), body, &spool::BOUND).expect("it is kept");
+    let misses = Mutex::new(HashMap::new());
+    let mut said = Vec::new();
+    let mut counts = Vec::new();
+    for is_closed in [true, false, true, false, true, true, true, true] {
+        let shut = is_closed.then(|| spool::testing::closed(&own));
+        let (tick, ticks) = mpsc::channel::<()>();
+        drop(tick);
+        passes(
+            home.folder(),
+            &ticks,
+            &AtomicBool::new(false),
+            &misses,
+            || Ok(Back::default()),
+            || {
+                let cut = spool::drain(home.folder(), |_, _| Err(io::Error::other("busy")));
+                assert!(cut.is_err(), "the keeper is busy at each pass");
+                cut
+            },
+            |line| said.push(line),
+        );
+        drop(shut);
+        let misses = misses.lock().expect("the misses");
+        counts.push(misses.get(&own).copied().unwrap_or(0));
+    }
+    assert_eq!(counts, [1, 0, 1, 0, 1, 2, 3, 4]);
+    let of_the_folder = format!("into the folder {} of the spool", own.display());
+    assert_eq!(hold(&said, &of_the_folder), 1, "{said:#?}");
+}
+
+/// An `open.log` that the system does not let the passes move is never passed over by an end of its own
+/// harness, so the log says that such an end is held up, and that none is by the file of another harness.
+#[test]
+fn the_log_says_what_waits_for_an_appended_file() {
+    let home = TestHome::new("open-log-said").expect("a home of the test");
+    let started = started(&home);
+    let drain = drain_of(&home, &started);
+    for harness in [HARNESS, OTHER] {
+        folder_of(&home, harness);
+        let input = session_start("s");
+        spool::keep(
+            home.folder(),
+            harness,
+            &stamp_at(1),
+            input.as_bytes(),
+            &spool::BOUND,
+        )
+        .expect("it is kept");
+    }
+    spool::testing::refuse_seals(2 * MISSES);
+    let said = said_by(&home, &drain, MISSES);
+    spool::testing::refuse_seals(1_000);
+    let end = handed(&drain, an_end(), SHORT);
+    spool::testing::refuse_seals(0);
+    assert_eq!(end, Some((true, 0)), "its own is never passed over");
+    let of = |harness: &str| {
+        let file = home.folder().join(SPOOL).join(harness).join(spool::OPEN);
+        let lines: Vec<&String> = said
+            .iter()
+            .filter(|line| line.contains(&file.display().to_string()))
+            .collect();
+        assert_eq!(lines.len(), 1, "it is said once: {said:#?}");
+        lines[0].clone()
+    };
+    let own = of(HARNESS);
+    assert!(
+        own.ends_with("that ends a turn or a session is held up"),
+        "{own}"
+    );
+    assert!(
+        own.contains("confirms the standing rules or turns steer on is refused as busy"),
+        "{own}"
+    );
+    let other = of(OTHER);
+    assert!(
+        other.ends_with("no hook that ends a turn or a session waits for them"),
+        "{other}"
+    );
+    drop(drain);
+    closed(started.running).expect("the store of the test closes");
+}
+
+/// The drain learns the sessions of the hooks that it can read beside a folder that it cannot enter, whatever
+/// that folder holds, and keeps what it knows of the files in it.
+#[test]
+fn the_sessions_are_learned_beside_a_closed_folder() {
+    for close in ways_to_close() {
+        let home = TestHome::new("closed-learn").expect("a home of the test");
+        let started = started(&home);
+        let drain = drain_of(&home, &started);
+        let other = folder_of(&home, OTHER);
+        spool::keep(home.folder(), OTHER, &stamp_at(1), b"{}", &spool::BOUND).expect("it is kept");
+        let shut = close(&other);
+        spooled_at(&home, &stamp_at(1), &session_start("s"));
+        drain.learn();
+        let known: Vec<Option<String>> = drain
+            .sessions
+            .lock()
+            .expect("the sessions")
+            .values()
+            .cloned()
+            .collect();
+        drop(shut);
+        assert_eq!(known, [Some("s".to_owned())]);
+        let shut = close(&folder_of(&home, HARNESS));
+        drain.learn();
+        let known = drain.sessions.lock().expect("the sessions").len();
+        drop(shut);
+        assert_eq!(known, 1, "its folder is closed, and the file may be there");
+        drop(drain);
+        closed(started.running).expect("the store of the test closes");
+    }
+}
+
+/// A handing that hangs inside a call of the system holds no command past the deadline, and what it hands once
+/// it comes back is settled all the same.
+#[test]
+fn a_handing_that_does_not_come_back_is_waited_for_no_longer_than_the_deadline() {
+    let home = TestHome::new("closed-hangs").expect("a home of the test");
+    let started = started(&home);
+    let (back, comes) = mpsc::channel::<()>();
+    let (told, settled) = mpsc::channel();
+    let comes = Mutex::new(comes);
+    let before: HandAhead = Arc::new(move |_: &End, _: &mut Deadline| {
+        let comes = comes.lock().unwrap_or_else(PoisonError::into_inner);
+        comes.recv().expect("the test lets it go");
+        let told = told.clone();
+        Some(Ahead {
+            given: Vec::new(),
+            cut: false,
+            waits: Vec::new(),
+            flying: Flying::default(),
+            settle: Box::new(move |_| told.send(()).expect("the test waits")),
+        })
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime of the test");
+    let hand = Hand::default();
+    let within = (hand.deadline(), hand.deadline());
+    let hub = Arc::clone(&started.hub);
+    let waits = runtime.spawn(after_every_hook(hub, before, within));
+    assert!(settled.try_recv().is_err(), "it hangs");
+    hand.pass();
+    let holds_all = runtime.block_on(waits).expect("it does not panic");
+    assert!(!holds_all, "nobody knows what it would have handed");
+    back.send(()).expect("it still hangs");
+    settled.recv().expect("it is settled");
+    drop(runtime);
     closed(started.running).expect("the store of the test closes");
 }
 
