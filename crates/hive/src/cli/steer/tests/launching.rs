@@ -3,6 +3,7 @@
 //! is refused before anything does.
 
 use std::ffi::OsString;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use hive_core::clock::Draw;
@@ -90,7 +91,7 @@ impl At {
         stub: &Stub,
         folder: &Path,
         words: &[&str],
-        input: &[u8],
+        input: impl Read,
         env: &dyn Fn(&str) -> Option<OsString>,
     ) -> Ran {
         let here = Here {
@@ -110,7 +111,7 @@ impl At {
 fn called(
     home: &Path,
     words: &[&str],
-    mut input: &[u8],
+    mut input: impl Read,
     does: impl FnOnce(&mut Call<'_, '_>) -> Code,
 ) -> Ran {
     let (mut output, mut errors) = (Vec::new(), Vec::new());
@@ -243,6 +244,91 @@ fn a_launch_of_a_script_asks_nothing_and_leaves_the_tier_to_the_router() {
     );
 }
 
+/// The answer of a person to the question, before which something happens.
+struct Meanwhile<F>(Option<F>, &'static [u8]);
+
+impl<F: FnOnce()> Read for Meanwhile<F> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        if let Some(happens) = self.0.take() {
+            happens();
+        }
+        self.1.read(into)
+    }
+}
+
+/// Makes `link` a link to the folder `target`: a junction on Windows, which needs no right of its own.
+fn link_to(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("the link is made");
+    #[cfg(windows)]
+    {
+        let mut made = std::process::Command::new("cmd");
+        made.args(["/D", "/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target);
+        let made = made.output().expect("mklink runs");
+        assert!(made.status.success(), "a junction is made: {made:?}");
+    }
+}
+
+/// Takes such a link away, and nothing of the folder to which it leads.
+fn unlink(link: &Path) {
+    let gone = if cfg!(windows) {
+        std::fs::remove_dir(link)
+    } else {
+        std::fs::remove_file(link)
+    };
+    gone.expect("the link goes");
+}
+
+/// The launch goes to the folder that the question showed, or nowhere. The question waits as long as the person
+/// does, and the daemon looks for the folder by its name: so where a link was turned meanwhile, where one took the
+/// name of the folder, or where the folder went, the yes sends nothing, and the words say why.
+#[test]
+fn a_yes_for_a_folder_that_leads_elsewhere_by_now_launches_nothing() {
+    let at = At::new("steer-launch-moved");
+    let [shop, farm, link] = ["shop", "farm", "link"].map(|name| at.folder(name));
+    let to_shop = at.workspace("shop");
+    link_to(&shop, &link);
+    let launch = |folder: &Path, meanwhile: &dyn Fn()| {
+        let stub = takes();
+        let input = Meanwhile(Some(meanwhile), b"yes\n");
+        let ran = at.launch_with(&stub, folder, &["--brief", "Go on."], input, &|_| None);
+        assert!(ran.errors.contains("Type yes"), "it asks: {}", ran.errors);
+        (ran, stub)
+    };
+    let refused = |folder: &Path, meanwhile: &dyn Fn(), code, says: &str| {
+        let (ran, stub) = launch(folder, meanwhile);
+        assert_eq!(ran.code, code, "{}", ran.errors);
+        let nothing = "hive steer launch: Nothing was launched: the folder ";
+        assert!(ran.errors.contains(nothing), "{}", ran.errors);
+        assert!(ran.errors.contains(says), "{says:?}: {}", ran.errors);
+        assert!(stub.commands.borrow().is_empty(), "nothing is sent");
+    };
+    let leads = format!(
+        " leads to {} now, and led to {} as this command began.",
+        folder_there(&farm).expect("it stands").as_str(),
+        folder_there(&shop).expect("it stands").as_str()
+    );
+
+    let (ran, stub) = launch(&link, &|| {});
+    assert_eq!(ran.code, Code::Done, "{}", ran.errors);
+    assert_eq!(body(&stub).1["workspace"], json!(to_shop));
+
+    let turned = || {
+        unlink(&link);
+        link_to(&farm, &link);
+    };
+    refused(&link, &turned, Code::Failed, &leads);
+    let taken = || {
+        std::fs::remove_dir(&shop).expect("the folder goes");
+        link_to(&farm, &shop);
+    };
+    refused(&shop, &taken, Code::Failed, &leads);
+    let gone = || std::fs::remove_dir(&farm).expect("the folder goes");
+    refused(&farm, &gone, Code::NotThere, " is not there any more.");
+}
+
 /// The sessions that work in the folder are said and the launch is not refused for them, and so is a profile
 /// that the shell names and that the session will not run on.
 #[test]
@@ -270,7 +356,7 @@ fn the_question_says_who_works_there_already_and_which_profile_it_is_not() {
         let env = |name: &str| -> Option<OsString> {
             (name == "CLAUDE_CONFIG_DIR").then(|| named.clone().map(PathBuf::into_os_string))?
         };
-        let ran = at.launch_with(&stub, &shop, &words, b"yes\n", &env);
+        let ran = at.launch_with(&stub, &shop, &words, &b"yes\n"[..], &env);
         assert_eq!(ran.code, Code::Done, "{}", ran.errors);
         assert!(
             ran.errors
@@ -452,7 +538,7 @@ fn a_launch_and_a_prompt_that_got_no_answer_may_stand() {
         let prompted = called(
             Path::new("home"),
             &["steer", "prompt", SESSION, "Go on."],
-            b"",
+            &b""[..],
             |call| launch::prompt(call, &stub),
         );
         assert_eq!(stub.commands.borrow().len(), 2, "both are sent");
@@ -469,7 +555,7 @@ fn a_prompt_goes_to_the_session_with_its_text() {
     let prompts = |words: &[&str]| {
         let stub = Stub::new(Then::Took);
         let words: Vec<&str> = ["steer", "prompt"].iter().chain(words).copied().collect();
-        let ran = called(Path::new("home"), &words, b"", |call| {
+        let ran = called(Path::new("home"), &words, &b""[..], |call| {
             launch::prompt(call, &stub)
         });
         (stub, ran)
