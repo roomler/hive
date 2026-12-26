@@ -1,9 +1,12 @@
 //! `hive steer`: the person's actions of the cockpit on the command line (B38,
 //! `docs/concepts/cockpit.md`, Panels).
 //!
-//! Every action is a command of the API with the person as its actor, as it is in the terminal UI
-//! and in the browser: the command line has no path of its own. `hive steer` groups them:
+//! Every action but the turn of the setting is a command of the API with the person as its actor, as it
+//! is in the terminal UI and in the browser. `hive steer` groups them:
 //!
+//! - `hive steer on` and `hive steer off`: turn the setting steer of the installation, without which
+//!   nothing goes from Hive into a session. They are no command of the API, so no page turns it
+//!   ([`switch`]).
 //! - `hive steer launch [<folder>]`: starts a session of Claude Code in a folder of a project, with the
 //!   person's brief, `sessions.launch`. It says what the session would run on and asks once more, unless
 //!   `--yes` gives the answer ([`launch`]).
@@ -24,6 +27,7 @@
 pub mod launch;
 pub mod rules;
 pub mod session;
+pub mod switch;
 
 #[cfg(test)]
 mod tests;
@@ -39,10 +43,10 @@ pub const COMMAND: Command = Command {
     phase: 2,
     block: "B38",
     kind: Kind::Local,
-    about: "Launches, prompts and stops a session, and confirms your rules.",
+    about: "Turns steer on or off, launches, prompts and stops a session.",
     words: &[],
     clashes: &[],
-    subcommands: &[LAUNCH, PROMPT, STOP, PAUSE, RULES],
+    subcommands: &[ON, OFF, LAUNCH, PROMPT, STOP, PAUSE, RULES],
     run: Run::Group,
 };
 
@@ -72,6 +76,41 @@ pub const YES: Word = Word {
     many: false,
     required: false,
     about: "Stops without asking once more.",
+};
+
+/// The word that turns steer off beside sessions that Hive launched and that have no end.
+pub const LEAVES: Word = Word {
+    name: "--yes",
+    value: Value::Flag,
+    many: false,
+    required: false,
+    about: "Also while a session that Hive launched has no end.",
+};
+
+/// `hive steer on`.
+pub const ON: Command = Command {
+    name: "on",
+    phase: 2,
+    block: "B38",
+    kind: Kind::Local,
+    about: "Lets your answers in Hive reach the sessions that it launched.",
+    words: &[JSON],
+    clashes: &[],
+    subcommands: &[],
+    run: Run::Parsed(switch::on),
+};
+
+/// `hive steer off`.
+pub const OFF: Command = Command {
+    name: "off",
+    phase: 2,
+    block: "B38",
+    kind: Kind::Local,
+    about: "Turns steer off: nothing goes from Hive into a session.",
+    words: &[LEAVES, JSON],
+    clashes: &[],
+    subcommands: &[],
+    run: Run::Parsed(switch::off),
 };
 
 /// `hive steer launch [<folder>]`.

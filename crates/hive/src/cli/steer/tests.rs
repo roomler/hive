@@ -10,6 +10,7 @@ mod hub;
 mod launching;
 mod rules;
 mod second;
+mod switch;
 
 use std::cell::RefCell;
 use std::io;
