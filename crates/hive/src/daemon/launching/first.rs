@@ -11,6 +11,7 @@
 //! | definitions | none: the session runs as the person's own configuration makes it | a role |
 //! | bodies | the brief and each prompt, kept as it was written once it is searched (`texts.rs`) | a text that holds a value of the vault, and one that cannot be searched |
 //! | definitions of a run | what the files define for the project now, as for a run that a hook opens | nothing |
+//! | sanitizer | that of the daemon itself, which is given what the file `sanitizer.toml` adds | nothing |
 //!
 //! Everything else is refused, and each refusal says in plain words what is missing
 //! ([`NotLaunched`]). It is refused before the launch is recorded, so nothing is half done: what the
@@ -75,14 +76,15 @@ pub struct First {
 }
 
 /// The seams of a launch over `files`, with the program of the harness that this node has and the settings
-/// that its administrator manages. `guard` is the sanitizer of the home, by which each text that is sent is
-/// searched (`texts.rs`).
+/// that its administrator manages. `guard` is the sanitizer of the daemon, by which each text that is sent is
+/// searched (`texts.rs`) and the keeper of the session masks what the session writes.
 pub fn seams(files: OfFiles, guard: Option<HomeSanitizer>) -> LaunchSeams {
     // The first on the path of the daemon, or the one that the vendor puts below the folder of the user.
     let found = claude(&Real).map(|(program, _)| program);
     LaunchSeams {
         placement: Some(Arc::new(ByTheRouter)),
-        bodies: Some(Arc::new(Texts(guard))),
+        bodies: Some(Arc::new(Texts(guard.clone()))),
+        sanitizer: guard,
         ..seams_with(files, startable(found), Real.managed_settings())
     }
 }
@@ -94,6 +96,7 @@ fn seams_with(files: OfFiles, program: Option<PathBuf>, managed: Vec<PathBuf>) -
         managed: managed.clone(),
     });
     LaunchSeams {
+        placement: None,
         workspace: Some(Arc::clone(&first) as Arc<dyn Workspaces>),
         profile: Some(Arc::clone(&first) as Arc<dyn Profiles>),
         logins: Some(Arc::clone(&first) as Arc<dyn Logins>),
@@ -101,8 +104,8 @@ fn seams_with(files: OfFiles, program: Option<PathBuf>, managed: Vec<PathBuf>) -
         runs: Some(first),
         program,
         managed,
-        // What is not named here is a seam that is not given.
-        ..LaunchSeams::default()
+        bodies: None,
+        sanitizer: None,
     }
 }
 

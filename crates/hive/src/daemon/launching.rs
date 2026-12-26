@@ -87,6 +87,7 @@ use hive_store::contract::{Entry, Reader, Scope};
 use super::defined::OfFiles;
 use super::inbox::send::{HeldSessions, Says, ToSession, Told};
 use super::launched;
+use super::launched::commands::LaunchSeams;
 use super::launched::keeper::REACH;
 use super::launched::part::{
     Answers, Given, Intake, KEPT, Keeper, Launched, Lets, NotHeld, SESSIONS, Versions, folders_in,
@@ -120,6 +121,8 @@ pub struct Launching {
     stands: Option<Stands>,
     /// The definition files and the sanitizer of the home that it was told of ([`Part::may_launch_by`]).
     by: Option<(OfFiles, Option<HomeSanitizer>)>,
+    /// The sanitizer of the home that it was told of ([`Part::masks_by`]).
+    masks: Option<HomeSanitizer>,
     /// The thread that tries the start again, where one does.
     again: Option<Again>,
 }
@@ -442,6 +445,10 @@ impl Part for Launching {
         self.stands = Some(Arc::clone(stands));
     }
 
+    fn masks_by(&mut self, guard: &HomeSanitizer) {
+        self.masks = Some(guard.clone());
+    }
+
     fn may_launch_by(&mut self, files: &OfFiles, guard: Option<&HomeSanitizer>) {
         self.by = Some((files.clone(), guard.cloned()));
     }
@@ -465,6 +472,7 @@ impl Part for Launching {
             held: Arc::clone(&self.held),
             stands: self.stands.clone(),
             by: self.by.clone(),
+            masks: self.masks.clone(),
             again: None,
         };
         match again.once_it_lists(with) {
@@ -602,6 +610,26 @@ impl Launching {
         })
     }
 
+    /// The seams of a launch while steer is on. While it is off there is the sanitizer alone, for the sessions that
+    /// run from before: the door refuses a launch then. Each is named, so that a later one is asked about here too.
+    fn seams(&self) -> LaunchSeams {
+        match self.by.clone() {
+            Some((files, guard)) => first::seams(files, guard),
+            None => LaunchSeams {
+                placement: None,
+                workspace: None,
+                profile: None,
+                logins: None,
+                definitions: None,
+                runs: None,
+                program: None,
+                managed: Vec::new(),
+                bodies: None,
+                sanitizer: self.masks.clone(),
+            },
+        }
+    }
+
     /// Whether the daemon stopped the part.
     fn stopped(&self) -> bool {
         self.held
@@ -626,9 +654,7 @@ impl Launching {
             }),
             entropy: Arc::new(SystemEntropy),
             declaration,
-            seams: (self.by.clone())
-                .map(|(files, guard)| first::seams(files, guard))
-                .unwrap_or_default(),
+            seams: self.seams(),
         });
         // Named before the start, which sends the prompts that an earlier daemon kept.
         launched.asks(Arc::new(Still(Arc::downgrade(with.writer))));
@@ -691,7 +717,7 @@ mod tests {
     use hive_testkit::runner::home::Home;
     use serde_json::{Value, json};
 
-    use super::super::diagnostics::Diagnostics;
+    use super::super::diagnostics::{Diagnostics, Queue};
     use super::super::hub::testing::{Hubbed, hub_with};
     use super::super::hub::{self, Hub, NotWritten};
     use super::super::launched::part::{PENDING, Pending};
@@ -834,29 +860,34 @@ mod tests {
         part: Launching,
         /// Whether the home is still the daemon's.
         stands: Arc<AtomicBool>,
+        /// What the part says in the log of the daemon.
+        said: Queue,
     }
 
     impl<'a> Tried<'a> {
-        /// The part started over `home` and `told`, with this grace of its stop.
+        /// The part started over `home` and `told`, with a sanitizer and with this grace of its stop.
         fn over(home: &'a Home, told: Told, grace: std::time::Duration) -> Self {
             let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+            let (diagnostics, said) = Diagnostics::new();
             let mut tried = Self {
                 home,
                 told: Arc::new(told),
                 clock: Arc::new(SimulatedClock::new(at)),
                 part: Launching::default(),
                 stands: Arc::new(AtomicBool::new(true)),
+                said,
             };
             let stands = Arc::clone(&tried.stands);
             let stands: Stands = Arc::new(move || stands.load(Ordering::SeqCst));
             tried.part.home_stands(&stands);
+            tried.part.masks_by(&guarding().0);
             let writer: Arc<dyn Write> = Arc::clone(&tried.told) as Arc<dyn Write>;
             let clock: Arc<dyn Clock> = Arc::clone(&tried.clock) as Arc<dyn Clock>;
             tried
                 .part
                 .start(&With {
                     home: home.folder(),
-                    diagnostics: &Diagnostics::new().0,
+                    diagnostics: &diagnostics,
                     writer: &writer,
                     clock: &clock,
                     port: 0,
@@ -932,7 +963,8 @@ mod tests {
     /// A folder that lists again ends that without a restart: the part starts, the hub is told of the sessions
     /// that Hive launched, and the word in the home is gone. The answers to permissions go to it from then on,
     /// and until then to one that holds no session, so that each is said to wait. A part that stopped meanwhile
-    /// starts no more, and neither does one whose home is another's by then.
+    /// starts no more, and neither does one whose home is another's by then. The one that starts has the sanitizer
+    /// that the daemon gave at first.
     #[test]
     fn a_folder_of_sessions_that_lists_again_starts_the_part() {
         #[derive(Clone, Copy, PartialEq, Debug)]
@@ -979,6 +1011,8 @@ mod tests {
                 starts.then(|| Some("2.1.4".to_owned())),
                 "{meanwhile:?}"
             );
+            let said = tried.said.taken();
+            assert!(!said.contains("the seam of the sanitizer"), "{said}");
             tried.part.stop();
         }
     }
@@ -1215,6 +1249,26 @@ mod tests {
             }),
         });
         (launch.expect("a launch"), (run, agent, session))
+    }
+
+    /// With steer off the part launches nothing, and the keepers of the sessions that run from before are handed
+    /// what the sanitizer of the daemon goes by all the same.
+    #[test]
+    fn the_part_masks_by_the_sanitizer_of_the_daemon_also_while_steer_is_off() {
+        let (of_the_daemon, ..) = crate::sanitizer::tests::guarding();
+        let mut part = Launching::default();
+        assert!(part.seams().sanitizer.is_none(), "nobody told it of one");
+        part.masks_by(&of_the_daemon);
+        let seams = part.seams();
+        assert!(seams.placement.is_none() && seams.program.is_none());
+        let given = seams.sanitizer.expect("the part is given the sanitizer");
+        let stood = given.stands();
+        of_the_daemon.adds(hive_registry::kinds::sanitizer::InForce::default());
+        assert_ne!(
+            given.stands(),
+            stood,
+            "it is another than that of the daemon"
+        );
     }
 
     /// A session that the start knew and that the part does not hold is still one that this home launched while

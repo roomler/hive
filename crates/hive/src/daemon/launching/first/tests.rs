@@ -13,6 +13,7 @@ use hive_core::spine::RunOutcome;
 use hive_core::time::Timestamp;
 use hive_orch::inbox::record::Inbox;
 use hive_registry::file::Disk as FilesOnDisk;
+use hive_registry::kinds::sanitizer::InForce;
 use hive_store::contract::{Blobs, Reader, StoreError};
 use hive_store::ingest::Home;
 use hive_store::ingest::places::Disk;
@@ -25,6 +26,7 @@ use crate::daemon::placing::world::link_to_folder;
 use crate::daemon::served::Writing;
 use crate::daemon::through::Appends;
 use crate::enforce::launch::{Left, NoLaunch};
+use crate::sanitizer::tests::guarding;
 use crate::setup::claude::files::OsFiles;
 use crate::setup::claude::{Context, OsDaemon, run as setup};
 
@@ -416,6 +418,23 @@ fn a_launch_in_a_role_is_refused_and_a_run_names_what_the_files_define() {
     assert!(
         !shop.definitions.is_empty(),
         "the file of the project counts for its run"
+    );
+}
+
+/// The keeper of a session masks by the sanitizer of the daemon itself, so what the file `sanitizer.toml` adds
+/// reaches it too. One of its own would know the vault alone.
+#[test]
+fn a_launch_is_given_the_sanitizer_that_the_daemon_goes_by() {
+    let (of_the_daemon, ..) = guarding();
+    let files = Placed::new("first-sanitizer").first().files;
+    let given = seams(files, Some(of_the_daemon.clone())).sanitizer;
+    let given = given.expect("the daemon gives a launch its sanitizer");
+    let stood = given.stands();
+    of_the_daemon.adds(InForce::default());
+    assert_ne!(
+        given.stands(),
+        stood,
+        "a launch is given another sanitizer than the one that the daemon is told of sanitizer.toml"
     );
 }
 
