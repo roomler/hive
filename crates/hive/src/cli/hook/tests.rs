@@ -399,6 +399,34 @@ fn the_hook_of_a_launch_states_the_version_and_no_other_does() {
     }
 }
 
+/// The hook of a launch says to the daemon how long it waits at the most. That is less where the start of its process
+/// took a part of its budget, here all of it. Nobody waits for another hook, and it says nothing.
+#[test]
+fn the_hook_of_a_launch_says_how_long_it_waits_and_no_other_does() {
+    let long_ago = Timestamp::from_unix_millis(0).expect("a time");
+    let short = Duration::from_secs(7);
+    let late = Around {
+        wait: short,
+        made: Some(long_ago),
+        ..of_the_launch(1, TESTED)
+    };
+    for (around, wanted) in [
+        (of_the_launch(1, TESTED), vec![HEARD_WITHIN]),
+        (late, vec![short]),
+        (around(1), Vec::new()),
+    ] {
+        let daemon = Daemon::start(Some(answer("200 OK", GO_ON)));
+        let _ = shim_of(daemon.home.folder(), INPUT, &around);
+        let heard = daemon.heard();
+        let said: Vec<Duration> = heard
+            .split("\r\n")
+            .filter_map(|line| line.strip_prefix(WAITS)?.strip_prefix(": "))
+            .map(|ms| Duration::from_millis(ms.parse().expect("a number")))
+            .collect();
+        assert_eq!(said, wanted, "{heard}");
+    }
+}
+
 /// A hook reads the version of the variable of the launch only where its words say that the launch
 /// gave it, for Claude Code alone, and only where the variable reads as a version.
 #[test]
@@ -602,7 +630,8 @@ fn the_hook_of_a_launch_waits_longer_before_a_call_that_starts_workers() {
         assert_eq!(after(&launch, "claude-code", &call, 0), longer, "{tool}");
         let late = Duration::from_millis(300);
         let (wait, closed) = after(&launch, "claude-code", &call, 4_200);
-        assert_eq!((wait, closed), (late, CLOSED_WAIT), "{tool}: what is left");
+        let most = CLOSED_WAIT.min(late);
+        assert_eq!((wait, closed), (late, most), "{tool}: what is left");
         assert_eq!(after(&setup, "claude-code", &call, 0), as_before, "{tool}");
         assert_eq!(after(&launch, "another", &call, 0), as_before, "{tool}");
         let result = input("PostToolUse", tool);
@@ -620,6 +649,89 @@ fn the_hook_of_a_launch_waits_longer_before_a_call_that_starts_workers() {
             "{other}"
         );
     }
+}
+
+/// The hook of a launch refuses a closed call before the harness cancels it, however long its process took to
+/// start: the call of a hook that is cancelled goes on. The wait here is longer than the start may leave.
+#[test]
+fn the_hook_of_a_launch_waits_at_a_closed_call_for_what_its_start_left_of_the_budget() {
+    let made = stamp(0).at;
+    let ms = Duration::from_millis;
+    let launch = Around {
+        made: Some(made),
+        stated: HarnessVersion::from_reported("2.1.0").ok(),
+        closed: ms(2_000),
+        ..Around::here("claude-code", &[])
+    };
+    let after = |here: &Around, input: &str, spent: u64| {
+        let clock = SimulatedClock::new(made);
+        clock.advance(hive_core::time::Duration::from_millis(spent).expect("a duration"));
+        here.waits_for("claude-code", input.as_bytes(), &clock)
+    };
+    let call = |tool: &str| {
+        format!(r#"{{"hook_event_name":"PreToolUse","session_id":"one","tool_name":"{tool}"}}"#)
+    };
+    for (spent, closed) in [
+        (0, ms(2_000)),
+        (2_490, ms(2_000)),
+        (3_000, ms(1_500)),
+        (4_400, ms(100)),
+        (4_480, ANSWER_WAIT),
+        (60_000, ANSWER_WAIT),
+    ] {
+        for tool in ["Bash", "Read", "Agent"] {
+            let (wait, most) = after(&launch, &call(tool), spent);
+            assert_eq!(most, closed, "{tool} after {spent} ms");
+            if tool != "Agent" {
+                assert_eq!(wait, ANSWER_WAIT, "{tool}: an open point waits no longer");
+            }
+            let ends = ms(spent) + most.max(wait) + KEEP_ROOM;
+            assert!(
+                spent > 4_470 || ends <= Duration::from_secs(u64::from(TIMEOUT)),
+                "{tool} after {spent} ms: the refusal and the keep fit in what the harness gives"
+            );
+        }
+        // What else a rule can close, and an input that does not read.
+        for input in [
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"one","prompt":"go on"}"#,
+            r#"{"hook_event_name":"PermissionRequest","session_id":"one","tool_name":"Bash"}"#,
+            r#"{"hook_event_name":"SubagentStop","session_id":"one","agent_id":"two"}"#,
+            r#"{"hook_event_name":"PreToolUse","tool_name":"Bash""#,
+        ] {
+            let waits = after(&launch, input, spent);
+            assert_eq!(waits, (ANSWER_WAIT, closed), "{input} after {spent} ms");
+        }
+    }
+    let unknown = Around {
+        made: None,
+        ..launch.clone()
+    };
+    assert_eq!(after(&unknown, &call("Bash"), 4_400).1, ms(2_000));
+    // Nothing is left to cut there, so the program begins with a short wait.
+    assert!(closed_wait(None) <= ms(250));
+    assert_eq!(closed_wait(Some(made)), CLOSED_WAIT);
+    let setup = Around {
+        stated: None,
+        ..launch
+    };
+    assert_eq!(
+        after(&setup, &call("Bash"), 4_400),
+        (ANSWER_WAIT, ms(2_000)),
+        "nobody waits for a hook of setup at a call, and it refuses nothing"
+    );
+}
+
+/// Where a rule searches a text and one closes its point, the shim waits for as long as the longer wait of the two,
+/// whichever that is.
+#[test]
+fn a_text_that_is_searched_at_a_closed_point_has_the_longer_wait() {
+    let ms = Duration::from_millis;
+    let (wait, short, long) = (ms(30), ms(250), ms(2_000));
+    assert_eq!(waits_on(wait, None, None), wait);
+    assert_eq!(waits_on(wait, Some(short), None), short);
+    assert_eq!(waits_on(wait, None, Some(short)), short);
+    assert_eq!(waits_on(wait, Some(short), Some(long)), long);
+    assert_eq!(waits_on(wait, Some(long), Some(short)), long);
 }
 
 /// The wait at a point that the harness waits for stays within the budget of the hook, counted
@@ -1650,6 +1762,14 @@ fn publish_a_rule(home: &Path, unreachable: Unreachable) {
 
 /// Publishes the table as [`publish_a_rule`] does, of a rule on the point `at` that matches `when`.
 fn publish_at(home: &Path, at: Point, when: When, unreachable: Unreachable) {
+    let definitions = no_bash(at, when, unreachable);
+    let (_rules, said) =
+        Rules::start(home, Ok(definitions), Arc::new(NoProfiles), false).expect("the asker starts");
+    assert_eq!(said, Vec::<String>::new(), "the table is written");
+}
+
+/// The definitions that hold that one rule.
+fn no_bash(at: Point, when: When, unreachable: Unreachable) -> Definitions {
     let rule = Definition {
         name: "no-bash".parse().expect("a name of a rule"),
         at: vec![at],
@@ -1660,13 +1780,10 @@ fn publish_at(home: &Path, at: Point, when: When, unreachable: Unreachable) {
         unreachable,
         reports: false,
     };
-    let definitions = Definitions {
+    Definitions {
         rules: vec![rule],
         ..Definitions::default()
-    };
-    let (_rules, said) =
-        Rules::start(home, Ok(definitions), Arc::new(NoProfiles), false).expect("the asker starts");
-    assert_eq!(said, Vec::<String>::new(), "the table is written");
+    }
 }
 
 /// What the hook of a launch takes from around it, with the version `version` stated.
@@ -1925,11 +2042,16 @@ fn a_daemon_that_gives_no_answer_of_the_rules_leaves_a_closed_point_closed() {
 
 /// Publishes in `home` the table of a list that holds the rules of the sanitizer and no other.
 fn publish_the_sanitizer(home: &Path) {
+    publish_beside_the_sanitizer(home, Definitions::default());
+}
+
+/// Publishes it with the rules of `definitions` behind those of the sanitizer.
+fn publish_beside_the_sanitizer(home: &Path, definitions: Definitions) {
     let (sanitizer, ..) = guarding();
     let guards = Arc::new(HomeGuards::new(sanitizer));
     let (_rules, said) = Rules::start_guarded(
         home,
-        Ok(Definitions::default()),
+        Ok(definitions),
         Arc::new(NoProfiles),
         false,
         Arc::new(NoSpawns),
@@ -2073,6 +2195,37 @@ fn an_answer_that_comes_late_to_a_searched_text_goes_to_the_harness() {
         let ended = shim.join().expect("the shim ends");
         assert_eq!(ended, (Delivered::Answered, GO_ON.as_bytes().to_vec()));
     }
+}
+
+/// So does the one that comes after the wait of a searched text, and before the longer one of a point that a rule of
+/// the person closes as well. The daemon answers only once other hooks at such a point have gone their whole way with
+/// no daemon: one that waited no longer than for a searched text would have refused by then as well.
+#[test]
+fn an_answer_that_comes_late_to_a_searched_text_at_a_closed_point_goes_to_the_harness() {
+    let [prompt, _] = with_a_value();
+    let daemon = Daemon::holding(answer("200 OK", GO_ON));
+    let home = daemon.home.folder().to_owned();
+    let nobody = Home::new("shim-closed").expect("a home of the test");
+    for home in [&home, nobody.folder()] {
+        let closes = no_bash(Point::PromptSubmitted, When::default(), Unreachable::Closed);
+        publish_beside_the_sanitizer(home, closes);
+    }
+    let around = |n| Around {
+        wait: Duration::ZERO,
+        waited: Duration::ZERO,
+        ..of_the_launch(n, TESTED)
+    };
+    let (input, waits) = (prompt.clone(), around(1));
+    let shim = thread::spawn(move || shim_of(&home, &input, &waits));
+    daemon.heard();
+    for n in 2..12 {
+        let (delivered, _) = shim_of(nobody.folder(), &prompt, &around(n));
+        assert!(matches!(delivered, Delivered::Spooled(_)), "{delivered:?}");
+    }
+    assert!(!shim.is_finished(), "it gave up before its longer wait");
+    daemon.let_go();
+    let ended = shim.join().expect("the shim ends");
+    assert_eq!(ended, (Delivered::Answered, GO_ON.as_bytes().to_vec()));
 }
 
 /// The home of a test in which the list holds the rules of the sanitizer, and nothing else stands.

@@ -49,7 +49,8 @@
 //!
 //! The hook of the launch states the version of the harness to the daemon, in the header
 //! [`HARNESS_VERSION`], since the input of a hook of Claude Code names none, and in the frame of the
-//! spool where the input is kept there. It reads it of the variable of the launch
+//! spool where the input is kept there. Beside it the header [`WAITS`] says how long the hook waits. It reads
+//! the version of the variable of the launch
 //! `HIVE_HARNESS_VERSION` ([`stated`]). A hook of setup states none, also in a session that inherited
 //! the variable. The header is a word of the hook and proves nothing: whether the daemon goes by it is
 //! the daemon's to decide.
@@ -91,7 +92,7 @@
 //! - At a point that no rule closes, and at one where the harness takes no refusal, the harness goes
 //!   on, and the input is kept as in step 6, with the time that the shim waited.
 //! - At a point that a rule closes the shim waits on, [`Around::closed`] in all, or for as long as
-//!   the budget of the hook leaves at a point that the harness waits for. An answer of the daemon
+//!   the budget of the hook leaves, of which the start of the shim may have taken much. An answer of the daemon
 //!   that comes by then goes to the harness. Otherwise the shim writes the refusal of that
 //!   rule in the form of the harness, and keeps the input in the spool with the name of the rule and
 //!   the time that it waited, from which the drain records the decision. Where nothing listens there
@@ -194,6 +195,10 @@ pub const ANSWER_WAIT: Duration = Duration::from_millis(30);
 /// waits as long at a call that starts workers (the module doc, A session that Hive launched).
 pub const WAITED_ANSWER_WAIT: Duration = Duration::from_secs(1);
 
+/// The most that the shim waits at a point that a rule closes where the system does not say when it made the shim's
+/// process ([`closed_wait`]).
+const UNKNOWN_START_WAIT: Duration = Duration::from_millis(250);
+
 /// The most bytes of an input over [`HOOK_MOST`] that the hook of a launch reads, to answer it by itself (the module
 /// doc, A session that Hive launched).
 pub const WHOLE_MOST: usize = 8 * HOOK_MOST;
@@ -211,6 +216,10 @@ pub const END_ROOM: Duration = Duration::from_millis(200);
 /// system made the shim's process: the hooks of `SessionEnd` share 1.5 seconds (the page "Hooks
 /// reference" of Claude Code, "Timeouts"), and setup gives the hook of each other point
 /// [`TIMEOUT`] seconds.
+///
+/// The hook of a launch has longer at a call and at a prompt (`hive_claude::launch::rules`, `STOPS_AFTER`). It
+/// reckons with [`TIMEOUT`] there too: a session that was started by an earlier build has that limit in its file,
+/// and the harness goes on with a call whose hook it cancels there.
 fn budget(point: HookPoint) -> Duration {
     match point {
         HookPoint::SessionEnd => Duration::from_millis(1500),
@@ -226,6 +235,11 @@ pub const CONNECT_MOST: Duration = Duration::from_millis(20);
 /// The header in which the hook of a launch states the version of its harness (the module doc, A
 /// session that Hive launched).
 pub const HARNESS_VERSION: &str = "Hive-Harness-Version";
+
+/// The header in which the hook of a launch says how many milliseconds it waits for the answer at the most. The
+/// daemon knows the wait of each point. It does not know how much of the budget the start of the program took, and
+/// would write down as given an answer that comes after the shim gave up.
+pub const WAITS: &str = "Hive-Hook-Waits";
 
 /// The ending of the file of the counts of the inputs that the shim dropped, beside the folder of
 /// the spool of its harness.
@@ -317,7 +331,8 @@ pub struct Around {
     /// the session ([`stated`]).
     pub stated: Option<HarnessVersion>,
     /// The most that it waits in all for the daemon's answer at a point that a rule closes, before
-    /// it writes the refusal of that rule: [`CLOSED_WAIT`].
+    /// it writes the refusal of that rule: [`CLOSED_WAIT`], and less where the system does not say when the
+    /// shim's process was made ([`closed_wait`]).
     pub closed: Duration,
 }
 
@@ -325,16 +340,17 @@ impl Around {
     /// What the shim of `harness`, run with the words `words`, takes from this process and its
     /// environment (the module doc).
     pub fn here(harness: &str, words: &[&str]) -> Self {
+        let made = created(std::process::id());
         Self {
             stamp: stamp(),
             harness: harness_process(harness, &|name| std::env::var_os(name)),
             wait: ANSWER_WAIT,
             waited: WAITED_ANSWER_WAIT,
-            made: created(std::process::id()),
+            made,
             bound: BOUND,
             launched: launched::said(harness, words, &|name| std::env::var_os(name)),
             stated: stated(harness, words, &|name| std::env::var_os(name)),
-            closed: CLOSED_WAIT,
+            closed: closed_wait(made),
         }
     }
 
@@ -348,18 +364,22 @@ impl Around {
     }
 
     /// The wait of [`Around::wait_for`], and the most that the shim waits in all at a point that a
-    /// rule closes: [`Around::closed`], cut at a point that the harness waits for as the first is.
+    /// rule closes: [`Around::closed`], cut at a point that the harness waits for as the first is. The
+    /// harness waits for the hook of a launch at every point, so there it is always cut: a call whose hook
+    /// the harness cancels goes on, and nobody has judged it.
     pub fn waits_for(&self, harness: &str, body: &[u8], clock: &dyn Clock) -> (Duration, Duration) {
         let of_workers = || {
             let is_one = self.stated.is_some() && called(harness, body).is_some();
             is_one.then_some(HookPoint::PreToolUse)
         };
-        let Some(point) = waited(harness, body).or_else(of_workers) else {
+        let point = waited(harness, body).or_else(of_workers);
+        if point.is_none() && self.stated.is_none() {
             return (self.wait, self.closed);
-        };
-        let left = self.left(point, clock);
+        }
+        let left = self.left(point.unwrap_or(HookPoint::PreToolUse), clock);
         let cut = |wait: Duration| wait.min(left).max(self.wait);
-        (cut(self.waited), cut(self.closed))
+        let wait = point.map_or(self.wait, |_| cut(self.waited));
+        (wait, cut(self.closed))
     }
 
     /// The most that the shim waits in all for the daemon's answer to a prompt or a result that a rule of the
@@ -415,6 +435,13 @@ impl Around {
     fn counts_for(&self) -> Option<Duration> {
         self.stated.as_ref().map(|_| END_ROOM / 2)
     }
+}
+
+/// The most that a shim waits at a closed point whose process the system made at `made`. Where the system does not
+/// say it, nobody knows what the start left of the budget, so the wait is short: a refusal that comes after the
+/// harness gave up lets the call go on.
+fn closed_wait(made: Option<Timestamp>) -> Duration {
+    made.map_or(CLOSED_WAIT.min(UNKNOWN_START_WAIT), |_| CLOSED_WAIT)
 }
 
 /// The point that the harness `harness` waits for of which `body` is the input: `Stop`,
@@ -828,12 +855,13 @@ fn handed(
     if let Some(process) = around.harness {
         headers.push((HARNESS_PROCESS, process.to_string()));
     }
-    if let Some(version) = stated {
-        headers.push((HARNESS_VERSION, version.as_str().to_owned()));
-    }
     let (wait, closed_wait) = around.waits_for(harness, body, &SystemClock);
     let searched_wait = around.searched_for(harness, &SystemClock);
     let most = stated.map_or(wait, |_| wait.max(closed_wait).max(searched_wait));
+    if let Some(version) = stated {
+        headers.push((HARNESS_VERSION, version.as_str().to_owned()));
+        headers.push((WAITS, most.as_millis().to_string()));
+    }
     let body: Arc<[u8]> = body.as_slice().into();
     let began = SystemClock.now();
     let spent = || {
@@ -850,11 +878,11 @@ fn handed(
     {
         closed = Closed::of(home, version, &body);
         searches = Searches::of(home, version, &body);
-        let wait = match (&searches, &closed) {
-            (Some(_), _) => searched_wait,
-            (None, Some(_)) => closed_wait,
-            (None, None) => wait,
-        };
+        let wait = waits_on(
+            wait,
+            searches.as_ref().map(|_| searched_wait),
+            closed.as_ref().map(|_| closed_wait),
+        );
         // The answer may still be on its way: the shim waits on for it (the module doc).
         if came
             .as_ref()
@@ -932,6 +960,14 @@ fn handed(
         return Delivered::Dropped(Dropped::Refused);
     }
     keeps(note)
+}
+
+/// How long in all the shim waits for an answer that did not come within `wait`: `searched` where a rule searches
+/// the text, `closed` where a rule closes the point, and the longer of the two where both do. The daemon reckons
+/// with the longer one (`daemon/ruled.rs`, `shim_waits`), and would write down as given an answer that comes
+/// after the shorter.
+fn waits_on(wait: Duration, searched: Option<Duration>, closed: Option<Duration>) -> Duration {
+    searched.max(closed).unwrap_or(wait)
 }
 
 /// What `does` gives, where it ends within the wait `within`, or without a bound where that is `None`. It runs on a
