@@ -15,14 +15,21 @@
 //!    daemon has not written yet, such as a permission that the harness decided already: an answer
 //!    to it would reach nobody, and would be recorded as the person's. An item that a standing
 //!    rule took still waits, and the person's answer overturns or closes it.
-//! 3. An answer whose `seen` is not the event of the answer in force conflicts: someone answered
+//! 3. An answer to a permission of a session that Hive did not launch is refused
+//!    ([`super::way::Way::Attach`]): the call waits in the terminal of that session, and nothing
+//!    carries an answer there. One that was recorded would close the item while the call waits on, and
+//!    the log would hold a yes of the person that let nothing run. A deferral of it is taken. An item
+//!    of another kind is not refused for this: what asked it may be a tool of Hive's own, which waits
+//!    for the answer in any session.
+//! 4. An answer whose `seen` is not the event of the answer in force conflicts: someone answered
 //!    since the client read the item, a rule among them. A deferral names nothing that it saw.
-//! 4. An answer that names no option and no words, or an option that the item does not offer, is
-//!    refused. So is a permission answered in words alone: the harness takes a yes or a no, and
-//!    words grant nothing. A question of a session, which its harness raises as a permission
-//!    ([`is_question`]), is answered with its first option and words beside it: that option without
-//!    words answers nothing, and words anywhere else would reach nobody.
-//! 5. A deferral to a time that is not later than now is refused.
+//! 5. An answer that names no option and no words, or an option that the item does not offer, is
+//!    refused. So is a permission answered in words, alone or beside an option: the harness takes a
+//!    yes or a no, so words alone grant nothing, and those beside an option would reach nobody. A question
+//!    of a session, which its harness raises as a permission ([`is_question`]), is answered with its first
+//!    option and words beside it: that option without words answers nothing, and words anywhere else would
+//!    reach nobody.
+//! 6. A deferral to a time that is not later than now is refused.
 
 use hive_core::event::EventId;
 use hive_core::needs::{NeedsYouId, NeedsYouKind};
@@ -32,6 +39,7 @@ use super::due::{Due, falls};
 use super::item::{Entry, State};
 use super::record::Inbox;
 use super::source::is_question;
+use super::way::{Way, way};
 
 /// What an answer of the person asks, as the body of `inbox.answer` gives it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,6 +62,9 @@ pub enum Refusal {
     /// The item falls due by now, and the daemon has not written it yet:
     /// `422 command_refused`.
     Falls(Due),
+    /// Nothing carries an answer to a permission into the session that asked it, which Hive did not
+    /// launch: `422 command_refused`.
+    NoWay,
     /// The answer in force is not the one that the client read, and this is the one in force, or
     /// `None` where there is none: `409 command_conflict`.
     Conflict(Option<EventId>),
@@ -63,6 +74,8 @@ pub enum Refusal {
     NoSuchOption,
     /// A permission is answered in words alone: `422 command_refused`.
     NoChoice,
+    /// A permission is answered with words beside the option: `422 command_refused`.
+    NoWords,
     /// A question of a session is answered with no words: `422 command_refused`.
     InWords,
     /// Words to a question of a session stand beside another option than the one that answers it, or
@@ -83,6 +96,9 @@ impl core::fmt::Display for Refusal {
             Self::Falls(Due::Withdraw { .. }) => {
                 f.write_str("The item no longer waits: what it asked about went away.")
             }
+            Self::NoWay => f.write_str(
+                "Hive did not launch the session that asked, so its own terminal alone takes the answer. Answer it there: the item then goes by itself.",
+            ),
             Self::Conflict(None) => f.write_str(
                 "The answer names one that was read, and none is in force: read the item again.",
             ),
@@ -95,6 +111,9 @@ impl core::fmt::Display for Refusal {
             Self::NoChoice => {
                 f.write_str("A permission is answered with an option: words alone grant nothing.")
             }
+            Self::NoWords => f.write_str(
+                "A permission is answered with an option alone: words beside it reach no session.",
+            ),
             Self::InWords => f.write_str(
                 "A question of a session is answered in words: write them beside the option that answers it.",
             ),
@@ -146,6 +165,9 @@ pub fn answer(
 ) -> Result<Entry, Refusal> {
     let entry = waiting(inbox, item, now)?;
     let permission = matches!(entry.raised.kind, NeedsYouKind::Permission { .. });
+    if permission && way(inbox, &entry) == Way::Attach {
+        return Err(Refusal::NoWay);
+    }
     let in_force = entry.answer().map(|given| given.event);
     if asked.seen != in_force {
         return Err(Refusal::Conflict(in_force));
@@ -164,6 +186,7 @@ pub fn answer(
             }
         }
         Some(_) if asked.words && question => return Err(Refusal::WordsElsewhere),
+        Some(_) if asked.words && permission => return Err(Refusal::NoWords),
         _ => {}
     }
     Ok(entry)

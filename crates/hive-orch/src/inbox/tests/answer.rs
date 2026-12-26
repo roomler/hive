@@ -113,12 +113,50 @@ fn an_item_that_no_longer_waits_takes_no_command() {
     }
 }
 
+/// Nothing carries an answer into the terminal of a session that the person started. A yes that was
+/// recorded there would stand in the log and let nothing run, and a no would refuse nothing. The person
+/// may put the item aside, and what asks a question may wait for the answer in any session.
+#[test]
+fn a_permission_of_a_session_that_hive_did_not_launch_takes_no_answer() {
+    let request = request_id(1, 1, 1, Some("call-1"));
+    let permission = json!({"kind": "permission", "request": request});
+    let by_hand = [
+        requested(1, 1, (1, 1), Some("call-1"), "Bash"),
+        raised(1, 1, At::Session(1), permission, None),
+        raised(1, 2, At::Session(1), question(), None),
+    ];
+    let inbox = inbox_of(&by_hand);
+    for asks in [
+        asked(Some(0), false, None),
+        asked(Some(1), false, None),
+        // Whatever else is wrong with it.
+        asked(None, false, Some(event_id(1, 9))),
+    ] {
+        let refused = answer(&inbox, item(1), &asks, at(4)).unwrap_err();
+        assert_eq!(refused, Refusal::NoWay, "{asks:?}");
+        assert!(
+            refused.to_string().contains("its own terminal"),
+            "{refused}"
+        );
+    }
+    assert!(defer(&inbox, item(1), at(90), at(4)).is_ok(), "put aside");
+    let yes = asked(Some(0), false, None);
+    assert!(answer(&inbox, item(2), &yes, at(4)).is_ok(), "a question");
+
+    let log: Vec<String> = [launched(0, 1)].into_iter().chain(by_hand).collect();
+    assert!(
+        answer(&inbox_of(&log), item(1), &yes, at(4)).is_ok(),
+        "launched"
+    );
+}
+
 /// A command that breaks several rules is refused by the first in the order of the module.
 #[test]
 fn the_checks_are_judged_in_their_order() {
     let request = event_id(0, 77);
     let permission = json!({"kind": "permission", "request": request});
     let inbox = inbox_of(&[
+        launched(0, 1),
         raised(1, 1, At::Installation, question(), None),
         answered(2, 1, person(), 0),
         raised(1, 2, At::Installation, question(), None),
@@ -207,19 +245,24 @@ fn an_item_that_fell_due_takes_no_command_before_the_tick_writes_it() {
 }
 
 #[test]
-fn a_permission_is_answered_with_an_option() {
+fn a_permission_is_answered_with_an_option_alone() {
     let request = event_id(0, 77);
     let kind = json!({"kind": "permission", "request": request});
-    let inbox = inbox_of(&[raised(1, 1, At::Session(1), kind, None)]);
+    let inbox = inbox_of(&[launched(0, 1), raised(1, 1, At::Session(1), kind, None)]);
     assert_eq!(
         answer(&inbox, item(1), &asked(None, true, None), at(3)).unwrap_err(),
         Refusal::NoChoice
     );
-    assert!(answer(&inbox, item(1), &asked(Some(1), true, None), at(3)).is_ok());
+    for choice in [0, 1] {
+        let refused = answer(&inbox, item(1), &asked(Some(choice), true, None), at(3));
+        assert_eq!(refused.unwrap_err(), Refusal::NoWords);
+        assert!(answer(&inbox, item(1), &asked(Some(choice), false, None), at(3)).is_ok());
+    }
 }
 
 /// A question of a session takes the words of the person beside the option that answers it, and nothing
-/// else but its refusal. It is known by the word of that option.
+/// else but its refusal. It is known by the word of that option, so an item of the same kind that shows the
+/// refusal alone takes no words.
 #[test]
 fn a_question_of_a_session_is_answered_in_words_beside_the_option_for_them() {
     let request = event_id(0, 77);
@@ -251,8 +294,9 @@ fn a_question_of_a_session_is_answered_in_words_beside_the_option_for_them() {
             .contains("beside the option that answers it")
     );
     let refusal_alone = asks(&[DENY]);
-    let refused = answer(&refusal_alone, item(1), &asked(Some(0), false, None), at(3));
-    assert!(refused.is_ok(), "the refusal alone goes without words");
+    let given = |words| answer(&refusal_alone, item(1), &asked(Some(0), words, None), at(3));
+    assert!(given(false).is_ok());
+    assert_eq!(given(true).unwrap_err(), Refusal::NoWords);
 }
 
 #[test]
@@ -287,6 +331,7 @@ fn every_refusal_says_why_in_a_sentence() {
         Refusal::Empty,
         Refusal::NoSuchOption,
         Refusal::NoChoice,
+        Refusal::NoWords,
         Refusal::InWords,
         Refusal::WordsElsewhere,
         Refusal::Passed,
