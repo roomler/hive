@@ -5,7 +5,8 @@
 //! The routes, each of the resource `inbox`, which the server of phase 2 serves:
 //!
 //! - `GET /v1/inbox`: `inbox.list`, the items that wait, in the order of the inbox at the `at` of
-//!   the answer, then those put aside; narrowed by `project` and `run`.
+//!   the answer, then those put aside; narrowed by `project` and `run`. An answered item is among
+//!   them while its answer is under way to its session ([`Went`]).
 //! - `GET /v1/inbox/{item}`: `inbox.get`, one item, waiting or closed, with the answer in force.
 //! - `GET /v1/inbox/{item}/words`: `inbox.words`, the words of one item whole
 //!   ([`ItemWords`]).
@@ -23,6 +24,45 @@
 //! fit its question, to an item that is closed, or from the processes of a session is
 //! `422 command_refused`; an answer whose `seen` is not the answer in force is
 //! `409 command_conflict`.
+//!
+//! # How far an answer came
+//!
+//! An answer to a permission is recorded first and given to the session that asked after that, and
+//! the way can fail. [`AnswerInForce::went`] says how far it came.
+//!
+//! - An answer is given to its own request alone. One that did not arrive is given later only to the
+//!   very request that it answered, while that request still waits with the same input. It is never
+//!   given to another request, to a new call with the same words, or to a session that was started
+//!   again without that request. A yes that finds its request gone is `gone`, and it allows nothing
+//!   else.
+//! - An answered item that did not arrive stays in the list, in the state `answered`, while the
+//!   harness has decided nothing and its turn and its session go on ([`InboxItemView::listed`]). The
+//!   session still waits, so the item stands where it stood and still blocks its agent, in the list
+//!   and by itself. A client shows that it was answered and how far the answer came, and never as an
+//!   item that nobody answered.
+//! - The list decides, and not the word. A server of a later revision may keep an item in the list with a
+//!   word that a client does not know ([`Went::Other`]). Its session may wait still. So a client shows that
+//!   it was answered, that it does not know how far the answer came, and that the person looks at the
+//!   session. It offers no answer, since it does not know what one would do.
+//! - While the list gives such an item the person may still change the answer
+//!   ([`InboxItemView::answerable`]): `inbox.answer` takes another answer, with the event of the one in
+//!   force as its `seen`. One that names another answer, or none, is `409 command_conflict`. Only the
+//!   newest answer is given to the session. A session takes one answer to a request, so where it had an
+//!   older one already the word of the newest becomes `earlier`. A yes is taken back by the refusal.
+//!   Nothing takes an answer back and leaves the item open. `inbox.defer` puts such an item aside as it
+//!   does one that nobody answered.
+//! - `gone` is said only where the server knows that it gave the session no answer to the request.
+//!   Where the session was given another answer to it the word is `earlier`, and where it may have been
+//!   given one it is `unknown`. After a start the server does not know what the server before it gave.
+//!   So once the request of such an answer waits no longer it says nothing of it: `went` is `null`. While
+//!   the request waits, a yes of before the start whose standing rule stands no more is `unknown` and not
+//!   `rule_over`, since the session may have it.
+//!
+//! **`went` moves with no event.** The server keeps it in its memory and writes nothing to the log as
+//! it changes, so no cursor moves and the live stream wakes nobody. A client that shows an answered
+//! item reads it again by itself until its word stays as it is ([`Went::may_change`]): every two seconds
+//! for the first half minute after the answer, and every ten seconds after that for as long as the list
+//! gives the item, and once more after that.
 //!
 //! # The words of an item
 //!
@@ -184,6 +224,64 @@ pub enum WayView {
     Other,
 }
 
+/// How far an answer came on its way to the session that asked. Serialised with its `kind`. It changes
+/// with no event of the log, so no cursor moves and the live stream wakes nobody. A client that shows the
+/// item reads it again by itself, unless the word is `reached`, `earlier` or `gone`: every two seconds for
+/// the first half minute after the answer, then every ten seconds for as long as `inbox.list` gives the
+/// item, and once more after that. While `inbox.list` gives an item with a word that a client does not
+/// know, the client shows that the answer may not have arrived and that the person looks at the session,
+/// and offers no other answer.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Went {
+    /// The server holds the answer and gives it to the session. Nothing says yet that the session
+    /// has it.
+    OnItsWay,
+    /// The session was given it.
+    Reached,
+    /// The session was given an earlier answer to the same request, and that one stands.
+    Earlier {
+        /// The event of that answer.
+        event: EventId,
+    },
+    /// The request waits no longer, and the server gave the session no answer to it. What became of the call
+    /// the word does not say: the session may have been answered in another way.
+    Gone,
+    /// The session was not given it, as far as the server knows. The answer stays in force, and the server
+    /// gives it again while its request waits. After a start it may be one that the server before gave: the
+    /// session then says which answer it has once it is given one again.
+    NotReached,
+    /// The call asks the person a question, and a yes answers none, so the yes was not given. It waits on, and
+    /// the person refuses it, or answers in the session where that has a terminal of its own.
+    NeedsWords,
+    /// The call that waits is not the one that the item showed, or the item showed none, so the answer was
+    /// not given. It waits on, and the person refuses it, or answers in the session where that has a terminal
+    /// of its own.
+    AnotherCall,
+    /// A standing rule said yes, and it stood no more as the person had confirmed it before the yes was
+    /// given, so the session was not given it. The call waits on, and the person answers the item. Only the
+    /// server that recorded the yes says so: one of before its start is `unknown`, since the server before
+    /// may have given it.
+    RuleOver,
+    /// The session may have it and may not, or it may have an earlier answer to the same request in its
+    /// place. The person looks at the session, or answers the item anew while its request waits: a session
+    /// that has an answer keeps it, and the word of the newer one then becomes `earlier`.
+    Unknown,
+    /// A word that this build does not know, from a later revision.
+    #[serde(other)]
+    Other,
+}
+
+impl Went {
+    /// Whether it may still become another word: the session may yet be given the answer, or say that it has
+    /// one. The list gives an item with [`Went::Unknown`] no more once its request waits no longer. For a
+    /// moment after that the word may still become `reached`, `earlier` or `gone`, and with a start of the
+    /// server `null`. A word of a later revision may change.
+    pub fn may_change(&self) -> bool {
+        !matches!(self, Self::Reached | Self::Earlier { .. } | Self::Gone)
+    }
+}
+
 /// The answer in force of an item.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AnswerInForce {
@@ -195,17 +293,24 @@ pub struct AnswerInForce {
     pub at: Timestamp,
     /// The option chosen, by its place from 0, or `null` for an answer in words alone.
     pub choice: Option<u32>,
+    /// How far it came on its way to the session that asked. `null` where no way carries an answer
+    /// into the session, and where the server does not know it any more, as after a start once the
+    /// request waits no longer. An answer leaves out a member that is `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub went: Option<Went>,
 }
 
 impl AnswerInForce {
-    /// The answer that `event` records, given `by` the person or a standing rule. A later revision
-    /// adds what more it says, so whoever makes one makes it here.
+    /// The answer that `event` records, given `by` the person or a standing rule, with nothing said
+    /// of how far it came. A later revision adds what more it says, so whoever makes one makes it
+    /// here.
     pub fn new(event: EventId, by: Decider, at: Timestamp, choice: Option<u32>) -> Self {
         Self {
             event,
             by,
             at,
             choice,
+            went: None,
         }
     }
 }
@@ -310,7 +415,8 @@ pub struct InboxItemView {
     pub state: ItemState,
     /// The answer in force, or `null`.
     pub answer: Option<AnswerInForce>,
-    /// Until when the person put it aside, or `null`.
+    /// Until when the person put it aside, or `null`. An item that was put aside and then answered keeps it
+    /// while it stands in the list.
     pub aside_until: Option<Timestamp>,
     /// The agents it blocks, at the `at` of the answer.
     pub blocked: u32,
@@ -328,6 +434,35 @@ pub struct InboxItemView {
     /// server holds none of them. An answer leaves out a member that is `null`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<Said>,
+}
+
+impl InboxItemView {
+    /// Whether `inbox.list` may give it: it waits for the person, or its answer is under way or may not have
+    /// arrived, also with a word that this build does not know ([`Went::may_change`]). Of two the item alone
+    /// does not say it, and the list decides: one with the word [`Went::Unknown`] whose request waits no
+    /// longer is not in the list, nor is one with a word of a later revision that is final.
+    pub fn listed(&self) -> bool {
+        match self.state {
+            ItemState::Open | ItemState::Taken => true,
+            ItemState::Answered => self.went().is_some_and(Went::may_change),
+            _ => false,
+        }
+    }
+
+    /// Whether `inbox.answer` takes an answer of the person to it, and `inbox.defer` puts it aside: each
+    /// item that the list gives ([`InboxItemView::listed`]), as far as this build knows. It offers no answer
+    /// to an answered one whose answer came as far as a word that it does not know. One that a rule took waits
+    /// for the person whatever the word. A permission whose session Hive did not launch takes no answer all the
+    /// same, since nothing carries one there ([`WayView::Attach`]).
+    pub fn answerable(&self) -> bool {
+        let answered = self.state == ItemState::Answered;
+        self.listed() && !(answered && self.went() == Some(&Went::Other))
+    }
+
+    /// How far its answer came, where the server says so.
+    fn went(&self) -> Option<&Went> {
+        self.answer.as_ref()?.went.as_ref()
+    }
 }
 
 /// The words of one item whole: `GET /v1/inbox/{item}/words`.
@@ -1037,6 +1172,113 @@ mod tests {
     /// Its hash, computed apart from this crate.
     const SPELLED_HASH: &str =
         "sha256:d3160fc952a30f9639dc0fc3cb2f2bd8b0b4f1da40a8026922399ed71c870bbc";
+
+    #[test]
+    fn an_answer_says_how_far_it_came_and_which_item_it_keeps_in_the_list() {
+        let item = |state: &str, answer: serde_json::Value| -> InboxItemView {
+            serde_json::from_value(json!({
+                "item": "019af463-8f9b-7001-8203-040506070809", "number": 1,
+                "kind": { "kind": "permission", "request": EVENT },
+                "question": format!("sha256:{}", "a".repeat(64)), "options": [],
+                "recommended": null, "deadline": null, "raised_at": "2026-12-06T10:00:00.000Z",
+                "project": null, "run": null, "agent": null, "session": null, "state": state,
+                "answer": answer, "aside_until": null, "blocked": 0, "cold_at": null,
+                "late_costs": null, "unpriced": false, "way": { "kind": "session" },
+                "rule_takes": null,
+            }))
+            .expect("an item")
+        };
+        let by = json!({ "kind": "person", "person": "019af463-8f9b-7004-8203-040506070809" });
+        let answer = |went: serde_json::Value| {
+            let mut answer = json!({
+                "event": EVENT, "by": by, "at": "2026-12-06T10:01:00.000Z", "choice": 0,
+            });
+            if !went.is_null() {
+                answer["went"] = went;
+            }
+            answer
+        };
+        // Each word, with whether an item so answered is listed and takes another answer.
+        let words = [
+            (json!({ "kind": "on_its_way" }), Went::OnItsWay, true, true),
+            (json!({ "kind": "reached" }), Went::Reached, false, false),
+            (
+                json!({ "kind": "earlier", "event": EVENT }),
+                Went::Earlier {
+                    event: EVENT.parse().expect("an event"),
+                },
+                false,
+                false,
+            ),
+            (json!({ "kind": "gone" }), Went::Gone, false, false),
+            (
+                json!({ "kind": "not_reached" }),
+                Went::NotReached,
+                true,
+                true,
+            ),
+            (
+                json!({ "kind": "needs_words" }),
+                Went::NeedsWords,
+                true,
+                true,
+            ),
+            (
+                json!({ "kind": "another_call" }),
+                Went::AnotherCall,
+                true,
+                true,
+            ),
+            (json!({ "kind": "rule_over" }), Went::RuleOver, true, true),
+            (json!({ "kind": "unknown" }), Went::Unknown, true, true),
+        ];
+        for (text, went, listed, answerable) in words {
+            assert_eq!(serde_json::to_value(&went).expect("JSON"), text);
+            let read = item("answered", answer(text.clone()));
+            assert_eq!(read.went(), Some(&went), "{text}");
+            assert_eq!(read.listed(), listed, "{text}");
+            assert_eq!(read.answerable(), answerable, "{text}");
+            let is_read_again = went.may_change();
+            assert_eq!(is_read_again, listed, "{text}: a client that shows it");
+            for closed in ["expired", "withdrawn", "of_a_later_revision"] {
+                let read = item(closed, answer(text.clone()));
+                assert!(!read.listed() && !read.answerable(), "{closed}, {text}");
+            }
+            for waits in ["open", "taken"] {
+                let read = item(waits, answer(text.clone()));
+                assert!(read.listed() && read.answerable(), "{waits}, {text}");
+            }
+        }
+        // A word of a later revision says that the item may wait still, and nothing that this build may act on.
+        let later = item("answered", answer(json!({ "kind": "put_off", "until": 3 })));
+        assert_eq!(later.went(), Some(&Went::Other));
+        assert!(Went::Other.may_change(), "nor that it stays as it is");
+        assert!(
+            later.listed() && !later.answerable(),
+            "the list of a later build decides, and this one offers no answer"
+        );
+        for waits in ["open", "taken"] {
+            let read = item(waits, answer(json!({ "kind": "put_off" })));
+            assert!(
+                read.listed() && read.answerable(),
+                "{waits}: it waits for the person, whatever the word"
+            );
+        }
+        let closed = item("expired", answer(json!({ "kind": "put_off" })));
+        assert!(
+            !closed.listed() && !closed.answerable(),
+            "an item that expired is over, whatever the word"
+        );
+        // A server that says nothing of it writes the answer as before this revision.
+        let silent = item("answered", answer(serde_json::Value::Null));
+        assert_eq!(silent.went(), None);
+        assert!(
+            !silent.listed() && !silent.answerable(),
+            "an answer that says nothing of where it went keeps no item in the list"
+        );
+        let written = serde_json::to_value(silent.answer).expect("JSON");
+        assert_eq!(written, answer(serde_json::Value::Null));
+    }
 
     #[test]
     fn the_canonical_form_of_the_rules_and_its_hash_are_those_of_the_golden_example() {

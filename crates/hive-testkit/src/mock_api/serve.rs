@@ -211,6 +211,12 @@ pub struct Options {
     /// conversation, so the check that both servers run holds the answers of neither, and the mock
     /// makes its own for a surface that is built against it.
     pub transcripts: Option<u32>,
+    /// Whether the inbox holds six items more, each answered and with its answer under way to its
+    /// session: one for each value of `went` that keeps an answered item in the list
+    /// ([`inbox`]). Not from the start: no golden log says what became of an answer, so the check
+    /// that both servers run holds none, and the mock makes its own for a surface that is built
+    /// against it.
+    pub answers: bool,
 }
 
 /// The resources of a later phase that the mock serves, as a server whose switch of phase 2 is on
@@ -265,6 +271,7 @@ impl Options {
             transcripts: None,
             budgets: false,
             account_order: false,
+            answers: false,
         }
     }
 }
@@ -287,6 +294,7 @@ impl fmt::Debug for Options {
             .field("transcripts", &self.transcripts)
             .field("budgets", &self.budgets)
             .field("account_order", &self.account_order)
+            .field("answers", &self.answers)
             .finish()
     }
 }
@@ -664,6 +672,8 @@ struct Shared {
     budgets: bool,
     /// Whether it takes the commands on the order of the accounts ([`Options::account_order`]).
     account_order: bool,
+    /// Whether it makes items whose answers are under way ([`Options::answers`]).
+    answers: bool,
 }
 
 /// What changes while a server runs.
@@ -890,6 +900,7 @@ impl Shared {
             without: options.without.clone(),
             budgets: options.budgets,
             account_order: options.account_order,
+            answers: options.answers,
         }
     }
 
@@ -1790,15 +1801,22 @@ impl Shared {
             && !self.without.contains(&resource)
     }
 
-    /// Every needs-you item of the log at `checkpoint` ([`inbox::items`]).
+    /// Every needs-you item of the log at `checkpoint` ([`inbox::items`]), with those that the mock
+    /// makes where it was started with them ([`Options::answers`]).
     fn inbox(&self, checkpoint: &Checkpoint) -> Vec<InboxItemView> {
-        inbox::items(
+        let mut items = inbox::items(
             &self.log.texts,
             &self.taken,
             checkpoint.after,
             &checkpoint.views,
             checkpoint.at,
-        )
+        );
+        if self.answers {
+            // No log raises more items than it holds events.
+            let last = u32::try_from(self.log.texts.len()).unwrap_or(u32::MAX);
+            items.extend(inbox::under_way(&items, last));
+        }
+        items
     }
 
     /// The refusal of a cursor that is not of this log, or of a position not released.
@@ -2763,7 +2781,7 @@ pub(crate) mod tests {
 
     use serde::de::DeserializeOwned;
 
-    use hive_api::contract::inbox::DeclaredRules;
+    use hive_api::contract::inbox::{DeclaredRules, InboxPage, ItemState, Went};
     use hive_api::contract::routes::{ROUTES, Takes};
     use hive_api::contract::views::{RunPage, RunView};
     use hive_core::clock::Draw;
@@ -3659,6 +3677,94 @@ Authorization: Bearer {}
         assert_eq!(confirm().status, 503, "of a command that was taken, too");
         let again = confirm();
         assert_eq!((again.status, again.body), (202, taken.body), "as before");
+    }
+
+    /// A mock that is started with answers under way gives its six in the list, and takes another answer
+    /// to each from a client that names the one in force, and from no other. A mock that is not gives none.
+    #[test]
+    fn a_mock_with_answers_under_way_lists_them_and_takes_another_to_each() {
+        let answered = |api: &MockApi| {
+            let page: InboxPage = body(&get(api, "/v1/inbox?limit=1000"));
+            let mut items = page.items;
+            items.retain(|item| item.state == ItemState::Answered);
+            items
+        };
+        assert_eq!(answered(&start(false)), [], "no log says how far one came");
+        let api = start_with(|options| options.answers = true);
+        let made = answered(&api);
+        let went_of = |item: &InboxItemView| item.answer.as_ref()?.went.clone();
+        let went: Vec<_> = made.iter().filter_map(went_of).collect();
+        assert_eq!(
+            went,
+            [
+                Went::OnItsWay,
+                Went::NotReached,
+                Went::NeedsWords,
+                Went::AnotherCall,
+                Went::RuleOver,
+                Went::Unknown
+            ]
+        );
+        let mut sent = 0;
+        let mut denies = |item: &InboxItemView, seen: Option<EventId>| {
+            sent += 1;
+            let mut headers = passing(&api);
+            headers.push((COMMAND, format!("019af463-8f9b-7c20-8abc-{sent:012}")));
+            let answer = client::ask(
+                &api.address().to_string(),
+                "POST",
+                &format!("/v1/inbox/{}/answer", item.item),
+                &headers,
+                serde_json::json!({ "choice": 1, "seen": seen })
+                    .to_string()
+                    .as_bytes(),
+            )
+            .expect("the answer is answered");
+            let refused = serde_json::from_slice::<Problem>(&answer.body);
+            (answer.status, refused.ok().map(|problem| problem.error))
+        };
+        let conflict = (409, Some(ErrorCode::CommandConflict));
+        for (item, other) in made.iter().zip(made.iter().cycle().skip(1)) {
+            let event_of = |item: &InboxItemView| item.answer.as_ref().map(|answer| answer.event);
+            let what = went_of(item);
+            assert_eq!(denies(item, event_of(other)), conflict, "{what:?}, stale");
+            assert_eq!(denies(item, None), conflict, "{what:?}, none seen");
+            assert_eq!(denies(item, event_of(item)), (202, None), "{what:?}");
+        }
+    }
+
+    /// The numbers of the six stay as they are while the log raises more items. A golden log has no checkpoint
+    /// between two raises, so no release shows it, and the mock is asked for its inbox at each state of the log.
+    #[test]
+    fn a_later_raise_moves_no_number_of_an_answer_under_way() {
+        let api = start_with(|options| options.answers = true);
+        let end = api.shared.log.checkpoint(api.released());
+        let at = |after| {
+            let items = api.shared.inbox(&Checkpoint {
+                after,
+                ..end.clone()
+            });
+            let under_way = |item: &InboxItemView| {
+                let went = item.answer.as_ref().and_then(|answer| answer.went.as_ref());
+                went.is_some()
+            };
+            let (made, raised): (Vec<_>, Vec<_>) = items.into_iter().partition(under_way);
+            let numbers: Vec<_> = made.iter().map(|item| (item.item, item.number)).collect();
+            (numbers, raised.len())
+        };
+        let last = at(end.after);
+        let mut fewer = 0;
+        for after in 0..end.after {
+            let (numbers, raised) = at(after);
+            if !numbers.is_empty() {
+                assert_eq!(numbers, last.0, "after {after} events");
+                fewer += u32::from(raised < last.1);
+            }
+        }
+        assert!(
+            fewer > 0,
+            "the seed log raises an item after its first permission"
+        );
     }
 
     #[test]

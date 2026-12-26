@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! hive-mock-api --log <folder> --home <folder> [--hold] [--origin <origin>]...
-//!     [--transcripts <lines>]
+//!     [--transcripts <lines>] [--answers]
 //! ```
 //!
 //! It serves the golden log of `--log`, writes `api.json` into `--home`, and prints the address
@@ -24,6 +24,10 @@
 //! With or without them, the line `busy-on <route> <n>` refuses the next n requests of a route of the
 //! contract, such as `inbox.rules.confirm`, with `503 busy`, as a server does that still starts.
 //!
+//! With `--answers` the inbox holds six items more, each answered and with its answer under way to its
+//! session, one for each value of `went` that keeps an answered item in the list. A standing rule
+//! answered the one of `rule_over`, and the person the others.
+//!
 //! A process that is killed removes nothing: `api.json` stays behind and names a port where no
 //! server listens, and a client that reads it finds no answer there. The next start in the same
 //! home writes `api.json` anew over the stale file. The program has no handler of signals.
@@ -36,7 +40,7 @@ use hive_api::contract::transcripts::UnreadWhy;
 use hive_testkit::mock_api::{MockApi, Options, draw};
 
 /// How the program is called.
-const USAGE: &str = "usage: hive-mock-api --log <folder> --home <folder> [--hold] [--origin <origin>]... [--transcripts <lines>]";
+const USAGE: &str = "usage: hive-mock-api --log <folder> --home <folder> [--hold] [--origin <origin>]... [--transcripts <lines>] [--answers]";
 
 /// The options of the arguments, with the token drawn here, or what is wrong with them.
 fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -45,6 +49,7 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut hold = false;
     let mut origins = Vec::new();
     let mut transcripts = None;
+    let mut answers = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = |name: &str| {
@@ -56,6 +61,7 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--home" => home = Some(PathBuf::from(value("--home")?)),
             "--origin" => origins.push(value("--origin")?),
             "--hold" => hold = true,
+            "--answers" => answers = true,
             "--transcripts" => {
                 let lines = value("--transcripts")?;
                 let read = lines.parse().map_err(|_| {
@@ -72,6 +78,7 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         hold,
         origins,
         transcripts,
+        answers,
         ..Options::new(log, home, draw())
     })
 }
@@ -179,8 +186,10 @@ mod tests {
         assert!(read.hold, "the option --hold holds the log");
         assert_eq!(read.origins, ["http://localhost:5173"]);
         assert_eq!(read.transcripts, None, "it serves no conversation unasked");
-        let read = options(args("--log l --home h --transcripts 130")).expect("options");
+        assert!(!read.answers, "it makes no item unasked");
+        let read = options(args("--log l --home h --transcripts 130 --answers")).expect("options");
         assert_eq!(read.transcripts, Some(130));
+        assert!(read.answers, "the option --answers makes the items");
         for wrong in [
             "--log",
             "--home h",

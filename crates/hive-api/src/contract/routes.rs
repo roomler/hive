@@ -765,7 +765,7 @@ pub const ROUTES: &[Route] = &[
         request: None,
         answer: Answer::Json(schema::<InboxPage>),
         errors: LIST,
-        summary: "The needs-you items that wait for the person, in the order of what their wait costs at the time of the answer, then those put aside, each with the agents it blocks and the way an answer goes back.",
+        summary: "The needs-you items that wait for the person, in the order of what their wait costs at the time of the answer, then those put aside, each with the agents it blocks and the way an answer goes back. An item that was answered stays in it, in the state answered and in the place that it had, while its answer may not have reached its session: went of its answer says how far that came.",
     },
     Route {
         id: "inbox.rules",
@@ -843,7 +843,7 @@ pub const ROUTES: &[Route] = &[
         request: Some(schema::<AnswerRequest>),
         answer: Answer::Accepted,
         errors: COMMAND_ON_ONE,
-        summary: "Answers an item as the person of the credential: an option, words, or both. An answer that does not fit its question, to an item that is closed, or from the processes of a session is refused, and one whose seen is not the answer in force is a conflict.",
+        summary: "Answers an item as the person of the credential: an option, words, or both. An answer that does not fit its question, to an item that is closed, or from the processes of a session is refused, and one whose seen is not the answer in force is a conflict. An answered item that the list still gives takes another one.",
     },
     Route {
         id: "inbox.defer",
@@ -856,7 +856,7 @@ pub const ROUTES: &[Route] = &[
         request: Some(schema::<DeferRequest>),
         answer: Answer::Accepted,
         errors: COMMAND_ON_ONE,
-        summary: "Puts an item aside until a time, after which it waits again in its place. A time that has passed, or an item that is closed, is refused.",
+        summary: "Puts an item aside until a time, after which it waits again in its place. An answered item that the list still gives is put aside too. A time that has passed, or an item that is closed, is refused.",
     },
     Route {
         id: "transcripts.get",
