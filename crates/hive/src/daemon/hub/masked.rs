@@ -10,7 +10,7 @@ use hive_claude::adapter::ClaudeCode;
 use hive_claude::hooks::payload::TASK_NOTIFICATION;
 use hive_claude::launch::stream;
 use hive_core::event::secret::Door;
-use hive_core::event::{Data, Source};
+use hive_core::event::{Data, Event, Source};
 use hive_core::id::{AgentId, ExternalId, NodeId, ProjectId, RunId, SessionId};
 use hive_core::place::{Folder, Spelling};
 use hive_orch::timers::write::Batch;
@@ -123,6 +123,15 @@ fn turn(hubbed: &mut Hubbed) {
     post(hubbed, 20, "StopFailure", failed);
 }
 
+/// Whether `event` says where a secret was found, which `found.rs` holds.
+fn says_a_find(event: &Event) -> bool {
+    match &event.data {
+        Data::SecretPassed(passed) => passed.secret.is_some(),
+        Data::SecretCaught(_) | Data::SecretExposed(_) => true,
+        _ => false,
+    }
+}
+
 #[test]
 fn a_value_in_an_input_stands_in_no_event_whole_or_cut() {
     // Without a sanitizer the log holds them, so the case plants what it says.
@@ -134,7 +143,12 @@ fn a_value_in_an_input_stands_in_no_event_whole_or_cut() {
     let mut hubbed = hubbed(Vec::new(), Some(guard()));
     turn(&mut hubbed);
     let texts = hubbed.texts();
-    assert_eq!(texts.len(), plain.len(), "no event is lost");
+    let finds = hubbed
+        .events()
+        .iter()
+        .filter(|event| says_a_find(event))
+        .count();
+    assert_eq!(texts.len(), plain.len() + finds, "no event is lost");
     for text in &texts {
         assert!(!text.contains("plant"), "{text}");
     }
@@ -151,7 +165,8 @@ fn a_turn_under_a_closed_sanitizer_is_logged_and_said_unchecked_once() {
     sanitizer.ready();
     let kinds = |hubbed: &Hubbed| -> Vec<&'static str> {
         let events = hubbed.events();
-        events.iter().map(|event| event.data.name()).collect()
+        let of_the_turn = events.iter().filter(|event| !says_a_find(event));
+        of_the_turn.map(|event| event.data.name()).collect()
     };
     let mut open = hubbed(Vec::new(), Some(sanitizer.clone()));
     turn(&mut open);

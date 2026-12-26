@@ -224,6 +224,7 @@ use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::cost::{PriceTable, PriceTableFields};
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
+use hive_core::handle::SecretRef;
 use hive_core::id::{ExternalId, NodeId, PersonId, ProjectId, SessionId, TurnId, WorkspaceId};
 use hive_core::name::HarnessName;
 use hive_core::needs::NeedsYouId;
@@ -338,6 +339,7 @@ use crate::rules::hook as way_back;
 use crate::rules::ids::RuleEntropy;
 use crate::sanitizer::HomeSanitizer;
 use crate::sanitizer::guards::{self as home_guards, HomeGuards};
+use crate::sanitizer::noticed::{self, FoundIds, Noticed};
 use crate::scheduler::{self, Scheduler, Seams};
 
 /// What the daemon says where a fold of the log into the projections failed after one that passed,
@@ -1705,6 +1707,26 @@ fn reported<S: Store>(
         events.extend(reports);
     }
     Ok(())
+}
+
+/// What is recorded of the secrets that were `found` in the text of a hook which `became` this and of which the adapter
+/// read `observed`, beside those that were `caught` by a decision ([`noticed::Found::events`]): at the time of the clock, with ids
+/// of the stamp of the hook, or drawn for one that has none.
+fn secrets_told(
+    found: Option<&noticed::Found>,
+    observed: &[Event],
+    (became, caught): (noticed::Became, &[SecretRef]),
+    (clock, entropy, stamp): (&dyn Clock, &dyn Entropy, Option<Stamp>),
+) -> Result<Noticed, StoreError> {
+    let Some(found) = found else {
+        return Ok(Noticed::default());
+    };
+    let ids = match stamp {
+        Some(stamp) => FoundIds::Of(stamp.seed),
+        None => FoundIds::Drawn(entropy),
+    };
+    let told = found.events(observed, (became, caught), clock, &ids);
+    told.map_err(StoreError::new)
 }
 
 /// What the inbox writes after the events of a job, where its setting is on (`inbox.rs`): the
@@ -5312,6 +5334,7 @@ where
         // from the input as it came (`through.rs`).
         let is_live = matches!(origin, Origin::Posted(..));
         let is_of_a_launch = is_live && ruled::is_of_a_launch(request.headers);
+        let stated_by_the_shim = ruled::stated_by_the_shim(request.headers);
         let reading = match origin.reading() {
             Some(reading) => reading.clone(),
             None if is_live => {
@@ -5320,6 +5343,7 @@ where
             None => AsRead::of(self.through(), request.body),
         };
         let (in_text, launched) = (reading.seen(), reading.launched());
+        let (found, unplaced) = (reading.found(), reading.unplaced());
         let (through, masked) = reading.into_parts();
         if let Some(withheld) = masked.as_ref().and_then(|masked| masked.withheld.as_ref()) {
             self.diagnostics.say(withheld_line(harness, withheld));
@@ -5593,6 +5617,14 @@ where
             let mut not_reached = None;
             let does_not_read =
                 is_of_a_launch && ask.is_none() && home_guards::does_not_read(&body);
+            // Of a hook that nobody judges the harness reads what the shim says by itself, or nothing. That
+            // matters where there is something to tell.
+            let is_held_alone = (found.is_some() || unplaced > 0)
+                && (does_not_read || of_no_launch.is_some())
+                && rules.as_ref().is_some_and(|(rules, _)| {
+                    let version = stated_by_the_shim.as_ref();
+                    ruled::holds_alone(rules.asker(), adapter.as_ref(), &body, version)
+                });
             let mut nothing = does_not_read.then_some(NoAnswer::Unread);
             let mut asked_again = None;
             // At which level the router asks about the call, and the rule that closes it, where no other does.
@@ -5771,6 +5803,7 @@ where
             let named_in = |session| folder_named((&taking.through, &seen), session, node);
             viewed.called.take(&events, named_in);
             let answered = stamp.filter(|_| asked).map(|stamp| (stamp, ruled.clone()));
+            let kept_by = shim.clone();
             // What the shim did of a hook of the spool, with ids apart from those of a daemon that
             // decided on the same input too late.
             let mut by_the_shim = Ok(ByTheShim::default());
@@ -5784,7 +5817,18 @@ where
             let ByTheShim {
                 events: by_the_shim,
                 refusal,
+                mut caught,
             } = by_the_shim?;
+            // What is recorded of the secrets in the text follows from what became of it. Those that a decision
+            // names have its event.
+            let became = {
+                let answered = (&ruled.answer, not_reached.as_ref(), is_held_alone);
+                ruled::became(answered, kept_by.as_ref())
+            };
+            caught.extend(decisions.iter().filter_map(|event| match &event.data {
+                Data::SecretCaught(caught) => Some(caught.secret.clone()),
+                _ => None,
+            }));
             let refusal = refusal.map(|decision| items::Refusal::of(&events, decision));
             // The process of the harness that the hook named, with the sessions that its events
             // name, which the job watches once it took the input (`watch.rs`).
@@ -5842,8 +5886,17 @@ where
                 // What was decided of the input is all that its batch holds: the take before it, of
                 // this input or of the other hook of its firing, wrote what the harness did.
                 let mut decided = decisions;
-                let corrected = !by_the_shim.is_empty();
+                let mut corrected = !by_the_shim.is_empty();
                 decided.extend(by_the_shim);
+                // A text that went on without the answer of the take before, which was to keep it back.
+                if held && kept_by.is_some() && became == noticed::Became::WentOn {
+                    let made = (taking.sources().0, hub_entropy.as_ref(), stamp);
+                    let told = secrets_told(found.as_ref(), &events, (became, &caught), made)?;
+                    corrected |= !told.events.is_empty();
+                    decided.extend(told.events);
+                    taking.through.untold(told.untold, stamp);
+                    taking.through.unread(unplaced, stamp);
+                }
                 let mut decided = if decided.is_empty() {
                     Vec::new()
                 } else {
@@ -5910,6 +5963,13 @@ where
             }
             let is_refused = refusal.is_some() || matches!(ruled.answer.go, Go::Refused { .. });
             viewed.settled.take(&events, is_refused);
+            let made = (taking.sources().0, hub_entropy.as_ref(), stamp);
+            let told = secrets_told(found.as_ref(), &events, (became, &caught), made)?;
+            events.extend(told.events);
+            taking.through.untold(told.untold, stamp);
+            if became == noticed::Became::WentOn {
+                taking.through.unread(unplaced, stamp);
+            }
             events.extend(decisions);
             events.extend(by_the_shim);
             // A session that starts below a checkout has the registry add the checkout before
@@ -8586,6 +8646,9 @@ pub(crate) mod inboxed;
 
 #[cfg(test)]
 mod again;
+
+#[cfg(test)]
+mod found;
 
 #[cfg(test)]
 mod late;

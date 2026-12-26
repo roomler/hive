@@ -80,8 +80,9 @@
 //! it knows no session of the new one, and no rule is asked about a session that this home did not launch. But the
 //! hook says of itself that it is of a launch: it states the version of its harness, which no other hook does
 //! ([`is_of_a_launch`]). So where such a hook names a session that no launch has, at a point that the sanitizer
-//! searches or that a rule closes ([`of_no_launch`]), it is answered `503` as where nobody judged it. Its shim holds
-//! the prompt, refuses the call, puts words in the place of the result, and says that another session is needed.
+//! searches or that a rule closes ([`of_no_launch`]), it is answered `503` as where nobody judged it. In a release that
+//! Hive was tested with its shim holds the prompt, refuses the call, puts words in the place of the result, and says
+//! that another session is needed. In another release it lets them go on ([`holds_alone`]).
 //!
 //! # A session in which nobody is asked
 //!
@@ -152,18 +153,20 @@ use core::time::Duration;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use hive_adapter::{HarnessVersion, Tree};
+use hive_adapter::{Adapter, HarnessVersion, Tree};
 use hive_claude::adapter::HARNESS;
 use hive_core::clock::draw;
 use hive_core::event::rule::{self, Done};
 use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source};
+use hive_core::handle::SecretRef;
 use hive_core::name::RuleName;
 use hive_core::time::{self, Timestamp};
-use hive_rules::contract::{Answer, Answered, Ask, Can, Go, Point, Subject, Typed};
+use hive_rules::contract::{Answer, Answered, Ask, Can, Done as Did, Go, Point, Subject, Typed};
 use hive_rules::guard::CacheNow;
 use hive_rules::list::asker::{Asked, Asker, Unreached};
 use hive_rules::list::record::{self, Outcome};
 use hive_rules::points;
+use hive_rules::sanitizer::rules::{RESULT, Unsearched};
 use hive_store::contract::{Position, Reader, StoreError, Stored};
 use hive_store::log::follow::Followers;
 use hive_store::projections::cost::Cost;
@@ -176,6 +179,8 @@ use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION, WAITED_ANSWER_WAIT};
 use crate::rules::fallback::CLOSED_WAIT;
 use crate::rules::hook::{self as way_back, Decided, decisions};
 use crate::rules::ids::RuleEntropy;
+use crate::sanitizer::guards::unsearched;
+use crate::sanitizer::noticed::Became;
 
 pub mod heard;
 pub mod late;
@@ -240,6 +245,14 @@ pub fn is_of_a_launch(headers: &[(&str, &str)]) -> bool {
     (headers.iter()).any(|(name, _)| name.eq_ignore_ascii_case(HARNESS_VERSION))
 }
 
+/// The version of the harness that the shim of a posted hook states in these headers, by which it says itself what it
+/// does without an answer. It says nothing of the launch, which the daemon knows ([`Launches::version`]).
+pub fn stated_by_the_shim(headers: &[(&str, &str)]) -> Option<HarnessVersion> {
+    let of = |(name, _): &&(&str, &str)| name.eq_ignore_ascii_case(HARNESS_VERSION);
+    let (_, version) = headers.iter().find(of)?;
+    HarnessVersion::from_reported(version).ok()
+}
+
 /// The rule for which the shim of a launch holds, refuses or puts words in the place of what passes at `point` in a
 /// session that no launch has (the module doc), or `None` where it goes on. Nobody can say what the harness would
 /// take there, so it counts for nothing.
@@ -255,6 +268,27 @@ pub fn of_no_launch(asker: &Asker, point: Point) -> Option<RuleName> {
 pub fn searched_by(asker: &Asker, point: Point, can: Can) -> Option<RuleName> {
     let searched = asker.in_force().searched_at(point).cloned();
     searched.filter(|_| can.hold || can.rewrite)
+}
+
+/// Whether the shim of a launch holds back the text of `input` by itself: a hook that nobody judged, since it does not read
+/// or no launch has its session. This asks what the shim asks then (`cli/hook`). It holds what it reads at a point, in the
+/// release `stated` by it, where Hive was tested with that one and a rule closes the point, or the sanitizer searches it and
+/// there is a text to hold. Every other such text goes on, and of an input that was refused no frame of the spool says so.
+pub fn holds_alone(
+    asker: &Asker,
+    adapter: &dyn Adapter,
+    input: &[u8],
+    stated: Option<&HarnessVersion>,
+) -> bool {
+    let Some((point, Some(_))) = adapter.hooked(input, stated) else {
+        return false;
+    };
+    let can = adapter.declaration().points.get(&point);
+    let is_searched = || {
+        asker.in_force().searched_at(point).is_some()
+            && unsearched(input, Unsearched::Nobody).is_some()
+    };
+    can.is_some_and(|can| closes(asker, point, *can)) || is_searched()
 }
 
 /// The permission modes of Claude Code in which it asks the person where a hook says so, by its public pages.
@@ -633,6 +667,12 @@ impl NotReached {
         }
     }
 
+    /// Whether nobody judged it, since no launch has its session: the rule that it names is the one of a release that
+    /// Hive was tested with, and the shim knows its own ([`holds_alone`]).
+    fn is_of_no_launch(&self) -> bool {
+        matches!(self.then, Then::OfNoLaunch(_))
+    }
+
     /// The line that says it.
     fn line(&self) -> String {
         let point = points::name(self.point);
@@ -854,6 +894,40 @@ pub struct ByTheShim {
     pub events: Vec<Event>,
     /// The refusal of the shim, by its time and id, where it refused what passed.
     pub refusal: Option<(Timestamp, EventId)>,
+    /// The secrets that a daemon caught in the input by a decision which the log holds.
+    pub caught: Vec<SecretRef>,
+}
+
+/// What became of the text of a hook, a prompt or a result: the one place that says it, for whoever records what stood
+/// in it.
+///
+/// The shim says it of a hook that it kept, since the harness got no answer of a daemon to one: it names the rule by
+/// which it `closed` a point only where it refused or held what passed there, whoever's rule that is, and whether this
+/// home still knows the session or not. Of every other the answer does that goes out: a prompt that is refused or held
+/// is not sent, and in the place of a result goes on what the rule of the sanitizer wrote. Where no rule answered,
+/// `not_reached` says what the shim does then. Of a hook that nobody judged `is_held` says it ([`holds_alone`]).
+pub fn became(
+    (answer, not_reached, is_held): (&Answer, Option<&NotReached>, bool),
+    shim: Option<&Shim>,
+) -> Became {
+    let is_kept_back = match shim {
+        Some(shim) => shim.closed.is_some(),
+        None => {
+            let is_written_over = answer.rewritten.is_some()
+                && (answer.matched.iter())
+                    .any(|matched| matched.rule.as_str() == RESULT && matched.done == Did::Applied);
+            is_held
+                || is_written_over
+                || matches!(answer.go, Go::Refused { .. } | Go::Held { .. })
+                || not_reached
+                    .is_some_and(|not| not.went() == Went::Refused && !not.is_of_no_launch())
+        }
+    };
+    if is_kept_back {
+        Became::KeptBack
+    } else {
+        Became::WentOn
+    }
 }
 
 /// What is recorded of the input `ask` with `stamp`, which `shim` answered: the refusal of the rule
@@ -897,14 +971,19 @@ pub fn by_the_shim(
             refusal = own.first().map(|event| (event.at, event.id));
         }
     }
-    let mut events = Vec::new();
+    let (mut events, mut caught) = (Vec::new(), Vec::new());
     let ids = RuleEntropy::of(stamp.seed);
     while let Some(made) = drawn(stamp.at, &ids, reader)? {
         let ReadEvent::Read(made) = &made.event else {
             continue;
         };
-        let Data::RuleDecided(decision) = &made.data else {
-            continue;
+        let decision = match &made.data {
+            Data::RuleDecided(decision) => decision,
+            Data::SecretCaught(one) => {
+                caught.push(one.secret.clone());
+                continue;
+            }
+            _ => continue,
         };
         // The same rule may have asked for something else, as the router for a rewrite of a call that its shim
         // then refused.
@@ -917,7 +996,11 @@ pub fn by_the_shim(
         }
     }
     events.extend(own);
-    Ok(ByTheShim { events, refusal })
+    Ok(ByTheShim {
+        events,
+        refusal,
+        caught,
+    })
 }
 
 /// The event that takes back `decision`, which the event `made` holds: the same decision as one of
@@ -1000,7 +1083,9 @@ pub fn cache_now(followers: &Followers, ask: &Ask) -> Option<CacheNow> {
 
 #[cfg(test)]
 mod tests {
+    use hive_rules::contract::{Action, Matched, Verdict};
     use hive_rules::list::record::Decision;
+    use hive_rules::sanitizer::rules::PROMPT;
 
     use super::*;
 
@@ -1037,6 +1122,84 @@ mod tests {
         fn version(&self, _: &str, _: &str) -> Option<HarnessVersion> {
             self.times.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             HarnessVersion::from_reported("2.1.4").ok()
+        }
+    }
+
+    /// What became of a text is what the answer says that goes out, and of a hook that its shim kept what the shim did,
+    /// whatever a daemon would have said.
+    #[test]
+    fn what_became_of_a_text_is_said_by_the_answer_or_by_the_shim() {
+        let text = || serde_json::value::to_raw_value("words").expect("JSON");
+        let stopped = |go: Go| Answer {
+            go,
+            ..Answer::go_on()
+        };
+        let (by, reason) = (name("a-rule"), String::new());
+        let refused = stopped(Go::Refused {
+            by: by.clone(),
+            reason: reason.clone(),
+        });
+        let held = stopped(Go::Held {
+            by,
+            reason,
+            item: None,
+        });
+        let written_by = |rule: &str, done: Did| Answer {
+            rewritten: Some(text()),
+            matched: vec![Matched {
+                rule: name(rule),
+                verdict: Verdict::Act(Action::Rewrite { with: text() }),
+                done,
+            }],
+            ..Answer::go_on()
+        };
+        let (on, kept) = (Became::WentOn, Became::KeptBack);
+        for (answer, is) in [
+            (Answer::go_on(), on),
+            (refused, kept),
+            (held, kept),
+            (written_by(RESULT, Did::Applied), kept),
+            // Another rule than that of the sanitizer writes for its own reasons, and may leave a value.
+            (written_by("a-rule", Did::Applied), on),
+            (written_by(RESULT, Did::Unable), on),
+        ] {
+            assert_eq!(became((&answer, None, false), None), is, "{answer:?}");
+            let let_go = Shim::of(&Note::default());
+            assert_eq!(became((&answer, None, false), Some(&let_go)), on);
+        }
+        let (go_on, point) = (Answer::go_on(), Point::PromptSubmitted);
+        for (not_reached, is) in [
+            (NotReached::too_late(point, None, false), on),
+            (NotReached::too_late(point, Some(name("closes")), true), on),
+            (
+                NotReached::too_late(point, Some(name("closes")), false),
+                kept,
+            ),
+            (NotReached::unsearched(point, name(PROMPT)), kept),
+            (NotReached::of_no_launch(point, name(PROMPT)), on),
+        ] {
+            let answered = (&go_on, Some(&not_reached), false);
+            assert_eq!(became(answered, None), is, "{not_reached:?}");
+        }
+        // What nobody judged is held where its shim holds it by itself, and by nothing else.
+        let of_no_launch = NotReached::of_no_launch(point, name(PROMPT));
+        for not_reached in [None, Some(&of_no_launch)] {
+            assert_eq!(became((&go_on, not_reached, true), None), kept);
+            assert_eq!(became((&go_on, not_reached, false), None), on);
+        }
+        for (closed, is) in [
+            (None, on),
+            (Some(PROMPT), kept),
+            (Some(RESULT), kept),
+            // A rule of the person that closes the point, which the shim names where it refused by it.
+            (Some("closes"), kept),
+        ] {
+            let shim = Shim {
+                closed: closed.map(name),
+                ..Shim::of(&Note::default())
+            };
+            let answered = (&go_on, None, false);
+            assert_eq!(became(answered, Some(&shim)), is, "{closed:?}");
         }
     }
 

@@ -1893,8 +1893,14 @@ mod tests {
             let texts = hubbed.texts();
             let planted = texts.iter().filter(|text| text.contains("planted")).count();
             assert_eq!(planted == 0, guarded, "{texts:#?}");
+            // The value in the prompt and in the call is said by events of its own, and raises an item.
+            let of_a_secret = |event: &Value| {
+                let kind = event["kind"].as_str().expect("a kind");
+                kind.starts_with("secret.") || event["data"]["kind"]["kind"] == "secret"
+            };
             let events: Vec<Value> = (texts.iter())
                 .map(|text| serde_json::from_str(text).expect("an event"))
+                .filter(|event| !of_a_secret(event))
                 .collect();
             let of = |kind: &str| {
                 events
@@ -1945,8 +1951,10 @@ mod tests {
             intake.take(session, observed).expect("the line is kept");
         });
         let texts = hubbed.texts();
-        let passed = texts.iter().filter(|text| text.contains("secret.passed"));
-        assert_eq!(passed.count(), 1, "{texts:#?}");
+        // The prompt of the hook before is a secret that is known, so it is another event of this kind.
+        let unchecked =
+            |text: &&String| text.contains("secret.passed") && text.contains(r#""secret":null"#);
+        assert_eq!(texts.iter().filter(unchecked).count(), 1, "{texts:#?}");
         assert!(
             texts.iter().all(|text| !text.contains("planted")),
             "{texts:#?}"
