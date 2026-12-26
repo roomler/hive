@@ -19,7 +19,9 @@
 //! | a card's details | `agents.uses`, while the card is open |
 //!
 //! A load asks only what is stale ([`Stale`]): the live stream marks what an event changed, and a
-//! load asks the lists again and the trees of the runs that the events named. The loader keeps the
+//! load asks the lists again and the trees of the runs that the events named. How far an answer came on its
+//! way to its session changes with no event, so the cockpit asks the inbox alone again while that may change
+//! ([`Inbox::reads_again_in`]). The loader keeps the
 //! last answers and merges the new ones into them, so every load gives a whole [`Loaded`].
 //!
 //! A list is read from its first page, which holds a hundred items: the cockpit shows no more live
@@ -46,7 +48,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hive_api::contract::cost::CostTable;
 use hive_api::contract::cursor::Cursor;
-use hive_api::contract::inbox::{InboxItemView, ItemState};
+use hive_api::contract::inbox::{InboxItemView, ItemState, Went};
 use hive_api::contract::live::EventItem;
 use hive_api::contract::query::{Day, EMPTY_FROM, ProjectSet};
 use hive_api::contract::resource::Resource;
@@ -126,6 +128,8 @@ pub struct Stale {
     pub all: bool,
     /// The installation and the lists: nodes, projects, needs you, runs, accounts and today.
     pub lists: bool,
+    /// The inbox, which is asked with the lists too.
+    pub inbox: bool,
     /// The trees of these runs.
     pub runs: BTreeSet<RunId>,
     /// The uses of this agent, whose card is open.
@@ -143,7 +147,16 @@ impl Stale {
 
     /// Whether nothing is stale.
     pub fn is_empty(&self) -> bool {
-        !self.all && !self.lists && self.runs.is_empty() && self.uses.is_none()
+        *self == Self::default()
+    }
+
+    /// Whether the inbox is stale and nothing else.
+    pub fn is_inbox_alone(&self) -> bool {
+        let inbox = Self {
+            inbox: true,
+            ..Self::default()
+        };
+        *self == inbox
     }
 
     /// Marks what an item of the live stream changed: the lists, and the tree of the run that the
@@ -345,6 +358,20 @@ pub enum Inbox {
     },
 }
 
+impl Inbox {
+    /// In how many milliseconds after `now`, the time of the page, the inbox is read again by itself: the
+    /// shortest wait of an answered item of it. `None` where no word of one may change, or it was not read.
+    pub fn reads_again_in(&self, now: Timestamp) -> Option<u64> {
+        let Self::Read { items, .. } = self else {
+            return None;
+        };
+        items
+            .iter()
+            .filter_map(|item| item.reads_again_in(now))
+            .min()
+    }
+}
+
 /// The page of `inbox.list`, each item of it by itself.
 #[derive(Clone, PartialEq, Eq, Debug, Deserialize)]
 pub struct ListedPage {
@@ -365,6 +392,31 @@ pub enum Listed {
     /// An item that a newer daemon gave and that this build does not read, as one of a kind that it
     /// does not know. It takes no other item from the list.
     Unread(UnreadItem),
+}
+
+/// How long after an answer its item is read again every [`SOON_MS`], in milliseconds, as the contract of
+/// `Went` says.
+const FRESH_MS: u64 = 30_000;
+
+/// The wait between two reads of an item whose answer is no older than [`FRESH_MS`], in milliseconds.
+const SOON_MS: u64 = 2_000;
+
+/// The wait between two reads after that, for as long as the list gives the item, in milliseconds.
+const LATER_MS: u64 = 10_000;
+
+impl Listed {
+    /// In how many milliseconds an answered item is read again, while the word for how far its answer came may
+    /// change. Of one that this build does not read, neither that word nor the time of the answer is known.
+    fn reads_again_in(&self, now: Timestamp) -> Option<u64> {
+        let answer = match self {
+            Self::Item(item) if item.state == ItemState::Answered => item.answer.as_ref()?,
+            Self::Unread(item) if item.state == ItemState::Answered => return Some(LATER_MS),
+            Self::Item(_) | Self::Unread(_) => return None,
+        };
+        let may_change = answer.went.as_ref().is_some_and(Went::may_change);
+        let age = now.since(answer.at).map_or(0, |age| age.as_millis());
+        may_change.then_some(if age < FRESH_MS { SOON_MS } else { LATER_MS })
+    }
 }
 
 /// What every item says of itself, whatever its kind.
@@ -400,8 +452,8 @@ impl UnreadItem {
     }
 }
 
-/// Asks the inbox, narrowed as the load that gave `loaded`, where that load asked the lists: the
-/// items change with them. `None` where it did not, so that the inbox read before stands. It is
+/// Asks the inbox, narrowed as the load that gave `loaded`, where that load asked the lists, as the
+/// items change with them, or where the inbox itself is stale. `None` where neither is so, so that the inbox read before stands. It is
 /// asked after the lists, and an answer that does not come fails no load: the cockpit shows the
 /// rest, says so, and asks again.
 pub fn inbox(
@@ -410,7 +462,7 @@ pub fn inbox(
     stale: &Stale,
     loaded: &Loaded,
 ) -> Option<Inbox> {
-    if !stale.all && !stale.lists {
+    if !stale.all && !stale.lists && !stale.inbox {
         return None;
     }
     if !loaded.installation.serves.contains(&Resource::Inbox) {
