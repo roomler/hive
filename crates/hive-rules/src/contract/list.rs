@@ -10,21 +10,24 @@ use serde_json::value::RawValue;
 use super::ask::Ask;
 use super::point::{Point, Runner};
 use super::rule::{Answered, Rule, Unreachable, Verdict};
+use crate::sanitizer::rules::{Guards, last, rules};
 
 /// The sanitizer's rules, in their order: the rules that a list asks before every other rule, so
-/// that what a later rule reads, records or sends on has already been checked.
+/// that what a later rule reads, records or sends on has already been checked, and one that it asks
+/// after every other ([`SanitizerRules::last`]), so that its question stands in the way of no refusal.
 ///
 /// Only this crate makes the value, where the sanitizer's rules live (`src/sanitizer/`, block
-/// B30). Outside it there is one way to a value, [`SanitizerRules::of_this_build`], which holds no
-/// rule until B30 builds them. The suite of the feature `suite` makes its own from its toy rules,
-/// and a release cannot turn that feature on. So no rule of another crate is asked before the
-/// sanitizer's rules or as one of them, whatever it wraps: a rule is the sanitizer's by its place
-/// in this value and by nothing that it says of itself.
+/// B30). Outside it there are two ways to a value: [`SanitizerRules::asking`], which holds the rules
+/// and is given what they ask, and [`SanitizerRules::of_this_build`], which holds none. The suite of the
+/// feature `suite` makes its own from its toy rules, and a release cannot turn that feature on. So no
+/// rule of another crate is asked before the sanitizer's rules or as one of them, whatever it wraps: a
+/// rule is the sanitizer's by its place in this value and by nothing that it says of itself.
 ///
 /// The value refuses a rule that is answered at the home ([`ListError::SanitizerAtHome`]) as it is
 /// made: the sanitizer's matching stays on the node, where the values are ([`Answered::Node`]).
 ///
-/// A list in another crate reads the rules of the value to ask them ([`SanitizerRules::rules`]),
+/// A list in another crate reads the rules of the value to ask them ([`SanitizerRules::rules`] and
+/// [`SanitizerRules::last`]),
 /// and makes no value from rules of its own. This makes a list:
 ///
 /// ```
@@ -47,39 +50,60 @@ use super::rule::{Answered, Rule, Unreachable, Verdict};
 /// use hive_rules::contract::{ListError, Rule, RuleList, SanitizerRules};
 ///
 /// fn mine_first<L: RuleList>(mine: Vec<Arc<dyn Rule>>, others: Vec<Arc<dyn Rule>>) -> Result<L, ListError> {
-///     let sanitizer = SanitizerRules { rules: mine };
+///     let sanitizer = SanitizerRules { rules: mine, last: None };
 ///     L::new(sanitizer, others)
 /// }
 /// ```
 #[derive(Clone)]
 pub struct SanitizerRules {
     rules: Vec<Arc<dyn Rule>>,
+    last: Option<Arc<dyn Rule>>,
 }
 
 impl SanitizerRules {
-    /// The sanitizer's rules of this build. It holds none until the sanitizer's rules are built
-    /// (B30).
+    /// The value of a program that has no home to ask, as one that only reads a file of rules: it holds
+    /// no rule, since none of them could look for a value.
     pub fn of_this_build() -> Self {
-        Self { rules: Vec::new() }
+        Self {
+            rules: Vec::new(),
+            last: None,
+        }
+    }
+
+    /// The sanitizer's rules, which ask `guards` for the values and the patterns that they look for and
+    /// for the files and the commands that no call may read or run.
+    pub fn asking(guards: &Arc<dyn Guards>) -> Self {
+        let mut sanitizer = Self::new(rules(guards))
+            .unwrap_or_else(|error| unreachable!("each is answered on the node: {error:?}"));
+        sanitizer.last = Some(last(guards));
+        sanitizer
     }
 
     /// The value of these rules of the sanitizer, in this order, or the error of the first that
     /// is answered at the home. It is for the sanitizer's rules of this crate and for the toy rules
     /// of the suite, and for no other crate.
-    #[cfg_attr(not(any(test, feature = "suite")), expect(dead_code))]
     pub(crate) fn new(mine: Vec<Arc<dyn Rule>>) -> Result<Self, ListError> {
         if let Some(home) = mine.iter().find(|rule| rule.answered() == Answered::Home) {
             return Err(ListError::SanitizerAtHome(home.name().clone()));
         }
         // The line that the doc of SanitizerRules shows refused outside this crate: keep the two
         // alike.
-        let sanitizer = SanitizerRules { rules: mine };
+        let sanitizer = SanitizerRules {
+            rules: mine,
+            last: None,
+        };
         Ok(sanitizer)
     }
 
-    /// The rules, in the order in which a list asks them.
+    /// The rules that a list asks before every other, in their order.
     pub fn rules(&self) -> &[Arc<dyn Rule>] {
         &self.rules
+    }
+
+    /// The rule that a list asks after every other, where there is one. It asks the person about what the
+    /// others let go.
+    pub fn last(&self) -> Option<&Arc<dyn Rule>> {
+        self.last.as_ref()
     }
 }
 
@@ -87,7 +111,7 @@ impl fmt::Debug for SanitizerRules {
     /// The names of the rules, in their order.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
-            .entries(self.rules.iter().map(|rule| rule.name()))
+            .entries(self.rules.iter().chain(&self.last).map(|rule| rule.name()))
             .finish()
     }
 }
