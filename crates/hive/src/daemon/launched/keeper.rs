@@ -1138,7 +1138,7 @@ fn overwrite(bytes: &mut [u8]) {
 }
 
 /// A token that no other process can guess: 32 random bytes, in hexadecimal.
-fn token() -> io::Result<String> {
+pub(super) fn token() -> io::Result<String> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())

@@ -100,7 +100,7 @@ pub const LOCAL: &str = ".claude/settings.local.json";
 pub const HELPER: &str = "apiKeyHelper";
 
 /// The byte order mark of UTF-8, which an editor of Windows may write before the text.
-const BOM: &[u8] = b"\xEF\xBB\xBF";
+pub(super) const BOM: &[u8] = b"\xEF\xBB\xBF";
 
 /// One of the settings files that a launched session reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

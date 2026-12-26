@@ -60,7 +60,7 @@ pub fn settings_file(folder: &Path, name: &str, at: Where) -> Result<Option<Vec<
 }
 
 /// What the search for the root asks of a file system, so that a test holds what it asks.
-trait Files {
+pub(super) trait Files {
     /// The rules of its paths.
     fn system(&self) -> System;
     /// A folder at or above the workspace as the file system resolves it, or `None` where it does not:
@@ -73,7 +73,7 @@ trait Files {
 }
 
 /// The file system of this node.
-struct Disk;
+pub(super) struct Disk;
 
 impl Files for Disk {
     fn system(&self) -> System {
@@ -191,7 +191,7 @@ fn root_on(files: &dyn Files, folder: &Path) -> Result<Option<PathBuf>, NoRoot> 
 
 /// The place of a folder at or above the workspace: as the file system resolves it, or as it is spelled
 /// where it does not, as on a volume of Windows that says no path of a folder, though its files read.
-fn place(files: &dyn Files, folder: &Path) -> Option<Spelling> {
+pub(super) fn place(files: &dyn Files, folder: &Path) -> Option<Spelling> {
     files.resolved(folder).or_else(|| {
         let folder = Folder::new(folder.to_str()?).ok()?;
         Some(Spelling::of(files.system(), &folder))
@@ -200,7 +200,7 @@ fn place(files: &dyn Files, folder: &Path) -> Option<Spelling> {
 
 /// Whether the path of a folder at or above the workspace can be read in more than one way, by the name
 /// of any folder on it ([`NoRoot::Unsure`]).
-fn is_unsure(at: &Spelling) -> bool {
+pub(super) fn is_unsure(at: &Spelling) -> bool {
     at.ancestors()
         .iter()
         .any(|above| !above.may_be_asked(above))
@@ -244,7 +244,7 @@ fn main_checkout(
 }
 
 /// Where a path leads that a file in the folder `beside` names.
-fn way(files: &dyn Files, path: &Spelling, beside: &Spelling) -> Way {
+pub(super) fn way(files: &dyn Files, path: &Spelling, beside: &Spelling) -> Way {
     path.way(beside, &|at| files.stands(at))
 }
 

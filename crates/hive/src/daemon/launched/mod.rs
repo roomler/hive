@@ -13,6 +13,8 @@
 //!   own, which the control of Claude Code starts, steers, ends and takes up again.
 //! - [`part`]: the part `launched`, which holds the sessions that the daemon launched across its
 //!   restarts, takes each up again at its start, and does what their commands ask.
+//! - [`said`]: the launches that the person said yes to, with the print of what their folder and their profile
+//!   bring.
 //! - [`seeking`]: hands what the vault guards to the keepers of the sessions that run, as it changes.
 //! - [`commands`]: the commands of the sessions, launch, prompt, interrupt and stop, answered over
 //!   what the part holds, and the seams through which a launch goes.
@@ -20,6 +22,7 @@
 pub mod commands;
 pub mod keeper;
 pub mod part;
+pub mod said;
 pub mod seeking;
 pub mod spawn;
 pub mod start;
