@@ -295,6 +295,24 @@ impl Hive {
         lock(&self.read).take().expect("a job placed a launch")
     }
 
+    /// What a launch says while the folder of `session` is read, whose project no file names: the id that the log
+    /// has of it.
+    fn reads_of(&self, session: &Event) -> String {
+        let events = self.played.events();
+        let started = events.iter().find_map(|event| match &event.data {
+            Data::RunStarted(started) if event.run == session.run => Some(started.project),
+            _ => None,
+        });
+        let project = started.expect("the start of its run");
+        format!("It now reads a folder of the project {project}.")
+    }
+
+    /// Whether `text` names a folder of the home of the test, under which its checkouts lie.
+    fn names_a_folder(&self, text: &str) -> bool {
+        let home = self.played.home.home.folder().file_name();
+        text.contains(home.and_then(|name| name.to_str()).expect("a name"))
+    }
+
     /// How many holds stand.
     fn held(&self) -> usize {
         self.played.desk.stands().1
@@ -454,16 +472,63 @@ fn a_reached_budget_refuses_a_launch_in_its_words_and_the_log_names_it_once() {
         let names = |event: &Event| match &event.data {
             Data::BudgetReached(_) => "reached",
             Data::BudgetRefused(_) => "refused",
+            Data::NeedsYouRaised(_) => "raised",
             _ => "another",
         };
         let of_launches: Vec<_> = events[before..].iter().map(names).collect();
         assert_eq!(
             of_launches,
-            ["reached", "refused", "refused"],
+            ["reached", "refused", "raised", "refused"],
             "{level:?}: {RULES}"
         );
         let runs = events[before..].iter().filter_map(|event| event.run);
         assert_eq!(runs.count(), 0, "no run was opened, {level:?}: {RULES}");
+    }
+}
+
+/// A budget and its day have one item, whether a launch meets the budget first or a worker of a session does. Its
+/// words are of what met it, and those of a launch are of the workers too. They say what of the spend is an estimate.
+#[test]
+fn a_reached_budget_raises_one_item_whether_a_launch_or_a_worker_meets_it_first() {
+    let new = "claude-opus-99";
+    for (is_launch_first, ran) in [
+        (true, model("opus").as_str()),
+        (true, new),
+        (false, model("opus").as_str()),
+        (false, new),
+    ] {
+        let case = format!("a launch first: {is_launch_first}, {ran}: {RULES}");
+        let mut hive = Hive::over(for_one("launch-item"), Some(Level::Enforce));
+        hive.played.spawns("toolu_1");
+        hive.played.requested_of("a1", ran);
+        let ended = result("toolu_1", "a1", model("opus").as_str());
+        hive.played.posts(ended);
+        assert_eq!(hive.played.items(), [], "nothing met it yet, {case}");
+        for is_launch in [is_launch_first, !is_launch_first, is_launch_first] {
+            if is_launch {
+                let (status, text) = hive.launches(None);
+                assert_eq!(status, 422, "{case}: {text}");
+            } else {
+                let call = format!("toolu_{}", hive.played.next);
+                let told = hive.played.spawns(&call);
+                assert_eq!(told["permissionDecision"], "deny", "{case}: {told}");
+            }
+            let events = hive.played.events();
+            let reached: Vec<EventId> = (events.iter())
+                .filter(|event| matches!(event.data, Data::BudgetReached(_)))
+                .map(|event| event.id)
+                .collect();
+            let items = hive.played.items();
+            let [(of, words)] = &items[..] else {
+                panic!("one item, {case}: {items:?}");
+            };
+            assert_eq!(reached, [*of], "{case}");
+            let says = "Hive launches no session under it";
+            assert_eq!(words.contains(says), is_launch_first, "{case}: {words}");
+            assert!(words.contains("no new worker starts"), "{case}: {words}");
+            let price = format!("{new} has a price that takes the place of the estimate");
+            assert_eq!(words.contains(&price), ran == new, "{case}: {words}");
+        }
     }
 }
 
@@ -512,25 +577,17 @@ fn elsewhere(hive: &mut Hive, folders: Vec<&'static str>, moved: bool) {
     placing.grounds = Arc::new(Elsewhere { of, folders, moved });
 }
 
-/// The words of a launch name the folders to choose from, and a value of the vault stands in none of them.
+/// A refusal is the answer to a command, so its words name none of the folders to choose from.
 #[test]
-fn a_launch_names_the_folders_of_its_project_and_no_value_of_the_vault() {
-    use crate::sanitizer::tests::{HANDLE, guarding};
+fn a_launch_with_more_than_one_folder_to_run_in_is_refused_and_names_none_of_them() {
     let mut hive = Hive::over(Homely::new("launch-two-folders"), Some(Level::Enforce));
-    let (sanitizer, told, _) = guarding();
-    told.guards(&[(HANDLE, "planted-value-02")]);
-    sanitizer.ready();
-    hive.played.hubbed.hub.guard = Some(sanitizer);
-    elsewhere(
-        &mut hive,
-        vec!["/work/shop", "/work/planted-value-02"],
-        false,
-    );
+    elsewhere(&mut hive, vec!["/work/shop", "/work/other"], false);
     let (status, text) = hive.launches(None);
-    let says = text.contains("more than one folder on this node: /work/shop and /work/");
+    let says = text.contains("more than one folder on this node. You can name the one");
     assert!(status == 422 && says, "{RULES}: {status} {text}");
-    let is_masked = text.contains(HANDLE) && !text.contains("planted-value-02");
-    assert!(is_masked, "{RULES}: {text}");
+    assert!(!text.contains("/work"), "no folder: {RULES}: {text}");
+    let page = "docs/concepts/project.md";
+    assert!(text.contains(page), "where they are: {RULES}: {text}");
 }
 
 /// A launch that is refused, since its run is of another project, leaves nothing of the asked project beside that
@@ -1008,9 +1065,10 @@ fn a_launch_below_a_run_in_a_checkout_that_is_still_read_waits_or_says_so_whatev
             };
             // The daemon says what it said already once.
             for text in reads.into_iter().take(if n == 1 { 2 } else { 1 }) {
-                for says in [READS, "It reads the folder ", "till now."] {
+                for says in [READS, "It now reads a folder of the project till."] {
                     assert!(text.contains(says), "{n}: {says}: {case}: {text}");
                 }
+                assert!(!hive.names_a_folder(&text), "{n}: {case}: {text}");
                 assert!(!text.contains(UNHELD), "{n}: {case}: {text}");
             }
         }
@@ -1037,7 +1095,8 @@ fn a_launch_below_a_run_in_a_checkout_that_is_still_read_waits_or_says_so_whatev
 }
 
 /// The folder of a run above holds no file, and takes longer each time than a launch waits. Each launch below it
-/// reads it anew, so each is asked for again, and reads which folder it is and what goes at once.
+/// reads it anew, so each is asked for again, and reads of which project it is and what goes at once. No file names
+/// that project, so the words have its id.
 #[test]
 fn a_launch_below_a_run_whose_folder_is_slow_to_answer_reads_what_helps() {
     for is_held in [false, true] {
@@ -1053,6 +1112,7 @@ fn a_launch_below_a_run_whose_folder_is_slow_to_answer_reads_what_helps() {
         }
         hive.starts_over_checkouts();
         let above = hive.meets("s2", &root.join("till"));
+        let reads = hive.reads_of(&above);
         let below = hive.starts_below(55, &above);
         let mut slow = hive.reads_slowly(Some(below), "till");
         for n in 1..3 {
@@ -1061,25 +1121,23 @@ fn a_launch_below_a_run_whose_folder_is_slow_to_answer_reads_what_helps() {
             }
             let (status, text) = hive.sends(n, Some(below), Some(slow.so_far.taken()));
             assert_eq!(status, 422, "{case}: {text}");
-            for says in [
-                READS,
-                "till now.",
-                "You can launch this into a run of its own.",
-            ] {
+            for says in [READS, &reads, "You can launch this into a run of its own."] {
                 assert!(text.contains(says), "{n}: {says}: {case}: {text}");
             }
+            assert!(!hive.names_a_folder(&text), "{n}: {case}: {text}");
             slow.ends();
         }
         drop(slow);
         let (status, text) = hive.sends(3, None, None);
         assert_eq!(status, 202, "in a run of its own: {case}: {text}");
         // The folder of a run beside it is read once, and a budget waits for it in each run.
-        hive.meets("s4", &root.join("attic"));
+        let beside = hive.meets("s4", &root.join("attic"));
+        let reads = hive.reads_of(&beside);
         let mut slow = hive.reads_slowly(Some(below), "attic");
         let (_, text) = hive.sends(4, Some(below), Some(slow.so_far.taken()));
         let helps = text.contains("You can launch this into a run of its own.");
         assert!(
-            text.contains("attic now.") && helps != is_held,
+            text.contains(&reads) && !hive.names_a_folder(&text) && helps != is_held,
             "{case}: {text}"
         );
         slow.ends();
@@ -1451,9 +1509,9 @@ fn what_holds_a_launch_though_no_file_names_it_there_is_said() {
 }
 
 /// The place of another run is on a disk that does not answer. Each launch that a budget holds waits for it, and
-/// reads which folder it is.
+/// reads of which project it is.
 #[test]
-fn a_launch_that_waits_for_a_place_that_does_not_answer_names_its_folder() {
+fn a_launch_that_waits_for_a_place_that_does_not_answer_names_its_project() {
     let mut hive = Hive::over(for_one("launch-hangs"), Some(Level::Enforce));
     let (began, begins) = mpsc::channel();
     let (go, goes) = mpsc::channel();
@@ -1486,16 +1544,9 @@ fn a_launch_that_waits_for_a_place_that_does_not_answer_names_its_folder() {
     // The time of the first is over, and the second finds the first at it.
     for (n, laid) in [(1, so_far.taken()), (2, hive.reads())] {
         let (status, text) = hive.sends(n, None, Some(laid));
-        let folder = OTHER.rsplit('/').next().expect("a name");
-        let reads = text
-            .split("It reads the folder ")
-            .nth(1)
-            .unwrap_or_default();
-        let is_named = reads
-            .split(" now.")
-            .next()
-            .is_some_and(|one| one.ends_with(folder));
+        let is_named = text.contains("It now reads a folder of the project ");
         assert!(status == 422 && is_named, "{n}: {RULES}: {status} {text}");
+        assert!(!text.contains(OTHER), "{n}: no folder: {RULES}: {text}");
     }
     go.send(()).expect("the reading waits");
     learner.join().expect("it ends");

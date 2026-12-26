@@ -718,12 +718,12 @@ fn a_launch_runs_in_the_one_folder_of_its_project_or_in_the_one_that_is_named() 
         (
             vec![gone.clone()],
             None,
-            "the folder /work/other, which the files of its project declare, is not there now",
+            "the folder that the files of its project declare for it is not there now",
         ),
         (
             vec![shop.clone(), gone.clone()],
             None,
-            "more than one folder on this node: /work/shop and /work/other.",
+            "more than one folder on this node. You can name the one",
         ),
         (
             vec![shop.clone(), gone],
@@ -733,6 +733,8 @@ fn a_launch_runs_in_the_one_folder_of_its_project_or_in_the_one_that_is_named() 
     ] {
         let words = words(declared, named);
         assert!(words.contains(says), "{says}: {words}: {RULES}");
+        assert!(!words.contains("/work"), "no folder: {words}: {RULES}");
+        assert!(words.ends_with(DECLARED), "where they are: {words}");
     }
     assert!(words(Vec::new(), None).contains("declares it"), "{RULES}");
     assert!(
@@ -740,8 +742,15 @@ fn a_launch_runs_in_the_one_folder_of_its_project_or_in_the_one_that_is_named() 
         "{RULES}"
     );
     let named = words(vec![shop], Some(other.workspace));
-    assert!(
-        named.contains("no project file declares the folder"),
-        "{named}"
-    );
+    let says = named.contains("no project file declares the folder");
+    assert!(says && !named.contains("/work"), "{named}: {RULES}");
+    assert!(named.ends_with(DECLARED), "where they are: {named}");
+    // What the page that the words send to says, which no test of a crate reads.
+    for says in [
+        "[[workspace]]",
+        ".hive/project.toml",
+        "docs/concepts/project.md",
+    ] {
+        assert!(DECLARED.contains(says), "{says}");
+    }
 }

@@ -32,8 +32,9 @@
 //! - **The result of the call** names the worker, and its decision is written in the batch of that
 //!   result ([`Spawned::results`]). A call that ended with no worker, and one that its turn left, gives
 //!   back what is held for it.
-//! - **A budget that is reached** raises an item of the inbox in the same job, where the installation's
-//!   setting steer is on ([`Spawned::items`], `inbox.rs`).
+//! - **A budget that is reached** raises an item of the inbox in the same job, be it that of a hook or of a launch,
+//!   where the installation's setting steer is on ([`Spawned::items`], `inbox.rs`). The log says once of a budget and
+//!   its day that it is reached, so whichever comes first raises the one item.
 //! - **A job that is not kept** takes its steps back ([`Spawned::settle`]), so that its input finds the
 //!   desk as it stood when it comes again.
 //!
@@ -563,11 +564,7 @@ impl Spawned {
     /// Says of a piece of `work`, a worker or a launch, which of the projects that hold it no file names there
     /// now. `projects` gives the names.
     fn says_of(&self, work: &str, left: &[ProjectId], projects: &[Project], now: Timestamp) {
-        let name = |of: &ProjectId| {
-            let named = projects.iter().find(|one| one.id == *of);
-            named.map_or_else(|| of.to_string(), |one| one.name.as_str().to_owned())
-        };
-        let left: Vec<String> = left.iter().map(name).collect();
+        let left: Vec<String> = left.iter().map(|of| name_of(*of, projects)).collect();
         self.say(lock(&self.placing.unplaced).of_left(work, &left, now));
     }
 
@@ -643,21 +640,27 @@ impl Spawned {
         };
         let had = self.placing.grounds.stood(asked.project);
         let reads = lock(&self.placing.unlearned).reads();
+        let mut judged = None;
         let placed = self.around((tree, told), of, run, now, |around, cost| {
             let facts = launch::facts(asked, (folder, had.as_ref()), (now, level), &around);
             let facts = facts.map_err(|why| (Kind::Unjudged, unjudged(&why)))?;
+            let reads = reads.map(|(folder, of)| launch::Reads {
+                folder,
+                projects: of.iter().map(|of| name_of(*of, around.projects)).collect(),
+            });
             let facts = facts.as_read(files, level, reads.as_ref());
             let facts = facts.map_err(|no| (Kind::Reads, no))?;
             if level != Level::Shadow {
                 self.says_of("launch", facts.left(), around.projects, now);
             }
-            desk.launch(
+            let placed = desk.launch(
                 (&facts, level),
                 &NoneListed,
                 |session, agent| is_done((cost, tree), session, agent),
                 |session| self.is_over(tree, session),
-            )
-            .map_err(|no| (Kind::of(&no), no))
+            );
+            judged = Some(facts);
+            placed.map_err(|no| (Kind::of(&no), no))
         });
         let placed = placed.map(|(launch, back)| {
             lock(&self.steps).extend(back);
@@ -671,6 +674,15 @@ impl Spawned {
             self.refuses();
         }
         let events = events?;
+        let reached = events.iter().filter_map(|event| {
+            let Data::BudgetReached(reached) = &event.data else {
+                return None;
+            };
+            let facts = judged.as_ref();
+            let estimated = facts.and_then(|facts| facts.estimated(reached, event.run));
+            Some((event.clone(), estimated))
+        });
+        self.reached.borrow_mut().extend(reached);
         Ok(match placed {
             Ok(launch) => Became {
                 placed: Ok(launch.placement),
@@ -810,9 +822,11 @@ impl Spawned {
         self.reached.take();
     }
 
-    /// The items of the inbox for the budgets that this job wrote as reached, by the runs of `tree`.
+    /// The items of the inbox for the budgets that this job writes as reached, since `met` met them, by the runs of
+    /// `tree`.
     pub(super) fn items(
         &self,
+        met: item::Met,
         tree: &Tree,
         blobs: &mut dyn Blobs,
         around: &items::Around<'_>,
@@ -838,7 +852,13 @@ impl Spawned {
             let untested: Vec<_> = (lock(&self.placing.untested).sessions())
                 .filter(|session| !is_over(tree, *session))
                 .collect();
-            let words = item::of((reached, event.run), estimated.as_ref(), untested, named);
+            let words = item::of(
+                met,
+                (reached, event.run),
+                estimated.as_ref(),
+                untested,
+                named,
+            );
             raised.extend(items::of_budget(&event, &words, blobs, around)?);
         }
         Ok(raised)
@@ -897,6 +917,12 @@ impl Spawned {
         let models: Vec<_> = models.iter().map(worker::without_window).collect();
         self.say(lock(&self.placing.unplaced).moved(decided, &models, now));
     }
+}
+
+/// The name of the project `of` by `projects`, or its id where they do not hold it.
+fn name_of(of: ProjectId, projects: &[Project]) -> String {
+    let named = projects.iter().find(|one| one.id == of);
+    named.map_or_else(|| of.to_string(), |one| one.name.as_str().to_owned())
 }
 
 /// Whether `session` ended or is lost, or the tree holds it no more.
