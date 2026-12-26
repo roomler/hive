@@ -36,7 +36,16 @@ use super::table::{self, Table};
 
 /// How long in all the shim waits for the daemon at a point that a rule closes, its own wait
 /// included, before it answers by the table (B28 D3).
-pub const CLOSED_WAIT: Duration = Duration::from_millis(250);
+///
+/// An answer is given once the log holds it, and a disk that other programs keep busy takes its time over
+/// that: with every processor and the disk busy, the log kept the answer to a call up to 1.73 seconds after the
+/// rules were asked. With a quarter of a second about one call in a hundred was refused there that the rules let
+/// go on. The wait costs a call nothing whose answer comes sooner. A daemon that hangs costs each call all of it.
+///
+/// The harness goes on with a call whose hook it cancels, after five seconds in the file of an earlier build
+/// (`cli/hook`, `budget`). So the wait has to fit in them behind a slow start, which took up to 2.49 seconds
+/// there, and before the keep in the spool. A slower start cuts it.
+pub const CLOSED_WAIT: Duration = Duration::from_secs(2);
 
 /// What a point does where the daemon did not answer in time.
 #[derive(Clone, PartialEq, Eq, Debug)]

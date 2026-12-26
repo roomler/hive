@@ -1,12 +1,18 @@
 use std::fs;
 use std::sync::Arc;
 
+use hive_adapter::HarnessVersion;
+use hive_core::clock::{Clock as _, SimulatedClock};
 use hive_core::event::placement::Level;
+use hive_core::time::Timestamp;
 use hive_rules::contract::{Ask, Go, Rule, Runner, SanitizerRules, Unreachable, Verdict};
+use hive_rules::list::asker::ASK_MOST;
 use hive_rules::list::defined::Defined;
 use hive_rules::list::{Ordered, unreached_reason};
 
 use super::*;
+use crate::cli::hook::Around;
+use crate::daemon::ruled::{Due, Since};
 use crate::rules::making::tests::{Home, deny, handles, name};
 use crate::rules::making::{Definitions, make};
 
@@ -234,4 +240,41 @@ fn a_call_that_starts_workers_is_closed_by_the_router_where_no_rule_closes_its_p
             );
         }
     }
+}
+
+/// The wait at a closed point holds an answer that comes a second after the call: the daemon still asks the rules
+/// by then and gives what they say, and the shim still waits. Past the wait neither does, so a daemon that
+/// hangs costs a call that long and no longer.
+#[test]
+fn an_answer_that_comes_after_a_second_is_taken_and_a_daemon_that_hangs_costs_two() {
+    let began = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
+    let after = |ms: u64| {
+        let clock = SimulatedClock::new(began);
+        clock.advance(hive_core::time::Duration::from_millis(ms).expect("a duration"));
+        clock
+    };
+    let since = Since {
+        at: began,
+        most: ASK_MOST,
+    };
+    let due = Due::of(since, "claude-code", (Point::ToolAboutToRun, false), true);
+    let now = after(1_000).now();
+    assert!(!due.is_late(now), "a second after the call");
+    assert_eq!(due.asks_within(now, ASK_MOST), ASK_MOST, "a whole ask");
+    assert!(!due.is_over(after(1_999).now()));
+    assert!(due.is_over(after(2_000).now()));
+
+    let launch = Around {
+        made: Some(began),
+        stated: HarnessVersion::from_reported("2.1.354").ok(),
+        ..Around::here("claude-code", &[])
+    };
+    let call = br#"{"hook_event_name":"PreToolUse","session_id":"one","tool_name":"Bash"}"#;
+    let waits = |start: u64| launch.waits_for("claude-code", call, &after(start)).1;
+    assert_eq!(waits(0), Duration::from_secs(2));
+    assert_eq!(
+        waits(2_490),
+        Duration::from_secs(2),
+        "the slowest start that was measured"
+    );
 }
