@@ -13,8 +13,8 @@ use std::sync::atomic::AtomicBool;
 use super::spent::{Spent, Weight};
 use super::{FileState, Origin, Snapshot, near};
 use crate::file::{
-    self, Checkout, FilePath, Files, Lies, MOST_BYTES, MOST_DEPTH, MOST_FILES, MOST_LINKS, Root,
-    Stamp, Stop, Unheld,
+    self, Checkout, FilePath, Files, Lies, MOST_BYTES, MOST_DEPTH, MOST_FILES, MOST_LINKS,
+    MOST_STEPS, Root, Stamp, Stop, Unheld,
 };
 use crate::kind::{Erased, Kinds, Shipped, Source};
 use crate::place::{Place, Places};
@@ -342,6 +342,7 @@ fn said_of_stop(
         Stop::TooMany => stopped(origin, below(None), Stopped::TooMany),
         Stop::Leaves(path) => stopped(origin, below(path), Stopped::Leaves),
         Stop::TooManyLinks(path) => stopped(origin, below(path), Stopped::TooManyLinks),
+        Stop::TooManySteps(path) => stopped(origin, below(path), Stopped::TooManySteps),
     }
 }
 
@@ -352,6 +353,7 @@ enum Stopped {
     TooMany,
     Leaves,
     TooManyLinks,
+    TooManySteps,
 }
 
 /// The problem of a folder or a file that a walk left out: a warning, or an error where it leaves
@@ -370,7 +372,7 @@ fn stopped(origin: &Origin, path: Option<FilePath>, why: Stopped) -> Said {
             format!("the folder is more than {MOST_DEPTH} folders below its root, and is not read")
         }
         Stopped::TooMany => format!(
-            "the folder holds more than {MOST_FILES} files of definitions, and the rest are not read"
+            "the folder holds more than {MOST_FILES} files and links, and the rest are not read"
         ),
         Stopped::Leaves => {
             "the link leads out of its checkout, and nothing is asked of where it leads: a link in `.hive/` points within its checkout alone".to_owned()
@@ -378,10 +380,15 @@ fn stopped(origin: &Origin, path: Option<FilePath>, why: Stopped) -> Said {
         Stopped::TooManyLinks => format!(
             "the link leads through more than {MOST_LINKS} links, as round a loop, and is not read"
         ),
+        Stopped::TooManySteps => format!(
+            "the link is not read: with it the links of the checkout take more than {MOST_STEPS} steps together, the most that Hive takes along them"
+        ),
     };
     let problem = match why {
         Stopped::Leaves => Problem::error(&shown, 1, 1, Code::LeavesCheckout, message),
-        Stopped::TooManyLinks => Problem::error(&shown, 1, 1, Code::Unreadable, message),
+        Stopped::TooManyLinks | Stopped::TooManySteps => {
+            Problem::error(&shown, 1, 1, Code::Unreadable, message)
+        }
         Stopped::Unreadable | Stopped::TooDeep | Stopped::TooMany => {
             Problem::warning(&shown, 1, 1, Code::Unreadable, message)
         }

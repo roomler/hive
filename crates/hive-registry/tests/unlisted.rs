@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hive_core::time::Timestamp;
-use hive_registry::file::{Files, Item, MOST_FILES, Memory, Scope, Stamp, Standing};
+use hive_registry::file::{
+    Files, Item, MOST_FILES, MOST_LINKS, MOST_STEPS, Memory, Scope, Stamp, Standing,
+};
 use hive_registry::format::Format;
 use hive_registry::kind::{FileOf, Kind, Kinds, Layout, Pattern};
 use hive_registry::kinds::every;
@@ -494,6 +496,54 @@ fn more_files_than_are_read_push_no_file_out_that_loaded_before() {
         .partition(|(_, code)| *code == Code::TooLarge);
     assert_eq!(others, [("work/app/.hive".to_owned(), Code::Unreadable)]);
     assert_eq!(left_out.len(), MOST_FILES - CHECKOUT_FILES);
+}
+
+/// A link for which no step is left says nothing of its file: what loaded through it holds, and its error names
+/// the number. A file that is no link is read beside it.
+#[test]
+fn a_link_past_the_steps_of_its_checkout_keeps_what_loaded_through_it() {
+    let files = Rights::default();
+    for file in FILES {
+        files.write(file, &text(file, false));
+    }
+    let link = |at: &str, text: &str| {
+        // The folder lists it by the file that stands for it.
+        files.write(at, "title = \"the link\"\n");
+        files.taken().within.insert(path(at), path(text));
+    };
+    files.write("work/app/shared/m.toml", "title = \"shared\"\n");
+    link("work/app/.hive/notes/m.toml", "../../shared/m.toml");
+    let mut registry = registry(&files);
+    let all = loaded(&registry.current());
+    assert!(all.contains("work/app/.hive/notes/m.toml"), "{all:?}");
+    assert_eq!(problems(&registry.current()), []);
+
+    files.write("work/app/w/f/x", "");
+    for n in 1..MOST_LINKS {
+        let text = format!("{}l{}", "f/../".repeat(600), n + 1);
+        link(&format!("work/app/w/l{n}"), &text);
+    }
+    link("work/app/.hive/notes/d.toml", "../../w/l1");
+    files.write("work/app/.hive/notes/z.toml", "title = \"last\"\n");
+    scan(&mut registry, &files, 60);
+    let now = registry.current();
+    let mut wanted = all;
+    wanted.insert("work/app/.hive/notes/z.toml".to_owned());
+    assert_eq!(loaded(&now), wanted);
+    let told: Vec<(String, Code)> = ["d", "m"]
+        .map(|name| {
+            (
+                format!("work/app/.hive/notes/{name}.toml"),
+                Code::Unreadable,
+            )
+        })
+        .into();
+    assert_eq!(problems(&now), told);
+    for problem in now.problems() {
+        assert_eq!(problem.severity, Severity::Error);
+        let number = MOST_STEPS.to_string();
+        assert!(problem.message.contains(&number), "{}", problem.message);
+    }
 }
 
 #[test]
