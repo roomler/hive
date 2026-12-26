@@ -250,6 +250,20 @@ impl Daemon {
         (status, String::from_utf8_lossy(&body).into_owned())
     }
 
+    /// The status and the body of the answer to `request`, or nothing where the daemon closed the
+    /// connection with no answer, as it closes one past those that it serves at once.
+    fn tries(&self, request: &str) -> Option<(u16, String)> {
+        let mut stream = connected(self.port);
+        // A connection that is closed already may refuse the request, and gives no answer either.
+        let _ = stream.write_all(request.as_bytes());
+        let whole = rest_of(&stream).expect("the daemon answers or closes");
+        let answer = read_answer(&whole)?;
+        Some((
+            answer.status,
+            String::from_utf8_lossy(&answer.body).into_owned(),
+        ))
+    }
+
     /// The connection of a request that the stand answered with `reply`, whose answer may not have
     /// come yet.
     fn asks(&self, reply: Reply) -> TcpStream {
@@ -394,7 +408,12 @@ fn came(stream: &TcpStream) -> bool {
 
 /// Work that does not end leaves the hooks their connections. Beside two such works a client asks for
 /// as many more as the daemon serves connections: every request but those that may wait is told that
-/// the daemon is busy, none of them runs, and a hook beside them is answered.
+/// the daemon is busy, none of them runs, and once it has let one of them go, a hook is answered.
+///
+/// The daemon sees that a client closed a moment after the client did. Until then it holds as many
+/// connections as it serves, and closes another at once, unread, so the hook is sent until one is read,
+/// for [`WAIT`] at the most. Those that wait for the works end by themselves after a while, so the hook
+/// would come through a daemon that lets them all wait: that most are told is held by itself.
 ///
 /// Which of them wait is not said by the order in which they were asked. On a slow machine one that
 /// waited its time is told so before the last is asked, and another waits in its place, so the test
@@ -402,6 +421,13 @@ fn came(stream: &TcpStream) -> bool {
 #[test]
 fn work_that_does_not_end_leaves_the_hooks_their_connections() {
     const TOGETHER: usize = 32;
+    const PAST: usize = CONNECTIONS_MOST - WORKS_MOST;
+    const {
+        assert!(
+            PAST > CONNECTIONS_MOST / 2,
+            "most are told, and do not wait"
+        )
+    };
     let daemon = Daemon::start(Bounds::DAEMON, false);
     let held = ["one", "two"].map(|name| daemon.runs(name));
     let mut waiting = Vec::new();
@@ -410,17 +436,16 @@ fn work_that_does_not_end_leaves_the_hooks_their_connections() {
         let late = || Reply::Aside(Aside::new(|| named("late")));
         waiting.extend(daemon.asks_each((0..now).map(|_| late()).collect()));
     }
-    let past = CONNECTIONS_MOST - WORKS_MOST;
     let mut told = Vec::new();
     let all = comes(|| {
         let (answers, waits): (Vec<_>, Vec<_>) = waiting.drain(..).partition(came);
         told.extend(answers.iter().map(answered));
         waiting = waits;
-        told.len() >= past
+        told.len() >= PAST
     });
     assert!(
         all,
-        "{} are told, and not the {past} past those that may wait",
+        "{} are told, and not the {PAST} past those that may wait",
         told.len()
     );
     for (status, body) in &told {
@@ -428,7 +453,17 @@ fn work_that_does_not_end_leaves_the_hooks_their_connections() {
         assert!(body.contains("no more work of this kind now"), "{body}");
     }
     let json = "Content-Type: application/json\r\n";
-    let (status, body) = daemon.ask("POST", "/hooks/claude-code", json, &session_start("beside"));
+    let hook = daemon.request("POST", "/hooks/claude-code", json, &session_start("beside"));
+    let mut beside = None;
+    let read = comes(|| {
+        beside = daemon.tries(&hook);
+        beside.is_some()
+    });
+    assert!(
+        read,
+        "no hook is read within {WAIT:?}: none that was told leaves it its connection"
+    );
+    let (status, body) = beside.expect("the answer that was read");
     assert_eq!(status, 200, "a hook: {body}");
     // Those that waited have their time once the two end, but for one that waited too long before.
     drop(held);
