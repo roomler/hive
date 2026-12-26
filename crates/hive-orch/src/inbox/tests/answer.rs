@@ -1,7 +1,9 @@
 //! The checks of an answer and of a deferral of the person, in the order of the module.
 
 use super::super::answer::{Asked, Refusal, answer, defer};
+use super::super::way::{Way, carries, way};
 use super::give::{ANSWER, DENY, asks_with, named};
+use super::streamed::by_stream;
 use super::*;
 
 /// An answer with the option `choice`, words where `words`, and the answer in force it read.
@@ -148,6 +150,29 @@ fn a_permission_of_a_session_that_hive_did_not_launch_takes_no_answer() {
         answer(&inbox_of(&log), item(1), &yes, at(4)).is_ok(),
         "launched"
     );
+}
+
+/// An answer goes to a call by its id. So a permission of a launched session whose request names no call takes
+/// none, and stays in the list while the session waits.
+#[test]
+fn a_permission_whose_request_names_no_call_takes_no_answer() {
+    for (call, taken) in [(None, false), (Some("call-1"), true)] {
+        let request = request_id(1, 1, 1, call);
+        let permission = json!({"kind": "permission", "request": request});
+        let inbox = inbox_of(&[
+            launched(0, 1),
+            by_stream(&requested(1, 1, (1, 1), call, "Bash")),
+            raised(1, 1, At::Session(1), permission, None),
+        ]);
+        let entry = inbox.entry(item(1)).expect("the item");
+        assert_eq!(way(&inbox, &entry), Way::Session, "the premise");
+        assert_eq!(carries(&inbox, &entry), taken, "{call:?}");
+        for choice in [0, 1] {
+            let refused = answer(&inbox, item(1), &asked(Some(choice), false, None), at(4)).err();
+            assert_eq!(refused, (!taken).then_some(Refusal::NoCall), "{call:?}");
+        }
+        assert!(defer(&inbox, item(1), at(90), at(4)).is_ok(), "put aside");
+    }
 }
 
 /// A command that breaks several rules is refused by the first in the order of the module.

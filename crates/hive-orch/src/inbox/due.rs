@@ -29,7 +29,7 @@ use hive_core::time::Timestamp;
 use super::item::{Entry, State};
 use super::record::{Inbox, Key};
 use super::rules::{self, Case, Decision, StandingRule};
-use super::way::way;
+use super::way::carries;
 
 /// One thing due.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -184,7 +184,7 @@ pub(super) fn take_by(
         recommended: entry.raised.recommended,
         call: None,
         projects,
-        reached: way(inbox, entry).reaches(),
+        reached: carries(inbox, entry),
         // The end of a deferral moves the take below, so the timer is set while it stands aside.
         aside: false,
     };

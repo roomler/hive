@@ -9,6 +9,7 @@ use hive_core::time::Duration;
 use super::super::due::{Projects, Take, next_take, takes};
 use super::super::rules::{Consequence, Form, Scope, StandingRule};
 use super::super::way::{Way, way};
+use super::streamed::by_stream;
 use super::*;
 
 /// The name of the rule of these tests.
@@ -296,7 +297,8 @@ fn nothing_is_taken_of_a_run_whose_project_is_not_known() {
 /// A permission is never taken by the tick, as the rules answer none whose call they are not given:
 /// a rule's yes answers it from the words of its call. So neither a rule that takes the
 /// recommendation of a permission at once does, nor one that says yes to every class with every
-/// consequence, whether a session asked or none did, so that an answer has a way.
+/// consequence, whether a session asked or none did, so that an answer has a way. A request of a launched
+/// session that names no call has none, and is taken as little as one that names its call.
 #[test]
 fn the_tick_never_takes_a_permission() {
     let recommended = Form::Recommended {
@@ -319,8 +321,29 @@ fn the_tick_never_takes_a_permission() {
             form,
             ..after(0, Scope::Everywhere)
         };
-        for place in [At::Session(1), At::Installation] {
-            let inbox = inbox_of(&[launched(0, 1), raised(0, 1, place, kind.clone(), None)]);
+        let asks = |call| {
+            let request = json!({"kind": "permission", "request": request_id(0, 1, 1, call)});
+            vec![
+                launched(0, 1),
+                by_stream(&requested(0, 1, (1, 1), call, "Bash")),
+                raised(0, 1, At::Session(1), request, None),
+            ]
+        };
+        let logs = [
+            vec![
+                launched(0, 1),
+                raised(0, 1, At::Session(1), kind.clone(), None),
+            ],
+            vec![
+                launched(0, 1),
+                raised(0, 1, At::Installation, kind.clone(), None),
+            ],
+            asks(Some("call-1")),
+            asks(None),
+        ];
+        for log in logs {
+            let inbox = inbox_of(&log);
+            assert_eq!(inbox.waiting().len(), 1, "the item waits open");
             let rules = std::slice::from_ref(&rule);
             assert!(
                 takes(&inbox, rules, &NoProjects, at(30)).is_empty(),
