@@ -1978,6 +1978,50 @@ fn a_launch_that_fails_before_its_keeper_starts_keeps_nothing() {
     );
 }
 
+/// A profile on which nothing may start any more once the launch is recorded.
+struct Changed(Folders);
+
+impl Profiles for Changed {
+    fn profile(&self, placement: &Placement) -> io::Result<PathBuf> {
+        self.0.profile(placement)
+    }
+
+    fn still(&self, launch: &Launch) -> io::Result<()> {
+        assert_eq!(launch.profile, self.0.0.join("profile"));
+        assert_eq!(launch.workspace, self.0.0.join("workspace"));
+        Err(NotLaunched::because("the profile changed").into())
+    }
+}
+
+/// The profile is asked once more right before the start, and what changed since the launch was taken keeps the
+/// session from starting: no harness runs, nothing is kept, and the log says that it did not begin.
+#[test]
+fn a_launch_whose_profile_changed_since_does_not_begin() {
+    let home = Home::new("launched-part-changed").expect("a folder");
+    let kit = installed(home.folder());
+    let daemon = Daemon::new(home.folder()).with_kit(&kit, turns(0));
+    let mut seams = every_seam(home.folder());
+    seams.profile = Some(Arc::new(Changed(Folders(home.folder().to_owned()))));
+    let taken = Arc::new(Taken::default());
+    let mut launched = part(seams, &kit, &taken);
+    daemon.start(&mut launched);
+    let body = launch_body("Pick the apples.");
+    (daemon.ask(&launched, "sessions.launch", None, &body))
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status));
+    daemon.within("the launch is recorded as one that never began", || {
+        ends(&daemon) == ["lost"] && left_launching(home.folder()) == 0
+    });
+    let says = "look at launch in crates/hive/src/daemon/launched/part.rs";
+    let said = daemon.diagnosed();
+    assert!(
+        said.contains("failed: the profile changed"),
+        "{said}: {says}"
+    );
+    assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted], "{says}");
+    assert!(launched.held().is_empty(), "{says}");
+    assert!(kept_folders(home.folder()).is_empty(), "{says}");
+}
+
 /// The events of the kind `kind` that the store of `daemon` holds, in their order.
 fn of_kind(daemon: &Daemon, kind: &str) -> Vec<Event> {
     let stores = daemon.memory.0.lock().expect("the store");

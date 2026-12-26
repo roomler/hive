@@ -3495,6 +3495,12 @@ impl Worker {
             Ok(reach) => reach,
             Err(error) => return failed(error.to_string()),
         };
+        // It may read many files, so it comes before the question that is asked last.
+        if let Some(profiles) = &self.shared.given.seams.profile
+            && let Err(error) = profiles.still(&launch)
+        {
+            return failed(error.to_string());
+        }
         // Asked last, and before anything is kept, so that what the person took back meanwhile holds.
         if !self.shared.lets_command() {
             return failed("the daemon lets no launch begin now".into());

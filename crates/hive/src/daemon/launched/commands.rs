@@ -131,8 +131,9 @@ fn cap_of(left: Left) -> Result<Option<Money>, NotLaunched> {
 }
 
 /// Why a seam launches nothing, or keeps no text, in words that the person reads: they are the answer to the
-/// command, and the daemon's log says them too. They name no folder but the definition file that is to be
-/// mended, and no program, no key and no text of the person.
+/// command, and the daemon's log says them too. They name no folder but one that the person needs for what
+/// helps, as the definition file that is to be mended or the folder in which a command is to be typed, and no
+/// program, no key and no text of the person.
 #[derive(Debug)]
 pub struct NotLaunched {
     words: String,
@@ -219,6 +220,18 @@ pub trait Profiles: Send + Sync {
     /// The home of the profile of the account of `placement` on this node. It is asked in the job of the
     /// command, so it answers from memory.
     fn profile(&self, placement: &Placement) -> io::Result<PathBuf>;
+
+    /// Whether the session of `launch`, whose record is kept, may still start on its profile in its workspace.
+    /// It is asked right before the harness starts, on the thread of the session, so it may wait for the disk:
+    /// what a session takes up from the two can change while the launch waits for its turn. A refusal is a
+    /// launch that did not begin, and its words stand in the daemon's log.
+    ///
+    /// # Errors
+    ///
+    /// Why it may not.
+    fn still(&self, _launch: &Launch) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The store of bodies behind the door `stored`: B08's seam, behind B30's sanitizer.

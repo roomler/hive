@@ -113,14 +113,17 @@ fn line(salt: &str, one: &Found) -> String {
 }
 
 /// What a launch in `workspace` on `profile` brings, where the settings of the two let one start. `managed` is
-/// where the harness reads the settings that the administrator of the machine manages.
+/// where the harness reads the settings that the administrator of the machine manages, and `policy` what
+/// [`super::spawn::policy_under`] says of the policy of the user. One that does not read lets no launch start.
 pub fn look(
     home: &Path,
     profile: &Path,
     workspace: &Path,
     managed: &[PathBuf],
+    policy: io::Result<Option<String>>,
 ) -> Result<Brings, Refused> {
     let mut settings = settings(profile, workspace)?;
+    settings.policy = policy.map_err(|error| Refused::PolicyUnread(error.to_string()))?;
     let managed = managed.iter().filter_map(|file| std::fs::read(file).ok());
     settings.managed = managed.collect();
     check(&settings)?;
@@ -618,7 +621,8 @@ mod tests {
         let hive = home.folder().join("hive");
         set_up_by_hive(&hive, &at.0);
         let found = |managed: &[PathBuf]| {
-            let brings = look(&hive, &at.0, &at.1, managed).expect("a launch may start");
+            let brings = look(&hive, &at.0, &at.1, managed, Ok(None));
+            let brings = brings.expect("a launch may start");
             Vec::from_iter(brings.found().iter().map(|one| one.words.clone()))
         };
         assert_eq!(found(&[]), [""; 0], "Hive's own hooks are named: {HERE}");
@@ -641,14 +645,24 @@ mod tests {
         groups.expect("a point of Hive").push(left);
         fs::write(&file, now.to_string()).expect("written");
         let named = format!(r#""PermissionRequest": "{program} hook claude-code""#);
-        assert_eq!(found(&[]), [named], "{HERE}");
+        assert_eq!(found(&[]), [named.as_str()], "{HERE}");
 
         let managed = home.folder().join("managed.json");
         fs::write(&managed, "{}").expect("written");
         let gone = home.folder().join("gone.json");
         assert_eq!(found(&[gone, managed.clone()]).len(), 2, "{HERE}");
         fs::write(&managed, r#"{ "disableAllHooks": true }"#).expect("written");
-        assert!(look(&hive, &at.0, &at.1, &[managed]).is_err(), "{HERE}");
+        let refused = look(&hive, &at.0, &at.1, &[managed], Ok(None));
+        assert!(refused.is_err(), "{HERE}");
+
+        // The policy of the user is looked at, and one that does not read is never told as none.
+        let policy = |policy| look(&hive, &at.0, &at.1, &[], policy);
+        let calm = r#"{ "theme": "dark" }"#.to_owned();
+        assert!(policy(Ok(Some(calm))).is_ok(), "{HERE}");
+        let off = r#"{ "disableAllHooks": true }"#.to_owned();
+        assert!(policy(Ok(Some(off))).is_err(), "{HERE}");
+        let unread = policy(Err(io::Error::other("no such text")));
+        assert!(matches!(unread, Err(Refused::PolicyUnread(_))), "{HERE}");
 
         // Without the record nobody knows what setup wrote.
         fs::remove_dir_all(hive.join("setup")).expect("the record goes");
