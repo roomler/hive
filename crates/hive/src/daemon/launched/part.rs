@@ -233,7 +233,8 @@ use super::commands::{Commands, LaunchSeams, Recorded, text_of};
 #[cfg(target_os = "linux")]
 use super::keeper::boot;
 use super::keeper::{REACH, Record, STREAM, TREE, arrived, once, the_prompt};
-use super::spawn::{AGAIN_MOST, AGAIN_PACE, Ends, Given as Gave, KeeperSpawn, seek};
+use super::seeking::{HandedOver, Seeker};
+use super::spawn::{AGAIN_MOST, AGAIN_PACE, Ends, Given as Gave, KeeperSpawn};
 use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::parts::{Part, With};
 use crate::daemon::served::Write;
@@ -530,12 +531,28 @@ pub(super) struct Shared {
     /// The requests that closed before the control told anybody of them, by their sessions, each with
     /// whether it named its call, until the listener looked into the log for them ([`Listener`]).
     unasked: Mutex<BTreeMap<SessionId, Vec<(String, bool)>>>,
+    /// What each session that runs was handed of the vault and of `sanitizer.toml` ([`Seeker`]).
+    pub(super) handed_over: Mutex<HandedOver>,
     /// Who says what may go into a session still ([`Launched::asks`]). Where nobody was named, everything
     /// may.
     lets: OnceLock<Arc<dyn Lets>>,
 }
 
 impl Shared {
+    /// The folder of each session that the part holds and whose keeper told where it is reached.
+    pub(super) fn running_folders(&self) -> BTreeMap<SessionId, PathBuf> {
+        let folders: BTreeMap<_, _> = {
+            let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+            let held = running.iter().flat_map(|running| running.held.iter());
+            held.map(|(session, holding)| (*session, holding.folder.clone()))
+                .collect()
+        };
+        // The disk is asked outside the lock, for which each command waits.
+        (folders.into_iter())
+            .filter(|(_, folder)| !absent(&folder.join(REACH)))
+            .collect()
+    }
+
     /// The id of Hive of the session that the harness names `harness_id` on `node`.
     fn session_of(&self, harness_id: &ExternalId, node: NodeId) -> SessionId {
         let declaration = &self.given.declaration;
@@ -621,9 +638,9 @@ pub(super) struct Running {
     worker: Option<(JoinHandle<()>, Receiver<()>)>,
     /// The grace of the stop, for which the stop waits for that thread at most.
     grace: std::time::Duration,
-    /// Held while the part runs: the thread that takes up the kept sessions ends its pause once
-    /// this is dropped.
-    _awake: Sender<()>,
+    /// Held while the part runs: the thread that takes up the kept sessions and the one that hands their
+    /// keepers what they search by end their pauses once these are dropped.
+    _awake: [Sender<()>; 2],
     /// The daemon's log, in which the commands say what they do not tell the client.
     pub(super) diagnostics: Diagnostics,
     /// The folder in which each launch is kept until it began ([`LAUNCHING`]).
@@ -994,6 +1011,7 @@ impl Launched {
                 any: Arc::default(),
                 short: Mutex::default(),
                 unasked: Mutex::default(),
+                handed_over: Mutex::default(),
                 limits: Mutex::default(),
                 places: Mutex::default(),
                 unread: Mutex::default(),
@@ -1038,6 +1056,12 @@ impl Launched {
             .as_ref()
             .map(|running| running.held.keys().copied().collect())
             .unwrap_or_default()
+    }
+
+    /// The sessions whose keeper took what the vault and `sanitizer.toml` held at the last look
+    /// ([`super::seeking`]), for whoever waits for that.
+    pub fn handed(&self) -> Vec<SessionId> {
+        self.shared.handed_over().all()
     }
 
     /// Shuts the part as a killed daemon leaves it: its streams give nothing more, its threads
@@ -1603,17 +1627,16 @@ impl Part for Launched {
         let given = &self.shared.given;
         let sessions = with.home.join(SESSIONS);
         let (ends_told, finished) = mpsc::channel();
-        let sanitizer = given.seams.sanitizer.clone();
-        let is_given = sanitizer.is_some();
+        let is_given = given.seams.sanitizer.is_some();
+        let sanitizer = (given.seams.sanitizer.clone())
+            .unwrap_or_else(|| HomeSanitizer::of(with.home, Arc::clone(with.clock)));
         let mut spawn = KeeperSpawn::new(
             given.keeper.program.clone(),
             given.keeper.words.clone(),
             Arc::clone(with.clock),
             with.diagnostics.clone(),
         )
-        .with_sanitizer(
-            sanitizer.unwrap_or_else(|| HomeSanitizer::of(with.home, Arc::clone(with.clock))),
-        )
+        .with_sanitizer(sanitizer.clone())
         .with_again_most(given.keeper.again_most)
         .with_ends(self.tells_ends(ends_told.clone(), Arc::clone(with.clock)));
         for (name, value) in &given.keeper.vars {
@@ -1709,6 +1732,14 @@ impl Part for Launched {
             said_of: Mutex::default(),
         });
         let (awake, pauses) = mpsc::channel();
+        let (looks, looked) = mpsc::channel();
+        let seeker = Seeker {
+            shared: Arc::clone(&self.shared),
+            sanitizer,
+            clock: Arc::clone(with.clock),
+            diagnostics: with.diagnostics.clone(),
+            open: Arc::clone(&open),
+        };
         let (unheard, told) = mpsc::channel();
         let listener = Listener {
             shared: Arc::clone(&self.shared),
@@ -1725,7 +1756,6 @@ impl Part for Launched {
             control,
             clock: Arc::clone(with.clock),
             diagnostics: with.diagnostics.clone(),
-            spawn: Arc::clone(&worker.spawn),
             open: Arc::clone(&open),
         };
         // The part runs before any of its threads starts, so that each finds what it holds.
@@ -1753,7 +1783,7 @@ impl Part for Launched {
             open: Arc::clone(&open),
             worker: Some((thread, ended)),
             grace: with.grace,
-            _awake: awake,
+            _awake: [awake, looks],
             diagnostics: with.diagnostics.clone(),
             launching,
         });
@@ -1766,6 +1796,11 @@ impl Part for Launched {
                 std::thread::Builder::new()
                     .name("hive-launched-attach".into())
                     .spawn(move || attacher.run(kept, &pauses))
+            })
+            .and_then(|_| {
+                std::thread::Builder::new()
+                    .name("hive-launched-seeks".into())
+                    .spawn(move || seeker.run(&looked))
             })
             .and_then(|_| {
                 std::thread::Builder::new()
@@ -2057,53 +2092,6 @@ fn kept_in(sessions: &Path, diagnostics: &Diagnostics) -> io::Result<Vec<(PathBu
         ));
     }
     Ok(kept)
-}
-
-/// A session whose keeper did not take what the output is searched by now ([`seek_in`]).
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct NotTaken {
-    /// The folder of the session.
-    pub folder: PathBuf,
-    /// The session, where the record in its folder reads.
-    pub session: Option<SessionId>,
-    /// Why, in words that hold no value.
-    pub why: String,
-}
-
-/// Has the keeper of each session that Hive launched in `home` search what the session writes by what
-/// `sanitizer` holds now, and gives those that did not take it. It asks the keepers and no daemon, so it
-/// does the same whether one runs or not. They are asked beside one another, so it takes no longer than the
-/// one that answers last. Whoever puts a value into the vault asks for this before it says that it is done.
-///
-/// # Errors
-///
-/// Where the folder of the sessions does not list ([`unlisted`]).
-pub fn seek_in(home: &Path, sanitizer: &HomeSanitizer) -> io::Result<Vec<NotTaken>> {
-    let runs = |folder: &PathBuf| !absent(&folder.join(REACH)) || !absent(&folder.join(TREE));
-    let folders: Vec<_> = (folders_in(&home.join(SESSIONS))?.into_iter())
-        .filter(runs)
-        .collect();
-    Ok(std::thread::scope(|scope| {
-        let asked: Vec<_> = (folders.iter())
-            .map(|folder| {
-                std::thread::Builder::new().spawn_scoped(scope, move || seek(folder, sanitizer))
-            })
-            .collect();
-        let taken = (folders.iter().zip(asked)).filter_map(|(folder, asked)| {
-            let taken = asked.and_then(|asked| {
-                let stopped = |_| Err(io::Error::other("the ask stopped on a fault"));
-                asked.join().unwrap_or_else(stopped)
-            });
-            let record = fs::read(folder.join(KEPT)).ok();
-            let record = record.and_then(|bytes| serde_json::from_slice::<Kept>(&bytes).ok());
-            Some(NotTaken {
-                folder: folder.clone(),
-                session: record.map(|record| record.session),
-                why: taken.err()?.to_string(),
-            })
-        });
-        taken.collect()
-    }))
 }
 
 /// The folder of the sessions does not list, for this reason, so which sessions Hive launched is not known.
@@ -4412,8 +4400,6 @@ struct Attacher {
     control: Arc<ClaudeControl>,
     clock: Arc<dyn Clock>,
     diagnostics: Diagnostics,
-    /// The spawn of the control, which hands a keeper what it searches by.
-    spawn: Arc<KeeperSpawn>,
     open: Arc<AtomicBool>,
 }
 
@@ -4549,8 +4535,6 @@ impl Attacher {
         }
         match attached {
             Ok(()) => {
-                // The vault may have changed while no daemon ran.
-                self.spawn.seeks_again(&holding.folder);
                 if let Some(times) = asked.get(&session) {
                     self.diagnostics.say(format!(
                         "launched: the session {session} is taken up again, after {times} asks that its keeper did not answer"
