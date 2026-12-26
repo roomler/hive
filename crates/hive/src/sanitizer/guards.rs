@@ -14,6 +14,15 @@
 //! ([`SeenBefore::nobody`]), and so is it judged before which files a call shows. Where a value came into the
 //! vault between the search and the ask, or the file `sanitizer.toml` changed, the text counts as unchecked.
 //!
+//! **An ask reads no file.** Whether the vault is still the one by which a text was searched is said by its files,
+//! and a disk that others keep busy may take longer to say it than an ask has. So the job looks at them once, right
+//! before the ask, and every rule goes by that look, as does what the job itself says of the ask after it. The job
+//! looks again before it asks again. A value that comes into the vault while the list is asked is not looked for in
+//! that ask, which is over in some milliseconds.
+//!
+//! **What is put down is for one ask.** No other takes it, however like its text is: of an ask beside which nothing
+//! was put down nobody looked at anything, and it counts as unchecked ([`Of`]).
+//!
 //! **A list that gives no answer in time lets no value go on.** What was put down stands there also for whoever
 //! asked, who gives that on then ([`unreached`](hive_rules::sanitizer::rules::unreached)).
 
@@ -22,8 +31,9 @@ use std::sync::{Arc, Mutex};
 use hive_core::event::rule::Call;
 use hive_core::event::secret::{Action, Caught, Door};
 use hive_core::handle::SecretRef;
-use hive_core::id::{ExternalId, ProjectId};
-use hive_rules::contract::{Action as Act, Answer, Ask, Go, Subject, Typed};
+use hive_core::id::{AgentId, ExternalId, ProjectId, RunId, SessionId, TurnId};
+use hive_core::time::Timestamp;
+use hive_rules::contract::{Action as Act, Answer, Ask, Go, Point, Subject, Typed};
 use hive_rules::guard::halves::made_whole;
 use hive_rules::sanitizer::denied::Judged;
 use hive_rules::sanitizer::rules::{
@@ -208,14 +218,72 @@ pub struct Beside {
     pub before: Option<SeenBefore>,
 }
 
+/// What a job is about to ask about ([`HomeGuards::put`]).
+#[derive(Clone, Copy)]
+pub enum Of<'a> {
+    /// This ask, and no other takes what is put down for it.
+    Ask(&'a Ask),
+    /// This text, where the job does not say in which ask it goes. The first ask of it that looks is the one, and no
+    /// other takes it from there on.
+    Text(&'a Subject),
+}
+
+impl<'a> From<&'a Ask> for Of<'a> {
+    fn from(ask: &'a Ask) -> Self {
+        Self::Ask(ask)
+    }
+}
+
+impl<'a> From<&'a Subject> for Of<'a> {
+    fn from(subject: &'a Subject) -> Self {
+        Self::Text(subject)
+    }
+}
+
+/// Which ask it is, beside its text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OfAsk {
+    point: Point,
+    at: Timestamp,
+    run: Option<RunId>,
+    agent: Option<AgentId>,
+    session: Option<SessionId>,
+    turn: Option<TurnId>,
+}
+
+impl OfAsk {
+    fn of(ask: &Ask) -> Self {
+        Self {
+            point: ask.point,
+            at: ask.at,
+            run: ask.run,
+            agent: ask.agent,
+            session: ask.session,
+            turn: ask.turn,
+        }
+    }
+}
+
 /// All that the rules are told of an ask.
 #[derive(Clone)]
 struct Put {
     /// The text of the ask.
     of: OfText,
-    project: Option<ProjectId>,
-    before: SeenBefore,
+    /// Which ask it is, once that is known.
+    ask: Option<OfAsk>,
+    seen: Arc<Seen>,
+    /// Why the text counts as unchecked, or `None` where it was searched by all that was known before the ask.
+    unchecked: Option<Unchecked>,
     shows: Judged,
+}
+
+impl Put {
+    /// What was put down, where that was for `ask`.
+    fn beside(&mut self, ask: &Ask) -> Option<Self> {
+        let of = OfAsk::of(ask);
+        let is_its = self.of.can_be(&ask.subject) && *self.ask.get_or_insert(of) == of;
+        is_its.then(|| self.clone())
+    }
 }
 
 /// The sanitizer of a home, as its rules ask it.
@@ -233,63 +301,84 @@ impl HomeGuards {
         }
     }
 
-    /// Puts down what is known beside the next ask, that about `subject`, in the place of what was known beside
-    /// the last one. One job asks at a time. It judges here what a call shows, by at most 16 KiB of its words.
-    pub fn put(&self, beside: Beside, subject: &Subject) {
-        let put = self.told(beside, subject);
+    /// Puts down what is known beside the next ask, that about `of`, in the place of what was known beside
+    /// the last one. One job asks at a time, and it puts this down before each ask, also where it asks again. It
+    /// judges here what a call shows, by at most 16 KiB of its words, and looks once at the files of the vault, so
+    /// that the ask reads none (the module doc).
+    pub fn put<'a>(&self, beside: Beside, of: impl Into<Of<'a>>) {
+        let put = self.told(beside, of.into());
         *lock(&self.put) = Some(put);
     }
 
-    fn told(&self, beside: Beside, subject: &Subject) -> Put {
+    fn told(&self, beside: Beside, of: Of<'_>) -> Put {
         let Beside { project, before } = beside;
+        let (subject, ask) = match of {
+            Of::Ask(ask) => (&ask.subject, Some(ask)),
+            Of::Text(subject) => (subject, None),
+        };
         let of = OfText::of(subject);
         // What was seen in another text says nothing of this one.
         let before = before.filter(|before| before.seen.is_of(&of));
+        let before = before.unwrap_or_else(|| SeenBefore::nobody(subject));
+        // Where no rule asks, nobody needs the look, and the text counts as unchecked without it.
+        let is_asked = ask.is_none_or(|ask| rules::stand_at(ask.point));
+        let unchecked = if is_asked {
+            self.unchecked_in(project, before.by.as_ref())
+        } else {
+            Some(Unchecked::Changed)
+        };
         Put {
             of,
-            project,
-            before: before.unwrap_or_else(|| SeenBefore::nobody(subject)),
+            ask: ask.map(OfAsk::of),
+            seen: before.seen,
+            unchecked,
             shows: self.sanitizer.denied_in(project).judges(subject),
+        }
+    }
+
+    /// Why a text of `project` that was searched `by` these values counts as unchecked now, or `None` where it does
+    /// not. One that nobody searched says that itself.
+    fn unchecked_in(
+        &self,
+        project: Option<ProjectId>,
+        by: Option<&Arc<Values>>,
+    ) -> Option<Unchecked> {
+        match self.sanitizer.known_in(project) {
+            // What is known now is another than that by which the text was searched.
+            Known::Now(now) => by
+                .is_some_and(|by| !by.are_those_of(&now))
+                .then_some(Unchecked::Changed),
+            Known::Before { .. } => {
+                let unread = self.sanitizer.unread();
+                Some(unread.map_or(Unchecked::Vault, Unchecked::File))
+            }
         }
     }
 }
 
 impl Guards for HomeGuards {
     fn look(&self, ask: &Ask) -> Look {
-        let put = lock(&self.put).clone();
+        let put = lock(&self.put).as_mut().and_then(|put| put.beside(ask));
         // Every job puts down what it knows before it asks. Of an ask that comes without, or so late that another was
         // put down since, nobody looked at anything, and no time is left to search it now: the next one waits.
-        let Some(Put {
-            project,
-            before,
-            shows,
-            ..
-        }) = put.filter(|put| put.of.can_be(&ask.subject))
-        else {
+        let Some(put) = put else {
             return Look {
                 open: false,
                 seen: Arc::new(Seen::nothing(&ask.subject)),
                 shows: Judged::Nobody,
             };
         };
-        let open = match self.sanitizer.known_in(project) {
-            Known::Now(now) => (before.by.as_ref()).is_none_or(|by| by.are_those_of(&now)),
-            Known::Before { .. } => false,
-        };
         Look {
-            open,
-            seen: before.seen,
-            shows,
+            open: put.unchecked.is_none(),
+            seen: put.seen,
+            shows: put.shows,
         }
     }
 
     fn unchecked(&self) -> Unchecked {
-        match (self.sanitizer.unread(), self.sanitizer.closed()) {
-            (Some(line), _) => Unchecked::File(line),
-            (None, Some(_)) => Unchecked::Vault,
-            // What is known now is another than that by which the text was searched.
-            (None, None) => Unchecked::Changed,
-        }
+        let unchecked = lock(&self.put).as_ref().and_then(|put| put.unchecked);
+        // Of an ask beside which nothing was put down nobody can say more.
+        unchecked.unwrap_or(Unchecked::Changed)
     }
 }
 
@@ -341,7 +430,13 @@ mod tests {
 
     use hive_registry::kinds::sanitizer::InForce;
 
-    use super::super::tests::{HANDLE, VALUE, guarding};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hive_core::clock::SimulatedClock;
+    use hive_rules::contract::{Rule, Verdict};
+
+    use super::super::tests::{HANDLE, Told, VALUE, guarding};
+    use super::super::{AllowKey, Closed, Guarded, Mark, Matcher, WITHIN};
     use super::*;
 
     fn ask(point: Point, subject: Subject) -> Ask {
@@ -635,6 +730,234 @@ mod tests {
         sanitizer.adds(file);
         let before = Some(sanitizer.sees(&ask.subject));
         assert_eq!(is_clean(before), (true, None));
+    }
+
+    /// A vault that counts how often its files are looked at.
+    struct Counted {
+        told: Arc<Told>,
+        looks: Arc<AtomicUsize>,
+    }
+
+    impl Guarded for Counted {
+        fn mark(&self) -> Mark {
+            self.looks.fetch_add(1, Ordering::SeqCst);
+            self.told.mark()
+        }
+
+        fn matcher(&self) -> Result<Matcher, Closed> {
+            self.told.matcher()
+        }
+
+        fn keeps_a_short_one(&self) -> Result<bool, Closed> {
+            self.told.keeps_a_short_one()
+        }
+
+        fn allow_key(&self) -> std::io::Result<Option<AllowKey>> {
+            self.told.allow_key()
+        }
+    }
+
+    /// The disk may take longer than an ask has. So the files of the vault are looked at before the ask, and neither
+    /// a rule nor whoever asked looks at them again: not where the text is clean, nor where a value stands in it, nor
+    /// where the vault changed or is closed. Each ask has a look of its own, also one that is made again.
+    #[test]
+    fn an_ask_looks_at_no_file_of_the_vault() {
+        let (told, looks) = (Arc::new(Told::default()), Arc::new(AtomicUsize::new(0)));
+        told.guards(&[(HANDLE, VALUE)]);
+        let clock = SimulatedClock::new(Timestamp::from_unix_millis(0).expect("a time"));
+        let counted = Counted {
+            told: Arc::clone(&told),
+            looks: Arc::clone(&looks),
+        };
+        let sanitizer = HomeSanitizer::waiting(Box::new(counted), Arc::new(clock), WITHIN);
+        sanitizer.ready();
+        let home = Arc::new(HomeGuards::new(sanitizer.clone()));
+        let guards = Arc::clone(&home) as Arc<dyn Guards>;
+        let mut asked = rules::rules(&guards);
+        asked.push(rules::last(&guards));
+        let looked = || looks.load(Ordering::SeqCst);
+        // What the rules say to `ask`, whose text was searched `before`, and how many of them were asked.
+        let says = |ask: &Ask, before: &SeenBefore| -> (Vec<Verdict>, usize) {
+            let at_first = looked();
+            let beside = Beside {
+                project: None,
+                before: Some(before.clone()),
+            };
+            home.put(beside, ask);
+            let of_the_job = looked();
+            assert!(of_the_job > at_first, "nobody looked for this ask");
+            let stand: Vec<&Arc<dyn Rule>> = (asked.iter())
+                .filter(|rule| rule.points().contains(&ask.point))
+                .collect();
+            let said = stand.iter().filter_map(|rule| rule.evaluate(ask)).collect();
+            for rule in &stand {
+                drop(found_by(rule.name().as_str(), ask, &*guards));
+            }
+            let answer = rules::unreached(&guards, ask, Answer::go_on());
+            let rewritten = answer.rewritten.or_else(|| to_raw_value(&json!({})).ok());
+            let answer = Answer {
+                rewritten,
+                ..Answer::go_on()
+            };
+            drop(rules::says_it_is_cut(&guards, ask, answer));
+            assert_eq!(
+                looked(),
+                of_the_job,
+                "{:?}: it looks at the disk",
+                ask.point
+            );
+            (said, stand.len())
+        };
+        let of = |text: &str| {
+            let given = to_raw_value(&json!({ "command": text })).expect("JSON");
+            let mut asks = [
+                ask(
+                    Point::PromptSubmitted,
+                    Subject::Prompt {
+                        text: text.to_owned(),
+                        typed: Typed::Person,
+                    },
+                ),
+                ask(
+                    Point::ToolAboutToRun,
+                    Subject::ToolCall {
+                        tool: tool(),
+                        class: Some(ToolClass::Execute),
+                        input: given.clone(),
+                    },
+                ),
+                ask(
+                    Point::ToolResultBack,
+                    Subject::ToolResult {
+                        tool: tool(),
+                        class: Some(ToolClass::Execute),
+                        output: given,
+                    },
+                ),
+            ];
+            for ask in &mut asks {
+                ask.can = ask.point.most();
+            }
+            asks
+        };
+        for (ask, stand) in of("ls").iter().zip([1, 3, 1]) {
+            assert_eq!(says(ask, &sanitizer.sees(&ask.subject)), (vec![], stand));
+        }
+        for ask in &of(VALUE) {
+            let (said, _) = says(ask, &sanitizer.sees(&ask.subject));
+            assert_eq!(said.len(), 1, "{:?}: {said:?}", ask.point);
+        }
+        // A value came into the vault since the search, and then the vault is closed: a prompt and a call do not go on
+        // as clean ones. A result does, which its rule judges by what was found in it alone.
+        let acts = [1, 1, 0];
+        let clean = of("ls").map(|ask| (sanitizer.sees(&ask.subject), ask));
+        told.guards(&[(HANDLE, VALUE), ("vault:shop/api", "planted-second-value")]);
+        sanitizer.ready();
+        for ((before, ask), acts) in clean.iter().zip(acts) {
+            let said = says(ask, before).0;
+            assert_eq!(said.len(), acts, "{:?}: it changed", ask.point);
+        }
+        told.closes(Some("locked"));
+        told.guards(&[]);
+        sanitizer.ready();
+        for ((before, ask), acts) in clean.iter().zip(acts) {
+            assert_eq!(says(ask, before).0.len(), acts, "{:?}: closed", ask.point);
+        }
+    }
+
+    /// What is put down is for one ask. Another one with the very same text, beside which nothing was put down,
+    /// counts as unchecked, whether the first one looked before it or not, and whatever tells the two apart.
+    #[test]
+    fn no_ask_takes_what_was_put_down_for_another() {
+        let (sanitizer, ..) = guarding();
+        sanitizer.ready();
+        let guards = HomeGuards::new(sanitizer.clone());
+        let input = to_raw_value(&json!({"command": "ls"})).expect("JSON");
+        let call = Subject::ToolCall {
+            tool: tool(),
+            class: Some(ToolClass::Execute),
+            input,
+        };
+        let at = |millis: i64| Timestamp::from_unix_millis(millis).expect("a time");
+        let its = ask(Point::ToolAboutToRun, call.clone());
+        let others: [fn(&mut Ask, Timestamp); 6] = [
+            |ask, at| ask.at = at,
+            |ask, _| ask.point = Point::PermissionRequested,
+            |ask, at| ask.run = Some(RunId::new(at, [4; RANDOM_BYTES])),
+            |ask, at| ask.agent = Some(AgentId::new(at, [4; RANDOM_BYTES])),
+            |ask, at| ask.session = Some(SessionId::new(at, [4; RANDOM_BYTES])),
+            |ask, at| ask.turn = Some(TurnId::new(at, [4; RANDOM_BYTES])),
+        ];
+        let is_checked = |ask: &Ask| {
+            let look = guards.look(ask);
+            assert_eq!(look.open, look.seen.is_clean(), "one look says both");
+            look.open
+        };
+        let beside = || Beside {
+            project: None,
+            before: Some(sanitizer.sees(&call)),
+        };
+        assert!(!is_checked(&its), "nothing was put down yet");
+        for (n, differs) in others.into_iter().enumerate() {
+            let mut other = its.clone();
+            differs(&mut other, at(8));
+            guards.put(beside(), &its);
+            assert!(!is_checked(&other), "{n}: it takes that of an ask to come");
+            assert!(is_checked(&its), "{n}");
+            assert!(!is_checked(&other), "{n}: it takes that of the ask before");
+            // Where the job names the text alone, the first ask of it is the one.
+            guards.put(beside(), &call);
+            assert!(is_checked(&its), "{n}");
+            assert!(!is_checked(&other), "{n}: it takes that of the ask before");
+            assert!(is_checked(&its), "{n}");
+        }
+    }
+
+    /// An ask that is made again is looked at again. A value that came into the vault since the ask before it is not
+    /// known to be in its text or not, so the text counts as unchecked then.
+    #[test]
+    fn an_ask_that_is_made_again_is_looked_at_again() {
+        let (sanitizer, told, _) = guarding();
+        sanitizer.ready();
+        let guards = HomeGuards::new(sanitizer.clone());
+        let subject = Subject::Prompt {
+            text: "planted-second-value".to_owned(),
+            typed: Typed::Person,
+        };
+        let again = ask(Point::PromptSubmitted, subject);
+        let before = sanitizer.sees(&again.subject);
+        let put = || {
+            let beside = Beside {
+                project: None,
+                before: Some(before.clone()),
+            };
+            guards.put(beside, &again);
+        };
+        put();
+        assert!(guards.look(&again).open);
+        told.guards(&[(HANDLE, VALUE), ("vault:shop/api", "planted-second-value")]);
+        sanitizer.ready();
+        assert!(guards.look(&again).open, "the ask goes by one look");
+        put();
+        assert!(!guards.look(&again).open);
+        assert_eq!(guards.unchecked(), Unchecked::Changed);
+    }
+
+    /// Where no rule of the sanitizer stands nobody looks at the vault, and the text is not said to be checked.
+    #[test]
+    fn where_no_rule_asks_nobody_looks() {
+        let (sanitizer, ..) = guarding();
+        sanitizer.ready();
+        let guards = HomeGuards::new(sanitizer.clone());
+        for point in Point::ALL {
+            let ask = ask(*point, Subject::Lifecycle);
+            let beside = Beside {
+                project: None,
+                before: Some(sanitizer.sees(&ask.subject)),
+            };
+            guards.put(beside, &ask);
+            assert_eq!(guards.look(&ask).open, rules::stand_at(*point), "{point:?}");
+        }
     }
 
     /// The words for a result that nobody searched, and what a call shows, are there before the rules ask.
