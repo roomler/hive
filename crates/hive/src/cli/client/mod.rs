@@ -5,7 +5,8 @@
 //! change names no daemon of the user's own. It asks one request on one connection: it says
 //! `Connection: close`, and the answer is whole once its head and the bytes of its one
 //! `Content-Length` are in, or once the daemon closes. The client starts no runtime: the hook shim
-//! is a client, and it has to be done in milliseconds.
+//! is a client, and it has to be done in milliseconds. A caller that looks again and again, as the
+//! terminal UI does, keeps one connection for its looks ([`Keeping`], the module doc of `kept.rs`).
 //!
 //! # The wait
 //!
@@ -97,6 +98,10 @@ pub const CONNECT_MOST: Duration = Duration::from_millis(100);
 /// where the system refused the last at once, as Linux and macOS refuse a connect to a port where
 /// nothing listens yet.
 pub const CONNECT_AGAIN: Duration = Duration::from_millis(50);
+
+mod kept;
+
+pub use kept::Keeping;
 
 /// The end of the head of an answer.
 const HEAD_END: &[u8] = b"\r\n\r\n";
@@ -518,14 +523,7 @@ impl Client {
         // The file as it reads now, with the check of `find`, where it names another daemon than
         // the one that was asked: a token goes only to the port of its own file, and only a look
         // asks another port than the one that was asked (the module doc, The proof).
-        let moved = if asks_again {
-            self.home
-                .as_deref()
-                .and_then(|home| read_api_file(home).ok())
-                .filter(|now| *now != used && (again == Again::OrRefused || now.port == used.port))
-        } else {
-            None
-        };
+        let moved = asks_again.then(|| self.moved(again, &used)).flatten();
         let (answered, used) = match moved {
             Some(file) => Self {
                 file,
@@ -534,9 +532,16 @@ impl Client {
             .ask_once(deadline, wait, method, target, body, command)?,
             None => (answered, used),
         };
-        answered.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, NotTheDaemon { port: used.port })
-        })
+        answered.ok_or_else(|| not_the_daemon(used.port))
+    }
+
+    /// The `api.json` of the home as it reads now, where it names another daemon than `used`, the
+    /// one that was asked, and one that `again` lets the client ask (the module doc, The proof).
+    fn moved(&self, again: Again, used: &ApiFile) -> Option<ApiFile> {
+        self.home
+            .as_deref()
+            .and_then(|home| read_api_file(home).ok())
+            .filter(|now| now != used && (again == Again::OrRefused || now.port == used.port))
     }
 
     /// One ask, within `deadline`: the answer, or `None` where it does not carry the proof of its
@@ -551,45 +556,22 @@ impl Client {
         body: &[u8],
         command: Option<&str>,
     ) -> io::Result<(Option<Answered>, ApiFile)> {
-        let nonce = Nonce::from_bytes(nonce_bytes().map_err(io::Error::other)?);
+        let request = Request {
+            method,
+            target,
+            body,
+            command,
+            keeps: false,
+        };
         let (mut stream, file) = self.connect(deadline, wait)?;
-        let port = file.port;
-        let silent = || io::Error::new(io::ErrorKind::TimedOut, Silent { port, wait });
-        let head = format!(
-            "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n\
-             {NONCE}: {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n",
-            file.token.as_str(),
-            nonce.text(),
-            command.map_or_else(String::new, |id| format!("{COMMAND}: {id}\r\n")),
-            body.len()
-        );
-        for bytes in [head.as_bytes(), body] {
-            write_within(&mut stream, bytes, deadline, &silent)?;
+        match request.over(&mut stream, &file, deadline, wait)? {
+            Came::Proven {
+                answered: Some(answered),
+                ..
+            } => Ok((Some(answered), file)),
+            Came::Proven { answered: None, .. } => Err(does_not_read()),
+            Came::Unproven => Ok((None, file)),
         }
-        let answer = read_within(&mut stream, deadline, &silent)?;
-        if answer.is_empty() {
-            // The request was not served: a daemon that stops closes the connections that it
-            // will not answer, and a reader may ask again.
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "the connection closed before its answer",
-            ));
-        }
-        let proofs: Vec<&str> = Head::of(&answer)
-            .map(|head| head.fields)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case(PROOF))
-            .map(|(_, value)| value)
-            .collect();
-        let proven = matches!(proofs[..], [proof] if file.proof.proves(&nonce, proof));
-        if !proven {
-            return Ok((None, file));
-        }
-        read_answer(&answer)
-            .map(|answered| (Some(answered), file))
-            .ok_or_else(|| io::Error::other("the answer of the daemon does not read"))
     }
 
     /// The connection to the port of `api.json`, and the file whose port took it: within
@@ -643,6 +625,102 @@ impl Client {
             .as_deref()
             .is_some_and(|home| HomeLock::probe(home).unwrap_or(false))
     }
+}
+
+/// One request, as it goes over a connection.
+struct Request<'r> {
+    method: &'r str,
+    target: &'r str,
+    body: &'r [u8],
+    /// The id of the command that it sends, where it sends one.
+    command: Option<&'r str>,
+    /// Whether the connection is to stay open after the answer: else the request says
+    /// `Connection: close`.
+    keeps: bool,
+}
+
+/// What came of a request over a connection.
+enum Came {
+    /// An answer with the proof of the nonce of its request.
+    Proven {
+        /// The answer, or `None` where it does not read ([`read_answer`]).
+        answered: Option<Answered>,
+        /// Whether the connection may carry another request: the request asked for that, and the
+        /// answer read and did not say `Connection: close`.
+        keeps: bool,
+    },
+    /// An answer without that proof, of which nothing is taken.
+    Unproven,
+}
+
+impl Request<'_> {
+    /// Sends the request over `stream`, a connection that was opened to the port of `file`, with a
+    /// fresh nonce and the token of `file`, and reads its answer, the whole within `deadline`. The
+    /// proof of the answer is held against the proof key of `file`. A connection that closes before
+    /// a byte of the answer is an error, as one that breaks is.
+    fn over(
+        &self,
+        stream: &mut TcpStream,
+        file: &ApiFile,
+        deadline: &Deadline<'_>,
+        wait: Duration,
+    ) -> io::Result<Came> {
+        let nonce = Nonce::from_bytes(nonce_bytes().map_err(io::Error::other)?);
+        let port = file.port;
+        let silent = || io::Error::new(io::ErrorKind::TimedOut, Silent { port, wait });
+        let head = format!(
+            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n\
+             {NONCE}: {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\n{}\r\n",
+            self.method,
+            self.target,
+            file.token.as_str(),
+            nonce.text(),
+            self.command
+                .map_or_else(String::new, |id| format!("{COMMAND}: {id}\r\n")),
+            self.body.len(),
+            if self.keeps {
+                ""
+            } else {
+                "Connection: close\r\n"
+            }
+        );
+        for bytes in [head.as_bytes(), self.body] {
+            write_within(stream, bytes, deadline, &silent)?;
+        }
+        let answer = read_within(stream, deadline, &silent)?;
+        if answer.is_empty() {
+            // The request was not served: a daemon that stops closes the connections that it
+            // will not answer, and a reader may ask again.
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the connection closed before its answer",
+            ));
+        }
+        let head = Head::of(&answer);
+        let proofs: Vec<&str> = head
+            .as_ref()
+            .map(|head| head.values(PROOF).collect())
+            .unwrap_or_default();
+        if !matches!(proofs[..], [proof] if file.proof.proves(&nonce, proof)) {
+            return Ok(Came::Unproven);
+        }
+        let answered = read_answer(&answer);
+        let closes = head.is_none_or(|head| head.closes());
+        Ok(Came::Proven {
+            keeps: self.keeps && answered.is_some() && !closes,
+            answered,
+        })
+    }
+}
+
+/// The error of a server at `port` whose answer does not carry the proof.
+fn not_the_daemon(port: u16) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, NotTheDaemon { port })
+}
+
+/// The error of an answer that carries the proof and does not read.
+fn does_not_read() -> io::Error {
+    io::Error::other("the answer of the daemon does not read")
 }
 
 /// Writes `bytes` to `stream` in a loop of its own, each `write` within the time left of
@@ -748,6 +826,22 @@ impl<'a> Head<'a> {
             fields,
             rest: &answer[end + 4..],
         })
+    }
+
+    /// The values of the fields of the name `name`, in any case, in their order.
+    fn values(&self, name: &str) -> impl Iterator<Item = &'a str> {
+        self.fields
+            .iter()
+            .filter(move |(field, _)| field.eq_ignore_ascii_case(name))
+            .map(|(_, value)| *value)
+    }
+
+    /// Whether the server closes the connection after this answer: a `Connection` that names
+    /// `close` among its options (RFC 9112, 9.6).
+    fn closes(&self) -> bool {
+        self.values("connection")
+            .flat_map(|options| options.split(','))
+            .any(|option| option.trim().eq_ignore_ascii_case("close"))
     }
 
     /// The length of the body, where the head frames it by one `Content-Length` alone: no
