@@ -1,8 +1,8 @@
 //! `hive inbox`: what needs the person, as a numbered list, in the order of the API.
 //!
 //! Where the daemon serves the resource `inbox`, a row is an item of `inbox.list`, in the order of
-//! the inbox: the open items, those that a standing rule took and the person may still overturn,
-//! and those put aside.
+//! the inbox: the open items, those that a standing rule took and the person may still overturn, those
+//! whose answer may not have reached its session, and those put aside.
 //!
 //! ```text
 //!  2  editor-1     media/ep-7  question       4m  cold in 15m
@@ -31,8 +31,10 @@
 //! attaches to the terminal where that alone answers it. An item that this build does not read is one
 //! row that says so. The words are those of the terminal cockpit ([`needs`]).
 //!
-//! A session that waits and that no open item names, such as one started by hand whose hook made no
-//! item, is not lost: it stands after the items, with no number, as one that cannot be answered
+//! An item that was answered says so, and how far its answer came on the way to its session.
+//!
+//! A session that waits on no item of the list, such as one started by hand whose hook made no item, is
+//! not lost: it stands after the items, with no number, as one that cannot be answered
 //! here. Where the inbox has more items than one page holds, an item behind it may name the
 //! session, so nothing is said of its answer. Where the read of the inbox fails, the sessions that
 //! wait are printed with no number, and the command says the failure and ends with its code, so the
@@ -286,8 +288,9 @@ pub fn render_items(
     text
 }
 
-/// The sessions that the open items of `page` name. The session of an item that a rule took may wait
-/// again while the person may still overturn it.
+/// The sessions that wait on an item of `page`: an open one, or an answered one, which the list gives only
+/// while its session may wait on it still. The session of an item that a rule took may wait again while the
+/// person may still overturn it, so that one names none.
 fn named(page: &ListedPage) -> BTreeSet<SessionId> {
     page.items
         .iter()
@@ -295,7 +298,7 @@ fn named(page: &ListedPage) -> BTreeSet<SessionId> {
             Listed::Item(item) => (item.state, item.session),
             Listed::Unread(item) => (item.state, item.session),
         })
-        .filter(|(state, _)| *state == ItemState::Open)
+        .filter(|(state, _)| matches!(state, ItemState::Open | ItemState::Answered))
         .filter_map(|(_, session)| session)
         .collect()
 }
@@ -406,6 +409,9 @@ mod tests {
     use std::process::ExitCode;
 
     use hive_api::contract::inbox::InboxPage;
+    use hive_core::event::EventId;
+    use hive_core::id::PersonId;
+    use hive_testkit::mock_api::{self, MockApi};
     use hive_testkit::runner::home::Home;
     use serde_json::json;
 
@@ -632,6 +638,35 @@ mod tests {
         );
     }
 
+    /// An item whose answer may not have reached its session says that it was answered and how far that came.
+    /// Its session waits on it, so it does not stand a second time as one that nobody can answer here.
+    #[test]
+    fn an_answered_item_says_how_far_its_answer_came_and_its_session_stands_once() {
+        let mut sent = raised_by(22, 12);
+        sent["state"] = json!("answered");
+        sent["answer"] = json!({
+            "event": id::<EventId>(40), "at": after(-1),
+            "by": {"kind": "person", "person": id::<PersonId>(41)},
+            "choice": 0, "went": {"kind": "not_reached"},
+        });
+        let items = json!([item(31, 7, json!({})), item(32, 2, sent)]);
+        let fake = two_wait().with("/v1/inbox", page(items));
+        let (code, text, errors) = fake::ran(&fake, &["inbox"]);
+        assert_eq!((code, errors.as_str()), (Code::Done, ""));
+        assert!(
+            text.contains(
+                "    answered with option 1, not in the session yet, and given again by itself\n"
+            ),
+            "{text}"
+        );
+        let numbers: Vec<_> = text
+            .lines()
+            .filter(|line| !line.starts_with(INDENT))
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert_eq!(numbers, ["7", "2", "-"], "its session stands once: {text}");
+    }
+
     /// An item of a kind that this build does not know stands in its place, and takes no other.
     #[test]
     fn an_item_that_does_not_read_is_one_row_that_says_so() {
@@ -648,6 +683,29 @@ mod tests {
             ),
             "{text}"
         );
+        let numbers: Vec<_> = text
+            .lines()
+            .filter(|line| !line.starts_with(INDENT))
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert_eq!(numbers, ["7", "2", "-"], "its session stands once: {text}");
+    }
+
+    /// One that was answered says so, and that nobody knows how far that came. Its session waits on it, so it
+    /// stands there alone.
+    #[test]
+    fn an_answered_item_that_does_not_read_says_to_look_at_its_session_which_stands_once() {
+        let mut newer = raised_by(22, 12);
+        newer["kind"] = json!({"kind": "new_kind"});
+        newer["state"] = json!("answered");
+        let items = json!([item(31, 7, json!({})), item(32, 2, newer)]);
+        let fake = two_wait().with("/v1/inbox", page(items));
+        let (code, text, errors) = fake::ran(&fake, &["inbox"]);
+        assert_eq!((code, errors.as_str()), (Code::Done, ""));
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let note =
+            "answered, and how far that came is not known to this build, so look at the session";
+        assert!(flat.contains(note), "{text}");
         let numbers: Vec<_> = text
             .lines()
             .filter(|line| !line.starts_with(INDENT))
@@ -709,6 +767,32 @@ mod tests {
             named(&serde_json::from_value(value).expect("a page of items")).len()
         };
         assert_eq!((of(ItemState::Open), of(ItemState::Taken)), (1, 0));
+    }
+
+    /// Of a server that gives an answered item of each word that keeps one in the list, every row says that
+    /// it was answered and how far that came.
+    #[test]
+    fn each_answered_item_of_the_mock_says_how_far_its_answer_came() {
+        let home = Home::new("cli").expect("a home of the test");
+        let folder = hive_testkit::golden::logs().join("permission");
+        let mut options =
+            mock_api::Options::new(folder, home.folder().to_path_buf(), mock_api::draw());
+        options.answers = true;
+        let _api = MockApi::start(options).expect("the mock server starts");
+        let (code, printed, errors) = ran(&["inbox", "--json"], home.folder());
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+        let listed: InboxPage = serde_json::from_str(&printed).expect("a page of items");
+        let (_, text, _) = ran(&["inbox"], home.folder());
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let answered = |item: &&InboxItemView| item.state == ItemState::Answered;
+        let said: BTreeSet<&str> = (listed.items.iter().filter(answered))
+            .filter_map(|item| needs::went(item.answer.as_ref()?))
+            .collect();
+        assert_eq!(said.len(), 6, "{said:?}");
+        for said in said {
+            assert_eq!(flat.matches(said).count(), 1, "{said}: {text}");
+        }
+        assert_eq!(flat.matches(" answered with option ").count(), 6, "{text}");
     }
 
     /// The mock serves the inbox, so the rows are its items, and after them the sessions that wait
