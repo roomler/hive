@@ -136,13 +136,89 @@ fn run_in(
 
 /// The daemons that the commands of the tests started: each process that a `daemon.json` named
 /// after a command, with its home.
-static SEEN: Mutex<Vec<(PathBuf, u32)>> = Mutex::new(Vec::new());
+static SEEN: Mutex<Vec<(PathBuf, Kept)>> = Mutex::new(Vec::new());
+
+/// PROBE: a line past the capture of the tests.
+pub(crate) fn says(line: &str) {
+    use hive_core::clock::Clock as _;
+
+    let now = hive::daemon::sources::SystemClock.now();
+    let _ = writeln!(std::io::stderr(), "PROBE {now} {}", line.replace('\n', " | "));
+}
+
+/// PROBE: the command line of a process, asked of Windows at once, so that the kill after it is not late.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn command_of(id: u32) -> String {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(
+            process: HANDLE,
+            class: i32,
+            into: *mut std::ffi::c_void,
+            size: u32,
+            needs: *mut u32,
+        ) -> i32;
+    }
+    let mut words = vec![0_u64; 4096];
+    let mut needs = 0;
+    // SAFETY: the calls take an id, a handle that is open until it is closed here, and 32768 bytes.
+    let status = unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if process.is_null() {
+            return "not opened".to_owned();
+        }
+        // 60 is the command line: its length in bytes, a pointer, and the text after the two.
+        let into = words.as_mut_ptr().cast();
+        let status = NtQueryInformationProcess(process, 60, into, 32_768, &raw mut needs);
+        CloseHandle(process);
+        status
+    };
+    if status != 0 {
+        return format!("not read, {status:#x}");
+    }
+    let length = usize::from(words[0] as u16) / 2;
+    let text: Vec<u16> = words[2..]
+        .iter()
+        .flat_map(|word| (0..4).map(move |at| (word >> (16 * at)) as u16))
+        .take(length)
+        .collect();
+    String::from_utf16_lossy(&text)
+}
+
+/// PROBE: whose process has the id of a daemon that a home noted, as that home goes.
+fn says_whose(home: &Path, daemon: &Kept) {
+    let of = home.file_name().unwrap_or_default().to_string_lossy();
+    let id = daemon.process;
+    let noted = daemon.started_at;
+    let Some(made) = hive::daemon::sources::created(id) else {
+        return says(&format!("end of {of}: {id} of {noted} is free"));
+    };
+    let program = program_of(id);
+    if made <= noted {
+        return says(&format!("end of {of}: {id} of {noted} is its own daemon still"));
+    }
+    if !program.as_ref().is_some_and(|program| same(program, hive())) {
+        let name = program.as_deref().and_then(Path::file_name);
+        return says(&format!("end of {of}: {id} of {noted} is GIVEN AGAIN at {made} to {name:?}"));
+    }
+    #[cfg(windows)]
+    let line = command_of(id);
+    #[cfg(not(windows))]
+    let line = "";
+    says(&format!(
+        "end of {of}: {id} of {noted} is GIVEN AGAIN at {made} to HIVE, which this end kills: {line}"
+    ));
+}
 
 /// Notes the process that the `daemon.json` of the home names now.
 pub(crate) fn note(home: &Path) {
     if let Ok(Some(kept)) = read_kept(home) {
         let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = (home.to_owned(), kept.process);
+        let entry = (home.to_owned(), kept);
         if !seen.contains(&entry) {
             seen.push(entry);
         }
@@ -182,13 +258,15 @@ impl Drop for Started {
             let _ = run(&self.folder, &["daemon", "stop"]);
         }
         note(&self.folder);
-        let seen: Vec<u32> = {
+        let seen: Vec<Kept> = {
             let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
             let (these, others) = seen.drain(..).partition(|(home, _)| *home == self.folder);
             *seen = others;
             these.into_iter().map(|(_, process)| process).collect()
         };
-        for process in seen {
+        for daemon in seen {
+            says_whose(&self.folder, &daemon);
+            let process = daemon.process;
             // A process that ended may give its id to another: only the program of the test ends.
             if program_of(process).is_some_and(|program| same(&program, hive())) {
                 end_process(process);

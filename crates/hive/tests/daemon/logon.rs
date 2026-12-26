@@ -543,3 +543,52 @@ fn stays_away(failed: bool) {
     assert_eq!(status.code(), Some(0), "the daemon runs on: {status:?}");
     assert_eq!(kept().map(|kept| kept.process), Some(daemon));
 }
+
+/// PROBE, never merged: the homes of the red test and the one that goes beside it, round after round. The
+/// first rounds have one of each, as the queue has them, and the later ones four.
+#[cfg(windows)]
+#[test]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn probe_rounds() {
+    use super::commands::says;
+
+    if !allowed() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let mut round = 0;
+    let mut red = 0;
+    while began.elapsed() < Duration::from_secs(540) {
+        round += 1;
+        let pairs = if round <= 8 { 1 } else { 4 };
+        let mut cases = Vec::new();
+        for _ in 0..pairs {
+            cases.push(thread::spawn(|| {
+                starts_by_the_entry();
+                Ok(0)
+            }));
+            cases.push(thread::spawn(|| {
+                comes_again(Failure::Killed, 200)
+                    .map_err(|said| format!("Killed: {said}"))
+                    .and_then(|_| {
+                        comes_again(Failure::Held, 200).map_err(|said| format!("Held: {said}"))
+                    })
+            }));
+        }
+        for case in cases {
+            match case.join() {
+                Ok(Ok(_)) => {}
+                Ok(Err(said)) => {
+                    red += 1;
+                    says(&format!("round {round} RED {said}"));
+                }
+                Err(why) => {
+                    red += 1;
+                    let why = why.downcast_ref::<String>().cloned();
+                    says(&format!("round {round} RED by the entry: {why:?}"));
+                }
+            }
+        }
+        says(&format!("round {round} of {pairs} done, {red} red so far"));
+    }
+}
