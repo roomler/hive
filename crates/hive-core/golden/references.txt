@@ -419,3 +419,4 @@ account.reordered /order/# AccountId
 session.prompt_reached /harness_id ExternalId join session.prompted /prompt
 template.confirmed /templates BodyRef label
 secret.searched /passed EventId
+secret.allowance_ended /allowed EventId
