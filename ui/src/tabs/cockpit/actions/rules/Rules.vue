@@ -5,7 +5,7 @@ import { computed, defineAsyncComponent, onBeforeUnmount, onMounted } from "vue"
 
 import { useShell } from "../../../../shell/context.ts";
 import { confirmingOf, NOT_YET } from "./confirming.ts";
-import { UNSENT } from "./says.ts";
+import { NOTHING } from "./why.ts";
 
 /** It is loaded as the person opens the rules, so that the Cockpit shows without it. */
 const List = defineAsyncComponent(() => import("./List.vue"));
@@ -16,7 +16,7 @@ onMounted(() => confirming.begins());
 onBeforeUnmount(() => confirming.ends());
 
 const shown = computed(() => (now.value.at === "read" ? now.value.shown : null));
-const none = computed(() => shown.value?.why === UNSENT.nothing);
+const none = computed(() => shown.value?.why === NOTHING);
 /** What the line says of the rules as they stand. */
 const says = computed(() => {
   if (now.value.at === "not_yet") return NOT_YET;

@@ -13,8 +13,8 @@ import { Press } from "../../src/api/press.ts";
 import { all, type Mark } from "../../src/shell/live/marks.ts";
 import { RELOAD_GAP_MS } from "../../src/shell/live/pacer.ts";
 import { SEND_MS } from "../../src/tabs/cockpit/actions/commands.ts";
-import { AGAIN_MOST_MS } from "../../src/tabs/cockpit/actions/follow.ts";
-import { CHANGED, Confirming, CONFLICT, MOVED, NOT_YET, TAKEN } from "../../src/tabs/cockpit/actions/rules/confirming.ts";
+import { AGAIN_MOST_MS, AGAIN_MS, READ_MS } from "../../src/tabs/cockpit/actions/follow.ts";
+import { CHANGED, Confirming, CONFLICT, MOVED, NOT_LOADED, NOT_YET, TAKEN } from "../../src/tabs/cockpit/actions/rules/confirming.ts";
 import { fallsOf, formOf, hashOf } from "../../src/tabs/cockpit/actions/rules/known.ts";
 import { answered, inSight, type Line, shownOf, UNSENT, type Yes } from "../../src/tabs/cockpit/actions/rules/says.ts";
 import { HandClock } from "../kit/clock.ts";
@@ -194,8 +194,9 @@ async function settles(): Promise<void> {
   while (hashes > 0) await turns();
 }
 
-/** A page over a daemon that gives `item` and answers each confirmation with `command`. */
-function page(item: DeclaredRules | Error) {
+/** A page over a daemon that gives `item` and answers each confirmation with `command`. `load` loads the words of
+ * the rules, where a test says how. */
+function page(item: DeclaredRules | Error, load?: ConstructorParameters<typeof Confirming>[1]) {
   const daemon = { item, command: { command: "c", event: "e", cursor: "m1.ab.9" } as Accepted | Error | Promise<Accepted> };
   const clock = new HandClock();
   const listeners = new Set<(mark: Mark) => void>();
@@ -222,7 +223,7 @@ function page(item: DeclaredRules | Error) {
       return () => void listeners.delete(listener);
     },
   };
-  const confirming = new Confirming({ api, live, clock } as unknown as ConstructorParameters<typeof Confirming>[0]);
+  const confirming = new Confirming({ api, live, clock } as unknown as ConstructorParameters<typeof Confirming>[0], load);
   const moved = async (ms: number): Promise<void> => {
     await settles();
     clock.move(ms);
@@ -342,6 +343,37 @@ test("a look that fails leaves what was read, and a yes that was taken is follow
   await moved(RELOAD_GAP_MS);
   assert.ok(reads() > before);
   assert.notEqual(confirming.now.value, now);
+});
+
+test("the words of the rules are loaded once the daemon gave an answer, and a load that fails or never ends is said and tried again", async () => {
+  const says = { answered };
+  let loads = 0;
+  let loaded: () => Promise<typeof says> = () => Promise.reject(new TypeError("Failed to fetch"));
+  const load = (): Promise<typeof says> => ((loads += 1), loaded());
+  for (const none of [refused(501, "not_built", "later"), new Unreached("gone")]) {
+    await page(none, load).begins();
+    assert.equal(loads, 0, "there is nothing to show");
+  }
+
+  const { confirming, begins, marked, moved } = page(FIRST, load);
+  const failed = { at: "failed", why: `The standing rules were not read. ${NOT_LOADED}` };
+  await begins();
+  assert.deepEqual([confirming.now.value, loads], [failed, 1]);
+  loaded = () => Promise.resolve(says);
+  await moved(AGAIN_MS);
+  assert.equal(confirming.now.value.at, "read", "the page asks again by itself");
+  // A load that fails later leaves what was read.
+  const read = confirming.now.value;
+  loaded = () => Promise.reject(new TypeError("Failed to fetch"));
+  await marked();
+  assert.equal(confirming.now.value, read);
+
+  loaded = () => new Promise(() => undefined);
+  const late = page(FIRST, load);
+  await late.begins();
+  assert.equal(late.confirming.now.value.at, "reading");
+  await late.moved(READ_MS);
+  assert.deepEqual(late.confirming.now.value, failed);
 });
 
 test("a conflict opens the rules as they stand now, and sends nothing by itself", async () => {
