@@ -14,6 +14,10 @@
 //!   decision as unreached.
 //! - At a call that starts workers, whose point no rule closes, the router at `enforce` closes the call alone
 //!   ([`fallback_of_workers`]): a worker that starts though nobody asked its budgets may spend for hours.
+//! - A rule of the sanitizer that searches a prompt or a result closes no point, since a person types and a tool
+//!   has run while no daemon is there. But a daemon that took the hook and gave no answer in time leaves a text that
+//!   nobody searched. The table names that rule ([`searched`]), and the shim holds the prompt in its name, or puts
+//!   words in the place of the result (`crate::sanitizer::guards::unsearched`).
 //! - A missing table, one that does not read (`table::read`) and a point that the shim cannot name
 //!   are `Open`: a table is the daemon's word, and without it there is none.
 //!
@@ -81,6 +85,12 @@ pub fn fallback_of_workers(home: &Path, point: Point) -> Fallback {
         Fallback::Open => router().map_or(Fallback::Open, Fallback::Closed),
         closed => closed,
     }
+}
+
+/// The rule of the sanitizer that searches what passes at `point` in the home `home` and does not close it, by the
+/// table that the daemon published there (the module doc).
+pub fn searched(home: &Path, point: Point) -> Option<RuleName> {
+    table::read(home)?.searched_at(point).cloned()
 }
 
 #[cfg(test)]

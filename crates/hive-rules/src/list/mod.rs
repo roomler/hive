@@ -1,7 +1,8 @@
 //! The rule list of the daemon: one ordered list, asked at every point.
 //!
 //! [`Ordered`] is the list of the contract ([`RuleList`]). It holds the rules in the order in
-//! which they are asked: the sanitizer's first, then the rules that it is given, in their order.
+//! which they are asked: the sanitizer's first, then the rules that it is given, in their order, and at the
+//! end the one of the sanitizer that asks the person, so that a refusal stands.
 //! The daemon gives it the rules built into Hive first and then the rules of the installation's
 //! file, in the order of the file (`crates/hive/src/rules/order.rs`), and may end the list with one
 //! more of its own ([`Ordered::ending`]). Each rule is checked once,
@@ -90,6 +91,8 @@ impl Ordered {
         rules.extend(file);
         from.extend(last.iter().map(|_| Origin::BuiltIn));
         rules.extend(last);
+        from.extend(sanitizer.last().map(|_| Origin::Sanitizer));
+        rules.extend(sanitizer.last().cloned());
         let mut names = BTreeSet::new();
         let mut on: BTreeMap<Point, Vec<usize>> = BTreeMap::new();
         for (at, rule) in rules.iter().enumerate() {
@@ -162,6 +165,35 @@ impl Ordered {
     /// What each point does when the list cannot be asked.
     pub fn unreachables(&self) -> &Unreachables {
         &self.unreachables
+    }
+
+    /// The first rule beside the sanitizer's that makes `point` fail closed when the node is lost.
+    ///
+    /// The sanitizer's close the point of a call in a session that Hive launched, whose hooks are
+    /// commands of its own. In any other session no rule refuses a call, so whether the hooks of its
+    /// profile could be closed says nothing about them.
+    pub fn closed_beside_the_sanitizer(&self, point: Point) -> Option<&RuleName> {
+        self.rules()
+            .filter(|(rule, from)| {
+                **from != Origin::Sanitizer
+                    && rule.unreachable() == Unreachable::Closed
+                    && rule.points().contains(&point)
+            })
+            .map(|(rule, _)| rule.name())
+            .next()
+    }
+
+    /// The rule of the sanitizer that searches what passes at `point` and does not close it, if any: a prompt or
+    /// a result. Where the list gives no answer in time, nobody knows what stands in it.
+    pub fn searched_at(&self, point: Point) -> Option<&RuleName> {
+        self.rules()
+            .filter(|(rule, from)| {
+                **from == Origin::Sanitizer
+                    && rule.unreachable() == Unreachable::Open
+                    && rule.points().contains(&point)
+            })
+            .map(|(rule, _)| rule.name())
+            .next()
     }
 
     /// The answer to `ask`, as [`RuleList::answer`] gives it, which tells `asks` the name of each

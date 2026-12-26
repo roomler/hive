@@ -1,18 +1,25 @@
 use std::fs;
 
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+use hive_core::event::Data;
 use hive_core::event::placement::Level;
 use hive_core::id::{NodeId, RANDOM_BYTES};
-use hive_rules::contract::{Can, Go, Point, Runner, Subject, Through, Typed, Unreachable};
+use hive_core::name::RuleName;
+use hive_rules::contract::{
+    Answered, Can, Go, Point, Runner, Subject, Through, Typed, Unreachable,
+};
 use hive_rules::guard::{self, GuardSettings};
 use hive_rules::list::asker::Asked;
 use hive_rules::list::defined::Act;
+use hive_rules::sanitizer::rules::{Look, PROMPT, RESULT};
 
 use super::*;
 use crate::rules::making::tests::{ANSWERS, Home, Levels, deny, name, runs, spawns_a_worker};
 use crate::rules::making::{Holding, NoProfiles};
 use crate::rules::order::Settings;
 use crate::rules::start::{HELD, HELD_REASON};
+use crate::sanitizer::guards::{Beside, HomeGuards};
+use crate::sanitizer::tests::{HANDLE, VALUE, guarding};
 
 /// The bound of an ask in the tests: long enough for a cold thread of the asker on a loaded
 /// machine. No rule of the tests hangs.
@@ -127,6 +134,149 @@ fn the_handle_that_the_daemon_gives_is_asked_of_a_spawn() {
     assert_eq!(rules.take(Ok(at(Level::Advise))), Vec::<String>::new());
     spawn();
     assert_eq!(levels.asked(), [Level::Enforce, Level::Advise]);
+}
+
+/// A profile that still holds one of Hive's hooks of the type `http` at the call of a tool.
+struct OldProfile;
+
+impl Profiles for OldProfile {
+    fn http_points(&self) -> Vec<Holding> {
+        vec![Holding::Http(
+            PathBuf::from("profiles").join("an-invented-profile"),
+            vec![Point::ToolAboutToRun],
+        )]
+    }
+}
+
+/// The rules of the sanitizer stand in every list that the daemon makes: that of the start, that of a
+/// refused file and that of each later file. A match is recorded as one, by its handle and never by the
+/// value, and a refusal for what nobody could check as a decision of the rule. They close the call for a
+/// shim that reaches no daemon, and an older profile is no reason to refuse the file for it.
+#[test]
+fn the_rules_of_the_sanitizer_stand_in_every_list_of_a_daemon_that_gives_them_what_they_ask() {
+    let at =
+        |millis| Timestamp::from_unix_millis(millis).unwrap_or_else(|error| panic!("{error:?}"));
+    let clock = SimulatedClock::new(at(2_000));
+    let (sanitizer, told, _) = guarding();
+    sanitizer.ready();
+    let guards = Arc::new(HomeGuards::new(sanitizer.clone()));
+    let by = |read, text: &str, later: Vec<Definitions>| {
+        let home = Home::new("daemon-sanitizer");
+        let (rules, said) = Rules::start_guarded(
+            home.path(),
+            read,
+            Arc::new(OldProfile),
+            false,
+            Arc::new(NoSpawns),
+            Some(guards.clone()),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert!(!said.concat().contains("an-invented-profile"), "{said:?}");
+        for definitions in later {
+            assert_eq!(rules.take(Ok(definitions)), Vec::<String>::new());
+        }
+        let mut ask = ask_at(Point::PromptSubmitted);
+        ask.subject = Subject::Prompt {
+            text: text.to_owned(),
+            typed: Typed::Person,
+        };
+        // The text is searched before the ask, as whoever brings an input does.
+        let beside = Beside {
+            project: None,
+            before: Some(sanitizer.sees(&ask.subject)),
+        };
+        guards.put(beside, &ask.subject);
+        let decided = rules.decide(ask, None, WITHIN, &clock);
+        let events = hook::events(&decided, &[], &clock, &SeededEntropy::new(7))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let closes = published(&home).is_some_and(|table| {
+            let searched = |point| table.searched_at(point).map(RuleName::as_str);
+            assert_eq!(searched(Point::PromptSubmitted), Some(PROMPT));
+            assert_eq!(searched(Point::ToolResultBack), Some(RESULT));
+            assert_eq!(searched(Point::ToolAboutToRun), None, "it is closed");
+            table
+                .closed_by(Point::ToolAboutToRun, Answered::Node)
+                .is_some()
+        });
+        let events: Vec<_> = events.iter().map(|event| event.data.clone()).collect();
+        (decided.asked.answer().go.clone(), events, closes)
+    };
+    let open = || deny("no-force-push", &[Point::ToolAboutToRun], Unreachable::Open);
+    let later = || Definitions {
+        rules: vec![open()],
+        ..Definitions::default()
+    };
+    for (read, later) in [
+        (Ok(Definitions::default()), Vec::new()),
+        (Ok(Definitions::default()), vec![later()]),
+        (Ok(refused("held")), Vec::new()),
+    ] {
+        let (go, events, closes) = by(read, &format!("use {VALUE}"), later);
+        let Go::Held { by, reason, .. } = &go else {
+            panic!("the prompt is held: {go:?}");
+        };
+        assert_eq!(*by, name("sanitizer-prompt"));
+        assert!(
+            reason.contains(HANDLE) && !reason.contains(VALUE),
+            "{reason}"
+        );
+        let [Data::SecretCaught(caught)] = events.as_slice() else {
+            panic!("one match is one event: {events:?}");
+        };
+        assert_eq!(caught.allowed(), Ok(()));
+        assert!(closes, "the table closes the call");
+    }
+    let clean = by(Ok(Definitions::default()), "a prompt", Vec::new());
+    assert_eq!((clean.0, clean.1), (Go::On, Vec::new()));
+    // While the vault is closed nobody can say what stands in the prompt, and no secret is named.
+    told.closes(Some("locked"));
+    told.guards(&[]);
+    sanitizer.ready();
+    let (go, events, _) = by(Ok(Definitions::default()), "a prompt", Vec::new());
+    assert!(matches!(go, Go::Held { .. }), "{go:?}");
+    assert!(
+        matches!(events.as_slice(), [Data::RuleDecided(_)]),
+        "{events:?}"
+    );
+}
+
+/// Guards of which nobody gets an answer.
+struct Broken;
+
+impl Guards for Broken {
+    fn look(&self, _: &Ask) -> Look {
+        panic!("a search that ends in the middle")
+    }
+}
+
+/// A call that no rule of the sanitizer got through with is refused, and says no secret. The guards are not
+/// asked again on the thread that asked, which is that of the writer.
+#[test]
+fn what_the_list_gave_no_answer_to_is_searched_by_nobody_else() {
+    let home = Home::new("daemon-sanitizer-broken");
+    let (rules, _) = Rules::start_guarded(
+        home.path(),
+        Ok(Definitions::default()),
+        Arc::new(NoProfiles),
+        false,
+        Arc::new(NoSpawns),
+        Some(Arc::new(Broken)),
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let clock = SimulatedClock::new(ask_at(Point::ToolAboutToRun).at);
+    let decided = rules.decide(runs("ls"), None, WITHIN, &clock);
+    assert!(
+        matches!(decided.asked, Asked::Unreached { .. }),
+        "{:?}",
+        decided.asked
+    );
+    assert!(refused_by(&decided.asked.answer().go, "sanitizer-call"));
+    assert!(
+        decided
+            .decisions
+            .iter()
+            .all(|decision| decision.found.is_empty())
+    );
 }
 
 /// A daemon that takes the person's answers refuses the call that would give one from its start,

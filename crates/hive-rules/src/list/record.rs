@@ -8,6 +8,7 @@
 //! asked for, what was done of it, and how long the whole ask took by the clock of whoever asked.
 //! It holds no reason and no text of what passed: a reason can quote what it refused.
 
+use hive_core::handle::SecretRef;
 use hive_core::name::RuleName;
 
 use crate::contract::{Action, Answer, Done, Go, Point, Verdict};
@@ -54,6 +55,9 @@ pub struct Decision {
     pub asked: Asked,
     /// What was done of it.
     pub outcome: Outcome,
+    /// The secrets that a rule of the sanitizer found and acted on, by their handles and patterns. Whoever
+    /// asked the list writes them in, since an answer names a rule and no secret.
+    pub found: Vec<SecretRef>,
 }
 
 /// What a verdict asked for.
@@ -89,6 +93,7 @@ pub fn decisions(point: Point, answer: &Answer) -> Vec<Decision> {
                 Done::Starts { .. } if answer.go == Go::On => Outcome::Applied,
                 Done::Starts { .. } | Done::Unable => Outcome::Unable,
             },
+            found: Vec::new(),
         })
         .collect()
 }
@@ -100,6 +105,7 @@ pub fn unreached(point: Point, rule: RuleName) -> Decision {
         point,
         asked: Asked::Deny,
         outcome: Outcome::Unreached,
+        found: Vec::new(),
     }
 }
 
@@ -159,6 +165,7 @@ mod tests {
                 point: Point::ToolAboutToRun,
                 asked: Asked::Deny,
                 outcome: Outcome::Unreached,
+                found: Vec::new(),
             }
         );
     }

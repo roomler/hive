@@ -12,7 +12,8 @@
 //! rules of the refused file would decide is held and asked of the person, until a file makes a
 //! list (`super::start`).
 //! With no file, the list holds the sanitizer's rules of the build and the rules built into Hive
-//! that no line of the file switches on (`super::order`), and every point fails open.
+//! that no line of the file switches on (`super::order`), and every point fails open but where one of the
+//! sanitizer's closes it.
 //!
 //! A list is also refused where one of its rules closes a point at which a profile of Hive's
 //! setups still holds one of Hive's hooks of the type `http` ([`Profiles`], T41). Setup writes a
@@ -34,7 +35,7 @@ use std::sync::Arc;
 use hive_claude::hooks::point::HookPoint;
 use hive_claude::setup::http_closable;
 use hive_core::name::RuleName;
-use hive_rules::contract::{Answered, ListError, Point, Rule, SanitizerRules};
+use hive_rules::contract::{ListError, Point, Rule, SanitizerRules};
 use hive_rules::list::Ordered;
 use hive_rules::list::asker::Asker;
 use hive_rules::list::defined::{Defined, DefinedError, Definition};
@@ -153,9 +154,10 @@ pub fn make(
 /// The refusal of `list` where one of its rules closes a point at which a profile still holds one
 /// of Hive's hooks of the type `http`, or where what is not read may hold one (the module doc). A
 /// rule closes a point where it fails closed when the node is lost, which counts the rules answered
-/// at the home as well.
+/// at the home as well. The rules of the sanitizer close none of these: they act in a session that Hive
+/// launched alone, whose hooks are commands ([`Ordered::closed_beside_the_sanitizer`]).
 fn guard(list: &Ordered, profiles: &dyn Profiles) -> Result<(), Refused> {
-    let closed = |point| list.unreachables().closed_by(point, Answered::Node);
+    let closed = |point| list.closed_beside_the_sanitizer(point);
     for holding in profiles.http_points() {
         match holding {
             Holding::Http(profile, points) => {

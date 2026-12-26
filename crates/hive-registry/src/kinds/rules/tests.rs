@@ -308,7 +308,11 @@ fn a_rule_does_not_take_the_name_of_the_guard_where_the_guard_stands() {
 /// file does, so the file says at once that the name is taken, and not first where that rule stands.
 #[test]
 fn a_rule_does_not_take_the_name_of_a_rule_that_the_daemon_switches_on() {
-    for name in ["answers-are-the-persons", "unread-part"] {
+    let of_the_sanitizer = OF_THE_SANITIZER.iter().copied();
+    for name in ["answers-are-the-persons", "unread-part"]
+        .into_iter()
+        .chain(of_the_sanitizer)
+    {
         let rule =
             format!("[[rule]]\nname = \"{name}\"\nat = [\"tool.before_call\"]\ndo = \"allow\"\n");
         let with_the_guard = format!("{rule}\n[cache_guard]\nlarge = 150000\n");

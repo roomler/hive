@@ -295,6 +295,42 @@ fn the_rule_of_the_answers_is_printed_where_the_daemon_holds_it() {
     }
 }
 
+/// The rules of the sanitizer are printed first where the daemon holds them, and not where it does not.
+#[test]
+fn the_rules_of_the_sanitizer_are_printed_where_the_daemon_holds_them() {
+    let home = Home::new("sanitizer");
+    let files = with_file(&home.0, FILE);
+    let definitions = file::read(&home.0, &files).unwrap_or_else(|unread| panic!("{unread}"));
+    let guards: Arc<dyn Guards> = Arc::new(NoGuards);
+    for sanitizer in [
+        SanitizerRules::asking(&guards),
+        SanitizerRules::of_this_build(),
+    ] {
+        let holds = !sanitizer.rules().is_empty();
+        let handles = Handles {
+            caches: Arc::new(NoCaches),
+            profiles: Arc::new(making::NoProfiles),
+            takes_answers: false,
+            spawns: Arc::new(NoSpawns),
+        };
+        let list = making::make(sanitizer, &definitions, &handles)
+            .unwrap_or_else(|refused| panic!("{refused}"));
+        table::publish(&home.0, &Table::of(&list, &definitions))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let (code, output, errors) = said(&home.0, &files);
+        assert_eq!((code, errors.as_str()), (Code::Done, ""));
+        assert_eq!(
+            output.contains("   1. sanitizer-prompt  from sanitizer  at prompt.before_send  runs code  fails open  answered on the node\n"),
+            holds,
+            "{output}"
+        );
+        assert!(
+            output.ends_with("\nThe daemon holds this list.\n"),
+            "{output}"
+        );
+    }
+}
+
 /// A row with that name that a file gave does not say that the daemon takes answers. A build from
 /// before the name was taken publishes one, where its file has such a rule.
 #[test]

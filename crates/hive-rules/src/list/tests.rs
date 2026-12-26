@@ -19,6 +19,8 @@ use crate::contract::{
     Action, Answer, Answered, Ask, Can, Done, Go, ListError, Point, Rule, RuleList, Runner, SaidBy,
     SanitizerRules, StartsOn, Subject, Through, Unreachable, Verdict,
 };
+use crate::sanitizer::denied::Judged;
+use crate::sanitizer::rules::{CALL, FILES, Guards, Look, PROMPT, RESULT, Seen, UNREAD};
 
 crate::rules_suite!(Ordered);
 crate::rules_starting_suite!(Ordered);
@@ -64,6 +66,70 @@ fn named(text: &str) -> RuleName {
 
 fn arc(rule: Fixed) -> Arc<dyn Rule> {
     Arc::new(rule)
+}
+
+/// Guards that say of each text that nothing was found in it.
+struct Clean;
+
+impl Guards for Clean {
+    fn look(&self, _: &Ask) -> Look {
+        Look {
+            seen: Arc::new(Seen::clean()),
+            open: true,
+            shows: Judged::Passes,
+        }
+    }
+}
+
+/// The rule of the sanitizer that asks the person stands behind every other, also behind the last one that is
+/// built into Hive, so that no refusal is turned into a question. The rest of them stand at the head.
+#[test]
+fn the_question_of_the_sanitizer_is_asked_last() {
+    let guards: Arc<dyn Guards> = Arc::new(Clean);
+    let one = |name: &str| context(name, Answered::Node);
+    let list = Ordered::ending(
+        SanitizerRules::asking(&guards),
+        vec![one("built-in")],
+        vec![one("of-the-file")],
+        Some(one("ends")),
+    );
+    let list = list.unwrap_or_else(|error| panic!("a list: {error}"));
+    let named: Vec<(&str, &Origin)> = list
+        .rules()
+        .map(|(rule, from)| (rule.name().as_str(), from))
+        .collect();
+    let head = [PROMPT, CALL, FILES, RESULT].map(|name| (name, &Origin::Sanitizer));
+    assert_eq!(named[..4], head);
+    let rest = [
+        ("built-in", &Origin::BuiltIn),
+        ("of-the-file", &Origin::File),
+        ("ends", &Origin::BuiltIn),
+        (UNREAD, &Origin::Sanitizer),
+    ];
+    assert_eq!(named[4..], rest);
+    // It closes the point of a call as the others of the sanitizer do, and no other list is refused for it.
+    assert_eq!(
+        list.closed_beside_the_sanitizer(Point::ToolAboutToRun),
+        None
+    );
+}
+
+/// A text is searched by a rule of the sanitizer alone. Another rule that stays open at the same point judges none, so
+/// where the list is late nothing is held back for it.
+#[test]
+fn no_rule_of_another_origin_searches_a_text() {
+    let guards: Arc<dyn Guards> = Arc::new(Clean);
+    let one = |name: &str| context(name, Answered::Node);
+    for (of_the_sanitizer, searches) in [
+        (SanitizerRules::asking(&guards), Some(PROMPT)),
+        (sanitizer(Vec::new()), None),
+    ] {
+        let (built_in, file) = (vec![one("built-in")], vec![one("of-the-file")]);
+        let list = Ordered::ending(of_the_sanitizer, built_in, file, Some(one("ends")));
+        let list = list.unwrap_or_else(|error| panic!("a list: {error}"));
+        let named = list.searched_at(Point::PromptSubmitted);
+        assert_eq!(named.map(RuleName::as_str), searches);
+    }
 }
 
 fn sanitizer(rules: Vec<Arc<dyn Rule>>) -> SanitizerRules {

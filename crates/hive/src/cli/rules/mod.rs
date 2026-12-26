@@ -11,7 +11,8 @@
 //! Whether the daemon takes the person's answers to the items of the inbox is a setting of the
 //! daemon and no line of the file, and it switches on the rule that keeps those answers with the
 //! person. The command knows it from the same table: the rule is in the list that it makes where
-//! it is in the list that the daemon published.
+//! it is in the list that the daemon published. So are the rules of the sanitizer, which a daemon that
+//! has none of what they ask does not hold.
 //!
 //! A file that makes no list is said on the standard error, with the line of each problem of the
 //! file or with the rule that the list refused, and then the list in force: the version of the
@@ -26,10 +27,12 @@ use hive_core::event::placement::Level;
 use hive_core::id::SessionId;
 use hive_core::time::Timestamp;
 use hive_registry::file::{Disk, Files};
-use hive_rules::contract::SanitizerRules;
+use hive_rules::contract::{Ask, SanitizerRules};
 use hive_rules::guard::{CacheClocks, CacheNow, answers};
 use hive_rules::list::Origin;
 use hive_rules::points;
+use hive_rules::sanitizer::denied::Judged;
+use hive_rules::sanitizer::rules::{Guards, Look, Seen};
 
 use super::code::Code;
 use super::words::{Call, Command, Kind, Run};
@@ -71,6 +74,19 @@ impl CacheClocks for NoCaches {
     }
 }
 
+/// The rules of the sanitizer ask it nothing, since the command asks no rule.
+struct NoGuards;
+
+impl Guards for NoGuards {
+    fn look(&self, ask: &Ask) -> Look {
+        Look {
+            seen: Arc::new(Seen::nobody(&ask.subject)),
+            open: false,
+            shows: Judged::Nobody,
+        }
+    }
+}
+
 /// `hive rules` from the parser.
 fn parsed(call: &mut Call<'_, '_>) -> Code {
     let mut text = Vec::new();
@@ -94,7 +110,12 @@ pub fn run(home: &Path, files: &dyn Files, output: &mut dyn Write, errors: &mut 
                 takes_answers: published.as_ref().is_some_and(takes_answers),
                 spawns: Arc::new(NoSpawns),
             };
-            making::make(SanitizerRules::of_this_build(), &definitions, &handles)
+            let sanitizer = if published.as_ref().is_some_and(holds_the_sanitizer) {
+                SanitizerRules::asking(&(Arc::new(NoGuards) as Arc<dyn Guards>))
+            } else {
+                SanitizerRules::of_this_build()
+            };
+            making::make(sanitizer, &definitions, &handles)
                 .map(|list| (Table::of(&list, &definitions), definitions.settings.router))
                 .map_err(|refused| refused.to_string())
         });
@@ -134,6 +155,11 @@ fn takes_answers(published: &Table) -> bool {
         .rules
         .iter()
         .any(|row| row.from == Origin::BuiltIn && row.name.as_str() == answers::NAME)
+}
+
+/// Whether the daemon that published this table holds the rules of the sanitizer.
+fn holds_the_sanitizer(published: &Table) -> bool {
+    (published.rules.iter()).any(|row| row.from == Origin::Sanitizer)
 }
 
 /// Writes the lines of a list, whose router works at the level `router` where the file says one.

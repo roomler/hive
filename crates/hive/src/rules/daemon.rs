@@ -43,7 +43,8 @@ use hive_core::id::SessionId;
 use hive_core::time::Timestamp;
 use hive_rules::contract::{Ask, SanitizerRules};
 use hive_rules::guard::{CacheClocks, CacheNow};
-use hive_rules::list::asker::Asker;
+use hive_rules::list::asker::{Asked, Asker};
+use hive_rules::sanitizer::rules::Guards;
 
 use super::file::Unread;
 use super::hook::{self, Decided};
@@ -52,6 +53,7 @@ use super::order::Handles;
 use super::start::{self, Started};
 use super::table::{self, Table};
 use crate::enforce::{NoSpawns, Spawns};
+use crate::sanitizer::guards::found_by;
 
 /// The rules that the daemon keeps (the module doc). The hub takes the file again through it, and
 /// the job of each hook asks through it on the writer's thread, so it is shared, and what changes
@@ -59,6 +61,8 @@ use crate::enforce::{NoSpawns, Spawns};
 pub struct Rules {
     home: PathBuf,
     handles: Handles,
+    /// What the rules of the sanitizer ask, or `None` for a list that has none of them.
+    guards: Option<Arc<dyn Guards>>,
     caches: Arc<Caches>,
     asker: Asker,
     made: Mutex<Made>,
@@ -115,6 +119,23 @@ impl Rules {
         takes_answers: bool,
         spawns: Arc<dyn Spawns>,
     ) -> io::Result<(Self, Vec<String>)> {
+        Self::start_guarded(home, read, profiles, takes_answers, spawns, None)
+    }
+
+    /// The start of [`Rules::start_with`], with the rules of the sanitizer at the head of each list, which
+    /// ask `guards`. Without them a list holds no rule of the sanitizer.
+    ///
+    /// # Errors
+    ///
+    /// Where the thread of the asker does not start.
+    pub fn start_guarded(
+        home: &Path,
+        read: Result<Definitions, Unread>,
+        profiles: Arc<dyn Profiles>,
+        takes_answers: bool,
+        spawns: Arc<dyn Spawns>,
+        guards: Option<Arc<dyn Guards>>,
+    ) -> io::Result<(Self, Vec<String>)> {
         let caches = Arc::new(Caches::default());
         let handles = Handles {
             caches: Arc::clone(&caches) as Arc<dyn CacheClocks>,
@@ -123,7 +144,7 @@ impl Rules {
             spawns,
         };
         let definitions = read.as_ref().ok().cloned();
-        let (asker, started) = start::start(home, SanitizerRules::of_this_build(), read, &handles)?;
+        let (asker, started) = start::start(home, of(guards.as_ref()), read, &handles)?;
         let mut said = Vec::new();
         said.extend(started.said().map(|line| format!("hive daemon: {line}")));
         let (definitions, refused, table, published) = match started {
@@ -144,6 +165,7 @@ impl Rules {
         let rules = Self {
             home: home.to_owned(),
             handles,
+            guards,
             caches,
             asker,
             made: Mutex::new(made),
@@ -173,7 +195,7 @@ impl Rules {
         match put_in_force(
             &self.asker,
             &self.home,
-            SanitizerRules::of_this_build(),
+            of(self.guards.as_ref()),
             &definitions,
             &self.handles,
         ) {
@@ -221,8 +243,15 @@ impl Rules {
                 at: ask.at,
                 cache,
             }));
-        let decided = hook::decide(&self.asker, ask, within, clock);
+        let mut decided = hook::decide(&self.asker, ask, within, clock);
         self.caches.put(None);
+        // A rule that gave no answer acted on nothing that was found.
+        let is_answered = matches!(decided.asked, Asked::Answered(_));
+        if let Some(guards) = self.guards.as_ref().filter(|_| is_answered) {
+            for decision in &mut decided.decisions {
+                decision.found = found_by(decision.rule.as_str(), &decided.ask, guards.as_ref());
+            }
+        }
         decided
     }
 
@@ -230,6 +259,11 @@ impl Rules {
     pub fn asker(&self) -> &Asker {
         &self.asker
     }
+}
+
+/// The rules of the sanitizer that ask `guards`, or none.
+fn of(guards: Option<&Arc<dyn Guards>>) -> SanitizerRules {
+    guards.map_or_else(SanitizerRules::of_this_build, SanitizerRules::asking)
 }
 
 impl Made {

@@ -41,9 +41,10 @@
 //!   `[cache_guard]` stands, the name of the guard, [`GUARD_NAME`], is taken too, and the name of
 //!   the rule that keeps the answers to the inbox with the person, [`ANSWERS_NAME`], and that of the
 //!   rule that holds a call of which a part could not be read, [`UNREAD_NAME`], are taken in every
-//!   file, since the daemon switches those rules on and no line of the file does:
-//!   `duplicate_name` at the rule that has it. So are the names of the router's two rules,
-//!   [`ROUTER_NAME`] and [`NOTE_NAME`], where `[router]` stands.
+//!   file, and so are those of the rules of the sanitizer ([`OF_THE_SANITIZER`]), since the daemon
+//!   switches those rules on and no line of the file does: `duplicate_name` at the rule that has it.
+//!   So are the names of the router's two rules, [`ROUTER_NAME`] and [`NOTE_NAME`], where `[router]`
+//!   stands.
 //! - `at` names one point at least, and each point is one of [`POINTS`]: `wrong_value` at the
 //!   point otherwise, with the points listed.
 //! - `do` is `allow`, `deny` with a `reason`, `hold` with a `reason`, `add_context` with a `text`,
@@ -57,8 +58,8 @@
 //!   `unreachable = "closed"` beside it is `wrong_value`.
 //!
 //! The kind keeps its own copy of the names of the points and of how long each waits, and of the
-//! names of the two rules built into Hive. A test of `hive` holds each copy equal to the rules'
-//! (`the_registry_knows_the_points_as_the_rules_do`).
+//! names of the rules built into Hive and of the rules of the sanitizer. A test of `hive` holds each
+//! copy equal to the rules' (`the_registry_knows_the_points_as_the_rules_do`).
 //!
 //! # The schema
 //!
@@ -119,6 +120,16 @@ pub const NOTE_NAME: &str = "router-note";
 /// The name of the rule built into Hive that holds a call of which a part could not be read. A copy
 /// of the rules' `guard::unread::NAME`.
 pub const UNREAD_NAME: &str = "unread-part";
+
+/// The names of the rules of the sanitizer, which stand before every other in the list, in their order, and
+/// of the one that stands behind every other: the copy of those in the rules' `sanitizer::rules`.
+pub const OF_THE_SANITIZER: [&str; 5] = [
+    "sanitizer-prompt",
+    "sanitizer-call",
+    "sanitizer-files",
+    "sanitizer-result",
+    "sanitizer-unread",
+];
 
 /// How long a point waits for its answer, as the rules' `Wait` says it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -226,6 +237,15 @@ impl Kind for RulesKind {
                     Code::DuplicateName,
                     format!(
                         "each rule has a name of its own, and the rule built into Hive that holds a call of which a part could not be read has `{UNREAD_NAME}`"
+                    ),
+                ));
+            } else if OF_THE_SANITIZER.contains(&entry.name.as_str()) {
+                problems.push(file.problem(
+                    &Places::key(&at, "name"),
+                    Code::DuplicateName,
+                    format!(
+                        "each rule has a name of its own, and a rule of the sanitizer has `{}`",
+                        entry.name.as_str()
                     ),
                 ));
             } else if fields.router.is_some()
