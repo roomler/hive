@@ -469,7 +469,7 @@ async function overInbox(items: InboxItemView[]) {
   const rigged = rig(fixtures("export-214", 4332));
   const { shell, clock, asked, send } = rigged;
   const working = send.now;
-  const daemon: { items: InboxItemView[]; inbox: "answers" | "breaks"; rest: "answers" | "breaks"; waits: Promise<void> | null } = { items, inbox: "answers", rest: "answers", waits: null };
+  const daemon: { items: InboxItemView[]; inbox: "answers" | "breaks"; rest: "answers" | "breaks"; waits: Promise<void> | null; next: string | null } = { items, inbox: "answers", rest: "answers", waits: null, next: null };
   send.now = async (target, init) => {
     const isInbox = target.startsWith("/v1/inbox");
     if (daemon[isInbox ? "inbox" : "rest"] === "breaks") {
@@ -480,7 +480,7 @@ async function overInbox(items: InboxItemView[]) {
     if (!isInbox) return answer;
     const page = (await answer.json()) as InboxItemViewPage;
     await daemon.waits;
-    return new Response(JSON.stringify({ ...page, items: daemon.items }), { status: 200, headers: { "Content-Type": "application/json" } });
+    return new Response(JSON.stringify({ ...page, items: daemon.items, next: daemon.next ?? undefined }), { status: 200, headers: { "Content-Type": "application/json" } });
   };
   const marks = new Set<(stale: Mark) => void>();
   const subscribe = shell.live.subscribe.bind(shell.live);
@@ -560,6 +560,46 @@ test("a word that changes with no event is shown, the time of the page stands, a
   assert.deepEqual(alone(await reads(200)), [4]);
   assert.deepEqual(notes(), []);
   await stop();
+});
+
+test("the page says that the inbox holds more than it lists, and no longer, as a read of the inbox alone finds it", async () => {
+  const { shell, daemon, reads, stop, followed } = await overInbox([given("on_its_way")]);
+  const isMore = (): boolean | undefined => pageNow(followed, shell)?.more.needs;
+  assert.equal(isMore(), false);
+  // The items are as they were, so nothing but the cursor to the next page tells it.
+  daemon.next = "more";
+  assert.deepEqual(alone(await reads(3)), [2]);
+  assert.equal(isMore(), true);
+  daemon.next = null;
+  assert.deepEqual(alone(await reads(5)), [4]);
+  assert.equal(isMore(), false);
+  await stop();
+});
+
+test("a tab that is left while it reads the inbox asks nothing more, whatever that read brings", async () => {
+  for (const end of ["breaks", "answers"] as const) {
+    const { shell, send, clock, asked, daemon, reads, followed } = await overInbox([given("on_its_way")]);
+    const before = followed.loaded.value;
+    const working = send.now;
+    let comes = (): void => undefined;
+    const waits = new Promise<void>((done) => (comes = done));
+    send.now = async (target, init) => {
+      asked.push(target);
+      await waits;
+      return end === "breaks" ? NO_ANSWER() : working(target, init);
+    };
+    daemon.items = [given("not_reached")];
+    assert.deepEqual(alone(await reads(3)), [2]);
+    followed.stop();
+    shell.live.stop();
+    comes();
+    await settle();
+    asked.length = 0;
+    clock.move(10 * MINUTE);
+    await settle();
+    assert.deepEqual([asked, clock.waiting], [[], 0], end);
+    assert.equal(followed.loaded.value, before, end);
+  }
 });
 
 test("a read that gets no answer leaves the rows, and the lists say why after the pause", async () => {
