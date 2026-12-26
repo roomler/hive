@@ -17,6 +17,8 @@ hive-core = { path = "../hive-core" }
 hive-rules = { path = "../hive-rules" }
 serde.workspace = true
 serde_json.workspace = true
+serde-saphyr.workspace = true
+sha2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
