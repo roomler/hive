@@ -276,7 +276,7 @@ use super::ahead::{Ahead, Pages};
 use super::diagnostics::Diagnostics;
 use super::ends::{Ends, Gone, KeptEnd, needed};
 use super::findings::{Found as Findings, Recorded};
-use super::holder::Whose;
+use super::holder::{self, Whose};
 use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
 use super::inbox::called::{Called, CalledIn};
 use super::inbox::confirmed::{self, Confirming, Declares};
@@ -4687,16 +4687,16 @@ where
     }
 
     /// Who sent a request that passed the door to a route that asks it ([`Hub::asks_sender`]), given
-    /// `whose` the system said that its connection is. Unknown for any other request.
-    pub fn sender(&self, asked: &Asked<'_>, whose: Whose) -> Sender {
-        let asks = admit(&self.door, asked).is_ok_and(|passed| self.asks_sender(&passed.reach()));
-        if !asks {
+    /// what the system said of its connection, `told`. Unknown for any other request.
+    pub fn sender(&self, asked: &Asked<'_>, told: impl Into<holder::Told>) -> Sender {
+        let told = told.into();
+        if !self.asks_for_a_name(asked) {
             return UNASKED.clone();
         }
         let unheld = self.unheld(Persons::Command(Commanded::Launch));
         let closed = lock(&self.watch).closed();
         let known = Sessions {
-            runs: match whose {
+            runs: match told.whose {
                 Whose::Session(_, process) => self.live_in(process),
                 _ => Vec::new(),
             },
@@ -4704,7 +4704,13 @@ where
             learns: self.learns(),
             closed,
         };
-        sender::sender_of(whose, self.token_of_api_json(asked.headers).is_err(), known)
+        sender::sender_of(told, self.token_of_api_json(asked.headers).is_err(), known)
+    }
+
+    /// Whether a request that passed the door goes to a route that asks who sent it, whose answer writes a
+    /// name.
+    pub fn asks_for_a_name(&self, asked: &Asked<'_>) -> bool {
+        admit(&self.door, asked).is_ok_and(|passed| self.asks_sender(&passed.reach()))
     }
 
     /// The live sessions that the process `process` of a harness runs now ([`Watched::run_by`]). One whose

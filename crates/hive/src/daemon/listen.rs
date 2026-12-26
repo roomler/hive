@@ -4669,51 +4669,52 @@ where
     S: Store + Send + 'static,
     S::Reader: Reader + Send + Sync,
 {
-    judged(hub, owned, body, move |harnesses| {
+    judged(hub, owned, body, move |harnesses, for_a_name| {
         let accepted = accepted.clone();
         async move {
             match accepted {
                 Some(accepted) => {
-                    asked_till_told(move || holder::whose(&accepted, harnesses.clone())).await
+                    asked_till_told(move || holder::told(&accepted, harnesses.clone(), for_a_name))
+                        .await
                 }
-                None => holder::Whose::Untold(holder::Untold::Unanswered),
+                None => holder::Whose::Untold(holder::Untold::Unanswered).into(),
             }
         }
     })
     .await
 }
 
-/// [`sent_by`], where `asks` is asked whose the connection is, against the harnesses that it is given.
+/// [`sent_by`], where `asks` is asked whose the connection is, against the harnesses that it is given, and
+/// whether for a name.
 async fn judged<S, F>(
     hub: &Arc<Mutex<Hub<S>>>,
     owned: &Arc<Owned>,
     body: &[u8],
-    asks: impl Fn(Vec<(hive_core::id::SessionId, super::watch::Held)>) -> F,
+    asks: impl Fn(Vec<(hive_core::id::SessionId, super::watch::Held)>, bool) -> F,
 ) -> Result<Sender, Answer>
 where
     S: Store + Send + 'static,
     S::Reader: Reader + Send + Sync,
-    F: Future<Output = holder::Whose>,
+    F: Future<Output = holder::Told>,
 {
     for _ in 0..ASKS_MOST {
         let (asking, given) = (Arc::clone(owned), body.to_vec());
         let asked = on_the_hub(hub, move |hub| {
-            hub.asks_whose(
-                &Asked {
-                    method: &asking.method,
-                    path: &asking.path,
-                    headers: &asking.headers(),
-                },
-                &given,
-            )
+            let headers = asking.headers();
+            let asked = Asked {
+                method: &asking.method,
+                path: &asking.path,
+                headers: &headers,
+            };
+            Some((hub.asks_whose(&asked, &given)?, hub.asks_for_a_name(&asked)))
         });
-        let harnesses = match asked.await {
-            Some(Some(harnesses)) => harnesses,
+        let (harnesses, for_a_name) = match asked.await {
+            Some(Some(asked)) => asked,
             Some(None) => return Ok(UNASKED.clone()),
             None => return Err(server::refuse(ErrorCode::Internal)),
         };
         let against = harnesses.clone();
-        let whose = asks(harnesses).await;
+        let told = asks(harnesses, for_a_name).await;
         let judging = Arc::clone(owned);
         let judged = on_the_hub(hub, move |hub| {
             let headers = judging.headers();
@@ -4723,9 +4724,11 @@ where
                 headers: &headers,
             };
             // A harness was named that the system was not asked about: what it said is old.
-            (!hub.named_since(&asked, &against)).then(|| match hub.not_the_persons(&asked, whose) {
-                Some(refused) => Err(refused),
-                None => Ok(hub.sender(&asked, whose)),
+            (!hub.named_since(&asked, &against)).then(|| {
+                match hub.not_the_persons(&asked, told.whose) {
+                    Some(refused) => Err(refused),
+                    None => Ok(hub.sender(&asked, told)),
+                }
             })
         });
         match judged.await {
@@ -4742,12 +4745,11 @@ where
 const ASKS_MOST: usize = 4;
 
 /// What `asks` says of whose a connection is, asked a second time at once where the first answer says nobody
-/// for certain and another may do so (`Whose::asks_again`), so that a question that failed once refuses nobody. A program
-/// that ended sent the request all the same where its connection is gone by the second.
-async fn asked_till_told(
-    asks: impl Fn() -> holder::Whose + Send + Sync + 'static,
-) -> holder::Whose {
-    use holder::{Untold, Whose};
+/// for certain and another may do so (`Told::asks_again`), so that a question that failed once refuses nobody. A
+/// program that the first answer named, or that ended, sent the request all the same where the second names no
+/// process.
+async fn asked_till_told(asks: impl Fn() -> holder::Told + Send + Sync + 'static) -> holder::Told {
+    use holder::{Below, Untold, Whose};
 
     let asks = Arc::new(asks);
     let first = Arc::clone(&asks);
@@ -4755,20 +4757,29 @@ async fn asked_till_told(
     if !told.asks_again() {
         return told;
     }
-    match (told, asked_of_the_system(move || asks()).await) {
-        (Whose::Untold(Untold::Ended), Whose::Untold(Untold::Gone)) => told,
-        (_, again) => again,
+    // Of the processes that hide, any may hold the connection, so what stands above one says nothing of the rest.
+    let ran_here = match told.whose {
+        Whose::Untold(Untold::Hidden) => false,
+        Whose::Untold(Untold::Ended) => true,
+        _ => told.below != Below::NoHarness,
+    };
+    let again = asked_of_the_system(move || asks()).await;
+    match again.whose {
+        Whose::Untold(Untold::Gone | Untold::Hidden | Untold::Refused | Untold::Unanswered)
+            if ran_here =>
+        {
+            told
+        }
+        _ => again,
     }
 }
 
 /// What `asks` says of whose a connection is, asked off the workers of the runtime: unanswered where
 /// it panicked, so that a question that failed lets nobody through as the person.
-async fn asked_of_the_system(
-    asks: impl FnOnce() -> holder::Whose + Send + 'static,
-) -> holder::Whose {
+async fn asked_of_the_system(asks: impl FnOnce() -> holder::Told + Send + 'static) -> holder::Told {
     tokio::task::spawn_blocking(asks)
         .await
-        .unwrap_or(holder::Whose::Untold(holder::Untold::Unanswered))
+        .unwrap_or(holder::Whose::Untold(holder::Untold::Unanswered).into())
 }
 
 /// The answer to one request ([`unproven`]), with the proof of its nonce under `proof` where the
@@ -16262,12 +16273,13 @@ mod tests {
             .expect("a runtime of the test");
         let told = runtime.block_on(async {
             (
-                asked_of_the_system(|| holder::Whose::NoSession).await,
+                asked_of_the_system(|| holder::Whose::NoSession.into()).await,
                 asked_of_the_system(|| panic!("the question of the test")).await,
             )
         });
         let unanswered = holder::Whose::Untold(holder::Untold::Unanswered);
-        assert_eq!(told, (holder::Whose::NoSession, unanswered));
+        let expected = (holder::Whose::NoSession.into(), unanswered.into());
+        assert_eq!(told, expected);
     }
 
     /// The system is asked a second time where the first answer names nobody and another may name one, and no
@@ -16276,6 +16288,7 @@ mod tests {
     fn a_question_that_named_nobody_is_asked_once_more() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        use holder::Below;
         use holder::Untold::{AnotherUsers, Bare, Ended, Gone, Hidden, Refused, Unanswered};
         use holder::Whose::{NoSession, Unplaced, Untold};
 
@@ -16286,7 +16299,13 @@ mod tests {
             .expect("a runtime of the test");
         let unread = Unplaced(Gone, Around::Unread);
         let empty = Unplaced(Unanswered, Around::Empty);
-        for (answers, times, told) in [
+        let below = |whose, below| holder::Told { whose, below };
+        let [started, dark] = [Below::Harness(9), Below::Unshown].map(|of| below(NoSession, of));
+        let ended = below(Untold(Ended), Below::Harness(9));
+        // A holder whose program is put in place, and one of several that hide, below a harness.
+        let not_yet = below(empty, Below::Unshown);
+        let may_be = below(Untold(Hidden), Below::Harness(9));
+        let of_whose = [
             ([Untold(Gone), NoSession], 2, NoSession),
             ([Untold(Gone), Untold(Ended)], 2, Untold(Ended)),
             ([Untold(Gone), Untold(Gone)], 2, Untold(Gone)),
@@ -16304,7 +16323,47 @@ mod tests {
             ([Untold(Bare), NoSession], 1, Untold(Bare)),
             ([unread, NoSession], 1, unread),
             ([NoSession, unread], 1, NoSession),
-        ] {
+        ]
+        .map(|(answers, times, told)| (answers.map(holder::Told::from), times, told.into()));
+        // The second answer is taken whole, with the harness that it names, and a program that the first one
+        // named ran here though its connection is gone by the second.
+        let whole = [
+            ([Untold(Gone).into(), started], 2, started),
+            ([Untold(Gone).into(), dark], 2, dark),
+            ([started, NoSession.into()], 1, started),
+            ([dark, NoSession.into()], 2, NoSession.into()),
+            ([dark, started], 2, started),
+            ([dark, dark], 2, dark),
+            ([dark, Untold(Gone).into()], 2, dark),
+            ([dark, Untold(Refused).into()], 2, dark),
+            ([dark, Untold(Unanswered).into()], 2, dark),
+            ([dark, Untold(Hidden).into()], 2, dark),
+            ([not_yet, NoSession.into()], 2, NoSession.into()),
+            ([not_yet, not_yet], 2, not_yet),
+            ([not_yet, Untold(Gone).into()], 2, not_yet),
+            ([not_yet, Untold(Hidden).into()], 2, not_yet),
+            ([may_be, Untold(Hidden).into()], 2, Untold(Hidden).into()),
+            ([may_be, Untold(Gone).into()], 2, Untold(Gone).into()),
+            ([may_be, may_be], 2, may_be),
+            (
+                [Untold(Ended).into(), Untold(Hidden).into()],
+                2,
+                Untold(Ended).into(),
+            ),
+            ([ended, Untold(Gone).into()], 2, ended),
+            ([ended, Untold(Refused).into()], 2, ended),
+            (
+                [Untold(Ended).into(), Untold(Refused).into()],
+                2,
+                Untold(Ended).into(),
+            ),
+            (
+                [Untold(Gone).into(), Untold(Refused).into()],
+                2,
+                Untold(Refused).into(),
+            ),
+        ];
+        for (answers, times, told) in of_whose.into_iter().chain(whole) {
             let asked = Arc::new(AtomicUsize::new(0));
             let count = Arc::clone(&asked);
             let asks = move || {
@@ -16312,7 +16371,8 @@ mod tests {
                 *answers.get(nth).expect("no third time")
             };
             let case = format!("{answers:?}");
-            assert_eq!(runtime.block_on(asked_till_told(asks)), told, "{case}");
+            let said = runtime.block_on(asked_till_told(asks));
+            assert_eq!(said, told, "{case}");
             assert_eq!(asked.load(Ordering::SeqCst), times, "{case}");
         }
     }
