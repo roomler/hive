@@ -133,12 +133,17 @@ pub enum Refused {
     NothingLeft,
     /// The profile has not been set up for Hive (B12's setup), so its hooks would not report.
     NotSetUp,
-    /// This settings file keeps Hive's hooks from running (`disableAllHooks`, or in the managed
-    /// settings `allowManagedHooksOnly`), so no hook would report the session and no rule would act
-    /// in it.
+    /// This settings file turns every hook off (`disableAllHooks`), so no hook would report the session and
+    /// no rule would act in it.
     HooksOff(Where),
+    /// This source of managed settings takes back what a launch gives its session, by this key
+    /// ([`profile::TAKES`]).
+    Takes(Where, &'static str),
     /// This settings file is there and does not read as JSON.
     Unread(Where),
+    /// Whether the keys of the user hold a policy could not be read ([`spawn::Spawn::policy`]), for this
+    /// reason, which names no content of it.
+    PolicyUnread(String),
     /// A file of git in the workspace does not read, its `.git` or the `commondir` to which that leads
     /// ([`root`]), so the local settings of its repository are not known.
     UnreadGit,
@@ -169,6 +174,20 @@ pub enum Refused {
     TooLong(usize),
 }
 
+/// Whom to ask and where to look, where a source of managed settings refuses a launch.
+fn remedy(at: Where) -> &'static str {
+    match at {
+        Where::Managed => "Ask the administrator of the machine to take it out",
+        Where::Served => {
+            "It may come from the server of the organisation of this login, so ask whoever manages Claude Code there. Any program of yours can write the file as well, a session among them: where no organisation manages this login, look at what did and remove the file"
+        }
+        Where::OfUser => {
+            "Any program of yours can write there, a session among them, so look at what did, and put the value `Settings` right or remove it"
+        }
+        Where::Profile | Where::Project | Where::Local | Where::RootLocal => "Move it out",
+    }
+}
+
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -197,16 +216,33 @@ impl fmt::Display for Refused {
             Self::NotSetUp => {
                 f.write_str("the profile is not set up for Hive: run `hive setup claude` on it first")
             }
-            Self::HooksOff(Where::Managed) => write!(
+            Self::Takes(at, profile::SKILL_SHELL_OFF) => write!(
                 f,
-                "{} keep Hive's hooks from running, so no hook would report the session and no rule would act in it: ask the administrator of the machine to allow the hooks of the user",
-                Where::Managed
+                "`{}` in {at} is not `true`, so a skill could run commands as it loads, which no rule would judge. {}",
+                profile::SKILL_SHELL_OFF,
+                remedy(*at)
+            ),
+            Self::Takes(at, key) => write!(
+                f,
+                "`{key}` in {at} would keep Hive's hooks from running, so no hook would report the session and no rule would act in it. {}",
+                remedy(*at)
             ),
             Self::HooksOff(at) => write!(
                 f,
                 "{at} turns every hook off, so no hook would report the session and no rule would act in it: take `disableAllHooks` out"
             ),
+            Self::Unread(at @ (Where::Served | Where::OfUser)) => write!(
+                f,
+                "{at} does not read as JSON, and it could keep Hive's hooks from running. {}",
+                remedy(*at)
+            ),
             Self::Unread(at) => write!(f, "{at} does not read as JSON"),
+            Self::PolicyUnread(why) => write!(
+                f,
+                "{} does not read, and it could keep Hive's hooks from running: {why}. {}",
+                Where::OfUser,
+                remedy(Where::OfUser)
+            ),
             Self::UnreadGit => f.write_str(
                 "a file of git in the workspace, its `.git` or the `commondir` to which that leads, does not read, so the local settings of its repository are not known: make the worktree again, or launch in another checkout",
             ),
@@ -219,6 +255,11 @@ impl fmt::Display for Refused {
             Self::Away(at) => write!(
                 f,
                 "{at} leads to another machine, or to where nobody can tell, so what it sets is not known: put the file itself there"
+            ),
+            Self::Overridden(at @ (Where::Managed | Where::Served | Where::OfUser), name) => write!(
+                f,
+                "`env` in {at} sets {name}, which would take from the session what Hive gives it in one place. {}",
+                remedy(*at)
             ),
             Self::Overridden(at, name) => write!(
                 f,

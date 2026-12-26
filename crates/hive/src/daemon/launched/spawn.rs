@@ -135,6 +135,8 @@ pub struct KeeperSpawn {
     /// How long a start waits for a keeper's reach, and a version for the program's answer:
     /// [`ANSWER_WAIT`] unless a test makes it shorter.
     answer_wait: std::time::Duration,
+    /// The key of the user that holds a policy: [`POLICY`] unless a test names one of its own.
+    policy_key: String,
     /// How far each stream was given from its first byte, by the folder of its session.
     given: Arc<Mutex<BTreeMap<String, Given>>>,
     /// The byte after the last line that was given of each stream, by the folder of its session.
@@ -170,6 +172,7 @@ impl KeeperSpawn {
             sanitizer: None,
             again_most: AGAIN_MOST,
             answer_wait: ANSWER_WAIT,
+            policy_key: POLICY.to_owned(),
             given: Arc::default(),
             read: Arc::default(),
             ends: None,
@@ -945,7 +948,44 @@ fn answer_of(mut command: Command, wait: std::time::Duration) -> io::Result<Vec<
     answer
 }
 
+/// The key of the user under which Claude Code looks for a policy on Windows, where no administrator set one.
+pub const POLICY: &str = r"SOFTWARE\Policies\ClaudeCode";
+
+/// The policy that this key of the user holds, as [`Spawn::policy`] gives it to a start. What looks at a launch
+/// before it is recorded can ask for the same.
+///
+/// # Errors
+///
+/// Where nobody can say what the harness would read there. The words hold nothing of what stands there.
+#[cfg(windows)]
+pub fn policy_under(key: &str) -> io::Result<Option<String>> {
+    let read = crate::setup::registry::user_text(key, "Settings")?;
+    read.map(text_of_policy).transpose()
+}
+
+/// None: no system but Windows has such a key.
+#[cfg(not(windows))]
+pub fn policy_under(_: &str) -> io::Result<Option<String>> {
+    Ok(None)
+}
+
+/// The text of a policy as a harness reads it. One with variables that the system expands does not read here,
+/// since nobody can tell what stands in their place where the harness runs.
+#[cfg(windows)]
+fn text_of_policy(value: crate::setup::registry::Text) -> io::Result<String> {
+    if value.expand && value.text.contains('%') {
+        return Err(io::Error::other(
+            "the policy of the user names a variable that the system expands",
+        ));
+    }
+    Ok(value.text)
+}
+
 impl Spawn for KeeperSpawn {
+    fn policy(&self) -> io::Result<Option<String>> {
+        policy_under(&self.policy_key)
+    }
+
     fn version(&self, program: &Path, env: &EnvPlan) -> io::Result<Option<String>> {
         let mut command = Command::new(program);
         command
@@ -1116,6 +1156,55 @@ mod tests {
                 words.len()
             );
         }
+    }
+
+    /// The seam of the launches gives the policy of the user: the text of the value `Settings` of the harness's
+    /// key. A key with no such value holds none. One of which nobody can say what the harness reads in it, a
+    /// text with a variable that the system expands or a value that is no text, is an error and never none.
+    #[cfg(windows)]
+    #[test]
+    fn the_policy_of_the_user_is_the_value_settings_of_its_key() {
+        use hive_claude::launch::spawn::Spawn as _;
+        let key = crate::setup::registry::Throwaway::new("policy");
+        let mut spawn = KeeperSpawn::new(
+            "keeper".into(),
+            Vec::new(),
+            std::sync::Arc::new(SystemClock),
+            Diagnostics::new().0,
+        );
+        assert_eq!(spawn.policy_key, r"SOFTWARE\Policies\ClaudeCode");
+        key.key().clone_into(&mut spawn.policy_key);
+        let read = || spawn.policy().expect("it reads");
+        assert_eq!(read(), None);
+        key.write("Another", "{}");
+        assert_eq!(read(), None);
+        key.write("Settings", r#"{"hooks": {}}"#);
+        assert_eq!(read().as_deref(), Some(r#"{"hooks": {}}"#));
+        let at = format!(r"HKCU\{}", key.key());
+        for (kind, data) in [("REG_EXPAND_SZ", "%PLANTED%"), ("REG_DWORD", "1")] {
+            let wrote = std::process::Command::new("reg.exe")
+                .args(["add", &at, "/v", "Settings", "/t", kind, "/d", data, "/f"])
+                .output()
+                .expect("reg.exe starts");
+            assert!(wrote.status.success(), "{kind}: {wrote:?}");
+            let error = spawn.policy().expect_err(kind).to_string();
+            assert!(!error.contains(data), "it prints nothing of it: {error}");
+        }
+    }
+
+    /// A policy with a variable that the system would expand does not read. One of that type with none in it
+    /// does, and so does a plain text with a `%`.
+    #[cfg(windows)]
+    #[test]
+    fn a_policy_that_the_system_expands_does_not_read() {
+        let of = |text: &str, expand| {
+            let text = text.to_owned();
+            super::text_of_policy(crate::setup::registry::Text { text, expand }).ok()
+        };
+        let named = r#"{"model": "%PLANTED%"}"#;
+        assert_eq!(of(named, true), None);
+        assert_eq!(of(named, false).as_deref(), Some(named));
+        assert_eq!(of("{}", true).as_deref(), Some("{}"));
     }
 
     /// A stream that was given whole stays so, whatever a later follower of it does, and one that

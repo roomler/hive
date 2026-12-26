@@ -29,10 +29,10 @@ use hive_claude::launch::control::{
     Seams, ShownAnother, Unheard, settings,
 };
 use hive_claude::launch::env::{
-    ANTHROPIC_CONFIG, CONFIG_DIR, EnvPlan, EnvValue, LOGINS, Login, OVERRIDES, WATCHES,
+    ANTHROPIC_CONFIG, CONFIG_DIR, EnvPlan, EnvValue, LOGINS, Login, OVERRIDES, UNHOOKS, WATCHES,
     anthropic_folder, make_anthropic_folder, only_its_user,
 };
-use hive_claude::launch::profile::{HELPER, LOCAL, PROJECT, Settings, Where};
+use hive_claude::launch::profile::{HELPER, LOCAL, PROJECT, SERVED, Settings, TAKES, Where};
 use hive_claude::launch::root::repository_root;
 use hive_claude::launch::rules::{self, Hook};
 use hive_claude::launch::spawn::{Held, Lines, Plan as SpawnPlan, Spawn};
@@ -1197,6 +1197,8 @@ fn a_launch_is_refused_for_the_first_check_that_fails_in_their_order() {
             local: None,
             root_local: None,
             managed: Vec::new(),
+            served: None,
+            policy: None,
             default: false,
         },
     };
@@ -1473,6 +1475,9 @@ struct Recorder {
     written: AtomicU64,
     /// The lines of a process that ended, which the next attach gives.
     left: Mutex<Option<Vec<Vec<u8>>>>,
+    /// The policy that the keys of the user hold, or the kind of the error where nobody can say whether they
+    /// hold one. Nothing here says that they hold none.
+    policy: Mutex<Option<Result<String, std::io::ErrorKind>>>,
 }
 
 impl Recorder {
@@ -1490,6 +1495,7 @@ impl Recorder {
             profile: Mutex::default(),
             written: AtomicU64::new(0),
             left: Mutex::default(),
+            policy: Mutex::default(),
         })
     }
 
@@ -1508,6 +1514,7 @@ impl Recorder {
             profile: Mutex::default(),
             written: AtomicU64::new(0),
             left: Mutex::default(),
+            policy: Mutex::default(),
         })
     }
 
@@ -1554,6 +1561,11 @@ fn write_to(lines: &Arc<dyn Lines>, line: &Value) {
 }
 
 impl Spawn for Recorder {
+    fn policy(&self) -> std::io::Result<Option<String>> {
+        let policy = self.policy.lock().unwrap().clone();
+        policy.transpose().map_err(Into::into)
+    }
+
     fn version(&self, _program: &Path, env: &EnvPlan) -> std::io::Result<Option<String>> {
         let folder = env.set.iter().find_map(|(name, value)| match value {
             EnvValue::Path(path) if *name == ANTHROPIC_CONFIG => Some(path.clone()),
@@ -2070,14 +2082,11 @@ fn settings_that_turn_the_hooks_off_refuse_the_launch() {
         managed: vec![b"{}".to_vec(), bytes],
         ..own()
     };
-    for key in ["disableAllHooks", "allowManagedHooksOnly"] {
-        assert_eq!(
-            refused(&managed(set(key, true))),
-            Some(Refused::HooksOff(Where::Managed)),
-            "{key}"
-        );
-        assert_eq!(refused(&managed(set(key, false))), None, "{key}");
-    }
+    assert_eq!(
+        refused(&managed(set("disableAllHooks", true))),
+        Some(Refused::Takes(Where::Managed, "disableAllHooks")),
+        "the second of the files is looked at"
+    );
     assert_eq!(refused(&managed(b"{,}".to_vec())), None);
     // Outside the managed settings the harness reads no such key.
     let project = Settings {
@@ -2124,6 +2133,323 @@ fn a_launch_with_an_empty_brief_sends_no_first_prompt() {
         !seen.iter().any(|line| line.starts_with("send ")),
         "a launch with an empty brief sent a first prompt: look at first_prompt in crates/hive-claude/src/render/mod.rs: {seen:#?}"
     );
+}
+
+/// The sources of managed settings that a launch can see: the files of the administrator, and the two that the
+/// user can write, and so a session.
+const MANAGED: [Where; 3] = [Where::Managed, Where::Served, Where::OfUser];
+
+/// What a launch with this text in this source of managed settings is refused for.
+fn refused_under(at: Where, text: &str) -> Option<Refused> {
+    let mut settings = profile(set_up(&json!({})));
+    match at {
+        Where::Managed => settings.managed = vec![text.into()],
+        Where::Served => settings.served = Some(text.into()),
+        Where::OfUser => settings.policy = Some(text.to_owned()),
+        other => panic!("{other} is no source of managed settings"),
+    }
+    plan(
+        &launch(None),
+        &Start::New(id(NEW)),
+        &Definition::default(),
+        &Login::Profile,
+        &settings,
+        &program(),
+        &sessions(),
+    )
+    .err()
+}
+
+/// Managed settings rank above the file of a launch. A key by which they take back what that file or the
+/// profile gives refuses the launch, in every source of them. The harness takes a value that it cannot read for
+/// the restrictive one, but for `disableAllHooks`, which it drops.
+#[test]
+fn managed_settings_that_take_back_what_a_launch_gives_refuse_it() {
+    let rows: [(&str, &[&str], &[&str]); 4] = [
+        (
+            "disableAllHooks",
+            &["true"],
+            &["false", "null", "\"true\"", "1", "[]"],
+        ),
+        (
+            "allowManagedHooksOnly",
+            &["true", "\"true\"", "1", "0", "\"yes\"", "\"\"", "[]", "{}"],
+            &["false", "\"false\"", "null"],
+        ),
+        (
+            "strictPluginOnlyCustomization",
+            &[
+                "true",
+                "[\"hooks\"]",
+                "[\"skills\", \"hooks\"]",
+                "\"hooks\"",
+                "\"false\"",
+                "0",
+                "{}",
+            ],
+            &[
+                "false",
+                "null",
+                "[]",
+                "[\"skills\", \"agents\", \"mcp\"]",
+                "[\"another\", 1]",
+            ],
+        ),
+        (
+            "disableSkillShellExecution",
+            &["false", "\"false\"", "\"true\"", "0", "[]"],
+            &["true", "null"],
+        ),
+    ];
+    for at in MANAGED {
+        for (key, takes, leaves) in rows {
+            for (values, said) in [(takes, Some(Refused::Takes(at, key))), (leaves, None)] {
+                for value in values {
+                    let text = format!("{{\"model\": \"x\", \"{key}\": {value}}}");
+                    assert_eq!(refused_under(at, &text), said, "{at}: {text}");
+                }
+            }
+        }
+        for start in ["\u{feff}", "\n\t "] {
+            let text = format!("{start}{{\"disableAllHooks\": true}}");
+            let said = Some(Refused::Takes(at, "disableAllHooks"));
+            assert_eq!(refused_under(at, &text), said, "{at}: {text}");
+        }
+        let twice = r#"{"disableAllHooks": false, "disableAllHooks": true}"#;
+        assert_eq!(
+            refused_under(at, twice),
+            Some(Refused::Takes(at, "disableAllHooks")),
+            "{at}: the last one counts, as in the parser of the harness"
+        );
+    }
+    let named: Vec<&str> = TAKES.iter().map(|(key, _)| *key).collect();
+    assert_eq!(named, rows.map(|(key, _, _)| key), "each key has its rows");
+}
+
+/// Each member of the file of a launch says something that managed settings can take back, so each has its key in
+/// the table. The hooks of managed settings run beside those of the launch and take none away.
+#[test]
+fn no_managed_settings_take_back_a_member_of_the_file_of_a_launch() {
+    let scratch = Scratch::new("rules-members");
+    let own: Value = serde_json::from_str(&rules::settings(&hook(&scratch)).unwrap()).unwrap();
+    for (key, value) in own.as_object().unwrap() {
+        if key == "hooks" {
+            continue;
+        }
+        let Value::Bool(says) = value else {
+            panic!("say here what takes `{key}` of the file of a launch back");
+        };
+        let (key, _) = (TAKES.iter().find(|(known, _)| known == key))
+            .unwrap_or_else(|| panic!("managed settings can take `{key}` back"));
+        for at in MANAGED {
+            let of = |says: bool| refused_under(at, &json!({ *key: says }).to_string());
+            assert_eq!(of(!says), Some(Refused::Takes(at, key)), "{at}: {key}");
+            assert_eq!(of(*says), None, "{at}: {key}");
+        }
+    }
+}
+
+/// A variable that takes the hooks of the launch away, or tells them of another session, refuses in every source
+/// of managed settings. One of the model or the login refuses where the user can write, since a session that
+/// left it there could send the next one elsewhere. An administrator may set it.
+#[test]
+fn managed_settings_that_set_a_variable_of_a_launch_refuse_it() {
+    let of = |at, name: &str, value: &str| {
+        refused_under(
+            at,
+            &json!({ "env": { "PATH_EXTRA": "x", name: value } }).to_string(),
+        )
+    };
+    let unhooks = [
+        "CLAUDE_CODE_SAFE_MODE",
+        "CLAUDE_CODE_SIMPLE",
+        "CLAUDE_CODE_PLUGIN_DIR_WATCH",
+        "HIVE_HARNESS_VERSION",
+        "HIVE_LAUNCHED_SESSION",
+    ];
+    assert_eq!(UNHOOKS, unhooks);
+    for at in MANAGED {
+        for name in UNHOOKS {
+            let said = Some(Refused::Overridden(at, name));
+            assert_eq!(of(at, name, "1"), said, "{at}");
+            assert_eq!(of(at, &name.to_ascii_lowercase(), "1"), said, "{at}");
+        }
+        assert_eq!(of(at, WATCHES, "0"), None, "{at}: as a launch sets it");
+        for (name, _) in OVERRIDES.iter().chain(LOGINS) {
+            if !UNHOOKS.contains(name) {
+                let said = (at != Where::Managed).then_some(Refused::Overridden(at, name));
+                assert_eq!(of(at, name, "x"), said, "{at}");
+            }
+        }
+    }
+}
+
+/// Of the managed settings that the user can write, one that does not read refuses the launch, since nobody can
+/// say what it takes away. One with nothing in it does not. The harness itself does not start over a file of
+/// the administrator that does not read, so such a one is passed over.
+#[test]
+fn managed_settings_of_the_user_that_do_not_read_refuse_the_launch() {
+    for text in [
+        "{,}",
+        "[]",
+        "null",
+        "true",
+        "{\"disableAllHooks\": true",
+        "{}\0{}",
+        "\u{feff}",
+    ] {
+        assert_eq!(refused_under(Where::Managed, text), None, "{text:?}");
+        for at in [Where::Served, Where::OfUser] {
+            let said = Some(Refused::Unread(at));
+            assert_eq!(refused_under(at, text), said, "{at}: {text:?}");
+        }
+    }
+    for at in MANAGED {
+        for nothing in ["", " \r\n\t", "{}", r#"{"env": {"PATH_EXTRA": "x"}}"#] {
+            assert_eq!(refused_under(at, nothing), None, "{at}: {nothing:?}");
+        }
+    }
+}
+
+/// A refusal for managed settings names the place and the key, and whom to ask: the administrator, the
+/// organisation of the login, or the person, who learns that a session may have written it.
+#[test]
+fn a_refusal_for_managed_settings_says_where_to_look() {
+    let registry = r"HKCU\SOFTWARE\Policies\ClaudeCode";
+    for (at, words) in [
+        (
+            Where::Managed,
+            &["managed settings of the machine", "administrator"][..],
+        ),
+        (
+            Where::Served,
+            &[
+                "remote-settings.json",
+                "server of the organisation",
+                "a session among them",
+            ],
+        ),
+        (
+            Where::OfUser,
+            &[registry, "`Settings`", "a session among them"],
+        ),
+    ] {
+        let mut refusals: Vec<(Refused, &str)> = TAKES
+            .iter()
+            .map(|(key, _)| (Refused::Takes(at, key), *key))
+            .collect();
+        refusals.push((Refused::Overridden(at, UNHOOKS[0]), UNHOOKS[0]));
+        if at != Where::Managed {
+            refusals.push((Refused::Unread(at), "does not read as JSON"));
+        }
+        if at == Where::OfUser {
+            let why = "the value is of another type";
+            refusals.push((Refused::PolicyUnread(why.to_owned()), why));
+        }
+        for (refusal, names) in refusals {
+            let text = refusal.to_string();
+            for word in words.iter().chain([&names]) {
+                assert!(text.contains(word), "it does not say {word}: {text}");
+            }
+        }
+    }
+}
+
+/// Every way to start a session reads the managed settings that the user can write anew: a launch, a resume, a
+/// fork and a fresh session from a handoff. One that refuses, and one of which nobody can say whether it is
+/// there, asks the program nothing and starts nothing.
+#[test]
+fn each_start_of_a_session_reads_the_managed_settings_of_the_user() {
+    let scratch = Scratch::new("control-policy");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let served = scratch.0.join("profile").join(SERVED);
+    let tested = token(VERSION);
+    let resume = |fork| {
+        let launch = launch_in(&scratch);
+        CarryOver::Resume {
+            launch,
+            from: id(OLD),
+            fork,
+        }
+    };
+    let fresh = || CarryOver::Fresh {
+        launch: launch_in(&scratch),
+        how: CarryHow::Handoff,
+    };
+    let starts: [(&str, &dyn Fn() -> Result<_, ControlError>); 4] = [
+        ("launch", &|| {
+            control.launch(launch_in(&scratch), &tested, Arc::new(Nowhere))
+        }),
+        ("resume", &|| {
+            control.carry(resume(false), &tested, Arc::new(Nowhere))
+        }),
+        ("fork", &|| {
+            control.carry(resume(true), &tested, Arc::new(Nowhere))
+        }),
+        ("fresh", &|| {
+            control.carry(fresh(), &tested, Arc::new(Nowhere))
+        }),
+    ];
+    for (how, start) in starts {
+        for (policy, said) in [
+            (
+                Ok(r#"{"disableAllHooks": true}"#.to_owned()),
+                Refused::Takes(Where::OfUser, "disableAllHooks"),
+            ),
+            (Ok("{,}".to_owned()), Refused::Unread(Where::OfUser)),
+            (
+                Err(std::io::ErrorKind::PermissionDenied),
+                Refused::PolicyUnread(std::io::ErrorKind::PermissionDenied.to_string()),
+            ),
+        ] {
+            *spawn.policy.lock().unwrap() = Some(policy);
+            let before = spawn.seen().len();
+            let refused = start().map(|_| ()).expect_err(how);
+            assert_eq!(refused.to_string(), harness_says(&said), "{how}");
+            assert_eq!(spawn.seen().len(), before, "{how}: the program was asked");
+        }
+        *spawn.policy.lock().unwrap() = Some(Ok("{}".to_owned()));
+        for (text, said) in [
+            (
+                r#"{"allowManagedHooksOnly": true}"#,
+                Refused::Takes(Where::Served, "allowManagedHooksOnly"),
+            ),
+            ("{,}", Refused::Unread(Where::Served)),
+        ] {
+            fs::write(&served, text).unwrap();
+            let before = spawn.seen().len();
+            let refused = start().map(|_| ()).expect_err(how);
+            assert_eq!(refused.to_string(), harness_says(&said), "{how}");
+            assert_eq!(spawn.seen().len(), before, "{how}: the program was asked");
+        }
+        fs::write(&served, "{}").unwrap();
+        let before = spawn.seen().len();
+        assert!(start().is_ok(), "{how}");
+        assert!(spawn.seen().len() > before, "{how}");
+    }
+}
+
+/// The copy of what a server manages is read from the profile. One that is there and cannot be opened refuses,
+/// since nobody can say what it holds, and one that is not there says nothing.
+#[test]
+fn the_copy_of_a_servers_settings_is_read_from_the_profile() {
+    let scratch = Scratch::new("served");
+    let launch = launch_in(&scratch);
+    let read = || settings(&launch.profile, &launch.workspace).map(|read| read.served);
+    let at = launch.profile.join(SERVED);
+    fs::create_dir_all(&launch.profile).unwrap();
+    assert_eq!(read(), Ok(None));
+    fs::write(&at, "{}").unwrap();
+    assert_eq!(read(), Ok(Some(b"{}".to_vec())));
+    fs::remove_file(&at).unwrap();
+    fs::create_dir(&at).unwrap();
+    assert_eq!(read(), Err(Refused::Unread(Where::Served)));
+}
+
+/// The words of a control that refuses for this reason.
+fn harness_says(refused: &Refused) -> String {
+    ControlError::Harness(Box::new(refused.clone())).to_string()
 }
 
 /// A program that reports another version than the token's, or none, starts no process of the

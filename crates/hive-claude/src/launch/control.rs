@@ -11,7 +11,9 @@
 //! 1. the person's definition of the launch and the login of its account, from their seams;
 //! 2. the settings files that the session would read, the profile's and the workspace's two, read
 //!    as bytes, a file that is not there as none, one that does not read as [`Refused::Unread`], and
-//!    one of the workspace that leads to another machine as [`Refused::Away`];
+//!    one of the workspace that leads to another machine as [`Refused::Away`]; with them the managed
+//!    settings that a launch can see, the policy in the registry of the user among them, which is
+//!    refused as [`Refused::PolicyUnread`] where nobody can say whether there is one;
 //! 3. the plan ([`super::plan`]), which refuses what breaks a rule of a launch;
 //! 4. the folder of Anthropic profiles of the session, made for its user alone and holding no
 //!    profile ([`make_anthropic_folder`]), so that no profile of the machine ranks above the login
@@ -113,7 +115,7 @@ use hive_core::time::Timestamp;
 
 use super::args::Definition;
 use super::env::{Login, anthropic_folder, is_default, make_anthropic_folder};
-use super::profile::{LOCAL, PROJECT, SETTINGS, Settings, Where};
+use super::profile::{LOCAL, PROJECT, SERVED, SETTINGS, Settings, Where};
 use super::root::{NoRoot, repository_root, settings_file};
 use super::rules::{self, Hook};
 use super::spawn::{Held, Lines, Spawn};
@@ -493,6 +495,8 @@ impl ClaudeControl {
             .map_err(harness_error)?;
         let settings = Settings {
             managed: managed(&self.seams.managed),
+            policy: (self.seams.spawn.policy())
+                .map_err(|error| harness_error(Refused::PolicyUnread(error.to_string())))?,
             ..settings(&launch.profile, &launch.workspace).map_err(harness_error)?
         };
         let mut plan = plan(
@@ -828,13 +832,9 @@ impl ClaudeControl {
 /// ([`Refused::Away`]). The file of the profile is the person's own, and is opened as it stands.
 pub fn settings(profile: &Path, workspace: &Path) -> Result<Settings, Refused> {
     let default = is_default(profile, std::env::home_dir().as_deref());
-    let profile = match fs::read(profile.join(SETTINGS)) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => return Err(Refused::Unread(Where::Profile)),
-    };
+    let served = of_profile(profile, SERVED, Where::Served)?;
     Ok(Settings {
-        profile,
+        profile: of_profile(profile, SETTINGS, Where::Profile)?,
         project: settings_file(workspace, PROJECT, Where::Project)?,
         local: settings_file(workspace, LOCAL, Where::Local)?,
         root_local: match repository_root(workspace) {
@@ -845,8 +845,19 @@ pub fn settings(profile: &Path, workspace: &Path) -> Result<Settings, Refused> {
             Err(NoRoot::Unsure) => return Err(Refused::Unsure),
         },
         managed: Vec::new(),
+        served,
+        policy: None,
         default,
     })
+}
+
+/// The bytes of the file `name` of the profile, or `None` where none is there.
+fn of_profile(profile: &Path, name: &str, at: Where) -> Result<Option<Vec<u8>>, Refused> {
+    match fs::read(profile.join(name)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Refused::Unread(at)),
+    }
 }
 
 /// The bytes of each file of managed settings that is there and that the user can read. A launch
