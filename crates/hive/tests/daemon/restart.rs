@@ -28,7 +28,9 @@ use hive_api::contract::live::EventItem;
 use hive_core::time::Timestamp;
 use hive_testkit::runner::server::Server;
 
-use super::commands::{Foreground, Started, run, until};
+#[cfg(windows)]
+use super::commands::daemon_of;
+use super::commands::{Foreground, Started, is_another, run, until};
 use super::live::{events_after, every_event, hook, kept, open};
 
 /// The hooks of one session that a shim kept in the spool while it found no daemon.
@@ -60,7 +62,7 @@ fn a_restart_keeps_the_port_and_takes_what_was_spooled_once_it_serves() {
         .expect("daemon.json reads")
         .expect("daemon.json is written");
     assert_eq!(second.port, first.port, "the restart keeps the port");
-    assert_ne!(second.process, first.process, "another process serves");
+    assert!(is_another(&second, &first), "another daemon serves");
     // The test asks the daemon through its API until the hooks of the spool are in the tree, and
     // then reads the spool until the drain removed what it took: a pass removes a segment once
     // the store is synced through its takes, after the tree shows its hooks, and a pass whose read
@@ -576,6 +578,18 @@ fn serving(home: &Path) -> Option<u32> {
     read_kept(home).ok().flatten().map(|kept| kept.process)
 }
 
+/// Ends the daemon of the home, and waits until another one of it answers.
+#[cfg(windows)]
+fn another_serves_after_a_kill(home: &Path) {
+    let first = daemon_of(home).expect("a daemon");
+    super::commands::end_process(first.process);
+    assert!(
+        until(|| serving(home).is_some()
+            && daemon_of(home).is_some_and(|now| is_another(&now, &first))),
+        "another daemon serves"
+    );
+}
+
 /// The starter of the task of Windows starts a daemon that was killed again, and one that was stopped
 /// not: it ends with the stop, before the command does.
 #[cfg(windows)]
@@ -585,22 +599,13 @@ fn a_killed_daemon_of_a_starter_comes_again_and_a_stopped_one_does_not() {
     let mut starter = Starter::new(&home.folder);
     assert!(until(|| serving(&home.folder).is_some()), "it serves");
     let first = serving(&home.folder).expect("a daemon");
-    super::commands::end_process(first);
-    assert!(
-        until(|| serving(&home.folder).is_some_and(|process| process != first)),
-        "another daemon serves"
-    );
+    another_serves_after_a_kill(&home.folder);
     let log = std::fs::read_to_string(home.folder.join("logs").join("daemon.log"));
     let log = log.expect("the log of the home");
     let said = format!("the process {first}, ended with the code");
     assert!(log.contains(&said), "{said}: {log}");
     // The second ran for less than a minute, so its failure is one of a row.
-    let second = serving(&home.folder).expect("the daemon that came");
-    super::commands::end_process(second);
-    assert!(
-        until(|| serving(&home.folder).is_some_and(|process| process != second)),
-        "a third daemon serves"
-    );
+    another_serves_after_a_kill(&home.folder);
     let log = std::fs::read_to_string(home.folder.join("logs").join("daemon.log"));
     let log = log.expect("the log of the home");
     assert!(log.contains("Another is started in 10 s"), "{log}");
@@ -811,11 +816,7 @@ fn a_starter_that_is_started_in_the_background_watches_its_daemon() {
     assert!(until(|| serving(&home.folder).is_some()), "a daemon serves");
     let first = serving(&home.folder).expect("a daemon");
     assert_ne!(first, starter.process, "the daemon is a process of its own");
-    super::commands::end_process(first);
-    assert!(
-        until(|| serving(&home.folder).is_some_and(|process| process != first)),
-        "another daemon serves"
-    );
+    another_serves_after_a_kill(&home.folder);
     let stopped = run(&home.folder, &["daemon", "stop"]);
     assert_eq!(stopped.code(), Some(0), "{stopped:?}");
     let ended = starter.ended().expect("the system says whether it runs");
@@ -941,14 +942,10 @@ fn beside_a_starter_without_an_entry() {
             !started.output.contains("nothing starts it again"),
             "{what}: {started:?}"
         );
-        let first = is_watched(&home.folder, &what);
+        is_watched(&home.folder, &what);
         assert_eq!(starter.ended(), None, "{what}: the starter goes on");
         if after == 0 {
-            super::commands::end_process(first);
-            assert!(
-                until(|| serving(&home.folder).is_some_and(|process| process != first)),
-                "another daemon serves"
-            );
+            another_serves_after_a_kill(&home.folder);
         }
         let stopped = run(&home.folder, &["daemon", "stop"]);
         assert_eq!(stopped.code(), Some(0), "{what}: {stopped:?}");
@@ -1034,13 +1031,9 @@ fn a_start_whose_task_starts_nothing_makes_the_starter_itself() {
         let what = format!("{way:?}, refused: {refuses}");
         assert!(started.is_some(), "{what}");
         assert_eq!(task.runs, runs, "{what}");
-        let first = is_watched(&home.folder, &what);
+        is_watched(&home.folder, &what);
         if way == Way::Starter {
-            super::commands::end_process(first);
-            assert!(
-                until(|| serving(&home.folder).is_some_and(|process| process != first)),
-                "another daemon serves"
-            );
+            another_serves_after_a_kill(&home.folder);
         }
         let stopped = run(&home.folder, &["daemon", "stop"]);
         assert_eq!(stopped.code(), Some(0), "{stopped:?}");
