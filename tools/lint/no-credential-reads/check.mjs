@@ -59,7 +59,7 @@ const [CLAUDE_FILE, CLAUDE_ENTRY, CLAUDE_ACCOUNT, TOKEN, GEMINI, COPILOT, STORE]
 export const ALLOWED = [
   { file: "crates/hive-orch/src/inbox/rules.rs", names: [CLAUDE_ACCOUNT, STORE], why: "a rule gives no answer to a call that touches one" },
   { file: "crates/hive-orch/src/inbox/rules/tests.rs", names: [CLAUDE_FILE, CLAUDE_ACCOUNT, TOKEN, STORE], why: "the calls that such a rule is held to" },
-  { file: "crates/hive-rules/src/sanitizer/denied/mod.rs", names: [CLAUDE_FILE, TOKEN], why: "the files that a call may not show", awaits: true },
+  { file: "crates/hive-rules/src/sanitizer/denied/mod.rs", names: [CLAUDE_FILE, TOKEN], why: "the files that a call may not show" },
   { file: "crates/hive-vault/src/backends/scan.rs", names: [CLAUDE_FILE, CLAUDE_ENTRY, TOKEN, GEMINI, COPILOT], why: "the scan that refuses them in the vault" },
   { file: "crates/hive/src/setup/claude/mod.rs", names: [CLAUDE_FILE, CLAUDE_ACCOUNT], why: "its doc says that setup opens neither" },
   { file: "crates/hive/src/setup/claude/tests.rs", names: [CLAUDE_FILE, CLAUDE_ACCOUNT], why: "the test plants them and sees that setup leaves them" },
