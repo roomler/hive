@@ -11,7 +11,7 @@ use hive_core::time::Timestamp;
 use super::{Asked, Asker, Unreached};
 use crate::contract::{
     Action, Answer, Answered, Ask, Can, Go, Point, Rule, Runner, SanitizerRules, Subject, Through,
-    Unreachable, Verdict,
+    Typed, Unreachable, Verdict,
 };
 use crate::list::{Ordered, unreached_reason};
 
@@ -28,6 +28,8 @@ enum Does {
     Panic,
     /// Waits until the test lets it go, then gives no verdict.
     Wait(Mutex<mpsc::Receiver<()>>),
+    /// Refuses, and says where the text of the ask lies in the memory.
+    TellWhere,
 }
 
 struct Toy {
@@ -57,11 +59,14 @@ impl Rule for Toy {
     fn answered(&self) -> Answered {
         self.answered
     }
-    fn evaluate(&self, _: &Ask) -> Option<Verdict> {
+    fn evaluate(&self, ask: &Ask) -> Option<Verdict> {
         match &self.does {
             Does::Nothing => None,
             Does::Deny => Some(Verdict::Act(Action::Deny {
                 reason: format!("{} says no", self.name),
+            })),
+            Does::TellWhere => Some(Verdict::Act(Action::Deny {
+                reason: where_it_lies(ask),
             })),
             Does::Panic => panic!("the rule {} panics on purpose", self.name),
             Does::Wait(go) => {
@@ -72,6 +77,14 @@ impl Rule for Toy {
                 None
             }
         }
+    }
+}
+
+/// Where the text of a prompt lies in the memory.
+fn where_it_lies(ask: &Ask) -> String {
+    match &ask.subject {
+        Subject::Prompt { text, .. } => format!("{:p}", text.as_ptr()),
+        _ => panic!("no prompt"),
     }
 }
 
@@ -122,6 +135,27 @@ fn refused_by(rule: &str) -> Answer {
         },
         ..Answer::go_on()
     }
+}
+
+/// The text of an ask is not copied on its way to the rules: that of a long result would take the time that the ask
+/// has.
+#[test]
+fn the_rules_are_given_the_ask_itself() {
+    let asker = asker(vec![toy("tells", Unreachable::Open, Does::TellWhere)]);
+    let mut ask = ask(Point::ToolAboutToRun, true);
+    ask.subject = Subject::Prompt {
+        text: "a".repeat(100),
+        typed: Typed::Person,
+    };
+    let lies = where_it_lies(&ask);
+    let answer = asker.ask(ask, AMPLE);
+    assert_eq!(
+        answer.answer().go,
+        Go::Refused {
+            by: named("tells"),
+            reason: lies
+        }
+    );
 }
 
 #[test]
