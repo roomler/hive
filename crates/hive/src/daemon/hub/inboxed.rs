@@ -142,12 +142,18 @@ fn asks_by(hubbed: &mut Hubbed, process: Option<&str>) {
 /// The hooks of [`asks`], with `more` in the input of the request, each naming the process of its
 /// harness `process` where given.
 fn asks_as(hubbed: &mut Hubbed, more: &str, process: Option<&str>) {
+    calls_by(hubbed, process);
+    let request = format!(r#","tool_name":"Bash"{more}"#);
+    post_by(hubbed, 20, 3, "PermissionRequest", &request, process);
+}
+
+/// The start of the session and a call of `Bash`, as the hooks tell of them, each naming the process of its
+/// harness `process` where given.
+fn calls_by(hubbed: &mut Hubbed, process: Option<&str>) {
     let mut post = |ms, seed, point, more: &str| post_by(hubbed, ms, seed, point, more, process);
     post(0, 1, "SessionStart", r#","source":"startup""#);
     let call = r#","tool_name":"Bash","tool_use_id":"toolu_01","tool_input":{}"#;
     post(10, 2, "PreToolUse", call);
-    let request = format!(r#","tool_name":"Bash"{more}"#);
-    post(20, 3, "PermissionRequest", &request);
 }
 
 /// The processes of a hub for the tests of the socket: this process as the system names it, as one
@@ -196,7 +202,8 @@ pub(crate) fn asked_on_a_socket(
     asked_among(OnASocket::where_the_others_are(gone), process, ended)
 }
 
-/// What [`asked_on_a_socket`] gives, where `processes` run on the node.
+/// What [`asked_on_a_socket`] gives, where `processes` run on the node. The stream of the session asks, by the
+/// id of its call, as only that names the call of a session that Hive launched.
 fn asked_among(
     processes: Arc<dyn Processes>,
     process: Option<&str>,
@@ -204,12 +211,16 @@ fn asked_among(
 ) -> (Hubbed, NeedsYouId) {
     let (mut hubbed, _) = hubbed(true, None);
     hubbed.hub.watch_with(processes);
-    asks_by(&mut hubbed, process);
-    let raised = of_kind(&hubbed, "needs_you.raised");
-    let item = serde_json::from_value(raised[0]["data"]["id"].clone()).expect("the id of an item");
+    calls_by(&mut hubbed, process);
     let at = Timestamp::from_unix_millis(i64::try_from(T0).expect("a time")).expect("a time");
-    let launch = launch_of(&raised[0], at);
+    let launch = launch_of(&of_kind(&hubbed, "tool.called")[0], at);
     hubbed.hub.grow(vec![launch]).expect("the log grows");
+    asked_on_the_stream(&mut hubbed, 0, None);
+    let more = r#","tool_name":"Glob","tool_use_id":"toolu_02","tool_input":{}"#;
+    post_by(&mut hubbed, 25, 5, "PreToolUse", more, process);
+    let raised = of_kind(&hubbed, "needs_you.raised");
+    assert_eq!(raised.len(), 1, "the item of the call");
+    let item = serde_json::from_value(raised[0]["data"]["id"].clone()).expect("the id of an item");
     if ended {
         post_by(
             &mut hubbed,
