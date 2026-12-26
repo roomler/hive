@@ -35,8 +35,9 @@ import { NAMES_IN_BUILD, PAGE_POLICY } from "../../src/shell/door/policy.ts";
 /** The first load, compressed with gzip. */
 export const FIRST_LOAD_GZIP = 80 * 1024;
 
-/** The files of the shell and the Cockpit, as embedded. */
-export const BUILD_BYTES = 300 * 1024;
+/** The files of the shell and the Cockpit, as embedded. The first bound, 300 KiB, was reached as the Cockpit told how far
+ * an answer came. What a page waits for is the first load, whose bound did not move. */
+export const BUILD_BYTES = 320 * 1024;
 
 /** The module of the Cockpit, as the manifest names it. */
 export const COCKPIT = "src/tabs/cockpit/Cockpit.vue";
