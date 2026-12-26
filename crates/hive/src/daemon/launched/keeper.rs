@@ -11,9 +11,9 @@
 //!
 //! - appends each line that the harness writes on its standard output, whole and of any length,
 //!   to the session's stream ([`STREAM`] in the session's folder, for its user alone), and what
-//!   the harness writes on its standard error to [`ERRORS`], and keeps when each line of the stream
-//!   came in [`ARRIVED`], since the harness states no time on them and a daemon may read them hours
-//!   later;
+//!   the harness writes on its standard error to [`ERRORS`], both masked (What is stored), and keeps
+//!   when each line of the stream came in [`ARRIVED`], since the harness states no time on them and a
+//!   daemon may read them hours later;
 //! - answers each connection, which carries one [`Ask`], as [`ask`] sends it: [`Ask::Follow`]
 //!   gives the lines of the stream from the start of a line on, each read from the file, those
 //!   written before and each new one as it is written, and then the end of the session;
@@ -76,6 +76,17 @@
 //! ([`Tell::Held`]) and ends as it does otherwise. Where the end of the tree failed, a process of the
 //! tree may still run and write, so the keeper reads on until the output ends.
 //!
+//! # What is stored
+//!
+//! No value of the vault stands in a file of the session. The spec holds what the keeper searches by
+//! ([`Sought`]), and a keeper that cannot search by it starts no harness. Each line of the output is
+//! masked before it is written ([`Keeping::line`]), and every follower reads it from the file, so the
+//! places of the lines are those of what is stored. Of a line that is no JSON the length alone is
+//! stored, as of the last one where the harness ended inside it. The standard error comes through a
+//! pipe, and as much of it as the longest value takes is held back until more comes or the session ends
+//! ([`Flow`]). [`Ask::Seek`] gives a running keeper what it searches by from then on beside what it was
+//! given before, as where the person puts a value into the vault. What was written before stays as it is.
+//!
 //! What the keeper tells is a line of JSON ([`Tell`]); the line of the stream that
 //! [`Tell::Line`] announces follows it as the bytes that it counts and a line feed, so a line of
 //! megabytes is never escaped.
@@ -91,7 +102,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek as _, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, PipeWriter, Read, Seek as _, SeekFrom, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus};
@@ -108,6 +119,7 @@ use serde::{Deserialize, Serialize};
 use super::start::{Input, Start};
 use super::tree::{self, Bounds, Tree};
 use crate::daemon::home::{append_own, make_own_folder, write_own_file};
+use crate::sanitizer::keeping::{Flow, Keeping, NotWhole, Sought};
 
 /// The session's stream, in its folder: each line that the harness wrote, in its order.
 pub const STREAM: &str = "stream.jsonl";
@@ -122,8 +134,14 @@ pub const REACH: &str = "keeper.json";
 /// The record of the tree of a session that runs, in its folder ([`Record`]).
 pub const TREE: &str = "tree.json";
 
-/// What the harness wrote on its standard error, in the session's folder.
+/// What the harness wrote on its standard error, masked, in the session's folder.
 pub const ERRORS: &str = "harness.err";
+
+/// The most of the standard error that is read at once.
+const ERRORS_ROOM: usize = 64 * 1024;
+
+/// The room through which an ask is read ([`Through`]).
+const ASK_ROOM: usize = 8 * 1024;
 
 /// The longest line of an ask that the keeper reads: a line for the harness, which may be a long
 /// prompt.
@@ -213,11 +231,15 @@ pub struct KeepSpec {
     pub dir: PathBuf,
     /// The session's own folder, which holds its stream and [`REACH`].
     pub folder: PathBuf,
+    /// What the output of the session is searched by before it is stored.
+    pub sought: Sought,
 }
 
 impl KeepSpec {
-    /// Takes the variables that are set, and gives the places of their values, overwritten.
+    /// Takes the variables that are set, and gives the places of their values, overwritten. What the
+    /// output is searched by is overwritten as well.
     fn wiped(&mut self) -> Vec<Vec<u8>> {
+        self.sought.wipe();
         std::mem::take(&mut self.set)
             .into_iter()
             .map(|(_, value)| {
@@ -386,6 +408,46 @@ impl Write for Wiped {
 impl Drop for Wiped {
     fn drop(&mut self) {
         wipe(std::mem::take(&mut self.0));
+    }
+}
+
+/// A reader with a room that is overwritten as it is let go, where a [`BufReader`] leaves the last of what
+/// went through it: what a keeper searches by comes on a connection.
+struct Through<R> {
+    from: R,
+    room: Wiped,
+    /// The part of the room that was read and not taken yet.
+    left: std::ops::Range<usize>,
+}
+
+impl<R: Read> Through<R> {
+    fn new(from: R) -> Self {
+        Self {
+            from,
+            room: Wiped(vec![0; ASK_ROOM]),
+            left: 0..0,
+        }
+    }
+}
+
+impl<R: Read> Read for Through<R> {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        let read = self.fill_buf()?.read(to)?;
+        self.consume(read);
+        Ok(read)
+    }
+}
+
+impl<R: Read> BufRead for Through<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.left.is_empty() {
+            self.left = 0..self.from.read(&mut self.room.0)?;
+        }
+        Ok(&self.room.0[self.left.clone()])
+    }
+
+    fn consume(&mut self, taken: usize) {
+        self.left.start = (self.left.start + taken).min(self.left.end);
     }
 }
 
@@ -601,6 +663,11 @@ pub enum Ask {
     /// How many programs run in the tree that the harness does not hold ([`Tree::left_behind`]). A keeper
     /// of a build before this ask refuses it, as one that does not read.
     LeftBehind,
+    /// What the output of the session is searched by from now on.
+    Seek {
+        /// It. The keeper goes on by what it was given before as well ([`Keeping::and`]).
+        sought: Sought,
+    },
     /// The end of the session: the harness and every process below it.
     End,
 }
@@ -624,6 +691,11 @@ pub enum Tell {
     },
     /// The line of [`Ask::Send`] is written.
     Sent,
+    /// The output is searched by what [`Ask::Seek`] gave, from the next line on.
+    Seeks {
+        /// Whether something that the keeper was given before had to give way ([`Keeping::and`]).
+        gave_way: bool,
+    },
     /// The line of [`Ask::Send`] is not written: the harness takes it once ([`once`]), and was given
     /// one before.
     Before {
@@ -834,6 +906,8 @@ fn keep(
         serde_json::from_slice::<KeepSpec>(text.bytes())
             .map_err(|error| super::unread_error(&error))
     })?;
+    // Before anything starts: a session whose output cannot be masked is not begun.
+    let keeping = Keeping::of(&spec.sought).map_err(|why| io::Error::other(why.to_string()))?;
     make_own_folder(&spec.folder)?;
     let path = spec.folder.join(STREAM);
     let mut stream = append_own(&path)?;
@@ -854,11 +928,14 @@ fn keep(
     write_own_file(&spec.folder, REACH, &reached)?;
     tell_reach(&reached);
     wipe(reached);
-    let started = start(&spec);
+    let started = append_own(&spec.folder.join(ERRORS)).and_then(|errors| {
+        let (output, input) = io::pipe()?;
+        Ok((start(&spec, input)?, errors, output))
+    });
     // Now, and not only as the session ends.
     drop(spec.wiped());
-    let mut tree = match started {
-        Ok(tree) => tree,
+    let (mut tree, errors, said) = match started {
+        Ok(started) => started,
         Err(error) => {
             let _ = fs::remove_file(spec.folder.join(REACH));
             return Err(error);
@@ -899,9 +976,17 @@ fn keep(
             gone: false,
             held: false,
         }),
+        errors: Mutex::new(Errors {
+            file: errors,
+            flow: Some(keeping.flow()),
+            read: false,
+        }),
+        errors_read: Condvar::new(),
+        keeping: Mutex::new(keeping),
         changed: Condvar::new(),
     });
-    let served = recorded.and_then(|_| {
+    let recorded = recorded.and_then(|_| keep.read_errors(said));
+    let served = recorded.and_then(|()| {
         let keep = Arc::clone(&keep);
         std::thread::Builder::new()
             .spawn(move || serve(&listener, &keep))
@@ -1024,9 +1109,12 @@ fn tell_reach(reached: &[u8]) {
         .and_then(|()| output.flush());
 }
 
-/// Starts the harness of `spec` in the tree of this process, its standard error to [`ERRORS`].
-fn start(spec: &KeepSpec) -> io::Result<Tree> {
-    let errors = append_own(&spec.folder.join(ERRORS))?;
+/// Starts the harness of `spec` in the tree of this process, its standard error to `errors`.
+fn start(spec: &KeepSpec, errors: PipeWriter) -> io::Result<Tree> {
+    #[cfg(windows)]
+    let errors = File::from(std::os::windows::io::OwnedHandle::from(errors));
+    #[cfg(not(windows))]
+    let errors = File::from(std::os::fd::OwnedFd::from(errors));
     let holder = tree::hold_this_process()?;
     holder.start(Start {
         program: &spec.program,
@@ -1108,6 +1196,13 @@ struct Keep {
     places: Mutex<Places>,
     /// The stream and its end.
     state: Mutex<State>,
+    /// What the harness wrote on its standard error.
+    errors: Mutex<Errors>,
+    /// Signalled as the standard error was read to its end.
+    errors_read: Condvar,
+    /// What the output is searched by. It is locked only for as long as it is taken or given, never
+    /// for a search.
+    keeping: Mutex<Keeping>,
     /// Signalled as a line is appended, as the output, the tree and the session end, and as an
     /// answer ends.
     changed: Condvar,
@@ -1132,6 +1227,31 @@ struct State {
     gone: bool,
     /// Whether the output was still open as the keeper stopped reading it ([`Tell::Held`]).
     held: bool,
+}
+
+/// The standard error of the harness on its way to its file.
+struct Errors {
+    /// [`ERRORS`].
+    file: File,
+    /// What masks it and holds back the end of it, until nothing more is taken.
+    flow: Option<Flow>,
+    /// Whether it was read to its end.
+    read: bool,
+}
+
+impl Errors {
+    /// Writes what may be stored of the flow, now that `more` came. What cannot be written is let go: no
+    /// session ends for it.
+    fn take(&mut self, more: &[u8]) {
+        let stored = self.flow.as_mut().map(|flow| flow.take(more));
+        let _ = self.file.write_all(&stored.unwrap_or_default());
+    }
+
+    /// Writes what is left, and takes nothing after it.
+    fn end(&mut self) {
+        let left = self.flow.take().map(Flow::end);
+        let _ = self.file.write_all(&left.unwrap_or_default());
+    }
 }
 
 /// The lines on their way to the harness.
@@ -1205,15 +1325,72 @@ impl Keep {
         }
     }
 
-    /// Appends one line to the stream, and wakes each follower, which reads it from the file.
+    /// Takes what the harness writes on its standard error, on a thread of its own, until it ends.
+    fn read_errors(self: &Arc<Self>, mut output: impl Read + Send + 'static) -> io::Result<()> {
+        let keep = Arc::clone(self);
+        let read = std::thread::Builder::new().spawn(move || {
+            let mut room = vec![0; ERRORS_ROOM];
+            loop {
+                match output.read(&mut room) {
+                    Ok(0) => break,
+                    Ok(length) => lock(&keep.errors).take(&room[..length]),
+                    Err(error) if interrupted(&error) => {}
+                    Err(_) => break,
+                }
+            }
+            lock(&keep.errors).read = true;
+            keep.errors_read.notify_all();
+        });
+        read.map(drop)
+    }
+
+    /// Stores what is left of the standard error, once it was read to its end. A process outside of the
+    /// tree that holds it open is waited for as one that holds the output is, but not once more where it
+    /// held that one already: what the tree wrote was read by then.
+    fn end_errors(&self) {
+        let wait = if lock(&self.state).held {
+            0
+        } else {
+            self.output_wait
+        };
+        let (mut errors, _) = self
+            .errors_read
+            .wait_timeout_while(
+                lock(&self.errors),
+                std::time::Duration::from_millis(wait),
+                |errors| !errors.read,
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        errors.end();
+    }
+
+    /// Searches the output by `sought` as well from the next line on, and the standard error too. Gives whether
+    /// something of before had to give way.
+    fn seek(&self, sought: &Sought) -> Result<bool, NotWhole> {
+        let newer = Keeping::of(sought)?;
+        let mut keeping = lock(&self.keeping);
+        let (both, gave_way) = keeping.and(&newer);
+        *keeping = both;
+        if let Some(flow) = &mut lock(&self.errors).flow {
+            flow.seeks(keeping.clone());
+        }
+        Ok(gave_way)
+    }
+
+    /// Appends one line to the stream, masked, and wakes each follower, which reads it from the file.
     fn append(&self, line: &[u8]) -> io::Result<()> {
+        let keeping = lock(&self.keeping).clone();
         let mut state = lock(&self.state);
         if state.ended.is_some() {
             return Err(io::Error::other("the session ended"));
         }
+        // The state is held for the search too, so that one that takes long counts as a write under way
+        // ([`Keep::read_out`]) and no line behind it is lost.
+        let at = self.clock.now();
+        let line = &*keeping.line(line);
         // Before the line, so that a line that is read has its time. A time that cannot be kept
         // ends no session: what reads the line finds none.
-        let came = format!("{} {}\n", state.end, self.clock.now().unix_millis());
+        let came = format!("{} {}\n", state.end, at.unix_millis());
         let _ = state.arrivals.write_all(came.as_bytes());
         state.stream.write_all(line)?;
         state.stream.write_all(b"\n")?;
@@ -1266,6 +1443,7 @@ impl Keep {
     /// tree holds the other end of the input, as macOS and Linux let one. Gives how the end went.
     fn finish(&self, folder: &Path) -> Ending {
         let ending = self.end_tree();
+        self.end_errors();
         lock(&self.state).ended = Some(ending.clone());
         self.changed.notify_all();
         forget(folder, &ending);
@@ -1520,15 +1698,11 @@ fn interrupted(error: &io::Error) -> bool {
 /// line feed within them, ended or failed before it, or where `ready`, asked before each read,
 /// says that no read may wait. A read that was only interrupted is read again, as `ready` allows;
 /// one whose bound passed ends the line.
-fn line_of(
-    reader: &mut impl BufRead,
-    most: u64,
-    mut ready: impl FnMut() -> bool,
-) -> Option<Vec<u8>> {
+fn line_of(reader: &mut impl BufRead, most: u64, mut ready: impl FnMut() -> bool) -> Option<Wiped> {
     let most = usize::try_from(most).unwrap_or(usize::MAX);
-    let mut line = Vec::new();
+    let mut line = Wiped::default();
     loop {
-        if line.len() >= most || !ready() {
+        if line.bytes().len() >= most || !ready() {
             return None;
         }
         let read = match reader.fill_buf() {
@@ -1536,20 +1710,20 @@ fn line_of(
             Err(error) if interrupted(&error) => continue,
             Err(_) => return None,
         };
-        let seen = &read[..read.len().min(most - line.len())];
+        let seen = &read[..read.len().min(most - line.bytes().len())];
         if seen.is_empty() {
             return None;
         }
         if let Some(at) = seen.iter().position(|byte| *byte == b'\n') {
-            line.extend_from_slice(&seen[..at]);
+            line.write_all(&seen[..at]).ok()?;
             reader.consume(at + 1);
-            if line.last() == Some(&b'\r') {
-                line.pop();
+            if line.bytes().last() == Some(&b'\r') {
+                line.0.pop();
             }
             return Some(line);
         }
         let taken = seen.len();
-        line.extend_from_slice(seen);
+        line.write_all(seen).ok()?;
         reader.consume(taken);
     }
 }
@@ -1559,10 +1733,10 @@ fn line_of(
 /// up to the end of the ask is read within `before`. A follow's watch has ended by the answer's end.
 fn answer(live: &Live, before: &Before<'_>, counted: &mut Option<Busy>) {
     let (keep, stream) = (&*live.keep, &live.stream);
-    let mut reader = BufReader::new(&**stream);
+    let mut reader = Through::new(&**stream);
     let mut to = BufWriter::new(&**stream);
     let nonce = line_of(&mut reader, HELLO_MOST, || before.bound(stream))
-        .and_then(|line| String::from_utf8(line).ok())
+        .and_then(|line| String::from_utf8(line.bytes().to_vec()).ok())
         .and_then(|line| Nonce::read(&line));
     let Some(nonce) = nonce else {
         let why = "no nonce on the first line";
@@ -1573,7 +1747,7 @@ fn answer(live: &Live, before: &Before<'_>, counted: &mut Option<Busy>) {
         return;
     }
     let given = line_of(&mut reader, HELLO_MOST, || before.bound(stream));
-    if !given.is_some_and(|given| same(&given, keep.token.as_bytes())) {
+    if !given.is_some_and(|given| same(given.bytes(), keep.token.as_bytes())) {
         let why = "the token is not the keeper's";
         return refuse_hello(stream, &mut reader, &mut to, why, before);
     }
@@ -1581,7 +1755,7 @@ fn answer(live: &Live, before: &Before<'_>, counted: &mut Option<Busy>) {
     // Counted before the ask is read, so that the keeper does not end between the two.
     *counted = Some(Busy::new(&live.keep));
     let ask = match line_of(&mut reader, ASK_MOST, || before.bound(stream))
-        .map(|line| serde_json::from_slice::<Ask>(&line))
+        .map(|line| serde_json::from_slice::<Ask>(line.bytes()))
     {
         Some(Ok(ask)) => ask,
         Some(Err(error)) => {
@@ -1598,7 +1772,7 @@ fn answer(live: &Live, before: &Before<'_>, counted: &mut Option<Busy>) {
     }
     let _place = match &ask {
         Ask::End => None,
-        Ask::Follow { .. } | Ask::Send { .. } | Ask::LeftBehind => {
+        Ask::Follow { .. } | Ask::Send { .. } | Ask::Seek { .. } | Ask::LeftBehind => {
             let Some(place) = Asking::enter(keep) else {
                 let why = "the keeper answers as many follows and lines as it can";
                 return not_yet(&mut to, why);
@@ -1624,6 +1798,12 @@ fn answer(live: &Live, before: &Before<'_>, counted: &mut Option<Busy>) {
         Ask::LeftBehind => {
             let _ = write_tell(&mut to, &keep.left_behind(), &[]);
         }
+        Ask::Seek { sought } => match keep.seek(&sought) {
+            Ok(gave_way) => {
+                let _ = write_tell(&mut to, &Tell::Seeks { gave_way }, &[]);
+            }
+            Err(why) => refuse(&mut to, &why.to_string()),
+        },
         Ask::End => {
             let _ = write_tell(&mut to, &told_end(&keep.end_tree()), &[]);
         }
@@ -1935,9 +2115,27 @@ fn replay(to: &mut impl Write, file: &mut File, from: u64, until: u64) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sanitizer::tests::{HANDLE, VALUE, guarding};
+
+    /// A line before the ask, as its bytes.
+    fn line_of(
+        reader: &mut impl BufRead,
+        most: u64,
+        ready: impl FnMut() -> bool,
+    ) -> Option<Vec<u8>> {
+        super::line_of(reader, most, ready).map(|line| line.bytes().to_vec())
+    }
+
+    /// What a home without a vault hands a keeper.
+    fn sought() -> Sought {
+        let (sanitizer, told, _) = guarding();
+        told.guards(&[]);
+        sanitizer.sought().expect("no vault is one that is read")
+    }
 
     fn spec() -> KeepSpec {
         KeepSpec {
+            sought: sought(),
             program: PathBuf::from("/opt/harness/bin/harness"),
             args: vec!["-p".into()],
             remove: vec!["CLAUDE_CODE_EFFORT_LEVEL".into()],
@@ -2335,8 +2533,166 @@ mod tests {
                 gone: false,
                 held: false,
             }),
+            errors: Mutex::new(Errors {
+                file: append_own(&folder.join(ERRORS)).expect("the errors"),
+                flow: Some(keeping().flow()),
+                read: true,
+            }),
+            errors_read: Condvar::new(),
+            keeping: Mutex::new(keeping()),
             changed: Condvar::new(),
         }
+    }
+
+    /// What a keeper searches by that was handed the values of [`guarding`].
+    fn keeping() -> Keeping {
+        let sought = guarding().0.sought().expect("the vault is read");
+        Keeping::of(&sought).expect("it is whole")
+    }
+
+    /// A line of JSON that says `text`.
+    fn saying(text: &str) -> String {
+        serde_json::json!({ "n": text }).to_string()
+    }
+
+    /// Each line is stored masked, at the place at which it stands in the file and with the time at which
+    /// it came, and a follower is given what is stored. The word for it is the one that is looked for before
+    /// a yes ([`hive_claude::launch::stream::MASKED`]).
+    #[test]
+    fn a_line_of_a_session_is_stored_without_its_value() {
+        use crate::sanitizer::keeping::{MASKED, UNSEARCHED};
+        use hive_claude::launch::stream;
+        assert_eq!((MASKED, UNSEARCHED), (stream::MASKED, stream::UNSEARCHED));
+        let home = hive_testkit::runner::home::Home::new("keeper-masked").expect("a folder");
+        let (keep, reach) = kept(home.folder(), Some(Ok(Some(0))));
+        keep.take_lines(format!("{}\n{{\"n\":3}}\n", saying(VALUE)).as_bytes());
+        let stored = fs::read_to_string(home.folder().join(STREAM)).expect("the stream");
+        let masked = format!("{{\"n\":\"{HANDLE}\",\"hive_masked\":true}}");
+        assert_eq!(stored, format!("{{\"n\":1}}\n{masked}\n{{\"n\":3}}\n"));
+        let third = u64::try_from(8 + masked.len() + 1).expect("a small number");
+        for at in [8, third] {
+            let came = arrived(home.folder(), at).expect("the times read");
+            assert_eq!(came, Some(keep.clock.now()), "{at}");
+        }
+        let mut told = ask(&reach, &Ask::Follow { from: 8 }).expect("a follow");
+        let (tell, line) = read_tell(&mut told).expect("it reads").expect("a line");
+        assert!(matches!(tell, Tell::Line { at: 8, .. }), "{tell:?}");
+        assert_eq!(String::from_utf8_lossy(&line), masked);
+        let (tell, line) = read_tell(&mut told).expect("it reads").expect("a line");
+        assert!(
+            matches!(tell, Tell::Line { at, .. } if at == third),
+            "{tell:?}"
+        );
+        assert_eq!(line, b"{\"n\":3}");
+    }
+
+    /// A harness that ends inside a line leaves the beginning of it, and with it that of a value: nobody would
+    /// know it. Its length is stored, and one that ended with the last sign of its line leaves a line.
+    #[test]
+    fn a_last_line_without_its_end_is_not_stored() {
+        let home = hive_testkit::runner::home::Home::new("keeper-cut").expect("a folder");
+        let (keep, _) = kept(home.folder(), Some(Ok(Some(0))));
+        let line = saying(VALUE);
+        let cut = &line[..line.len() - 4];
+        keep.take_lines(cut.as_bytes());
+        keep.take_lines(line.as_bytes());
+        let stored = fs::read_to_string(home.folder().join(STREAM)).expect("the stream");
+        let mut lines = stored.lines().skip(1);
+        let length: serde_json::Value =
+            serde_json::from_str(lines.next().expect("a line")).expect("JSON");
+        assert_eq!(length["bytes"], cut.len());
+        assert!(!stored.contains("planted"), "{stored}");
+        assert_eq!(
+            lines.next().expect("a line"),
+            format!("{{\"n\":\"{HANDLE}\",\"hive_masked\":true}}")
+        );
+    }
+
+    /// The standard error is stored masked where two writes cut a value, and to its end though another
+    /// process holds the pipe open: that one is waited for no longer than its wait.
+    #[test]
+    fn the_standard_error_is_stored_without_its_value() {
+        let home = hive_testkit::runner::home::Home::new("keeper-errors").expect("a folder");
+        for held in [false, true] {
+            let keep = Arc::new(keep_in(home.folder(), Some(Ok(Some(0))), 200));
+            lock(&keep.errors).read = false;
+            let (output, mut input) = io::pipe().expect("a pipe");
+            keep.read_errors(output).expect("a thread");
+            let (before, behind) = VALUE.split_at(VALUE.len() / 2);
+            input
+                .write_all(format!("a {before}").as_bytes())
+                .expect("the first");
+            input
+                .write_all(format!("{behind} b\n").as_bytes())
+                .expect("the second");
+            let left = held.then_some(input);
+            keep.end_errors();
+            drop(left);
+            let path = home.folder().join(ERRORS);
+            let stored = fs::read_to_string(&path).expect("the errors");
+            assert_eq!(stored, format!("a {HANDLE} b\n"), "held: {held}");
+            fs::remove_file(path).expect("it goes");
+        }
+    }
+
+    /// A running keeper searches by what it is given, over its own connection. What did not arrive whole
+    /// is refused, and one that guards nothing takes no value from the keeper.
+    #[test]
+    fn a_keeper_that_runs_takes_what_it_searches_by() {
+        const SECOND: &str = "planted-second-value";
+        let home = hive_testkit::runner::home::Home::new("keeper-seeks").expect("a folder");
+        let (keep, reach) = kept(home.folder(), Some(Ok(Some(0))));
+        let seek = |sought: Sought| {
+            let mut told = ask(&reach, &Ask::Seek { sought }).expect("an ask");
+            read_tell(&mut told).expect("it reads").expect("a tell").0
+        };
+        let line = |line: &str| {
+            let before = fs::metadata(home.folder().join(STREAM)).expect("it is there");
+            keep.append(line.as_bytes()).expect("a line");
+            let stored = fs::read_to_string(home.folder().join(STREAM)).expect("the stream");
+            let from = usize::try_from(before.len()).expect("a small number");
+            stored[from..].trim_end().to_owned()
+        };
+        let masked = |text: &str| format!("{{\"n\":\"{text}\",\"hive_masked\":true}}");
+        let line = |of: &str| line(&saying(of));
+        assert_eq!(line(SECOND), saying(SECOND));
+        let (sanitizer, told, _) = guarding();
+        told.guards(&[(HANDLE, VALUE), ("vault:shop/api", SECOND)]);
+        let both = sanitizer.sought().expect("the vault is read");
+        let took = Tell::Seeks { gave_way: false };
+        assert_eq!(seek(both.clone()), took);
+        assert_eq!(line(SECOND), masked("vault:shop/api"));
+        let mut broken = both;
+        broken.wipe();
+        assert!(matches!(seek(broken), Tell::Refused { .. }));
+        assert_eq!(seek(sought()), took);
+        assert_eq!(
+            line(&format!("{SECOND} {VALUE}")),
+            masked(&format!("vault:shop/api {HANDLE}"))
+        );
+        // The standard error is searched by the same.
+        lock(&keep.errors).take(SECOND.as_bytes());
+        keep.end_errors();
+        let errors = fs::read_to_string(home.folder().join(ERRORS)).expect("the errors");
+        assert_eq!(errors, "vault:shop/api");
+    }
+
+    /// A keeper that cannot mask starts nothing: it makes no folder and tells no reach.
+    #[test]
+    fn a_session_whose_output_cannot_be_masked_is_not_begun() {
+        let home = hive_testkit::runner::home::Home::new("keeper-unmasked").expect("a folder");
+        let mut spec = spec();
+        spec.folder = home.folder().join("one");
+        spec.sought.wipe();
+        let handed = serde_json::to_vec(&spec).expect("a spec");
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        let clock = Arc::new(hive_core::clock::SimulatedClock::new(at));
+        let error = keep(&*handed, clock, bounds(), HELLO_WAIT).expect_err("it is refused");
+        assert!(
+            error.to_string().contains("did not arrive whole"),
+            "{error}"
+        );
+        assert!(!spec.folder.exists());
     }
 
     /// A time that cannot be kept ends no session: the line is kept, whole, and has no time.

@@ -27,7 +27,7 @@ use hive::daemon::launched::keeper::{
 };
 use hive::daemon::launched::part::{
     ACT_MOST, Answers, Given, Intake, KEPT, Keeper, LAUNCHING, LIMITS, Launched, Launching, Lets,
-    NotHeld, Outcome, PENDING, Pending, SESSIONS, SPENT, Versions,
+    NotHeld, Outcome, PENDING, Pending, SESSIONS, SPENT, Versions, seek_in,
 };
 use hive::daemon::launched::spawn::{AGAIN_MOST, KeeperSpawn};
 use hive::daemon::live::{Growth, Watch};
@@ -35,6 +35,8 @@ use hive::daemon::parts::{Known, Log, Part, With};
 use hive::daemon::served::{Decided, Deciding, Flight, Handing, OverStore, PartJob, Write};
 use hive::daemon::sources::SystemClock;
 use hive::enforce::launch::Left;
+use hive::sanitizer::allowed::AllowKey;
+use hive::sanitizer::{Closed, Guarded, HomeSanitizer, Mark, VaultOf};
 use hive_adapter::{
     Adapter as _, AdapterLevel, Capability, Cx, HarnessVersion, Input, Known as KnownSessions,
     Launch, Observed, OpenCall, Standing as Stands, Tree,
@@ -57,6 +59,7 @@ use hive_core::event::permission::{PermissionVerdict, Requested};
 use hive_core::event::{
     Data, Event, EventFields, EventId, EventKey, KindName, ReadEvent, Source, budget, run, turn,
 };
+use hive_core::handle::Handle;
 use hive_core::id::{
     AccountFingerprint, AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId,
     SessionId, TurnId, WorkspaceId,
@@ -77,6 +80,7 @@ use hive_testkit::fake::orphan::Orphans;
 use hive_testkit::fake::script::{Awaited, SCRIPT, Script, Step, Timed, Usage};
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::Deadline;
+use hive_vault::matcher::{MatchKey, Matcher};
 
 use super::keeper::{HELPER, ONE_THREAD, ROLE};
 use super::tree::{WAIT, gone_within, the_orphan};
@@ -614,6 +618,7 @@ fn every_seam(home: &Path) -> LaunchSeams {
         program: Some(hive_testkit::fake::args::program().unwrap_or_else(|why| panic!("{why:?}"))),
         managed: Vec::new(),
         bodies: Some(Arc::new(Texts::default())),
+        sanitizer: Some(HomeSanitizer::of(home, Arc::new(SystemClock))),
     }
 }
 
@@ -7611,6 +7616,227 @@ fn closed_unasked(source: Source, unread: usize) {
             pass();
             says("call-3") == 2
         },
+    );
+}
+
+/// The values that a vault of a test guards, the second once the person put it there, each with the name
+/// of its handle.
+const PLANTED: [(&str, &str); 2] = [
+    ("vault:shop/first", "planted-first-value"),
+    ("vault:shop/second", "planted-second-value"),
+];
+
+/// A vault of a test that guards the first of [`PLANTED`], and both once it is set.
+struct Growing {
+    home: PathBuf,
+    grown: Arc<AtomicBool>,
+}
+
+impl Guarded for Growing {
+    /// The files of a home without a vault are another mark than none.
+    fn mark(&self) -> Mark {
+        if self.grown.load(Ordering::SeqCst) {
+            VaultOf(self.home.clone()).mark()
+        } else {
+            Mark::default()
+        }
+    }
+
+    fn matcher(&self) -> Result<Matcher, Closed> {
+        let guarded = 1 + usize::from(self.grown.load(Ordering::SeqCst));
+        let key = MatchKey::from_bytes([7; 32]);
+        let mut known = hive_vault::matcher::Known::under(key.id());
+        for (handle, value) in &PLANTED[..guarded] {
+            let handle = Handle::try_from((*handle).to_owned()).expect("a handle");
+            let prints = hive_vault::matcher::Known::prints_of(&key, &handle, value.as_bytes());
+            known.put(&handle, prints.expect("a long value"));
+        }
+        Ok(Matcher::of(key, known))
+    }
+
+    fn keeps_a_short_one(&self) -> Result<bool, Closed> {
+        Ok(false)
+    }
+
+    fn allow_key(&self) -> std::io::Result<Option<AllowKey>> {
+        Ok(None)
+    }
+}
+
+/// A vault of a test that cannot be read.
+struct Locked;
+
+impl Guarded for Locked {
+    /// The files of a home without a vault are another mark than none.
+    fn mark(&self) -> Mark {
+        VaultOf("no-home".into()).mark()
+    }
+
+    fn matcher(&self) -> Result<Matcher, Closed> {
+        Err(Closed("locked".into()))
+    }
+
+    fn keeps_a_short_one(&self) -> Result<bool, Closed> {
+        Ok(false)
+    }
+
+    fn allow_key(&self) -> std::io::Result<Option<AllowKey>> {
+        Ok(None)
+    }
+}
+
+/// The keeper of a session that the part takes up again is handed what the vault holds then. Where the
+/// vault cannot be read the session is taken up all the same, and the log says by what it is searched.
+#[test]
+fn a_session_that_the_part_takes_up_again_is_searched_by_what_the_vault_holds_then() {
+    let home = Home::new("launched-part-seeks").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let daemon = Daemon::new(home.folder()).with_kit(
+        &kit,
+        vec![
+            Step::Start { resumed_from: None },
+            Step::Await(Awaited::FollowUp),
+            Step::Permission {
+                id: "call-1".into(),
+                tool: "Bash".into(),
+                input: "ls".into(),
+            },
+            Step::Await(Awaited::Answer),
+            Step::End { exit: 0 },
+        ],
+    );
+    let taken = Arc::new(Taken::default());
+    let first = part(every_seam(home.folder()), &kit, &taken);
+    let (daemon, first, session, folder, _) = asking_of(&home, daemon, first, taken);
+    let says = format!(
+        "what the session in {} writes is searched for secrets by what its keeper was given before",
+        folder.display()
+    );
+    assert!(!daemon.diagnosed().contains(&says));
+    drop(first);
+    let mut seams = every_seam(home.folder());
+    seams.sanitizer = Some(HomeSanitizer::over(Box::new(Locked), Arc::new(SystemClock)));
+    let mut again = part(seams, &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut again);
+    daemon.within("the log says by what the session is searched", || {
+        daemon.diagnosed().contains(&says)
+    });
+    assert_eq!(again.held(), [session]);
+    drop(again);
+    // A daemon that is given no sanitizer says what it does not look for in a session that it holds from before.
+    let without = "not for what sanitizer.toml adds";
+    assert!(!daemon.diagnosed().contains(without));
+    let mut seams = every_seam(home.folder());
+    seams.sanitizer = None;
+    let mut again = part(seams, &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut again);
+    daemon.within("the log says what is not looked for", || {
+        daemon.diagnosed().contains(without)
+    });
+    assert_eq!(again.held(), [session]);
+}
+
+/// What a launched session writes is stored with the handle in the place of a value. A yes to a call that
+/// holds one is refused with its reason and the call waits on, since the session would run another call than
+/// it asked for. A value that the person puts into the vault while the session runs is masked as well once
+/// it was handed over, and a session whose keeper did not take it is named.
+#[test]
+fn a_session_that_the_part_holds_stores_no_value_of_the_vault() {
+    let home = Home::new("launched-part-masked").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let grown = Arc::new(AtomicBool::new(false));
+    let vault = Growing {
+        home: home.folder().to_owned(),
+        grown: Arc::clone(&grown),
+    };
+    let holding = |call: &str, value: &str| Step::Permission {
+        id: call.into(),
+        tool: "Bash".into(),
+        input: format!("deploy --with {value}"),
+    };
+    let daemon = Daemon::new(home.folder()).with_kit(
+        &kit,
+        vec![
+            Step::Start { resumed_from: None },
+            Step::Await(Awaited::FollowUp),
+            holding("call-1", PLANTED[0].1),
+            Step::Await(Awaited::Answer),
+            holding("call-2", PLANTED[1].1),
+            Step::Await(Awaited::Answer),
+            Step::End { exit: 0 },
+        ],
+    );
+    let taken = Arc::new(Taken::default());
+    let mut seams = every_seam(home.folder());
+    let sanitizer = HomeSanitizer::over(Box::new(vault), Arc::new(SystemClock));
+    seams.sanitizer = Some(sanitizer.clone());
+    let launched = part(seams, &kit, &taken);
+    let (daemon, launched, session, folder, taken) = asking_of(&home, daemon, launched, taken);
+    let answers = launched.answers();
+    let given = |call: &str, judged| {
+        became(judged_of(
+            a_record(&daemon),
+            &answers,
+            session,
+            call,
+            judged,
+        ))
+    };
+    let line_of = |call: &str| {
+        let mut lines = stream_lines(&folder).into_iter();
+        lines
+            .find(|line| line.contains("can_use_tool") && line.contains(call))
+            .expect("the line of the request")
+    };
+    let first = line_of("call-1");
+    assert!(
+        first.contains(PLANTED[0].0) && first.ends_with(r#""hive_masked":true}"#),
+        "{first}"
+    );
+    let shown = serde_json::from_str::<serde_json::Value>(&first).expect("a line of JSON")["request"]
+        ["input"]
+        .to_string();
+    for shown in [shown, SHOWN.to_owned()] {
+        assert_eq!(
+            given("call-1", Judged::Yes { shown }),
+            Outcome::HoldsASecret,
+            "a yes to a call with a handle in the place of its value: look at answer in crates/hive/src/daemon/launched/part.rs"
+        );
+    }
+    assert_eq!(verdicts(&kit), [""; 0], "a yes to another call is sent");
+    daemon.within("the daemon's log says why", || {
+        daemon.diagnosed().contains("the call holds a secret")
+    });
+
+    grown.store(true, Ordering::SeqCst);
+    let handed = seek_in(home.folder(), &sanitizer).expect("the sessions list");
+    assert_eq!(handed, [], "a keeper did not take the new value");
+    assert_eq!(given("call-1", Judged::No), Outcome::Reached);
+    daemon.within("the session goes on after the no", || {
+        asked_for(&taken, session, &folder, "call-2")
+    });
+    assert!(line_of("call-2").contains(PLANTED[1].0));
+    assert_eq!(given("call-2", Judged::No), Outcome::Reached);
+    daemon.within("the session ends", || !folder.join(REACH).exists());
+    let stored = stream_lines(&folder).join("\n");
+    for (_, value) in PLANTED {
+        assert!(
+            !stored.contains(value),
+            "the stream holds a value: {stored}"
+        );
+        assert!(!daemon.diagnosed().contains(value));
+    }
+    let handed = seek_in(home.folder(), &sanitizer).expect("the sessions list");
+    assert_eq!(handed, [], "a session that ended writes nothing more");
+    // One whose keeper went without a word may write on.
+    std::fs::write(folder.join(TREE), "{}").expect("a record that was left");
+    let handed = seek_in(home.folder(), &sanitizer).expect("the sessions list");
+    assert_eq!(handed.len(), 1, "{handed:?}");
+    assert_eq!(
+        (&handed[0].folder, handed[0].session),
+        (&folder, Some(session))
     );
 }
 
