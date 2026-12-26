@@ -578,9 +578,11 @@ fn a_line_with_a_key_with_ctrl_that_edits_nothing_is_no_value() {
         b"a va\x1alue\r",
         b"\x1a\r",
         b"\x16\r\r",
-        // Ctrl with the blank.
+        // Ctrl with the blank, which a console of Windows gives as another key on each layout of the
+        // keyboard: the test runs with the one in use, and `prompt/windows.rs` holds the others.
         b"a value\x00\r",
     ] {
+        println!("the keys {:?}", String::from_utf8_lossy(keys));
         prompted(TERMS[0], "a value", keys, NO_TEXT);
     }
 }
