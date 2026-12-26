@@ -49,7 +49,8 @@
 //!
 //! The hook of the launch states the version of the harness to the daemon, in the header
 //! [`HARNESS_VERSION`], since the input of a hook of Claude Code names none, and in the frame of the
-//! spool where the input is kept there. Beside it the header [`WAITS`] says how long the hook waits. It reads
+//! spool where the input is kept there. Beside it the header [`WAITS`] says how long the hook can come to wait for the
+//! answer to this input. It reads
 //! the version of the variable of the launch
 //! `HIVE_HARNESS_VERSION` ([`stated`]). A hook of setup states none, also in a session that inherited
 //! the variable. The header is a word of the hook and proves nothing: whether the daemon goes by it is
@@ -236,9 +237,9 @@ pub const CONNECT_MOST: Duration = Duration::from_millis(20);
 /// session that Hive launched).
 pub const HARNESS_VERSION: &str = "Hive-Harness-Version";
 
-/// The header in which the hook of a launch says how many milliseconds it waits for the answer at the most. The
-/// daemon knows the wait of each point. It does not know how much of the budget the start of the program took, and
-/// would write down as given an answer that comes after the shim gave up.
+/// The header in which the hook of a launch says how many milliseconds it waits for the answer to its input at the
+/// most ([`comes_to_wait`]). The daemon knows the wait of each point. It does not know how much of the budget the
+/// start of the program took, and would write down as given an answer that comes after the shim gave up.
 pub const WAITS: &str = "Hive-Hook-Waits";
 
 /// The ending of the file of the counts of the inputs that the shim dropped, beside the folder of
@@ -857,7 +858,9 @@ fn handed(
     }
     let (wait, closed_wait) = around.waits_for(harness, body, &SystemClock);
     let searched_wait = around.searched_for(harness, &SystemClock);
-    let most = stated.map_or(wait, |_| wait.max(closed_wait).max(searched_wait));
+    let most = stated.map_or(wait, |version| {
+        comes_to_wait(version, body, (wait, searched_wait, closed_wait))
+    });
     if let Some(version) = stated {
         headers.push((HARNESS_VERSION, version.as_str().to_owned()));
         headers.push((WAITS, most.as_millis().to_string()));
@@ -960,6 +963,28 @@ fn handed(
         return Delivered::Dropped(Dropped::Refused);
     }
     keeps(note)
+}
+
+/// The most that the shim of a launch can come to wait for the answer to `body`, an input of a harness of the version
+/// `version`: `wait`, or a longer one of `searched` and `closed` where the sanitizer could search what passes at its
+/// point or a rule could close it ([`waits_on`]). Whether one does stands in the table of the home, which is read only
+/// where no answer came. The daemon goes by this number, so one that belongs to another point would have it write down
+/// as given an answer that nobody waits for.
+fn comes_to_wait(
+    version: &HarnessVersion,
+    body: &[u8],
+    (wait, searched, closed): (Duration, Duration, Duration),
+) -> Duration {
+    let adapter = ClaudeCode::observing();
+    let Some((point, Some(_))) = adapter.hooked(body, Some(version)) else {
+        return wait;
+    };
+    let can = adapter.declaration().points.get(&point);
+    let closes = can.is_some_and(|can| can.and(point.most()).refuse);
+    let searches = matches!(point, Point::PromptSubmitted | Point::ToolResultBack);
+    let longer = [(searches, searched), (closes, closed)];
+    let longer = longer.into_iter().filter(|(comes, _)| *comes);
+    longer.map(|(_, wait)| wait).fold(wait, Duration::max)
 }
 
 /// How long in all the shim waits for an answer that did not come within `wait`: `searched` where a rule searches
