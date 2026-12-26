@@ -11,12 +11,12 @@
 
 import type {
   AccountView,
+  AnswerInForce,
   AgentView,
   CostKey,
   CostSum,
   CostTable,
   InboxItemView,
-  ItemState,
   LimitView,
   NeedsYouKind,
   RunTree,
@@ -55,6 +55,7 @@ import {
   type TodayCache,
   type WindowRow,
 } from "./rows.ts";
+import { calls, isUnderWay, takesAnswer, wentOf, wentSaid } from "./went.ts";
 
 /** What every panel needs beside the load: the time shown, in milliseconds since 1970, the zone
  * of the installation, and the chosen projects' words. */
@@ -197,7 +198,7 @@ export function headOf(loaded: Loaded, seen: Seen): HeadRow {
 }
 
 /** Needs you. Where the inbox was read: its items, in its order, by what waiting costs, and after
- * them each session that waits and that no open item names, so no wait is lost and none stands twice.
+ * them each session that waits and that no item names on which it waits, so no wait is lost and none stands twice.
  * Else the sessions that wait, in the order of the API, newest first: numbered by their places where
  * the inbox is not served, and with no number where it was not read, since the numbers are then
  * those of items that the page does not hold. */
@@ -208,8 +209,8 @@ export function needsOf(loaded: Loaded, seen: Seen): NeedRow[] {
   }
   const { items, next } = loaded.inbox.page;
   // An item that a rule took stands until the person may no longer overturn it, and its session may
-  // wait again meanwhile, so only an open item names a session.
-  const named = new Set(items.filter((item) => item.state === "open").map((item) => item.session));
+  // wait again meanwhile, so it names none. An answered one names it while the session may wait on it still.
+  const named = new Set(items.filter((item) => item.state === "open" || isUnderWay(item)).map((item) => item.session));
   const others = loaded.needs.items.filter((session) => !named.has(session.session.id));
   return [
     ...items.map((item) => itemOf(loaded, item, seen)),
@@ -225,6 +226,7 @@ function waitingOf(loaded: Loaded, session: SessionView, number: number | null, 
     id: session.session.id,
     item: null,
     state: null,
+    went: null,
     waits: true,
     session: session.session.id,
     worker: null,
@@ -260,15 +262,25 @@ const KINDS: Record<NeedsYouKind["kind"], string> = {
   handle: "handle",
 };
 
-/** What became of an item that waits for the person no more, or `null` where it waits or may wait. */
-function overOf(state: ItemState): string | null {
-  return state === "answered" || state === "expired" || state === "withdrawn" ? state : null;
+/** What became of an item that waits for the person no more, or `null` where it waits, may wait, or was answered and
+ * its session may wait on it still. */
+function overOf(item: InboxItemView): string | null {
+  const { state } = item;
+  return (state === "answered" && !isUnderWay(item)) || state === "expired" || state === "withdrawn" ? state : null;
 }
 
-/** Where an item stands that waits: what holds it, what will become of it, and what waiting costs. */
+/** That an answer was given: with which option, and by which rule where it was one. */
+function answeredBy(answer: AnswerInForce): string {
+  return `answered${answer.choice == null ? "" : ` with option ${answer.choice + 1}`}${answer.by.kind === "rule" ? ` by the rule ${answer.by.rule}` : ""}`;
+}
+
+/** Where an item stands that waits, or whose session may wait on it still: how it was answered and how far that came,
+ * what holds it, what will become of it, and what waiting costs. */
 function standsOf(item: InboxItemView, seen: Seen): string[] {
   const notes: string[] = [];
-  if (item.state !== "open" && item.state !== "taken") notes.push("in a state that this page does not know");
+  const word = wentOf(item);
+  if (item.state === "answered" && item.answer != null && word !== null) notes.push(answeredBy(item.answer), wentSaid(word));
+  else if (item.state !== "open" && item.state !== "taken") notes.push("in a state that this page does not know");
   const aside = item.aside_until == null ? null : Date.parse(item.aside_until);
   if (aside !== null && aside > seen.now) notes.push(`put aside until ${when(aside, seen)}`);
   if (item.state === "taken" && item.answer?.by.kind === "rule") notes.push(`answered by the rule ${item.answer.by.rule}, and open to be overturned`);
@@ -276,7 +288,8 @@ function standsOf(item: InboxItemView, seen: Seen): string[] {
     const left = countdown(seen.now, Date.parse(item.rule_takes.at));
     notes.push(`the rule ${item.rule_takes.rule} takes the recommendation ${left === null ? "now" : `in ${left}`}`);
   }
-  if (item.deadline != null) {
+  // What was answered expires no more.
+  if (item.deadline != null && item.state !== "answered") {
     const left = countdown(seen.now, Date.parse(item.deadline));
     notes.push(left === null ? "past its deadline" : `expires in ${left}`);
   }
@@ -293,14 +306,16 @@ function itemOf(loaded: Loaded, item: InboxItemView, seen: Seen): NeedRow {
   const agent = item.agent ?? null;
   const name = run === null || agent === null ? undefined : agentOf(loaded, run, agent)?.agent.name;
   const cold = item.cold_at == null ? null : (countdown(seen.now, Date.parse(item.cold_at)) ?? "cold");
-  const over = overOf(item.state);
+  const over = overOf(item);
+  const went = wentOf(item);
   const notes = over === null ? standsOf(item, seen) : [over];
   const session = item.session == null ? undefined : sessionOf(loaded, item.session);
   return {
     id: item.item,
     item: item.item,
     state: item.state,
-    waits: over === null,
+    went,
+    waits: over === null && (item.state !== "answered" || calls(item, seen.now)),
     session: session?.state === "ended" ? null : (item.session ?? null),
     worker: workerOf(loaded, item, session),
     number: item.number,
@@ -313,8 +328,9 @@ function itemOf(loaded: Loaded, item: InboxItemView, seen: Seen): NeedRow {
     coldStart: null,
     notes,
     said: saidOf(item),
-    // Both speak of the answer to come, and an item that waits no more takes none.
-    unseen: over === null ? unseenOf(item) : [],
+    // Both speak of the answer to come, and an item that waits no more takes none. Nor does one whose answer came as
+    // far as a word that the page does not know.
+    unseen: over === null && (item.state !== "answered" || takesAnswer(item.state, went)) ? unseenOf(item) : [],
     elsewhere: over === null && item.way.kind === "attach",
   };
 }

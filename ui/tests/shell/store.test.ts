@@ -425,6 +425,17 @@ test("a page hidden for less than HIDDEN_CLOSE_MS opens no new stream for anothe
   background.live.stop();
 });
 
+test("the store says whether the page is hidden, from the moment it is", () => {
+  const live = new LiveHub(new HandClock(), () => new Promise(() => {}));
+  const says = [live.isHidden.value];
+  live.hidden();
+  says.push(live.isHidden.value);
+  live.shown();
+  says.push(live.isHidden.value);
+  assert.deepEqual(says, [false, true, false]);
+  live.stop();
+});
+
 test("frames split across chunks are taken whole", async () => {
   const clock = new HandClock();
   const encoder = new TextEncoder();

@@ -11,7 +11,7 @@ import { computed, ref } from "vue";
 
 import { Api, type Send } from "../../src/api/client.ts";
 import { EMPTY_FROM } from "../../src/api/empty.ts";
-import type { Cursor, Installation, ProjectId, ProjectView, ProjectViewPage } from "../../src/api/generated.ts";
+import type { Cursor, InboxItemView, InboxItemViewPage, Installation, ProjectId, ProjectView, ProjectViewPage } from "../../src/api/generated.ts";
 import type { Frame } from "../../src/api/stream.ts";
 import type { Mark } from "../../src/shell/live/marks.ts";
 import { RELOAD_GAP_MS } from "../../src/shell/live/pacer.ts";
@@ -441,6 +441,227 @@ test("an inbox that was not read leaves the page standing, and is asked again af
   assert.equal(pageNow(followed, shell)?.inboxUnread, false);
   followed.stop();
   shell.live.stop();
+});
+
+/** An item that the person answered `before` the checkpoint of `export-214`, whose answer came as far as `word`, or
+ * one that nobody answered. */
+function given(word: string | null, before = 0, number = 1): InboxItemView {
+  const at = new Date(Date.parse("2030-01-04T22:14:00.000Z") - before).toISOString();
+  return {
+    item: `01b8eef3-1bc0-70d5-85e9-00000000000${number}`,
+    number,
+    kind: { kind: "permission", request: "r" },
+    question: `sha256:${"a".repeat(64)}`,
+    options: [],
+    raised_at: at,
+    state: word === null ? "open" : "answered",
+    answer: word === null ? null : ({ event: "e", at, by: { kind: "person", person: "p" }, choice: 0, went: { kind: word } } as InboxItemView["answer"]),
+    blocked: 0,
+    unpriced: false,
+    way: { kind: "session" },
+  };
+}
+
+const NO_ANSWER = (): Promise<Response> => Promise.reject(new TypeError("the connection broke"));
+
+/** The Cockpit after its first load at the time 0 of the clock, over an inbox that holds what `inbox` says. */
+async function overInbox(items: InboxItemView[]) {
+  const rigged = rig(fixtures("export-214", 4332));
+  const { shell, clock, asked, send } = rigged;
+  const working = send.now;
+  const daemon: { items: InboxItemView[]; inbox: "answers" | "breaks"; rest: "answers" | "breaks"; waits: Promise<void> | null } = { items, inbox: "answers", rest: "answers", waits: null };
+  send.now = async (target, init) => {
+    const isInbox = target.startsWith("/v1/inbox");
+    if (daemon[isInbox ? "inbox" : "rest"] === "breaks") {
+      asked.push(target);
+      return NO_ANSWER();
+    }
+    const answer = await working(target, init);
+    if (!isInbox) return answer;
+    const page = (await answer.json()) as InboxItemViewPage;
+    await daemon.waits;
+    return new Response(JSON.stringify({ ...page, items: daemon.items }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  const marks = new Set<(stale: Mark) => void>();
+  const subscribe = shell.live.subscribe.bind(shell.live);
+  shell.live.subscribe = (told) => {
+    marks.add(told);
+    return subscribe(told);
+  };
+  const followed = follow(shell);
+  clock.move(0);
+  await settle();
+  asked.length = 0;
+  /** Moves the clock second by second until `until` seconds, and gives each target with the second it was asked at. */
+  let second = 0;
+  const reads = async (until: number): Promise<[number, string][]> => {
+    const seen: [number, string][] = [];
+    while (second < until) {
+      clock.move(1_000);
+      second += 1;
+      await settle();
+      seen.push(...asked.splice(0).map((target): [number, string] => [second, target]));
+    }
+    return seen;
+  };
+  const mark = (stale: Mark): void => marks.forEach((told) => told(stale));
+  const notes = (): (string | undefined)[] => (pageNow(followed, shell)?.needs ?? []).filter((row) => row.item !== null).map((row) => row.notes[1]);
+  const stop = async (): Promise<void> => {
+    followed.stop();
+    shell.live.stop();
+    asked.length = 0;
+    clock.move(10 * MINUTE);
+    await settle();
+    assert.deepEqual([asked, clock.waiting], [[], 0], "a tab that stopped reads nothing, and no timer is left");
+  };
+  return { ...rigged, followed, daemon, reads, mark, notes, stop };
+}
+
+const LISTS: Mark = { all: false, lists: true, runs: new Set() };
+/** The seconds of the reads of the inbox, where nothing else was asked. */
+const alone = (reads: [number, string][]): number[] => {
+  assert.deepEqual([...new Set(reads.map(([, target]) => target))].filter((target) => target !== "/v1/inbox"), [], "it asks the inbox alone");
+  return reads.map(([second]) => second);
+};
+/** Every two seconds for the first half minute, and every ten after it. */
+const RHYTHM = [...Array.from({ length: 15 }, (_, place) => 2 * place + 2), 40, 50, 60, 70, 80];
+
+test("the inbox alone is read again while an answer is on its way, by one timer, in the rhythm of the contract", async () => {
+  // One item, and several, of which the one that is due first counts.
+  for (const items of [[given("on_its_way")], [given("unknown", 90_000), given("on_its_way", 0, 2), given(null, 0, 3), given("not_reached", 90_000, 4)]]) {
+    const { reads, stop, followed } = await overInbox(items);
+    const page = followed.loaded.value;
+    assert.deepEqual(alone(await reads(85)), RHYTHM);
+    assert.equal(followed.loaded.value, page, "where the inbox is as it was, nothing is drawn anew");
+    await stop();
+  }
+  // Each word that may change, that of a later build among them, and no other.
+  for (const word of ["on_its_way", "not_reached", "needs_words", "another_call", "rule_over", "unknown", "handed_on"]) {
+    const { reads, stop } = await overInbox([given(word, 60_000)]);
+    assert.deepEqual(alone(await reads(25)), [10, 20], word);
+    await stop();
+  }
+  for (const word of ["reached", "earlier", "gone", null]) {
+    const { reads, stop } = await overInbox([given(word)]);
+    assert.deepEqual(await reads(185), [], String(word));
+    await stop();
+  }
+});
+
+test("a word that changes with no event is shown, the time of the page stands, and the read with which the item left is the last", async () => {
+  const { daemon, reads, notes, stop, followed, streams } = await overInbox([given("on_its_way")]);
+  const { at, cursor } = followed.loaded.value!;
+  assert.deepEqual(notes(), ["on its way to the session"]);
+  daemon.items = [given("not_reached")];
+  assert.deepEqual(alone(await reads(3)), [2]);
+  assert.deepEqual(notes(), ["not in the session yet, and given again by itself"]);
+  assert.deepEqual([followed.loaded.value!.at, followed.loaded.value!.cursor, streams.length], [at, cursor, 1]);
+  daemon.items = [];
+  assert.deepEqual(alone(await reads(200)), [4]);
+  assert.deepEqual(notes(), []);
+  await stop();
+});
+
+test("a read that gets no answer leaves the rows, and the lists say why after the pause", async () => {
+  // The daemon is away: the rows stand until it is back, and the page says why.
+  const { daemon, reads, notes, stop, followed } = await overInbox([given("on_its_way"), given(null, 0, 2)]);
+  daemon.inbox = daemon.rest = "breaks";
+  assert.deepEqual(alone(await reads(3)), [2]);
+  assert.equal(notes().length, 2);
+  assert.equal(followed.problem.value, null);
+  const away = await reads(20);
+  assert.deepEqual(away, [4, 6, 8, 10, 12, 14, 16, 18, 20].map((second) => [second, "/v1/installation"]), "the lists alone are asked, at the pace of a load that fails");
+  assert.equal(notes().length, 2);
+  const problem = (): string | null => (followed.problem as { value: string | null }).value;
+  assert.match(problem() ?? "", /did not answer/);
+  daemon.inbox = daemon.rest = "answers";
+  assert.equal((await reads(23)).filter(([, target]) => target === "/v1/inbox").length, 1);
+  assert.equal(problem(), null);
+  assert.deepEqual(alone(await reads(27)), [24, 26], "and the inbox is read by itself again");
+  await stop();
+
+  // The inbox alone does not answer, which is said as before.
+  const other = await overInbox([given("on_its_way")]);
+  other.daemon.inbox = "breaks";
+  await other.reads(3);
+  assert.equal(pageNow(other.followed, other.shell)?.inboxUnread, false);
+  await other.reads(5);
+  assert.equal(pageNow(other.followed, other.shell)?.inboxUnread, true);
+  await other.stop();
+});
+
+test("a load of the lists brings the inbox too, so it is read no second time, and a load of a run does not hold the read back", async () => {
+  const { daemon, clock, asked, reads, mark, stop, followed } = await overInbox([given("on_its_way")]);
+  await reads(1);
+  // The lists take until after the timer of the inbox came due.
+  let comes = (): void => undefined;
+  daemon.waits = new Promise((done) => (comes = done));
+  mark(LISTS);
+  const asks = async (ms: number): Promise<number> => {
+    clock.move(ms);
+    await settle();
+    return asked.splice(0).filter((target) => target === "/v1/inbox").length;
+  };
+  assert.equal(await asks(0), 1);
+  assert.equal(await asks(5_000), 0);
+  daemon.waits = null;
+  comes();
+  await settle();
+  assert.equal(await asks(1_999), 0, "the timer counts from the end of that load");
+  assert.equal(await asks(1), 1);
+  // The tree of a run, and the inbox with it as it comes due.
+  mark({ all: false, lists: false, runs: new Set([followed.loaded.value!.live.items[0]!.run.id]), inbox: true });
+  assert.equal(await asks(RELOAD_GAP_MS), 1);
+  assert.equal(await asks(2_000), 1);
+  // A load of the lists that finds the item gone takes the timer with it.
+  daemon.items = [];
+  mark(LISTS);
+  await asks(RELOAD_GAP_MS);
+  assert.equal(await asks(60_000), 0);
+  await stop();
+});
+
+test("a hidden page reads no inbox by itself, and once as it is shown again", async () => {
+  const { shell, reads, daemon, stop } = await overInbox([given("on_its_way")]);
+  assert.deepEqual(alone(await reads(3)), [2]);
+  shell.live.hidden();
+  assert.deepEqual(await reads(100), []);
+  shell.live.shown();
+  assert.deepEqual(alone(await reads(120)), [101, 111]);
+  shell.live.hidden();
+  daemon.items = [];
+  shell.live.shown();
+  assert.deepEqual(alone(await reads(300)), [121], "the item has left");
+  shell.live.hidden();
+  shell.live.shown();
+  assert.deepEqual(await reads(400), [], "and nothing is read for it any more");
+  await stop();
+});
+
+test("the inbox read by itself is narrowed as the page that stands, and not as a choice whose load failed", async () => {
+  const { shell, daemon, reads, stop, followed } = await overInbox([given("on_its_way")]);
+  daemon.rest = "breaks";
+  const [project] = chosenOf("export-214", 4332);
+  shell.chosen.value = [project!];
+  await settle();
+  const inbox = (await reads(3)).filter(([, target]) => target.startsWith("/v1/inbox"));
+  assert.deepEqual(inbox, [[2, "/v1/inbox"]]);
+  assert.equal(followed.loaded.value?.chosen, null);
+  await stop();
+});
+
+test("a daemon that says nothing of how far an answer came is asked nothing more", async () => {
+  const { reads, stop } = await overInbox([{ ...given("on_its_way"), answer: { ...given("on_its_way").answer!, went: null } }, given(null, 0, 2)]);
+  assert.deepEqual(await reads(200), []);
+  await stop();
+});
+
+test("a refused credential at a read of the inbox alone ends the stream", async () => {
+  const { shell, send, reads, followed } = await overInbox([given("on_its_way")]);
+  send.now = async () => new Response(JSON.stringify({ error: "token_refused", message: "the credential is refused" }), { status: 401 });
+  await reads(3);
+  assert.equal(shell.live.state.value, "ended");
+  followed.stop();
 });
 
 test("what a failed load marked is asked again though the inbox fails after it", async () => {

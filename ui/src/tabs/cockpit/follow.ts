@@ -23,6 +23,13 @@
 //   the panels show (`pageNow`), so that it never names a choice whose load is in flight or failed.
 // - **An inbox that was not read** leaves the rest of its load standing: the page says so, and the
 //   lists are asked again after `RETRY_MS`.
+// - **An answer on its way.** How far an answer came on its way to its session changes with no event. So while the
+//   inbox holds an answered item whose word may still change, the page reads the inbox alone again, in the rhythm of
+//   the contract (`readsAgainIn` of `./model/went.ts`): every two seconds for the first half minute after the answer,
+//   then every ten. One timer serves every item, set anew as each read of the inbox ends. Such a read moves no time and
+//   asks no list, tree or cost. Where it brings no answer the rows stand, and the lists are asked after `RETRY_MS`:
+//   they say whether the daemon is away or the inbox alone does not answer. A hidden page reads nothing so, and reads
+//   once as it is shown again.
 // - **A load that fails** keeps the page of the load before, says what went wrong, and is tried
 //   again after `RETRY_MS`. A refused credential ends the stream, and the shell closes the door.
 
@@ -37,9 +44,10 @@ import { Pacer } from "../../shell/live/pacer.ts";
 import { RETRY_MS } from "../../shell/live/store.ts";
 import { words } from "../../shell/filter/filter.ts";
 import { dayOf, MINUTE_MS, nextMinute, zoneOr } from "../../shell/words.ts";
-import { load, type Loaded } from "./load.ts";
+import { type Asking, load, type Loaded, readInbox } from "./load.ts";
 import { pageOf } from "./model/page.ts";
 import type { CockpitPage } from "./model/rows.ts";
+import { readsAgainIn } from "./model/went.ts";
 
 /** What the Cockpit follows. */
 export interface Followed {
@@ -90,6 +98,9 @@ export function follow(shell: Shell): Followed {
   const opened = new Set<RunId>();
   let cancelTick: (() => void) | null = null;
   let cancelRetry: (() => void) | null = null;
+  let cancelAnswers: (() => void) | null = null;
+  /** Whether a load is under way that reads the inbox. */
+  let reading = false;
   /** What the loads that failed marked, which is asked again at the end of the pause. */
   let again: Mark = none();
   let stopped = false;
@@ -115,12 +126,47 @@ export function follow(shell: Shell): Followed {
     cancelTick = shell.clock.after(nextMinute(daemon) - daemon, tick);
   }
 
+  /** In how many milliseconds the inbox is read again by itself, or `null` where no answer of it is on its way, or
+   * the page is hidden. */
+  function answersIn(): number | null {
+    const last = loaded.value;
+    if (last === null || last.inbox.read !== "whole" || stopped || shell.live.isHidden.value) return null;
+    return readsAgainIn(last.inbox.page, daemonAt(last, shell));
+  }
+
+  /** Sets the one timer of that read anew. */
+  function awaitAnswers(): void {
+    cancelAnswers?.();
+    const wait = answersIn();
+    cancelAnswers = wait === null ? null : shell.clock.after(wait, readAnswers);
+  }
+
+  /** Reads the inbox alone, unless a load that is under way brings it: its end sets the timer anew. */
+  function readAnswers(): void {
+    cancelAnswers = null;
+    if (!reading) pacer.want({ ...none(), inbox: true });
+  }
+
+  /** Reads the inbox alone, over the load that stands. */
+  async function answers(asking: Asking, before: Loaded): Promise<void> {
+    const next = await readInbox(shell.api, asking, before);
+    if (stopped) return;
+    if (next === null) return retry(lists());
+    if (next !== before) loaded.value = next;
+    awaitAnswers();
+  }
+
   const pacer = new Pacer(shell.clock, async (mark) => {
     const chosen = shell.chosen.value;
     // Both clocks as the first answer of the load came, which anchors the time of the load.
     const anchor: { at: Reading | null } = { at: null };
+    const asking: Asking = { chosen, zone: zone(), inbox: shell.installation.value.serves.includes("inbox"), opened };
+    const before = loaded.value;
+    const whole = before === null || mark.all || mark.lists;
+    reading = whole || mark.inbox === true;
     try {
-      const next = await load(shell.api, { chosen, zone: zone(), inbox: shell.installation.value.serves.includes("inbox"), opened }, mark, loaded.value, () => (anchor.at = read(shell.clock)).page);
+      if (!whole && mark.runs.size === 0) return await answers(asking, before);
+      const next = await load(shell.api, asking, mark, before, () => (anchor.at = read(shell.clock)).page);
       if (stopped) return;
       loaded.value = next;
       if (anchor.at !== null) since = anchor.at;
@@ -128,6 +174,8 @@ export function follow(shell: Shell): Followed {
       if (next.inbox.read === "failed") retry(lists());
       tick();
       shell.live.start(next.cursor, chosen);
+      if (whole) awaitAnswers();
+      else if (mark.inbox === true) await answers(asking, next);
     } catch (error) {
       if (stopped) return;
       if (error instanceof Refused && error.ended) {
@@ -139,6 +187,8 @@ export function follow(shell: Shell): Followed {
           ? `The daemon refused a request of this tab: ${error.message}`
           : "The daemon did not answer. The tab shows what it loaded last, and asks again.";
       retry(mark);
+    } finally {
+      reading = false;
     }
   });
 
@@ -159,6 +209,14 @@ export function follow(shell: Shell): Followed {
     () => shell.chosen.value,
     () => pacer.want(all()),
   );
+  const unwatchHidden = watch(
+    shell.live.isHidden,
+    () => {
+      if (answersIn() === null) awaitAnswers();
+      else readAnswers();
+    },
+    { flush: "sync" },
+  );
   pacer.want(all());
 
   return {
@@ -173,9 +231,11 @@ export function follow(shell: Shell): Followed {
       stopped = true;
       unsubscribe();
       unwatch();
+      unwatchHidden();
       pacer.stop();
       cancelTick?.();
       cancelRetry?.();
+      cancelAnswers?.();
     },
   };
 }

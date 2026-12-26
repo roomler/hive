@@ -15,6 +15,7 @@ import { all } from "../../src/shell/live/marks.ts";
 import { type Inbox, load, type Loaded } from "../../src/tabs/cockpit/load.ts";
 import { needsOf, pageOf, type Seen } from "../../src/tabs/cockpit/model/page.ts";
 import { cutHere, INBOX_UNREAD, MAY_GO_ON, MISSING, type NeedRow, NO_QUESTION, NO_TEXT, NO_THEN, PARTIAL, READ_FIRST, READ_IN_SESSION, SANITIZER_OTHER } from "../../src/tabs/cockpit/model/rows.ts";
+import { readsAgainIn, takesAnswer, WENT_NOT_KNOWN, wentSaid, type WentWord } from "../../src/tabs/cockpit/model/went.ts";
 import type { CockpitPart } from "../../src/tabs/cockpit/parts.ts";
 import { fixtures, replay } from "../kit/record.ts";
 import { Renderer } from "../kit/render.ts";
@@ -453,6 +454,90 @@ test("a row says what became of an item that waits no more, is then no alarm and
   }
   const { loaded: sessions } = await twoWait();
   assert.deepEqual(needsOf(sessions, seen(sessions)).map((row) => [row.state, row.waits]), [[null, true], [null, true]], "a session that waits has no state of an item");
+});
+
+/** The words that keep an answered item in the inbox, one of a later revision last. */
+const UNDER_WAY = ["on_its_way", "not_reached", "needs_words", "another_call", "rule_over", "unknown", "handed_on"] as WentWord[];
+
+/** An answered item of the first session that waits, its answer given `minutes` before the checkpoint. */
+function answered(loaded: Loaded, word: WentWord | null, minutes = 0, more: Partial<InboxItemView> = {}): InboxItemView {
+  const session = loaded.needs.items.at(-1)!;
+  const answer = { event: "e", at: later(loaded, -minutes), by: { kind: "person", person: "p" }, choice: 0, went: word === null ? null : { kind: word } } as NonNullable<InboxItemView["answer"]>;
+  return item(loaded, 1, { state: "answered", kind: { kind: "permission", request: "r" }, session: session.session.id, options: [{ text: BODY, then: BODY }], said: { question: { text: "Run it?", cut: true }, options: [{ text: { text: "allow", cut: false }, then: { text: "It runs.", cut: false } }], answer: null }, answer, ...more });
+}
+
+test("the row of an answered item whose session may wait still says how it was answered and how far that came", async () => {
+  const { loaded, first, second } = await twoWait();
+  const NOTES: Record<string, string> = {
+    on_its_way: "on its way to the session",
+    not_reached: "not in the session yet, and given again by itself",
+    needs_words: "not given, as the call asks a question, which a yes does not answer",
+    another_call: "not given, as the call that waits is not the one that this item shows",
+    rule_over: "not given, as the rule stands no more as you confirmed it: you answer",
+    unknown: "the session may have it and may not, so look at the session",
+    handed_on: "how far it came is not known to this page, so look at the session",
+  };
+  for (const word of UNDER_WAY) {
+    // Of an answer that was given just now, and of one of a minute ago.
+    for (const [minutes, waits] of [[0, word !== "on_its_way" && word !== "not_reached"], [1, word !== "on_its_way"]] as const) {
+      const costs = { blocked: 3, deadline: later(loaded, 30), aside_until: later(loaded, 20) };
+      loaded.inbox = page(loaded, [answered(loaded, word, minutes, costs), item(loaded, 2, {})]);
+      const rows = needsOf(loaded, seen(loaded));
+      const [row] = rows as [NeedRow, ...NeedRow[]];
+      assert.deepEqual(row.notes, ["answered with option 1", NOTES[word], "put aside until 22:34", "3 blocked"], word);
+      assert.deepEqual([row.state, row.went, row.waits], ["answered", word, waits], `${word} after ${minutes} minutes`);
+      assert.deepEqual(row.unseen.length > 0, word !== UNDER_WAY.at(-1), "what to read before another answer, where the page offers one");
+      assert.deepEqual(rows.map((one) => one.item ?? one.session), [row.item, item(loaded, 2, {}).item, second.session.id], "its session stands once, at the item");
+      assert.equal(row.session, first.session.id);
+      const drawn = await draw(rows, false, [{ name: "actions", panel: "needs", place: "row", component: defineComponent({ props: { went: null }, setup: (props) => () => h("i", `the part has ${props.went}`) }) }]);
+      assert.ok(drawn.includes(`Needs you (${waits ? 3 : 2})`), drawn);
+      const [, one = ""] = drawn.split("\n<li");
+      assert.equal(/<span class="alarm">permission/.test(one), waits, one);
+      assert.ok(drawn.includes(`the part has ${word}`), drawn);
+      assert.doesNotMatch(drawn, /was given it|arrived/, "nothing says that the session has it");
+    }
+  }
+  // With a rule, and in words.
+  const by = (more: object): string | undefined => {
+    const one = answered(loaded, "rule_over");
+    loaded.inbox = page(loaded, [{ ...one, answer: { ...one.answer!, ...more } }]);
+    return needsOf(loaded, seen(loaded))[0]!.notes[0];
+  };
+  assert.equal(by({ by: { kind: "rule", rule: "late-yes" } }), "answered with option 1 by the rule late-yes");
+  assert.equal(by({ choice: null }), "answered");
+});
+
+test("an answered item that came to its end, or of which the daemon says nothing, is over, and its session stands for itself", async () => {
+  const { loaded, first, second } = await twoWait();
+  for (const word of ["reached", "earlier", "gone", null] as const) {
+    loaded.inbox = page(loaded, [answered(loaded, word, 5, { blocked: 3 })]);
+    const rows = needsOf(loaded, seen(loaded));
+    assert.deepEqual([rows[0]!.notes, rows[0]!.waits, rows[0]!.unseen], [["answered"], false, []], String(word));
+    assert.deepEqual(rows.slice(1).map((row) => row.session).sort(), [first.session.id, second.session.id].sort(), String(word));
+  }
+});
+
+test("one word alone says that the session has the answer, and a word that the page does not know takes no other", () => {
+  const every = [...UNDER_WAY, "reached", "earlier", "gone", "other", "constructor"] as WentWord[];
+  assert.deepEqual(every.filter((word) => /was given it/.test(wentSaid(word))), ["reached"]);
+  assert.deepEqual(every.filter((word) => wentSaid(word) === WENT_NOT_KNOWN), ["handed_on", "other", "constructor"]);
+  assert.deepEqual(every.filter((word) => takesAnswer("answered", word)), UNDER_WAY.slice(0, -1));
+  assert.deepEqual([null, undefined].map((word) => takesAnswer("answered", word)), [false, false]);
+  for (const state of ["open", "taken"] as const) assert.ok(takesAnswer(state, null) && takesAnswer(state, "handed_on" as WentWord), state);
+  for (const state of ["expired", "withdrawn", "other", null, undefined] as const) assert.ok(!takesAnswer(state, "on_its_way"), String(state));
+});
+
+test("the inbox is read again after the shortest wait of its answers, and not where no word may change", async () => {
+  const loaded = await holding({ read: "not_served" });
+  const now = Date.parse(loaded.at);
+  const wait = (...items: InboxItemView[]): number | null => readsAgainIn({ items }, now);
+  for (const word of UNDER_WAY) {
+    assert.deepEqual([0, 29.999 / 60, 0.5, 90].map((minutes) => wait(answered(loaded, word, minutes))), [2_000, 2_000, 10_000, 10_000], word);
+  }
+  assert.equal(wait(answered(loaded, "unknown", 90), answered(loaded, "on_its_way"), item(loaded, 2, {})), 2_000);
+  assert.equal(wait(item(loaded, 2, {}), ...(["reached", "earlier", "gone", null] as const).map((word) => answered(loaded, word))), null);
+  // An answer that a rule gave, and which the person may overturn, moves with events alone.
+  assert.equal(wait({ ...answered(loaded, "on_its_way"), state: "taken" }), null);
 });
 
 test("a closed sanitizer stands above the rows and keeps the panels where nothing has run, and a state that is not known is no open one", async () => {

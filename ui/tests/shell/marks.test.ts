@@ -61,6 +61,14 @@ test("a frame of a kind that the build does not know, with an id, marks every li
   assert.deepEqual(plain(markOf(before, { kind: "other", id: "s.6", event: null })), { all: false, lists: true, runs: ["r1"] });
 });
 
+test("a mark of the inbox alone marks something, no frame gives it, and a join keeps it", () => {
+  const inbox = { ...none(), inbox: true };
+  assert.ok(any(inbox));
+  assert.deepEqual(join(inbox, none()), inbox);
+  assert.deepEqual(join({ ...none(), lists: true }, inbox), { ...none(), lists: true, inbox: true });
+  assert.ok(!("inbox" in join(none(), none())));
+});
+
 test("marks join without losing a run, and every mark marks something but none", () => {
   const joined = join({ all: false, lists: true, runs: new Set(["r1"]) }, { all: false, lists: false, runs: new Set(["r2", "r1"]) });
   assert.deepEqual(plain(joined), { all: false, lists: true, runs: ["r1", "r2"] });
