@@ -4,8 +4,8 @@
 //! new size, the answers of a load, the news of the stream, which holds the end of a connection)
 //! with the time, and does the [`Effect`]s it gives back. [`drive`] is that loop: it waits on one
 //! channel ([`inputs`]) until the next timer of the cockpit is due, and on nothing else. So the
-//! cockpit wakes for a key, a news or a load, and once a minute when nothing changes, and a test
-//! drives it by hand on a simulated clock.
+//! cockpit wakes for a key, a news or a load, and once a minute when nothing changes, or every few
+//! seconds while an answer is on its way. A test drives it by hand on a simulated clock.
 //!
 //! The rules:
 //!
@@ -41,6 +41,12 @@
 //!   ([`inputs`]). The first frame of a connection that follows a break loads the lists again, so
 //!   that the time of the page is anchored anew: the waits of the cockpit stop while the node
 //!   sleeps, and a sleep breaks the stream.
+//! - **An answer on its way.** How far an answer came on its way to its session changes with no event, so
+//!   while the inbox holds one that may still change, the cockpit asks the inbox alone again: every two
+//!   seconds for the first half minute after the answer, then every ten. One timer serves every item, set
+//!   anew at each read of the inbox. Such a load brings no time for the page to go on from, and no new page
+//!   where the inbox is as it was. Where one gets no answer the rows stand, and the lists are asked after
+//!   [`RETRY_MS`]: they say whether the daemon is away or the inbox alone does not answer.
 //! - **Trouble.** Where the daemon gives no answer, the page stays, the head says why ([`why`]),
 //!   and the load is tried again after [`RETRY_MS`]: a daemon that restarts for an update does not
 //!   close the cockpit. Where the stream cannot connect, or a connection ends without one frame,
@@ -268,16 +274,19 @@ pub enum Timer {
     Retry,
     /// The next load of the lists after one whose read of the inbox failed.
     Inbox,
+    /// The next read of the inbox alone, while an answer is on its way.
+    Answers,
 }
 
 impl Timer {
     /// Every timer of the cockpit.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Minute,
         Self::Reload,
         Self::Reconnect,
         Self::Retry,
         Self::Inbox,
+        Self::Answers,
     ];
 }
 
@@ -775,6 +784,7 @@ impl Cockpit {
                 Timer::Reload => {}
                 Timer::Retry => self.retrying = false,
                 Timer::Inbox => self.stale.lists = true,
+                Timer::Answers => self.stale.inbox = true,
                 Timer::Reconnect => self.connect(&mut effects),
             }
         }
@@ -1053,21 +1063,45 @@ impl Cockpit {
             // The head names the zone of the installation where it is no zone of the database.
             self.zone = Zone::or_utc(&loaded.installation.zone);
         }
-        self.came = Some(now);
-        self.timers.set(Timer::Minute, next_tick(loaded.at, now));
-        self.loaded = Some(loaded);
+        // The inbox alone brings no answer that the time of the page goes on from.
+        let is_page = !asked.is_inbox_alone();
+        let mut is_new = is_page;
+        if is_page {
+            self.came = Some(now);
+            self.timers.set(Timer::Minute, next_tick(loaded.at, now));
+            self.loaded = Some(loaded);
+        }
         if let Some(inbox) = read {
             // The rest of the page stands without the inbox, so only the lists wait for its retry.
-            if matches!(inbox, Inbox::Unread(_)) {
+            let is_unread = matches!(inbox, Inbox::Unread(_));
+            if is_unread {
                 self.timers.set(Timer::Inbox, retry_after(now));
             } else {
                 self.timers.cancel(&Timer::Inbox);
             }
-            self.inbox = inbox;
+            // The lists say which it is, a daemon that is away or an inbox that does not answer.
+            if is_page || !is_unread {
+                is_new |= self.inbox != inbox;
+                self.inbox = inbox;
+            }
+            // A timer that came due while this load was on its way asked for what it brings.
+            self.stale.inbox = false;
+            let page = (self.loaded.as_ref().zip(self.came))
+                .map_or(now, |(loaded, came)| page_time(loaded.at, came, now));
+            match self.inbox.reads_again_in(page).filter(|_| !is_unread) {
+                Some(wait) => {
+                    self.timers.set(Timer::Answers, after_ms(now, wait));
+                }
+                None => {
+                    self.timers.cancel(&Timer::Answers);
+                }
+            }
         }
-        self.repage(now, effects);
+        if is_new {
+            self.repage(now, effects);
+        }
         self.said(now, effects);
-        if self.talks_now() {
+        if is_page && self.talks_now() {
             // The log changed, so what it knows of the session may have.
             effects.push(Effect::Talk(Talk::State));
         }
@@ -1239,6 +1273,7 @@ fn draw(effects: &mut Vec<Effect>) {
 fn merge(stale: &mut Stale, more: Stale) {
     stale.all |= more.all;
     stale.lists |= more.lists;
+    stale.inbox |= more.inbox;
     stale.runs.extend(more.runs);
     if more.uses.is_some() {
         stale.uses = more.uses;
@@ -3704,6 +3739,258 @@ mod tests {
             loads(&cockpit.due(due)).is_empty(),
             "nothing is asked again"
         );
+    }
+
+    /// What a read of the inbox alone asks.
+    fn inbox_alone() -> Stale {
+        Stale {
+            inbox: true,
+            ..Stale::default()
+        }
+    }
+
+    /// An inbox of these items: the word of each for how far its answer came, and when it was answered. One
+    /// of the word `unread` is of a kind that this build does not know, and one of `open` nobody answered.
+    fn answered(items: &[(&str, Timestamp)]) -> Inbox {
+        let item = |(n, (word, given)): (usize, &(&str, Timestamp))| {
+            let id = |of: usize| format!("019af463-8f9b-7{of:03}-8203-040506070{n:03}");
+            let kind = if *word == "unread" {
+                "a_later_kind"
+            } else {
+                "plan"
+            };
+            let answer = serde_json::json!({
+                "event": id(1), "by": {"kind": "person", "person": id(2)}, "at": given, "choice": 0,
+                "went": {"kind": word, "event": id(3)},
+            });
+            let is_open = *word == "open";
+            serde_json::json!({
+                "item": id(4), "number": n + 1, "kind": {"kind": kind},
+                "question": format!("sha256:{}", "a".repeat(64)), "options": [], "recommended": null,
+                "deadline": null, "raised_at": given, "project": null, "run": null, "agent": null,
+                "session": null, "state": if is_open { "open" } else { "answered" },
+                "answer": (!is_open).then_some(answer), "aside_until": null, "blocked": 0,
+                "cold_at": null, "late_costs": null, "unpriced": false, "way": {"kind": "session"},
+                "rule_takes": null,
+            })
+        };
+        let items: Vec<_> = items.iter().enumerate().map(item).collect();
+        let page = serde_json::json!({"at": start(), "items": items, "next": null});
+        let page: crate::load::ListedPage = serde_json::from_value(page).expect("a page of items");
+        Inbox::Read {
+            items: page.items,
+            more: false,
+        }
+    }
+
+    /// The milliseconds after the start at which `cockpit` loads until `until`, where each load gives
+    /// `inbox`: every one of them asks the inbox alone.
+    fn reads(cockpit: &mut Cockpit, inbox: &Inbox, until: u64) -> Vec<u64> {
+        let mut reads = Vec::new();
+        let mut last = cockpit.page().expect("a page").now;
+        while let Some(due) = cockpit.next_due().filter(|due| *due <= at(until)) {
+            let effects = cockpit.due(due);
+            for stale in loads(&effects) {
+                assert_eq!(stale, inbox_alone(), "at {due}");
+                reads.push(due.since(start()).expect("after the start").as_millis());
+                cockpit.on(Input::Inbox(Box::new(inbox.clone())), due);
+                // The loader gives what it kept: a load of the inbox alone asks nothing else.
+                cockpit.on(Input::Loaded(Box::new(Ok(loaded(1, start())))), due);
+                let page = cockpit.page().expect("a page").now;
+                assert!(page >= last, "the time of the page does not step back");
+                last = page;
+            }
+        }
+        reads
+    }
+
+    /// A cockpit after its first load at the start, which read this inbox.
+    fn with_inbox(inbox: &Inbox) -> Cockpit {
+        let (mut cockpit, _) = Cockpit::new(ProjectSet::default());
+        cockpit.on(Input::Inbox(Box::new(inbox.clone())), start());
+        cockpit.on(Input::Loaded(Box::new(Ok(loaded(1, start())))), start());
+        cockpit
+    }
+
+    #[test]
+    fn the_inbox_is_read_again_by_one_timer_while_an_answer_is_on_its_way() {
+        // Every two seconds for the first half minute after the answer, and every ten after it.
+        let mut want: Vec<u64> = (1..=15).map(|n| n * 2_000).collect();
+        want.extend([40_000, 50_000, 60_000, 70_000]);
+        let one = answered(&[("on_its_way", start())]);
+        assert_eq!(reads(&mut with_inbox(&one), &one, 79_999), want);
+
+        // Of several the one that is due first counts, and no other reads beside it.
+        let before = "2026-12-06T09:59:00.000Z".parse().expect("a time");
+        let several = answered(&[
+            ("not_reached", before),
+            ("on_its_way", start()),
+            ("open", start()),
+            ("unknown", before),
+        ]);
+        assert_eq!(reads(&mut with_inbox(&several), &several, 79_999), want);
+
+        // Each word that may change, that of a later build and an item that does not read among them.
+        for word in [
+            "not_reached",
+            "needs_words",
+            "another_call",
+            "rule_over",
+            "unknown",
+            "later",
+            "unread",
+        ] {
+            let inbox = answered(&[(word, before)]);
+            let reads = reads(&mut with_inbox(&inbox), &inbox, 25_000);
+            assert_eq!(reads, [10_000, 20_000], "{word}");
+        }
+        for word in ["reached", "earlier", "gone", "open"] {
+            let inbox = answered(&[(word, start())]);
+            assert_eq!(
+                reads(&mut with_inbox(&inbox), &inbox, 180_000),
+                [0_u64; 0],
+                "{word}"
+            );
+        }
+
+        // The age of an answer counts by the time of the daemon, from which this clock lies a minute away.
+        for (given, clock, wait) in [(start(), at(60_000), 2_000), (before, before, 10_000)] {
+            let inbox = answered(&[("on_its_way", given)]);
+            let (mut cockpit, _) = Cockpit::new(ProjectSet::default());
+            cockpit.on(Input::Inbox(Box::new(inbox)), clock);
+            cockpit.on(Input::Loaded(Box::new(Ok(loaded(1, start())))), clock);
+            assert!(
+                loads(&cockpit.due(after_ms(clock, wait - 1))).is_empty(),
+                "{wait}"
+            );
+            assert_eq!(
+                loads(&cockpit.due(after_ms(clock, wait))),
+                vec![inbox_alone()]
+            );
+        }
+
+        // Once the item has left the list, nothing is read any more.
+        let mut cockpit = with_inbox(&one);
+        assert_eq!(reads(&mut cockpit, &answered(&[]), 180_000), [2_000]);
+    }
+
+    #[test]
+    fn a_read_of_the_inbox_alone_brings_the_word_with_no_event_and_loses_no_other_load() {
+        let one = answered(&[("on_its_way", start())]);
+        let mut cockpit = with_inbox(&one);
+        let gives = |cockpit: &mut Cockpit, inbox: &Inbox, ms: u64| {
+            cockpit.on(Input::Inbox(Box::new(inbox.clone())), at(ms));
+            cockpit.on(Input::Loaded(Box::new(Ok(loaded(1, start())))), at(ms))
+        };
+        let says =
+            |cockpit: &Cockpit| cockpit.page().expect("a page").needs_you[0].notes[1].clone();
+        assert_eq!(loads(&cockpit.due(at(2_000))), vec![inbox_alone()]);
+        assert_eq!(gives(&mut cockpit, &one, 2_010), [], "it is as it was");
+        assert_eq!(says(&cockpit), "on its way to the session");
+        // The answer did not reach the session, and the row says so with no event.
+        assert_eq!(loads(&cockpit.due(at(4_010))), vec![inbox_alone()]);
+        let late = answered(&[("not_reached", start())]);
+        gives(&mut cockpit, &late, 4_020);
+        assert_eq!(
+            says(&cockpit),
+            "not in the session yet, and given again by itself"
+        );
+
+        // A timer that comes due while the lists load, which read the inbox too, reads it no second time.
+        let mut cockpit = with_inbox(&one);
+        cockpit.on(news_on(1, Frame::Retry), at(500));
+        assert_eq!(
+            loads(&cockpit.on(news_on(1, left(2)), at(1_900))),
+            vec![lists()]
+        );
+        assert!(loads(&cockpit.due(at(2_000))).is_empty());
+        assert!(loads(&gives(&mut cockpit, &one, 3_000)).is_empty());
+        assert_eq!(loads(&cockpit.due(at(5_000))), vec![inbox_alone()]);
+
+        // An open panel of the rules reads them as the page changes, and not with each read of the inbox.
+        let mut cockpit = with_inbox(&one);
+        let asks = |effects: &[Effect]| {
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Read(..)))
+        };
+        assert!(asks(&typed(&mut cockpit, Key::Char('r'), at(10))));
+        assert_eq!(loads(&cockpit.due(at(2_000))), vec![inbox_alone()]);
+        assert!(!asks(&gives(&mut cockpit, &one, 2_010)));
+
+        // Another load that finds the item gone takes the timer with it.
+        let mut cockpit = with_inbox(&one);
+        gives(&mut cockpit, &answered(&[]), 1_000);
+        assert!(!cockpit.timers.clone().cancel(&Timer::Answers));
+
+        // Read in one load with the tree of a run, it is asked again where that load gets no answer.
+        let mut cockpit = with_inbox(&one);
+        let (_, run) = event(2);
+        cockpit.stale.runs.insert(run);
+        let both = Stale {
+            inbox: true,
+            runs: [run].into(),
+            ..Stale::default()
+        };
+        assert_eq!(loads(&cockpit.due(at(2_000))), vec![both.clone()]);
+        cockpit.on(Input::Loaded(Box::new(Err(Asked::NoDaemon))), at(2_010));
+        assert_eq!(loads(&cockpit.due(retry_after(at(2_010)))), vec![both]);
+    }
+
+    #[test]
+    fn a_read_of_the_inbox_alone_that_gets_no_answer_leaves_the_rows_and_the_lists_say_why() {
+        let three = answered(&[
+            ("open", start()),
+            ("open", start()),
+            ("on_its_way", start()),
+        ]);
+        let fails = || Input::Inbox(Box::new(Inbox::Unread(Asked::NoDaemon)));
+        let numbers = |cockpit: &Cockpit| -> Vec<_> {
+            let rows = &cockpit.page().expect("a page").needs_you;
+            rows.iter().map(|row| row.number.0).collect()
+        };
+        let none = |cockpit: &mut Cockpit| {
+            typed(cockpit, Key::Char('j'), at(100));
+            typed(cockpit, Key::Char('j'), at(110));
+            let marked = cockpit.view.selected;
+            assert!(marked.is_some());
+            assert_eq!(loads(&cockpit.due(at(2_000))), vec![inbox_alone()]);
+            cockpit.on(fails(), at(2_010));
+            cockpit.on(Input::Loaded(Box::new(Ok(loaded(1, start())))), at(2_010));
+            assert_eq!(numbers(cockpit), [Some(1), Some(2), Some(3)]);
+            assert!(!cockpit.timers.clone().cancel(&Timer::Answers));
+            let lists_at = retry_after(at(2_010));
+            assert_eq!(loads(&cockpit.due(lists_at)), vec![lists()]);
+            (marked, lists_at)
+        };
+
+        // The daemon is away: the page and the chosen row stand until it is back, and the head says why.
+        let mut cockpit = with_inbox(&three);
+        let (marked, lists_at) = none(&mut cockpit);
+        cockpit.on(Input::Loaded(Box::new(Err(Asked::NoDaemon))), lists_at);
+        assert!(cockpit.shown(&[]).trouble.is_some());
+        assert_eq!(numbers(&cockpit), [Some(1), Some(2), Some(3)]);
+        let back = retry_after(lists_at);
+        assert_eq!(loads(&cockpit.due(back)), vec![lists()]);
+        cockpit.on(Input::Inbox(Box::new(three.clone())), back);
+        cockpit.on(Input::Loaded(Box::new(Ok(loaded(2, back)))), back);
+        assert_eq!(cockpit.shown(&[]).trouble, None);
+        assert_eq!(
+            (numbers(&cockpit).len(), cockpit.view.selected),
+            (3, marked)
+        );
+        assert!(
+            cockpit.timers.clone().cancel(&Timer::Answers),
+            "it is read again"
+        );
+
+        // The inbox alone does not answer: the page says so.
+        let mut cockpit = with_inbox(&three);
+        let (_, lists_at) = none(&mut cockpit);
+        cockpit.on(fails(), lists_at);
+        cockpit.on(Input::Loaded(Box::new(Ok(loaded(2, lists_at)))), lists_at);
+        assert_eq!(cockpit.page().map(|page| page.inbox_unread), Some(true));
+        assert_eq!(numbers(&cockpit), []);
     }
 
     #[test]
