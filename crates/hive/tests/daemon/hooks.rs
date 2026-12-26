@@ -1,5 +1,5 @@
 //! The hooks over the socket: kept connections, the proven hello, the bound of an idle connection
-//! and the limit of the connections.
+//! and the limit of the connections, and the stop beside connections that idle.
 //!
 //! Each test starts a daemon in the process of the test, in a home of its own, within bounds of
 //! its own (`listen::Bounds`), so that a bound that a test reaches is a fraction of a second and
@@ -16,6 +16,7 @@ use std::time::Duration;
 use hive::cli::client::read_answer;
 use hive::daemon::diagnostics::Diagnostics;
 use hive::daemon::home::read_api_file;
+use hive::daemon::hub::HOOK_MOST;
 use hive::daemon::listen::{Bounds, CONNECTIONS_MOST, Config, serve_within, start};
 use hive_api::contract::door::ApiFile;
 use hive_api::contract::proof::{NONCE, Nonce, PROOF};
@@ -291,6 +292,126 @@ fn a_kept_connection_that_idles_past_its_bound_is_closed() {
         closed(&stream),
         "a kept connection that idles past its bound is closed within {WAIT:?}"
     );
+    drop(stream);
+    daemon.stop();
+}
+
+/// A connection of `daemon` that its client keeps after one answer, and that idles.
+fn idling(daemon: &Serving) -> TcpStream {
+    let stream = daemon.connected();
+    (&stream)
+        .write_all(daemon.head("GET", "/v1/installation", "", 0).as_bytes())
+        .unwrap_or_else(|why| panic!("the request is not written: {why}"));
+    let answer = next_answer(&stream);
+    assert_eq!(status(&answer), 200, "{}", String::from_utf8_lossy(&answer));
+    stream
+}
+
+/// Waits for [`SHORT`] on a channel that nothing comes on. The daemon takes a connection for idle at
+/// the read that follows its answer, which nothing tells the client and a busy machine makes late.
+fn paused() {
+    let (_open, pause) = mpsc::channel::<()>();
+    let _ = pause.recv_timeout(SHORT);
+}
+
+/// Sends on over `stream` after its request was answered. A connection that was closed outright
+/// answers the first piece with a reset, which fails a later one.
+fn sends_on(mut stream: &TcpStream) {
+    for piece in 1..5 {
+        paused();
+        stream.write_all(&[b' '; 1024]).unwrap_or_else(|why| {
+            panic!("the piece {piece} after the answer meets a closed connection: {why}")
+        });
+    }
+}
+
+/// The bounds of a stop that waits for its clients: a close in stages and the grace last an hour.
+const STAGES: Bounds = Bounds {
+    drain: NEVER,
+    grace: NEVER,
+    ..LONG
+};
+
+/// A client that keeps its connection and does not look at it holds no stop: the daemon closes a
+/// connection that idles at once, and waits neither for its client nor for the bound of a close in
+/// stages.
+#[test]
+fn a_stop_beside_a_kept_connection_that_idles_waits_for_no_client() {
+    let daemon = Serving::start("stop-idle", STAGES);
+    let kept = [idling(&daemon), idling(&daemon)];
+    paused();
+    // Both stay open past the end of the serving, for which the stop waits within WAIT.
+    daemon.stop();
+    for stream in &kept {
+        assert!(closed(stream), "the stop closes a connection that idles");
+    }
+}
+
+/// A request under way as the stop begins is answered, and its connection is closed in stages: the
+/// daemon reads on until the client closes, so that no reset loses the answer.
+#[test]
+fn a_request_under_way_beside_a_stop_is_answered() {
+    let mut daemon = Serving::start("stop-under-way", STAGES);
+    let (idle, stream) = (idling(&daemon), idling(&daemon));
+    let body = session_start("late");
+    // The second request on the kept connection has its head whole and no body yet.
+    let head = daemon.head(
+        "POST",
+        "/hooks/claude-code",
+        "Expect: 100-continue\r\n",
+        body.len(),
+    );
+    (&stream)
+        .write_all(head.as_bytes())
+        .unwrap_or_else(|why| panic!("the head of the hook is not written: {why}"));
+    // The daemon asks for the body, so the request is under way before the stop.
+    let mut goes_on = [0_u8; 25];
+    (&stream)
+        .read_exact(&mut goes_on)
+        .unwrap_or_else(|why| panic!("the daemon does not ask for the body: {why}"));
+    assert_eq!(&goes_on, b"HTTP/1.1 100 Continue\r\n\r\n");
+    paused();
+    let stop = daemon.stop.take().expect("the daemon serves");
+    stop.send(()).expect("the daemon is told to stop");
+    // The one that idles is closed once the stop began, while the request is under way.
+    assert!(closed(&idle), "the stop closes a connection that idles");
+    (&stream)
+        .write_all(body.as_bytes())
+        .unwrap_or_else(|why| panic!("the body of the hook is not written: {why}"));
+    let answer = next_answer(&stream);
+    assert_eq!(
+        status(&answer),
+        200,
+        "a request under way as the stop begins is answered: {}",
+        String::from_utf8_lossy(&answer)
+    );
+    assert_eq!(
+        header(&answer, "connection").as_deref(),
+        Some("close"),
+        "the answer says that its connection closes"
+    );
+    sends_on(&stream);
+    drop(stream);
+    daemon.stop();
+}
+
+/// A body past its bound is answered unread. A stop that comes while its client still sends closes
+/// the connection in stages all the same, so the client reads the answer once it sent its body.
+#[test]
+fn the_answer_to_a_body_past_its_bound_arrives_beside_a_stop() {
+    let mut daemon = Serving::start("stop-past", STAGES);
+    let (idle, stream) = (idling(&daemon), daemon.connected());
+    let head = daemon.head("POST", "/hooks/claude-code", "", HOOK_MOST + 1);
+    (&stream)
+        .write_all(head.as_bytes())
+        .unwrap_or_else(|why| panic!("the head of the hook is not written: {why}"));
+    paused();
+    let stop = daemon.stop.take().expect("the daemon serves");
+    stop.send(()).expect("the daemon is told to stop");
+    assert!(closed(&idle), "the stop closes a connection that idles");
+    sends_on(&stream);
+    let answer = next_answer(&stream);
+    assert_eq!(status(&answer), 413, "{}", String::from_utf8_lossy(&answer));
     drop(stream);
     daemon.stop();
 }
