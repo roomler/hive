@@ -44,7 +44,23 @@ const ALT: u16 = 0x12;
 const ARROWS: core::ops::RangeInclusive<u16> = 0x21..=0x28;
 const INSERT_AND_DELETE: core::ops::RangeInclusive<u16> = 0x2d..=0x2e;
 const FUNCTIONS: core::ops::RangeInclusive<u16> = 0x70..=0x87;
-const TWO: u16 = 0x32;
+
+/// The keys that change what another key types, or choose the keyboard, and are no key of the line
+/// themselves: Shift, Ctrl and Alt, Caps Lock, those of a method of input, the two of Windows, Num
+/// Lock and Scroll Lock, the left and the right one of the first three, and what a method of input
+/// took.
+const CHANGE_ANOTHER: [core::ops::RangeInclusive<u16>; 7] = [
+    0x10..=0x12,
+    0x14..=0x1a,
+    0x1c..=0x1f,
+    0x5b..=0x5c,
+    0x90..=0x91,
+    0xa0..=0xa5,
+    0xe5..=0xe5,
+];
+
+/// What the system names, with Shift, Ctrl and Alt, for a character that no key of the layout types.
+const NO_KEY: u16 = 0xff;
 
 /// The states of a key that is typed with Ctrl or with Alt held.
 const CTRL: u32 = LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED;
@@ -370,9 +386,18 @@ impl Characters {
         let by_number = has(ALT_HELD) && !has(ENHANCED_KEY);
         let unit = match (unit, code) {
             (0, _) if types_none && !by_number => u16::from(ESCAPE),
-            // Ctrl with 2, and with the blank where the console is a terminal, types the character
-            // zero, as in every terminal. With Alt the key can be one that waits for its letter.
-            (0, TWO) if has(CTRL) && !has(ALT_HELD) => 0,
+            // Any other key with Ctrl that types nothing gives the character zero, which edits
+            // nothing. Where the console is a terminal it is the one of Ctrl with the blank: the
+            // console names the key of that character on the layout in use, which is 2 on many and the
+            // backslash on another, and [`NO_KEY`] with Ctrl and Alt where a layout has none. With
+            // Alt every other key can be one that waits for its letter.
+            (0, _)
+                if has(CTRL)
+                    && (!has(ALT_HELD) || code == NO_KEY)
+                    && !CHANGE_ANOTHER.iter().any(|keys| keys.contains(&code)) =>
+            {
+                0
+            }
             (0, _) => return,
             // The console gives Backspace as the first byte and with Ctrl as the second, and a
             // terminal gives them the other way round.
@@ -667,6 +692,8 @@ pub(super) fn gives_marks() -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use windows_sys::Win32::System::Console::SHIFT_PRESSED;
+
     use super::*;
 
     /// What the events of `typed`, each a key and its character, give of a console that gives its
@@ -719,25 +746,79 @@ mod tests {
         for code in [0x10, 0x11, ALT, 0x14] {
             assert_eq!(console(code, 0), [0_u8; 0], "{code:#x}");
         }
-        // Ctrl with 2 gives the character zero, but with Alt as well, which some keyboards give for
-        // a key that waits for its letter, nothing.
+        // A key with Ctrl that types nothing gives the character zero, but with Alt as well, which
+        // some keyboards give for a key that waits for its letter, nothing.
         for (held, gives) in [
             (LEFT_CTRL_PRESSED, &[0_u8][..]),
             (RIGHT_CTRL_PRESSED, &[0]),
             (LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED, &[]),
             (0, &[]),
         ] {
-            let mut two = typed_event(TWO, 0);
-            two.Event.KeyEvent.dwControlKeyState = held;
-            let mut bytes = Vec::new();
-            // SAFETY: the event is one of a key.
-            Characters::default().hand_on(unsafe { &two.Event.KeyEvent }, &mut |keys| {
-                bytes.extend_from_slice(keys);
-            });
-            assert_eq!(bytes, gives, "{held:#x}");
+            for code in [0x32, 0x35, 0x40, 0xdc] {
+                assert_eq!(held_with(code, held), gives, "{code:#x} {held:#x}");
+            }
+        }
+        // Nor does one that only changes what another types, whatever is held with it.
+        for code in [0x10, 0x11, ALT, 0x14, 0x19, 0x5b, 0x90, 0xa2, 0xe5] {
+            for held in [LEFT_CTRL_PRESSED, LEFT_CTRL_PRESSED | LEFT_ALT_PRESSED] {
+                assert_eq!(held_with(code, held), [0_u8; 0], "{code:#x} {held:#x}");
+            }
         }
         let terminal = |unit| given(true, &[(0, unit)]).0;
         assert_eq!((terminal(0x7f), terminal(0x08)), (vec![0x7f], vec![0x08]));
+    }
+
+    /// What the key `code`, which types nothing, gives with `held`.
+    fn held_with(code: u16, held: u32) -> Vec<u8> {
+        let mut event = typed_event(code, 0);
+        event.Event.KeyEvent.dwControlKeyState = held;
+        let mut bytes = Vec::new();
+        // SAFETY: the event is one of a key.
+        Characters::default().hand_on(unsafe { &event.Event.KeyEvent }, &mut |keys| {
+            bytes.extend_from_slice(keys);
+        });
+        bytes
+    }
+
+    /// Ctrl with the blank makes the line no value on every layout of the keyboard. The events are
+    /// those that a pseudo-console gave for it on an English, a Bulgarian and a Macedonian layout,
+    /// and those that it makes where a layout has no key for the character. Ctrl that is pressed
+    /// and let go alone changes nothing.
+    #[test]
+    fn ctrl_with_the_blank_is_no_value_on_every_layout() {
+        const CTRL_KEY: u16 = 0x11;
+        const ENTER: (u16, u16, u32) = (0, 0x0d, 0);
+        let shift_and_ctrl = SHIFT_PRESSED | LEFT_CTRL_PRESSED;
+        for (zero, is_value) in [
+            (Some((0x32, shift_and_ctrl)), false),
+            (Some((0xdc, LEFT_CTRL_PRESSED)), false),
+            (Some((0x40, LEFT_CTRL_PRESSED)), false),
+            (Some((NO_KEY, shift_and_ctrl | LEFT_ALT_PRESSED)), false),
+            (None, true),
+        ] {
+            let typed = b"a value".iter().map(|&byte| (0, u16::from(byte), 0));
+            let typed = typed
+                .chain([(CTRL_KEY, 0, LEFT_CTRL_PRESSED)])
+                .chain(zero.map(|(code, held)| (code, 0, held)))
+                .chain([ENTER]);
+            let mut characters = Characters {
+                as_terminal: true,
+                ..Characters::default()
+            };
+            let mut buffer = [0; 32];
+            let mut line = Line::new(&mut buffer, edits(true));
+            for (code, unit, held) in typed {
+                let mut event = typed_event(code, unit);
+                event.Event.KeyEvent.dwControlKeyState = held;
+                // SAFETY: the event is one of a key.
+                characters.hand_on(unsafe { &event.Event.KeyEvent }, &mut |keys| {
+                    line.take(keys);
+                });
+            }
+            let came = line.came();
+            assert_eq!((came.ended, came.unknown), (true, !is_value), "{zero:x?}");
+            assert_eq!(&buffer[..came.filled], b"a value");
+        }
     }
 
     /// The release of a key types nothing, but that of Alt, which gives the character whose number
