@@ -15,14 +15,20 @@ use hive_core::event::placement::Level;
 use hive_core::time::Timestamp;
 use hive_rules::contract::Unreachable;
 use hive_rules::list::defined::{Act, Definition, When};
+use hive_rules::sanitizer::rules::{PROMPT, RESULT};
 use hive_testkit::runner::home::Home;
 
 use super::*;
 use crate::daemon::home::write_api_file;
+use crate::daemon::kept::write_kept;
 use crate::daemon::stamp::SEED_BYTES;
+use crate::daemon::starting::Starting;
+use crate::enforce::NoSpawns;
 use crate::rules::daemon::Rules;
 use crate::rules::making::{Definitions, NoProfiles};
 use crate::rules::order::Settings;
+use crate::sanitizer::guards::HomeGuards;
+use crate::sanitizer::tests::{VALUE, guarding};
 
 /// The input of a hook of a test.
 const INPUT: &[u8] = br#"{"hook_event_name":"SessionStart","session_id":"one","cwd":"/work/shop","source":"startup"}"#;
@@ -1917,6 +1923,413 @@ fn a_daemon_that_gives_no_answer_of_the_rules_leaves_a_closed_point_closed() {
     }
 }
 
+/// Publishes in `home` the table of a list that holds the rules of the sanitizer and no other.
+fn publish_the_sanitizer(home: &Path) {
+    let (sanitizer, ..) = guarding();
+    let guards = Arc::new(HomeGuards::new(sanitizer));
+    let (_rules, said) = Rules::start_guarded(
+        home,
+        Ok(Definitions::default()),
+        Arc::new(NoProfiles),
+        false,
+        Arc::new(NoSpawns),
+        Some(guards),
+    )
+    .expect("the asker starts");
+    assert_eq!(said, Vec::<String>::new(), "the table is written");
+}
+
+/// A prompt and a result of a tool, each with a value of the vault.
+fn with_a_value() -> [Vec<u8>; 2] {
+    with_a_value_and("")
+}
+
+/// Those of [`with_a_value`] with `more` behind the value.
+fn with_a_value_and(more: &str) -> [Vec<u8>; 2] {
+    let said = format!("it is {VALUE}{more}");
+    let prompt = serde_json::json!({
+        "hook_event_name": "UserPromptSubmit", "session_id": "one", "cwd": "/work/shop",
+        "prompt": said,
+    });
+    let result = serde_json::json!({
+        "hook_event_name": "PostToolUse", "session_id": "one", "cwd": "/work/shop",
+        "tool_name": "Bash", "tool_input": {}, "tool_use_id": "toolu_1",
+        "tool_response": { "stdout": said, "stderr": "", "interrupted": false },
+    });
+    [prompt, result].map(|input| input.to_string().into_bytes())
+}
+
+/// Whether `output`, what the shim wrote for the input `n` of [`with_a_value`], holds the prompt, or gives the
+/// result in its shape with words in the place of its text, and says `why`.
+fn holds_back(n: usize, output: &[u8], why: Unsearched) -> bool {
+    let read: serde_json::Value = serde_json::from_slice(output)
+        .unwrap_or_else(|why| panic!("{why}: {}", String::from_utf8_lossy(output)));
+    assert!(!read.to_string().contains("planted"), "{read}");
+    if n == 0 {
+        let reason = read["reason"].as_str().unwrap_or_default();
+        return read["decision"] == "block" && reason.contains(why.words());
+    }
+    let given = &read["hookSpecificOutput"]["updatedToolOutput"];
+    let says = given["stdout"].as_str().unwrap_or_default();
+    says.starts_with(&format!("[withheld: it {}", why.words()))
+        && given["stderr"] == ""
+        && given["interrupted"] == false
+}
+
+/// A daemon took the hook of a launch, and nobody says in time what stands in the prompt or the result: it stays
+/// silent, it is busy, it ends before it answers, or it refuses the input. The prompt is held and words stand in
+/// the place of the result, and the frame names the rule.
+#[test]
+fn a_text_that_the_daemon_did_not_judge_is_held_back() {
+    for (said, why, dropped) in [
+        (None, Unsearched::Silent, false),
+        (
+            Some(answer("503 Service Unavailable", "{}")),
+            Unsearched::Nobody,
+            false,
+        ),
+        (Some(String::new()), Unsearched::Silent, false),
+        (
+            Some(answer("400 Bad Request", "{}")),
+            Unsearched::Nobody,
+            true,
+        ),
+    ] {
+        for ((n, input), rule) in with_a_value().iter().enumerate().zip([PROMPT, RESULT]) {
+            let what = format!("{rule}: {said:?}");
+            let mut around = of_the_launch(1, TESTED);
+            if said.is_none() {
+                // The connection stands long before the end of the longer wait, and maybe not at that of the first.
+                around.wait = Duration::ZERO;
+                around.waited = WAITED_ANSWER_WAIT;
+            }
+            let daemon = Daemon::start(said.clone());
+            let home = daemon.home.folder();
+            publish_the_sanitizer(home);
+            let (delivered, output) = shim_of(home, input, &around);
+            assert!(holds_back(n, &output, why), "{what}");
+            if dropped {
+                assert_eq!(delivered, Delivered::Dropped(Dropped::Refused), "{what}");
+                continue;
+            }
+            assert!(
+                matches!(delivered, Delivered::Spooled(_)),
+                "{what}: {delivered:?}"
+            );
+            let note = spooled_hook(home, 1).expect("the input is kept").note;
+            assert_eq!(note.closed.as_deref(), Some(rule), "{what}");
+        }
+    }
+}
+
+/// An input that is longer than one is handed over is judged by nobody, so the hook of a launch does what it does
+/// where no daemon answers. One that is longer than the shim reads goes on.
+#[test]
+fn an_input_over_the_bound_is_held_back_in_a_launched_session() {
+    let home = Home::new("shim-long").expect("a home of the test");
+    publish_the_sanitizer(home.folder());
+    let too_large = Delivered::Dropped(Dropped::TooLarge);
+    let long = |bytes: usize| with_a_value_and(&"a ".repeat(bytes / 2));
+    for (n, input) in long(HOOK_MOST).iter().enumerate() {
+        let (delivered, output) = shim_of(home.folder(), input, &of_the_launch(1, TESTED));
+        assert_eq!(delivered, too_large);
+        assert!(holds_back(n, &output, Unsearched::Long));
+        // At the hook of a session that the person started the harness goes on.
+        assert_eq!(shim(home.folder(), input), (too_large.clone(), Vec::new()));
+    }
+    let mut call: serde_json::Value =
+        serde_json::from_slice(&call_in("one", "Bash")).expect("JSON");
+    call["said"] = "a ".repeat(HOOK_MOST / 2).into();
+    let call = call.to_string().into_bytes();
+    let (delivered, output) = shim_of(home.folder(), &call, &of_the_launch(1, TESTED));
+    assert_eq!(delivered, too_large);
+    assert!(
+        refusal(&output).contains("sanitizer"),
+        "{}",
+        refusal(&output)
+    );
+    let [longer, _] = long(WHOLE_MOST);
+    let (delivered, output) = shim_of(home.folder(), &longer, &of_the_launch(1, TESTED));
+    assert_eq!((delivered, output), (too_large, Vec::new()));
+}
+
+/// The answer of the daemon that comes after the wait of an `async` point, and before the longer one of a text
+/// that is searched, goes to the harness.
+#[test]
+fn an_answer_that_comes_late_to_a_searched_text_goes_to_the_harness() {
+    for input in with_a_value() {
+        let daemon = Daemon::holding(answer("200 OK", GO_ON));
+        publish_the_sanitizer(daemon.home.folder());
+        let home = daemon.home.folder().to_owned();
+        let around = Around {
+            wait: Duration::ZERO,
+            closed: Duration::ZERO,
+            ..of_the_launch(1, TESTED)
+        };
+        // The first wait is over before the connection stands, and the shim asks once more for it.
+        let shim = thread::spawn(move || shim_of(&home, &input, &around));
+        daemon.heard();
+        daemon.let_go();
+        let ended = shim.join().expect("the shim ends");
+        assert_eq!(ended, (Delivered::Answered, GO_ON.as_bytes().to_vec()));
+    }
+}
+
+/// The home of a test in which the list holds the rules of the sanitizer, and nothing else stands.
+fn of_the_sanitizer() -> Home {
+    let home = Home::new("shim-searched").expect("a home of the test");
+    publish_the_sanitizer(home.folder());
+    home
+}
+
+/// Writes down that the process `process` began to serve `home` now.
+fn serves(home: &Path, process: u32) {
+    served(home, process, SystemClock.now());
+}
+
+/// Writes down that the process `process` began to serve `home` at `started_at`.
+fn served(home: &Path, process: u32, started_at: Timestamp) {
+    let kept = Kept {
+        port: 1,
+        process,
+        started_at,
+    };
+    write_kept(home, &kept).expect("the file is written");
+}
+
+/// Where no daemon is there, none in the home or none at the port that it had, a prompt goes on once the spool keeps
+/// it, with no rule named. A result never does: words stand in its place, and the frame names the rule.
+#[test]
+fn with_no_daemon_a_prompt_goes_on_and_a_result_does_not() {
+    let none = of_the_sanitizer;
+    let gone = || {
+        let home = of_the_sanitizer();
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| listener.local_addr())
+            .expect("a port of the system")
+            .port();
+        api_file(home.folder(), port);
+        // As a daemon that was killed leaves it.
+        serves(home.folder(), u32::MAX - 1);
+        home
+    };
+    // The system gave the number of its process to another, which was made after it.
+    let another = || {
+        let home = gone();
+        let long_ago = Timestamp::from_unix_millis(1_000).expect("a time");
+        served(home.folder(), std::process::id(), long_ago);
+        home
+    };
+    let homes: [(&str, &dyn Fn() -> Home); 3] = [
+        ("no daemon", &none),
+        ("nothing listens", &gone),
+        ("another has its number", &another),
+    ];
+    for (what, home) in homes {
+        for (n, input) in with_a_value().iter().enumerate() {
+            let home = home();
+            let (delivered, output) = shim_of(home.folder(), input, &of_the_launch(1, TESTED));
+            let is_kept = matches!(delivered, Delivered::Spooled(_));
+            assert!(is_kept, "{what}: {delivered:?}");
+            let closed = spooled_hook(home.folder(), 1)
+                .expect("it is kept")
+                .note
+                .closed;
+            if n == 0 {
+                assert_eq!((output.as_slice(), closed), (&b""[..], None), "{what}");
+            } else {
+                assert!(holds_back(n, &output, Unsearched::Silent), "{what}");
+                assert_eq!(closed.as_deref(), Some(RESULT), "{what}");
+            }
+        }
+    }
+}
+
+/// A prompt that the spool does not keep, or not in time, is held, since nobody would know that it went on.
+#[test]
+fn with_no_daemon_a_prompt_that_the_spool_does_not_keep_is_held() {
+    let launch = of_the_launch(1, TESTED);
+    let full = Around {
+        bound: Bound { bytes: 1 },
+        ..launch.clone()
+    };
+    // The harness started this one long ago, and cuts it off at any moment.
+    let late = Around {
+        made: Some(Timestamp::from_unix_millis(1_000).expect("a time")),
+        ..launch
+    };
+    let [prompt, _] = with_a_value();
+    for (around, why) in [(full, Dropped::SpoolFull), (late, Dropped::Unkept)] {
+        let home = of_the_sanitizer();
+        let (delivered, output) = shim_of(home.folder(), &prompt, &around);
+        assert_eq!(delivered, Delivered::Dropped(why));
+        assert!(holds_back(0, &output, Unsearched::Silent), "{why:?}");
+    }
+}
+
+/// A daemon that is there and did not judge the text opens nothing, whatever stands beside it: a word that it or
+/// another starts, a full queue at its port, or no word where it listens. Nor does another program at that port. The
+/// word of a start says when to try again.
+#[test]
+fn nothing_goes_on_past_a_daemon_that_is_there() {
+    let launch = of_the_launch(1, TESTED);
+    for (n, input) in with_a_value().iter().enumerate() {
+        let held = |what: &str, home: &Path, why: Unsearched| {
+            let (_, output) = shim_of(home, input, &launch);
+            assert!(holds_back(n, &output, why), "{what}: {n}");
+        };
+        // It took the connection and ended, and the next one starts.
+        let ended = Daemon::start(Some(String::new()));
+        publish_the_sanitizer(ended.home.folder());
+        let begun = Starting::begin(ended.home.folder());
+        held("one that starts", ended.home.folder(), Unsearched::Starts);
+        drop(begun);
+
+        for (code, why) in [
+            (ErrorCode::Busy, Unsearched::Nobody),
+            (ErrorCode::NotFound, Unsearched::Unknown),
+        ] {
+            let problem = serde_json::to_string(&Problem::new(code, "It is not judged."));
+            let said = answer("503 Service Unavailable", &problem.expect("JSON"));
+            // Each of them answers one hook.
+            let refuses = Daemon::start(Some(said.clone()));
+            publish_the_sanitizer(refuses.home.folder());
+            held("one that did not judge it", refuses.home.folder(), why);
+            // The same words stand in the refusal of a call, and none that let an agent wait for an answer.
+            let refuses = Daemon::start(Some(said));
+            publish_the_sanitizer(refuses.home.folder());
+            let (_, output) = shim_of(refuses.home.folder(), &call_in("one", "Bash"), &launch);
+            let (reason, is_unknown) = (refusal(&output), why == Unsearched::Unknown);
+            assert_eq!(reason.contains(ANOTHER_SESSION), is_unknown, "{reason}");
+            assert_eq!(reason.contains("another session is needed"), is_unknown);
+            assert_eq!(reason.contains("in time"), !is_unknown, "{reason}");
+        }
+
+        let other = Daemon::proving(Some(answer("200 OK", GO_ON)), Proves::Not);
+        publish_the_sanitizer(other.home.folder());
+        held("another program", other.home.folder(), Unsearched::Silent);
+
+        // It runs, and no connection to it stands.
+        let queue = of_the_sanitizer();
+        serves(queue.folder(), std::process::id());
+        held("a full queue", queue.folder(), Unsearched::Silent);
+    }
+}
+
+/// A daemon that ended before it answered is not taken for another program at its port, which has no proof to give.
+#[test]
+fn a_connection_that_ended_is_told_apart_from_another_program() {
+    let kind = |daemon: &Daemon| {
+        let (home, body) = (daemon.home.folder(), Arc::from(&b"{}"[..]));
+        let answered = post(home, "/hooks/claude-code", &[], &body, HEARD_WITHIN);
+        answered.expect_err("nobody answered").kind()
+    };
+    let ended = Daemon::start(Some(String::new()));
+    assert_eq!(kind(&ended), io::ErrorKind::UnexpectedEof);
+    let other = Daemon::proving(Some(answer("200 OK", GO_ON)), Proves::Not);
+    assert_eq!(kind(&other), io::ErrorKind::InvalidData);
+}
+
+/// Where the list holds no rule of the sanitizer, and at a hook that is not that of a launch, a text goes on as before,
+/// with the daemon silent or gone.
+#[test]
+fn no_text_is_held_without_a_rule_that_searches_it() {
+    let short = |around: Around| Around {
+        wait: Duration::from_millis(1),
+        waited: Duration::from_millis(2),
+        ..around
+    };
+    for input in with_a_value() {
+        let goes_on = |what: &str, home: &Path, around: &Around| {
+            let (delivered, output) = shim_of(home, &input, &short(around.clone()));
+            let is_kept = matches!(delivered, Delivered::Spooled(_));
+            assert!(is_kept, "{what}: {delivered:?}");
+            assert_eq!(output, b"", "{what}");
+            let note = spooled_hook(home, 1).expect("the input is kept").note;
+            assert_eq!(note.closed, None, "{what}");
+        };
+        let silent = Daemon::start(None);
+        publish_a_rule(silent.home.folder(), Unreachable::Closed);
+        goes_on(
+            "no such rule",
+            silent.home.folder(),
+            &of_the_launch(1, TESTED),
+        );
+
+        let silent = Daemon::start(None);
+        publish_the_sanitizer(silent.home.folder());
+        goes_on("the hook of setup", silent.home.folder(), &around(1));
+
+        goes_on(
+            "the same, no daemon",
+            of_the_sanitizer().folder(),
+            &around(1),
+        );
+    }
+}
+
+/// What the shim does past its answer has a bound, and one that is over leaves no time to begin.
+#[test]
+fn what_takes_too_long_is_not_waited_for() {
+    let (ends, ended) = mpsc::channel::<()>();
+    let waits = move || ended.recv().is_ok();
+    assert_eq!(done_within(Some(Duration::from_millis(20)), waits), None);
+    drop(ends);
+    let never = || panic!("nothing is begun");
+    assert_eq!(done_within(Some(Duration::ZERO), never), None::<()>);
+    assert_eq!(done_within(Some(HEARD_WITHIN), || 7), Some(7));
+    assert_eq!(done_within(None, || 7), Some(7));
+
+    let made = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
+    let at = Timestamp::from_unix_millis(made.unix_millis() + 1_000).expect("a time");
+    let clock = SimulatedClock::new(at);
+    let launch = Around {
+        made: Some(made),
+        ..of_the_launch(1, TESTED)
+    };
+    let left = |around: &Around, input: &str| {
+        let waited = Duration::from_millis(900);
+        around.keeps_for((CLAUDE_CODE, input.as_bytes()), waited, &clock)
+    };
+    let end = r#"{"hook_event_name":"SessionEnd"}"#;
+    assert_eq!(left(&launch, "{}"), Some(Duration::from_millis(3_800)));
+    assert_eq!(left(&launch, end), Some(Duration::from_millis(300)));
+    // Where the system does not say when the shim began, the wait before the keep is taken off.
+    let unknown = Around {
+        made: None,
+        ..launch.clone()
+    };
+    assert_eq!(left(&unknown, "{}"), Some(Duration::from_millis(3_600)));
+    assert_eq!(left(&unknown, end), Some(Duration::from_millis(100)));
+    assert_eq!(launch.counts_for(), Some(Duration::from_millis(100)));
+    let setup = Around {
+        stated: None,
+        ..launch
+    };
+    assert_eq!(left(&setup, "{}"), None);
+    assert_eq!(setup.counts_for(), None);
+}
+
+/// The hook of a launch waits a second in all for a text that is searched, cut by the budget of the hook, and as
+/// long as before at a harness that has no such hook.
+#[test]
+fn the_wait_for_a_searched_text_is_a_second_and_leaves_room_in_the_budget() {
+    let here = Around::here(CLAUDE_CODE, &[]);
+    let made = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
+    let after = |spent: i64, harness: &str| {
+        let at = Timestamp::from_unix_millis(made.unix_millis() + spent).expect("a time");
+        let around = Around {
+            made: Some(made),
+            ..here.clone()
+        };
+        around.searched_for(harness, &SimulatedClock::new(at))
+    };
+    assert_eq!(after(0, CLAUDE_CODE), WAITED_ANSWER_WAIT);
+    assert_eq!(after(4_000, CLAUDE_CODE), Duration::from_millis(500));
+    assert_eq!(after(4_800, CLAUDE_CODE), ANSWER_WAIT);
+    assert_eq!(after(0, "another"), ANSWER_WAIT);
+}
+
 /// Publishes in `home` the table of a list whose router is at `level`, with a rule that closes the point of a
 /// call where `closes` says so.
 fn publish_the_router(home: &Path, level: Option<Level>, closes: bool) {
@@ -2018,14 +2431,18 @@ fn with_no_daemon_a_call_of_a_worker_goes_by_the_level_of_the_router() {
 
 /// So the shim does where a daemon is up and its answer does not come in time or is none, and it adds nothing
 /// to one that comes. Where the daemon refused the input itself, which it would again, the words say so and do not
-/// ask for the same call.
+/// ask for the same call, and neither do they where no launch has the session.
 #[test]
 fn the_shim_refuses_a_worker_where_the_daemon_gives_no_answer_and_adds_nothing_to_one() {
     const AGAIN: &str = "Make the same call again";
     let input = Some((INPUT_REFUSED, "Do not make the same call again"));
     let none = Some((NO_ANSWER, AGAIN));
+    let another = Some((ANOTHER_SESSION, "another session is needed"));
+    let of_no_launch = Problem::new(ErrorCode::NotFound, "No launch has it.");
+    let of_no_launch = serde_json::to_string(&of_no_launch).expect("JSON");
     for (status, says) in [
         (None, none),
+        (Some("503 Of No Launch"), another),
         (Some("503 Service Unavailable"), none),
         (Some("400 Bad Request"), input),
         (Some("404 Not Found"), input),
@@ -2035,7 +2452,12 @@ fn the_shim_refuses_a_worker_where_the_daemon_gives_no_answer_and_adds_nothing_t
     ] {
         for level in [Level::Enforce, Level::Advise] {
             let what = format!("{status:?}, {level:?}");
-            let daemon = Daemon::start(status.map(|status| answer(status, "{}")));
+            let body = if says == another {
+                of_no_launch.as_str()
+            } else {
+                "{}"
+            };
+            let daemon = Daemon::start(status.map(|status| answer(status, body)));
             publish_the_router(daemon.home.folder(), Some(level), false);
             let mut around = of_the_launch(1, TESTED);
             if status.is_none() {
