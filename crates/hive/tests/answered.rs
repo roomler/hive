@@ -53,6 +53,7 @@ use hive::daemon::ruled::Launches;
 use hive::daemon::served::{Deciding, Through, Write};
 use hive::daemon::sources::{SystemClock, SystemEntropy, pause};
 use hive::enforce::launch::Left;
+use hive::sanitizer::HomeSanitizer;
 use hive_adapter::{AdapterLevel, Capability, Cx, HarnessVersion, Launch, Observed, Tree};
 use hive_api::server::read::World;
 use hive_claude::adapter::{declaration, harness};
@@ -247,6 +248,7 @@ impl Orchard {
             runs: Some(Arc::clone(&own) as Arc<dyn Runs>),
             program: Some(self.program.clone()),
             bodies: Some(own),
+            sanitizer: Some(HomeSanitizer::of(&self.home, Arc::new(SystemClock))),
             ..LaunchSeams::default()
         }
     }
