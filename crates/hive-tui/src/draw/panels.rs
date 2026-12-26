@@ -367,7 +367,7 @@ fn needs_cells(row: &NeedsRow) -> Vec<(String, Ink, Fit)> {
         .map(|left| format!("cold in {left}"))
         .unwrap_or_default();
     let mark = row.mark.map_or(String::new(), |mark| format!(", {mark}"));
-    let wait = if row.open { Ink::Alarm } else { Ink::Dim };
+    let wait = if row.alarm { Ink::Alarm } else { Ink::Dim };
     vec![
         (row.number.to_string(), Ink::Dim, Fit::Figure),
         (row.who.clone(), Ink::Strong, Fit::Name),
@@ -1832,13 +1832,13 @@ mod tests {
     }
 
     #[test]
-    fn a_row_that_waits_for_the_person_is_an_alarm_and_no_other_is() {
+    fn a_row_that_asks_something_of_the_person_is_an_alarm_and_no_other_is() {
         let mut row = sample_page().needs_you[0].clone();
-        for (open, want) in [(true, Ink::Alarm), (false, Ink::Dim)] {
-            row.open = open;
+        for (alarm, want) in [(true, Ink::Alarm), (false, Ink::Dim)] {
+            row.alarm = alarm;
             let (wait, ink, _) = needs_cells(&row).swap_remove(3);
             assert!(wait.starts_with(row.what), "{wait}");
-            assert!(ink == want, "open {open}");
+            assert!(ink == want, "alarm {alarm}");
         }
     }
 
