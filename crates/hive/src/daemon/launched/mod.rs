@@ -19,6 +19,8 @@
 //! - [`commands`]: the commands of the sessions, launch, prompt, interrupt and stop, answered over
 //!   what the part holds, and the seams through which a launch goes.
 
+#[cfg(test)]
+pub(crate) mod closed;
 pub mod commands;
 pub mod keeper;
 pub mod part;
@@ -42,6 +44,38 @@ fn unread_error(error: &serde_json::Error) -> std::io::Error {
 
 #[cfg(test)]
 mod tests {
+    use hive_testkit::runner::home::Home;
+
+    use hive_claude::launch::brings::brings;
+    use hive_claude::launch::profile::Settings;
+
+    use super::closed;
+
+    /// What the folders of a test bring ends at its own: the agent above them is not found, and is found once
+    /// they are no checkout of their own any more.
+    #[test]
+    fn a_test_looks_for_nothing_above_its_own_folders() {
+        let home = Home::new("closed").expect("a home of the test");
+        let [profile, work] = ["profile", "work"].map(|name| home.folder().join(name));
+        let shop = work.join("shop");
+        for made in [&profile, &shop] {
+            std::fs::create_dir_all(made).expect("a folder of the test");
+        }
+        closed::above(&work);
+        let found = || {
+            let brings = brings(&profile, &shop, &Settings::default(), None);
+            assert_eq!(brings.unread().count(), 0);
+            Vec::from_iter(brings.found().iter().map(|one| one.place.clone()))
+        };
+        assert_eq!(found(), Vec::<String>::new());
+        std::fs::remove_dir(work.join(".git")).expect("it is a checkout no more");
+        let found = found();
+        assert!(
+            found.iter().any(|place| place.contains("above.md")),
+            "{found:?}"
+        );
+    }
+
     #[test]
     fn an_error_of_a_text_quotes_no_value_of_it() {
         let error = serde_json::from_str::<Vec<u8>>("[1,\n \"damson\"]").expect_err("no bytes");

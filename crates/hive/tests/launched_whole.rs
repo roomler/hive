@@ -24,7 +24,11 @@
 //!
 //! The daemon runs with a folder of the test as the home folder of its user, and with a path that holds
 //! the fake harness first. No variable of a harness and none of Hive's goes along from the environment of
-//! the test, so nothing here reaches a real one.
+//! the test, so nothing here reaches a real one. What a launch brings is looked for in the folders above its
+//! workspace too, so the folder of the workspaces is closed above ([`closed::above`]).
+
+#[path = "../src/daemon/launched/closed.rs"]
+mod closed;
 
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -94,6 +98,7 @@ impl Whole {
         for made in ["home", "user/.claude", "work/shop", "bin"] {
             std::fs::create_dir_all(below(root.folder(), made)).expect("a folder of the test");
         }
+        closed::above(&below(root.folder(), "work"));
         let claude =
             below(root.folder(), "bin").join(format!("claude{}", std::env::consts::EXE_SUFFIX));
         let built = program().unwrap_or_else(|why| panic!("{why:?}"));
