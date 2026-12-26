@@ -111,7 +111,7 @@ test("a conversation shows the items of its session that wait, that of a worker 
   const one = item("allow", "x");
   assert.ok(isOf(one, session) && !isOf(one, worker) && isOf({ ...one, agent: "a2" }, worker) && isOf({ ...one, agent: "a2" }, session));
   assert.ok(isOf({ ...one, state: "taken" }, session), "a rule answered it, and the person may overturn that");
-  for (const other of [{ ...one, session: "s2" }, { ...one, state: "answered" as const }, { ...one, state: "withdrawn" as const }, { ...one, kind: { kind: "done" as const } }]) assert.ok(!isOf(other as InboxItemView, session));
+  for (const other of [{ ...one, session: "s2" }, { ...one, state: "answered" as const }, { ...one, state: "answered" as const, answer: { event: "e", at: "2027-01-15T21:00:00Z", by: { kind: "person", person: "p" }, choice: 0, went: { kind: "needs_words" as const } } }, { ...one, state: "withdrawn" as const }, { ...one, kind: { kind: "done" as const } }]) assert.ok(!isOf(other as InboxItemView, session));
   assert.deepEqual([overItem(one), overItem(item("answer", "x")), overItem({ ...one, kind: { kind: "plan" } } as InboxItemView)], ["The session asks for your permission.", "The session asks you.", "The session needs you."]);
 });
 

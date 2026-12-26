@@ -12,16 +12,17 @@ import type { Api } from "../../../../api/client.ts";
 import type { InboxItemView, InboxItemViewPage } from "../../../../api/generated.ts";
 import type { Shell } from "../../../../shell/context.ts";
 import type { Whose } from "../../../../transcript/place.ts";
-import { isAsked, takesOf } from "../answer.ts";
+import { takesAnswer } from "../../model/went.ts";
+import { isAsked } from "../answer.ts";
 import { AGAIN_MOST_MS, Follow, type Given, inTime } from "../follow.ts";
 
 /** How many items one answer gives. */
 const PAGE = 200;
 
-/** Whether an item is one that a conversation shows: of its session, waiting, and of its worker where it is that of
+/** Whether an item is one that a conversation shows: of its session, waiting and not answered by the person, and of its worker where it is that of
  * one. That of the session shows what a worker in it asks as well, since the session waits for it. */
 export function isOf(item: InboxItemView, whose: Whose): boolean {
-  return item.session === whose.session && item.kind.kind !== "done" && takesOf(item.state) && (whose.agent === null || item.agent === whose.agent);
+  return item.session === whose.session && item.kind.kind !== "done" && takesAnswer(item.state, null) && (whose.agent === null || item.agent === whose.agent);
 }
 
 /** What stands over an item in its conversation. */

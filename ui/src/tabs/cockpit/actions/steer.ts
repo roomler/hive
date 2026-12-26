@@ -23,6 +23,10 @@ export type Stand =
   /** The daemon took it: the event that records it is kept. It acts on the session after that, and
    * says a failure in its log alone, so the page does not say yet that the session stopped. */
   | { at: "taken" }
+  /** The daemon says that the session was given an answer, as `why` says. */
+  | { at: "arrived"; why: string }
+  /** An answer came too late, or nobody knows whether it did, as `why` says. */
+  | { at: "late"; why: string }
   /** The daemon says that the session ended. */
   | { at: "ended" }
   /** The daemon says that it knows no such session. */
@@ -36,7 +40,7 @@ export type Stand =
   | { at: "unknown"; why: string };
 
 /** Where a command stands that the person should look at. */
-export const ALARMS: readonly Stand["at"][] = ["refused", "unknown", "still", "gone"];
+export const ALARMS: readonly Stand["at"][] = ["refused", "unknown", "still", "gone", "late"];
 
 /** A session as its row names it. */
 export interface Row {
@@ -179,11 +183,28 @@ export function nothingDone(error: Refused): boolean {
   return !error.again && (error.status < 500 || error.problem?.error === "busy" || error.problem?.error === "not_built");
 }
 
-/** What became of a command that brought an error. */
-export function broke(deed: Deed, error: unknown): Stand {
+/** An id in words of the daemon. */
+const ID = /\b[0-9a-f]{8}-[0-9a-f]{4}-/;
+
+/** What is said of an answer that is not the first since the person read the item. */
+export const CONFLICT = "This item was answered meanwhile. Open it again to read that answer before you give another.";
+
+/** What is said beside an answer in the place of another one of which nobody knows whether the daemon took it. */
+export const MAY_STAND = "The answer before it may stand then.";
+
+/** What is said of one that came once the item waited no longer. */
+export const TOO_LATE = "Your answer came too late: the item no longer waits, and one that was given before it stands. Look at the session.";
+
+/** What became of a command that brought an error. `over` is the answer in whose place one was given. */
+export function broke(deed: Deed, error: unknown, over?: { event: string | null }): Stand {
   const { done, on } = WORDS[deed];
   if (!(error instanceof Refused)) return { at: "unknown", why: `The daemon did not answer, so the ${on} may be ${done} all the same.` };
   const said = error.problem?.message ?? `The daemon answered ${error.status}.`;
-  if (nothingDone(error)) return { at: "refused", why: `Not ${done}. ${said}` };
+  if (nothingDone(error)) {
+    if (deed === "answer" && error.problem?.error === "command_conflict") return { at: "refused", why: `Not ${done}. ${CONFLICT}` };
+    if (over === undefined) return { at: "refused", why: `Not ${done}. ${said}` };
+    // The daemon names the answer in force by its id, which tells the person nothing.
+    return { at: "refused", why: `Not ${done}. ${ID.test(said) ? TOO_LATE : `The answer before yours stands. ${said}`}` };
+  }
   return { at: "unknown", why: `${said} The ${on} may be ${done} all the same${error.again ? ", since the command was sent before that and brought no answer" : ""}.` };
 }

@@ -14,6 +14,9 @@ import type { InboxItemViewPage } from "../../../src/api/generated.ts";
 import { engineOf, type Sent, type Tab } from "../../kit/ends/driver.ts";
 import { launch } from "../../kit/ends/playwright.ts";
 import { opening, server } from "../../kit/ends/servers.ts";
+import { MAY_BE_LATE } from "../../../src/tabs/cockpit/actions/answer.ts";
+import { TELLS } from "../../../src/tabs/cockpit/actions/late.ts";
+import { CONFLICT } from "../../../src/tabs/cockpit/actions/steer.ts";
 
 /** The golden log of a run with an item that waits, with options, at a checkpoint. */
 const LOG = "export-214";
@@ -70,13 +73,14 @@ async function reads(tab: Tab, short = false): Promise<number> {
 
 /** The item that waits. `leaves` takes it from every later read of the inbox and lets the log go on, so that
  * the page reads again. `turns` lets the log go on by a few events, and has the item in every later read of
- * the inbox in another state. `now` gives the daemon's time. */
+ * the inbox in another state, answered with `answer` where it names one, until the session has that answer. One
+ * that the daemon then takes from the page stands in its place. `now` gives the daemon's time. */
 interface Waits {
   id: string;
   number: number;
   options: number;
   leaves: () => Promise<void>;
-  turns: (state: string) => Promise<void>;
+  turns: (state: string, answer?: object) => Promise<void>;
   now: () => Promise<number>;
 }
 
@@ -113,7 +117,7 @@ async function onItem(words: string, then: (tab: Tab, item: Waits) => Promise<vo
       if (words !== "") {
         await tab.run(`{
           const json = Response.prototype.json, text = Response.prototype.text;
-          const other = (body, url) => { if (Array.isArray(body?.items)) body.items = body.items.filter((one) => one.item !== globalThis.left); if (globalThis.turned && new URL(url).pathname === "/v1/inbox") body.items.unshift(globalThis.turned); const item = body?.item; if (item?.said) { ${words} } return body; };
+          const other = (body, url) => { if (globalThis.turned?.answer && url.endsWith("/answer") && typeof body?.event === "string") Object.assign(globalThis.turned.answer, { event: body.event, choice: globalThis.bodies.at(-1) }); if (Array.isArray(body?.items)) body.items = body.items.filter((one) => one.item !== globalThis.left); if (globalThis.turned && !["reached", "earlier", "gone"].includes(globalThis.turned.answer?.went?.kind) && new URL(url).pathname === "/v1/inbox") body.items.unshift(structuredClone(globalThis.turned)); const item = body?.item; if (item?.said) { ${words} } return body; };
           Response.prototype.json = async function () { return other(await json.call(this), this.url); };
           Response.prototype.text = async function () { const body = await text.call(this); try { return JSON.stringify(other(JSON.parse(body), this.url)); } catch { return body; } };
           null
@@ -126,8 +130,8 @@ async function onItem(words: string, then: (tab: Tab, item: Waits) => Promise<vo
         for (const after of later.splice(0)) await running.release?.(after);
       };
       const turned = found;
-      const turns = async (state: string): Promise<void> => {
-        await tab.run(`globalThis.turned = ${JSON.stringify({ ...turned, state, answer: state === "taken" ? BY_RULE : null })}; null`);
+      const turns = async (state: string, answer: object | null = state === "taken" ? BY_RULE : null): Promise<void> => {
+        await tab.run(`globalThis.turned = ${JSON.stringify({ ...turned, state, answer })}; null`);
         await tab.run(`globalThis.left = ${JSON.stringify(item)}; null`);
         after += 7;
         assert.ok(after < later[0]!, "the log goes on after the item was raised");
@@ -373,6 +377,82 @@ test("an item that was answered loses its buttons where it stands, says so, and 
     const focus = await tab.focused();
     assert.match(`${focus.role} ${focus.name}`, /^heading Needs you /);
     assert.deepEqual(commands(tab), []);
+  });
+});
+
+test("an answered item whose session may wait takes a refusal in the place of a yes, and what is open follows how far the answer came with no event", async () => {
+  // Every read of the item holds the answer of the list, as far as the flow lets it come.
+  await onItem(`${permission(1)} if (globalThis.turned) { item.state = "answered"; item.answer = structuredClone(globalThis.turned.answer); }`, async (tab, item) => {
+    const row = rowOf(item.id);
+    const place = `.cockpit .panel.needs li[data-id="${item.id}"]`;
+    const yes = { event: "019af463-8f9b-7961-8203-040506070898", by: { kind: "person", person: "019af463-8f9b-7961-8203-040506070897" }, at: new Date(await item.now()).toISOString(), choice: 0, went: { kind: "on_its_way" } };
+    /** The answer comes as far as `word`, and no event says so. */
+    const comes = (word: string): Promise<unknown> => tab.run(`globalThis.turned.answer.went.kind = ${JSON.stringify(word)}; null`);
+    const only = (words: string): Promise<unknown> => tab.waitFor(([of, want]) => document.querySelector(of)?.textContent === want, [`${OPEN} .only`, words] as const);
+    await item.turns("answered", yes);
+    await tab.waitFor((of) => [...document.querySelectorAll(of)].some((note) => note.textContent === "on its way to the session"), `${place} > .note`);
+    assert.deepEqual(await tab.texts(`${row} > button:not(.gone)`), ["Answer", "Put aside"]);
+
+    // It is open on the refusal alone, and says what its row learns while the focus stands.
+    await tab.click(`${row} > button:nth-of-type(1)`);
+    await tab.wait(`${OPEN} .options li`);
+    assert.deepEqual(await tab.texts(`${OPEN} .send > button`), ["Answer 2"]);
+    await only(`This item was answered with option 1: on its way to the session. Hive gives that answer to the session by itself while its request waits, so it is not offered again. ${MAY_BE_LATE}`);
+    assert.deepEqual(await tab.contrast(), []);
+    for (let step = 0; step < 12 && (await tab.focused()).name !== "Answer 2"; step += 1) await tab.press("Tab");
+    await comes("not_reached");
+    await only(`This item was answered with option 1: not in the session yet, and given again by itself. Hive gives that answer to the session by itself while its request waits, so it is not offered again. ${MAY_BE_LATE}`);
+    assert.equal((await tab.focused()).name, "Answer 2");
+    await comes("another_call");
+    await only("This item was answered with option 1: not given, as the call that waits is not the one that this item shows. No yes goes to the call that waits, so it can only be refused here.");
+    assert.equal((await tab.focused()).name, "Answer 2");
+
+    // The server holds no such answer, so it refuses one that names it as the one that was read.
+    await meant(tab, `${OPEN} .send > button`, () => tab.press("Enter"));
+    await says(tab, `Not answered. ${CONFLICT}`);
+    assert.deepEqual([sentOf(tab), await tab.run("globalThis.bodies")], [[`/v1/inbox/${item.id}/answer`], [1]]);
+
+    // The answer arrives while the item is open: the list gives the item no more, with no event, and the item takes
+    // no other answer from then on.
+    await tab.click(`${row} > button:nth-of-type(1)`);
+    await tab.wait(`${OPEN} .options li`);
+    await comes("reached");
+    await tab.waitFor((of) => document.querySelector(of)?.textContent === "This item was answered: the session was given it. It takes no other answer.", `${OPEN} > .foot > [role=status]`);
+    await tab.wait(`.cockpit .panel.needs:not(:has(li[data-id="${item.id}"]))`);
+    assert.equal(commands(tab).length, 1);
+  });
+});
+
+test("a refusal that came after the session had the yes is told under the list once its item has left", async () => {
+  await onItem(`${permission(1)} if (globalThis.turned) { item.state = "answered"; item.answer = structuredClone(globalThis.turned.answer); }`, async (tab, item) => {
+    const row = rowOf(item.id);
+    const yes = { event: "019af463-8f9b-7961-8203-040506070898", by: { kind: "person", person: "019af463-8f9b-7961-8203-040506070897" }, at: new Date(await item.now()).toISOString(), choice: 0, went: { kind: "on_its_way" } };
+    await item.turns("answered", yes);
+    await tab.click(`${row} > button:nth-of-type(1)`);
+    await tab.wait(`${OPEN} .options li`);
+    // The daemon of the flow holds no answer to the item, so the page's refusal goes to it as the first one.
+    await tab.run(`{ const write = JSON.stringify; JSON.stringify = (value, ...rest) => write(value !== null && typeof value === "object" && "seen" in value ? { ...value, seen: null } : value, ...rest); null }`);
+    await meant(tab, `${OPEN} .send > button`, () => tab.click(`${OPEN} .send > button`));
+    await says(tab, `The answer is sent. ${TELLS}`);
+    // It stands beside whatever else becomes of the item, and is not put away before it is known.
+    assert.deepEqual(await tab.texts(`${row} > button:not(.gone)`), ["Answer", "Put aside"]);
+    await tab.click(`${row} > button:nth-of-type(2)`);
+    await meant(tab, `${OPEN} .does:nth-of-type(1) .send > button`, () => tab.click(`${OPEN} .does:nth-of-type(1) .send > button`));
+    await says(tab, "The item is put aside.");
+    await says(tab, `The answer is sent. ${TELLS}`);
+    assert.deepEqual(await tab.texts(`${row} > button:not(.gone)`), ["Answer", "Put aside", "Put away"]);
+    await tab.run(`globalThis.turned.answer.went = { kind: "earlier", event: ${JSON.stringify(yes.event)} }; null`);
+    const late = "The session had your yes before this refusal, and goes on by it.";
+    // The row leaves, and the words stand at the foot of the panel as an alarm, until the person puts them away.
+    await tab.wait(`.cockpit .panel.needs:not(:has(li[data-id="${item.id}"]))`);
+    const line = ".cockpit .panel.needs .became-of li";
+    await tab.wait(`${line} > .alarm`);
+    const all = await tab.texts(`${line} > p`);
+    assert.deepEqual([all.length, all.filter((one) => one.endsWith(late)).length, all.filter((one) => one.endsWith("The item is put aside.")).length], [2, 1, 1]);
+    assert.deepEqual(await tab.contrast(), []);
+    await tab.click(`${line}:has(> .alarm) > button`);
+    await tab.wait(`.cockpit .panel.needs:has(.became-of li):not(:has(.became-of .alarm))`);
+    assert.equal(commands(tab).length, 2);
   });
 });
 

@@ -8,11 +8,13 @@
 // The words of the item are words of an agent. The page draws them as the row does: each in its box,
 // and what Hive says of them outside (`../panels/Words.vue`).
 
-import type { InboxItemView, ItemState, Words } from "../../../api/generated.ts";
+import type { InboxItemView, Words } from "../../../api/generated.ts";
 import { plain } from "../model/page.ts";
 import type { OptionRow, Text } from "../model/rows.ts";
+import { takesAnswer, wentOf, wentSaid, type WentWord } from "../model/went.ts";
 import { ANSWER, type Asks, asksOf } from "./asked.ts";
 import type { Order } from "./commands.ts";
+import type { Answer, Over } from "./late.ts";
 import { agentSaid, namesOf, type Row, type Where, whoSaid } from "./steer.ts";
 
 /** What the person does with an item. */
@@ -78,6 +80,15 @@ export const NO_REFUSAL = "Not all of what this permission asks is shown here, a
 export const NOT_KNOWN = "This permission has an option that Hive does not know, so it is answered in its own terminal.";
 /** What stands there where the item goes back by attaching to its terminal alone. */
 export const TERMINAL = "This item is answered in the terminal of its session alone.";
+/** What stands before the refusal of a call that takes no yes, as the answer in force found. */
+export const NO_YES = "No yes goes to the call that waits, so it can only be refused here.";
+/** What stands before the options where the one that the person gave already is left out. */
+export const GIVEN = "Hive gives that answer to the session by itself while its request waits, so it is not offered again.";
+
+/** What is said before another answer where the session may have the one in force already. */
+export const MAY_BE_LATE = "Where the session has that answer already it goes on by it, and what you answer now comes too late. The page says so afterwards.";
+/** The words for how far an answer came by which the session has an answer, may have it, or gets it at any moment. */
+const MAY_HAVE: readonly WentWord[] = ["on_its_way", "not_reached", "unknown", "reached", "earlier"];
 
 /** Whether an option refuses a permission, which the person may do before they read the whole. */
 export function refuses(item: InboxItemView, option: OptionRow): boolean {
@@ -96,8 +107,34 @@ function isLast(options: readonly OptionRow[], option: OptionRow): boolean {
  * grant nothing, so the daemon refuses them.
  *
  * A question of the session comes as a permission too (`asked.ts`). The person's words answer it, and a yes would
- * answer nothing, so its one option is the refusal. */
+ * answer nothing, so its one option is the refusal.
+ *
+ * An answered item whose session may wait still takes another answer in the place of the one in force
+ * (`takesAnswer`), and never the same one of the person again, which would change nothing. Where that one found that
+ * the call takes no yes, whoever gave it, the refusal alone is offered. Where the session has an answer, or may have
+ * one by a word that the page does not know, nothing is offered. */
 export function offerOf(item: InboxItemView): Offer {
+  const offer = offerOfOpen(item);
+  const word = wentOf(item);
+  const force = item.answer;
+  const late = word !== null && MAY_HAVE.includes(word) ? MAY_BE_LATE : null;
+  const said = (...only: (string | null)[]): string | null => only.filter((one) => one !== null).join(" ") || null;
+  if (item.state === "taken") return { ...offer, only: said(offer.options.length > 0 ? late : null, offer.only) };
+  if (item.state !== "answered" || force == null || word === null) return offer;
+  const how = `This item was ${howOf(item)}: ${wentSaid(word)}.`;
+  const answered = offer.answer === null ? null : "answered";
+  if (!takesAnswer(item.state, word)) return { ...offer, options: [], words: false, only: how, answered };
+  const noYes = word === "needs_words" || word === "another_call";
+  const options = offer.options.filter((option) => (noYes ? refuses(item, option) : force.by.kind === "rule" || option.number !== (force.choice ?? -1) + 1));
+  const isGiven = !noYes && options.length < offer.options.length;
+  const writes = offer.words && !noYes;
+  // That a yes is of no use says already why the refusal stands alone.
+  const alone = noYes && options.length > 0 ? said(NO_YES, offer.only?.endsWith(BY_PLACE) === true ? BY_PLACE : null) : offer.only;
+  return { ...offer, options, words: writes, only: said(how, isGiven ? GIVEN : null, options.length > 0 || writes ? late : null, alone), answered };
+}
+
+/** What an item offers that nobody answered, or whose answer the person may overturn. */
+function offerOfOpen(item: InboxItemView): Offer {
   const options = optionsOf(item);
   const question = textOf(item.said?.question);
   const given = { question, answered: answeredOf(item), answer: textOf(item.said?.answer), words: false, only: null, asks: null };
@@ -118,37 +155,74 @@ export function isAsked(item: InboxItemView): boolean {
   return item.kind.kind === "permission" && item.way.kind !== "attach" && first?.cut === false && first.text === ANSWER;
 }
 
+/** That an item was answered, how, and by which rule where one did. */
+function howOf(item: InboxItemView): string {
+  const force = item.answer!;
+  const how = force.choice == null ? "answered in words" : `answered with option ${force.choice + 1}`;
+  return force.by.kind === "rule" ? `${how} by the rule ${force.by.rule}` : how;
+}
+
 /** What Hive says of the answer in force, or `null` where there is none. */
 function answeredOf(item: InboxItemView): string | null {
+  if (item.answer == null) return null;
+  return item.answer.by.kind === "rule" ? `${howOf(item)}, and open to be overturned` : howOf(item);
+}
+
+/** What a choice says to a permission, in one word, or that it is an answer where it is neither a yes nor a refusal. */
+function choiceSaid(item: InboxItemView, choice: number | null): Answer["says"] {
+  const option = choice === null || item.kind.kind !== "permission" ? undefined : optionsOf(item)[choice];
+  return option === undefined ? "answer" : refuses(item, option) ? "refusal" : says(option, ALLOW) ? "yes" : "answer";
+}
+
+/** What an answer with `choice` takes the place of, where the item as the person read it was answered before. */
+export function overAnswer(item: InboxItemView, choice: number | null): Over | undefined {
   const force = item.answer;
-  if (force == null) return null;
-  const how = force.choice == null ? "answered in words" : `answered with option ${force.choice + 1}`;
-  return force.by.kind === "rule" ? `${how} by the rule ${force.by.rule}, and open to be overturned` : how;
+  if (force == null) return undefined;
+  const answer = (event: string | null, of: number | null, rule: string | null): Answer => {
+    const says = choiceSaid(item, of);
+    return { event, choice: of, says, whose: rule === null ? `your ${says}` : `the ${says} of the rule ${rule}` };
+  };
+  return { before: answer(force.event, force.choice ?? null, force.by.kind === "rule" ? force.by.rule : null), now: answer(null, choice, null), told: wentOf(item) !== null };
+}
+
+/** What an item takes, in one text. */
+function takenBy(item: InboxItemView): string {
+  const { options, words } = offerOf(item);
+  return JSON.stringify([options.map((option) => option.number), words]);
+}
+
+/** What the person reads of an item, with the answer in force of `item`, a later read of it, and how far that came. */
+export const withAnswerOf = (item: InboxItemView, read: InboxItemView): InboxItemView => ({ ...read, state: item.state, answer: item.answer });
+
+/** Whether a later read of an item says another text where both hold it whole. An item is raised once and its words
+ * stay, so none is known to come so: it is held here since a yes must go to nothing but what was read. */
+function saysOther(item: InboxItemView, read: InboxItemView): boolean {
+  const texts = ({ said, options }: InboxItemView): (Words | null | undefined)[] => [said?.question, ...options.flatMap((_, place) => [said?.options[place]?.text, said?.options[place]?.then])];
+  const later = texts(item);
+  return texts(read).some((text, at) => text != null && !text.cut && later[at]?.cut === false && later[at].text !== text.text);
 }
 
 /** Why an item takes no answer and is put aside no more, or `null` where it still waits. `read` is the
- * item as the person reads it: an answer that came since is one that they have not seen. */
-export function overOf(item: InboxItemView, read: InboxItemView): string | null {
+ * item as the person reads it: an answer that came since is one that they have not seen. What it takes counts for
+ * an answer alone, since an item that waits is put aside whatever it takes. */
+export function overOf(item: InboxItemView, read: InboxItemView, deed: ItemDeed = "answer"): string | null {
+  const word = wentOf(item);
   switch (item.state) {
     case "withdrawn":
       return "This item was withdrawn, as what it asked about went away. It takes no answer.";
     case "expired":
       return "This item has expired. It takes no answer.";
     case "answered":
-      return "This item was answered, and takes no other answer.";
     case "open":
     case "taken":
-      return (item.answer?.event ?? null) === (read.answer?.event ?? null) ? null : "This item was answered meanwhile. Close it and open it again to read that answer before you give another.";
+      if (!takesAnswer(item.state, word)) return word === null ? "This item was answered, and takes no other answer." : `This item was answered: ${wentSaid(word)}. It takes no other answer.`;
+      if ((item.answer?.event ?? null) !== (read.answer?.event ?? null)) return "This item was answered meanwhile. Close it and open it again to read that answer before you give another.";
+      if (deed === "aside") return null;
+      if (saysOther(item, read)) return "This item says something else now. Close it and open it again to read that before you answer.";
+      return word === null || takenBy(withAnswerOf(item, read)) === takenBy(read) ? null : `The answer in force: ${wentSaid(word)}. Close the item and open it again to see what it takes now.`;
     default:
       return "This item is in a state that this page does not know, so it takes no answer here.";
   }
-}
-
-/** Whether the row of an item in this state offers the answer and the deferral: one that waits, or that a
- * rule took, whose answer the person may still overturn. One in a state that this page does not know, or
- * of which it was told none, offers nothing. */
-export function takesOf(state: ItemState | null | undefined): boolean {
-  return state === "open" || state === "taken";
 }
 
 /** What the daemon says of an item that it does not hold. */

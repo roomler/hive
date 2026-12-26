@@ -19,7 +19,7 @@ import type { Whose } from "../../../../transcript/place.ts";
 import Answers from "../Answers.vue";
 import { isAsked } from "../answer.ts";
 import { asksOf } from "../asked.ts";
-import { commandsOf, wordsOf } from "../commands.ts";
+import { commandsOf, isOver, wordsOf } from "../commands.ts";
 import { ALARMS, titleOf } from "../steer.ts";
 import { overItem } from "./asks.ts";
 import { rowOf } from "./row.ts";
@@ -67,7 +67,7 @@ const news = computed(() => {
     <p v-if="unread" class="problem" role="status">What waits for you in this session was not read. The page asks again.</p>
     <p v-for="[on, held] in answered" :key="on" class="became">
       <span :class="ALARMS.includes(held.stand.at) ? 'problem' : 'note'">{{ titleOf(held.action) }} <bdi>{{ held.who }}</bdi>: {{ wordsOf(held) }}</span>
-      <template v-if="held.stand.at !== 'sending'">{{ " " }}<button type="button" @click="commands.putAway(on)">Put away</button></template>
+      <template v-if="isOver(held)">{{ " " }}<button type="button" @click="commands.putAway(on)">Put away</button></template>
     </p>
   </div>
 </template>

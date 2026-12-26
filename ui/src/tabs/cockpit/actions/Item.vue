@@ -187,7 +187,7 @@ const textsOf = (number: number, text: Text | null, then: Text | null) => [
               <li v-for="(choice, c) in one.choices" :key="c">
                 <p class="label">{{ c + 1 }}.</p>
                 <div :data-of="`choice ${c + 1} of question ${q + 1}`"><Words :text="choice.label" :of="`choice ${c + 1} of question ${q + 1}`" /><Words v-if="choice.description !== null" :text="choice.description" :of="`what choice ${c + 1} of question ${q + 1} means`" /></div>
-                <div class="does"><button type="button" :aria-pressed="isPicked(q, c)" :aria-label="`Choose ${c + 1} of question ${q + 1}`" @click="pick(q, c)">{{ isPicked(q, c) ? "Chosen" : "Choose" }} {{ c + 1 }}</button></div>
+                <div v-if="offer.words" class="does"><button type="button" :aria-pressed="isPicked(q, c)" :aria-label="`Choose ${c + 1} of question ${q + 1}`" @click="pick(q, c)">{{ isPicked(q, c) ? "Chosen" : "Choose" }} {{ c + 1 }}</button></div>
               </li>
             </ol>
           </template>
@@ -216,7 +216,7 @@ const textsOf = (number: number, text: Text | null, then: Text | null) => [
         </div>
       </template>
       <template v-else-if="stand.at === 'read'">
-        <p>It stays open, and stands at the end of the list until then.</p>
+        <p>It stays {{ stand.item.state === "answered" ? "answered" : "open" }}, and stands at the end of the list until then.</p>
         <div v-for="time in TIMES" :key="time.minutes" class="does">
           <Send :about="title" :aria-describedby="`${id}-${time.minutes}`" :waits="why(true) !== ''" @send="(press) => emit('aside', press, time.minutes)">For {{ time.words }}</Send>
           <p :id="`${id}-${time.minutes}`" class="why">{{ why(true) }}</p>
