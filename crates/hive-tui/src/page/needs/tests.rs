@@ -198,7 +198,7 @@ fn an_inbox_that_was_not_read_is_said_and_the_sessions_that_wait_stand_with_no_n
 }
 
 #[test]
-fn the_inbox_is_asked_with_the_lists_alone_and_only_where_it_is_served() {
+fn the_inbox_is_asked_with_the_lists_or_by_itself_and_only_where_it_is_served() {
     let (narrowing, all) = (Default::default(), Stale::all());
     let mut served = table(Vec::new(), false);
     let loaded = load::load(&mut served, &narrowing, &all, None).expect("the sample loads");
@@ -212,6 +212,18 @@ fn the_inbox_is_asked_with_the_lists_alone_and_only_where_it_is_served() {
     let projects = hive_api::contract::query::ProjectSet([id_of(911)].into());
     load::inbox(&mut served, &projects, &all, &loaded).expect("the lists were asked");
     assert_eq!(served.asked, [format!("/v1/inbox?project={}", id(911))]);
+
+    // The inbox alone, while an answer is on its way: nothing else is asked, and what was loaded stands.
+    let alone = Stale {
+        inbox: true,
+        ..Stale::default()
+    };
+    assert!(alone.is_inbox_alone() && !alone.is_empty());
+    served.asked.clear();
+    let again = load::load(&mut served, &narrowing, &alone, Some(&loaded));
+    assert_eq!(again.as_ref(), Ok(&loaded));
+    load::inbox(&mut served, &narrowing, &alone, &loaded).expect("the inbox was asked");
+    assert_eq!(served.asked, ["/v1/inbox"]);
 
     let mut not_served = Table::new();
     let loaded = load::load(&mut not_served, &narrowing, &all, None).expect("the sample loads");
