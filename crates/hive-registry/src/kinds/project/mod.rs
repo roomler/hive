@@ -49,16 +49,15 @@
 //!
 //! # Rules across files
 //!
-//! - Project files of one id that all come from repositories and that give one path, so the same
-//!   name and the same parent, are the checkouts of one project: a main checkout, its worktrees
-//!   and other clones. The tree holds the project once, at that path, sealed where any of them
-//!   says so. Each checkout declares it, and so does each `[[workspace]]` of each, an equal one
-//!   once. What a run reads of the files of its project is what its own checkout holds, since a
+//! - Project files of one id that give one path, so the same name and the same parent, are the files
+//!   of one project: those of its checkouts, as a main checkout, its worktrees and other clones, and
+//!   the one that the home keeps, where the person keeps the project of a repository there. The tree
+//!   holds the project once, at that path, sealed where any of them says so. Each checkout declares
+//!   it, and so does each `[[workspace]]` of each, an equal one once. What a run reads of the files of its project is what its own checkout holds, since a
 //!   file belongs to its root.
 //! - Any other two project files of one id disagree, and so do two of one path and two ids: one of
-//!   them stands, or neither does (Files that disagree). A project is kept in one folder of the home
-//!   or in its repositories, never in both, so a file of the home and one of a repository disagree also
-//!   where they say the same. The checkouts of one project never do.
+//!   them stands, or neither does (Files that disagree). Two folders of the home always give two paths,
+//!   so a project is kept in one of them at the most.
 //! - A parent path that no project has is `unknown_parent`, also where a file gives it that does not
 //!   stand. Such a project is left out of the tree, and so is everything below it: it is never placed at the top, where it would inherit
 //!   across a seal it should be inside.
@@ -903,10 +902,8 @@ fn gives_way(own: &Claim<'_>, over: &Claim<'_>, shown: &str) -> String {
         (false, _, _) => "gives the path of that project another id",
         (true, true, true) => "gives the project another name and another parent",
         (true, true, false) => "gives the project another name",
-        (true, false, true) => "gives the project another parent",
-        (true, false, false) => {
-            "declares the project too, and a project is kept in one folder of the home or in its repositories, never in both"
-        }
+        // Two files that say the same do not disagree.
+        (true, false, _) => "gives the project another parent",
     };
     format!("the project file {shown} {why} and goes before this one, which {otherwise}")
 }
@@ -916,8 +913,8 @@ fn gives_way(own: &Claim<'_>, over: &Claim<'_>, shown: &str) -> String {
 fn undecided(own: &Claim<'_>, first: &Claim<'_>, shown: &str) -> String {
     let why = if own.id != first.id {
         "declares a project of this path too, and a path names one project"
-    } else if own.kept || first.kept {
-        "declares this id too, and a project is kept in one folder of the home or in its repositories, never in both"
+    } else if own.kept && first.kept {
+        "declares this id too, and the home keeps a project in one folder"
     } else {
         "declares this id with another name or parent, and the checkouts of one project agree on its name and its parent"
     };
@@ -1451,23 +1448,27 @@ mod tests {
             ]
         );
         assert_eq!(declared(&snapshot), [(id(B), None, "web".to_owned())]);
-        // One that gives the same path does not stand beside it either.
+        // One that says the same is a file of the project too, and seals it where the home does not.
         let snapshot = loaded(
             &[
                 ("home/projects/web/project.toml", &format!("id = \"{B}\"\n")),
                 (
                     "web/.hive/project.toml",
-                    &format!("id = \"{B}\"\nname = \"web\"\n"),
+                    &format!("id = \"{B}\"\nname = \"web\"\nsealed = true\n"),
                 ),
             ],
             &[home(), repository("web")],
         );
-        assert_eq!(said(&snapshot), [(1, 1, Code::DuplicateId)]);
-        let words = &snapshot.problems()[0].message;
-        assert!(words.contains("never in both"), "{words}");
-        assert_eq!(placed(&tree(&snapshot)), [(id(B), "web".to_owned(), None)]);
-        assert_eq!(tree(&snapshot).agreed().count(), 0);
-        // Two folders of the home with one id: neither stands.
+        assert_eq!(said(&snapshot), []);
+        let of_both = tree(&snapshot);
+        assert_eq!(placed(&of_both), [(id(B), "web".to_owned(), None)]);
+        assert_eq!(
+            of_both.agreed().map(|one| one.sealed).collect::<Vec<_>>(),
+            [true]
+        );
+        assert_eq!(declared(&snapshot), [(id(B), None, "web".to_owned())]);
+        // Two folders of the home with one id: neither stands, and no more does a file that says what one
+        // of them does. It is said once, at the second of the two.
         let snapshot = loaded(
             &[
                 ("home/projects/app/project.toml", &format!("id = \"{A}\"\n")),
@@ -1479,9 +1480,13 @@ mod tests {
             ],
             &[home(), repository("web")],
         );
-        assert_eq!(
-            said(&snapshot),
-            [(1, 1, Code::DuplicateId), (1, 1, Code::DuplicateId)]
+        assert_eq!(said(&snapshot), [(1, 1, Code::DuplicateId)]);
+        let problem = &snapshot.problems()[0];
+        assert!(problem.file.starts_with("home"), "{problem}");
+        let words = &problem.message;
+        assert!(
+            words.contains("the home keeps a project in one folder"),
+            "{words}"
         );
         assert_eq!(placed(&tree(&snapshot)), []);
         assert_eq!(declared(&snapshot), []);
