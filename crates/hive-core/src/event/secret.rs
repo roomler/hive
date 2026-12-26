@@ -1,6 +1,6 @@
 //! The secret family: a secret was used, a secret's value was caught at a door, exposed, or passed a
-//! door that did not check it, what had passed so was searched, and the person allowed what a pattern
-//! finds
+//! door that did not check it, what had passed so was searched, the person allowed what a pattern
+//! finds, and that ended
 //! (`docs/concepts/vault.md`, `docs/concepts/sanitizer.md`).
 //!
 //! An event names a secret by its handle, or by the name of the pattern that found a value no
@@ -455,6 +455,33 @@ impl Kind for Allowed {
             _ => Err(EventError::Actor),
         }
     }
+}
+
+/// `secret.allowance_ended`: the entry of a file to which the person said yes stands in that file no
+/// more, so their yes is spent (`docs/concepts/sanitizer.md`, the rules).
+///
+/// It ends what an event `secret.allowed` began, and names that event. It is written once for each
+/// yes, and nothing takes it back: an entry that comes back is asked about anew, and the yes to that
+/// question is an event `secret.allowed` of its own. It says neither why the entry went nor who took
+/// it out, since a file that changed does not say it, so it names no actor. It holds neither the text
+/// nor a print of it, and nothing else of the entry.
+///
+/// A reader that cannot read one in full, as one of a later version, takes the yes for spent all the
+/// same: to pass over it would let a text by that nobody allows any more. Serialised as
+/// `{"allowed":"01890a5d-ac96-774b-bcce-b302099a8057"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AllowanceEnded {
+    /// The event `secret.allowed` that recorded the yes.
+    pub allowed: EventId,
+}
+
+impl Kind for AllowanceEnded {
+    const NAME: &'static str = "secret.allowance_ended";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Installation);
+    const WHO: Who = Who::Absent;
+    const KEYING: Keying = Keying::Unkeyed;
 }
 
 /// The six doors of the sanitizer (`docs/concepts/sanitizer.md`).
@@ -1008,6 +1035,28 @@ mod tests {
         assert!(read(&allowed(&handle, PERSON)).is_err());
         let told = data.replace("}", r#","text":"an invented one"}"#);
         assert!(read(&allowed(&told, PERSON)).is_err());
+    }
+
+    #[test]
+    fn an_allowance_that_ended_names_the_event_of_the_yes_and_nobody() {
+        let ended = |data: &str, actor: &str, depth: Depth| {
+            text(EVENT, "secret.allowance_ended", data, actor, depth)
+        };
+        let data = format!(r#"{{"allowed":"{OTHER}"}}"#);
+        round_trip(&ended(&data, "null", Depth::Installation));
+        // It is of a file and of no session, and a file does not say who changed it.
+        assert!(read(&ended(&data, "null", Depth::Session)).is_err());
+        assert!(read(&ended(&data, PERSON, Depth::Installation)).is_err());
+        for wrong in [
+            data.replace(&format!(r#""{OTHER}""#), "null"),
+            "{}".to_owned(),
+            data.replace('}', r#","text":"an invented one"}"#),
+        ] {
+            assert!(
+                read(&ended(&wrong, "null", Depth::Installation)).is_err(),
+                "{wrong}"
+            );
+        }
     }
 
     #[test]

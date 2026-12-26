@@ -3061,6 +3061,39 @@
         "version",
         "data"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/secret.allowance_ended"
+        },
+        "kind": {
+          "const": "secret.allowance_ended"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
     }
   ],
   "required": [
@@ -11288,6 +11321,20 @@
         "due",
         "outcome",
         "unmet"
+      ]
+    },
+    "secret.allowance_ended": {
+      "description": "`secret.allowance_ended`: the entry of a file to which the person said yes stands in that file no\nmore, so their yes is spent (`docs/concepts/sanitizer.md`, the rules).\n\nIt ends what an event `secret.allowed` began, and names that event. It is written once for each\nyes, and nothing takes it back: an entry that comes back is asked about anew, and the yes to that\nquestion is an event `secret.allowed` of its own. It says neither why the entry went nor who took\nit out, since a file that changed does not say it, so it names no actor. It holds neither the text\nnor a print of it, and nothing else of the entry.\n\nA reader that cannot read one in full, as one of a later version, takes the yes for spent all the\nsame: to pass over it would let a text by that nobody allows any more. Serialised as\n`{\"allowed\":\"01890a5d-ac96-774b-bcce-b302099a8057\"}`.",
+      "type": "object",
+      "properties": {
+        "allowed": {
+          "description": "The event `secret.allowed` that recorded the yes.",
+          "$ref": "#/$defs/EventId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "allowed"
       ]
     },
     "secret.allowed": {

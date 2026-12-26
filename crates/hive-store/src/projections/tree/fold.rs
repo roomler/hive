@@ -1443,6 +1443,7 @@ fn subject(data: &Data) -> Option<Named> {
         | Data::SecretDenied(_)
         | Data::SecretPassed(_)
         | Data::SecretSearched(_)
+        | Data::SecretAllowanceEnded(_)
         | Data::BudgetRefused(_)
         | Data::PlacementDecided(_)
         | Data::NeedsYouRulesLapsed(_)
