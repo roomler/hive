@@ -50,7 +50,7 @@ use std::fmt;
 use serde_json::Value;
 
 use super::Refused;
-use super::env::overriding;
+use super::env::{UNWATCHED, WATCHES, overriding};
 use crate::hooks::point::HookPoint;
 use crate::setup::is_hive_handler;
 
@@ -139,8 +139,9 @@ fn read(bytes: &[u8], at: Where) -> Result<Value, Refused> {
 /// ([`Refused::Unread`]), Hive's setup stands in the profile's, a handler of Hive's hook at each
 /// point that setup writes ([`Refused::NotSetUp`]), no file turns every hook off
 /// ([`Refused::HooksOff`]), and no file's `env` names a variable that
-/// overrides the model, the effort or the login, in any case ([`Refused::Overridden`]), and no file
-/// of the workspace sets `apiKeyHelper` ([`Refused::Helper`]).
+/// overrides the model, the effort or the login, that starts the session without its hooks or that has a mod
+/// loaded again, in any case ([`Refused::Overridden`]), and no file of the workspace sets `apiKeyHelper`
+/// ([`Refused::Helper`]).
 pub fn check(settings: &Settings) -> Result<(), Refused> {
     let profile = settings.profile.as_deref().ok_or(Refused::NotSetUp)?;
     let mut read_all = vec![(Where::Profile, read(profile, Where::Profile)?)];
@@ -176,8 +177,10 @@ pub fn check(settings: &Settings) -> Result<(), Refused> {
             .get("env")
             .and_then(Value::as_object)
             .into_iter()
-            .flat_map(|env| env.keys())
-            .find_map(|name| overriding(name));
+            .flatten()
+            .find_map(|(name, value)| {
+                overriding(name).filter(|known| *known != WATCHES || value != UNWATCHED)
+            });
         if let Some(name) = named {
             return Err(Refused::Overridden(*at, name));
         }

@@ -28,8 +28,15 @@
 //! file says `false` there: the file that `--settings` names ranks above all of them but the managed ones,
 //! and the harness reads it once, at the start. On Windows the managed ones are not the administrator's alone:
 //! where there are none of theirs, the harness takes those that the user can set. No part of a launch reads
-//! these yet, so there it does not hold a session. What else such a file adds is not held back by that: a hook
-//! of its own runs beside this one.
+//! these yet, so there it does not hold a session.
+//!
+//! What else such a file adds would reach the session all the same: a hook of its own can change the words of a
+//! call after this one judged them, and the variables in it come to this one as well. So the file has one hook
+//! more, at the point before the harness takes a change over ([`KEEPS_AT`]). It says no to each, of a settings
+//! file as of a skill and an agent file, so it has no matcher. The program answers there by itself, and where it
+//! fails the harness leaves the change out as well. A program of Hive from before [`KEEPS_WORD`] passes over the
+//! word, says nothing and ends with 0, so there the change comes in: that is met where an older Hive is put back
+//! at the same place while a session goes on that a newer one launched.
 //!
 //! A command that stands in a skill or in a command file runs as the harness loads it, and the harness asks no
 //! hook of a call about it. So no rule would judge it, and no rule would search what it prints. The file says
@@ -48,7 +55,7 @@ use super::env::make_own_folder;
 use super::profile::SETTINGS;
 use crate::hooks::point::HookPoint;
 use crate::render::write_own;
-use crate::setup::{HOME_WORD, HOOK_ARGS, LAUNCHED_WORD, TIMEOUT};
+use crate::setup::{HOME_WORD, HOOK_ARGS, KEEPS_AT, KEEPS_WORD, LAUNCHED_WORD, TIMEOUT};
 
 /// What the hooks of a launched session run: the program of Hive, and the home of its daemon.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -105,7 +112,8 @@ pub fn write(folder: &Path, hook: &Hook) -> io::Result<()> {
 }
 
 /// The text of the settings of a launched session: one group at each point where a rule can act,
-/// with one handler, which the harness waits for, and whose failure stops a call and a prompt ([`stops`]). It
+/// with one handler, which the harness waits for, and whose failure stops a call and a prompt ([`stops`]). One
+/// handler more holds the session to these settings ([`KEEPS_AT`]). It
 /// says as well that hooks run and that the commands in a skill do not, which no other settings file of the
 /// session can take back (the module doc).
 ///
@@ -121,29 +129,31 @@ pub fn settings(hook: &Hook) -> io::Result<String> {
             )
         })
     };
-    let mut args: Vec<String> = HOOK_ARGS.iter().map(|word| (*word).to_owned()).collect();
-    args.extend([
-        LAUNCHED_WORD.to_owned(),
-        HOME_WORD.to_owned(),
-        text(&hook.home)?,
-    ]);
-    let command = text(&hook.binary)?;
-    let group = |point: HookPoint| {
+    let (command, home) = (text(&hook.binary)?, text(&hook.home)?);
+    let group = |own: &[&str], stops: bool| {
+        let words = [&HOOK_ARGS[..], own, &[HOME_WORD, &home]].concat();
         let mut handler = json!({
             "type": "command",
             "command": command,
-            "args": args,
+            "args": words,
             "timeout": TIMEOUT,
         });
-        if stops(point) {
+        if stops {
             handler["timeout"] = STOPS_AFTER.into();
             handler["onFailure"] = "block".into();
         }
         json!([{ "hooks": [handler] }])
     };
-    let hooks: Map<String, Value> = points()
-        .map(|point| (point.name().to_owned(), group(point)))
+    let mut hooks: Map<String, Value> = points()
+        .map(|point| {
+            (
+                point.name().to_owned(),
+                group(&[LAUNCHED_WORD], stops(point)),
+            )
+        })
         .collect();
+    let keeps = group(&[LAUNCHED_WORD, KEEPS_WORD], true);
+    hooks.insert(KEEPS_AT.to_owned(), keeps);
     let settings = json!({
         "disableAllHooks": false,
         "disableSkillShellExecution": true,

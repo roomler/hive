@@ -29,8 +29,8 @@ use hive_claude::launch::control::{
     Seams, ShownAnother, Unheard, settings,
 };
 use hive_claude::launch::env::{
-    ANTHROPIC_CONFIG, CONFIG_DIR, EnvPlan, EnvValue, LOGINS, Login, OVERRIDES, anthropic_folder,
-    make_anthropic_folder, only_its_user,
+    ANTHROPIC_CONFIG, CONFIG_DIR, EnvPlan, EnvValue, LOGINS, Login, OVERRIDES, WATCHES,
+    anthropic_folder, make_anthropic_folder, only_its_user,
 };
 use hive_claude::launch::profile::{HELPER, LOCAL, PROJECT, Settings, Where};
 use hive_claude::launch::root::repository_root;
@@ -332,8 +332,8 @@ fn the_effort_is_set_once_as_a_flag_and_by_no_variable() {
     let set: Vec<&str> = plan.env.set.iter().map(|(name, _)| *name).collect();
     assert_eq!(
         set,
-        [CONFIG_DIR, ANTHROPIC_CONFIG],
-        "no variable is set but the profile and the folder of Anthropic profiles"
+        [CONFIG_DIR, ANTHROPIC_CONFIG, WATCHES],
+        "no variable is set but the profile, the folder of Anthropic profiles and the word on the mods"
     );
 }
 
@@ -396,7 +396,7 @@ fn a_launch_on_the_default_profile_names_it_by_no_variable() {
     )
     .unwrap();
     let set: Vec<&str> = plan.env.set.iter().map(|(name, _)| *name).collect();
-    assert_eq!(set, [ANTHROPIC_CONFIG]);
+    assert_eq!(set, [ANTHROPIC_CONFIG, WATCHES]);
     assert!(
         plan.env.remove.contains(&CONFIG_DIR),
         "one of the daemon's own goes along"
@@ -885,10 +885,88 @@ fn a_settings_file_of_the_workspace_that_sets_a_key_helper_refuses_the_launch() 
     );
 }
 
+/// The harness loads no mod again while a launched session runs, since the launch says so by a variable. A
+/// settings file may say the same. One that says anything else refuses the launch, wherever it stands and in
+/// whatever case it writes the name.
+#[test]
+fn a_settings_file_that_has_a_mod_loaded_again_refuses_the_launch() {
+    let refused = |settings: &Settings| {
+        plan(
+            &launch(Some("high")),
+            &Start::New(id(NEW)),
+            &Definition::default(),
+            &Login::Profile,
+            settings,
+            &program(),
+            &sessions(),
+        )
+        .err()
+    };
+    let settings = |at: Where, env: &Value| {
+        let bytes = || Some(serde_json::to_vec(&json!({ "env": env })).unwrap());
+        let mut settings = profile(set_up(&match at {
+            Where::Profile => json!({ "env": env }),
+            _ => json!({}),
+        }));
+        match at {
+            Where::Project => settings.project = bytes(),
+            Where::Local => settings.local = bytes(),
+            Where::RootLocal => settings.root_local = bytes(),
+            _ => {}
+        }
+        settings
+    };
+    let small = WATCHES.to_ascii_lowercase();
+    for at in [
+        Where::Profile,
+        Where::Project,
+        Where::Local,
+        Where::RootLocal,
+    ] {
+        for value in [
+            json!("1"),
+            json!("true"),
+            json!(""),
+            json!(" 0"),
+            json!(1),
+            json!(0),
+            json!(null),
+        ] {
+            for name in [WATCHES, small.as_str()] {
+                assert_eq!(
+                    refused(&settings(at, &json!({ name: value }))),
+                    Some(Refused::Overridden(at, WATCHES)),
+                    "{name} {value}"
+                );
+            }
+        }
+        for name in [WATCHES, small.as_str()] {
+            assert_eq!(
+                refused(&settings(at, &json!({ name: "0" }))),
+                None,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            refused(&settings(at, &json!({ WATCHES: "0", small.as_str(): "1" }))),
+            Some(Refused::Overridden(at, WATCHES)),
+            "one name in two cases"
+        );
+        assert_eq!(
+            refused(&settings(
+                at,
+                &json!({ WATCHES: "0", "MAX_THINKING_TOKENS": "0" })
+            )),
+            Some(Refused::Overridden(at, "MAX_THINKING_TOKENS")),
+            "what is allowed is one value of one name"
+        );
+    }
+}
+
 /// Every variable that the vendor's reference of the variables of Claude Code, its page of
 /// authentication and the reference of the federation of the identity of a workload name as moving
-/// the model, the effort, the reasoning or the account of a session is one that a launch removes
-/// and refuses, so that a name taken out of the lists fails here.
+/// the model, the effort, the reasoning or the account of a session, or as starting it without the hooks of its
+/// launch, is one that a launch removes and refuses, so that a name taken out of the lists fails here.
 #[test]
 fn every_variable_that_moves_the_model_the_effort_or_the_account_is_scrubbed() {
     let overrides = [
@@ -909,6 +987,8 @@ fn every_variable_that_moves_the_model_the_effort_or_the_account_is_scrubbed() {
         "CLAUDE_CODE_EXTRA_BODY",
         "CLAUDE_CODE_DISABLE_THINKING",
         "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
+        "CLAUDE_CODE_SAFE_MODE",
+        "CLAUDE_CODE_SIMPLE",
     ];
     let logins = [
         "ANTHROPIC_API_KEY",
@@ -1803,6 +1883,14 @@ fn a_launch_gives_its_session_a_hook_that_waits_at_each_point_of_a_rule() {
         "timeout": 10,
         "onFailure": "block",
     }] }]);
+    // At the point before the harness takes changed settings over, with no matcher, so that a skill comes by it too.
+    let keeps = json!([{ "hooks": [{
+        "type": "command",
+        "command": hook.binary,
+        "args": ["hook", "claude-code", "--launched", "--keep-settings", "--home", hook.home],
+        "timeout": 10,
+        "onFailure": "block",
+    }] }]);
     let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     // The harness takes a settings file over that changed while the session runs, and this one ranks above those
     // that a session can write.
@@ -1816,6 +1904,7 @@ fn a_launch_gives_its_session_a_hook_that_waits_at_each_point_of_a_rule() {
             "SubagentStart": goes_on,
             "SubagentStop": goes_on,
             "Stop": goes_on,
+            "ConfigChange": keeps,
         } }),
         "look at settings in crates/hive-claude/src/launch/rules.rs"
     );
@@ -1837,6 +1926,7 @@ fn a_launch_gives_its_session_a_hook_that_waits_at_each_point_of_a_rule() {
     assert_eq!(
         *spawn.stated.lock().unwrap(),
         [
+            (WATCHES.to_owned(), "0".to_owned()),
             ("HIVE_HARNESS_VERSION".to_owned(), VERSION.to_owned()),
             ("HIVE_LAUNCHED_SESSION".to_owned(), stated(&scratch, NEW)),
         ],
