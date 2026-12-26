@@ -4,6 +4,11 @@
 //! Every action is a command of the API with the person as its actor, as it is in the terminal UI
 //! and in the browser: the command line has no path of its own. `hive steer` groups them:
 //!
+//! - `hive steer launch [<folder>]`: starts a session of Claude Code in a folder of a project, with the
+//!   person's brief, `sessions.launch`. It says what the session would run on and asks once more, unless
+//!   `--yes` gives the answer ([`launch`]).
+//! - `hive steer prompt <session> <text>`: gives a live session that Hive launched its next prompt,
+//!   `sessions.prompt` ([`launch::prompt`]).
 //! - `hive steer stop <session>`: stops a live session that Hive launched, `sessions.stop`. A stop
 //!   cannot be undone, so the command asks once more, on the standard error, and reads the answer
 //!   from the standard input, unless `--yes` gives it ([`session`]).
@@ -16,6 +21,7 @@
 //! The answers of the inbox are `hive answer` (B33), a rotation `hive rotate` (B35) and the
 //! proposals `hive proposals` (B37): each is the command of the block that builds what it does.
 
+pub mod launch;
 pub mod rules;
 pub mod session;
 
@@ -33,10 +39,10 @@ pub const COMMAND: Command = Command {
     phase: 2,
     block: "B38",
     kind: Kind::Local,
-    about: "Stops or pauses a session, and confirms the standing rules.",
+    about: "Launches, prompts and stops a session, and confirms your rules.",
     words: &[],
     clashes: &[],
-    subcommands: &[STOP, PAUSE, RULES],
+    subcommands: &[LAUNCH, PROMPT, STOP, PAUSE, RULES],
     run: Run::Group,
 };
 
@@ -66,6 +72,79 @@ pub const YES: Word = Word {
     many: false,
     required: false,
     about: "Stops without asking once more.",
+};
+
+/// `hive steer launch [<folder>]`.
+pub const LAUNCH: Command = Command {
+    name: "launch",
+    phase: 2,
+    block: "B38",
+    kind: Kind::Local,
+    about: "Starts a session of Claude Code in a folder of a project.",
+    words: &[
+        Word {
+            name: "<folder>",
+            value: Value::Path,
+            many: false,
+            required: false,
+            about: "The folder that it works in, one of a project. Left out: this folder.",
+        },
+        Word {
+            name: "--brief",
+            value: Value::Text("text"),
+            many: false,
+            required: false,
+            about: "What it is to do: its first prompt.",
+        },
+        Word {
+            name: "--brief-file",
+            value: Value::Path,
+            many: false,
+            required: false,
+            about: "The file that holds the brief, in the place of --brief.",
+        },
+        Word {
+            name: "--tier",
+            value: Value::OneOf(launch::TIERS),
+            many: false,
+            required: false,
+            about: "The tier that it runs on. Left out: the one that your router file gives.",
+        },
+        Word {
+            name: "--yes",
+            value: Value::Flag,
+            many: false,
+            required: false,
+            about: "Launches without asking once more.",
+        },
+        JSON,
+    ],
+    clashes: &[("--brief", "--brief-file")],
+    subcommands: &[],
+    run: Run::Parsed(launch::run),
+};
+
+/// `hive steer prompt <session> <text>`.
+pub const PROMPT: Command = Command {
+    name: "prompt",
+    phase: 2,
+    block: "B38",
+    kind: Kind::Local,
+    about: "Gives a session that Hive launched its next prompt.",
+    words: &[
+        SESSION,
+        Word {
+            name: "<text>",
+            value: Value::Text("text"),
+            many: false,
+            required: true,
+            about: "The prompt, in quotes.",
+        },
+        JSON,
+    ],
+    clashes: &[],
+    subcommands: &[],
+    run: Run::Parsed(launch::run_prompt),
 };
 
 /// `hive steer stop <session>`.
