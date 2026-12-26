@@ -316,6 +316,21 @@ impl Taken {
             .collect()
     }
 
+    /// The decisions of permissions that the intake took of `session`: the id of each, its call and what it said.
+    fn decided(&self, session: SessionId) -> Vec<(EventId, String, PermissionVerdict)> {
+        let taken = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let observed = taken.get(&session).into_iter().flatten();
+        let events = observed.flat_map(|(_, observed)| observed.events.iter());
+        let decided = events.filter_map(|event| match &event.data {
+            Data::PermissionDecided(decided) => {
+                let call = decided.harness_id.as_ref()?.reported().into_owned();
+                Some((event.id, call, decided.verdict))
+            }
+            _ => None,
+        });
+        decided.collect()
+    }
+
     /// The turn of each request of a permission that the intake took of `session`.
     fn asked_in(&self, session: SessionId) -> Vec<Option<TurnId>> {
         self.0
@@ -10971,6 +10986,196 @@ fn a_later_answer_waits_for_the_reading_as_the_first_did() {
         (became(second), answered_requests(&kit)),
         (Outcome::Gone, Vec::<String>::new())
     );
+}
+
+/// An intake that keeps no decision of a permission while it `refuses`.
+struct Undecided {
+    taken: Arc<Taken>,
+    refuses: AtomicBool,
+}
+
+impl Intake for Undecided {
+    fn take(&self, session: SessionId, observed: Observed) -> io::Result<()> {
+        let decides = |event: &Event| matches!(event.data, Data::PermissionDecided(_));
+        if self.refuses.load(Ordering::SeqCst) && observed.events.iter().any(decides) {
+            return Err(io::Error::other("no room for a moment"));
+        }
+        self.taken.take(session, observed)
+    }
+}
+
+/// The part over `intake` in a daemon that holds the call `call-1` of each session open, as the hook before
+/// the call opens it.
+fn part_holding(home: &Path, kit: &Path, intake: Arc<dyn Intake>) -> Launched {
+    let held = HeldLater::default();
+    held.0.store(true, Ordering::SeqCst);
+    part_observing(
+        held,
+        every_seam(home),
+        intake,
+        helper(kit, 600),
+        &[Capability::FollowUp, Capability::AnswerPermission],
+    )
+}
+
+/// The yes that a session was given is kept as the decision of its call, since the harness says it only as the
+/// call ends. Where it is not kept, or the daemon stopped before it heard from the keeper, the next daemon hears of
+/// the same yes from the keeper and keeps it under the same id. An answer that comes second keeps nothing.
+#[test]
+fn a_yes_that_the_session_was_given_is_kept_as_the_decision_of_its_call() {
+    let home = Home::new("launched-part-allowed").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let steps = vec![
+        Step::Start { resumed_from: None },
+        Step::Await(Awaited::FollowUp),
+        asks("call-1", "Bash"),
+        Step::Await(Awaited::Answer),
+        Step::Await(Awaited::FollowUp),
+        Step::End { exit: 0 },
+    ];
+    let daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
+    let taken = Arc::new(Taken::default());
+    let intake = Arc::new(Undecided {
+        taken: Arc::clone(&taken),
+        refuses: AtomicBool::new(true),
+    });
+    let launched = part_holding(home.folder(), &kit, Arc::clone(&intake) as Arc<dyn Intake>);
+    let (daemon, launched, session, folder, _) =
+        asking_of(&home, daemon, launched, Arc::clone(&taken));
+    let (yes, first) = (PermissionVerdict::Allow, a_record(&daemon));
+    let handed = answer_of(first, &launched.answers(), session, "call-1", yes);
+    assert_eq!(became(handed), Outcome::Reached);
+    daemon.within("the daemon's log says that it is not kept", || {
+        daemon
+            .diagnosed()
+            .contains("shows as waiting until the call ends")
+    });
+    assert_eq!(taken.decided(session), []);
+    daemon.within("the yes reaches the session", || verdicts(&kit).len() == 1);
+    drop(launched);
+    intake.refuses.store(false, Ordering::SeqCst);
+
+    let mut kept = Vec::new();
+    for start in 1..=2 {
+        let next = Arc::new(Taken::default());
+        let mut again = part_holding(home.folder(), &kit, Arc::clone(&next) as Arc<dyn Intake>);
+        daemon.start(&mut again);
+        daemon.within("the stream is read again", || {
+            asked_for(&next, session, &folder, "call-1")
+        });
+        // Whoever is told that the answer arrived is told so before its call is kept as one that may run.
+        let (told, became_of) = mpsc::channel();
+        let so_far = Arc::clone(&next);
+        let call = ExternalId::from_reported("call-1").expect("an id of a call");
+        let shown = SHOWN.into();
+        let told = move |answered| {
+            let _ = told.send((answered, so_far.decided(session).len()));
+        };
+        let answers = again.answers();
+        (answers.answer(first, session, call, Judged::Yes { shown }, told))
+            .expect("the session is held");
+        let told = became_of.recv_timeout(WAIT).expect("something is told");
+        assert_eq!(told, (Outcome::Reached, 0), "{}", daemon.said());
+        daemon.within("the yes is kept", || !next.decided(session).is_empty());
+        let second = answer(&daemon, &again.answers(), session, "call-1", yes);
+        assert_eq!(became(second), Outcome::AlreadyAnswered(first));
+        // Dropped first, so that its threads gave the intake all that they had.
+        drop(again);
+        let decided = next.decided(session);
+        assert_eq!(decided.len(), 1, "the start {start}: {decided:?}");
+        kept.extend(decided);
+    }
+    let key = EventKey {
+        session,
+        kind: KindName::of::<hive_core::event::permission::Decided>(),
+        harness_id: ExternalId::from_reported("call-1").expect("an id of a call"),
+    };
+    let expected = (EventId::derived(&key), "call-1".to_owned(), yes);
+    assert_eq!(kept, [expected.clone(), expected]);
+    assert_eq!(verdicts(&kit), ["allow"], "the session was given one yes");
+}
+
+/// Only a yes that the session was given is kept as a decision: none that nobody knows to have arrived, none to a
+/// call that waits no longer or that was shown as another one, and no refusal, which the harness says itself.
+#[test]
+fn an_answer_that_is_no_yes_in_the_session_keeps_no_decision() {
+    let asked = |word: &str, between: Vec<Step>| {
+        let home = Home::new(word).expect("a folder");
+        let kit = installed(home.folder());
+        let mut steps = vec![
+            Step::Start { resumed_from: None },
+            Step::Await(Awaited::FollowUp),
+            asks("call-1", "Bash"),
+        ];
+        steps.extend(between);
+        steps.extend([Step::Await(Awaited::FollowUp), Step::End { exit: 0 }]);
+        let daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
+        let taken = Arc::new(Taken::default());
+        let launched = part_holding(home.folder(), &kit, Arc::clone(&taken) as Arc<dyn Intake>);
+        let (daemon, launched, session, folder, taken) = asking_of(&home, daemon, launched, taken);
+        (home, kit, daemon, launched, session, folder, taken)
+    };
+    let yes = PermissionVerdict::Allow;
+
+    // Shown as another call, and then refused.
+    let (home, _, daemon, launched, session, _, taken) =
+        asked("launched-part-refused", vec![Step::Await(Awaited::Answer)]);
+    let _ends = Ends(home.folder().to_owned());
+    let another = Judged::Yes {
+        shown: SHOWN.replace("git push", "git pull"),
+    };
+    let handed = judged_of(
+        a_record(&daemon),
+        &launched.answers(),
+        session,
+        "call-1",
+        another,
+    );
+    assert_eq!(became(handed), Outcome::ShownAnother);
+    let no = PermissionVerdict::Deny;
+    let handed = answer(&daemon, &launched.answers(), session, "call-1", no);
+    assert_eq!(became(handed), Outcome::Reached);
+    drop(launched);
+    assert_eq!(taken.decided(session), []);
+
+    // Answered by no record, so nobody knows by which answer.
+    let (home, kit, daemon, launched, session, folder, taken) =
+        asked("launched-part-unsure", vec![Step::Await(Awaited::Answer)]);
+    let _ends = Ends(home.folder().to_owned());
+    let [(_, request)] = requests(&folder).try_into().expect("one request");
+    past_the_part()
+        .send(
+            folder.to_str().expect("a folder of text"),
+            &hive_claude::steer::allow(&request, &serde_json::json!({ "command": "git push" })),
+        )
+        .expect("the session takes a line");
+    daemon.within("the yes reaches the session", || verdicts(&kit).len() == 1);
+    let handed = answer(&daemon, &launched.answers(), session, "call-1", yes);
+    assert_eq!(became(handed), Outcome::Unknown);
+    drop(launched);
+    assert_eq!(taken.decided(session), []);
+
+    // The turn ended, and its request with it.
+    let (home, _, daemon, launched, session, folder, taken) = asked(
+        "launched-part-over",
+        vec![Step::Await(Awaited::FollowUp), Step::Stop],
+    );
+    let _ends = Ends(home.folder().to_owned());
+    past_the_part()
+        .send(
+            folder.to_str().expect("a folder of text"),
+            &hive_claude::steer::prompt(CARRY, None),
+        )
+        .expect("the session takes a line");
+    daemon.within("the turn ends", || {
+        let lines = stream_lines(&folder);
+        (lines.iter()).any(|line| line.contains("\"type\":\"result\""))
+    });
+    let handed = answer(&daemon, &launched.answers(), session, "call-1", yes);
+    assert_eq!(became(handed), Outcome::Gone);
+    drop(launched);
+    assert_eq!(taken.decided(session), []);
 }
 
 /// A request that was answered by no record, as a daemon of another build may have sent it, is told

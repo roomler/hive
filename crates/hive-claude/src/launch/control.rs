@@ -772,6 +772,25 @@ impl ClaudeControl {
         })
     }
 
+    /// What it says that the session of `reach` was given a yes to the call `call`
+    /// ([`stream::observe_allowed`]), for the caller to keep: this alone writes nothing. `None` where the reach
+    /// does not read or nothing observes any more.
+    pub fn allowed(&self, reach: &Reach, call: &ExternalId, tested: &Tested) -> Option<Observed> {
+        let held = held(reach).ok()?;
+        let session = ExternalId::from_reported(&held.session).ok()?;
+        let mut observed = None;
+        self.seams.observing.with(&mut |cx| {
+            observed = Some(stream::observe_allowed(
+                &self.declaration,
+                tested,
+                &session,
+                call,
+                cx,
+            ));
+        });
+        observed
+    }
+
     /// Sends the verdict on a permission that waits in the session of `held`.
     fn permission(
         &self,

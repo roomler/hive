@@ -13,6 +13,9 @@
 //! | `command_lifecycle` with the `state` `started`, of a prompt that Hive gave the session ([`begun`]) | `session.prompt_reached` | derived from the `command_uuid`, which is the id that Hive gave the prompt |
 //! | `rate_limit_event` | `account.limit_observed` of the account that Hive gave the session, where the declaration names the stream as the writer of that kind, by the rules of [`limits`] | made |
 //!
+//! One event comes of no line. The harness writes none when a call that waited may run, so the control
+//! says it once the session was given the yes ([`observe_allowed`]).
+//!
 //! Every other line gives no event, and is named as not read ([`passed`]): the calls and their
 //! ends, the turns and their ends are the hooks'. One of them says that the session has reached its cap
 //! ([`spent`]). A model request is not written yet: no line of the stream names the
@@ -57,7 +60,8 @@
 use std::borrow::Cow;
 
 use hive_adapter::{
-    Asked, Cx, Declaration, HarnessVersion, Input, Observed, OpenCall, Seen, Skipped, Tree, Warning,
+    Asked, Cx, Declaration, HarnessVersion, Input, Observed, OpenCall, Seen, Skipped, Tested, Tree,
+    Warning,
 };
 use hive_core::account::Limit;
 use hive_core::clock::draw;
@@ -633,6 +637,50 @@ pub fn observe_begun(
     observed.with_seen(vec![seen])
 }
 
+/// What it says that the session was given a yes to the call `call`, which waited for it: the decision
+/// `allow` of its permission, at the agent and the turn of the call. No line of the stream says so before the
+/// call ends. The hook of that end, the telemetry and the transcript derive the same id, so whichever comes
+/// second writes nothing. It says that the yes went in and not that the call ran: where the harness refuses the
+/// call after that, or its turn ends before it, the decision stays `allow` and the end of the call says the rest.
+/// A call that Hive does not hold open gives no event, since its end has said it or no
+/// source named the call.
+pub fn observe_allowed(
+    declaration: &Declaration,
+    tested: &Tested,
+    session: &ExternalId,
+    call: &ExternalId,
+    cx: &Cx<'_>,
+) -> Observed {
+    let tree = cx.known.session(session).unwrap_or_else(|| {
+        Tree::by_hand(
+            &declaration.harness,
+            declaration.session_ids,
+            cx.node,
+            session,
+        )
+    });
+    let mut observed = Observed::default();
+    observed.tested = Some(tested.clone());
+    let place = Place {
+        declaration,
+        tree,
+        session,
+        cx,
+    };
+    let calls = cx.known.standing(place.tree.session).calls;
+    let open = (calls.into_iter()).find(|open| open.harness_id.as_ref() == Some(call));
+    if let Some(open) = open {
+        place.decided(
+            &open,
+            call,
+            permission::PermissionVerdict::Allow,
+            &mut observed,
+        );
+    }
+    let seen = Seen::new(place.tree.session, session.clone(), None);
+    observed.with_seen(vec![seen])
+}
+
 /// The worker that the request of a line names.
 fn worker(line: &[u8]) -> Option<String> {
     let whole = whole(line);
@@ -874,6 +922,23 @@ impl Place<'_> {
         );
     }
 
+    /// The decision of the permission of the call `open`, whose id is `harness_id`.
+    fn decided(
+        &self,
+        open: &OpenCall,
+        harness_id: &ExternalId,
+        verdict: permission::PermissionVerdict,
+        observed: &mut Observed,
+    ) {
+        let decided = permission::Decided {
+            harness_id: Some(harness_id.clone()),
+            tool: open.tool.clone(),
+            verdict,
+        };
+        let id = self.keyed::<permission::Decided>(harness_id);
+        write(observed, self.of_call(open, id, decided.into()));
+    }
+
     /// A call that the harness refused: the decision `deny`, and its end as `refused`.
     fn denied(&self, tool_name: Option<String>, id: Option<String>, observed: &mut Observed) {
         let Some((_, open)) = self.open(tool_name, id, observed) else {
@@ -882,13 +947,12 @@ impl Place<'_> {
         let Some(harness_id) = open.harness_id.as_ref() else {
             return;
         };
-        let decided = permission::Decided {
-            harness_id: Some(harness_id.clone()),
-            tool: open.tool.clone(),
-            verdict: permission::PermissionVerdict::Deny,
-        };
-        let id = self.keyed::<permission::Decided>(harness_id);
-        write(observed, self.of_call(&open, id, decided.into()));
+        self.decided(
+            &open,
+            harness_id,
+            permission::PermissionVerdict::Deny,
+            observed,
+        );
         let finished = tool::Finished {
             harness_id: Some(harness_id.clone()),
             tool: open.tool.clone(),

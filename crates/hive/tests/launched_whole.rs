@@ -70,6 +70,9 @@ const INTERRUPTED: &str = "Interrupt";
 /// The point at which Claude Code says that it is about to run a tool, before it asks for the permission.
 const CALLED: &str = "PreToolUse";
 
+/// The point at which Claude Code says that a tool ran.
+const RAN: &str = "PostToolUse";
+
 /// The starts of the names of the variables that no process of these tests gets from the environment of the
 /// test: those of a harness and those of Hive.
 const NOT_INHERITED: [&str; 3] = ["ANTHROPIC", "CLAUDE", "HIVE"];
@@ -734,6 +737,20 @@ impl Whole {
             *kept = Some(stream);
         }
         Ok(answer)
+    }
+
+    /// The lines of the live stream of the events, from the first one.
+    fn live(&self) -> io::Lines<BufReader<TcpStream>> {
+        let api = read_api_file(&self.home()).expect("the daemon's address");
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, api.port)).expect("a connection");
+        stream.set_read_timeout(Some(WAIT)).expect("a limit");
+        let head = format!(
+            "GET /v1/events/live HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n",
+            api.port,
+            api.token.as_str()
+        );
+        stream.write_all(head.as_bytes()).expect("the request");
+        BufReader::new(stream).lines()
     }
 
     /// Sends the command `body` to `target` with the credential `bearer` under an id of its own, which the daemon
@@ -1514,6 +1531,147 @@ fn a_permission_in_a_chat_is_answered_from_each_surface() {
     whole.answers_with(&session, "It is clean.", (1, 1));
     whole.reads(&whole.token(), &session, "agent", "It is clean.");
     whole.ends(&session);
+}
+
+/// A session whose call the person allowed is at work from then on, and not only once the call ended: in the list
+/// of the sessions, in the live stream, and with a daemon that was killed after the yes. The hook at the end of the call
+/// writes no second decision. A question that is answered in words is a call that may run as well, and the session reads
+/// the words.
+#[test]
+fn a_session_is_at_work_once_it_was_given_the_yes() {
+    let mut whole = Whole::chats("chat-allowed");
+    let (push, tag) = ("git push orchard", "git tag basket");
+    let calls = [
+        ("call-1", "Bash", push, push),
+        ("call-2", "AskUserQuestion", ASKED, "Which basket?"),
+        ("call-3", "Bash", tag, tag),
+    ];
+    let mut steps = Vec::new();
+    for (id, tool, input, _) in calls {
+        steps.extend(asks_for(id, tool, input));
+    }
+    steps.extend(says());
+    let session = whole.launch("Pack the baskets.", steps);
+    let decided = |whole: &Whole| -> Vec<Value> {
+        let events = whole.events(&session).into_iter();
+        events
+            .filter(|event| event["kind"] == "permission.decided")
+            .collect()
+    };
+    let listed = |whole: &Whole| {
+        let page = whole.asked("/v1/sessions?limit=100").unwrap_or_default();
+        let mut items = page["items"].as_array().cloned().unwrap_or_default();
+        items.retain(|view| view["session"]["id"] == session.as_str());
+        items.pop().unwrap_or_default()["state"].clone()
+    };
+    for (n, (id, tool, _, words)) in calls.into_iter().enumerate() {
+        let item = whole.asks(&session, (1, id), words);
+        whole.within("the session waits for the person", || {
+            listed(&whole) == "waiting"
+        });
+        assert_eq!(decided(&whole).len(), n, "{id}");
+        let live = whole.live();
+        let said = (tool == "AskUserQuestion").then_some("Red, and by hand");
+        let given = json!({ "choice": 0, "text": said, "seen": null });
+        let item = item["item"].as_str().expect("the id of the item");
+        whole.commands(&whole.token(), &format!("/v1/inbox/{item}/answer"), &given);
+
+        // No hook of the call ran, so nothing but the keeper's word says that it was allowed.
+        whole.within("the session is at work", || {
+            listed(&whole) == "running" && whole.state(&session) == "running"
+        });
+        let of_it = |line: &String| line.contains("permission.decided") && line.contains(id);
+        let line = live.map_while(Result::ok).find(of_it);
+        assert!(line.is_some(), "the live stream says it: {id}");
+        let after = decided(&whole);
+        assert_eq!(after.len(), n + 1, "{id}: {after:?}");
+        let event = after.last().expect("the decision");
+        assert_eq!(event["source"], "launch_stream", "{event}");
+        assert_eq!(
+            (&event["data"]["tool"], &event["data"]["verdict"]),
+            (&json!(tool), &json!("allow")),
+            "{event}"
+        );
+        assert!(!event.to_string().contains("by hand"), "{event}");
+
+        if let Some(said) = said {
+            whole.within("the session reads the words", || {
+                (whole.kit.reached().iter()).any(|line| line.contains(said))
+            });
+        }
+        if id == "call-3" {
+            whole.kills();
+            whole.starts();
+            whole.within("the session is at work still", || {
+                listed(&whole) == "running"
+            });
+            assert_eq!(decided(&whole), after, "a daemon that starts again");
+        }
+        let more = json!({
+            "tool_name": tool,
+            "tool_input": {},
+            "tool_use_id": id,
+            "tool_response": {},
+            "duration_ms": 10,
+        });
+        whole.hooks(&session, RAN, 1, more);
+        whole.within("the call ended", || {
+            whole.count(&session, "tool.finished") == n + 1
+        });
+        assert_eq!(decided(&whole), after, "the end of the call {id}");
+        assert_eq!(listed(&whole), "running", "after the call {id}");
+    }
+    whole.answers_with(&session, "Packed.", (1, 1));
+    whole.ends(&session);
+}
+
+/// Two calls of a session wait for the person at once. The yes to one leaves the session waiting for the other, and
+/// it is at work once that one is answered too, by a yes or by a no. A no is kept as the refusal that the harness
+/// tells, and never as a yes.
+#[test]
+fn a_session_with_two_calls_that_wait_is_at_work_once_both_are_answered() {
+    let whole = Whole::chats("chat-two-calls");
+    let calls = [("call-1", "git push one"), ("call-2", "git push two")];
+    for (brief, last) in [("Push the baskets.", 0), ("Push the crates.", 1)] {
+        let mut steps: Vec<Step> = (calls.iter())
+            .map(|(id, input)| asks_for(id, "Bash", input).swap_remove(0))
+            .collect();
+        steps.extend([Awaited::Answer, Awaited::Answer, Awaited::FollowUp].map(Step::Await));
+        let session = whole.launch(brief, steps);
+        let items = calls.map(|(id, input)| whole.asks(&session, (1, id), input));
+        let answers = |item: &Value, choice: u8| {
+            let item = item["item"].as_str().expect("the id of the item");
+            let given = json!({ "choice": choice, "text": null, "seen": null });
+            whole.commands(&whole.token(), &format!("/v1/inbox/{item}/answer"), &given);
+        };
+        assert_eq!(whole.state(&session), "waiting", "it waits for both");
+        answers(&items[0], 0);
+        whole.within("the first may run", || {
+            whole.count(&session, "permission.decided") == 1
+        });
+        assert_eq!(whole.state(&session), "waiting", "the other waits still");
+        answers(&items[1], last);
+        whole.within("the session is at work", || {
+            whole.state(&session) == "running"
+        });
+        // It is at work from the answer on, and the decision of the second call comes behind that: as Hive keeps the
+        // yes that arrived, or as the harness tells the refusal on the stream of the session.
+        whole.within("both calls are decided", || {
+            whole.count(&session, "permission.decided") == 2
+        });
+        let events = whole.events(&session);
+        let decided: Vec<(&Value, &Value)> = (events.iter())
+            .filter(|event| event["kind"] == "permission.decided")
+            .map(|event| (&event["data"]["harness_id"], &event["data"]["verdict"]))
+            .collect();
+        let verdict = if last == 0 { "allow" } else { "deny" };
+        let says = [("call-1", "allow"), ("call-2", verdict)];
+        let says = says.map(|(call, verdict)| (Value::from(call), Value::from(verdict)));
+        let says: Vec<(&Value, &Value)> = says.iter().map(|(call, said)| (call, said)).collect();
+        assert_eq!(decided, says);
+        assert_eq!(whole.state(&session), "running", "it is at work still");
+        whole.ends(&session);
+    }
 }
 
 /// The person answers a question of the session in words, which reach it as the answer, with either credential.

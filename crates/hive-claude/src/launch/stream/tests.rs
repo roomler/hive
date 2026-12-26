@@ -6,7 +6,7 @@ use hive_adapter::{
 };
 use hive_core::account::Limit;
 use hive_core::clock::{SeededEntropy, SimulatedClock};
-use hive_core::event::{Data, EventId, KindName, Source, permission, session, tool};
+use hive_core::event::{Data, EventId, EventKey, KindName, Source, permission, session, tool};
 use hive_core::id::{
     AccountFingerprint, AgentId, ExternalId, NodeId, RANDOM_BYTES, ReportedName, RunId, SessionId,
     TurnId,
@@ -20,8 +20,8 @@ use serde_json::{Value, json};
 
 use super::{
     ANOTHER_SESSION, MASKED, Masked, NO_CALL, NO_SESSION, NO_TYPE, NOT_A_LINE, NOT_OPEN, SPENT,
-    UNSEARCHED, Waiting, Waits, begun, init_version, limits, observe, observe_begun, observe_named,
-    spent, waits,
+    UNSEARCHED, Waiting, Waits, begun, init_version, limits, observe, observe_allowed,
+    observe_begun, observe_named, spent, waits,
 };
 use crate::adapter::{declaration, harness};
 
@@ -61,8 +61,17 @@ fn turn() -> TurnId {
     TurnId::derived(session_id(), &external(PROMPT))
 }
 
+/// The harness's id of a call that a worker in the session made.
+const OF_THE_WORKER: &str = "toolu_of_the_worker";
+
+/// The worker in the session.
+fn worker() -> AgentId {
+    AgentId::worker(session_id(), &external("a worker"))
+}
+
 /// Hive launched the session of the tests, in [`tree`], holds its start where `started` says, and
-/// holds open the calls of `calls`, by their harness's id and tool.
+/// holds open the calls of `calls`, by their harness's id and tool, each of the session's agent but
+/// [`OF_THE_WORKER`].
 struct Launched {
     started: bool,
     calls: Vec<(&'static str, &'static str)>,
@@ -128,7 +137,12 @@ impl Known for Launched {
             .calls
             .iter()
             .map(|(id, tool)| {
-                OpenCall::new(Some(external(id)), external(tool), tree().agent, turn())
+                let agent = if *id == OF_THE_WORKER {
+                    worker()
+                } else {
+                    tree().agent
+                };
+                OpenCall::new(Some(external(id)), external(tool), agent, turn())
             })
             .collect();
         let requests = self
@@ -257,6 +271,62 @@ fn a_prompt_that_the_harness_takes_up_reached_its_session() {
     let any = observed(&line, &known);
     assert_eq!(any.events, []);
     assert_eq!(any.skipped.len(), 1);
+}
+
+/// A yes that the session was given is the decision of its call: one event under the id that the hook of the
+/// end of the call derives, at the agent and the turn of the call, however often it is said. A call that Hive
+/// does not hold open gives none.
+#[test]
+fn a_yes_that_the_session_was_given_decides_the_call_that_waited() {
+    let known = Launched::holding(vec![
+        ("another", "Read"),
+        (OF_THE_WORKER, "Bash"),
+        (CALL, "Bash"),
+    ]);
+    let clock = SimulatedClock::new(start());
+    let entropy = SeededEntropy::new(7);
+    let cx = Cx::new(node(), &clock, &entropy, &known);
+    let declared = declaration();
+    let version = hive_adapter::HarnessVersion::from_reported(TESTED).expect("a version");
+    let tested = declared.tested(&version).expect("a tested version");
+    let allowed =
+        |call: &str| observe_allowed(&declared, &tested, &external(SESSION), &external(call), &cx);
+    let said = allowed(CALL);
+    let [event] = &said.events[..] else {
+        panic!("one event: {:?}", said.events);
+    };
+    let decided = permission::Decided {
+        harness_id: Some(external(CALL)),
+        tool: external("Bash"),
+        verdict: permission::PermissionVerdict::Allow,
+    };
+    assert_eq!(event.data, decided.into());
+    let key = EventKey {
+        session: session_id(),
+        kind: KindName::of::<permission::Decided>(),
+        harness_id: external(CALL),
+    };
+    assert_eq!(event.id, EventId::derived(&key));
+    assert_eq!(
+        (event.session, event.turn),
+        (Some(session_id()), Some(turn()))
+    );
+    assert_eq!(
+        (event.agent, event.run),
+        (Some(tree().agent), Some(tree().run))
+    );
+    assert_eq!(event.source, Source::LaunchStream);
+    assert!(said.tested.is_some() && said.skipped.is_empty() && said.warnings.is_empty());
+    clock.advance(hive_core::time::Duration::from_millis(5).expect("a time"));
+    assert_eq!(allowed(CALL).events[0].id, event.id, "said again");
+    assert_eq!(allowed("a call that ended").events, []);
+    let of_the_worker = allowed(OF_THE_WORKER).events;
+    let agents: Vec<_> = of_the_worker.iter().map(|event| event.agent).collect();
+    assert_eq!(
+        agents,
+        [Some(worker())],
+        "the call of a worker is decided at the worker"
+    );
 }
 
 fn observed(line: &Value, known: &dyn Known) -> Observed {
