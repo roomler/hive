@@ -435,6 +435,7 @@ impl Spawned {
                     all: false,
                     late: true,
                     above: BTreeSet::new(),
+                    looked: None,
                 };
                 &before
             }

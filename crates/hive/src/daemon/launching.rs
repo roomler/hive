@@ -690,6 +690,9 @@ impl Launching {
             return Ok(false);
         }
         with.writer.launched_by(Arc::new(known));
+        if let Some((files, _)) = &self.by {
+            with.writer.looked_at_by(first::looks(files.clone()));
+        }
         with.writer.steered_by(Box::new(commands));
         (with.writer).answers_into(Arc::new(IntoTheSession(answers)));
         Ok(true)

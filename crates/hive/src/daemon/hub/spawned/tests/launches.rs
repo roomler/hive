@@ -11,7 +11,7 @@ use hive_core::event::budget::{self, BudgetPlace, BudgetUnit};
 use hive_core::event::{
     EventFields, EventId, KindName, ReportKey, Source, Who, agent, run, session,
 };
-use hive_core::id::PersonId;
+use hive_core::id::{PersonId, WorkspaceId};
 use hive_core::placement::{Tier, TierSource};
 use hive_core::spine::{EndCause, Hosting, Shape, Trigger};
 use hive_registry::kinds::project::ProjectPath;
@@ -22,7 +22,7 @@ use hive_store::ingest::places::{Disk as OnDisk, Resolve as _};
 use super::*;
 use crate::daemon::once::{self, Acted, Once};
 use crate::daemon::parts::Serve;
-use crate::daemon::placing::laid::{LAUNCHES, Said};
+use crate::daemon::placing::laid::{LAUNCHES, Looked, Looks, Said};
 use crate::daemon::placing::world::{
     account_id, agent_id, at, declares, link_to_folder, run_id, session_id, unlink,
 };
@@ -37,6 +37,8 @@ struct Launching {
     later: Arc<Mutex<Option<&'static str>>>,
     /// What the last job read that its session is not held to, and what it may spend.
     read: Arc<Mutex<Option<(String, Left)>>>,
+    /// What the last job read of the look before it.
+    looked: Arc<Mutex<Option<Looked>>>,
 }
 
 impl Serve for Launching {
@@ -65,8 +67,9 @@ impl Serve for Launching {
             session: session_id(100 + n),
         };
         let later = *lock(&self.later);
-        let read = Arc::clone(&self.read);
+        let (read, looked) = (Arc::clone(&self.read), Arc::clone(&self.looked));
         let job = move |deciding: &mut dyn Deciding| {
+            *lock(&looked) = deciding.looked().cloned();
             let became = deciding.places(&asked)?;
             let unasked = became.unasked.clone().unwrap_or_default();
             *lock(&read) = Some((unasked, became.left.clone()));
@@ -178,6 +181,7 @@ struct Hive {
     played: Played,
     later: Arc<Mutex<Option<&'static str>>>,
     read: Arc<Mutex<Option<(String, Left)>>>,
+    looked: Arc<Mutex<Option<Looked>>>,
     /// What the body of a launch names beside its project, its run and its brief.
     names: Value,
     /// How many commands were sent.
@@ -190,17 +194,19 @@ type Read = (u16, String);
 impl Hive {
     fn over(home: Homely, level: Option<Level>) -> Self {
         let mut played = played(home, level);
-        let (later, read) = (Arc::default(), Arc::default());
+        let (later, read, looked) = (Arc::default(), Arc::default(), Arc::default());
         played.hubbed.hub.steers();
         played.hubbed.hub.steered_by(Box::new(Launching {
             next: Arc::new(AtomicUsize::new(1)),
             later: Arc::clone(&later),
             read: Arc::clone(&read),
+            looked: Arc::clone(&looked),
         }));
         Self {
             played,
             later,
             read,
+            looked,
             names: json!({}),
             commands: 0,
         }
@@ -1857,6 +1863,7 @@ fn a_launch_waits_for_the_places_of_the_other_runs_where_a_budget_holds_it() {
                 all: false,
                 late,
                 above: BTreeSet::new(),
+                looked: None,
             };
             Laid::Read {
                 place: Some(place),
@@ -1898,6 +1905,7 @@ fn a_launch_waits_for_the_places_of_the_other_runs_where_a_budget_holds_it() {
         all: false,
         late: true,
         above: BTreeSet::new(),
+        looked: None,
     });
     let place = Some(place);
     let (status, text) = hive.sends(1, None, Some(Laid::Read { place, files }));
@@ -2093,4 +2101,33 @@ fn the_files_are_read_for_a_launch_that_the_door_lets_in_and_for_no_other_reques
         hive_api::contract::launch::COMMANDS.contains(&LAUNCHES.2),
         "the route is one of the commands of a session"
     );
+}
+
+/// What looks at the folder of a launch is asked before its job, with the tier that the person named, and the job
+/// reads what it found. Where nobody was given who looks, the job reads nothing.
+#[test]
+fn what_was_looked_at_before_a_launch_is_read_by_its_job() {
+    struct Found;
+    impl Looks for Found {
+        fn looks(&self, workspace: WorkspaceId, tier: Option<Tier>) -> Looked {
+            let why = tier.map(|tier| format!("{tier:?}"));
+            let on = std::collections::BTreeMap::from([("profile".into(), why)]);
+            Looked { workspace, on }
+        }
+    }
+    for level in [None, Some(Level::Enforce)] {
+        let mut hive = Hive::over(Homely::new("launch-looked"), level);
+        assert_eq!(hive.launches(None).0, 202);
+        assert_eq!(*lock(&hive.looked), None, "nobody looks");
+        hive.played.hubbed.hub.looked_at_by(Arc::new(Found));
+        hive.names = json!({ "tier": Tier::Deep });
+        assert_eq!(hive.launches(None).0, 202);
+        let looked = lock(&hive.looked).take().expect("somebody looked");
+        assert_eq!(looked.on[Path::new("profile")].as_deref(), Some("Deep"));
+        let Laid::Read { place, .. } = hive.reads() else {
+            panic!("the files of the project read");
+        };
+        let place = place.expect("the folder of the project");
+        assert_eq!(looked.workspace, place.workspace);
+    }
 }
