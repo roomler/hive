@@ -8,8 +8,8 @@
 //!   nothing goes from Hive into a session. They are no command of the API, so no page turns it
 //!   ([`switch`]).
 //! - `hive steer launch [<folder>]`: starts a session of Claude Code in a folder of a project, with the
-//!   person's brief, `sessions.launch`. It says what the session would run on and asks once more, unless
-//!   `--yes` gives the answer ([`launch`]).
+//!   person's brief, `sessions.launch`. It says what the session would run on, lists what its folder and its
+//!   profile bring into it, and asks once more, unless `--yes` gives the answer ([`launch`]).
 //! - `hive steer prompt <session> <text>`: gives a live session that Hive launched its next prompt,
 //!   `sessions.prompt` ([`launch::prompt`]).
 //! - `hive steer stop <session>`: stops a live session that Hive launched, `sessions.stop`. A stop
@@ -24,6 +24,7 @@
 //! The answers of the inbox are `hive answer` (B33), a rotation `hive rotate` (B35) and the
 //! proposals `hive proposals` (B37): each is the command of the block that builds what it does.
 
+mod brought;
 pub mod launch;
 pub mod rules;
 pub mod session;
@@ -154,7 +155,7 @@ pub const LAUNCH: Command = Command {
             value: Value::Flag,
             many: false,
             required: false,
-            about: "Launches without asking once more.",
+            about: "Launches without asking once more, but for a yes to what the folder brings.",
         },
         JSON,
     ],

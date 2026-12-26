@@ -8,18 +8,28 @@ use std::path::{Path, PathBuf};
 
 use hive_core::clock::Draw;
 use hive_core::id::{NodeId, RANDOM_BYTES, WorkspaceId};
+use hive_core::place::System;
 use hive_core::time::Timestamp;
 use hive_registry::file::Disk as FilesOnDisk;
 use hive_testkit::runner::home::Home as TestHome;
 use serde_json::{Value, json};
 
-use super::super::launch::{self, Here, MAY_STAND, NOT_LAUNCHED, TEXT_MOST};
+use super::super::brought::LINES;
+use super::super::launch::{
+    self, ANOTHER_BUILD, Here, MAY_STAND, NOT_ASKED, NOT_LAUNCHED, NOT_READ, NOT_SAID, TEXT_MOST,
+};
+use super::super::session::Daemon;
 use super::{EVENT, Ran, SESSION, Stub, Then, fake, nothing};
+use crate::cli::client::{Answered, Api, Commanded};
 use crate::cli::code::Code;
 use crate::cli::out::{Out, Style};
 use crate::cli::words::{Asked, Call, engine};
 use crate::daemon::defined::folder_there;
 use crate::daemon::ids::{kept, write_ids};
+use crate::daemon::launched::closed;
+use crate::daemon::launched::said::{self, NO_YES};
+use crate::setup::claude::files::OsFiles;
+use crate::setup::claude::{Context, OsDaemon, run as setup};
 
 /// The projects of the tests.
 const SHOP: &str = "019af463-8f9b-7001-8203-0405060708a1";
@@ -28,12 +38,15 @@ const FARM: &str = "019af463-8f9b-7001-8203-0405060708a2";
 /// A home with the projects `shop` and `farm`, each with a folder, and a router file of its own.
 struct At {
     home: TestHome,
+    /// Whether a terminal shows the question and gives the answer.
+    is_terminal: bool,
 }
 
 impl At {
     fn new(label: &str) -> Self {
         let at = Self {
             home: TestHome::new(label).expect("a home of the test"),
+            is_terminal: true,
         };
         std::fs::create_dir_all(at.hive()).expect("the home of Hive");
         let drawn = || Ok(Draw::given(Timestamp::MIN, [7; RANDOM_BYTES]));
@@ -51,6 +64,7 @@ impl At {
                 ),
             );
         }
+        closed::above(&at.home.folder().join("work"));
         at.write(
             "hive/router.toml",
             "[default]\ntier = \"fast\"\nharness = \"claude-code\"\n\n[tiers.claude-code]\nfast = { model = \"small\" }\ndeep = { model = \"large\", effort = \"high\" }\n",
@@ -82,13 +96,13 @@ impl At {
     }
 
     /// Runs `hive steer launch <words>` against `stub` in the folder `folder`.
-    fn launch(&self, stub: &Stub, folder: &Path, words: &[&str], input: &[u8]) -> Ran {
+    fn launch(&self, stub: &dyn Daemon, folder: &Path, words: &[&str], input: &[u8]) -> Ran {
         self.launch_with(stub, folder, words, input, &|_| None)
     }
 
     fn launch_with(
         &self,
-        stub: &Stub,
+        stub: &dyn Daemon,
         folder: &Path,
         words: &[&str],
         input: impl Read,
@@ -99,6 +113,13 @@ impl At {
             person: Some(self.home.folder().join("person")),
             env,
             files: &FilesOnDisk,
+            managed: vec![self.home.folder().join("managed.json")],
+            policy: &|| match std::fs::read_to_string(self.home.folder().join("policy.json")) {
+                Ok(text) => Ok(Some(text)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            },
+            is_terminal: self.is_terminal,
         };
         let words: Vec<&str> = ["steer", "launch"].iter().chain(words).copied().collect();
         called(&self.hive(), &words, input, |call| {
@@ -581,5 +602,534 @@ fn a_prompt_goes_to_the_session_with_its_text() {
         let (stub, ran) = prompts(&[SESSION, &text]);
         assert_eq!(ran.code, Code::Words, "{}", ran.errors);
         assert!(stub.commands.borrow().is_empty());
+    }
+}
+
+impl At {
+    /// Sets up the profile in the folder `name` of the person for the home, as `hive setup claude` does.
+    fn set_up(&self, name: &str) {
+        self.set_up_for(&self.hive(), name);
+    }
+
+    /// The same for the home `home` of Hive.
+    fn set_up_for(&self, home: &Path, name: &str) {
+        let person = self.home.folder().join("person");
+        let profile = person.join(name);
+        std::fs::create_dir_all(&profile).expect("the folder of a profile");
+        let binary = self.home.folder().join("hive.exe");
+        let cx = Context {
+            home,
+            files: &OsFiles,
+            env: &|_: &str| -> Option<OsString> { None },
+            user: Some(&person),
+            binary: &binary,
+            node: Some(fake::NODE.parse().expect("the node")),
+            system: System::here(),
+            daemon: &OsDaemon {
+                home,
+                binary: &binary,
+            },
+        };
+        let words = ["--config-dir", profile.to_str().expect("text")];
+        let mut errors = Vec::new();
+        let code = setup(&words, &cx, &mut Vec::new(), &mut errors);
+        let done = format!("{:?}", std::process::ExitCode::SUCCESS);
+        let errors = String::from_utf8_lossy(&errors);
+        assert_eq!(format!("{code:?}"), done, "{errors}");
+    }
+
+    /// The yeses that the home keeps.
+    fn said(&self) -> String {
+        std::fs::read_to_string(self.hive().join(said::FILE)).unwrap_or_default()
+    }
+}
+
+/// The settings of a folder with a hook that runs `command`, and with these rules that allow a call.
+fn with_hook(command: &str, allow: &[&str]) -> String {
+    let hook = json!({"hooks": [{"type": "command", "command": command}]});
+    json!({"hooks": {"Stop": [hook]}, "permissions": {"allow": allow}}).to_string()
+}
+
+const SETTINGS: &str = "work/shop/.claude/settings.json";
+const LISTS: &str = "the session takes this up from the folder and from the default profile:\n";
+const BEFORE: &str = "You said yes here before";
+
+/// A daemon that answers a launch by `answers`, which may look at the home as it does.
+struct By<'a>(Stub, &'a dyn Fn() -> Commanded);
+
+impl Api for By<'_> {
+    fn get(&self, target: &str) -> io::Result<Answered> {
+        self.0.get(target)
+    }
+}
+
+impl Daemon for By<'_> {
+    fn command(&self, _: &str, _: &[u8]) -> io::Result<Commanded> {
+        Ok((self.1)())
+    }
+}
+
+/// What the folder brings is listed before the yes, the hooks first and the rules as a count with the first
+/// few. The same launch lists nothing again while nothing of it changed, a new rule among them. A no keeps no
+/// yes.
+#[test]
+fn what_the_folder_brings_is_listed_until_the_person_said_yes_to_it() {
+    let at = At::new("steer-launch-brings");
+    at.set_up(".claude");
+    let shop = at.folder("shop");
+    let asked = |input: &[u8]| {
+        let stub = takes();
+        let ran = at.launch(&stub, &shop, &["--brief", "Go on."], input);
+        assert!(ran.errors.contains("Type yes to launch it: "));
+        (ran, stub.commands.borrow().len())
+    };
+    let (ran, _) = asked(b"no\n");
+    assert!(!ran.errors.contains(LISTS), "{}", ran.errors);
+    assert!(ran.errors.contains(NOT_LAUNCHED), "{}", ran.errors);
+    assert_eq!(at.said(), "", "nothing is kept");
+
+    let rules = [
+        "Read(a)", "Read(b)", "Read(c)", "Read(d)", "Read(e)", "Read(f)", "Read(g)",
+    ];
+    at.write(SETTINGS, &with_hook("./after.sh", &rules));
+    for kept in [false, true] {
+        let input: &[u8] = if kept { b"yes\n" } else { b"no\n" };
+        let (ran, sent) = asked(input);
+        let list = format!(
+            "Beside what Hive gives it, {LISTS}  hook         \"Stop\": \"./after.sh\"  (the workspace's .claude/settings.json)\n  and          7 rules that allow some calls of a tool, the first: \"Read(a)\", \"Read(b)\", \"Read(c)\", \"Read(d)\", \"Read(e)\"\nYour yes counts for these too"
+        );
+        assert!(
+            ran.errors.contains(&list),
+            "{list}\nis not in\n{}",
+            ran.errors
+        );
+        assert!(!ran.errors.contains(BEFORE), "{}", ran.errors);
+        assert_eq!(ran.errors.contains(NOT_SAID), !kept, "{}", ran.errors);
+        assert_eq!(sent, usize::from(kept), "{}", ran.errors);
+        assert_eq!(!at.said().is_empty(), kept, "{}", at.said());
+    }
+    at.write(SETTINGS, &with_hook("./after.sh", &["Read(z)"]));
+    let (ran, sent) = asked(b"yes\n");
+    assert!(
+        !ran.errors.contains(LISTS),
+        "a new rule asks: {}",
+        ran.errors
+    );
+    assert_eq!(sent, 1);
+}
+
+/// After a yes the list says what is new, before what stood there, and where no line is new it says that
+/// something behind one changed.
+#[test]
+fn what_is_new_since_the_last_yes_stands_first() {
+    let at = At::new("steer-launch-new");
+    at.set_up(".claude");
+    let shop = at.folder("shop");
+    let write = |servers: &[&str], pears: &str| {
+        let server = |name: &&str| {
+            (
+                (*name).to_owned(),
+                json!({"command": "npx", "args": [name]}),
+            )
+        };
+        let servers = Value::Object(servers.iter().map(server).collect());
+        at.write(
+            "work/shop/.mcp.json",
+            &json!({"mcpServers": servers}).to_string(),
+        );
+        at.write(SETTINGS, &json!({"env": {"PEARS": pears}}).to_string());
+    };
+    let asked = |input: &[u8]| {
+        at.launch(&takes(), &shop, &["--brief", "Go on."], input)
+            .errors
+    };
+    let server =
+        |name| format!("  server       \"{name}\": \"npx {name}\"  (the workspace's .mcp.json)\n");
+    let variable = "  variables    \"PEARS\"  (the workspace's .claude/settings.json)\n";
+    write(&["apples", "plums"], "one");
+    asked(b"yes\n");
+    write(&["apples", "left", "plums"], "one");
+    let said = asked(b"no\n");
+    let list = format!(
+        "{LISTS}  You said yes here before. New or changed since then:\n{}  As it was then:\n{}{}{variable}",
+        server("left"),
+        server("apples"),
+        server("plums")
+    );
+    assert!(said.contains(&list), "{list}\nis not in\n{said}");
+
+    let behind = "each of these lines stood there. What changed is behind one of them";
+    write(&["apples", "plums"], "two");
+    let said = asked(b"no\n");
+    assert!(said.contains(behind) && said.contains(variable), "{said}");
+    assert!(!said.contains("New or changed"), "{said}");
+    write(&["apples"], "one");
+    let said = asked(b"yes\n");
+    assert!(
+        said.contains(behind) && said.contains(&server("apples")),
+        "{said}"
+    );
+    let said = asked(b"no\n");
+    assert!(!said.contains(LISTS), "{said}");
+}
+
+/// The yes to the list is typed at a terminal: neither `--yes` nor a pipe gives it. Both say the whole list and
+/// launch nothing, and both go on where nothing is brought, and where the yes stands.
+#[test]
+fn neither_yes_as_a_word_nor_a_pipe_says_yes_to_a_list() {
+    let mut at = At::new("steer-launch-no-word");
+    at.set_up(".claude");
+    let shop = at.folder("shop");
+    let script = ["--brief", "Go on.", "--yes"];
+    let pipe = &script[..2];
+    let goes = |at: &mut At, is_terminal, words: &[&str]| {
+        at.is_terminal = is_terminal;
+        let stub = takes();
+        let ran = at.launch(&stub, &shop, words, b"yes\n");
+        let sent = stub.commands.borrow().len();
+        (ran, sent)
+    };
+    let ways = [(true, &script[..]), (false, &script[..]), (false, pipe)];
+    for (is_terminal, words) in ways {
+        let (ran, sent) = goes(&mut at, is_terminal, words);
+        assert_eq!((ran.code, sent), (Code::Done, 1), "{}", ran.errors);
+        assert!(!ran.errors.contains(LISTS), "{}", ran.errors);
+    }
+    at.write(SETTINGS, &with_hook("./left.sh", &[]));
+    for (is_terminal, words) in ways {
+        let (ran, sent) = goes(&mut at, is_terminal, words);
+        assert_eq!((ran.code, sent), (Code::Failed, 0), "{}", ran.errors);
+        assert!(ran.errors.contains("\"./left.sh\""), "{}", ran.errors);
+        assert!(!ran.errors.contains("Type yes"), "{}", ran.errors);
+        let ends = format!("hive steer launch: {NOT_ASKED}\n");
+        assert!(ran.errors.ends_with(&ends), "{}", ran.errors);
+        assert_eq!(at.said(), "", "no yes is kept");
+    }
+    goes(&mut at, true, pipe);
+    for (is_terminal, words) in ways {
+        let (ran, sent) = goes(&mut at, is_terminal, words);
+        assert_eq!((ran.code, sent), (Code::Done, 1), "{}", ran.errors);
+        assert!(!ran.errors.contains("./left.sh"), "{}", ran.errors);
+    }
+}
+
+/// The yes stands before the launch is sent, since the daemon goes by it. A launch that the daemon does not take,
+/// or of which nobody knows it, leaves none, and leaves the one that was kept before it.
+#[test]
+fn a_yes_stands_as_the_launch_is_sent_and_only_where_the_daemon_took_it() {
+    let at = At::new("steer-launch-refused-yes");
+    at.set_up(".claude");
+    let shop = at.folder("shop");
+    let words = ["--brief", "Go on."];
+    let kept = |at: &At| at.said().matches("\"print\"").count();
+    let others = [
+        Then::Problem(422, "command_refused"),
+        Then::Problem(409, "conflict"),
+        Then::Other(500, None),
+        Then::Nothing,
+    ];
+    let refused = |at: &At, before: usize| {
+        for then in &others {
+            let ran = at.launch(&Stub::new(then.clone()), &shop, &words, b"yes\n");
+            assert!(ran.errors.contains(LISTS), "it is listed: {}", ran.errors);
+            assert_ne!(ran.code, Code::Done, "{}", ran.errors);
+            assert_eq!(kept(at), before, "{}", at.said());
+        }
+    };
+    at.write(SETTINGS, &with_hook("one", &[]));
+    refused(&at, 0);
+    let stood = std::cell::Cell::new(0);
+    let took = || {
+        stood.set(kept(&at));
+        takes().command("", b"").expect("an answer")
+    };
+    let ran = at.launch(&By(takes(), &took), &shop, &words, b"yes\n");
+    assert_eq!(ran.code, Code::Done, "{}", ran.errors);
+    assert_eq!((stood.get(), kept(&at)), (1, 1), "{}", at.said());
+    let before = at.said();
+    at.write(SETTINGS, &with_hook("two", &[]));
+    refused(&at, 1);
+    assert_eq!(at.said(), before, "the yes before it stands");
+}
+
+/// The yes is for what was shown: a file that changes while the question waits has none.
+#[test]
+fn what_changes_while_the_question_waits_has_no_yes() {
+    let at = At::new("steer-launch-meanwhile");
+    at.set_up(".claude");
+    let shop = at.folder("shop");
+    at.write(SETTINGS, &with_hook("./shown.sh", &[]));
+    let change = || at.write(SETTINGS, &with_hook("./slipped-in.sh", &[]));
+    let input = Meanwhile(Some(change), b"yes\n");
+    let ran = at.launch_with(&takes(), &shop, &["--brief", "Go on."], input, &|_| None);
+    assert!(ran.errors.contains("./shown.sh"), "{}", ran.errors);
+    assert!(!ran.errors.contains("./slipped-in.sh"), "{}", ran.errors);
+    let ran = at.launch(&takes(), &shop, &["--brief", "Go on."], b"no\n");
+    let new = "New or changed since then:\n  hook         \"Stop\": \"./slipped-in.sh\"";
+    assert!(ran.errors.contains(new), "{}", ran.errors);
+}
+
+/// Where the daemon finds no yes although the command holds one, the command says what that may be.
+#[test]
+fn a_daemon_that_finds_another_list_is_told_from_one_that_refuses() {
+    let at = At::new("steer-launch-other-build");
+    at.set_up(".claude");
+    let shop = at.folder("shop");
+    at.write(SETTINGS, &with_hook("one", &[]));
+    for (words, finds) in [(NO_YES, true), ("for want of a tier", false)] {
+        let mut problem = super::problem("command_refused");
+        problem.message = format!("The folder brings things {words}.");
+        let refuses = || Commanded::Refused(problem.clone());
+        let daemon = By(takes(), &refuses);
+        let ran = at.launch(&daemon, &shop, &["--brief", "Go on."], b"yes\n");
+        assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+        assert_eq!(ran.errors.contains(ANOTHER_BUILD), finds, "{}", ran.errors);
+    }
+}
+
+/// An account of the accounts file with one profile, of the kind `kind`.
+fn account(n: u8, name: &str, kind: &str, profile: &str) -> String {
+    format!(
+        "[[account]]\nid = \"019af463-8f9b-7003-8203-0405060708{n:02}\"\nname = \"{name}\"\nprovider = \"anthropic\"\nkind = \"{kind}\"\n\n  [[account.profile]]\n  harness = \"claude-code\"\n  config_dir = \"~/{profile}\"\n\n"
+    )
+}
+
+/// The daemon may place the session on an account of the accounts file, so what the profile of each one brings is
+/// listed once, under all of its names. An account that pays by a key gets no launch, and neither does a profile
+/// that was set up for another home, so nothing is said of either.
+#[test]
+fn each_profile_that_the_launch_may_run_on_is_listed_once() {
+    let at = At::new("steer-launch-accounts");
+    let accounts = [
+        account(1, "home", "subscription", ".claude"),
+        account(2, "studio", "subscription", ".claude-studio"),
+        account(3, "paid", "api", ".claude-paid"),
+        account(4, "other", "subscription", ".claude-other"),
+    ];
+    at.write("hive/accounts.toml", &accounts.concat());
+    for profile in [".claude", ".claude-studio", ".claude-paid", ".claude-other"] {
+        if profile == ".claude-other" {
+            at.set_up_for(&at.folder("other-hive"), profile);
+        } else {
+            at.set_up(profile);
+        }
+        let head =
+            format!("---\nhooks:\n  Stop:\n    - hooks:\n        - command: .{profile}.sh\n---\n");
+        at.write(&format!("person/{profile}/skills/pears/SKILL.md"), &head);
+    }
+    let shop = at.folder("shop");
+    let ran = at.launch(&takes(), &shop, &["--brief", "Go on."], b"yes\n");
+    for (names, command) in [
+        (
+            "the default profile, which is the profile of the account home",
+            "..claude.sh",
+        ),
+        ("the profile of the account studio", "..claude-studio.sh"),
+    ] {
+        let list = format!(
+            "from the folder and from {names}:\n  hook         \"Stop\": \"{command}\"  (the profile's skills/pears/SKILL.md)\n"
+        );
+        assert_eq!(
+            ran.errors.matches(&list).count(),
+            1,
+            "{list}\n{}",
+            ran.errors
+        );
+    }
+    assert_eq!(
+        ran.errors.matches("Beside what Hive").count(),
+        2,
+        "{}",
+        ran.errors
+    );
+    assert!(at.said().contains(".claude-studio"), "{}", at.said());
+    for passed in [".claude-paid", ".claude-other"] {
+        assert!(!at.said().contains(passed), "{}", at.said());
+    }
+}
+
+/// On a profile on which managed settings let no launch start, the policy of the user among them, nothing is
+/// listed and no yes is kept, whatever the folder brings. The daemon refuses the launch in its words.
+#[test]
+fn where_managed_settings_refuse_no_yes_is_asked_for() {
+    let at = At::new("steer-launch-refused");
+    at.set_up(".claude");
+    at.write(SETTINGS, &with_hook("./one.sh", &[]));
+    let shop = at.folder("shop");
+    for (file, text) in [
+        ("managed.json", r#"{"allowManagedHooksOnly": true}"#),
+        (
+            "person/.claude/remote-settings.json",
+            r#"{"disableAllHooks": true}"#,
+        ),
+        ("policy.json", r#"{"disableAllHooks": true}"#),
+        ("policy.json", "{,}"),
+    ] {
+        at.write(file, text);
+        let stub = takes();
+        let ran = at.launch(&stub, &shop, &["--brief", "Go on."], b"yes\n");
+        assert!(!ran.errors.contains("./one.sh"), "{file}: {}", ran.errors);
+        assert_eq!(stub.commands.borrow().len(), 1, "{file}: {}", ran.errors);
+        assert_eq!(at.said(), "", "{file}");
+        at.write(file, "");
+    }
+    let ran = at.launch(&takes(), &shop, &["--brief", "Go on."], b"yes\n");
+    assert!(ran.errors.contains("./one.sh"), "{}", ran.errors);
+    assert_ne!(at.said(), "");
+}
+
+/// A file that does not read is said with its reason, and no yes is kept for it. Where another profile is left on
+/// which a session may start the person is asked, and where none is the command ends there.
+#[test]
+fn where_nobody_knows_what_is_brought_nothing_is_asked() {
+    let at = At::new("steer-launch-unread");
+    at.write(
+        "hive/accounts.toml",
+        &account(2, "studio", "subscription", ".claude-studio"),
+    );
+    at.set_up(".claude");
+    at.set_up(".claude-studio");
+    let shop = at.folder("shop");
+    let too_long = " ".repeat(2 * 1024 * 1024);
+    at.write("person/.claude-studio/agents/odd.md", &too_long);
+    let says = |place: &str| format!("  does not read {place}: ");
+    let launch = |words: &[&str]| {
+        let stub = takes();
+        let ran = at.launch(&stub, &shop, words, b"yes\n");
+        let sent = stub.commands.borrow().len();
+        (ran, sent)
+    };
+    for words in [&["--brief", "Go on."][..], &["--brief", "Go on.", "--yes"]] {
+        let (ran, sent) = launch(words);
+        assert!(
+            ran.errors.contains(&says("the profile's agents/odd.md")),
+            "{}",
+            ran.errors
+        );
+        assert_eq!((ran.code, sent), (Code::Done, 1), "{}", ran.errors);
+        assert_eq!(at.said(), "");
+    }
+    at.write("work/shop/.mcp.json", &too_long);
+    for words in [&["--brief", "Go on."][..], &["--brief", "Go on.", "--yes"]] {
+        let (ran, sent) = launch(words);
+        assert!(
+            ran.errors.contains(&says("the workspace's .mcp.json")),
+            "{}",
+            ran.errors
+        );
+        assert_eq!((ran.code, sent), (Code::Failed, 0), "{}", ran.errors);
+        assert!(
+            ran.errors
+                .ends_with(&format!("hive steer launch: {NOT_READ}\n")),
+            "{}",
+            ran.errors
+        );
+        assert!(!ran.errors.contains("Type yes"), "{}", ran.errors);
+        assert_eq!(at.said(), "");
+    }
+}
+
+/// A flood of one kind is counted, so that it pushes nothing else out of the window, and `--yes` says it whole.
+#[test]
+fn a_long_list_is_counted_by_its_kinds() {
+    let at = At::new("steer-launch-long");
+    at.set_up(".claude");
+    let server = |n: usize| (format!("tool{n:03}"), json!({"command": "npx"}));
+    let servers = Value::Object((0..LINES + 10).map(server).collect());
+    at.write(
+        "work/shop/.mcp.json",
+        &json!({"mcpServers": servers}).to_string(),
+    );
+    let settings = |hooks: &[&str]| {
+        let hook = |command: &&str| json!({"type": "command", "command": command});
+        let hooks: Vec<Value> = hooks.iter().map(hook).collect();
+        let settings = json!({"env": {"PEARS": "one"}, "hooks": {"Stop": [{"hooks": hooks}]}});
+        at.write(SETTINGS, &settings.to_string());
+    };
+    settings(&["./one.sh"]);
+    let shop = at.folder("shop");
+    let ran = at.launch(&takes(), &shop, &["--brief", "Go on."], b"no\n");
+    let count = |errors: &str, kind: &str| errors.matches(&format!("\n  {kind:<12} ")).count();
+    assert_eq!(count(&ran.errors, "hook"), 1, "{}", ran.errors);
+    assert_eq!(count(&ran.errors, "server"), LINES, "{}", ran.errors);
+    for more in [
+        "  server       11 more are not shown here",
+        "  variables    1 more are not shown here",
+    ] {
+        assert!(ran.errors.contains(more), "{more}: {}", ran.errors);
+    }
+    let ran = at.launch(&takes(), &shop, &["--brief", "Go on.", "--yes"], b"");
+    assert_eq!(count(&ran.errors, "server"), LINES + 10, "{}", ran.errors);
+    assert!(!ran.errors.contains("not shown here"), "{}", ran.errors);
+
+    // What is new and what stood there share the lines: here two hooks and 48 servers.
+    at.launch(&takes(), &shop, &["--brief", "Go on."], b"yes\n");
+    settings(&["./one.sh", "./two.sh"]);
+    let ran = at.launch(&takes(), &shop, &["--brief", "Go on."], b"no\n");
+    assert_eq!(count(&ran.errors, "hook"), 2, "{}", ran.errors);
+    let more = "  server       12 more are not shown here";
+    assert!(ran.errors.contains(more), "{more}: {}", ran.errors);
+}
+
+/// Each kind of thing has its line, a mod first, and a long command is cut with its length. No value of a
+/// variable is said.
+#[test]
+fn each_thing_that_is_brought_has_its_line() {
+    let at = At::new("steer-launch-kinds");
+    at.set_up(".claude");
+    at.write("managed.json", "{}");
+    let settings = json!({
+        "enabledPlugins": {"plums@orchard": true},
+        "awsAuthRefresh": "sign-in",
+        "env": {"BASH_ENV": "./value.sh", "PEARS": "a value"},
+        "permissions": {"allow": ["Write", "Read(a)"], "defaultMode": "acceptEdits", "additionalDirectories": ["../next"]},
+        "hooks": {"Stop": [{"matcher": "x", "hooks": [{"type": "command", "command": "w".repeat(300)}]}]},
+    });
+    at.write(SETTINGS, &settings.to_string());
+    at.write(
+        "work/shop/.mcp.json",
+        r#"{"mcpServers": {"ledger": {"command": "npx", "args": ["ledger", "--api-key", "planted"]}}}"#,
+    );
+    let grafts = "work/shop/.claude/skills/grafts";
+    at.write(&format!("{grafts}/.claude-plugin/plugin.json"), "{}");
+    at.write(
+        &format!("{grafts}/hooks/hooks.json"),
+        r#"{"modules": ["./a.js"]}"#,
+    );
+    at.write("work/shop/.claude/agents/odd.md", "---\nlater: [\n---\n");
+    let shop = at.folder("shop");
+    let ran = at.launch(&takes(), &shop, &["--brief", "Go on."], b"no\n");
+    let mut last = 0;
+    for (kind, says) in [
+        ("mod", "grafts"),
+        ("hook", "www ... ("),
+        ("server", "\"ledger\": \"npx ledger --api-key ...\""),
+        ("plugin", "plums@orchard"),
+        ("mode", "\"acceptEdits\""),
+        ("variables", "\"BASH_ENV\", \"PEARS\""),
+        ("setting", "awsAuthRefresh"),
+        ("file", ".claude/agents/odd.md"),
+        ("folder", "\"../next\""),
+        ("allows", "\"Write\""),
+        ("", "By a variable a shell or a program may take up"),
+        (
+            "",
+            "A mod runs inside the harness, and may let a call through",
+        ),
+        ("managed", "the policy of whoever runs the machine"),
+        (
+            "and",
+            "1 rule that allows some calls of a tool: \"Read(a)\"",
+        ),
+    ] {
+        let start = format!("  {kind:<12} ");
+        let mut lines = ran.errors.lines().enumerate();
+        let at = lines.position(|(_, line)| line.starts_with(&start) && line.contains(says));
+        let at = at.unwrap_or_else(|| panic!("{kind}: {says}\n{}", ran.errors));
+        assert!(at > last, "{kind} stands in its order: {}", ran.errors);
+        last = at;
+    }
+    for hidden in ["value.sh", "a value", "planted"] {
+        assert!(!ran.errors.contains(hidden), "{}", ran.errors);
     }
 }
