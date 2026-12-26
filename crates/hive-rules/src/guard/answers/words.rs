@@ -337,15 +337,20 @@ pub(super) fn is_kept(words: &[&str]) -> bool {
 }
 
 /// Whether the words of `program` are a text alone, in which a route is no request.
-pub(super) fn takes_a_text(program: &str) -> bool {
+pub(in crate::guard) fn takes_a_text(program: &str) -> bool {
     TEXT_ALONE.contains(&program)
 }
 
 /// Whether `program`, given these words, answers an item.
 pub(super) fn answers(program: &str, words: &[&str]) -> bool {
+    runs_hive(program, words, &[ANSWER])
+}
+
+/// Whether `program`, given these words, runs the command `command` of Hive.
+pub(in crate::guard) fn runs_hive(program: &str, words: &[&str], command: &[&str]) -> bool {
     match program {
-        HIVE => runs_answer(words),
-        "cargo" => cargo_runs_answer(words),
+        HIVE => runs(words, command),
+        "cargo" => cargo_runs(words, command),
         _ => false,
     }
 }
@@ -401,7 +406,8 @@ pub(super) fn judged(
             around,
             ..Simple::default()
         };
-        return !around.reads.is_empty() && judge.command(&unnamed) || texts(words);
+        let has_files = !(around.reads.is_empty() && around.writes.is_empty());
+        return has_files && judge.command(&unnamed) || judge.is_open_to("") && texts(words);
     };
     let program = program.as_str();
     // The quotes of the word that names the program, where they stand right before its name.
@@ -472,7 +478,9 @@ impl Input {
         let program = command.program.as_str();
         match Dialect::of_the_shell(program) {
             Some(shell) if Given::to(program, shell, command.rest).is_none() => Self::Run(shell),
-            _ if program == "tee" || !judge.is_open_to(program) => Self::Text,
+            _ if program == "tee" || !judge.is_open_to_the_input_of(program, command.rest) => {
+                Self::Text
+            }
             _ => Self::Other,
         }
     }
@@ -480,7 +488,7 @@ impl Input {
 
 /// The words after `command`, with its place, where it is the first of `words` after the options,
 /// each of which may take the word after it.
-fn after_options<'w>(
+pub(in crate::guard) fn after_options<'w>(
     words: &'w [&'w str],
     command: impl Fn(&str) -> bool,
 ) -> Option<(usize, &'w [&'w str])> {
@@ -500,20 +508,24 @@ fn after_options<'w>(
     None
 }
 
-/// Whether the program of Hive, given these words, answers an item.
-fn runs_answer(words: &[&str]) -> bool {
-    after_options(words, |word| word == ANSWER).is_some_and(|(at, rest)| {
-        let own = rest.iter().take_while(|word| **word != "--");
-        !words[..at]
-            .iter()
-            .chain(own)
-            .any(|word| HELP.contains(word))
-    })
+/// Whether a program with commands, given these words, runs its command `command`, whose words may each stand
+/// after options, and is not asked for its help.
+pub(in crate::guard) fn runs(words: &[&str], command: &[&str]) -> bool {
+    let mut rest = words;
+    for name in command {
+        let Some((_, after)) = after_options(rest, |word| word == *name) else {
+            return false;
+        };
+        rest = after;
+    }
+    let before = &words[..words.len() - rest.len()];
+    let own = rest.iter().take_while(|word| **word != "--");
+    !before.iter().chain(own).any(|word| HELP.contains(word))
 }
 
-/// Whether `cargo`, given these words, runs the program of Hive so that it answers an item. A run
-/// that names no package and no program is taken for one of this repository.
-fn cargo_runs_answer(words: &[&str]) -> bool {
+/// Whether `cargo`, given these words, runs the command `command` of the program of Hive. A run that names no
+/// package and no program is taken for one of this repository.
+fn cargo_runs(words: &[&str], command: &[&str]) -> bool {
     let words = match words.split_first() {
         Some((toolchain, rest)) if toolchain.starts_with('+') => rest,
         _ => words,
@@ -539,7 +551,7 @@ fn cargo_runs_answer(words: &[&str]) -> bool {
     // The words after `--` are the program's own. Without it the first word that is no option of
     // `cargo` begins them.
     let own = rest.iter().position(|word| *word == "--");
-    runs_answer(own.map_or(rest, |at| &rest[at + 1..]))
+    runs(own.map_or(rest, |at| &rest[at + 1..]), command)
 }
 
 /// Whether the command of these words, as far as they are read, is the one of PowerShell that

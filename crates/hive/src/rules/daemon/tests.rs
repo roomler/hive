@@ -279,9 +279,9 @@ fn what_the_list_gave_no_answer_to_is_searched_by_nobody_else() {
     );
 }
 
-/// A daemon that takes the person's answers refuses the call that would give one from its start,
-/// with no file of rules, and after each scan that puts another list in force. A daemon that takes
-/// none has no such rule.
+/// A daemon that takes the person's answers refuses the call that would give one, and the one that would give
+/// their yes to a launch, from its start, with no file of rules, and after each scan that puts another list in
+/// force. A daemon that takes none has no such rules.
 #[test]
 fn the_answers_stay_the_persons_wherever_the_daemon_takes_them() {
     for takes in [true, false] {
@@ -295,13 +295,19 @@ fn the_answers_stay_the_persons_wherever_the_daemon_takes_them() {
         .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(said, Vec::<String>::new());
         let refused = |rules: &Rules| {
-            let asked = rules.asker().ask(runs(ANSWERS), WITHIN);
-            let Asked::Answered(answer) = asked else {
-                panic!("the list answers: {asked:?}");
-            };
-            refused_by(&answer.go, guard::answers::NAME)
+            let by = [
+                (ANSWERS, guard::answers::NAME),
+                ("hive steer launch .", guard::launches::NAME),
+            ];
+            by.map(|(command, rule)| {
+                let asked = rules.asker().ask(runs(command), WITHIN);
+                let Asked::Answered(answer) = asked else {
+                    panic!("the list answers: {asked:?}");
+                };
+                refused_by(&answer.go, rule)
+            })
         };
-        assert_eq!(refused(&rules), takes, "at the start");
+        assert_eq!(refused(&rules), [takes; 2], "at the start");
         let elsewhere = Definitions {
             rules: vec![deny(
                 "no-prompt",
@@ -315,7 +321,7 @@ fn the_answers_stay_the_persons_wherever_the_daemon_takes_them() {
             &go_at(&rules, Point::PromptSubmitted),
             "no-prompt"
         ));
-        assert_eq!(refused(&rules), takes, "after a scan");
+        assert_eq!(refused(&rules), [takes; 2], "after a scan");
     }
 }
 

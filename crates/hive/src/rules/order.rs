@@ -13,6 +13,7 @@ use std::sync::Arc;
 use hive_core::event::placement::Level;
 use hive_rules::contract::{Point, Rule};
 use hive_rules::guard::answers::AnswersAreThePersons;
+use hive_rules::guard::launches::LaunchesAreThePersons;
 use hive_rules::guard::unread::UnreadPart;
 use hive_rules::guard::{CacheClocks, CacheGuard, GuardSettings};
 
@@ -58,6 +59,8 @@ pub fn whatever_the_file_says(handles: &Handles) -> Vec<Arc<dyn Rule>> {
     // B28
     if handles.takes_answers {
         rules.push(Arc::new(AnswersAreThePersons::new()));
+        // Steer is what launches as well.
+        rules.push(Arc::new(LaunchesAreThePersons::new()));
     }
     rules
 }
