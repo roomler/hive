@@ -25,9 +25,9 @@
 //! threads of the daemon and no more.
 //!
 //! **The file `sanitizer.toml` of the home adds** patterns, paths and commands, which whoever holds the registry
-//! gives ([`HomeSanitizer::adds`]), and the texts that the person allowed ([`allowed`]), by which no door goes yet.
-//! Where the file does not read, nobody knows what it was meant to add, so the sanitizer is closed until it does, and
-//! goes by what the file added as it read last.
+//! gives ([`HomeSanitizer::adds`]), and the texts that it allows ([`allowed`]), by which a door goes once the
+//! person said yes to them ([`consent`]). Where the file does not read, nobody knows what it was meant to add, so the
+//! sanitizer is closed until it does, and goes by what the file added as it read last.
 //!
 //! **Closed is not empty.** Where a vault stands and its matcher cannot be made, as where the
 //! system would have to ask the person before it gives the key, or where the folder of the vault
@@ -42,6 +42,7 @@
 //!
 //! It holds no value: the matcher keeps keyed fingerprints (`hive_vault::matcher`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::Metadata;
 use std::io;
 use std::ops::Range;
@@ -73,6 +74,7 @@ use hive_vault::vault::Vault;
 use crate::vault::{self, By, NotOpened};
 
 pub mod allowed;
+pub mod consent;
 pub mod guards;
 pub mod keeping;
 pub mod noticed;
@@ -81,6 +83,7 @@ mod searched;
 pub(crate) mod tests;
 
 use allowed::{AllowKey, Allowed};
+use consent::{Asking, End, Spent, Yes};
 pub use searched::{Reading, Searched};
 
 /// How long a sanitizer that is closed waits before it tries again without a change of the vault,
@@ -246,24 +249,94 @@ struct Adds {
     denied: Arc<Denied>,
 }
 
-/// By what a text passes that the person allowed.
+/// By which entries of the file a text passes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Entries {
+    /// By each: `hive sanitize` asks, for the person ([`HomeSanitizer::adds_and_allows`]).
+    Each,
+    /// By those to which the person said yes: a door of Hive asks ([`HomeSanitizer::adds`]).
+    Those(Vec<AllowedText>),
+}
+
+/// What the person said yes to, and what of it is spent.
+#[derive(Default)]
+struct Yeses {
+    /// The yeses that hold.
+    said: BTreeSet<Yes>,
+    /// Those that hold no more, since the file had their entry no more.
+    spent: Spent,
+    /// Those of them that the log may not have yet.
+    unwritten: BTreeSet<Yes>,
+    /// The yeses that the entries of the file need, as the last file that read had them. `None` before the first one,
+    /// when nobody knows which entries it has.
+    stand: Option<BTreeSet<Yes>>,
+    /// When an entry came into the file, by the yes that it needs, for each that the first file did not have.
+    since: BTreeMap<Yes, Timestamp>,
+}
+
+impl Yeses {
+    /// Whether the person said yes to `entry` and the yes holds.
+    fn holds(&self, entry: &AllowedText) -> bool {
+        self.said.contains(&Yes::now(entry, &self.spent))
+    }
+
+    /// Spends each yes whose entry `file` has no more. A file that does not read spends none, since nobody knows what
+    /// it has.
+    fn spends(&mut self, file: &InForce, now: Timestamp) {
+        if file.unread.is_some() {
+            return;
+        }
+        let entries = || file.adds.allowed.iter();
+        let stand: BTreeSet<Yes> = entries().map(|one| Yes::now(one, &self.spent)).collect();
+        for yes in self.said.extract_if(.., |yes| !stand.contains(yes)) {
+            self.spent.takes(yes);
+            self.unwritten.insert(yes);
+        }
+        self.since.retain(|yes, _| stand.contains(yes));
+        if let Some(before) = &self.stand {
+            for yes in stand.difference(before) {
+                self.since.entry(*yes).or_insert(now);
+            }
+        }
+        self.stand = Some(stand);
+    }
+
+    /// Spends `yes`, which was given at `at`, where the entry came into the file only then or later: the file did not
+    /// have it all the time since. It says whether it did.
+    fn was_away(&mut self, yes: Yes, at: Timestamp) -> bool {
+        let is_away = self.since.get(&yes).is_some_and(|since| at <= *since);
+        if is_away {
+            self.spent.takes(yes);
+            self.unwritten.insert(yes);
+        }
+        is_away
+    }
+}
+
+/// By what a text passes that the file allows.
 #[derive(Clone, PartialEq, Eq)]
-enum Lifts {
-    /// None passes: the file allows none, or a door of Hive asks ([`HomeSanitizer::adds`]).
-    None,
-    /// By the key of the home.
-    By(AllowKey),
-    /// None passes, since the key cannot be read, for this reason.
-    NoKey(String),
+struct Lifts {
+    entries: Entries,
+    /// The key of the home, or why it cannot be read. `None` where no entry lets a text pass, so that nobody asks
+    /// for it.
+    key: Option<Result<AllowKey, String>>,
 }
 
 impl Lifts {
+    /// Whether a text passes by `entry`, where the key reads.
+    fn goes_by(&self, entry: &AllowedText) -> bool {
+        match &self.entries {
+            Entries::Each => true,
+            Entries::Those(those) => those.contains(entry),
+        }
+    }
+
     /// The texts of `file` that pass, or `None` where none does.
     fn of(&self, file: &InForce) -> Option<Allowed> {
-        let Self::By(key) = self else {
+        let Some(Ok(key)) = &self.key else {
             return None;
         };
-        let texts = file.adds.allowed.iter();
+        let texts = (file.adds.allowed.iter()).filter(|one| self.goes_by(one));
         let texts = texts.map(|one| (one.pattern.clone(), one.print));
         Some(Allowed::new(key.clone(), texts))
     }
@@ -415,6 +488,9 @@ struct Of {
     guarded: Box<dyn Guarded>,
     /// What ships with Hive, with what the file `sanitizer.toml` adds.
     added: Mutex<Adds>,
+    /// The entries of the file to which the person said yes, and of files before it. Held by whoever makes what the
+    /// file adds, so that a yes and another file do not cross. Taken before `added`.
+    yeses: Mutex<Yeses>,
     /// The values of a vault that was never read: none. It is one, so that a look that finds it again gives
     /// the same values as the look before.
     empty: OfVault,
@@ -493,7 +569,14 @@ impl HomeSanitizer {
     fn waiting(guarded: Box<dyn Guarded>, clock: Arc<dyn Clock>, within: Duration) -> Self {
         Self(Arc::new(Of {
             guarded,
-            added: Mutex::new(Adds::of(InForce::default(), Lifts::None)),
+            added: Mutex::new(Adds::of(
+                InForce::default(),
+                Lifts {
+                    entries: Entries::Those(Vec::new()),
+                    key: None,
+                },
+            )),
+            yeses: Mutex::default(),
             empty: OfVault(Arc::new(Matcher::empty())),
             clock,
             within,
@@ -630,27 +713,128 @@ impl HomeSanitizer {
     /// Takes what the file `sanitizer.toml` adds, as [`in_force`](hive_registry::kinds::sanitizer::in_force) reads
     /// it from the snapshot of the registry. Whoever holds the snapshot gives it at the start and after each change.
     ///
-    /// **What the file allows is looked for all the same.** A process of a session runs as the same user as the person
-    /// and can write an entry, and nobody tells the person yet of one that they did not make. So no door of Hive lets
-    /// a text pass by an entry ([`Self::no_door_allows`]), and `hive sanitize` alone does
-    /// ([`Self::adds_and_allows`]). It says whether the file is another than before.
+    /// **What the file allows is looked for until the person said yes to it.** A process of a session runs as the same
+    /// user as the person and can write an entry. So a door of Hive lets a text pass by the entries alone to which the
+    /// person said yes in the inbox ([`Self::person_said`], [`consent`]), and `hive sanitize` by each
+    /// ([`Self::adds_and_allows`]). It says whether anything is another than before.
+    ///
+    /// **A yes ends with its entry.** Where a file that reads has an entry no more, its yes is spent, and the same entry
+    /// needs another one where it comes back ([`Self::unwritten`]).
     pub fn adds(&self, file: InForce) -> bool {
-        self.holds(file, Lifts::None)
+        let mut yeses = lock(&self.0.yeses);
+        yeses.spends(&file, self.0.clock.now());
+        self.holds_by(file, &yeses)
+    }
+
+    /// Takes in what the log has: the yeses that the person gave, and the ends of those that are spent. An entry that left
+    /// the file while no daemon ran is found here, or as soon as the file is given.
+    pub fn log_has(
+        &self,
+        said: impl IntoIterator<Item = Yes>,
+        spent: impl IntoIterator<Item = End>,
+    ) {
+        let mut held = lock(&self.0.yeses);
+        held.spent.extend(spent);
+        let said: Vec<Yes> = (said.into_iter().filter(|yes| !held.spent.has(*yes))).collect();
+        held.said.extend(said);
+        let file = lock(&self.0.added).of.clone();
+        // A file that came before the log was looked at without knowing what is spent. So no entry of it is one that came
+        // into the file since, but each stands there from the start.
+        if held.stand.take().is_some() {
+            held.spends(&file, self.0.clock.now());
+        }
+        self.holds_by(file, &held);
+    }
+
+    /// Reads the key of the home again, by which the texts pass that the person said yes to. Without it none passes any
+    /// more, and with it they do. It says whether anything is another than before.
+    pub fn reads_the_key(&self) -> bool {
+        let yeses = lock(&self.0.yeses);
+        let file = lock(&self.0.added).of.clone();
+        self.holds_by(file, &yeses)
+    }
+
+    /// The yeses that were spent and of which the log may not say so yet. Whoever wrote one says it with
+    /// [`Self::is_written`].
+    pub fn unwritten(&self) -> Vec<Yes> {
+        lock(&self.0.yeses).unwritten.iter().copied().collect()
+    }
+
+    /// The log says that `yes` is spent.
+    pub fn is_written(&self, yes: Yes) {
+        lock(&self.0.yeses).unwritten.remove(&yes);
+    }
+
+    /// Takes in what the person said yes to, as the log has it. A text passes at the doors by the entry from then on,
+    /// where the file has it as it was then. It says whether anything is another than before.
+    ///
+    /// Each comes with the time at which it was given. One that is older than the entry in the file is spent at once.
+    pub fn person_said(&self, yeses: impl IntoIterator<Item = (Yes, Timestamp)>) -> bool {
+        let mut held = lock(&self.0.yeses);
+        for (yes, at) in yeses {
+            if !held.spent.has(yes) && !held.was_away(yes, at) {
+                held.said.insert(yes);
+            }
+        }
+        let file = lock(&self.0.added).of.clone();
+        if held.stand.is_some() {
+            held.spends(&file, self.0.clock.now());
+        }
+        self.holds_by(file, &held)
+    }
+
+    /// The entries of the file that let no text pass at the doors yet, since the person did not say yes to them.
+    pub fn waits(&self) -> Vec<AllowedText> {
+        let yeses = lock(&self.0.yeses);
+        let added = lock(&self.0.added);
+        let entries = added.of.adds.allowed.iter();
+        entries.filter(|one| !yeses.holds(one)).cloned().collect()
+    }
+
+    /// Takes `file` in for the doors, which go by those of its entries that are among `yeses`.
+    fn holds_by(&self, file: InForce, yeses: &Yeses) -> bool {
+        let entries = file.adds.allowed.iter();
+        let those: Vec<AllowedText> = entries.filter(|one| yeses.holds(one)).cloned().collect();
+        let key = (!those.is_empty()).then(|| self.key());
+        let entries = Entries::Those(those);
+        self.holds(file, Lifts { entries, key })
+    }
+
+    /// The key of the home as it is now, or why there is none.
+    fn key(&self) -> Result<AllowKey, String> {
+        match self.0.guarded.allow_key() {
+            Ok(Some(key)) => Ok(key),
+            Ok(None) => Err("it is not there".to_owned()),
+            Err(why) => Err(why.to_string()),
+        }
+    }
+
+    /// What the person is asked about each entry that waits ([`Self::waits`]), by the key of the home as it is now.
+    /// Without the key no entry has a code, so nobody is asked about any, and the error says why.
+    pub fn asks(&self) -> Result<Vec<Asking>, String> {
+        let entries = self.waits();
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key = self.key().map_err(|why| {
+            format!(
+                "nobody is asked about it now and no yes opens it, since `{}` in the home of Hive cannot be read: {why}",
+                allowed::KEY
+            )
+        })?;
+        let yeses = lock(&self.0.yeses);
+        let asks = entries.into_iter();
+        Ok(asks
+            .map(|entry| Asking::of(entry, &key, &yeses.spent))
+            .collect())
     }
 
     /// The same for `hive sanitize`, in which what the person allowed passes by the key of the home. The key is read
     /// each time, so that nothing passes any more by one that is gone.
     pub fn adds_and_allows(&self, file: InForce) {
-        let lifts = if file.adds.allowed.is_empty() {
-            Lifts::None
-        } else {
-            match self.0.guarded.allow_key() {
-                Ok(Some(key)) => Lifts::By(key),
-                Ok(None) => Lifts::NoKey("it is not there".to_owned()),
-                Err(why) => Lifts::NoKey(why.to_string()),
-            }
-        };
-        self.holds(file, lifts);
+        let key = (!file.adds.allowed.is_empty()).then(|| self.key());
+        let entries = Entries::Each;
+        self.holds(file, Lifts { entries, key });
     }
 
     fn holds(&self, file: InForce, lifts: Lifts) -> bool {
@@ -734,10 +918,20 @@ impl HomeSanitizer {
         })
     }
 
+    /// What the log of the daemon says of the file: that it does not read, at which lines an entry does not hold, and
+    /// that nothing passes for want of the key. What waits for a yes it says once the inbox was asked, which knows what
+    /// the person said before.
+    pub fn log_lines(&self) -> Vec<String> {
+        let unread = self.unread().map(|line| does_not_read(line).0);
+        let out = left_out(&lock(&self.0.added).of);
+        let of = unread.into_iter().chain(out);
+        of.chain(self.lifts_nothing()).collect()
+    }
+
     /// Why nothing passes of what the person allowed, where the file allows a text and its key does not read.
     pub fn lifts_nothing(&self) -> Option<String> {
         let added = lock(&self.0.added);
-        let Lifts::NoKey(why) = &added.lifts else {
+        let Some(Err(why)) = &added.lifts.key else {
             return None;
         };
         Some(format!(
@@ -817,6 +1011,11 @@ impl HomeSanitizer {
         self.values().err()
     }
 
+    /// The same for the words of Hive itself.
+    pub fn own_words(&self) -> OwnWords {
+        OwnWords(self.clone())
+    }
+
     /// Masks a text that is no event.
     pub fn mask(&self, text: &[u8]) -> Result<Masked, Closed> {
         Ok(mask(text, &*self.values()?))
@@ -882,10 +1081,29 @@ pub fn file_of(home: &Path, files: &dyn Files) -> InForce {
 /// At which lines of the file an entry stands that does not hold, so that nobody looks for it, or `None` where each
 /// holds. The words hold nothing of an entry, since one can hold a secret.
 pub fn left_out(file: &InForce) -> Option<String> {
+    let problems = &file.adds.problems;
+    (!problems.is_empty()).then(|| {
+        let lines = at_lines(problems.iter().map(|problem| problem.line));
+        format!("what does not hold in `{FILE}` is not looked for, {lines}: `hive check` says why")
+    })
+}
+
+/// That Hive holds what these entries allow, with their lines, or `None` where there is none: the person did not say
+/// yes to them ([`consent`]). The log of the daemon says it, `hive sanitize` and the doctor.
+pub fn without_a_yes<'a>(entries: impl Iterator<Item = &'a AllowedText>) -> Option<String> {
+    let mut lines = entries.map(|one| one.line).peekable();
+    lines.peek()?;
+    let lines = at_lines(lines);
+    Some(format!(
+        "what `{FILE}` allows {lines} has no yes of the person in the inbox, so Hive holds it like any other secret, in \
+         its sessions and in what it stores"
+    ))
+}
+
+/// The words for these lines of the file, eight at the most.
+pub fn at_lines(lines: impl Iterator<Item = u32>) -> String {
     const NAMED: usize = 8;
-    let mut lines: Vec<String> = (file.adds.problems.iter())
-        .map(|problem| problem.line.to_string())
-        .collect();
+    let mut lines: Vec<String> = lines.map(|line| line.to_string()).collect();
     lines.dedup();
     let many = if lines.len() == 1 { "" } else { "s" };
     let more = if lines.len() > NAMED {
@@ -894,12 +1112,7 @@ pub fn left_out(file: &InForce) -> Option<String> {
         ""
     };
     lines.truncate(NAMED);
-    (!lines.is_empty()).then(|| {
-        format!(
-            "what does not hold in `{FILE}` is not looked for, at line{many} {}{more}: `hive check` says why",
-            lines.join(", ")
-        )
-    })
+    format!("at line{many} {}{more}", lines.join(", "))
 }
 
 /// Why the sanitizer is closed where the file of the home does not read at this line.
@@ -917,6 +1130,27 @@ fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Whether [`AGAIN_MS`] passed from `at` to `now`. A clock that was set back counts as passed.
 fn waited(at: Timestamp, now: Timestamp) -> bool {
     !(0..AGAIN_MS).contains(&(now.unix_millis() - at.unix_millis()))
+}
+
+/// The sanitizer for the words of Hive itself: the values of the vault and the patterns that ship with Hive, and nothing
+/// that `sanitizer.toml` adds. Whoever writes the file could else have a pattern of it change what Hive asks the person.
+/// What came from outside is searched by the whole sanitizer before it stands among these words.
+#[derive(Clone)]
+pub struct OwnWords(HomeSanitizer);
+
+impl Sanitizer for OwnWords {
+    fn check(&self, _door: secret::Door, body: &[u8]) -> Checked {
+        let values = self.0.values().map(|values| Values {
+            known: values.known.clone(),
+            patterns: Arc::new(Patterns::new([])),
+        });
+        match values.map(|values| mask(body, &values)) {
+            Ok(Masked::Clean) => Checked::Clean,
+            Ok(Masked::Rewritten(rewritten)) => Checked::Rewritten(rewritten.into_text()),
+            Ok(Masked::Held(_)) => Checked::Held,
+            Err(Closed(_)) => Checked::Unchecked,
+        }
+    }
 }
 
 impl Sanitizer for HomeSanitizer {

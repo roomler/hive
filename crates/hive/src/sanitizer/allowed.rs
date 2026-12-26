@@ -17,6 +17,7 @@ use std::path::Path;
 use hive_api::contract::proof::hmac_sha256;
 use hive_core::clock::Entropy;
 use hive_core::handle::PatternName;
+use hive_registry::kinds::sanitizer::AllowedText;
 use hive_rules::sanitizer::patterns::{Allows, TextPrint};
 use hive_vault::folder::Files as _;
 
@@ -93,6 +94,50 @@ impl AllowKey {
         // No name holds a zero, so no text goes on where a name ends.
         let message = [pattern.as_str().as_bytes(), &[0], text].concat();
         TextPrint(hmac_sha256(&self.0, &message))
+    }
+}
+
+/// The bytes of a [`Code`]: 80 bits, so that nobody finds an entry whose code is that of another by trying.
+const CODE_BYTES: usize = 10;
+
+/// The signs of a [`Code`], five bits each: the digits and the letters without I, L, O and U, which read like others.
+const SIGNS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// The code of one entry as it reads, by which the person knows it again: `hive sanitize --allow` says it once, and the
+/// question about the entry opens with it. Whoever writes another entry gets another code.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Code([u8; CODE_BYTES]);
+
+impl fmt::Display for Code {
+    /// 16 signs in groups of four, as `7K2M-9QXT-04BN-C5RD`.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bits = (self.0.iter()).fold(0_u128, |bits, byte| (bits << 8) | u128::from(*byte));
+        for nth in 0..16_u32 {
+            if nth > 0 && nth % 4 == 0 {
+                formatter.write_str("-")?;
+            }
+            let sign = usize::try_from((bits >> (75 - 5 * nth)) & 31).unwrap_or_default();
+            write!(formatter, "{}", char::from(SIGNS[sign]))?;
+        }
+        Ok(())
+    }
+}
+
+impl AllowKey {
+    /// The code of `entry`, of each of its parts with its length before it. The line at which it stands is no part.
+    pub fn code(&self, entry: &AllowedText) -> Code {
+        let (print, at) = (entry.print.to_string(), entry.at.to_string());
+        // It begins with a zero, which no name of a pattern holds, so no print is made of the same bytes.
+        let mut message = b"\0code".to_vec();
+        for part in [entry.pattern.as_str(), &print, &at, &entry.note] {
+            message.extend_from_slice(&part.len().to_be_bytes());
+            message.extend_from_slice(part.as_bytes());
+        }
+        let mut code = [0; CODE_BYTES];
+        for (byte, of) in code.iter_mut().zip(hmac_sha256(&self.0, &message)) {
+            *byte = of;
+        }
+        Code(code)
     }
 }
 

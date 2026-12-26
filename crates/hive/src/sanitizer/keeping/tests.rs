@@ -9,6 +9,7 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::sanitizer::consent::{Spent, Yes};
 use crate::sanitizer::tests::{HANDLE, Told, VALUE, guarding};
 
 /// A token of a form that ships with Hive, put together here so that no search takes it for one.
@@ -170,6 +171,7 @@ fn of_the_home(key: &AllowKey) -> InForce {
                 pattern,
                 at: Timestamp::from_unix_millis(1_790_000_000_000).expect("a time"),
                 note: "a test".to_owned(),
+                line: 1,
             }],
             ..SanitizerDefinition::default()
         },
@@ -185,19 +187,34 @@ fn with_a_key(told: &Told) -> (Home, AllowKey) {
     (home, key)
 }
 
-/// The daemon goes by no text that the file allows, so its keepers look for each of them, and the key of the home
-/// is not handed to them.
+/// The daemon goes by those texts of the file alone to which the person said yes. So a keeper looks for each before that,
+/// and the key of the home is not handed to it. The yes reaches one that runs, and so does its end with the entry.
 #[test]
-fn a_keeper_that_the_daemon_gives_the_file_lets_no_text_pass_that_it_allows() {
+fn a_keeper_lets_a_text_of_the_file_pass_from_the_yes_of_the_person_until_its_entry_goes() {
     let (sanitizer, told, _) = guarding();
     let (_home, key) = with_a_key(&told);
-    sanitizer.adds(of_the_home(&key));
+    let file = of_the_home(&key);
+    sanitizer.adds(file.clone());
     let sought = sanitizer.sought().expect("it reads");
     let sought = serde_json::to_value(&sought).expect("it is JSON");
     assert_eq!(sought["added"]["patterns"][0]["name"], "shop");
     assert_eq!(sought["added"]["allowed"], Value::Null);
     let text = json!(token()).to_string();
-    assert_ne!(line(&handed(&sanitizer), &text), text);
+    let runs = handed(&sanitizer);
+    assert_ne!(line(&runs, &text), text);
+    let stood = sanitizer.stands();
+    let yes = Yes::now(&file.adds.allowed[0], &Spent::default());
+    assert!(sanitizer.person_said([(yes, Timestamp::MAX)]));
+    assert_ne!(sanitizer.stands(), stood, "it is handed on at once");
+    let runs = and(&runs, &handed(&sanitizer));
+    assert_eq!(line(&runs, &text), text);
+    let stood = sanitizer.stands();
+    let mut without = file;
+    without.adds.allowed.clear();
+    sanitizer.adds(without);
+    assert_ne!(sanitizer.stands(), stood, "and so is its end");
+    let runs = and(&runs, &handed(&sanitizer));
+    assert_ne!(line(&runs, &text), text);
 }
 
 /// What the file of the home adds goes to the keeper too, and what the person allowed, where that passes.

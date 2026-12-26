@@ -23,9 +23,11 @@ use hive_vault::matcher::{Known, MatchKey, Matcher};
 use hive_vault::vault::Add;
 
 use super::allowed::{AllowKey, KEY};
+use super::consent::{Spent, Yes};
 use super::{
     AGAIN_MS, Closed, FAULT, Guarded, HomeSanitizer, LOST, MAKES, Mark, OVERTAKEN, READING,
     Reading, SILENT, Searched, SentIn, Values, VaultOf, WITHIN, left_out, lock, seen,
+    without_a_yes,
 };
 use crate::vault::files::HomeFiles;
 use crate::vault::{self, By};
@@ -889,8 +891,8 @@ fn a_command_goes_by_the_file_as_it_stands() {
     );
 }
 
-/// A text that the person allowed passes by the key of the home. Without the key none does, and the words say so. No
-/// door of Hive lets it by, which are those that take the file with [`HomeSanitizer::adds`].
+/// A text that the person allowed passes by the key of the home. Without the key none does, and the words say so. A
+/// door of Hive, which takes the file with [`HomeSanitizer::adds`], lets it by once the person said yes to its entry.
 #[test]
 fn what_the_person_allowed_passes_by_the_key_of_the_home_alone() {
     let home = Home::new("allowed").expect("a home");
@@ -906,8 +908,10 @@ fn what_the_person_allowed_passes_by_the_key_of_the_home_alone() {
         pattern: name,
         at: at(1),
         note: "a test".to_owned(),
+        line: 3,
     });
-    assert!(sanitizer.of_the_file().is_empty());
+    let without = |sanitizer: &HomeSanitizer| without_a_yes(sanitizer.waits().iter());
+    assert_eq!(without(&sanitizer), None);
     sanitizer.adds_and_allows(file.clone());
     let why = sanitizer.lifts_nothing().expect("no key");
     assert!(
@@ -931,10 +935,73 @@ fn what_the_person_allowed_passes_by_the_key_of_the_home_alone() {
     assert_eq!(values.looked_at(text.as_bytes(), 0), []);
     // A door takes the same file, with the same key in the home, and finds it.
     assert!(sanitizer.adds(file.clone()));
-    assert!(matches!(sanitizer.sent_in(None, &text), SentIn::Found(_)));
-    let [said] = sanitizer.of_the_file().try_into().expect("one line");
-    assert!(said.contains("passes `hive sanitize` alone"), "{said}");
+    let finds = || matches!(sanitizer.sent_in(None, &text), SentIn::Found(_));
+    assert!(finds());
+    let said = without(&sanitizer).expect("an entry waits");
+    assert!(
+        said.contains("at line 3 has no yes of the person in the inbox"),
+        "{said}"
+    );
     assert!(!sanitizer.adds(file.clone()), "it is the same");
+    let entry = file.adds.allowed[0].clone();
+    assert_eq!(sanitizer.waits(), std::slice::from_ref(&entry));
+    // A yes belongs to the entry as it reads: one to another print, time, note or pattern opens nothing.
+    let other = |change: &dyn Fn(&mut AllowedText)| {
+        let mut other = entry.clone();
+        change(&mut other);
+        other
+    };
+    let others = |sign: &str, time: i64| {
+        [
+            other(&|one| one.note.push_str(sign)),
+            other(&|one| one.at = at(time)),
+            other(&|one| one.print = key.print(&one.pattern, sign.as_bytes())),
+            other(&|one| one.pattern = format!("two-{time}").parse().expect("a name")),
+        ]
+    };
+    let given = |yes: Yes| (yes, Timestamp::MAX);
+    assert!(!sanitizer.person_said(others(".", 2).iter().map(|one| given(first(one)))));
+    assert!(finds());
+    // Nor does one that was given before its entry came into the file.
+    let mut comes = file.clone();
+    comes.adds.allowed.extend(others(".", 2));
+    sanitizer.adds(comes);
+    assert_eq!(sanitizer.waits().len(), 5);
+    sanitizer.adds(file.clone());
+    assert!(sanitizer.person_said([given(first(&entry))]));
+    assert!(!finds() && without(&sanitizer).is_none());
+    // It holds wherever the entry stands, and for no other that comes in its place.
+    let mut moved = file.clone();
+    moved.adds.allowed[0].line = 9;
+    sanitizer.adds(moved);
+    assert!(!finds());
+    for other in others("!", 3) {
+        let mut changed = file.clone();
+        changed.adds.allowed = vec![other.clone()];
+        sanitizer.adds(changed);
+        assert!(finds(), "{other:?}");
+        assert_eq!(sanitizer.waits(), [other]);
+    }
+    // It left the file, so its yes is spent, and the same one given again opens nothing. The next one does, where it is
+    // younger than the entry in the file.
+    sanitizer.adds(file.clone());
+    assert!(finds() && sanitizer.unwritten().contains(&first(&entry)));
+    assert!(!sanitizer.person_said([given(first(&entry))]) && finds());
+    let [asking] = sanitizer.asks().expect("the key").try_into().expect("one");
+    assert!(asking.is_back && asking.yes != first(&entry), "{asking:?}");
+    assert!(!sanitizer.person_said([(asking.yes, Timestamp::MIN)]) && finds());
+    let [asking] = sanitizer.asks().expect("the key").try_into().expect("one");
+    assert!(sanitizer.person_said([given(asking.yes)]) && !finds());
+    // Without the key no yes helps, and the log says why.
+    let stands = std::fs::read(home.folder().join(KEY)).expect("the key");
+    std::fs::remove_file(home.folder().join(KEY)).expect("the key goes");
+    assert!(sanitizer.adds(file.clone()) && finds());
+    let [said] = sanitizer.log_lines().try_into().expect("one line");
+    assert!(said.contains("it is not there"), "{said}");
+    HomeFiles
+        .write(&home.folder().join(KEY), &stands)
+        .expect("the key comes back");
+    assert!(sanitizer.adds(file.clone()) && !finds());
     // The key goes while the sanitizer stands.
     sanitizer.adds_and_allows(file.clone());
     assert_eq!(sanitizer.sent_in(None, &text), SentIn::Clean);
@@ -946,7 +1013,7 @@ fn what_the_person_allowed_passes_by_the_key_of_the_home_alone() {
     file.adds.allowed.clear();
     sanitizer.adds_and_allows(file);
     assert!(matches!(sanitizer.sent_in(None, &text), SentIn::Found(_)));
-    assert!(sanitizer.of_the_file().is_empty());
+    assert_eq!(without(&sanitizer), None);
 }
 
 /// The lines of the entries that do not hold are named, eight at the most, and nothing of what stands in them.
@@ -1009,7 +1076,7 @@ fn a_file_that_does_not_read_closes_the_sanitizer() {
     assert!(why.starts_with(words), "{why}");
     let sent = |text: &str| sanitizer.sent_in(None, text);
     assert!(matches!(sent("a"), SentIn::CannotLook(why) if why.contains(words)));
-    assert!(sanitizer.of_the_file().is_empty() && sanitizer.for_the_log()[0].starts_with(words));
+    assert!(sanitizer.log_lines()[0].starts_with(words));
     let secret = "planted-word".replace('-', "x");
     assert!(matches!(sent(&format!("one_{secret}")), SentIn::Found(_)));
     assert!(matches!(sent(VALUE), SentIn::Found(_)));
@@ -1344,4 +1411,9 @@ fn a_vault_that_cannot_be_looked_at_is_closed() {
     let why = closed(&sanitizer);
     mode(0o700);
     assert_eq!(why.is_some(), shut, "{why:?}");
+}
+
+/// The yes that `entry` needs where none was spent.
+fn first(entry: &AllowedText) -> Yes {
+    Yes::now(entry, &Spent::default())
 }
