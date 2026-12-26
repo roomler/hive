@@ -284,6 +284,23 @@ fn a_rule_has_one_form_a_name_of_its_own_and_classes_and_patterns_that_read() {
 }
 
 #[test]
+fn a_class_that_a_rule_names_twice_is_held_once_in_the_order_of_the_file() {
+    let text = "[[rule]]\nname = \"a\"\nask = { classes = [\"write\", \"connector:b\", \"write\", \"read\", \"connector:b\"] }\n";
+    let snapshot = loaded(Some(text), None);
+    assert_eq!(said(&snapshot), []);
+    let of_file = snapshot.all::<InboxKind>();
+    let forms: Vec<&Form> = of_file
+        .iter()
+        .flat_map(|one| one.definition.rules.iter().map(|rule| &rule.form))
+        .collect();
+    let [Form::Ask { classes, .. }] = forms[..] else {
+        panic!("one rule that asks: {forms:?}");
+    };
+    let expected = ["write", "connector:b", "read"].map(class);
+    assert_eq!(classes[..], expected);
+}
+
+#[test]
 fn a_recommended_rule_takes_only_the_kinds_a_rule_may_answer_after_a_wait_that_reads() {
     for kind in [
         "permission",

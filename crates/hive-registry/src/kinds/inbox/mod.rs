@@ -138,17 +138,15 @@ impl Kind for InboxKind {
         let of_project = !matches!(file.origin, Origin::Root(Root::Home(_)) | Origin::Shipped);
         let mut problems = Vec::new();
         let mut rules: Vec<RuleDefinition> = Vec::new();
-        let mut names: Vec<String> = Vec::new();
+        let mut names = BTreeSet::new();
         for (index, rule) in fields.rule.into_iter().enumerate() {
             let at = Places::item("rule", index);
-            if names.contains(&rule.name) {
+            if !names.insert(rule.name.clone()) {
                 problems.push(file.problem(
                     &Places::key(&at, "name"),
                     Code::DuplicateName,
                     "each rule of the file has a name of its own",
                 ));
-            } else {
-                names.push(rule.name.clone());
             }
             if let Some(made) = make_rule(rule, &at, of_project, file, &mut problems) {
                 rules.push(made);
@@ -369,9 +367,10 @@ fn classes(
     problems: &mut Vec<Problem>,
 ) -> Vec<ToolClass> {
     let mut classes = Vec::new();
+    let mut known = BTreeSet::new();
     for (index, text) in texts.iter().enumerate() {
         match ToolClass::try_from(text.clone()) {
-            Ok(class) if classes.contains(&class) => {}
+            Ok(class) if !known.insert(class.clone()) => {}
             Ok(class) => classes.push(class),
             Err(_) => problems.push(file.problem(
                 &Places::item(at, index),
