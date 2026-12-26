@@ -51,12 +51,22 @@
 //! spelling in its text. A text in a third spelling is taken to leave. `..` in a text is never
 //! shortened by the text alone, since `a/../b` is not `b` where `a` is a link. A chain of more
 //! than [`MOST_LINKS`] links, as a loop, is `unreadable`.
+//!
+//! The links of a repository have a bound together too, since one text may name a folder and `..` some
+//! hundred times over, and each link of a chain may do so: one walk takes [`MOST_STEPS`] steps along links,
+//! where a step is a link that is read, a name or a `..` of its text, or the question what stands at its end.
+//! The link at which they end and each link after it is `unreadable`, and nothing is asked for the later
+//! ones. The files that a pattern names one by one are taken first ([`walk_first`]), and the way to
+//! `.hive` itself, which may be a link, has as many steps of its own, so no link of a folder takes the steps
+//! of theirs. A file that is no link needs none. A link that ends in no file counts as a file does against
+//! [`MOST_FILES`], so a number of them ends the walk.
+//!
 //! The search for the checkout that holds a folder ([`repository_of`]) works out the way to
-//! `.hive/project.toml` the same way, so it follows no link of a repository either. It takes the
-//! nearest folder whose `.hive` holds a project file or leads out of it, but never the person's
-//! folder, whose `.hive` is the name of the default home and no repository's, and never the folder
-//! whose `.hive` is the home, since the home is no project. Nothing is asked of the `.hive` of the
-//! person's folder.
+//! `.hive/project.toml` the same way, so it follows no link of a repository either, and one search takes as
+//! many steps along links as a walk does. It takes the nearest folder whose `.hive` holds a project file or
+//! leads out of it, but never the person's folder, whose `.hive` is the name of the default home and no
+//! repository's, and never the folder whose `.hive` is the home, since the home is no project. Nothing is
+//! asked of the `.hive` of the person's folder.
 //!
 //! The text of a file is its bytes as UTF-8, with a byte order mark at its start taken off and
 //! every CR LF read as LF ([`text_of`]), so that a checkout of Windows, where git may write CR LF,
@@ -79,12 +89,17 @@ pub const FOLDER: &str = ".hive";
 pub const PROJECTS: &str = "projects";
 /// The longest file that is read, in bytes.
 pub const MOST_BYTES: u64 = 262_144;
-/// The most files that are taken from one root, those of a name of their own first ([`walk_first`]).
+/// The most files that are taken from one root, those of a name of their own first ([`walk_first`]). In a
+/// repository each link that ends in no file counts as one.
 pub const MOST_FILES: usize = 4_096;
 /// The deepest a root is walked, in folders.
 pub const MOST_DEPTH: usize = 16;
 /// The most links that one name of a repository is followed through, as the systems bound it.
 pub const MOST_LINKS: usize = 40;
+/// The most steps that one walk of a repository takes along its links together, 32 for each of the most
+/// files that are read of a checkout (the module doc, # Links): so many links whose texts have 30 names meet
+/// no bound.
+pub const MOST_STEPS: usize = 16_384;
 
 /// The scope of a root, which decides the patterns of the kinds that apply below it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -704,6 +719,9 @@ pub(crate) enum Stop {
     /// A link that leads through more than [`MOST_LINKS`] links, as round a loop, which was not
     /// followed to its end: the folder walked itself where `None`.
     TooManyLinks(Option<FilePath>),
+    /// A link at which the links of the walk had taken [`MOST_STEPS`] steps together, or one after it, which was
+    /// not followed to its end: the folder walked itself where `None`.
+    TooManySteps(Option<FilePath>),
 }
 
 impl Stop {
@@ -711,7 +729,10 @@ impl Stop {
     /// missed one anywhere.
     fn hides(&self) -> Option<&FilePath> {
         match self {
-            Self::Unreadable(path) | Self::Leaves(path) | Self::TooManyLinks(path) => path.as_ref(),
+            Self::Unreadable(path)
+            | Self::Leaves(path)
+            | Self::TooManyLinks(path)
+            | Self::TooManySteps(path) => path.as_ref(),
             Self::TooDeep(path) => Some(path),
             Self::TooMany => None,
         }
@@ -823,10 +844,11 @@ impl Checkout {
 /// Without `within`, it follows links, and knows a folder by its canonical path. With `within`,
 /// the checkout of a repository, `folder` is a folder of the checkout by its last name, and the
 /// walk follows no link: it works out where each link leads from its text, within the checkout
-/// alone, and says a link that leads out of it, or through too many links (the module doc,
-/// # Links). A link that points nowhere is taken as a file without a stamp, and its read fails. So
-/// is an entry of which nobody knows what it is, as a link of the home whose end is not there, but
-/// where `enter` takes its name it is a folder that could not be listed.
+/// alone, and says a link that leads out of it, or through too many links, or that takes one step too many
+/// for the links of one walk together (the module doc, # Links). A link that points nowhere is taken as a
+/// file without a stamp, and its read fails. So is an entry of which nobody knows what it is, as a link of
+/// the home whose end is not there, but where `enter` takes its name it is a folder that could not be
+/// listed.
 pub(crate) fn walk(
     files: &dyn Files,
     folder: &Path,
@@ -851,6 +873,8 @@ pub(crate) fn walk_first(
         enter,
         within,
         entered: BTreeSet::new(),
+        steps: Steps::default(),
+        links: 0,
         walk: Walk::default(),
     };
     match within {
@@ -864,7 +888,10 @@ pub(crate) fn walk_first(
         Some(within) if within.away => walker.walk.stops.push(Stop::Unreadable(None)),
         Some(within) => {
             let name = folder.file_name().map_or_else(PathBuf::new, PathBuf::from);
-            match Trail::new(files, within, 0).follow(within.canonical(), &name) {
+            // The way to the folder has steps of its own, so that the files taken first find all of theirs.
+            let mut steps = Steps::default();
+            let mut trail = Trail::new(files, within, 0, &mut steps);
+            match trail.follow(within.canonical(), &name) {
                 Led::To(top) => {
                     walker.entered.insert(top.clone());
                     walker.below(&top, None, 0);
@@ -874,6 +901,7 @@ pub(crate) fn walk_first(
                 Led::Unknown(_) => walker.walk.stops.push(Stop::Unreadable(None)),
                 Led::Leaves => walker.walk.stops.push(Stop::Leaves(None)),
                 Led::TooManyLinks => walker.walk.stops.push(Stop::TooManyLinks(None)),
+                Led::TooManySteps => walker.walk.stops.push(Stop::TooManySteps(None)),
             }
         }
     }
@@ -890,6 +918,10 @@ struct Walker<'a> {
     within: Option<&'a Checkout>,
     /// The folders entered: by their canonical path, or within a checkout by their place.
     entered: BTreeSet<PathBuf>,
+    /// Those that the links of the walk took together.
+    steps: Steps,
+    /// How many links of a repository ended in no file.
+    links: usize,
     walk: Walk,
 }
 
@@ -937,15 +969,20 @@ impl Walker<'_> {
                 });
                 continue;
             };
-            let Some(taken) = self.taken(folder, &item, &path) else {
+            let is_link = item.link && self.within.is_some();
+            if is_link && self.is_full() {
+                return;
+            }
+            let taken = self.taken(folder, &item, &path);
+            if is_link && !matches!(taken, Some(Taken::File(..))) {
+                self.links += 1;
+            }
+            let Some(taken) = taken else {
                 continue;
             };
             match taken {
                 Taken::File(stamp, place) => {
-                    if self.walk.files.len() >= MOST_FILES {
-                        if !self.walk.stops.contains(&Stop::TooMany) {
-                            self.walk.stops.push(Stop::TooMany);
-                        }
+                    if self.is_full() {
                         return;
                     }
                     self.walk.files.push(Found { path, stamp, place });
@@ -964,6 +1001,15 @@ impl Walker<'_> {
                 }
             }
         }
+    }
+
+    /// Whether the walk met as many files as it takes, or links that end in none, and what is said of it.
+    fn is_full(&mut self) -> bool {
+        let is_full = self.walk.files.len() + self.links >= MOST_FILES;
+        if is_full && !self.walk.stops.contains(&Stop::TooMany) {
+            self.walk.stops.push(Stop::TooMany);
+        }
+        is_full
     }
 
     /// An entry of which nobody knows what it is: a folder that could not be listed where the walk
@@ -1000,8 +1046,13 @@ impl Walker<'_> {
                 stamp => Some(Taken::File(stamp, Some(inner))),
             };
         }
+        if !self.steps.take() {
+            return self.too_many_steps(path);
+        }
         let led = match self.files.standing(&inner) {
-            Ok(Standing::Link(text)) => Trail::new(self.files, within, 1).follow(folder, &text),
+            Ok(Standing::Link(text)) => {
+                Trail::new(self.files, within, 1, &mut self.steps).follow(folder, &text)
+            }
             // The entry stopped being a link since the listing: it is taken as it stands now.
             Ok(Standing::Folder) => Led::To(inner.clone()),
             Ok(Standing::File(_)) => Led::Missing(inner.clone()),
@@ -1019,13 +1070,39 @@ impl Walker<'_> {
                 self.walk.stops.push(Stop::TooManyLinks(Some(path.clone())));
                 return None;
             }
+            Led::TooManySteps => return self.too_many_steps(path),
         };
+        if !self.steps.take() {
+            return self.too_many_steps(path);
+        }
         Some(match self.files.standing(&place) {
             Ok(Standing::Folder) => Taken::Folder(place.clone(), place),
             Ok(Standing::File(stamp)) => Taken::File(Some(stamp), Some(place)),
             Ok(Standing::Link(_)) => Taken::File(None, Some(place)),
             Err(_) => return self.unknown(path, Some(place)),
         })
+    }
+
+    /// A link for which no step is left: it is not taken, and is said.
+    fn too_many_steps(&mut self, path: &FilePath) -> Option<Taken> {
+        self.walk.stops.push(Stop::TooManySteps(Some(path.clone())));
+        None
+    }
+}
+
+/// The steps along the links of a repository in one walk, or in one search for a checkout.
+#[derive(Default, Debug)]
+struct Steps {
+    /// How many were taken.
+    taken: usize,
+}
+
+impl Steps {
+    /// Takes one more, where one of [`MOST_STEPS`] is left.
+    fn take(&mut self) -> bool {
+        let is_left = self.taken < MOST_STEPS;
+        self.taken += usize::from(is_left);
+        is_left
     }
 }
 
@@ -1042,6 +1119,8 @@ enum Led {
     Leaves,
     /// Through more than [`MOST_LINKS`] links.
     TooManyLinks,
+    /// Further than the steps go that are left to the links together ([`MOST_STEPS`]).
+    TooManySteps,
 }
 
 impl Led {
@@ -1062,20 +1141,25 @@ struct Trail<'a> {
     within: &'a Checkout,
     /// The links followed so far.
     links: usize,
+    /// The steps that the links took, this one's and those before it.
+    steps: &'a mut Steps,
 }
 
 impl<'a> Trail<'a> {
     /// A way within a checkout that has followed `links` links already.
-    fn new(files: &'a dyn Files, within: &'a Checkout, links: usize) -> Self {
+    fn new(files: &'a dyn Files, within: &'a Checkout, links: usize, steps: &'a mut Steps) -> Self {
         Self {
             files,
             within,
             links,
+            steps,
         }
     }
 
     /// Where a text leads from a folder of the checkout, `from`, which holds no link: one step at
-    /// a time, asking nothing of a place before it is known to be in the checkout.
+    /// a time, asking nothing of a place before it is known to be in the checkout. Each step of the text of a
+    /// link counts, and those of a name that Hive itself asks for do not. The names of a text are taken as the
+    /// steps go, so a long one costs no more than the steps that it takes.
     fn follow(&mut self, from: &Path, text: &Path) -> Led {
         if self.links > MOST_LINKS {
             return Led::TooManyLinks;
@@ -1084,18 +1168,21 @@ impl<'a> Trail<'a> {
             text.has_root() || matches!(text.components().next(), Some(Component::Prefix(_)));
         let rest: PathBuf;
         let within = self.within.canonical();
-        let (mut at, steps): (PathBuf, Vec<Component<'_>>) = if whole {
+        let (mut at, steps) = if whole {
             match self.within.steps_after(text) {
                 Some(found) => {
                     rest = found;
-                    (within.to_owned(), rest.components().collect())
+                    (within.to_owned(), rest.components())
                 }
                 None => return Led::Leaves,
             }
         } else {
-            (from.to_owned(), text.components().collect())
+            (from.to_owned(), text.components())
         };
         for step in steps {
+            if self.links > 0 && !self.steps.take() {
+                return Led::TooManySteps;
+            }
             match step {
                 Component::CurDir => {}
                 Component::ParentDir => {
@@ -1127,11 +1214,11 @@ impl<'a> Trail<'a> {
 /// The steps of a text written whole after a spelling of the checkout, `within`, which is written
 /// whole and holds no `..`, as a path of its own, where the text begins with that spelling name
 /// for name, or `None`. Windows and macOS compare names without their case, as their file systems
-/// do by default.
+/// do by default. No more names of the text are read than the checkout has.
 fn inside_by_text(within: &Path, text: &Path) -> Option<PathBuf> {
     let text = as_written(text);
-    let checkout = names_of_whole(within)?;
-    let base = names_of_whole(&text)?;
+    let checkout = names_of_whole(within, usize::MAX)?;
+    let base = names_of_whole(&text, checkout.len())?;
     let begins = base.len() >= checkout.len()
         && checkout
             .iter()
@@ -1140,12 +1227,13 @@ fn inside_by_text(within: &Path, text: &Path) -> Option<PathBuf> {
     if !begins {
         return None;
     }
-    let steps: Vec<Component<'_>> = text.components().collect();
-    let rooted = steps
-        .iter()
-        .position(|step| matches!(step, Component::RootDir))?;
-    let after = rooted + checkout.len();
-    Some(steps.get(after..)?.iter().collect())
+    let mut steps = text.components();
+    steps.find(|step| matches!(step, Component::RootDir))?;
+    // The root is the first of the names, with the drive or the share before it.
+    for _ in 1..checkout.len() {
+        steps.next()?;
+    }
+    Some(steps.as_path().to_owned())
 }
 
 /// The text of a link as a path: on Windows the NT form of the text of a junction, `\??\C:\...`,
@@ -1158,10 +1246,10 @@ fn as_written(text: &Path) -> PathBuf {
     text.to_owned()
 }
 
-/// The base and the leading names of a path written whole, up to its first `.` or `..`: the base
-/// is the drive or the share with its root, or the root alone. `None` for a path that is not
-/// written whole, or that names a device.
-fn names_of_whole(path: &Path) -> Option<Vec<String>> {
+/// The base and the leading names of a path written whole, up to its first `.` or `..`, and no more than
+/// `most` of them together: the base is the drive or the share with its root, or the root alone. `None` for a
+/// path that is not written whole, or that names a device.
+fn names_of_whole(path: &Path, most: usize) -> Option<Vec<String>> {
     let mut components = path.components().peekable();
     let mut names = Vec::new();
     match components.peek() {
@@ -1190,7 +1278,7 @@ fn names_of_whole(path: &Path) -> Option<Vec<String>> {
         }
         _ => return None,
     }
-    for component in components {
+    for component in components.take(most.saturating_sub(1)) {
         match component {
             Component::Normal(name) => names.push(name.to_string_lossy().into_owned()),
             _ => break,
@@ -1245,9 +1333,9 @@ pub fn text_of(bytes: &[u8]) -> Result<String, NotText> {
 /// path, and no link in it is followed: the way to `.hive/project.toml` is worked out from the
 /// text of each link on it, as the walk works it out (the module doc, # Links), and nothing is
 /// asked of a place outside that folder. A way that ends at a file makes the folder a checkout. So
-/// does a way that leaves the folder or leads through more than [`MOST_LINKS`] links, where
-/// nothing is known of its end, so that the walk of the checkout then says why. Such a folder is a
-/// checkout of its own also where a folder above it is one.
+/// does a way that leaves the folder or leads through more than [`MOST_LINKS`] links, or at which the links
+/// of the search took [`MOST_STEPS`] steps together, where nothing is known of its end, so that the walk of
+/// the checkout then says why. Such a folder is a checkout of its own also where a folder above it is one.
 ///
 /// The person's folder, `person`, which the caller gives, is no checkout: its `.hive` is the name
 /// of the default home, whatever home the caller names, and no repository keeps its definitions
@@ -1262,12 +1350,13 @@ pub fn repository_of(
 ) -> Option<PathBuf> {
     let marker = Path::new(FOLDER).join("project.toml");
     let home = HomeAt::of(files, home, person);
-    let holds = |above: &Path| {
+    let mut steps = Steps::default();
+    let mut holds = |above: &Path| {
         !home.is_hive_of(files, above)
-            && match Trail::new(files, &Checkout::at(above), 0).follow(above, &marker) {
+            && match Trail::new(files, &Checkout::at(above), 0, &mut steps).follow(above, &marker) {
                 Led::To(place) => matches!(files.standing(&place), Ok(Standing::File(_))),
                 Led::Missing(_) | Led::Unknown(_) => false,
-                Led::Leaves | Led::TooManyLinks => true,
+                Led::Leaves | Led::TooManyLinks | Led::TooManySteps => true,
             }
     };
     folder
@@ -1382,7 +1471,11 @@ fn same_place(one: &Path, other: &Path) -> bool {
         let plain = path
             .components()
             .all(|step| !matches!(step, Component::CurDir | Component::ParentDir));
-        if plain { names_of_whole(path) } else { None }
+        if plain {
+            names_of_whole(path, usize::MAX)
+        } else {
+            None
+        }
     };
     match (names(one), names(other)) {
         (Some(one), Some(other)) => {
@@ -1612,10 +1705,12 @@ mod tests {
         assert_eq!(misses(Stop::TooDeep(at())), below);
         assert_eq!(misses(Stop::Leaves(Some(at()))), below);
         assert_eq!(misses(Stop::TooManyLinks(Some(at()))), below);
+        assert_eq!(misses(Stop::TooManySteps(Some(at()))), below);
         for stop in [
             Stop::Unreadable(None),
             Stop::Leaves(None),
             Stop::TooManyLinks(None),
+            Stop::TooManySteps(None),
             Stop::TooMany,
         ] {
             assert_eq!(misses(stop), [true; 4]);
@@ -1888,6 +1983,238 @@ mod tests {
         for path in files.every_asked() {
             assert!(path.starts_with(checkout), "{}", path.display());
         }
+    }
+
+    /// Files with these links, and a file at each of these paths.
+    fn linked(files: &[&str], links: impl IntoIterator<Item = (String, String)>) -> Linked {
+        let at = |path: &str| FilePath(path.to_owned()).under(Path::new(""));
+        let memory = Memory::new();
+        for path in files {
+            memory.write(&at(path), b"");
+        }
+        let links = links.into_iter();
+        Linked {
+            memory,
+            links: links
+                .map(|(link, text)| (at(&link), PathBuf::from(text)))
+                .collect(),
+            canonical: BTreeMap::new(),
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The links `w/l2` to `w/l40` below a folder, of which each leads to the next one and the last to `end`, as
+    /// many as one more link may be followed through. The text of each goes so often into `w/f` and out again
+    /// first.
+    fn winding(below: &str, times: usize, end: &str) -> Vec<(String, String)> {
+        let last = MOST_LINKS;
+        let next = |link: usize| match link == last {
+            true => end.to_owned(),
+            false => format!("l{}", link + 1),
+        };
+        let text = |link: usize| format!("{}{}", "f/../".repeat(times), next(link));
+        (2..=last)
+            .map(|link| (format!("{below}/w/l{link}"), text(link)))
+            .collect()
+    }
+
+    /// The walk of the checkout `repo`, which enters `roles`, and takes `project.toml` first.
+    fn walk_of_links(files: &Linked) -> Walk {
+        walk_first(
+            files,
+            Path::new("repo/.hive"),
+            &|path| path.as_str() == "project.toml",
+            &|path| path.as_str() == "roles",
+            Some(&Checkout::at(Path::new("repo"))),
+        )
+    }
+
+    /// The questions of a walk beside those along links: what `.hive` is, and what it and `roles` hold.
+    const BESIDE: usize = 3;
+
+    /// One link may cost some ten thousand questions within its own bound of links. All of a walk take a number
+    /// of steps together, however many they are: a file that is no link is found beside them, and so is a link
+    /// that is taken first.
+    #[test]
+    fn the_links_of_a_walk_take_a_number_of_steps_together() {
+        let real = [
+            "repo/w/f/x",
+            "repo/w/end.md",
+            "repo/real/project.toml",
+            "repo/.hive/roles/z.md",
+        ];
+        for (times, count) in [(600, 1), (600, 100), (1, 100), (0, 1_000)] {
+            let mut links = winding("repo", times, "end.md");
+            for n in 0..count {
+                links.push((format!("repo/.hive/a{n}.toml"), "../w/l2".to_owned()));
+                links.push((format!("repo/.hive/roles/a{n}.md"), "../../w/l2".to_owned()));
+            }
+            let project = ("repo/.hive/project.toml", "../real/project.toml");
+            links.push((project.0.to_owned(), project.1.to_owned()));
+            let files = linked(&real, links);
+            let walk = walk_of_links(&files);
+            let asked = files.every_asked().len();
+            assert!(asked <= MOST_STEPS + BESIDE, "{times}, {count}: {asked}");
+            for name in ["project.toml", "roles/z.md"] {
+                let found = walk.files.iter().find(|one| one.path.as_str() == name);
+                assert!(found.is_some_and(|one| one.stamp.is_some()), "{name}");
+            }
+            // Each other link is found or said, and none is both.
+            let said = |stop: &Stop| matches!(stop, Stop::TooManySteps(Some(_)));
+            assert!(walk.stops.iter().all(said), "{:?}", walk.stops.first());
+            assert!(!walk.stops.is_empty());
+            assert_eq!(walk.files.len() + walk.stops.len(), 2 * count + 2);
+        }
+    }
+
+    /// A `.hive` that is a link itself takes steps of its own, and leaves those of the files that it holds.
+    #[test]
+    fn the_way_to_the_folder_leaves_the_steps_of_its_files() {
+        let times = |links: usize| (MOST_STEPS / links - 1) / 2;
+        let mut links = winding("repo", times(MOST_LINKS), "../real");
+        links.push(("repo/.hive".to_owned(), "w/l2".to_owned()));
+        let project = format!("{}p.toml", "f/../".repeat(times(2)));
+        links.push(("repo/real/project.toml".to_owned(), project));
+        let files = linked(&["repo/w/f/x", "repo/real/f/x", "repo/real/p.toml"], links);
+        let walk = walk_of_links(&files);
+        assert_eq!(walk.stops, []);
+        let paths: Vec<&str> = walk.files.iter().map(|one| one.path.as_str()).collect();
+        assert_eq!(paths, ["p.toml", "project.toml"]);
+        assert!(walk.files.iter().all(|found| found.stamp.is_some()));
+        // Each of the two took most of the steps that there are.
+        assert!(files.every_asked().len() > MOST_STEPS / 2);
+    }
+
+    /// Of a text written whole no more names are read than its checkout has, and what is behind them is as it was
+    /// written.
+    #[test]
+    fn a_text_written_whole_is_held_against_the_names_of_its_checkout_alone() {
+        let whole = |path: &str| match cfg!(windows) {
+            true => PathBuf::from(format!("C:{path}")),
+            false => PathBuf::from(path),
+        };
+        let inside = |text: &str| inside_by_text(&whole("/data/repo"), &whole(text));
+        for (text, rest) in [
+            ("/data/repo", ""),
+            ("/data/repo/a", "a"),
+            ("/data/repo/a/../b/c/", "a/../b/c"),
+            ("/data/./repo//a", "a"),
+            ("/data/repo/../../x", "../../x"),
+        ] {
+            assert_eq!(inside(text), Some(PathBuf::from(rest)), "{text}");
+        }
+        for text in [
+            "/data",
+            "/data/repository/a",
+            "/data/../data/repo/a",
+            "/x/repo",
+        ] {
+            assert_eq!(inside(text), None, "{text}");
+        }
+        let long = whole(&"/a".repeat(1_000));
+        let names = |most| names_of_whole(&long, most).map(|names| names.len());
+        assert_eq!((names(3), names(usize::MAX)), (Some(3), Some(1_001)));
+    }
+
+    /// As many links as files are read of a checkout, each to a file of its own in a folder beside `.hive`.
+    #[test]
+    fn ordinary_links_meet_no_bound() {
+        let count = crate::registry::CHECKOUT_FILES;
+        let names: Vec<String> = (0..count).map(|n| format!("r{n}.md")).collect();
+        // The names of a text: `..` twice, those of the folder and that of the file.
+        for (below, of_text) in [
+            ("shared/roles".to_owned(), 5),
+            (
+                "packages/tools/agents/config/hive/shared/roles".to_owned(),
+                10,
+            ),
+            (["d"; 27].join("/"), 30),
+        ] {
+            let real: Vec<String> = names
+                .iter()
+                .map(|name| format!("repo/{below}/{name}"))
+                .collect();
+            // A folder is listed by what stands in it, and so a file stands beside the links.
+            let real: Vec<&str> = real
+                .iter()
+                .map(String::as_str)
+                .chain(["repo/.hive/roles/z.md"])
+                .collect();
+            let links = names.iter().map(|name| {
+                let text = format!("../../{below}/{name}");
+                assert_eq!(Path::new(&text).components().count(), of_text);
+                (format!("repo/.hive/roles/{name}"), text)
+            });
+            let walk = walk_of_links(&linked(&real, links));
+            assert_eq!(walk.stops, [], "{of_text} names");
+            assert_eq!(walk.files.len(), count + 1);
+            assert!(walk.files.iter().all(|found| found.stamp.is_some()));
+        }
+    }
+
+    /// Links that end in no file count as files do: out of the checkout, at a folder, at nothing, and round. So do
+    /// those that end in one, and all are asked for within the steps.
+    #[test]
+    fn a_number_of_links_ends_the_walk_wherever_they_end() {
+        for text in [
+            "../../../away",
+            "../../shared",
+            "../../nothing",
+            "round",
+            "z.md",
+        ] {
+            let mut links: Vec<_> = (0..MOST_FILES + 10)
+                .map(|n| (format!("repo/.hive/roles/a{n:05}.md"), text.to_owned()))
+                .collect();
+            links.push(("repo/.hive/roles/round".to_owned(), "round".to_owned()));
+            let files = linked(&["repo/shared/x", "repo/.hive/roles/z.md"], links);
+            let walk = walk_of_links(&files);
+            assert_eq!(walk.stops.last(), Some(&Stop::TooMany), "{text}");
+            let folders = walk.folders.len() - 1;
+            let met = walk.files.len() + folders + walk.stops.len() - 1;
+            assert_eq!(met, MOST_FILES, "{text}");
+            let asked = files.every_asked().len();
+            assert!(asked <= MOST_STEPS + BESIDE, "{text}: {asked}");
+        }
+    }
+
+    /// One search for the checkout of a folder takes the steps of one walk along the links of every `.hive` on
+    /// its way up. The folder at which they end is a checkout, whose walk then says why.
+    #[test]
+    fn a_search_for_a_checkout_takes_a_number_of_steps_along_links() {
+        let folders = ["repo/a", "repo/a/b", "repo/a/b/c"];
+        // Each leads to nothing, so the search goes on above, and three of them take more steps than there are.
+        let times = MOST_STEPS / (2 * folders.len() * (MOST_LINKS - 1));
+        let of_folder = |folder: &str| {
+            let mut links = winding(folder, times, "nothing");
+            links.push((format!("{folder}/.hive"), "w/l2".to_owned()));
+            links
+        };
+        let real = folders.map(|folder| format!("{folder}/w/f/x"));
+        let real: Vec<&str> = real.iter().map(String::as_str).collect();
+        let files = linked(&real, folders.into_iter().flat_map(of_folder));
+        let search = |from: &str| repository_of(&files, Path::new(from), Path::new("home"), None);
+        assert_eq!(search("repo/a/b/c"), Some(PathBuf::from("repo/a")));
+        // Beside the steps: of each folder on the way what its `.hive` is, for the home and for the search, and
+        // the canonical path of the home.
+        let asked = files.every_asked().len();
+        assert!(asked <= MOST_STEPS + 20, "{asked}");
+        assert!(asked > MOST_STEPS / 2, "{asked}");
+
+        // What the search itself asks of each folder is no step along a link: fewer steps are left than there
+        // are folders above the one whose link takes nearly all.
+        let last = format!("repo/{}a", "d/".repeat(100));
+        let times = (MOST_STEPS / (MOST_LINKS - 1) - 1) / 2;
+        let taken = (MOST_LINKS - 1) * (2 * times + 1) + 2;
+        assert!((MOST_STEPS - 99..=MOST_STEPS).contains(&taken), "{taken}");
+        let mut links = winding(&last, times, "nothing");
+        links.push((format!("{last}/.hive"), "w/l2".to_owned()));
+        let files = linked(
+            &["repo/.hive/project.toml", &format!("{last}/w/f/x")],
+            links,
+        );
+        let found = repository_of(&files, Path::new(&last), Path::new("home"), None);
+        assert_eq!(found, Some(PathBuf::from("repo")));
     }
 
     /// The checkout `/data/repo`, named `/named/repo` through a link above it: a link whose text
