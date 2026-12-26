@@ -74,6 +74,7 @@ use crate::vault::{self, By, NotOpened};
 
 pub mod allowed;
 pub mod guards;
+pub mod noticed;
 mod searched;
 #[cfg(test)]
 pub(crate) mod tests;
