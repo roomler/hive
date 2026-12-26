@@ -582,7 +582,7 @@ fn serving(home: &Path) -> Option<u32> {
 #[cfg(windows)]
 fn another_serves_after_a_kill(home: &Path) {
     let first = daemon_of(home).expect("a daemon");
-    super::commands::end_process(first.process);
+    super::commands::end_daemon(&first);
     assert!(
         until(|| serving(home).is_some()
             && daemon_of(home).is_some_and(|now| is_another(&now, &first))),
@@ -729,6 +729,11 @@ fn a_stop_that_fails_ends_the_tries_of_a_starter_too() {
         "{stopped:?}"
     );
     assert_eq!(starter.ended(), Some(0), "the starter has ended");
+    let log = std::fs::read_to_string(&log).expect("the log of the home");
+    assert!(
+        log.ends_with("a command told the starter to end: none is started any more\n"),
+        "it says why no other one comes: {log}"
+    );
     drop(lock);
 }
 
@@ -740,7 +745,8 @@ fn a_starter_that_was_told_starts_none_after_its_daemon_is_killed() {
     let home = Started::new("told");
     let mut starter = Starter::new(&home.folder);
     assert!(until(|| serving(&home.folder).is_some()), "a daemon serves");
-    let daemon = serving(&home.folder).expect("a daemon");
+    let kept = daemon_of(&home.folder).expect("a daemon");
+    let daemon = kept.process;
     let found = hive::daemon::again::Starter::of(&home.folder);
     let runs = found.expect("the look for a starter").runs();
     let runs = runs.expect("it is told");
@@ -748,7 +754,7 @@ fn a_starter_that_was_told_starts_none_after_its_daemon_is_killed() {
     assert_eq!(runs.daemon, Some(daemon), "the one that it started");
     assert_eq!(serving(&home.folder), Some(daemon), "it serves on");
     assert_eq!(starter.ended(), None, "and its starter waits for its end");
-    super::commands::end_process(daemon);
+    super::commands::end_daemon(&kept);
     assert!(starter.ends_with(0), "no other is started");
     let log = std::fs::read_to_string(home.folder.join("logs").join("daemon.log"));
     let log = log.expect("the log of the home");

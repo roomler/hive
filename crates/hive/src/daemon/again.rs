@@ -14,7 +14,9 @@
 //!   ran for a minute ([`STOOD`]) the pauses begin anew.
 //! - **What it says.** Each failure is a line in the log of the home, until the pauses are at their
 //!   longest: a daemon that fails at each start writes no line a minute for ever. While no daemon
-//!   runs, `hive daemon status` says that one is tried again ([`stands`]).
+//!   runs, `hive daemon status` says that one is tried again ([`stands`]). A starter that said so and
+//!   ends without another daemon says why. So where such a promise is the last line of a log and no
+//!   daemon came, something ended the process of the starter.
 //! - **What is gone ends it.** Where the home or the program is not there any more, the starter ends
 //!   with 1, and makes neither.
 //! - **The end of the session is no failure.** While Windows ends the session of the user, no daemon is
@@ -92,11 +94,22 @@ const GONE_LOOKS: u32 = 100;
 /// between two tries: half a second, in which one that was only just made starts its first.
 const YOUNG_LOOKS: u32 = 5;
 
+/// Why a starter starts no daemon any more: a command told it so.
+const TOLD: &str = "a command told the starter to end";
+
+/// Why a starter starts no daemon any more: the session of the user ends.
+const SESSION_ENDS: &str = "Windows ends the session";
+
+/// Why a starter starts no daemon any more: another one of the home does.
+const ANOTHER: &str = "the home has an older starter";
+
 /// How a daemon that the starter started ended.
 #[derive(Debug)]
 enum Went {
-    /// With 0, or the starter was told to start none any more.
+    /// With 0, or the starter was told while it ran to start none any more.
     Done,
+    /// It was not started, since none is wanted any more, for this reason.
+    Unwanted(&'static str),
     /// It failed, for this reason. `stood` says whether it had run for [`STOOD`].
     Failed { why: String, stood: bool },
     /// It was not started, since what it needs is gone.
@@ -105,7 +118,8 @@ enum Went {
 
 /// Starts daemons with `runs`, one after the other, until one is done, or `another` says before a start
 /// that the home has another starter. `waits` waits for a pause and
-/// says whether the starter was told in it to start none any more, and `says` gets each line for the log.
+/// says whether the starter was told in it to start none any more, and `says` gets each line for the log:
+/// each failure with the promise of another daemon, and why none comes where that is not kept.
 fn keeps(
     another: &mut dyn FnMut() -> bool,
     runs: &mut dyn FnMut() -> Went,
@@ -113,12 +127,13 @@ fn keeps(
     says: &mut dyn FnMut(&str),
 ) -> io::Result<()> {
     let mut tries = 0;
-    loop {
+    let ends = loop {
         if another() {
-            return Ok(());
+            break ANOTHER;
         }
         let why = match runs() {
             Went::Done => return Ok(()),
+            Went::Unwanted(why) => break why,
             Went::Gone(error) => {
                 says(&format!("{error}: none is started any more"));
                 return Err(error);
@@ -141,17 +156,27 @@ fn keeps(
         }
         tries += 1;
         if waits(next) {
-            return Ok(());
+            break TOLD;
         }
+    };
+    if tries > 0 {
+        says(&format!("{ends}: none is started any more"));
     }
+    Ok(())
 }
 
 /// `hive daemon --again`: the starter of `home` (the module doc).
 pub fn run(home: &Path) -> io::Result<()> {
     super::listen::console::let_go();
-    let entry = Entry::of(&program()?, home)?;
-    let name = name_of(&entry);
-    let (told, heard) = calls::Told::new(&name)?;
+    let ready = || {
+        let entry = Entry::of(&program()?, home)?;
+        let name = name_of(&entry);
+        let event = calls::Told::new(&name)?;
+        Ok((entry, name, event))
+    };
+    let (entry, name, (told, heard)) = ready().inspect_err(|error: &io::Error| {
+        say(home, &format!("{error}: no daemon is started"));
+    })?;
     if !heard {
         say(
             &entry.home,
@@ -182,8 +207,11 @@ fn beside_another(name: &str, own: u32) -> bool {
 /// Starts the daemon of the entry and waits until it ends. One that was told starts none, and takes no
 /// end of its daemon for a failure. `stands` is how long a daemon ran whose failure is none of a row.
 fn went(entry: &Entry, told: &calls::Told, stands: Duration) -> Went {
-    if told.within(Duration::ZERO) || calls::session_ends() {
-        return Went::Done;
+    if told.within(Duration::ZERO) {
+        return Went::Unwanted(TOLD);
+    }
+    if calls::session_ends() {
+        return Went::Unwanted(SESSION_ENDS);
     }
     if !entry.home.is_dir() {
         return Went::Gone(io::Error::new(
@@ -706,13 +734,53 @@ mod tests {
         let (ended, pauses, lines) = kept((0..8).map(|_| failed(false)).collect());
         assert!(ended.is_ok(), "{ended:?}");
         assert_eq!(pauses, [5, 10, 20, 40, 60, 60, 60, 60]);
-        assert_eq!(lines.len(), PAUSES.len(), "{lines:?}");
+        // The last line is that of its end.
+        assert_eq!(lines.len(), PAUSES.len() + 1, "{lines:?}");
         assert!(lines[4].contains("not said again"), "{lines:?}");
         let mut went: Vec<Went> = (0..6).map(|_| failed(false)).collect();
         went.extend([failed(true), failed(false)]);
         let (_, pauses, lines) = kept(went);
         assert_eq!(pauses, [5, 10, 20, 40, 60, 60, 5, 10]);
-        assert_eq!(lines.len(), PAUSES.len() + 2, "{lines:?}");
+        assert_eq!(lines.len(), PAUSES.len() + 3, "{lines:?}");
+    }
+
+    /// Where the log says that another daemon is started and none is, its last line says why, whatever ends
+    /// the starter. One that ends before any failure promised nothing, and says nothing.
+    #[test]
+    fn a_starter_that_starts_no_other_daemon_after_a_failure_says_why() {
+        let second = || {
+            let looks = Cell::new(0);
+            move || {
+                looks.set(looks.get() + 1);
+                looks.get() == 2
+            }
+        };
+        let two = || vec![failed(false), failed(false)];
+        let told = |why| vec![failed(false), Went::Unwanted(why), failed(false)];
+        for (case, ended, why) in [
+            ("in the pause", kept(vec![failed(false)]), TOLD),
+            ("as the pause is over", kept(told(TOLD)), TOLD),
+            ("the session", kept(told(SESSION_ENDS)), SESSION_ENDS),
+            (
+                "another starter",
+                kept_beside(two(), &mut second()),
+                ANOTHER,
+            ),
+        ] {
+            let (ended, _, lines) = ended;
+            assert!(ended.is_ok(), "{case}: {ended:?}");
+            assert_eq!(lines.len(), 2, "{case}: {lines:?}");
+            assert!(lines[0].contains("Another is started in"), "{case}");
+            assert_eq!(
+                lines[1],
+                format!("{why}: none is started any more"),
+                "{case}"
+            );
+        }
+        let (_, _, lines) = kept(vec![Went::Unwanted(TOLD), failed(false)]);
+        assert!(lines.is_empty(), "{lines:?}");
+        let (_, _, lines) = kept_beside(two(), &mut || true);
+        assert!(lines.is_empty(), "{lines:?}");
     }
 
     /// Another starter of the home, which may be seen only at a later start, ends this one.
