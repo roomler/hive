@@ -123,17 +123,23 @@ test("Enter sends a prompt of several lines once, a refusal gives the words back
   });
 });
 
-test("a prompt that was sent stands after the last line until the conversation holds it, and then once", async () => {
+test("a prompt that was sent stands after the last line, also as taken up, until the conversation holds it, and then once", async () => {
   const rounds = 5;
   await within(ROUND * rounds, async (running, tab) => {
     const page = (await running.ask(`/v1/transcripts/${SESSION}?limit=50`)) as TranscriptPage;
     const next = "Count the invoices once more.\nThen say which one is late.";
-    // The daemon takes the prompt.
+    // The daemon takes the prompt, and its log says that the session took it up once the test lets it.
     await tab.run(`{
       const ok = Object.getOwnPropertyDescriptor(Response.prototype, "ok").get, json = Response.prototype.json, parse = JSON.parse;
-      const prompt = (answer) => answer.url.endsWith("/prompt");
-      Object.defineProperty(Response.prototype, "ok", { get() { return prompt(this) || ok.call(this); } });
-      Response.prototype.json = async function () { const body = await json.call(this); return prompt(this) ? { command: "c", event: "e", cursor: "m1.ab.9" } : body; };
+      window.takenUp = false;
+      const answers = [
+        [(url) => url.endsWith("/prompt"), { command: "c", event: "e", cursor: "m1.ab.9" }],
+        [(url) => url.endsWith("/v1/events/e"), { item: { state: "read", event: { kind: "session.prompted", data: { prompt: "p1" } } } }],
+        [(url) => window.takenUp && url.includes("prompt_reached"), { items: [{ state: "read", event: { kind: "session.prompt_reached", data: { harness_id: "p1" } } }], next: null }],
+      ];
+      const given = (answer) => answers.find(([is]) => is(answer.url))?.[1];
+      Object.defineProperty(Response.prototype, "ok", { get() { return given(this) !== undefined || ok.call(this); } });
+      Response.prototype.json = async function () { const body = await json.call(this); return given(this) ?? body; };
       // The lines of the mock are older than its log, so those that come are moved up to the time of its daemon. The
       // words of the next round are those of the prompt.
       JSON.parse = (text, ...rest) => {
@@ -152,6 +158,10 @@ test("a prompt that was sent stands after the last line until the conversation h
     assert.equal(await written(tab), "");
     const [row] = await tab.texts(ON_THE_WAY);
     assert.ok(row!.includes(next) && row!.includes("Sent.") && row!.includes("It stands here until the conversation holds it."), row);
+    await tab.run("window.takenUp = true, null");
+    await tab.wait(`${ON_THE_WAY}[data-sent=taken]`);
+    const [taken] = await tab.texts(ON_THE_WAY);
+    assert.ok(taken!.includes(next) && taken!.includes("Taken up. The agent has it.") && !taken!.includes("Sent."), taken);
     await running.tell!("append 1");
     await tab.waitFor((selector) => document.querySelector(selector) === null, ON_THE_WAY);
     const holds = await tab.run<number>(`[...document.querySelectorAll(".conversation .text > p")].filter((one) => one.textContent === ${JSON.stringify(next)}).length`);

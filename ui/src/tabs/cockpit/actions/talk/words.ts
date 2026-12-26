@@ -1,5 +1,5 @@
 // What the conversation says of a prompt, in the words that the terminal UI uses as well. "Sent" is what the page
-// did. Nothing here says that a prompt was received: only the line of the conversation shows that.
+// did, and "Taken up" is what the harness said of the prompt. Nothing here says that a prompt was received.
 
 import type { SessionView } from "../../../../api/generated.ts";
 import { fits } from "../words.ts";
@@ -14,6 +14,9 @@ export function saidOfPrompt(stand: PromptStand, view: SessionView | null): stri
     case "sent":
       if (view !== null && isOver(view)) return "Sent, and the session ended before the conversation showed it.";
       return `Sent. ${view !== null && inTurn(view) ? "The session is in a turn, and takes it up when it gets to it. " : ""}It stands here until the conversation holds it.`;
+    case "taken":
+      if (view !== null && isOver(view)) return "Taken up, and the session ended before the conversation showed it.";
+      return "Taken up. The agent has it. It stands here until the conversation holds it.";
     case "refused":
       return notSent(stand.why);
     case "unknown":
@@ -30,7 +33,7 @@ export const ASKED = "The session waits for your answer above. A prompt goes to 
 /** Where a prompt goes that is sent while a turn runs: into that turn, once the tool that runs gave its result, and
  * where the agent calls none any more, into a turn after it. */
 export const IN_TURN = "A turn runs: a prompt goes to the session after the tool that runs now, or after the turn.";
-/** What is said beside an interrupt that was sent, where the conversation does not hold a prompt yet. */
+/** What is said beside an interrupt that was sent, where a prompt is not taken up yet. */
 export const STILL_RUNS = "A prompt that you sent and that waits begins after it.";
 export const BUSY = "Another command of this session is on its way.";
 
