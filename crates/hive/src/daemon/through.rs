@@ -55,7 +55,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use hive_adapter::{Observed, Seen, Skipped};
+use hive_adapter::{HarnessVersion, Observed, Seen, Skipped};
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::event::secret::{OpenDoor, Unchecked};
@@ -72,6 +72,8 @@ use hive_store::projections::tree::places::Place;
 
 use super::diagnostics::Diagnostics;
 use super::placing::came::Came;
+use super::ruled::{self, LaunchesNow};
+use crate::sanitizer::guards::{SeenBefore, subject_of};
 use crate::sanitizer::{HomeSanitizer, Known, Reading, Searched, Values};
 
 #[cfg(test)]
@@ -664,11 +666,17 @@ fn stays_line(event: &str, stays: &[Stay]) -> String {
 pub struct Doors {
     sanitizer: Option<HomeSanitizer>,
     said: Says,
+    /// The sessions of which the rules are asked.
+    launches: LaunchesNow,
 }
 
 impl Doors {
-    pub(crate) fn new(sanitizer: Option<HomeSanitizer>, said: Says) -> Self {
-        Self { sanitizer, said }
+    pub(crate) fn new(sanitizer: Option<HomeSanitizer>, said: Says, launches: LaunchesNow) -> Self {
+        Self {
+            sanitizer,
+            said,
+            launches,
+        }
     }
 
     /// Has the sanitizer make its matcher, so that the job of a text that comes next finds the values
@@ -691,9 +699,18 @@ impl Doors {
     /// Reads `input`, that of a hook or of a part, once the values are known. A long one takes its time,
     /// so no lock is held.
     pub(crate) fn read(&self, input: &[u8]) -> AsRead {
+        AsRead::of(self.door(), input)
+    }
+
+    /// The same for an input of `harness` that is posted ([`AsRead::posted`]).
+    pub(crate) fn read_posted(&self, harness: &str, input: &[u8]) -> AsRead {
+        AsRead::posted(self.door(), (harness, input), &self.launches)
+    }
+
+    /// The door of a job, once the values are known.
+    fn door(&self) -> JobDoor {
         self.ready();
-        let door = JobDoor::of(self.sanitizer.as_ref()).saying(&self.said);
-        AsRead::of(door, input)
+        JobDoor::of(self.sanitizer.as_ref()).saying(&self.said)
     }
 }
 
@@ -704,6 +721,12 @@ pub struct AsRead {
     through: JobDoor,
     /// The input as the adapter reads it, where something was found in it.
     masked: Option<AsMasked>,
+    /// What was seen in the text that the rules are asked about, which search nothing themselves, or `None` where
+    /// they are asked about none.
+    seen: Option<SeenBefore>,
+    /// The version with which this home launched the session of an input that was posted, where it did: the rules are
+    /// asked about it then, and of no other.
+    launched: Option<HarnessVersion>,
 }
 
 impl AsRead {
@@ -711,7 +734,59 @@ impl AsRead {
     pub(crate) fn of(mut through: JobDoor, input: &[u8]) -> Self {
         let masked = through.input(input);
         through.whole = masked.as_ref().is_none_or(|masked| masked.whole);
-        Self { through, masked }
+        Self {
+            through,
+            masked,
+            seen: None,
+            launched: None,
+        }
+    }
+
+    /// The same for `input`, that of a hook of `harness` that is posted. Whether the rules are asked about it is
+    /// asked here, once: the job of the hook goes by this answer ([`AsRead::launched`]), so no text that they judge
+    /// was left unsearched, and none is searched for them in vain. It goes by what this home knows of the session and
+    /// not by what the hook says of itself. A hook that the harness posts states no version, and neither does one of
+    /// a session that a person took up by hand and that counts as launched all the same (`launching.rs`). The home
+    /// knows of a session before its harness starts, so no hook of it comes too early for this.
+    pub(crate) fn posted(
+        through: JobDoor,
+        (harness, input): (&str, &[u8]),
+        launches: &LaunchesNow,
+    ) -> Self {
+        let launched = ruled::known(harness, input, None, launches.now().as_deref());
+        let read = if launched.is_some() {
+            Self::for_the_rules(through, input)
+        } else {
+            Self::of(through, input)
+        };
+        Self { launched, ..read }
+    }
+
+    /// The same for an input that the rules are asked about, that of a session that this home launched. They
+    /// search nothing themselves, so what stands in the text of the prompt, the call or the result is seen here, on
+    /// no thread that others wait for. Where nothing was found in the whole input that is known already. The text
+    /// is searched by itself only where something was.
+    fn for_the_rules(through: JobDoor, input: &[u8]) -> Self {
+        let read = Self::of(through, input);
+        let Some(sanitizer) = &read.through.sanitizer else {
+            return read;
+        };
+        let by = (read.through.of_the_reading()).filter(|_| read.masked.is_none());
+        let seen = match by {
+            Some(by) => Some(SeenBefore::clean(Arc::clone(by))),
+            None => subject_of(input).map(|subject| sanitizer.sees(&subject)),
+        };
+        Self { seen, ..read }
+    }
+
+    /// What was seen in the text that the rules are asked about.
+    pub(crate) fn seen(&self) -> Option<SeenBefore> {
+        self.seen.clone()
+    }
+
+    /// The version of the launch of its session, where the rules are asked about it ([`AsRead::posted`]).
+    pub(crate) fn launched(&self) -> Option<HarnessVersion> {
+        self.launched.clone()
     }
 
     /// The door of the job, and the masked input where something was found in the input.

@@ -2,19 +2,25 @@
 //! posts its hooks to a hub with a list in force, and the answer that it reads, the events of the
 //! log and what the adapter was told are held.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use hive_adapter::{
     Adapter, Control, Cx, Declaration, HarnessVersion, Input, ObserveError, Observed, Tested, Tree,
 };
+use hive_api::contract::error::{ErrorCode, Problem};
 use hive_claude::adapter::ClaudeCode;
-use hive_core::clock::{Clock, SimulatedClock};
+use hive_core::clock::{Clock, SeededEntropy, SimulatedClock};
 use hive_core::event::rule::{Asked, By, Done};
+use hive_core::event::secret::{Action as Did, Door};
 use hive_core::event::{Data, Event, EventId, ReadEvent};
+use hive_core::handle::PatternName;
 use hive_core::id::{ExternalId, RANDOM_BYTES};
 use hive_core::name::RuleName;
 use hive_core::time::Timestamp;
+use hive_registry::kinds::sanitizer::{AllowedText, InForce, SanitizerDefinition};
 use hive_rules::contract::{
     Action, Answer as RuleAnswer, Answered, Ask, Can, Point, Rule, Runner, SanitizerRules, Subject,
     Unreachable, Verdict,
@@ -23,6 +29,7 @@ use hive_rules::guard::{self, GuardSettings, answers};
 use hive_rules::list::Ordered;
 use hive_rules::list::asker::ASK_MOST;
 use hive_rules::list::defined::{Act, Definition, When};
+use hive_rules::sanitizer::rules::{Guards, Look};
 use hive_testkit::fake::adapter::{NativeAdapter, kit_harness};
 use hive_testkit::fake::dialect::Moment;
 use hive_testkit::fake::native::{HARNESS, LINE, Line, Reply};
@@ -31,18 +38,26 @@ use hive_testkit::runner::home::Home;
 use serde_json::value::RawValue;
 
 use super::testing::{Cutting, FULL, Hubbed, NOT_COMMITTED, PORT, hub_with};
-use super::{Answer, Request, Served};
+use super::{Answer, Kept, Ready, Request, Served, UNASKED};
 use crate::cli::hook::{
     ANSWER_WAIT, Around, Delivered, HARNESS_VERSION, WAITED_ANSWER_WAIT, deliver,
 };
-use crate::daemon::ruled::{Launches, Since};
+use crate::daemon::launched::part::{KEPT, SESSIONS};
+use crate::daemon::launching::OfThisHome;
+use crate::daemon::ruled::{AskedBefore, Launches, Since};
 use crate::daemon::spool::Note;
 use crate::daemon::stamp::{STAMP, Stamp};
+use crate::daemon::through::{AsRead, Doors};
+use crate::enforce::NoSpawns;
 use crate::rules::daemon::Rules;
 use crate::rules::fallback::CLOSED_WAIT;
 use crate::rules::ids::RuleEntropy;
 use crate::rules::making::{Definitions, NoProfiles};
 use crate::rules::table::{self, Table};
+use crate::sanitizer::HomeSanitizer;
+use crate::sanitizer::allowed::AllowKey;
+use crate::sanitizer::guards::HomeGuards;
+use crate::sanitizer::tests::{HANDLE, VALUE, guarding};
 
 /// The bound of an ask in the tests: long enough for a cold thread of the asker on a loaded
 /// machine. No rule of the tests hangs.
@@ -1836,4 +1851,893 @@ fn a_call_of_claude_code_that_would_answer_an_item_of_the_inbox_is_refused() {
         let expected = if takes_answers { 2 } else { 0 };
         assert_eq!(decided, vec![answers::NAME.to_owned(); expected]);
     }
+}
+
+/// A home whose vault guards a value, with a hub whose list in force holds the rules of the sanitizer as the
+/// daemon starts them, and that launched the session `asked`.
+fn guarded(home: &Home) -> Hubbed {
+    let (sanitizer, ..) = guarding();
+    sanitizer.ready();
+    guarded_asking(home, sanitizer, |guards| guards)
+}
+
+/// The hub of [`guarded`] over `sanitizer`, whose rules ask what `asked` makes of its guards.
+fn guarded_asking(
+    home: &Home,
+    sanitizer: HomeSanitizer,
+    asked: impl FnOnce(Arc<HomeGuards>) -> Arc<dyn Guards>,
+) -> Hubbed {
+    guarded_by_rules(home, sanitizer, Definitions::default(), asked)
+}
+
+/// The hub of [`guarded_asking`] with the rules of the person in `definitions`.
+fn guarded_by_rules(
+    home: &Home,
+    sanitizer: HomeSanitizer,
+    definitions: Definitions,
+    asked: impl FnOnce(Arc<HomeGuards>) -> Arc<dyn Guards>,
+) -> Hubbed {
+    let guards = Arc::new(HomeGuards::new(sanitizer.clone()));
+    let (rules, said) = Rules::start_guarded(
+        home.folder(),
+        Ok(definitions),
+        Arc::new(NoProfiles),
+        false,
+        Arc::new(NoSpawns),
+        Some(asked(Arc::clone(&guards))),
+    )
+    .expect("the asker of the test starts");
+    assert_eq!(said, Vec::<String>::new());
+    let mut hub = hub(Arc::new(ClaudeCode::observing()), Some(Arc::new(rules)));
+    hub.hub.guarded_by(sanitizer, guards);
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    hub.hub.launched_by(Launched::with("asked", tested));
+    hub
+}
+
+/// The answer to the hook `input` of the session `session`, which states the version of a launch where it is
+/// `of_a_launch`.
+fn answered(
+    hub: &mut Hubbed,
+    session: &str,
+    of_a_launch: bool,
+    mut input: serde_json::Value,
+) -> Answer {
+    input["session_id"] = session.into();
+    input["prompt_id"] = "p1".into();
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let token = hub.token.clone();
+    let headers = [(HARNESS_VERSION, tested)];
+    let headers = &headers[..usize::from(of_a_launch)];
+    let body = input.to_string().into_bytes();
+    hub.ask("POST", "/hooks/claude-code", &token, headers, &body)
+}
+
+/// What `answer` says to the harness, which every hook gets that is judged.
+fn said(answer: &Answer) -> serde_json::Value {
+    assert_eq!(answer.status, 200, "{answer:?}");
+    if answer.body.is_empty() {
+        return serde_json::Value::Null;
+    }
+    serde_json::from_slice(&answer.body).unwrap_or_else(|why| panic!("{why}: {answer:?}"))
+}
+
+/// What is said to the hook `input` of the session `session`, which states the version of a launch.
+fn answer_to(hub: &mut Hubbed, session: &str, input: serde_json::Value) -> serde_json::Value {
+    said(&answered(hub, session, true, input))
+}
+
+/// A prompt, a call and a result with a value of the vault in it, and a call that would show a file of
+/// secrets, each as a session of Claude Code gives it.
+fn with_a_value() -> [serde_json::Value; 4] {
+    let command = |command: String| serde_json::json!({ "command": command });
+    [
+        serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": format!("connect with {VALUE}"),
+        }),
+        serde_json::json!({
+            "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_1",
+            "tool_input": command(format!("psql -p {VALUE}")),
+        }),
+        serde_json::json!({
+            "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_2",
+            "tool_input": command("cat .env".to_owned()),
+        }),
+        serde_json::json!({
+            "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "toolu_3",
+            "tool_input": command("make show".to_owned()),
+            "tool_response": { "stdout": format!("it is {VALUE}"), "stderr": "" },
+        }),
+    ]
+}
+
+/// The three doors of a session that Hive launched: a prompt with a value of the vault is held, a call
+/// with one is refused, one that would show a file of secrets is refused too, and a result goes on with
+/// the handle in the place of the value. Each answer names the handle and none the value, the log holds no
+/// value, and it holds one event for each secret that was found.
+#[test]
+fn a_launched_session_is_held_at_the_prompt_the_call_and_the_result() {
+    let home = Home::new("asked-guarded").expect("a home");
+    let mut hub = guarded(&home);
+    let [prompt, call, reads, result] = with_a_value();
+    let held = answer_to(&mut hub, "asked", prompt);
+    assert_eq!(held["decision"], "block", "{held}");
+    let refused = answer_to(&mut hub, "asked", call);
+    assert_eq!(
+        refused["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{refused}"
+    );
+    for said in [&held, &refused] {
+        let said = said.to_string();
+        assert!(said.contains(HANDLE) && !said.contains(VALUE), "{said}");
+    }
+    let refused = answer_to(&mut hub, "asked", reads);
+    assert_eq!(
+        refused["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{refused}"
+    );
+    let given = answer_to(&mut hub, "asked", result);
+    let output = &given["hookSpecificOutput"]["updatedToolOutput"];
+    assert_eq!(output["stdout"], format!("it is {HANDLE}"), "{given}");
+    // What holds nothing goes on.
+    let plain = serde_json::json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_4",
+        "tool_input": { "command": "ls" },
+    });
+    assert!(
+        !answer_to(&mut hub, "asked", plain)
+            .to_string()
+            .contains("deny")
+    );
+    let log = hub.texts().concat();
+    assert!(!log.contains(VALUE), "the log holds a value");
+    let caught: Vec<Did> = (hub.events().iter())
+        .filter_map(|event| match &event.data {
+            Data::SecretCaught(caught) => Some(caught.action),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(caught, [Did::Held, Did::Refused, Did::Replaced]);
+}
+
+/// The text of a prompt, a call or a result is searched as its input comes, and the rules go by what was seen in
+/// it, so that a long one is held as a short one is. One that is longer than is searched is held as well, and a
+/// result keeps its shape and what could be read of it.
+#[test]
+fn a_long_text_of_a_launched_session_is_held_as_a_short_one_is() {
+    let home = Home::new("asked-long").expect("a home");
+    let mut hub = guarded(&home);
+    let prompt = |size: usize| {
+        serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": format!("connect with {VALUE}\n{}", "let a = 1;\n".repeat(size / 11)),
+        })
+    };
+    for (size, says) in [(600_000, HANDLE), (1_200_000, "is too long")] {
+        let held = answer_to(&mut hub, "asked", prompt(size));
+        assert_eq!(held["decision"], "block", "{size}");
+        assert!(held.to_string().contains(says), "{held}");
+    }
+    // One in which nothing was found goes on, however long it is.
+    let long = "let a = 1;\n".repeat(120_000);
+    let clean = serde_json::json!({ "hook_event_name": "UserPromptSubmit", "prompt": long });
+    assert_eq!(answer_to(&mut hub, "asked", clean).get("decision"), None);
+    let result = serde_json::json!({
+        "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "toolu_1",
+        "tool_input": { "command": "make show" },
+        "tool_response": { "stdout": long, "stderr": format!("it is {VALUE}"), "interrupted": false },
+    });
+    let given = answer_to(&mut hub, "asked", result);
+    let output = &given["hookSpecificOutput"]["updatedToolOutput"];
+    assert_eq!(output["stderr"], format!("it is {HANDLE}"));
+    assert_eq!(output["interrupted"], false);
+    let stdout = output["stdout"].as_str().expect("a text");
+    assert!(stdout.starts_with("[withheld: too large"), "{stdout}");
+}
+
+/// What the file `sanitizer.toml` of the home adds holds in a launched session once the hub has it, and where the
+/// file does not read any more the session is held with words that name it.
+#[test]
+fn a_launched_session_is_held_by_what_the_file_of_the_home_adds() {
+    let home = Home::new("asked-file").expect("a home");
+    let (sanitizer, told, _) = guarding();
+    told.stands_in(home.folder());
+    sanitizer.ready();
+    let mut hub = guarded_asking(&home, sanitizer, |guards| guards);
+    let prompt =
+        |text: &str| serde_json::json!({ "hook_event_name": "UserPromptSubmit", "prompt": text });
+    let adds = SanitizerDefinition {
+        patterns: vec![(
+            "shop".parse().expect("a name"),
+            "shop_[a-z]{12}".parse().expect("a form"),
+        )],
+        ..SanitizerDefinition::default()
+    };
+    let file = |unread: Option<u32>| InForce {
+        adds: adds.clone(),
+        unread,
+    };
+    let used = prompt("use shop_plantedxword");
+    assert_eq!(
+        answer_to(&mut hub, "asked", used.clone()).get("decision"),
+        None
+    );
+    hub.hub.define_sanitizer(file(None));
+    let held = answer_to(&mut hub, "asked", used.clone());
+    assert_eq!(held["decision"], "block", "{held}");
+    assert!(held.to_string().contains("shop"), "{held}");
+    assert_eq!(
+        answer_to(&mut hub, "asked", prompt("hello")).get("decision"),
+        None
+    );
+    // What it allows is held all the same, with the key of the home there and the right print: a session can write such
+    // an entry, and nobody tells the person of it yet. The log says so, once.
+    let (diagnostics, said) = crate::daemon::diagnostics::Diagnostics::new();
+    hub.hub.diagnostics = diagnostics;
+    let name: PatternName = "shop".parse().expect("a name");
+    let key = AllowKey::made(home.folder(), &SeededEntropy::new(7)).expect("a key");
+    let mut allows = file(None);
+    allows.adds.allowed = vec![AllowedText {
+        note: "a test".to_owned(),
+        print: key.print(&name, b"shop_plantedxword"),
+        pattern: name,
+        at: hub.hub.clock.now(),
+    }];
+    hub.hub.define_sanitizer(allows.clone());
+    let line = said.taken();
+    let words = "hive daemon: what is allowed in `sanitizer.toml` passes `hive sanitize` alone.";
+    assert!(line.contains(words), "{line}");
+    let held = answer_to(&mut hub, "asked", used);
+    assert_eq!(held["decision"], "block", "{held}");
+    said.taken();
+    hub.hub.define_sanitizer(allows);
+    assert_eq!(said.taken(), "", "it is said once");
+    // So are the lines of the entries that do not hold, which nobody looks for.
+    let toml = "[[pattern]]\nname = \"A\"\nmatch = \"one_[a-z]{12}\"\n";
+    std::fs::write(home.folder().join("sanitizer.toml"), toml).expect("a file");
+    let there = crate::sanitizer::file_of(home.folder(), &hive_registry::file::Disk);
+    (hub.hub).define_sanitizer(there);
+    let line = said.taken();
+    assert!(line.contains("is not looked for, at line 2: "), "{line}");
+    hub.hub.define_sanitizer(file(Some(7)));
+    let line = said.taken();
+    let words =
+        "hive daemon: the file `sanitizer.toml` in the home of Hive does not read, at line 7";
+    assert!(
+        line.starts_with(words) && line.lines().count() == 1,
+        "{line}"
+    );
+    let held = answer_to(&mut hub, "asked", prompt("hello"));
+    assert_eq!(held["decision"], "block", "{held}");
+    let words = held["reason"].as_str().expect("a reason");
+    assert!(
+        words.contains("`sanitizer.toml`") && words.contains("at line 7"),
+        "{words}"
+    );
+}
+
+/// Beside a result that goes on cut stands a word for the model, where the list answered as well.
+#[test]
+fn a_result_of_a_launched_session_that_is_cut_says_so() {
+    let home = Home::new("asked-cut").expect("a home");
+    let mut hub = guarded(&home);
+    for (rows, is_cut) in [(1 << 20, true), (1, false)] {
+        let result = serde_json::json!({
+            "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": format!("toolu_{rows}"),
+            "tool_input": { "command": "make show" },
+            "tool_response": { "stdout": VALUE, "stderr": "", "that": vec![7; rows] },
+        });
+        let given = answer_to(&mut hub, "asked", result).to_string();
+        // So long a text is not searched, and words stand in the place of each string.
+        let of_the_value = if is_cut { "[withheld: " } else { HANDLE };
+        assert!(
+            given.contains(of_the_value) && !given.contains(VALUE),
+            "{rows}"
+        );
+        let is_said = given.contains("is not all that the tool gave");
+        assert_eq!(
+            is_said,
+            is_cut,
+            "{rows}: {}",
+            &given[..600.min(given.len())]
+        );
+    }
+}
+
+/// A file of the home that was never read, since it is too long or has an open quote, is no empty one: each prompt is
+/// held and each call refused with words that name it, and in a result what ships with Hive is still looked for.
+#[test]
+fn a_file_that_never_read_closes_a_launched_session() {
+    let entry = "[[pattern]]\nname = \"one\"\nmatch = \"one_[a-z]{12}\"\n";
+    for (text, line) in [
+        (entry.repeat(300 * 1024 / entry.len()), "at line 1,"),
+        (format!("{entry}note = \"a\n"), "at line 4,"),
+    ] {
+        let home = Home::new("asked-never-read").expect("a home");
+        std::fs::write(home.folder().join("sanitizer.toml"), text).expect("a file");
+        let mut hub = guarded(&home);
+        hub.hub.define_sanitizer(crate::sanitizer::file_of(
+            home.folder(),
+            &hive_registry::file::Disk,
+        ));
+        let prompt =
+            serde_json::json!({ "hook_event_name": "UserPromptSubmit", "prompt": "hello" });
+        let call = serde_json::json!({
+            "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_1",
+            "tool_input": { "command": "ls" },
+        });
+        let held = answer_to(&mut hub, "asked", prompt);
+        assert_eq!(held["decision"], "block", "{held}");
+        let refused = answer_to(&mut hub, "asked", call);
+        let refused = &refused["hookSpecificOutput"];
+        assert_eq!(refused["permissionDecision"], "deny", "{refused}");
+        for said in [&held["reason"], &refused["permissionDecisionReason"]] {
+            let said = said.as_str().expect("a reason");
+            assert!(
+                said.contains("`sanitizer.toml`") && said.contains(line),
+                "{said}"
+            );
+        }
+        assert!(held.to_string().contains("`hive check`"), "{held}");
+        let token = format!("ghp_{}", "aB3dE6".repeat(6));
+        let result = serde_json::json!({
+            "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "toolu_2",
+            "tool_input": { "command": "make show" },
+            "tool_response": { "stdout": format!("{token} and {VALUE}"), "stderr": "" },
+        });
+        let given = answer_to(&mut hub, "asked", result);
+        let output = &given["hookSpecificOutput"]["updatedToolOutput"];
+        let masked = format!("[masked: looks like github-token] and {HANDLE}");
+        assert_eq!(output["stdout"], masked, "{given}");
+    }
+}
+
+/// A call that is too long to be read is held for the person where the harness asks them, and so is one that a
+/// rule of theirs holds. In a permission mode of which that is not known nobody would be asked, so each is refused,
+/// and the log says a refusal.
+#[test]
+fn a_call_that_a_rule_holds_is_refused_where_nobody_is_asked() {
+    let long = format!("ls {}", "a ".repeat(9_000));
+    let holds = Definitions {
+        rules: vec![definition(
+            "ask-me",
+            Point::ToolAboutToRun,
+            Some("WebFetch"),
+            Act::Hold {
+                reason: "a page of the web.".to_owned(),
+            },
+        )],
+        ..Definitions::default()
+    };
+    let home = Home::new("asked-mode").expect("a home");
+    let (sanitizer, ..) = guarding();
+    sanitizer.ready();
+    let mut hub = guarded_by_rules(&home, sanitizer, holds, |guards| guards);
+    let modes = [
+        (Some("default"), "ask"),
+        (Some("plan"), "ask"),
+        (Some("acceptEdits"), "ask"),
+        (Some("auto"), "ask"),
+        (Some("dontAsk"), "deny"),
+        (Some("bypassPermissions"), "deny"),
+        (Some("one-of-tomorrow"), "deny"),
+        (None, "deny"),
+    ];
+    let calls = [
+        (
+            "Bash",
+            serde_json::json!({ "command": long }),
+            "sanitizer-unread",
+        ),
+        (
+            "WebFetch",
+            serde_json::json!({ "url": "https://example.invalid" }),
+            "ask-me",
+        ),
+    ];
+    for (n, (mode, does)) in modes.into_iter().enumerate() {
+        for (tool, input, rule) in &calls {
+            let before = hub.texts().len();
+            let mut call = serde_json::json!({
+                "hook_event_name": "PreToolUse", "tool_name": tool,
+                "tool_use_id": format!("toolu_{tool}_{n}"), "tool_input": input,
+            });
+            if let Some(mode) = mode {
+                call["permission_mode"] = mode.into();
+            }
+            let said = answer_to(&mut hub, "asked", call);
+            let said = &said["hookSpecificOutput"];
+            assert_eq!(
+                said["permissionDecision"], does,
+                "{tool} in {mode:?}: {said}"
+            );
+            let reason = said["permissionDecisionReason"].as_str().expect("a reason");
+            let is_refused = does == "deny";
+            assert_eq!(reason.contains("nobody is asked"), is_refused, "{reason}");
+            let events = hub.events().split_off(before);
+            let [(_, decided)] = decisions(&events)[..] else {
+                panic!("one decision: {events:?}");
+            };
+            let asked = if is_refused { Asked::Deny } else { Asked::Hold };
+            assert_eq!(
+                (decided.rule.as_str(), decided.asked, decided.done),
+                (*rule, asked, Done::Applied),
+                "{tool} in {mode:?}"
+            );
+        }
+    }
+}
+
+/// After a `/clear` the harness goes on in the process of the launch, with its hooks, and names another session. The
+/// hub knows no launch of that one, so nobody judges what passes: no hook is answered as one that was judged, and
+/// its shim is told why. A hook at a point that no rule searches or closes is answered as before.
+#[test]
+fn after_a_clear_nothing_goes_on_unjudged() {
+    let home = Home::new("asked-clear").expect("a home");
+    let mut hub = guarded(&home);
+    let (diagnostics, says) = crate::daemon::diagnostics::Diagnostics::new();
+    hub.hub.diagnostics = diagnostics;
+    let [prompt, ..] = with_a_value();
+    assert_eq!(answer_to(&mut hub, "asked", prompt)["decision"], "block");
+    let ends = serde_json::json!({ "hook_event_name": "SessionEnd", "reason": "clear" });
+    answer_to(&mut hub, "asked", ends);
+    let starts = serde_json::json!({ "hook_event_name": "SessionStart", "source": "clear" });
+    answer_to(&mut hub, "after", starts);
+    let clean = serde_json::json!({ "hook_event_name": "UserPromptSubmit", "prompt": "hello" });
+    let asks = with_a_value();
+    for input in asks.iter().chain([&clean]) {
+        let answer = answered(&mut hub, "after", true, input.clone());
+        assert_eq!(answer.status, 503, "{input}: {answer:?}");
+        let problem: Problem = serde_json::from_slice(&answer.body).expect("a problem");
+        assert_eq!(problem.error, ErrorCode::NotFound, "{input}");
+    }
+    assert!(
+        !hub.texts().concat().contains(VALUE),
+        "the log holds a value"
+    );
+    let says = says.taken();
+    let lines = says.matches("that no launch of this home has").count();
+    assert_eq!(lines, 3, "one for each rule: {says}");
+}
+
+/// What a launched session asks about and does not read is judged by nobody, so it is answered as what the hub
+/// refuses. Of a session by hand no rule is asked, and it goes on.
+#[test]
+fn an_input_of_a_launched_session_that_does_not_read_is_refused() {
+    let home = Home::new("asked-unread").expect("a home");
+    let mut hub = guarded(&home);
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let token = hub.token.clone();
+    let result = |more: &str| {
+        format!(
+            r#"{{"hook_event_name":"PostToolUse","session_id":"asked","prompt_id":"p1","tool_name":"Bash","tool_use_id":"toolu_1","tool_input":{{"command":"make"}},"tool_response":{{"stdout":"ok"}}{more}}}"#
+        )
+    };
+    let twice = result(r#","tool_response":{"stdout":"planted"}"#);
+    let whole = result("");
+    let cut = &whole[..whole.len() - 1];
+    let launch = [(HARNESS_VERSION, tested)];
+    for (body, headers, status) in [
+        (whole.as_str(), &launch[..], 200),
+        (twice.as_str(), &launch[..], 400),
+        (cut, &launch[..], 400),
+        (twice.as_str(), &[], 200),
+    ] {
+        let answer = hub.ask(
+            "POST",
+            "/hooks/claude-code",
+            &token,
+            headers,
+            body.as_bytes(),
+        );
+        assert_eq!(answer.status, status, "{body}: {answer:?}");
+    }
+}
+
+/// What is said to the hook `body` that `bearer` posts and that states no version, by `reading` where its input was
+/// read before the hub was asked.
+fn posted_by(
+    hub: &mut Hubbed,
+    bearer: &str,
+    body: &[u8],
+    reading: Option<&AsRead>,
+) -> serde_json::Value {
+    let host = format!("127.0.0.1:{PORT}");
+    let request = Request {
+        method: "POST",
+        path: "/hooks/claude-code",
+        query: "",
+        headers: &[("Host", host.as_str()), ("Authorization", bearer)],
+        body,
+    };
+    let since = Since {
+        at: hub.hub.clock.now(),
+        most: Duration::from_secs(30),
+    };
+    let Served::Waits(waiting) = hub.hub.serve_since(&request, since, reading) else {
+        panic!("a hook is a job");
+    };
+    said(&hub.hub.answer_kept(waiting.kept_now()))
+}
+
+/// What is said to the hook `input` of the session `session` that `bearer` posts and that states no version, once
+/// as the hub reads its input itself, and once as `doors` read it before the hub was asked.
+fn without_a_version(
+    hub: &mut Hubbed,
+    doors: &Doors,
+    (bearer, session): (&str, &str),
+    mut input: serde_json::Value,
+) -> [serde_json::Value; 2] {
+    input["session_id"] = session.into();
+    input["prompt_id"] = "p1".into();
+    [false, true].map(|before| {
+        // Each is a call of its own, so that neither gets the answer of the other.
+        if input["tool_use_id"].is_string() {
+            input["tool_use_id"] = format!("toolu_{session}_{before}").into();
+        }
+        let body = input.to_string().into_bytes();
+        let reading = before.then(|| doors.read_posted("claude-code", &body));
+        posted_by(hub, bearer, &body, reading.as_ref())
+    })
+}
+
+/// Whether a session is a launched one is asked once of each hook, as its input is read. So the rules never judge a
+/// text that was not searched for them, though the home knows another thing of the session by the time of the job.
+#[test]
+fn the_rules_are_asked_by_what_was_known_as_the_text_was_searched() {
+    let home = Home::new("asked-once").expect("a home");
+    let mut hub = guarded(&home);
+    let doors = hub.hub.doors();
+    let token = hub.token.clone();
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let prompt = |session: &str, text: String| {
+        let input = serde_json::json!({
+            "hook_event_name": "UserPromptSubmit", "session_id": session, "prompt_id": "p1", "prompt": text,
+        });
+        input.to_string().into_bytes()
+    };
+    let later = prompt("later", "hello".to_owned());
+    let of_later = doors.read_posted("claude-code", &later);
+    let asked = prompt("asked", format!("connect with {VALUE}"));
+    let of_asked = doors.read_posted("claude-code", &asked);
+    hub.hub.launched_by(Launched::with("later", tested));
+    let went = posted_by(&mut hub, &token, &later, Some(&of_later)).to_string();
+    assert!(!went.contains("block"), "{went}");
+    let held = posted_by(&mut hub, &token, &asked, Some(&of_asked));
+    assert_eq!(held["decision"], "block", "{held}");
+}
+
+/// The rules are asked by what the home knows of a session, and by the same its text is searched, whatever its hook
+/// states. So of a hook that states no version a clean prompt and a clean result go on, and what holds a value does
+/// not. `lays` lays down what the home knows of `session`. Where it is none the harness of a launched session posts
+/// the hook itself, by the key of the hooks.
+fn goes_by_what_the_home_knows(session: &str, lays: Option<fn(&Path)>) {
+    let home = Home::new("asked-no-version").expect("a home");
+    let mut hub = guarded(&home);
+    // The socket has its doors before the part tells the hub of its sessions.
+    let doors = hub.hub.doors();
+    let token = hub.token.clone();
+    let bearer = match lays {
+        Some(lays) => {
+            lays(home.folder());
+            let known = OfThisHome::kept_in(home.folder());
+            hub.hub.launched_by(Arc::new(known));
+            token
+        }
+        None => {
+            let given = hub.ask("POST", "/daemon/hook-key", &token, &[], b"{}");
+            let given = said(&given);
+            format!("Bearer {}", given["key"].as_str().expect("a key"))
+        }
+    };
+    let sent = (bearer.as_str(), session);
+    let prompt =
+        |text: String| serde_json::json!({ "hook_event_name": "UserPromptSubmit", "prompt": text });
+    let result = |text: String| {
+        serde_json::json!({
+            "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "toolu",
+            "tool_input": { "command": "make show" },
+            "tool_response": { "stdout": text, "stderr": "" },
+        })
+    };
+    for clean in [prompt("hello".to_owned()), result("it is done".to_owned())] {
+        for given in without_a_version(&mut hub, &doors, sent, clean) {
+            let given = given.to_string();
+            for word in ["block", "updatedToolOutput", "searched"] {
+                assert!(!given.contains(word), "{given}");
+            }
+        }
+    }
+    let with = format!("it is {VALUE}");
+    for given in without_a_version(&mut hub, &doors, sent, prompt(with.clone())) {
+        assert_eq!(given["decision"], "block", "{given}");
+        let given = given.to_string();
+        assert!(given.contains(HANDLE), "{given}");
+    }
+    for given in without_a_version(&mut hub, &doors, sent, result(with)) {
+        let output = &given["hookSpecificOutput"]["updatedToolOutput"];
+        assert_eq!(output["stdout"], format!("it is {HANDLE}"), "{given}");
+    }
+}
+
+/// What the harness of a launched session posts itself, where the profile is set up so, states no version.
+#[test]
+fn a_hook_that_the_harness_posts_is_searched_for_the_rules() {
+    goes_by_what_the_home_knows("asked", None);
+}
+
+/// A session whose record was cut counts as launched for as long as its folder is there, also where the person took it
+/// up by hand.
+#[test]
+fn a_session_whose_record_was_cut_is_searched_for_the_rules() {
+    const CUT: &str = "5b2d7e90-61c4-4f3a-b8e2-0c9a1d4f7e36";
+    goes_by_what_the_home_knows(
+        CUT,
+        Some(|home| {
+            let folder = home.join(SESSIONS).join(CUT);
+            std::fs::create_dir_all(&folder).expect("the folder of a session");
+            std::fs::write(folder.join(KEPT), "{").expect("a record that was cut");
+        }),
+    );
+}
+
+/// While the folder of the sessions does not list, each session counts as launched, those of the person among them.
+#[test]
+fn a_session_by_hand_is_searched_for_the_rules_while_no_session_lists() {
+    goes_by_what_the_home_knows(
+        "by-hand",
+        Some(|home| {
+            std::fs::write(home.join(SESSIONS), "no folder").expect("a file in its place");
+        }),
+    );
+}
+
+/// A session that the person started is held nowhere. Its hook states no version.
+#[test]
+fn a_session_by_hand_is_held_at_none_of_the_doors() {
+    let home = Home::new("asked-by-hand").expect("a home");
+    let mut hub = guarded(&home);
+    for input in with_a_value() {
+        let answer = said(&answered(&mut hub, "by-hand", false, input)).to_string();
+        for word in ["block", "deny", "updatedToolOutput", HANDLE] {
+            assert!(!answer.contains(word), "{answer}");
+        }
+    }
+    // What stands in the log says what was kept out of it, and of no door that a rule closed.
+    let held = |event: &Event| matches!(&event.data, Data::SecretCaught(caught) if caught.door != Door::Stored {});
+    assert!(!hub.events().iter().any(held));
+    assert!(
+        !hub.texts().concat().contains(VALUE),
+        "the log holds a value"
+    );
+}
+
+/// While the vault cannot be read nobody can say what a text holds, so a launched session sends no prompt
+/// and runs no call, with a reason that says it.
+#[test]
+fn a_launched_session_is_held_while_the_vault_cannot_be_read() {
+    let home = Home::new("asked-closed").expect("a home");
+    let (sanitizer, told, _) = guarding();
+    told.closes(Some("locked"));
+    told.guards(&[(HANDLE, VALUE), ("vault:shop/api", "planted-second-value")]);
+    sanitizer.ready();
+    let mut hub = guarded_asking(&home, sanitizer, |guards| guards);
+    let prompt = serde_json::json!({ "hook_event_name": "UserPromptSubmit", "prompt": "hello" });
+    let held = answer_to(&mut hub, "asked", prompt);
+    assert_eq!(held["decision"], "block", "{held}");
+    let call = serde_json::json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_1",
+        "tool_input": { "command": "ls" },
+    });
+    let refused = answer_to(&mut hub, "asked", call);
+    assert_eq!(
+        refused["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{refused}"
+    );
+    for said in [held, refused] {
+        assert!(said.to_string().contains("cannot be read now"), "{said}");
+    }
+}
+
+/// Guards that wait for the test before they say what a text is searched by, as the thread of the rules waits
+/// for its turn on a busy machine, until the test lets every ask go. The thread of the test is that of the
+/// writer. It may look once the asks go, and would wait for ever before.
+struct Awaited {
+    guards: Arc<HomeGuards>,
+    goes: Mutex<mpsc::Receiver<()>>,
+    /// Whether the test let every ask go.
+    gone: Arc<AtomicBool>,
+    writer: std::thread::ThreadId,
+}
+
+impl Guards for Awaited {
+    fn look(&self, ask: &Ask) -> Look {
+        assert!(
+            std::thread::current().id() != self.writer || self.gone.load(Ordering::SeqCst),
+            "the writer searches what the list gave no answer to: look at decide in crates/hive/src/rules/daemon.rs"
+        );
+        let _ = (self.goes.lock().unwrap_or_else(PoisonError::into_inner)).recv();
+        self.guards.look(ask)
+    }
+}
+
+/// Hands the hook `input` of the launched session with the stamp of `n` to the hub, whose request came `ago`
+/// before now and of which the list was asked `asks` times before.
+fn handed(
+    hub: &mut Hubbed,
+    (n, asks, ago): (u8, AskedBefore, i64),
+    mut input: serde_json::Value,
+) -> Kept {
+    input["session_id"] = "asked".into();
+    input["prompt_id"] = "p1".into();
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let (token, stamp) = (hub.token.clone(), stamp(n).text());
+    let host = format!("127.0.0.1:{PORT}");
+    let body = input.to_string();
+    let request = Request {
+        method: "POST",
+        path: "/hooks/claude-code",
+        query: "",
+        headers: &[
+            ("Host", &host),
+            ("Authorization", &token),
+            (STAMP, &stamp),
+            (HARNESS_VERSION, tested),
+        ],
+        body: body.as_bytes(),
+    };
+    let since = Since {
+        at: Timestamp::from_unix_millis(hub.hub.clock.now().unix_millis() - ago).expect("a time"),
+        most: hub.hub.asks_within,
+    };
+    let ready = (Ready::default(), &UNASKED);
+    let served = (hub.hub).serve_laid(&request, since, None, (None, asks), ready);
+    let Ok(Served::Waits(waiting)) = served else {
+        panic!("a hook is a job of the hub");
+    };
+    waiting.kept_now()
+}
+
+/// The list searches a text, and nobody searched it before the ask. Where the list gives no answer in time then, what
+/// the open rules say of silence is no judgement of the text, and the hook is answered `503`.
+#[test]
+fn a_searched_text_that_nobody_saw_does_not_go_on_by_silence() {
+    let home = Home::new("seen-by-nobody").expect("a home");
+    let (sanitizer, ..) = guarding();
+    sanitizer.ready();
+    let (go, goes) = mpsc::channel();
+    let gone = Arc::new(AtomicBool::new(false));
+    let mut hub = guarded_asking(&home, sanitizer, |guards| {
+        Arc::new(Awaited {
+            guards,
+            goes: Mutex::new(goes),
+            gone: Arc::clone(&gone),
+            writer: std::thread::current().id(),
+        })
+    });
+    // It is dropped before the hub, whose thread waits for it, also where the test fails.
+    let go = go;
+    hub.hub.asks_within = Duration::from_millis(1);
+    hub.hub.guards = None;
+    let [prompt, _, _, result] = with_a_value();
+    for (n, input) in [(1, prompt), (2, result)] {
+        let kept = handed(&mut hub, (n, AskedBefore::default(), 640), input.clone());
+        assert!(kept.again().is_none(), "no time is left for another ask");
+        let answer = hub.hub.answer_kept(kept);
+        assert_eq!(answer.status, 503, "{input}: {answer:?}");
+    }
+    gone.store(true, Ordering::SeqCst);
+    drop(go);
+}
+
+/// The rules of the sanitizer give no answer in time to a call of a launched session. Its hook writes nothing
+/// then, and the list is asked again, so the call is judged once the rules answer: it goes on where it holds
+/// nothing. Where no time is left for another ask it is refused, since nobody looked. A prompt and a result are
+/// asked about again as well, and then answered by what was seen before the ask. Where that comes too late as well
+/// they are answered `503`, so that the hook holds them back.
+#[test]
+fn what_the_sanitizer_searches_is_asked_about_again_before_it_is_refused() {
+    let home = Home::new("asked-again").expect("a home");
+    let (sanitizer, ..) = guarding();
+    sanitizer.ready();
+    let (go, goes) = mpsc::channel();
+    let gone = Arc::new(AtomicBool::new(false));
+    let mut hub = guarded_asking(&home, sanitizer, |guards| {
+        Arc::new(Awaited {
+            guards,
+            goes: Mutex::new(goes),
+            gone: Arc::clone(&gone),
+            writer: std::thread::current().id(),
+        })
+    });
+    // It is dropped before the hub, whose thread waits for it, also where the test fails.
+    let go = go;
+    hub.hub.asks_within = Duration::from_millis(1);
+    let call = |command: &str, id: &str| {
+        serde_json::json!({
+            "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": id,
+            "tool_input": { "command": command },
+        })
+    };
+    let read = |hub: &mut Hubbed, kept: Kept| -> serde_json::Value {
+        let answer = hub.hub.answer_kept(kept);
+        assert_eq!(answer.status, 200, "{answer:?}");
+        serde_json::from_slice(&answer.body).unwrap_or(serde_json::Value::Null)
+    };
+    let first = AskedBefore::default();
+    let written = hub.texts().len();
+    let kept = handed(&mut hub, (1, first, 0), call("ls", "toolu_1"));
+    assert!(kept.again().is_some(), "it is asked again");
+    assert_eq!(hub.texts().len(), written, "nothing is written");
+
+    // The shim of a closed call waits 250 ms, of which the last third is for the way back.
+    let kept = handed(&mut hub, (2, first.next(), 140), call("ls", "toolu_2"));
+    assert!(kept.again().is_none(), "no time is left for another ask");
+    let told = read(&mut hub, kept);
+    assert_eq!(told["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // The shim of a prompt and of a result waits a second there.
+    let [prompt, _, _, result] = with_a_value();
+    for (n, input, did) in [(3, prompt, Did::Held), (5, result, Did::Replaced)] {
+        let written = hub.texts().len();
+        let kept = handed(&mut hub, (n, first, 0), input.clone());
+        assert!(kept.again().is_some(), "it is asked again: {input}");
+        assert_eq!(hub.texts().len(), written, "nothing is written");
+        let kept = handed(&mut hub, (n, first.next(), 640), input.clone());
+        assert!(kept.again().is_none(), "no time is left for another ask");
+        let told = read(&mut hub, kept).to_string();
+        assert!(told.contains(HANDLE) && !told.contains(VALUE), "{told}");
+        // The log says what the rule did of the text.
+        let after = hub.events().split_off(written);
+        let caught = after.iter().find_map(|event| match &event.data {
+            Data::SecretCaught(caught) => Some(caught.action),
+            _ => None,
+        });
+        assert_eq!(caught, Some(did), "{after:?}");
+        // No time is left for the way back.
+        let written = hub.texts().len();
+        let mut input = input;
+        if input.get("tool_use_id").is_some() {
+            input["tool_use_id"] = "toolu_late".into();
+        }
+        let kept = handed(&mut hub, (n + 5, first.next(), 700), input.clone());
+        assert_eq!(hub.hub.answer_kept(kept).status, 503, "{input}");
+        let after = hub.events().split_off(written);
+        assert!(decisions(&after).is_empty(), "{after:?}");
+        assert!(!hub.texts().concat().contains(VALUE));
+    }
+    // One in which nothing was found goes on.
+    let clean = serde_json::json!({ "hook_event_name": "UserPromptSubmit", "prompt": "hello" });
+    let kept = handed(&mut hub, (12, first.next(), 640), clean);
+    assert_eq!(read(&mut hub, kept).get("decision"), None);
+
+    gone.store(true, Ordering::SeqCst);
+    drop(go);
+    hub.hub.asks_within = WITHIN;
+    let with_value = format!("psql -p {VALUE}");
+    for (n, command, id, is_refused) in [
+        (1, "ls", "toolu_1", false),
+        (4, with_value.as_str(), "toolu_4", true),
+    ] {
+        let kept = loop {
+            // The answer to an ask before may still be on its way back.
+            let kept = handed(&mut hub, (n, first.next(), 0), call(command, id));
+            if kept.again().is_none() {
+                break kept;
+            }
+            std::thread::yield_now();
+        };
+        let told = read(&mut hub, kept);
+        let refused = told["hookSpecificOutput"]["permissionDecision"] == "deny";
+        assert_eq!(refused, is_refused, "{id}: {told}");
+    }
+    let called: Vec<String> = (hub.events().iter())
+        .filter_map(|event| match &event.data {
+            Data::ToolCalled(called) => called.harness_id.clone(),
+            _ => None,
+        })
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    assert_eq!(called, ["toolu_2", "toolu_1", "toolu_4"], "each once");
 }

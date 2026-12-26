@@ -575,6 +575,7 @@ use crate::rules::daemon::Rules;
 use crate::rules::file::Unread;
 use crate::rules::making::{Definitions, HomeProfiles};
 use crate::sanitizer::HomeSanitizer;
+use crate::sanitizer::guards::HomeGuards;
 use crate::scheduler::{self, NotJoined, Seams};
 
 mod front;
@@ -888,6 +889,10 @@ fn start_from(
     for line in opened_lines(&opened) {
         diagnostics.say(line);
     }
+    // The sanitizer of the home, which the rules ask and every text of the hub passes.
+    let guard = (beside.as_ref())
+        .and_then(|beside| beside.guard.clone())
+        .unwrap_or_else(|| HomeSanitizer::of(&config.home, Arc::clone(&clock)));
     // The files of the home, whose kept checkouts are asked for while the port is bound (the module doc, The
     // start).
     let (beside, mut watching) = match beside {
@@ -994,6 +999,10 @@ fn start_from(
                 diagnostics.say(line);
             }
             let defined = watching.defined();
+            guard.adds(defined.sanitizer);
+            for line in guard.for_the_log() {
+                diagnostics.say(format!("hive daemon: {line}"));
+            }
             let given = Given {
                 world: defined.world,
                 prices: defined.prices,
@@ -1009,19 +1018,21 @@ fn start_from(
     let desk = Arc::new(Desk::default());
     // The daemon takes the person's answers where its door says that the setting steer is on, and
     // the list of rules then keeps them the person's (`crate::rules::order`).
-    let rules = match file_of_rules {
+    let guards = Arc::new(HomeGuards::new(guard.clone()));
+    let (rules, guards) = match file_of_rules {
         Some(read) => {
             let spawns = Arc::clone(&desk) as Arc<dyn Spawns>;
-            let kept = rules_kept(&config.home, read, door.steer, spawns, &diagnostics)?;
-            Some(kept)
+            let asked = (spawns, Arc::clone(&guards));
+            let kept = rules_kept(&config.home, read, door.steer, asked, &diagnostics)?;
+            (Some(kept), Some(guards))
         }
-        None => beside.rules.clone(),
+        None => (beside.rules.clone(), beside.guards.clone()),
     };
     // The vault is read before the first job of the hub, whose texts would pass unchecked without.
-    let guard = HomeSanitizer::of(&config.home, Arc::clone(&clock));
     guard.ready();
     let given = Given {
         rules,
+        guards,
         token: Some(token.clone()),
         dev: config.dev.clone(),
         hook_keys: Some(hook_keys),
@@ -1145,17 +1156,19 @@ fn start_from(
 /// The rules that the daemon keeps, their list in force made of `read`, what the registry read of
 /// the file of rules at the start of the daemon of `home`, and its table published for the shim
 /// (`crate::rules::daemon`). `takes_answers` says whether the daemon takes the person's answers to
-/// the items of the inbox, and `spawns` what becomes of a worker that a session is about to spawn.
-/// What came of it is said.
+/// the items of the inbox, and `spawns` what becomes of a worker that a session is about to spawn. The rules of
+/// the sanitizer stand at the head of the list and ask `guards` (`crate::sanitizer::guards`). What came of it
+/// is said.
 fn rules_kept(
     home: &Path,
     read: Result<Definitions, Unread>,
     takes_answers: bool,
-    spawns: Arc<dyn Spawns>,
+    (spawns, guards): (Arc<dyn Spawns>, Arc<HomeGuards>),
     diagnostics: &Diagnostics,
 ) -> io::Result<Arc<Rules>> {
     let profiles = Arc::new(HomeProfiles(home.to_owned()));
-    let (rules, said) = Rules::start_with(home, read, profiles, takes_answers, spawns)?;
+    let (rules, said) =
+        Rules::start_guarded(home, read, profiles, takes_answers, spawns, Some(guards))?;
     for line in said {
         diagnostics.say(line);
     }
@@ -4006,6 +4019,7 @@ where
         hub.declare(defined.declarations);
         hub.define_policies(defined.policies);
         hub.define_standing(defined.standing);
+        hub.define_sanitizer(defined.sanitizer);
         rebuild
     })
     .await
@@ -4648,8 +4662,8 @@ fn before_the_lock(doors: &Doors, asking: &Owned, body: &[u8]) -> Option<AsRead>
     if asking.method == "GET" {
         return None;
     }
-    if INPUTS.iter().any(|path| asking.path.starts_with(path)) {
-        return Some(doors.read(body));
+    if let Some(harness) = (INPUTS.iter()).find_map(|path| asking.path.strip_prefix(path)) {
+        return Some(doors.read_posted(harness, body));
     }
     doors.ready();
     None
@@ -6029,6 +6043,7 @@ mod tests {
     use hive_core::name::RunName;
     use hive_core::needs::NeedsYouId;
     use hive_core::time::Timestamp;
+    use hive_registry::kinds::sanitizer::InForce;
     use hive_rules::contract::{Answer as RuleAnswer, Point};
     use hive_store::blobs::clean::Says;
     use hive_store::contract::{
@@ -6071,7 +6086,11 @@ mod tests {
     /// The doors of a hub over `sanitizer`, or of one that has none.
     fn doors(sanitizer: Option<&HomeSanitizer>) -> Doors {
         let says = crate::daemon::through::tests::says(&Diagnostics::new().0);
-        Doors::new(sanitizer.cloned(), says)
+        Doors::new(
+            sanitizer.cloned(),
+            says,
+            crate::daemon::ruled::LaunchesNow::default(),
+        )
     }
 
     /// The first hook after a start waits until the values are known, and is not read without them.
@@ -6578,6 +6597,7 @@ mod tests {
             home: None,
             sanitizer: None,
             guard: None,
+            guards: None,
             starting: None,
             log: None,
             rules: None,
@@ -7517,6 +7537,7 @@ mod tests {
                 policies: Arc::new(crate::daemon::router::NoPolicies),
                 rules: Ok(Definitions::default()),
                 standing: Arc::new(standing),
+                sanitizer: InForce::default(),
             },
         ));
         let held = hub
@@ -7524,6 +7545,37 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .standing();
         assert_eq!(held.names(), ["never-quietly"], "the rules of the scan");
+    }
+
+    /// What a scan gives of `sanitizer.toml` is what the sanitizer goes by from then on.
+    #[test]
+    fn what_a_scan_gives_of_the_file_of_the_sanitizer_is_in_force() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let (hub, _) = hub_of_cache();
+        let (sanitizer, ..) = crate::sanitizer::tests::guarding();
+        let guards = Arc::new(HomeGuards::new(sanitizer.clone()));
+        (hub.lock().unwrap_or_else(PoisonError::into_inner)).guarded_by(sanitizer.clone(), guards);
+        for unread in [Some(7), None] {
+            runtime.block_on(take_defined(
+                &hub,
+                Defined {
+                    world: hive_api::server::read::World::default(),
+                    prices: Some(hive_testkit::runner::bench::prices(Timestamp::MIN)),
+                    declarations: Arc::new(hive_store::ingest::attribute::NoDeclarations),
+                    policies: Arc::new(crate::daemon::router::NoPolicies),
+                    rules: Ok(Definitions::default()),
+                    standing: Arc::default(),
+                    sanitizer: InForce {
+                        unread,
+                        ..InForce::default()
+                    },
+                },
+            ));
+            assert_eq!(sanitizer.unread(), unread);
+        }
     }
 
     /// Looks, as the standing rules are compared, whether anybody holds the lock of the hub. It stands in a
@@ -7595,6 +7647,7 @@ mod tests {
                 policies: Arc::new(crate::daemon::router::NoPolicies),
                 rules: Ok(Definitions::default()),
                 standing: Arc::new(standing),
+                sanitizer: InForce::default(),
             },
         ));
         let names = |hub: &Arc<Mutex<Hub<MemoryStore>>>| {
@@ -7729,6 +7782,7 @@ mod tests {
                 policies: Arc::new(crate::daemon::router::NoPolicies),
                 rules: Ok(Definitions::default()),
                 standing: Arc::default(),
+                sanitizer: InForce::default(),
             },
         ));
         let after = handled(&hub, &token, "/v1/sessions");
@@ -9229,7 +9283,7 @@ mod tests {
             let ruled = Ruling {
                 clock,
                 most: NEVER,
-                doors: doors(None),
+                doors: lock(&started.hub).doors(),
             };
             let (status, body) = ruled_answer(&runtime, &started, &before, ruled, end)
                 .recv_timeout(WAIT)
@@ -9383,8 +9437,12 @@ mod tests {
         );
         let (hub, proof) = (Arc::clone(&started.hub), started.proof.clone());
         let before = before_of(&drain, &Hand::default());
+        let ruled = Ruling {
+            doors: lock(&hub).doors(),
+            ..ruling()
+        };
         let (status, body) = runtime.block_on(async move {
-            let response = answer(&hub, &proof, &Stop::default(), &before, ruling(), end).await;
+            let response = answer(&hub, &proof, &Stop::default(), &before, ruled, end).await;
             let status = response.status();
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await

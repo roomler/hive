@@ -517,13 +517,15 @@ fn a_door_is_made_of_the_sanitizer_of_the_home() {
             "&Open)",
         ]),
         [
-            "daemon/hub.rs: Doors::new(self.guard.clone(), self.says.clone())",
+            "daemon/hub.rs: AsRead::posted(self.through(), (harness, request.body), &self.launches)",
+            "daemon/hub.rs: Doors::new(self.guard.clone(), self.says.clone(), launches)",
             "daemon/hub.rs: JobDoor::of(self.guard.as_ref()).saying(&self.says).resolving(&self.resolve)",
             "daemon/hub.rs: None => AsRead::of(self.through(), request.body),",
             "daemon/served.rs: Appends::new(self.writer, &Open)",
             "daemon/served.rs: use hive_store::ingest::door::Open;",
-            "daemon/through.rs: AsRead::of(door, input)",
-            "daemon/through.rs: let door = JobDoor::of(self.sanitizer.as_ref()).saying(&self.said);",
+            "daemon/through.rs: AsRead::of(self.door(), input)",
+            "daemon/through.rs: AsRead::posted(self.door(), (harness, input), &self.launches)",
+            "daemon/through.rs: JobDoor::of(self.sanitizer.as_ref()).saying(&self.said)",
             "daemon/through.rs: use hive_store::ingest::door::{Door, Passed};",
         ]
     );

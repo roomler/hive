@@ -56,6 +56,40 @@
 //! no more time than at any other point, since the writer stands still while the list is asked, and
 //! every hook behind it waits. A rule that needs longer is not reached, and the point is refused.
 //!
+//! A call that is refused so was judged by nobody, and in a launched session the rules of the sanitizer close
+//! every call. So before it is refused the list is asked about it again, as about a call that starts workers
+//! (below), as often as the longer wait of the shim allows. The other points are asked about once.
+//!
+//! # A prompt and a result that the sanitizer searches
+//!
+//! Where the list holds the rules of the sanitizer, a prompt and a result are searched for secrets as they come,
+//! before the hub takes the hook, and a long one takes longer than the shim waits at most points. So the shim of a
+//! launch waits up to a second there, and both lines follow it. Those rules close no point, so what passes would go
+//! on where the list gives no answer, and a value with it. So the list is asked again there as about a call that a
+//! rule closes. Where it gives none to the end, the rules of the sanitizer are heard by themselves, by what was seen
+//! before the ask ([`heard`]): a prompt in which something was found is held, and a
+//! result goes on masked. What comes too late for the shim is answered `503`. The shim then holds the prompt, or
+//! puts words in the place of the result, and its frame in the spool says so (`cli/hook`).
+//!
+//! An input of a launch that does not read is judged by nobody either, so it is answered `400`.
+//!
+//! # A session that no launch has
+//!
+//! After a `/clear` the harness goes on in the same process under another id, with the hooks of the launch, and a
+//! person can take up an older session within it. The hub knows a launch by the id that it gave to the session, so
+//! it knows no session of the new one, and no rule is asked about a session that this home did not launch. But the
+//! hook says of itself that it is of a launch: it states the version of its harness, which no other hook does
+//! ([`is_of_a_launch`]). So where such a hook names a session that no launch has, at a point that the sanitizer
+//! searches or that a rule closes ([`of_no_launch`]), it is answered `503` as where nobody judged it. Its shim holds
+//! the prompt, refuses the call, puts words in the place of the result, and says that another session is needed.
+//!
+//! # A session in which nobody is asked
+//!
+//! A rule that holds a call has the harness ask the person. In the permission mode `dontAsk` the harness refuses
+//! what would be asked, and of `bypassPermissions` no page says what it does with such an answer. So in a mode of
+//! which it is not known that it asks ([`ASKS`]) the answer of a hold is a refusal, by the same rule, and the log
+//! says a refusal ([`refuses_what_nobody_is_asked`]).
+//!
 //! # A call that starts workers
 //!
 //! Before one the shim of a launch waits longer as well, and both lines follow it.
@@ -116,6 +150,7 @@
 
 use core::time::Duration;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use hive_adapter::{HarnessVersion, Tree};
 use hive_claude::adapter::HARNESS;
@@ -127,7 +162,7 @@ use hive_core::time::{self, Timestamp};
 use hive_rules::contract::{Answer, Answered, Ask, Can, Go, Point, Subject, Typed};
 use hive_rules::guard::CacheNow;
 use hive_rules::list::asker::{Asked, Asker, Unreached};
-use hive_rules::list::record::Outcome;
+use hive_rules::list::record::{self, Outcome};
 use hive_rules::points;
 use hive_store::contract::{Position, Reader, StoreError, Stored};
 use hive_store::log::follow::Followers;
@@ -137,11 +172,12 @@ use serde::Deserialize;
 use super::sources::Deadline;
 use super::spool::Note;
 use super::stamp::{Stamp, StampClock};
-use crate::cli::hook::{ANSWER_WAIT, WAITED_ANSWER_WAIT};
+use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION, WAITED_ANSWER_WAIT};
 use crate::rules::fallback::CLOSED_WAIT;
 use crate::rules::hook::{self as way_back, Decided, decisions};
 use crate::rules::ids::RuleEntropy;
 
+pub mod heard;
 pub mod late;
 
 use late::Went;
@@ -165,15 +201,16 @@ pub struct Since {
 
 /// How long the shim of a hook of `harness` waits for the daemon where the hook asks the rules at
 /// `point` (`cli/hook`): a second at the end of a turn or of a session, for which Claude Code waits
-/// in any case, as long before a call that starts workers where `of_workers` says that it is one, and
-/// milliseconds at every other point. The hook of a launch alone waits so at such a call, and no other hook
-/// asks the rules. Where a rule closes the point ([`closes`]) it waits [`CLOSED_WAIT`] at the least.
-pub fn shim_waits(harness: &str, (point, of_workers): (Point, bool), is_closed: bool) -> Duration {
+/// in any case, as long where `longer` says that the ask is about a call that starts workers or about a text that
+/// the sanitizer searches ([`searched_by`]), and milliseconds at every other point. The hook of a launch alone
+/// waits so there, and no other hook asks the rules. Where a rule closes the point ([`closes`]) it waits
+/// [`CLOSED_WAIT`] at the least.
+pub fn shim_waits(harness: &str, (point, longer): (Point, bool), is_closed: bool) -> Duration {
     let wait = match point {
         Point::AgentSaysDone | Point::SessionAboutToClose if harness == HARNESS => {
             WAITED_ANSWER_WAIT
         }
-        Point::ToolAboutToRun if harness == HARNESS && of_workers => WAITED_ANSWER_WAIT,
+        _ if harness == HARNESS && longer => WAITED_ANSWER_WAIT,
         _ => ANSWER_WAIT,
     };
     if is_closed {
@@ -197,7 +234,69 @@ pub fn closed_by(asker: &Asker, point: Point, can: Can) -> Option<RuleName> {
     closed.filter(|_| can.and(point.most()).refuse).cloned()
 }
 
-/// How often the list was asked of one call that starts workers, and gave no answer (the module doc).
+/// Whether a posted hook with these headers says of itself that it is of a session that a home launched: it states the
+/// version of the harness of its launch, which the shim of a launch alone does (`cli/hook`).
+pub fn is_of_a_launch(headers: &[(&str, &str)]) -> bool {
+    (headers.iter()).any(|(name, _)| name.eq_ignore_ascii_case(HARNESS_VERSION))
+}
+
+/// The rule for which the shim of a launch holds, refuses or puts words in the place of what passes at `point` in a
+/// session that no launch has (the module doc), or `None` where it goes on. Nobody can say what the harness would
+/// take there, so it counts for nothing.
+pub fn of_no_launch(asker: &Asker, point: Point) -> Option<RuleName> {
+    let list = asker.in_force();
+    let closed = || list.unreachables().closed_by(point, Answered::Node);
+    list.searched_at(point).or_else(closed).cloned()
+}
+
+/// The rule of the sanitizer that searches what passes at `point`, where the harness lets an answer there do
+/// what `can` says and so takes a hold or a rewrite, if any (the module doc, A prompt and a result that the
+/// sanitizer searches).
+pub fn searched_by(asker: &Asker, point: Point, can: Can) -> Option<RuleName> {
+    let searched = asker.in_force().searched_at(point).cloned();
+    searched.filter(|_| can.hold || can.rewrite)
+}
+
+/// The permission modes of Claude Code in which it asks the person where a hook says so, by its public pages.
+pub const ASKS: [&str; 4] = ["default", "plan", "acceptEdits", "auto"];
+
+/// Makes a refusal of a call that `decided` holds for the person, where `input`, a hook of `harness`, names no
+/// permission mode of [`ASKS`] (the module doc, A session in which nobody is asked).
+pub fn refuses_what_nobody_is_asked(decided: &mut Decided, harness: &str, input: &[u8]) {
+    #[derive(Deserialize)]
+    struct Session {
+        #[serde(default)]
+        permission_mode: Option<String>,
+    }
+    let Asked::Answered(answer) = &mut decided.asked else {
+        return;
+    };
+    let Go::Held { by, reason, .. } = &answer.go else {
+        return;
+    };
+    let asks = || {
+        let session = serde_json::from_slice::<Session>(input).ok()?;
+        Some(ASKS.contains(&session.permission_mode?.as_str()))
+    };
+    if decided.ask.point != Point::ToolAboutToRun || harness != HARNESS || asks() == Some(true) {
+        return;
+    }
+    for decision in &mut decided.decisions {
+        if decision.rule == *by {
+            decision.asked = record::Asked::Deny;
+        }
+    }
+    answer.go = Go::Refused {
+        by: by.clone(),
+        reason: format!(
+            "{}. The person would be asked about it, and nobody is asked in this session, so Hive refuses it",
+            reason.trim_end_matches('.')
+        ),
+    };
+}
+
+/// How often the list was asked of one call that starts workers or that a rule closes, or of one text that the
+/// sanitizer searches, and gave no answer (the module doc).
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct AskedBefore(u32);
 
@@ -246,16 +345,16 @@ pub struct Due {
 
 impl Due {
     /// When the answer at `point`, which a rule closes where `is_closed`, to a hook of `harness` is
-    /// due whose request came at `since`, before a call that starts workers where `of_workers`.
+    /// due whose request came at `since`, for which the shim waits `longer` ([`shim_waits`]).
     pub fn of(
         since: Since,
         harness: &str,
-        (point, of_workers): (Point, bool),
+        (point, longer): (Point, bool),
         is_closed: bool,
     ) -> Self {
         Self {
             since,
-            shim: shim_waits(harness, (point, of_workers), is_closed),
+            shim: shim_waits(harness, (point, longer), is_closed),
         }
     }
 
@@ -446,6 +545,12 @@ enum Then {
     Refused(RuleName),
     /// The daemon answered nothing, so the shim refuses it for this rule, which fails closed.
     LeftToTheShim(RuleName),
+    /// The daemon answered nothing, so the shim gives nothing on of the text that this rule searches.
+    HeldBackByTheShim(RuleName),
+    /// This rule of the sanitizer said by itself what it knew of the text before the ask.
+    HeardAfterAll(RuleName),
+    /// The session is of no launch, so the shim does what it does for this rule without a daemon.
+    OfNoLaunch(RuleName),
     /// This rule fails closed, and an end was refused before this one, so it is let go ([`let_go`]).
     LetGo(RuleName),
 }
@@ -457,16 +562,22 @@ impl NotReached {
         let Asked::Unreached { why, answer } = &decided.asked else {
             return None;
         };
+        let did = |outcome: Outcome| {
+            let mut said = decided.decisions.iter();
+            let did = said.find(|decision| decision.outcome == outcome)?;
+            Some(did.rule.clone())
+        };
         Some(Self {
             rule,
             why: *why,
             point: decided.ask.point,
             then: match &answer.go {
                 Go::Refused { by, .. } => Then::Refused(by.clone()),
-                // Of a list that gave no answer, only a rule whose end is let go has such a decision.
-                _ => (decided.decisions.iter())
-                    .find(|decision| decision.outcome == Outcome::Unable)
-                    .map_or(Then::WentOn, |decision| Then::LetGo(decision.rule.clone())),
+                // Of a list that gave no answer, only a rule whose end is let go has such a decision, and only one of
+                // the sanitizer was applied.
+                _ => (did(Outcome::Unable).map(Then::LetGo))
+                    .or_else(|| did(Outcome::Applied).map(Then::HeardAfterAll))
+                    .unwrap_or(Then::WentOn),
             },
         })
     }
@@ -487,6 +598,24 @@ impl NotReached {
         }
     }
 
+    /// The same of a text that the rule `searches` would have searched (the module doc, A prompt and a result
+    /// that the sanitizer searches).
+    pub fn unsearched(point: Point, searches: RuleName) -> Self {
+        Self {
+            then: Then::HeldBackByTheShim(searches),
+            ..Self::too_late(point, None, false)
+        }
+    }
+
+    /// An ask at `point` of a session that no launch has, about which its shim does what it does for `rule` without a
+    /// daemon (the module doc, A session that no launch has).
+    pub fn of_no_launch(point: Point, rule: RuleName) -> Self {
+        Self {
+            then: Then::OfNoLaunch(rule),
+            ..Self::too_late(point, None, false)
+        }
+    }
+
     /// The point of the ask.
     pub fn point(&self) -> Point {
         self.point
@@ -496,7 +625,11 @@ impl NotReached {
     pub fn went(&self) -> Went {
         match self.then {
             Then::WentOn | Then::LetGo(_) => Went::On,
-            Then::Refused(_) | Then::LeftToTheShim(_) => Went::Refused,
+            Then::Refused(_)
+            | Then::LeftToTheShim(_)
+            | Then::HeldBackByTheShim(_)
+            | Then::HeardAfterAll(_)
+            | Then::OfNoLaunch(_) => Went::Refused,
         }
     }
 
@@ -520,6 +653,19 @@ impl NotReached {
             }
             Then::LeftToTheShim(rule) => {
                 format!("its hook refuses the point for the rule {rule}, which fails closed")
+            }
+            Then::HeldBackByTheShim(rule) => {
+                format!("its hook gives nothing on of the text that the rule {rule} searches")
+            }
+            Then::HeardAfterAll(rule) => {
+                format!("the rule {rule} alone said what it knew of the text before")
+            }
+            Then::OfNoLaunch(rule) => {
+                return format!(
+                    "hive daemon: a hook of a launch names a session at {point} that no launch of this home has, as \
+                     after a `/clear`, so it holds back what passes, for the rule {rule}, until the person starts \
+                     another session"
+                );
             }
             Then::LetGo(rule) => format!(
                 "the end is let go without the rule {rule}, which fails closed, since an end was refused before"
@@ -586,8 +732,8 @@ pub trait Launches: Send + Sync {
     }
 
     /// The version of the harness with which this home launched the session that the harness
-    /// `harness` names `session` now, or `None` where it launched no such session. It is asked on
-    /// the thread of the keeper, so it answers from memory. The word of a session is no source of
+    /// `harness` names `session` now, or `None` where it launched no such session. It is asked before the
+    /// hub is, and on the thread of the keeper, so it answers from memory. The word of a session is no source of
     /// it.
     fn version(&self, harness: &str, session: &str) -> Option<HarnessVersion>;
 
@@ -606,6 +752,30 @@ pub trait Launches: Send + Sync {
     fn tree(&self, harness: &str, session: &str) -> Option<Tree> {
         let _ = (harness, session);
         None
+    }
+}
+
+/// The sessions that this home launched, as the daemon knows them now: the hub, and who reads the input of a hook
+/// before the hub is asked (`through.rs`), ask the same one, also where the part that holds the sessions came to run
+/// since.
+#[derive(Clone, Default)]
+pub struct LaunchesNow(Arc<RwLock<Option<Arc<dyn Launches>>>>);
+
+impl LaunchesNow {
+    /// Those that `launches` knows, or none where nobody was asked for any.
+    pub fn of(launches: Option<Arc<dyn Launches>>) -> Self {
+        Self(Arc::new(RwLock::new(launches)))
+    }
+
+    /// Knows those of `launches` from now on.
+    pub fn becomes(&self, launches: Arc<dyn Launches>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(launches);
+    }
+
+    /// What is known now.
+    pub fn now(&self) -> Option<Arc<dyn Launches>> {
+        let known = self.0.read();
+        known.unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 
@@ -830,6 +1000,8 @@ pub fn cache_now(followers: &Followers, ask: &Ask) -> Option<CacheNow> {
 
 #[cfg(test)]
 mod tests {
+    use hive_rules::list::record::Decision;
+
     use super::*;
 
     fn stamp(n: u8) -> Stamp {
@@ -972,6 +1144,13 @@ mod tests {
                 let wait = launch.wait_for(harness, input.as_bytes(), &clock);
                 let of = (Point::ToolAboutToRun, of_workers);
                 assert_eq!(shim_waits(harness, of, false), wait, "{harness}: {tool}");
+            }
+        }
+        // And at a prompt and a result that a rule of the sanitizer searches.
+        for point in [Point::PromptSubmitted, Point::ToolResultBack] {
+            for harness in [HARNESS, "another"] {
+                let wait = launch.searched_for(harness, &clock);
+                assert_eq!(shim_waits(harness, (point, true), false), wait, "{harness}");
             }
         }
     }
@@ -1243,6 +1422,76 @@ mod tests {
                 } else {
                     assert_eq!(after, before, "{point:?}, {harness}: {input}");
                 }
+            }
+        }
+    }
+
+    /// A hold before a call is a refusal by the same rule where the hook does not name a mode in which the person is
+    /// asked. A hold at every other point stands, and so does all that another harness asks and what is no hold.
+    #[test]
+    fn a_call_is_held_only_where_the_harness_is_known_to_ask() {
+        const HELD: &str = "Look at it first.";
+        let node = hive_core::id::NodeId::new(at(0), [7; hive_core::id::RANDOM_BYTES]);
+        let decided = |point: Point, go: Go| {
+            let ask = Ask::new(
+                point,
+                hive_rules::contract::Through::Hook,
+                at(0),
+                node,
+                Subject::Lifecycle,
+            );
+            let mut decided = way_back::by_the_shim(ask, name("holds"), time::Duration::ZERO);
+            let mut answer = Answer::go_on();
+            answer.go = go;
+            decided.asked = Asked::Answered(answer);
+            decided.decisions = ["adds", "holds"]
+                .map(|rule| Decision {
+                    asked: record::Asked::Hold,
+                    outcome: Outcome::Applied,
+                    ..record::unreached(point, name(rule))
+                })
+                .to_vec();
+            decided
+        };
+        let held = || Go::Held {
+            by: name("holds"),
+            reason: HELD.to_owned(),
+            item: None,
+        };
+        let refuses = |point: Point, harness: &str, input: &str, go: Go| {
+            let before = decided(point, go);
+            let mut after = before.clone();
+            refuses_what_nobody_is_asked(&mut after, harness, input.as_bytes());
+            if after == before {
+                return false;
+            }
+            let Go::Refused { by, reason } = &after.asked.answer().go else {
+                panic!("a refusal: {after:?}");
+            };
+            assert_eq!(*by, name("holds"));
+            assert!(reason.starts_with("Look at it first. ") && reason.contains("nobody is asked"));
+            let asked: Vec<_> = after.decisions.iter().map(|of| of.asked).collect();
+            assert_eq!(asked, [record::Asked::Hold, record::Asked::Deny]);
+            true
+        };
+        let call = Point::ToolAboutToRun;
+        for mode in ASKS {
+            let input = format!(r#"{{"permission_mode":"{mode}"}}"#);
+            assert!(!refuses(call, HARNESS, &input, held()), "{mode}");
+        }
+        for input in [
+            r#"{"permission_mode":"dontAsk"}"#,
+            r#"{"permission_mode":"bypassPermissions"}"#,
+            r#"{"permission_mode":"Default"}"#,
+            r#"{"permission_mode":7}"#,
+            "{}",
+            "no input",
+        ] {
+            assert!(refuses(call, HARNESS, input, held()), "{input}");
+            assert!(!refuses(call, "another", input, held()), "{input}");
+            assert!(!refuses(call, HARNESS, input, Go::On), "{input}");
+            for &point in Point::ALL.iter().filter(|point| **point != call) {
+                assert!(!refuses(point, HARNESS, input, held()), "{point:?}");
             }
         }
     }
