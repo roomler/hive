@@ -24,6 +24,7 @@ use hive_core::spine::{Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
 use hive_store::blobs::clean::{Clean, Says};
 use hive_store::contract::{Blobs, Checked, Sanitizer, StoreError};
+use hive_store::projections::tree::activity::{self, Activity};
 use serde_json::Value;
 
 use super::asked::{Launched, WHY, WITHIN, one_rule};
@@ -3094,6 +3095,19 @@ fn a_request_that_a_rule_refuses_raises_no_item() {
         let more = r#","tool_name":"Glob","tool_use_id":"toolu_03","tool_input":{}"#;
         post_stating(&mut hubbed, 40, 5, "PreToolUse", more, tested);
         assert_eq!(raised(&hubbed), raises, "{case}, after a start");
+        // The harness asks nobody for what a rule refused, so the session waits only where an item asks.
+        let requested = of_kind(&hubbed, "permission.requested").swap_remove(0);
+        let session = requested["session"].as_str().expect("a session");
+        let session = session.parse().expect("the id of a session");
+        let projections = hubbed.hub.projections();
+        let state = super::one_of::<Activity>(&projections)
+            .moved(session)
+            .map(|state| state.state);
+        assert_eq!(
+            state == Some(activity::State::Waiting),
+            raises == 1,
+            "{case}: {state:?}"
+        );
     }
 }
 

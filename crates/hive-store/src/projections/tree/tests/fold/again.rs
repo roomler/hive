@@ -5,6 +5,10 @@
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
+use hive_core::event::permission;
+use hive_core::event::rule::Done;
+
+use super::super::waits::refused;
 use super::*;
 use crate::contract::{Entry, Scope};
 use crate::log::follow::Unequal;
@@ -220,7 +224,8 @@ fn an_event_of_a_golden_log_that_comes_again_leaves_what_a_rebuild_gives() {
 /// The events of a small world: two sessions by hand, the second of which goes on from the first,
 /// with their turns, their ends, their reports and the closes of their runs; a run that Hive made
 /// ([`made`]) whose lead is continued; an item that both sessions raise as a question, answered in
-/// a session, in another and at no run; the records of two workspaces; two nodes that report; and a
+/// a session, in another and at no run, and withdrawn; a request that a rule refused, with the word by which the
+/// shim takes that back; the records of two workspaces; two nodes that report; and a
 /// meeting of the second session at the time of its start.
 pub(super) fn world() -> Vec<Value> {
     let mut log = Log::new();
@@ -249,7 +254,11 @@ pub(super) fn world() -> Vec<Value> {
     raise(&mut log, 32, at(second), question);
     answer(&mut log, 33, at(second), item);
     answer_of_no_run(&mut log, 34, item);
+    withdraw(&mut log, 34, at(second), item);
     log.turn(35, second);
+    log.push(38, at(second), None, asked_for());
+    log.push(38, at(second), None, refused(Done::Applied, false));
+    log.push(38, at(second), None, refused(Done::Unable, true));
     log.call(36, second);
     log.read(37, second);
     log.end(40, second, EndCause::Closed {}, Source::Hook);
@@ -272,6 +281,67 @@ pub(super) fn world() -> Vec<Value> {
         met.into(),
     );
     log.texts.iter().map(|text| value(text)).collect()
+}
+
+/// Withdraws an item in a session.
+fn withdraw(
+    log: &mut Log,
+    second: u64,
+    place: (RunId, Option<AgentId>, Option<SessionId>),
+    item: NeedsYouId,
+) {
+    let cause = EventId::new(time(0), random(7, 200));
+    log.push(second, place, None, needs::Withdrawn { item, cause }.into());
+}
+
+/// The request of a permission that names no call.
+fn asked_for() -> Data {
+    permission::Requested {
+        harness_id: None,
+        tool: ExternalId::from_reported("Bash").expect("an id"),
+        class: None,
+    }
+    .into()
+}
+
+/// The withdrawal of a question names another item when it comes again, and the refusal of a request is none then:
+/// neither leaves what its earlier text said.
+#[test]
+fn what_closed_or_refused_and_comes_again_as_another_leaves_what_a_rebuild_gives() {
+    let mut log = Log::new();
+    let ids = log.by_hand(10, "asks");
+    let place = (ids.0, Some(ids.1), Some(ids.2));
+    let raise_one = |log: &mut Log, item| raise(log, 20, place, (item, NeedsYouKind::Question {}));
+    let items = [1, 2].map(|item| raise_one(&mut log, item));
+    for item in items {
+        withdraw(&mut log, 21, place, item);
+    }
+    log.push(30, place, None, asked_for());
+    log.push(30, place, None, refused(Done::Applied, false));
+    log.push(30, place, None, refused(Done::Unable, false));
+    let texts: Vec<Value> = log.texts.iter().map(|text| value(text)).collect();
+    for kind in ["needs_you.withdrawn", "rule.decided"] {
+        let of_it: Vec<&Value> = texts.iter().filter(|text| text["kind"] == kind).collect();
+        let [first, other] = of_it[..] else {
+            panic!("two of {kind}: {of_it:?}");
+        };
+        let mut store = store();
+        let reader = store.reader();
+        let mut kept = followers(true);
+        store
+            .append(log.texts.clone())
+            .expect("the store in memory appends");
+        kept.catch_up(&reader).expect("the store in memory reads");
+        for (step, says) in (1_i64..).zip([other, first, other]) {
+            let mut again = with(first, says, &["data"]);
+            again["at"] = moved(&again["at"], -step);
+            store
+                .append(vec![again.to_string()])
+                .expect("the store in memory appends");
+            kept.catch_up(&reader).expect("the store in memory reads");
+            as_rebuilt(&kept, &reader, &|| format!("the text {step} of {kind}"));
+        }
+    }
 }
 
 /// The one event of a session comes with data that this build does not read, and then again with data

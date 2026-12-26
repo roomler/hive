@@ -33,7 +33,7 @@
 //! | a day | a day in `UTC`: the reading refuses a world in another zone |
 //! | a session's placement | the placement of the last `placement.decided` for it at the level `enforce`, or of a later `session.resumed` that names one. A decision is for the session where the agent of its envelope is the one that the start of the session names, whichever of the two the log holds first; one that names another agent, such as a worker hosted in the session, leaves the session as it was. Otherwise observed, with the harness, the node and the workspace of its start, and the model, the effort and the account of the first `session.reported` that says each |
 //! | a session's generation | its place among the sessions of its agent, by their starts. The contract counts an agent's generations as its sessions, so each later session counts as the next generation |
-//! | a session's state | `starting` from its start; `running` from a turn's start, a permission's decision, or an answer to its question; `waiting` from a permission's request or a question raised in it; `idle` from a turn's end, for the person where the turn finished and for nothing known otherwise. A worker's finished turn waits for nothing known too, by the contract's "waits for the person": the worker hands its work to the agent that started it, and that agent goes on; a compaction leaves the state as it was, since its own time; `ended` from its end; a resume takes the end back, `idle` for nothing known; `lost` where it has not ended and its node is offline, since the node went offline. No event says that an agent waits for its workers, so no session is idle for its workers |
+//! | a session's state | `starting` from its start; `running` from a turn's start, a permission's decision, or an answer to its question; `waiting` from a permission's request or a question raised in it, and for as long as another request that names its call or another question is open there: a request closes with the decision or the end of its call, the answer, the expiry or the withdrawal of its item, the end of its agent, or a decision that names no call, and the start and the end of a turn close all of them. A request whose call was over before it makes nothing wait, and so does one that a rule refused at its time and for its agent, unless the shim took that back or an item asks the person for it; `idle` from a turn's end, for the person where the turn finished and for nothing known otherwise. A worker's finished turn waits for nothing known too, by the contract's "waits for the person": the worker hands its work to the agent that started it, and that agent goes on; a compaction leaves the state as it was, since its own time; `ended` from its end; a resume takes the end back, `idle` for nothing known; `lost` where it has not ended and its node is offline, since the node went offline. No event says that an agent waits for its workers, so no session is idle for its workers |
 //! | a session's cache | none until a request writes to the cache, as the contract says. Then the lifetime of the last write, the longest where a request wrote with two; cold a lifetime after the last request that wrote to the cache or read from it; the cold start priced as writing the session's context, as the next row states it, to the cache with that lifetime, by the model of its last request and under the conditions of that request without its uses, at the time of the answer: the contract's "its context written again", which leaves open how the next message is billed, so the reading takes it to run as the last one ran. A compaction leaves the cache as it was, and where it states the context after it, the cold start writes that context |
 //! | a session's context | the prompt of its last request, or the context after a later compaction where the compaction says it; the window of that request's model as the world states it; its share rounded down |
 //! | a request | `model_request.completed` alone; priced at its own time by the prices of the world, and counted unpriced where they cannot price it; it counts where its session has started, under its own agent where that agent has started and under the agent of its session otherwise |
@@ -69,6 +69,7 @@ use hive_core::cost::{
     TokenClass, TokenCountFields, TokenCounts, TokenRow,
 };
 use hive_core::event::placement::{Decided, Level};
+use hive_core::event::rule::{self, Asked, By, Done};
 use hive_core::event::tool::{ToolClass, ToolOutcome};
 use hive_core::event::{Data, Event, EventId, ReadEvent, Source, model_request, session, tool};
 use hive_core::id::{AgentId, ExternalId, NodeId, ProjectId, RunId, SessionId, WorkspaceId};
@@ -149,11 +150,79 @@ struct SessionFacts {
     placed: Vec<(Option<AgentId>, Placement)>,
     end: Option<SessionEnd>,
     state: Option<(SessionState, Timestamp, Option<IdleFor>)>,
+    waits: Waits,
+    /// The calls that were decided or ended. No request of one opens after that.
+    calls_over: BTreeSet<ExternalId>,
+    /// The last moment at which a request came, as long as nothing else moved the session since.
+    asked: Option<Moment>,
     compactions: u64,
     /// The context after the last compaction, with the place of the compaction in the log.
     compacted: Option<(u32, Option<Count>)>,
     /// The time of the last event of the session, for the time of a request.
     last_event: Option<Timestamp>,
+}
+
+/// The requests of one time and what the rules of Hive said of them. The state after them is made anew from the one
+/// before them with each word of a rule and each item, since a refusal comes behind its request.
+struct Moment {
+    at: Timestamp,
+    before: Option<(SessionState, Timestamp, Option<IdleFor>)>,
+    waits: Waits,
+    requests: Vec<(EventId, Option<ExternalId>, Option<AgentId>)>,
+    /// The refusals: the agent that asked and the decision.
+    refusals: Vec<(Option<AgentId>, rule::Decided)>,
+    /// The requests that an item asks the person for.
+    raised: BTreeSet<EventId>,
+}
+
+impl Moment {
+    /// Whether a rule refused what an agent asked, and no shim took that back.
+    fn refuses(&self, asker: Option<AgentId>) -> bool {
+        let of_it = |(agent, _): &&(Option<AgentId>, rule::Decided)| *agent == asker;
+        let is_back = |decided: &rule::Decided| {
+            self.refusals.iter().filter(of_it).any(|(_, back)| {
+                back.done == Done::Unable
+                    && (&back.rule, back.project) == (&decided.rule, decided.project)
+            })
+        };
+        (self.refusals.iter().filter(of_it)).any(|(_, decided)| {
+            decided.done != Done::Unable && (decided.by.is_some() || !is_back(decided))
+        })
+    }
+}
+
+impl SessionFacts {
+    /// Opens the moment at `at`, where the last one is of an earlier time.
+    fn asked_at(&mut self, at: Timestamp) {
+        if self.asked.as_ref().is_none_or(|moment| moment.at < at) {
+            self.asked = Some(Moment {
+                at,
+                before: self.state,
+                waits: self.waits.clone(),
+                requests: Vec::new(),
+                refusals: Vec::new(),
+                raised: BTreeSet::new(),
+            });
+        }
+    }
+}
+
+/// What a session waits for, since it last did something else than wait.
+#[derive(Clone, Default)]
+struct Waits {
+    /// The requests of permissions that name their call: the event of each, the call and the agent that asked.
+    requests: Vec<(EventId, ExternalId, Option<AgentId>)>,
+    /// Whether a request that names no call is among what it waits for.
+    unnamed: bool,
+    questions: BTreeSet<NeedsYouId>,
+    /// Whether it was let go on while it still waited for something else.
+    let_go: bool,
+}
+
+impl Waits {
+    fn left(&self) -> usize {
+        self.requests.len() + self.questions.len()
+    }
 }
 
 /// A model request that completed.
@@ -264,7 +333,8 @@ pub struct Standing {
     fingerprints: BTreeMap<String, AccountRef>,
     seen: BTreeMap<NodeId, Timestamp>,
     tasks: BTreeMap<TaskId, TaskFacts>,
-    questions: BTreeMap<NeedsYouId, SessionId>,
+    /// The session that each question or item of a permission asks in, with the request of the permission.
+    items: BTreeMap<NeedsYouId, (SessionId, Option<EventId>)>,
 }
 
 /// A value as JSON, the key by which the reading compares references and sorts by text.
@@ -385,7 +455,7 @@ impl Standing {
             fingerprints: BTreeMap::new(),
             seen: BTreeMap::new(),
             tasks: BTreeMap::new(),
-            questions: BTreeMap::new(),
+            items: BTreeMap::new(),
         }
     }
 
@@ -470,16 +540,78 @@ impl Standing {
         };
         let facts = self.sessions.entry(session).or_default();
         if facts.end.is_none() {
+            facts.asked = None;
             facts.state = Some((state, event.at, idle_for));
+            if state != SessionState::Waiting {
+                facts.waits = Waits::default();
+            }
         }
     }
 
-    /// Whether a session waits now.
-    fn waits(&self, session: Option<SessionId>) -> bool {
-        session
-            .and_then(|session| self.sessions.get(&session))
-            .and_then(|facts| facts.state)
-            .is_some_and(|(state, _, _)| state == SessionState::Waiting)
+    /// Closes in a session what `closes` takes out of what it waits for. The session goes on where nothing is
+    /// left, and where it is `let_go` now or was while something was left, or else where this closed the
+    /// last of it and no request without a call is left beside it.
+    fn closed(
+        &mut self,
+        event: &Event,
+        session: Option<SessionId>,
+        let_go: Option<bool>,
+        closes: impl FnOnce(&mut Waits),
+    ) {
+        let Some(facts) = session.and_then(|session| self.sessions.get_mut(&session)) else {
+            return;
+        };
+        facts.asked = None;
+        let before = facts.waits.left();
+        closes(&mut facts.waits);
+        let left = facts.waits.left();
+        if let_go.unwrap_or(left < before && !facts.waits.unnamed) {
+            facts.waits.let_go = true;
+        }
+        let is_waiting = facts
+            .state
+            .is_some_and(|(state, _, _)| state == SessionState::Waiting);
+        if !is_waiting {
+            facts.waits = Waits::default();
+        } else if left == 0 && facts.waits.let_go {
+            facts.state = Some((SessionState::Running, event.at, None));
+            facts.waits = Waits::default();
+        }
+    }
+
+    /// Takes a request, a word of a rule or an item of the moment at which its session was asked last, and makes
+    /// the state after that moment anew.
+    fn asked(&mut self, session: SessionId, at: Timestamp, takes: impl FnOnce(&mut Moment)) {
+        let facts = self.sessions.entry(session).or_default();
+        let Some(moment) = facts.asked.as_mut().filter(|moment| moment.at == at) else {
+            return;
+        };
+        takes(moment);
+        facts.state = moment.before;
+        facts.waits = moment.waits.clone();
+        for (request, call, agent) in &moment.requests {
+            if moment.refuses(*agent) && !moment.raised.contains(request) {
+                continue;
+            }
+            facts.state = Some((SessionState::Waiting, at, None));
+            match call {
+                Some(call) => (facts.waits.requests).push((*request, call.clone(), *agent)),
+                None => facts.waits.unnamed = true,
+            }
+        }
+    }
+
+    /// The decision or the end of the call `call` in the session of an event.
+    fn call_over(&mut self, event: &Event, call: Option<&ExternalId>, let_go: Option<bool>) {
+        if let (Some(session), Some(call)) = (event.session, call) {
+            let facts = self.sessions.entry(session).or_default();
+            facts.calls_over.insert(call.clone());
+        }
+        self.closed(event, event.session, let_go, |waits| {
+            waits
+                .requests
+                .retain(|(_, asked, _)| call.is_some_and(|call| asked != call));
+        });
     }
 
     fn apply(&mut self, event: &Event, place: u32) -> Result<(), String> {
@@ -544,6 +676,11 @@ impl Standing {
             }
             Data::AgentFinished(data) => {
                 let agent = event.agent.ok_or_else(|| missing("agent"))?;
+                // The end of a worker names its session in its data alone.
+                let session = data.worker.as_ref().map(|worker| worker.session);
+                self.closed(event, session, None, |waits| {
+                    waits.requests.retain(|(_, _, asked)| *asked != Some(agent));
+                });
                 self.agent_ends.insert(
                     agent,
                     AgentEnd {
@@ -611,6 +748,8 @@ impl Standing {
                     cause: data.cause,
                 });
                 facts.state = Some((SessionState::Ended, at, None));
+                facts.asked = None;
+                facts.waits = Waits::default();
             }
             Data::SessionCompacted(data) => {
                 let session = event.session.ok_or_else(|| missing("session"))?;
@@ -619,6 +758,7 @@ impl Standing {
                 facts.compacted = Some((place, data.context_after));
                 if let Some((state, _, idle_for)) = facts.state {
                     facts.state = Some((state, at, idle_for));
+                    facts.asked = None;
                 }
             }
             Data::SessionResumed(data) => {
@@ -629,6 +769,8 @@ impl Standing {
                 let facts = self.sessions.entry(session).or_default();
                 facts.end = None;
                 facts.state = Some((SessionState::Idle, at, Some(IdleFor::Unknown)));
+                facts.asked = None;
+                facts.waits = Waits::default();
                 if let Some(placement) = &data.placement {
                     facts.placed.push((None, placement.clone()));
                 }
@@ -659,20 +801,66 @@ impl Standing {
                 };
                 self.moved(event, SessionState::Idle, Some(idle_for));
             }
-            Data::PermissionRequested(_) => self.moved(event, SessionState::Waiting, None),
-            Data::PermissionDecided(_) => {
-                if self.waits(event.session) {
-                    self.moved(event, SessionState::Running, None);
+            Data::PermissionRequested(data) => {
+                let Some(session) = event.session else {
+                    return Ok(());
+                };
+                let facts = self.sessions.entry(session).or_default();
+                let call = data.harness_id.clone();
+                let is_over = (call.as_ref()).is_some_and(|call| facts.calls_over.contains(call));
+                if facts.end.is_some() || is_over {
+                    return Ok(());
+                }
+                // The reading takes a request as it comes, an earlier one too.
+                facts.asked = facts.asked.take().filter(|moment| moment.at == at);
+                facts.asked_at(at);
+                self.asked(session, at, |moment| {
+                    moment.requests.push((event.id, call, event.agent));
+                });
+            }
+            Data::RuleDecided(data) => {
+                let speaks = data.done != Done::Unable || data.by == Some(By::Shim);
+                let of_a_request = data.point.as_str() == "permission.before_ask";
+                if let (Some(session), true) = (
+                    event.session,
+                    of_a_request && data.asked == Asked::Deny && speaks,
+                ) {
+                    // A refusal can stand before another request of its time.
+                    if data.done != Done::Unable {
+                        self.sessions.entry(session).or_default().asked_at(at);
+                    }
+                    self.asked(session, at, |moment| {
+                        moment.refusals.push((event.agent, data.clone()));
+                    });
                 }
             }
-            Data::NeedsYouRaised(item) => {
-                if let (NeedsYouKind::Question {}, Some(session)) = (&item.kind, event.session) {
-                    self.questions.insert(item.id, session);
+            Data::PermissionDecided(data) => {
+                self.call_over(event, data.harness_id.as_ref(), Some(true));
+            }
+            Data::NeedsYouRaised(item) => match (&item.kind, event.session) {
+                (NeedsYouKind::Question {}, Some(session)) => {
+                    self.items.insert(item.id, (session, None));
                     self.moved(event, SessionState::Waiting, None);
+                    let facts = self.sessions.entry(session).or_default();
+                    facts.waits.questions.insert(item.id);
                 }
-            }
-            Data::NeedsYouAnswered(data) => self.answered(event, data.item),
-            Data::NeedsYouExpired(data) => self.answered(event, data.item),
+                (NeedsYouKind::Permission { request }, Some(session)) => {
+                    self.items.insert(item.id, (session, Some(*request)));
+                    let asked = self
+                        .sessions
+                        .get(&session)
+                        .and_then(|facts| facts.asked.as_ref());
+                    if let Some(at) = asked.map(|moment| moment.at) {
+                        self.asked(session, at, |moment| {
+                            moment.raised.insert(*request);
+                        });
+                    }
+                }
+                _ => {}
+            },
+            Data::NeedsYouAnswered(data) => self.answered(event, data.item, true),
+            Data::NeedsYouExpired(data) => self.answered(event, data.item, true),
+            Data::NeedsYouWithdrawn(data) => self.answered(event, data.item, false),
             Data::PlacementDecided(decided) => {
                 let session = event.session.ok_or_else(|| missing("session"))?;
                 let agent = event.agent.ok_or_else(|| missing("agent"))?;
@@ -736,6 +924,9 @@ impl Standing {
             }
             Data::ToolFinished(data) => {
                 let session = event.session.ok_or_else(|| missing("session"))?;
+                if data.harness_id.is_some() {
+                    self.call_over(event, data.harness_id.as_ref(), None);
+                }
                 let open = |call: &&Call| call.session == session && call.end.is_none();
                 let by_id = data.harness_id.as_ref().and_then(|id| {
                     self.calls
@@ -826,15 +1017,20 @@ impl Standing {
         alone.then_some(session)
     }
 
-    /// An answer to a question, or its expiry, lets the session that waits for it go on.
-    fn answered(&mut self, event: &Event, item: NeedsYouId) {
-        let Some(&session) = self.questions.get(&item) else {
+    /// An answer to a question, or its expiry, lets the session that waits for it go on, and its withdrawal
+    /// closes it. The answer to a permission closes its request and says nothing of whether the session has it,
+    /// which the decision of the harness says.
+    fn answered(&mut self, event: &Event, item: NeedsYouId, answers: bool) {
+        let Some(&(session, request)) = self.items.get(&item) else {
             return;
         };
-        if self.waits(Some(session)) {
-            let facts = self.sessions.entry(session).or_default();
-            facts.state = Some((SessionState::Running, event.at, None));
-        }
+        let let_go = answers.then_some(request.is_none());
+        self.closed(event, Some(session), let_go, |waits| {
+            waits.questions.remove(&item);
+            waits
+                .requests
+                .retain(|(asked, _, _)| Some(*asked) != request);
+        });
     }
 
     /// What every view shows after the texts taken so far, at this time.
@@ -2499,6 +2695,92 @@ mod tests {
         );
         assert_eq!(late.nodes[0].state, NodeState::Offline);
         assert_eq!(late.nodes[1].state, NodeState::Offline);
+    }
+
+    /// Two calls of a session wait at once. The decision of one leaves it waiting, and it goes on from the
+    /// decision, the end or the answer of the other, or from a decision that names no call.
+    #[test]
+    fn a_session_waits_until_the_last_of_its_requests_closes() {
+        let log = seed_log();
+        let world = seed_world();
+        let asked = event_with(&log, r#""kind":"permission.requested""#);
+        let session = asked.session.expect("a session");
+        let tool = asked_tool(&asked);
+        let id = |call: &str| ExternalId::from_reported(call).expect("an id of a call");
+        let requested = |call: &str| hive_core::event::permission::Requested {
+            harness_id: Some(id(call)),
+            tool: tool.clone(),
+            class: None,
+        };
+        let decided = |call: Option<&str>| -> Data {
+            hive_core::event::permission::Decided {
+                harness_id: call.map(id),
+                tool: tool.clone(),
+                verdict: hive_core::event::permission::PermissionVerdict::Allow,
+            }
+            .into()
+        };
+        let request = EventId::derived(&hive_core::event::EventKey {
+            session,
+            kind: KindName::of::<hive_core::event::permission::Requested>(),
+            harness_id: id("two"),
+        });
+        let item =
+            hive_core::needs::NeedsYouId::new(minute(&log, 57), [0; hive_core::id::RANDOM_BYTES]);
+        let raised = hive_core::needs::RaisedItem::new(hive_core::needs::RaisedItemFields {
+            id: item,
+            kind: NeedsYouKind::Permission { request },
+            question: body('a'),
+            options: Vec::new(),
+            recommended: None,
+            deadline: None,
+        })
+        .expect("an item of the test");
+        let finished = tool::Finished {
+            harness_id: Some(id("two")),
+            tool: tool.clone(),
+            outcome: tool::ToolOutcome::Refused,
+        };
+        let (waiting, running) = (SessionState::Waiting, SessionState::Running);
+        let cases: [(&str, Data, SessionState); 5] = [
+            ("its decision", decided(Some("two")), running),
+            ("the end of its call", finished.into(), running),
+            ("a decision that names no call", decided(None), running),
+            (
+                "its item",
+                hive_core::event::needs::Expired { item }.into(),
+                running,
+            ),
+            ("another decision", decided(Some("three")), waiting),
+        ];
+        for (what, closes, state) in cases {
+            let mut texts = log.texts.clone();
+            let mut push = |at: i64, n: u8, turn: bool, data: Data| {
+                texts.push(like(&asked, minute(&log, at), n, turn, None, data));
+            };
+            push(55, 1, true, decided(None));
+            push(56, 2, true, requested("one").into());
+            push(57, 3, true, requested("two").into());
+            push(57, 4, false, raised.clone().into());
+            push(58, 5, true, decided(Some("one")));
+            let views = standing_of(&world, &texts).views(minute(&log, 60));
+            let view = session_view(&views, asked.session);
+            assert_eq!(
+                (view.state, view.since),
+                (waiting, minute(&log, 57)),
+                "{what}"
+            );
+            let in_turn = closes.name() != "needs_you.expired";
+            texts.push(like(&asked, minute(&log, 59), 6, in_turn, None, closes));
+            let views = standing_of(&world, &texts).views(minute(&log, 60));
+            let view = session_view(&views, asked.session);
+            let since = if state == running { 59 } else { 57 };
+            assert_eq!(
+                (view.state, view.since),
+                (state, minute(&log, since)),
+                "{what}"
+            );
+        }
     }
 
     /// The tool of a permission's request.
