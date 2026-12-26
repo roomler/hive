@@ -42,10 +42,17 @@
 //! and the agent of its launch, as what its stream says does. Once the log holds the starts of the
 //! session and of its agent the log answers that (`hub.rs`).
 //!
+//! # The answers to their permissions
+//!
+//! The hub hands the part each answer that goes into a session of it (`inbox/send.rs`), and the part gives a
+//! yes only to a call that has the input which the person was shown. An answer or a prompt may wait in the part
+//! for a session whose keeper does not answer, so the part asks the hub again before each try ([`Still`]). A part that is off takes none: the daemon
+//! says so of each answer in its log, and the next start gives those whose request waits still.
+//!
 //! # What stays off
 //!
 //! The door refuses the four commands of a session while the setting steer of the installation is off, as it is
-//! until the person turns it on. The part holds nothing then, and its start reads one folder of the home that is
+//! until the person turns it on (`steered.rs`). The part holds nothing then, and its start reads one folder of the home that is
 //! not there. With the setting on, the part is told what the definition files say and gives the commands the seams
 //! of a first launch (`launching/first.rs`).
 //!
@@ -67,21 +74,23 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use hive_adapter::{Cx, HarnessVersion, Observed, Tree};
 use hive_claude::adapter::{HARNESS, declaration, harness};
-use hive_claude::launch::control::Observing;
+use hive_claude::launch::control::{Judged, Observing};
 use hive_claude::launch::is_uuid;
 use hive_claude::launch::spawn::Held as Reached;
 use hive_claude::steer::capabilities;
 use hive_claude::versions::TESTED;
-use hive_core::event::{Data, ReadEvent};
+use hive_core::event::{Data, EventId, ReadEvent};
 use hive_core::id::{ExternalId, SessionId};
 use hive_core::name::HarnessName;
 use hive_store::contract::{Entry, Reader, Scope};
 
 use super::defined::OfFiles;
+use super::inbox::send::{HeldSessions, Says, ToSession, Told};
 use super::launched;
 use super::launched::keeper::REACH;
 use super::launched::part::{
-    Given, Intake, KEPT, Keeper, Launched, SESSIONS, Versions, folders_in, paused, unlisted,
+    Answers, Given, Intake, KEPT, Keeper, Launched, Lets, NotHeld, SESSIONS, Versions, folders_in,
+    paused, unlisted,
 };
 use super::live::Watch;
 use super::parts::{Known, Log, Part, Stands, With};
@@ -144,6 +153,36 @@ thread_local! {
     /// How the last line was read that this thread read ([`Context::read`]), until the store holds what it
     /// said: the thread that reads a line gives it to the sink next ([`Kept::take`]).
     static READ: RefCell<Option<LineRead>> = const { RefCell::new(None) };
+}
+
+/// The way of an answer into a session that the part holds.
+struct IntoTheSession(Answers);
+
+impl HeldSessions for IntoTheSession {
+    fn give(&self, answer: ToSession, told: Told) -> Result<(), NotHeld> {
+        let judged = match answer.says {
+            Says::Allow { shown } => match answer.words {
+                Some(text) => Judged::Words { shown, text },
+                None => Judged::Yes { shown },
+            },
+            Says::Deny => Judged::No,
+        };
+        (self.0).answer(answer.record, answer.session, answer.call, judged, told)
+    }
+}
+
+/// What the daemon lets the part give to a session still, through the writer of the store. Once that is
+/// gone nothing goes in.
+struct Still(Weak<dyn Write>);
+
+impl Lets for Still {
+    fn answer(&self, record: EventId) -> Option<bool> {
+        self.0.upgrade()?.gives_still(record)
+    }
+
+    fn command(&self) -> bool {
+        self.0.upgrade().is_some_and(|writer| writer.steers())
+    }
 }
 
 /// The daemon's context of an observation, through the writer of the store.
@@ -415,6 +454,7 @@ impl Part for Launching {
         if self.stands.as_ref().is_some_and(|stands| !stands()) {
             let another = io::Error::other("the home of this daemon is another's now");
             (with.writer).steered_by(Box::new(off::Off::of(&another, false)));
+            (with.writer).answers_into(Arc::new(off::HoldsNone));
             return Ok(());
         }
         self.held = Arc::default();
@@ -494,6 +534,7 @@ impl Launching {
                 with.diagnostics.say(format!("hive daemon: {off}"));
                 let word = off.say(with.home);
                 with.writer.steered_by(Box::new(off));
+                with.writer.answers_into(Arc::new(off::HoldsNone));
                 (word, again)
             }
         };
@@ -589,6 +630,8 @@ impl Launching {
                 .map(|(files, guard)| first::seams(files, guard))
                 .unwrap_or_default(),
         });
+        // Named before the start, which sends the prompts that an earlier daemon kept.
+        launched.asks(Arc::new(Still(Arc::downgrade(with.writer))));
         // Read before the part lets go of those that ended, and before the log, so that the reason that is
         // said is the folder where both fail.
         let known = OfThisHome::listed_in(with.home)?;
@@ -601,7 +644,7 @@ impl Launching {
         launched.start(with)?;
         known.not_taken_over(with.home, &launched.versions());
         known.held = Some(launched.versions());
-        let commands = launched.commands();
+        let (commands, answers) = (launched.commands(), launched.answers());
         let held = Held {
             launched,
             _writer: Arc::clone(with.writer),
@@ -622,6 +665,7 @@ impl Launching {
         }
         with.writer.launched_by(Arc::new(known));
         with.writer.steered_by(Box::new(commands));
+        (with.writer).answers_into(Arc::new(IntoTheSession(answers)));
         Ok(true)
     }
 }
@@ -639,7 +683,7 @@ mod tests {
     use hive_claude::launch::spawn::{Lines, Plan, Spawn};
     use hive_claude::launch::stream;
     use hive_core::clock::{Clock, Draw, SimulatedClock};
-    use hive_core::event::Source;
+    use hive_core::event::{Event, Source};
     use hive_core::id::{AgentId, RANDOM_BYTES, RunId};
     use hive_core::placement::AccountRef;
     use hive_core::time::Timestamp;
@@ -650,6 +694,7 @@ mod tests {
     use super::super::diagnostics::Diagnostics;
     use super::super::hub::testing::{Hubbed, hub_with};
     use super::super::hub::{self, Hub, NotWritten};
+    use super::super::launched::part::{PENDING, Pending};
     use super::super::live::Growth;
     use super::super::parts::Serve;
     use super::super::ruled::known;
@@ -828,6 +873,24 @@ mod tests {
             launches.unwrap_or_else(PoisonError::into_inner).take()
         }
 
+        /// How many things the hub was given by now that take the answers to permissions, and whether the last
+        /// one holds the session of the tests.
+        fn takes_answers(&self) -> (usize, bool) {
+            let answers = self.told.answers.lock();
+            let answers = answers.unwrap_or_else(PoisonError::into_inner);
+            let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+            let answer = ToSession {
+                record: EventId::new(at, [8; RANDOM_BYTES]),
+                session: SessionId::new(at, [9; RANDOM_BYTES]),
+                call: ExternalId::from_reported("toolu_01").expect("an id"),
+                says: Says::Deny,
+                words: None,
+            };
+            let last = answers.last();
+            let held = last.is_some_and(|last| last.give(answer, Box::new(|_| ())).is_ok());
+            (answers.len(), held)
+        }
+
         /// What the home says of a part that is off.
         fn off(&self) -> Option<off::Said> {
             off::said(self.home.folder())
@@ -867,8 +930,9 @@ mod tests {
     }
 
     /// A folder that lists again ends that without a restart: the part starts, the hub is told of the sessions
-    /// that Hive launched, and the word in the home is gone. A part that stopped meanwhile starts no more, and
-    /// neither does one whose home is another's by then.
+    /// that Hive launched, and the word in the home is gone. The answers to permissions go to it from then on,
+    /// and until then to one that holds no session, so that each is said to wait. A part that stopped meanwhile
+    /// starts no more, and neither does one whose home is another's by then.
     #[test]
     fn a_folder_of_sessions_that_lists_again_starts_the_part() {
         #[derive(Clone, Copy, PartialEq, Debug)]
@@ -886,6 +950,7 @@ mod tests {
             let file = a_file_in_its_place(&home);
             let mut tried = Tried::over(&home, told(true), WAIT);
             assert!(tried.launches().is_none(), "the part runs over no list");
+            assert_eq!(tried.takes_answers(), (1, false), "the part is off");
             std::fs::remove_file(&file).expect("the file goes");
             kept(&home, "one", "2.1.4");
             match meanwhile {
@@ -899,6 +964,8 @@ mod tests {
             );
             let starts = meanwhile == Meanwhile::Nothing;
             assert_eq!(tried.off().is_none(), starts, "{meanwhile:?}");
+            let given = tried.takes_answers().0;
+            assert_eq!(given > 1, starts, "{meanwhile:?}");
             let version = tried.launches().map(|launches| {
                 assert_eq!(
                     launches.version(HARNESS, "another"),
@@ -1110,10 +1177,19 @@ mod tests {
 
     /// Writes into `store` that Hive launched the session of the tests, and gives where it stands.
     fn launch_in(store: &mut MemoryStore) -> (RunId, AgentId, SessionId) {
-        use hive_core::event::session::Launched as LaunchedKind;
-        use hive_core::event::{Event, EventFields, EventId, Source};
-        use hive_core::id::NodeId;
         use hive_store::contract::Writer as _;
+
+        let (launch, stands) = a_launch();
+        let launch = serde_json::to_string(&launch).expect("JSON");
+        store.append(vec![launch]).expect("the store takes it");
+        stands
+    }
+
+    /// The event by which Hive launched the session of the tests, and where the session stands.
+    fn a_launch() -> (Event, (RunId, AgentId, SessionId)) {
+        use hive_core::event::EventFields;
+        use hive_core::event::session::Launched as LaunchedKind;
+        use hive_core::id::NodeId;
 
         let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
         let id = ExternalId::from_reported(SESSION).expect("an id");
@@ -1138,9 +1214,7 @@ mod tests {
                 continues: None,
             }),
         });
-        let launch = serde_json::to_string(&launch.expect("a launch")).expect("JSON");
-        store.append(vec![launch]).expect("the store takes it");
-        (run, agent, session)
+        (launch.expect("a launch"), (run, agent, session))
     }
 
     /// A session that the start knew and that the part does not hold is still one that this home launched while
@@ -1203,6 +1277,8 @@ mod tests {
         at_reader: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Whether the hub was told who answers the commands.
         steered: AtomicBool,
+        /// What takes the answers to permissions, each that the hub was given.
+        answers: Mutex<Vec<Arc<dyn HeldSessions>>>,
     }
 
     /// A sink of the daemon's log that hands each piece to the test.
@@ -1234,6 +1310,11 @@ mod tests {
 
         fn steered_by(&self, _: Box<dyn Serve>) {
             self.steered.store(true, Ordering::SeqCst);
+        }
+
+        fn answers_into(&self, sessions: Arc<dyn HeldSessions>) {
+            let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+            answers.push(sessions);
         }
 
         fn ask_shadow(&self) {}
@@ -1286,6 +1367,7 @@ mod tests {
             reads: AtomicBool::new(reads),
             at_reader: Mutex::default(),
             steered: AtomicBool::default(),
+            answers: Mutex::default(),
         }
     }
 
@@ -1323,6 +1405,65 @@ mod tests {
         let said = std::iter::from_fn(|| said.recv_timeout(WAIT).ok()).collect();
         let mut launches = told.launches.lock().unwrap_or_else(PoisonError::into_inner);
         (launches.take(), said)
+    }
+
+    /// A prompt that an earlier daemon kept is sent at the start only where steer is on in this one. Its session
+    /// runs no more, so that it reaches nobody either way, and the log says which of the two it was.
+    #[test]
+    fn a_kept_prompt_is_tried_after_a_restart_only_where_steer_is_on() {
+        for is_on in [true, false] {
+            let home = Home::new("launching-lets").expect("a folder");
+            let (tested, _) = TESTED[0];
+            let folder = kept(&home, SESSION, tested).join(PENDING);
+            let Hubbed { mut hub, .. } = hub_with(7, |mut parts, token| {
+                parts.door.steer = is_on;
+                let given = hub::Given {
+                    token: Some(token),
+                    ..hub::Given::default()
+                };
+                Hub::with(parts, given)
+            });
+            let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+            // An event stands for the record of the prompt, which the log has to hold.
+            let (launch, _) = a_launch();
+            let record = launch.id;
+            let launch = serde_json::to_string(&launch).expect("JSON");
+            hub.grow(vec![launch]).expect("the log grows");
+            let prompt = Pending::Prompt {
+                event: record,
+                text: "Go on.".to_owned(),
+                prompt: ExternalId::from_reported("p-1").expect("an id"),
+                person: true,
+            };
+            std::fs::create_dir_all(&folder).expect("the folder of what is left to do");
+            let prompt = serde_json::to_vec(&prompt).expect("JSON");
+            std::fs::write(folder.join("1-prompt.json"), prompt).expect("the prompt is kept");
+
+            let (diagnostics, queue) = Diagnostics::new();
+            let (says, said) = mpsc::channel();
+            queue.write_to(Said(says)).expect("the log is written");
+            let hub = Arc::new(Mutex::new(hub));
+            let writer: Arc<dyn Write> = Arc::new(Through(Arc::clone(&hub)));
+            let clock: Arc<dyn Clock> = Arc::new(SimulatedClock::new(at));
+            let mut part = Launching::default();
+            part.start(&With {
+                home: home.folder(),
+                diagnostics: &diagnostics,
+                writer: &writer,
+                clock: &clock,
+                port: 0,
+                log: &*hub,
+                grace: WAIT,
+            })
+            .expect("the part starts");
+            let mut log = String::new();
+            while !log.contains("the prompt") {
+                log += &said.recv_timeout(WAIT).expect("the prompt is said");
+            }
+            part.stop();
+            let held_back = log.contains("the daemon lets no prompt into a session now");
+            assert_eq!(held_back, !is_on, "{log}");
+        }
     }
 
     /// The most that a test waits for the daemon's log to end, which a test that passes never reaches.

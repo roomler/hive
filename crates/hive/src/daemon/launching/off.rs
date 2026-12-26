@@ -25,6 +25,8 @@ use hive_api::server::{Asking, problem};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::home::{create_own, read_own};
+use crate::daemon::inbox::send::{HeldSessions, ToSession, Told};
+use crate::daemon::launched::part::NotHeld;
 use crate::daemon::parts::Serve;
 use crate::daemon::served::{Reply, Serving};
 use crate::daemon::sources::{Process, Seen, process, seen};
@@ -129,6 +131,16 @@ impl Off {
         removed(&beside)?;
         create_own(&beside)?.write_all(&serde_json::to_vec(&word).map_err(io::Error::other)?)?;
         fs::rename(&beside, home.join(OFF_FILE))
+    }
+}
+
+/// What takes the answers to permissions where the part is off: nothing, so the daemon says of each that its
+/// session is not held, and gives it once a part that runs takes its place.
+pub(super) struct HoldsNone;
+
+impl HeldSessions for HoldsNone {
+    fn give(&self, _: ToSession, _: Told) -> Result<(), NotHeld> {
+        Err(NotHeld)
     }
 }
 

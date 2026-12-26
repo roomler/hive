@@ -185,8 +185,8 @@ impl Processes for OnASocket {
     }
 }
 
-/// A hub with the setting on where a session asked for a permission, for the tests of the socket:
-/// its hooks name the process `process` where given, which the system says is gone where `gone`.
+/// A hub with the setting on where a session that Hive launched asked for a permission, for the tests of
+/// the socket: its hooks name the process `process` where given, which the system says is gone where `gone`.
 /// With it the item. Where the session `ended`, the hub took its end as well.
 pub(crate) fn asked_on_a_socket(
     process: Option<&str>,
@@ -207,6 +207,9 @@ fn asked_among(
     asks_by(&mut hubbed, process);
     let raised = of_kind(&hubbed, "needs_you.raised");
     let item = serde_json::from_value(raised[0]["data"]["id"].clone()).expect("the id of an item");
+    let at = Timestamp::from_unix_millis(i64::try_from(T0).expect("a time")).expect("a time");
+    let launch = launch_of(&raised[0], at);
+    hubbed.hub.grow(vec![launch]).expect("the log grows");
     if ended {
         post_by(
             &mut hubbed,
@@ -1835,16 +1838,64 @@ fn a_launch_names_every_session_in_its_way_and_a_harness_named_since_the_questio
     for (session, stands) in started.iter().zip([true, false, true, true]) {
         assert_eq!(words.contains(session), stands, "{session}: {words}");
     }
-    assert!(!hubbed.hub.named_since(&against));
+    assert!(!hubbed.hub.named_since(&asked, &against));
     post(&mut hubbed, 5, "s5", None);
-    assert!(!hubbed.hub.named_since(&against), "a hook that names none");
+    assert!(
+        !hubbed.hub.named_since(&asked, &against),
+        "a hook that names none"
+    );
     post(&mut hubbed, 6, "s2", Some("42"));
     assert!(
-        !hubbed.hub.named_since(&against),
+        !hubbed.hub.named_since(&asked, &against),
         "a harness that was asked about"
     );
     post(&mut hubbed, 7, "s1", Some("41"));
-    assert!(hubbed.hub.named_since(&against));
+    assert!(hubbed.hub.named_since(&asked, &against));
+}
+
+/// A session that Hive launches may begin after the system was asked whose a launch is. The record of its keeper
+/// is read again before the launch is judged, so the system is asked once more, with the process of that session,
+/// and the launch of the person is not refused for a session whose process is known.
+#[test]
+fn a_session_that_begins_after_the_question_holds_up_no_launch() {
+    use crate::daemon::watch::{record_of, write_record};
+    use hive_api::contract::door::Asked;
+
+    let (mut hubbed, _) = hubbed(true, None);
+    let harness = Arc::new(Harness(AtomicBool::new(false)));
+    hubbed.hub.watch_with(harness as Arc<dyn Processes>);
+    let home = Home::new("between").expect("a home of the test");
+    hubbed.hub.home = Some(home.folder().to_path_buf());
+    let host = format!("127.0.0.1:{PORT}");
+    let token = hubbed.token.clone();
+    let headers = [("Host", host.as_str()), ("Authorization", token.as_str())];
+    let asked = Asked {
+        method: "POST",
+        path: "/v1/sessions",
+        headers: &headers,
+    };
+    let against = hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
+    assert!(against.is_empty(), "the premise");
+    post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
+    assert!(
+        !hubbed.hub.named_since(&asked, &against),
+        "nothing names its process yet"
+    );
+    let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession);
+    assert!(refused.is_some(), "a session that is not known");
+    let session = of_kind(&hubbed, "session.started")[0]["session"].clone();
+    let session = serde_json::from_value(session).expect("the session");
+    write_record(home.folder(), session, &record_of(41, Some(1)));
+    assert!(hubbed.hub.named_since(&asked, &against));
+    let again = hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
+    assert!(!hubbed.hub.named_since(&asked, &again));
+    for (whose, goes) in [
+        (Whose::NoSession, true),
+        (Whose::Session(session, 41), false),
+    ] {
+        let refused = hubbed.hub.not_the_persons(&asked, whose);
+        assert_eq!(refused.is_none(), goes, "{whose:?}");
+    }
 }
 
 /// What the refusal of a launch says to do lets the launch through, in each case in which a session stands in its
@@ -3709,6 +3760,7 @@ fn spool(hubbed: &mut Hubbed, ms: u64, seed: u8, point: &str, more: &str, note: 
 
 mod confirmed;
 mod folders;
+mod sent;
 mod served;
 mod streamed;
 mod turned;

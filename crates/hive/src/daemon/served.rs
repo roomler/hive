@@ -111,7 +111,9 @@
 //! and the keeper of the session is told that a line was taken only once the store holds it. The
 //! part gives the hub the `Serve` that answers the commands of the sessions ([`Write::steered_by`]),
 //! as the server of phase 1 answers the other routes of their resource, and what it knows of its
-//! launches ([`Write::launched_by`]), by which the hub asks the rules for a hook of a session.
+//! launches ([`Write::launched_by`]), by which the hub asks the rules for a hook of a session. And it
+//! gives the hub the way by which the answer to a permission goes into its session
+//! ([`Write::answers_into`], `inbox/send.rs`).
 //!
 //! # The pace
 //!
@@ -153,6 +155,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
 use super::hub::{Hub, NotWritten, with_the_log_followed, with_the_turn};
+use super::inbox::send::HeldSessions;
 use super::inbox::sender::Sender;
 use super::inbox::serve::Shown;
 use super::live::OwnReader;
@@ -665,6 +668,26 @@ pub trait Write: Send + Sync {
         let _ = launches;
     }
 
+    /// Gives the hub what takes the answers to the permissions that the launched sessions ask for
+    /// (`inbox/send.rs`), in place of what it was given before. A writer that serves no hub drops it.
+    fn answers_into(&self, sessions: Arc<dyn HeldSessions>) {
+        let _ = sessions;
+    }
+
+    /// Whether the answer that the event `record` records may go into its session still
+    /// ([`Hub::gives_still`]). It waits for the writer. `None` where nothing tells, as of a writer that
+    /// serves no hub.
+    fn gives_still(&self, record: EventId) -> Option<bool> {
+        let _ = record;
+        None
+    }
+
+    /// Whether steer is on in this daemon, and the person did not turn it off. A writer that serves no hub
+    /// steers nothing.
+    fn steers(&self) -> bool {
+        false
+    }
+
     /// A reader of the log of its own, for a part that reads it later than at its start
     /// ([`parts::Log`](super::parts::Log) is lent for the start alone).
     ///
@@ -952,6 +975,25 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .launched_by(launches);
+    }
+
+    fn answers_into(&self, sessions: Arc<dyn HeldSessions>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .answers_into(sessions);
+    }
+
+    fn gives_still(&self, record: EventId) -> Option<bool> {
+        let (waiting, says) =
+            with_the_turn(&self.0, |_| false, |hub| hub.gives_still(record)).ok()?;
+        let is_kept = waiting.kept_now().is_kept();
+        let says = says.lock().unwrap_or_else(PoisonError::into_inner);
+        says.filter(|_| is_kept)
+    }
+
+    fn steers(&self) -> bool {
+        with_the_turn(&self.0, |_| false, |hub| hub.steer_is_on())
     }
 
     fn reader(&self) -> std::io::Result<Box<dyn Reader>> {
