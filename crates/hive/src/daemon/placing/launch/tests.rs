@@ -741,6 +741,32 @@ fn a_launch_runs_in_the_one_folder_of_its_project_or_in_the_one_that_is_named() 
         words(both(), None).contains("more than one folder"),
         "{RULES}"
     );
+    // Another spelling of a folder has another id. It is the folder to which that spelling leads, where it is a
+    // declared one, and is refused as an unknown id is where it leads elsewhere.
+    let id = WorkspaceId::derived(node(), "/link");
+    for (leads, runs_in) in [
+        (None, None),
+        (Some("/work/other"), Some(&other)),
+        (Some("/work/shop"), Some(&shop)),
+        (Some("/srv/away"), None),
+    ] {
+        let named = among(id, &both(), |asked| {
+            assert_eq!(asked, id, "{RULES}");
+            leads.map(str::to_owned)
+        });
+        let given = folder(both(), Some(named));
+        match runs_in {
+            Some(one) => assert_eq!(given.as_ref(), Ok(one), "{leads:?}: {RULES}"),
+            None => assert!(
+                given.is_err_and(|no| no.words.contains("no project file declares the folder")),
+                "{leads:?}: {RULES}"
+            ),
+        }
+    }
+    let as_it_is = among(other.workspace, &both(), |_| {
+        panic!("no spelling is asked for")
+    });
+    assert_eq!(as_it_is, other.workspace, "{RULES}");
     let named = words(vec![shop], Some(other.workspace));
     let says = named.contains("no project file declares the folder");
     assert!(says && !named.contains("/work"), "{named}: {RULES}");

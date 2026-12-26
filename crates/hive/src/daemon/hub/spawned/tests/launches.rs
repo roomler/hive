@@ -17,12 +17,15 @@ use hive_core::spine::{EndCause, Hosting, Shape, Trigger};
 use hive_registry::kinds::project::ProjectPath;
 use hive_router::rules::stood::Stood;
 use hive_store::contract::StoreError;
+use hive_store::ingest::places::{Disk as OnDisk, Resolve as _};
 
 use super::*;
 use crate::daemon::once::{self, Acted, Once};
 use crate::daemon::parts::Serve;
 use crate::daemon::placing::laid::{LAUNCHES, Said};
-use crate::daemon::placing::world::{account_id, agent_id, at, run_id, session_id};
+use crate::daemon::placing::world::{
+    account_id, agent_id, at, declares, link_to_folder, run_id, session_id, unlink,
+};
 use crate::daemon::served::{Command, Decided as Done, Deciding, Reply, Sent, Serving};
 use crate::enforce::launch::Left;
 
@@ -577,6 +580,106 @@ fn elsewhere(hive: &mut Hive, folders: Vec<&'static str>, moved: bool) {
     placing.grounds = Arc::new(Elsewhere { of, folders, moved });
 }
 
+/// A folder is named by the id of any of its spellings that the daemon has: that of the project file, and that of a
+/// session which was there, both through a link here. A harness may write the folder in another way with no link as
+/// well: with a separator at the end, and on Windows with `/` or a small letter of the drive. What counts is where each
+/// leads now. A launch runs in the folder that the file declares, as the disk has it, and one that names a folder to
+/// which nothing of the project leads is refused, as one that names a folder which nobody spelled is. So is one that
+/// names the folder of a session whose place a link has taken since.
+#[test]
+fn a_launch_takes_the_folder_to_which_the_spelling_that_it_names_leads_now() {
+    let mut hive = Hive::over(Homely::new("launch-linked"), Some(Level::Enforce));
+    let home = hive.played.home.home.folder().to_owned();
+    let [work, other, away, taken] = ["work", "other", "away", "taken"].map(|name| {
+        let name = format!("linked-{name}");
+        let folder = home.join(name);
+        std::fs::create_dir_all(&folder).expect("a folder of the test");
+        folder
+    });
+    let [of_the_file, of_a_session, beside] =
+        ["linked-1", "linked-2", "linked-3"].map(|name| home.join(name));
+    link_to_folder(&work, &of_the_file);
+    link_to_folder(&work, &of_a_session);
+    link_to_folder(&away, &beside);
+    let declared = format!(
+        "[[workspace]]\npath = '{}'\n[[workspace]]\npath = '{}'\n",
+        of_the_file.display(),
+        other.display()
+    );
+    let file = "projects/shop/web/project.toml";
+    hive.played.home.writes(file, &declares(2, &declared));
+    hive.starts_over_files();
+    let here = hive.played.hubbed.hub.installation.node;
+    let text = |folder: &Path| Folder::new(folder.display().to_string()).expect("a folder");
+    let as_the_system = |folder: &Path| {
+        let folder = OnDisk.resolve(&text(folder)).resolved.expect("it stands");
+        std::path::PathBuf::from(folder.as_str())
+    };
+    let resolved = |folder: &Path| text(&as_the_system(folder)).workspace(here);
+    let (taken, target) = (as_the_system(&taken), work.clone());
+    let written = as_the_system(&work).display().to_string();
+    let (work, other) = (resolved(&work), resolved(&other));
+    let workspace = |start: &Event| match &start.data {
+        Data::SessionStarted(started) => started.workspace,
+        data => panic!("the start of a session: {data:?}"),
+    };
+    let through = workspace(&hive.meets("s5", &of_a_session));
+    let outside = workspace(&hive.meets("s6", &beside));
+    let stood = workspace(&hive.meets("s7", &taken));
+    assert_eq!(stood, resolved(&taken), "the premise: {RULES}");
+    let as_the_file = text(&of_the_file).workspace(here);
+    let mut spelled = vec![through, as_the_file];
+    let mut others = vec![("s8", format!("{written}/"))];
+    if cfg!(windows) {
+        let small = written[..1].to_lowercase() + &written[1..];
+        others.extend([("s9", written.replace('\\', "/")), ("s10", small)]);
+    }
+    for (name, folder) in others {
+        spelled.push(workspace(&hive.meets(name, Path::new(&folder))));
+    }
+    assert!(!spelled.contains(&work), "the premise: {RULES}");
+
+    let runs_in = |hive: &mut Hive, named, folder: Option<_>| {
+        hive.names = json!({ "workspace": named });
+        let before = placed_in(hive).len();
+        let (status, text) = hive.launches(None);
+        let placed = placed_in(hive).split_off(before);
+        if let Some(folder) = folder {
+            assert_eq!((status, placed), (202, vec![folder]), "{RULES}: {text}");
+        } else {
+            let says = text.contains("no project file declares the folder of this launch");
+            assert!(status == 422 && says, "{RULES}: {status} {text}");
+            assert!(placed.is_empty(), "{RULES}");
+        }
+    };
+    runs_in(&mut hive, work, Some(work));
+    for named in spelled {
+        runs_in(&mut hive, named, Some(work));
+    }
+    runs_in(&mut hive, other, Some(other));
+    let unknown = hive_core::id::WorkspaceId::derived(here, "elsewhere");
+    runs_in(&mut hive, outside, None);
+    runs_in(&mut hive, unknown, None);
+    // The link of the session leads to a folder now that no file declares.
+    unlink(&of_a_session);
+    link_to_folder(&away, &of_a_session);
+    runs_in(&mut hive, through, None);
+    // A link to the folder of the project stands where another session was.
+    std::fs::remove_dir(&taken).expect("the folder goes");
+    link_to_folder(&target, &taken);
+    runs_in(&mut hive, stood, None);
+}
+
+/// The folders in which the launches of the log were placed.
+fn placed_in(hive: &Hive) -> Vec<hive_core::id::WorkspaceId> {
+    let events = hive.played.events();
+    let placed = events.iter().filter_map(|event| match &event.data {
+        Data::PlacementDecided(decided) => Some(decided.placement.workspace),
+        _ => None,
+    });
+    placed.collect()
+}
+
 /// A refusal is the answer to a command, so its words name none of the folders to choose from.
 #[test]
 fn a_launch_with_more_than_one_folder_to_run_in_is_refused_and_names_none_of_them() {
@@ -677,6 +780,27 @@ impl Hive {
         let desk = Arc::clone(&self.played.desk);
         let hub = &mut self.played.hubbed.hub;
         hub.place_workers(desk, Arc::new(checkouts));
+    }
+
+    /// The daemon starts over the files of the home, and asks the disk for the folders that they name.
+    fn starts_over_files(&mut self) {
+        let facts = &self.played.hubbed.hub.installation;
+        let ids = hive_store::ingest::Home {
+            node: facts.node,
+            person: facts.person,
+            unfiled: project_id(9),
+        };
+        let watching = crate::daemon::defined::Watching::load(
+            self.played.home.home.folder(),
+            ids,
+            Arc::clone(&self.played.clock) as _,
+            Arc::new(Disk),
+            Arc::new(OnDisk),
+            None,
+        );
+        let desk = Arc::clone(&self.played.desk);
+        let hub = &mut self.played.hubbed.hub;
+        hub.place_workers(desk, watching.grounds(None));
     }
 
     /// The person starts the session `name` in `folder`, and it runs a command there: the event of its start.

@@ -3714,11 +3714,20 @@ where
                 learning: placing.learning(self.through(), one_of(&projections), here),
             }
         });
+        // The record of the folder is read with no lock held.
+        let named = launch.workspace.map(|workspace| {
+            let place = one_of::<Tree>(&self.projections()).place(workspace);
+            let is_here = place.is_some_and(|place| place.node == here);
+            laid::Named {
+                workspace,
+                log: is_here.then(|| self.reader_apart()),
+            }
+        });
         let reading = laid::Reading::of_launch(
             (Arc::clone(&placing.grounds), self.through()),
             others,
             (launch.project, here),
-            launch.workspace,
+            named,
         );
         Some(laid::Ahead {
             reading: reading.counted(&placing.under_way),
