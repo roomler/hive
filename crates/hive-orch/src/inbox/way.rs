@@ -7,6 +7,11 @@
 //! started by hand, which no steer reaches: the person attaches to its terminal. A standing rule
 //! answers no item of that last way ([`super::rules::Guard::NoWay`]), as nothing would carry its
 //! answer.
+//!
+//! A permission of a session that Hive launched is answered by the id of the call that waits. A request that
+//! names none is given no answer, and none is guessed for it, so nothing carries one there either ([`carries`]).
+
+use hive_core::needs::NeedsYouKind;
 
 use super::item::Entry;
 use super::record::Inbox;
@@ -23,13 +28,6 @@ pub enum Way {
     Attach,
 }
 
-impl Way {
-    /// Whether a way other than attaching reaches whoever asked.
-    pub fn reaches(self) -> bool {
-        !matches!(self, Self::Attach)
-    }
-}
-
 /// How an answer to the item goes back: to Hive where no agent asked it, into its session where
 /// Hive launched that session, and otherwise by attaching. An item of an agent with no session
 /// known is attached to, as no steer reaches it.
@@ -41,4 +39,23 @@ pub fn way(inbox: &Inbox, entry: &Entry) -> Way {
         Some(session) if inbox.launched(session) => Way::Session,
         _ => Way::Attach,
     }
+}
+
+/// Whether an answer to the item reaches whoever asked, as the module says: a way other than attaching leads
+/// there, and a request that a launched session waits on names its call.
+pub fn carries(inbox: &Inbox, entry: &Entry) -> bool {
+    match way(inbox, entry) {
+        Way::Attach => false,
+        Way::Hive => true,
+        Way::Session => names_its_call(inbox, entry),
+    }
+}
+
+/// Whether the request of a permission names the call that waits. An item of another kind asks of no call, and
+/// of a request that the inbox does not hold nothing is known.
+fn names_its_call(inbox: &Inbox, entry: &Entry) -> bool {
+    let NeedsYouKind::Permission { request } = &entry.raised.kind else {
+        return true;
+    };
+    (inbox.request(*request)).is_none_or(|asked| asked.harness_id.is_some())
 }

@@ -20,7 +20,9 @@
 //!    carries an answer there. One that was recorded would close the item while the call waits on, and
 //!    the log would hold a yes of the person that let nothing run. A deferral of it is taken. An item
 //!    of another kind is not refused for this: what asked it may be a tool of Hive's own, which waits
-//!    for the answer in any session.
+//!    for the answer in any session. An answer to a permission of a launched session whose request names no
+//!    call is refused as well ([`super::way::carries`]): it goes to a call by its id, so this one would reach
+//!    nobody, and the item would go from the list while the session waits.
 //! 4. An answer whose `seen` is not the event of the answer in force conflicts: someone answered
 //!    since the client read the item, a rule among them. A deferral names nothing that it saw.
 //! 5. An answer that names no option and no words, or an option that the item does not offer, is
@@ -39,7 +41,7 @@ use super::due::{Due, falls};
 use super::item::{Entry, State};
 use super::record::Inbox;
 use super::source::is_question;
-use super::way::{Way, way};
+use super::way::{Way, carries, way};
 
 /// What an answer of the person asks, as the body of `inbox.answer` gives it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -65,6 +67,9 @@ pub enum Refusal {
     /// Nothing carries an answer to a permission into the session that asked it, which Hive did not
     /// launch: `422 command_refused`.
     NoWay,
+    /// The request of a permission names no call, so nothing carries an answer to the one that waits:
+    /// `422 command_refused`.
+    NoCall,
     /// The answer in force is not the one that the client read, and this is the one in force, or
     /// `None` where there is none: `409 command_conflict`.
     Conflict(Option<EventId>),
@@ -98,6 +103,9 @@ impl core::fmt::Display for Refusal {
             }
             Self::NoWay => f.write_str(
                 "Hive did not launch the session that asked, so its own terminal alone takes the answer. Answer it there: the item then goes by itself.",
+            ),
+            Self::NoCall => f.write_str(
+                "The session that asked did not name the call that waits, so no answer can be given to it. Interrupt the session: its request ends then, and the item goes by itself.",
             ),
             Self::Conflict(None) => f.write_str(
                 "The answer names one that was read, and none is in force: read the item again.",
@@ -167,6 +175,9 @@ pub fn answer(
     let permission = matches!(entry.raised.kind, NeedsYouKind::Permission { .. });
     if permission && way(inbox, &entry) == Way::Attach {
         return Err(Refusal::NoWay);
+    }
+    if permission && !carries(inbox, &entry) {
+        return Err(Refusal::NoCall);
     }
     let in_force = entry.answer().map(|given| given.event);
     if asked.seen != in_force {
