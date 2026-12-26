@@ -98,6 +98,7 @@ pub(crate) mod owed;
 #[cfg(test)]
 pub(crate) mod points;
 mod read;
+mod reread;
 #[cfg(test)]
 mod soak;
 #[cfg(test)]
@@ -132,6 +133,7 @@ use crate::contract::{
 pub use ahead::LogAhead;
 pub use checkpoint::Depth;
 use local::{NotLocal, Roots};
+use reread::{Again, Held, Now};
 use rollup::{NotRolled, RollUp, RolledUp};
 use schema::{Migration, NotTaken};
 pub use syncer::{Durability, Syncs};
@@ -1525,7 +1527,7 @@ fn listed(schema: &Value) -> Vec<(&str, u64)> {
 /// of the opening, so a stop inside it leaves the old state with the old mark. Where the mark is
 /// this build's, it reads nothing.
 fn reread(connection: &Connection) -> rusqlite::Result<Reread> {
-    reread_by(connection, kinds(), read_held)
+    reread_by(connection, kinds(), read_held, reread::Means::here())
 }
 
 /// A held text as this build reads it: its event, where this build reads it in full. "Cannot
@@ -1551,13 +1553,15 @@ fn read_held(text: String) -> Option<ReadEvent> {
 /// start under it is contested. `held` does not depend on what a build reads, and `replaced`,
 /// `kept_out`, `refused` and the records of differences are of texts as they came, which the
 /// store no longer holds, so they stay as they are. It then writes the mark.
+///
+/// The texts are decoded on the threads that `means` names, and what they give is written here, one
+/// event after the other in the order of the changes, as with no other thread ([`reread::in_order`]).
 fn reread_by(
     connection: &Connection,
     mark: &[u8; 32],
-    read: impl Fn(String) -> Option<ReadEvent>,
+    read: impl Fn(String) -> Option<ReadEvent> + Sync,
+    means: reread::Means,
 ) -> rusqlite::Result<Reread> {
-    /// The events read again at a time, so that a store of many events is read in pages.
-    const PAGE: i64 = 512;
     let held: Option<Vec<u8>> =
         connection.query_row("SELECT kinds FROM store WHERE one = 1", [], |row| {
             row.get(0)
@@ -1570,41 +1574,43 @@ fn reread_by(
     let mut set = connection.prepare("UPDATE events SET unread = ?2 WHERE change = ?1")?;
     let mut unread_now = 0_u64;
     let mut after = 0_i64;
-    loop {
-        let page = events
-            .query_map(params![after, PAGE], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, bool>(2)?,
-                ))
+    let most = i64::try_from(means.part).unwrap_or(i64::MAX);
+    // The events are read a part at a time, so that a store of many is never in memory whole.
+    let next = || -> rusqlite::Result<Vec<Held>> {
+        let part = events
+            .query_map(params![after, most], |row| {
+                Ok(Held {
+                    change: row.get(0)?,
+                    text: row.get(1)?,
+                    unread: row.get(2)?,
+                })
             })?
-            .collect::<rusqlite::Result<Vec<(i64, String, bool)>>>()?;
-        let Some((last, _, _)) = page.last() else {
-            break;
-        };
-        after = *last;
-        for (change, text, unread) in page {
-            let Some(event) = read(text) else {
-                unread_now += 1;
-                if !unread {
-                    set.execute(params![change, true])?;
-                    done.unread += 1;
-                }
-                continue;
-            };
-            if unread {
-                set.execute(params![change, false])?;
-                done.read += 1;
+            .collect::<rusqlite::Result<Vec<Held>>>()?;
+        after = part.last().map_or(after, |last| last.change);
+        Ok(part)
+    };
+    let take = |again: Again| -> rusqlite::Result<()> {
+        if matches!(again.now, Now::Unread) {
+            unread_now += 1;
+            if !again.unread {
+                set.execute(params![again.change, true])?;
+                done.unread += 1;
             }
-            if let Some((project, name, run)) = append::start_of(&event) {
-                match append::claim(connection, project, name, run)? {
-                    Claim::Held => done.claimed += 1,
-                    Claim::Taken { .. } => done.contested += 1,
-                }
+            return Ok(());
+        }
+        if again.unread {
+            set.execute(params![again.change, false])?;
+            done.read += 1;
+        }
+        if let Now::Start(project, name, run) = again.now {
+            match append::claim(connection, project, &name, run)? {
+                Claim::Held => done.claimed += 1,
+                Claim::Taken { .. } => done.contested += 1,
             }
         }
-    }
+        Ok(())
+    };
+    reread::in_order(means, next, &read, take)?;
     connection.execute(
         "UPDATE store SET unread = ?1, contested = ?2, kinds = ?3 WHERE one = 1",
         params![count(unread_now), count(done.contested), mark.as_slice()],
@@ -2901,7 +2907,7 @@ mod tests {
 
     /// How the later build of these tests reads a text: as this build, and a start of a run of the
     /// later version as its form of this version, which this build cannot read.
-    fn read_by_the_later_build(version: u64) -> impl Fn(String) -> Option<ReadEvent> {
+    fn read_by_the_later_build(version: u64) -> impl Fn(String) -> Option<ReadEvent> + Sync {
         move |text: String| {
             let mut value: Value = serde_json::from_str(&text).ok()?;
             if value["kind"] == json!("run.started")
@@ -2919,8 +2925,9 @@ mod tests {
         let file = connect(&file_of(home));
         file.execute_batch("BEGIN IMMEDIATE")
             .expect("a transaction");
-        let reread = reread_by(&file, &LATER, read_by_the_later_build(version))
-            .expect("the later build reads the events again");
+        let (read, means) = (read_by_the_later_build(version), reread::Means::here());
+        let reread =
+            reread_by(&file, &LATER, read, means).expect("the later build reads the events again");
         file.execute_batch("COMMIT").expect("the opening commits");
         reread
     }
