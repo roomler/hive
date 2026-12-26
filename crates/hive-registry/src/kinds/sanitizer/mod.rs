@@ -187,6 +187,8 @@ pub struct AllowedText {
     pub at: Timestamp,
     /// What it is, in the words of the entry.
     pub note: String,
+    /// The line at which its entry begins.
+    pub line: u32,
 }
 
 /// The file of the sanitizer as the registry loaded it: each entry that reads.
@@ -361,6 +363,7 @@ impl Reading<'_> {
                     print,
                     at: said,
                     note: entry.note.clone(),
+                    line: self.file.problem(&at, Code::WrongValue, "").line,
                 };
                 self.made.allowed.push(one);
             }

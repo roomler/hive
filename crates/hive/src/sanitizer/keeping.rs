@@ -91,8 +91,8 @@ pub struct Sought {
 #[serde(deny_unknown_fields)]
 struct OfFile {
     patterns: Vec<OfPattern>,
-    /// The texts that are no secret, or `None` where the file allows none, where the key of the home does not read,
-    /// and where no door goes by what the file allows ([`HomeSanitizer::adds`]), as in the daemon.
+    /// The texts that are no secret, or `None` where none passes: where the file allows none, where the person said yes to
+    /// none of them ([`HomeSanitizer::adds`]), and where the key of the home does not read.
     allowed: Option<OfAllowed>,
 }
 

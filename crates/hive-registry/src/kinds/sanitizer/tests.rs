@@ -159,8 +159,14 @@ fn a_text_is_allowed_with_its_time_and_a_note() {
         print,
         at: time.parse().expect("a time"),
         note: "of a test".to_owned(),
+        line: 1,
     };
     assert_eq!(added(&whole).adds.allowed, std::slice::from_ref(&one));
+    // The line is that at which the entry stands now.
+    let lines: Vec<u32> = (added(&format!("\n{whole}{whole}")).adds.allowed.iter())
+        .map(|one| one.line)
+        .collect();
+    assert_eq!(lines, [2, 7]);
     let undated = whole.replace(&format!("at = '{time}'\n"), "");
     assert_eq!(said(&undated), [(1, Code::MissingKey)]);
     let snapshot = loaded(&[(FILE, &undated)]);
@@ -179,14 +185,19 @@ fn a_text_is_allowed_with_its_time_and_a_note() {
         (undated, 1),
     ] {
         // One that does not hold takes no other away, before it or behind it.
-        for (text, line) in [
-            (format!("{text}{whole}"), line),
-            (format!("{whole}{text}"), line + 5),
+        let behind = u32::try_from(text.lines().count()).expect("a few lines") + 1;
+        for (text, line, stands) in [
+            (format!("{text}{whole}"), line, behind),
+            (format!("{whole}{text}"), line + 5, 1),
         ] {
+            let one = AllowedText {
+                line: stands,
+                ..one.clone()
+            };
             let read = added(&text);
             assert_eq!(
                 (read.adds.allowed, read.unread),
-                (vec![one.clone()], None),
+                (vec![one], None),
                 "{text}"
             );
             let at = read
