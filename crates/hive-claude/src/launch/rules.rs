@@ -15,6 +15,14 @@
 //! launched it. Its words say that the launch gave it ([`LAUNCHED_WORD`]), which no entry of setup does,
 //! so setup never takes it for one of its own.
 //!
+//! The harness goes on with a call whose hook gave no answer: one that it cancelled at its `timeout`, one
+//! that could not start, and one that ended with another code than 0 or 2. Nobody judged such a call. So at
+//! the points where the harness can be told to stop there, at a call and at a prompt, the hook of a
+//! launch says `onFailure`: `block` ([`stops`]), which the page "Hooks reference" of Claude Code gives
+//! from release [`STOPS_FROM`] on. No launch starts an earlier one, as Hive was tested with none. The
+//! program of Hive ends with 0 in each of its own ways, also where it refuses, so the harness stops only
+//! what the program could not answer.
+//!
 //! The file is written whole at each start of a process of the session, a resume and a fork among
 //! them, in a folder made for its user alone ([`write`]): it names a program that the session
 //! runs, so no one else may write it. It holds no secret.
@@ -37,6 +45,24 @@ pub struct Hook {
     pub binary: PathBuf,
     /// The home of the daemon that launches.
     pub home: PathBuf,
+}
+
+/// The seconds that the harness gives the hook of a launch at a point where it stops what the hook gave no
+/// answer to ([`stops`]). The start of the program counts in it, which took up to 2.5 seconds on a machine with
+/// every processor and the disk busy. At every other point the hook has [`TIMEOUT`], as those of setup.
+pub const STOPS_AFTER: u32 = 10;
+
+/// The first release of Claude Code that reads `onFailure`. An earlier one goes on with a call whose hook it
+/// cancelled, whatever the file says.
+pub const STOPS_FROM: &str = "2.1.295";
+
+/// Whether the harness stops what it was about at `point` where the hook of a launch fails (the module doc).
+///
+/// An end of a turn or of a sub-agent is not stopped so, since the harness does not read the field there. The
+/// result of a call has come by then, and the harness gives it on whatever the field says. The rules at the ask
+/// for a permission let it go on where they give no answer, so the hook does as well.
+pub fn stops(point: HookPoint) -> bool {
+    matches!(point, HookPoint::PreToolUse | HookPoint::UserPromptSubmit)
 }
 
 /// The folder of the hooks of a launched session, under the session's own.
@@ -67,7 +93,7 @@ pub fn write(folder: &Path, hook: &Hook) -> io::Result<()> {
 }
 
 /// The text of the settings of a launched session: one group at each point where a rule can act,
-/// with one handler, which the harness waits for.
+/// with one handler, which the harness waits for, and whose failure stops a call and a prompt ([`stops`]).
 ///
 /// # Errors
 ///
@@ -87,14 +113,22 @@ pub fn settings(hook: &Hook) -> io::Result<String> {
         HOME_WORD.to_owned(),
         text(&hook.home)?,
     ]);
-    let group = json!([{ "hooks": [{
-        "type": "command",
-        "command": text(&hook.binary)?,
-        "args": args,
-        "timeout": TIMEOUT,
-    }] }]);
+    let command = text(&hook.binary)?;
+    let group = |point: HookPoint| {
+        let mut handler = json!({
+            "type": "command",
+            "command": command,
+            "args": args,
+            "timeout": TIMEOUT,
+        });
+        if stops(point) {
+            handler["timeout"] = STOPS_AFTER.into();
+            handler["onFailure"] = "block".into();
+        }
+        json!([{ "hooks": [handler] }])
+    };
     let hooks: Map<String, Value> = points()
-        .map(|point| (point.name().to_owned(), group.clone()))
+        .map(|point| (point.name().to_owned(), group(point)))
         .collect();
     Ok(json!({ "hooks": hooks }).to_string())
 }
