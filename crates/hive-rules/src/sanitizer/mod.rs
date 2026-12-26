@@ -18,6 +18,7 @@ pub mod patterns;
 pub mod rules;
 
 mod ends;
+mod images;
 mod margin;
 mod places;
 #[cfg(test)]

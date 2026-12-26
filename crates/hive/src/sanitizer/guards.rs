@@ -180,8 +180,11 @@ pub fn does_not_read(input: &[u8]) -> bool {
 /// text. The hook program answers with it where the list gave no answer in time.
 pub fn unsearched(input: &[u8], why: Unsearched) -> Option<Answer> {
     let subject = subject_of(input).or_else(|| at_the_point_of(input))?;
-    let action = rules::unsearched(&subject, why)?;
-    let mut answer = Answer::go_on();
+    let (action, context) = rules::unsearched(&subject, why)?;
+    let mut answer = Answer {
+        context,
+        ..Answer::go_on()
+    };
     match action {
         Act::Hold { reason } => {
             answer.go = Go::Held {
@@ -395,6 +398,19 @@ mod tests {
             // An agent that makes it again has to know that it ran.
             let ran = text.contains(". The call ran. ");
             assert_eq!(ran, why != Unsearched::Nobody, "{text}");
+        }
+        // The model is told of an image that gave way, since the point in its place says nothing.
+        let image = |data: &str| json!([{"type": "image", "data": data, "mimeType": "image/png"}]);
+        for (response, told) in [(image("iVBORw0KGgo/Planted"), 1), (json!([VALUE]), 0)] {
+            let gave = result(response);
+            let answer = unsearched(gave.to_string().as_bytes(), Unsearched::Silent);
+            let context = answer.expect("a rewrite").context;
+            assert_eq!(context.len(), told, "{context:?}");
+            assert!(
+                context
+                    .iter()
+                    .all(|text| text.contains("withheld an image"))
+            );
         }
         // One that names a member twice does not read, and neither does a prompt that is no text.
         let twice =

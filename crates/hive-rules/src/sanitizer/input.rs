@@ -36,9 +36,10 @@ pub const VALUE_LEAST: usize = 12;
 
 /// The words of a harness that are as long as a value can be, or hold another sign than a small letter, and its
 /// names of members with a digit in them. A reader tells one form of a result from another by them.
-const FORMS: [&[u8]; 13] = [
+const FORMS: [&[u8]; 14] = [
     b"application/pdf",
     b"async_launched",
+    b"base64",
     b"ephemeral_1h_input_tokens",
     b"ephemeral_5m_input_tokens",
     b"file_unchanged",

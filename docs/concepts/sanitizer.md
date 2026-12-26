@@ -147,7 +147,7 @@ A held prompt is not lost. The person is told which part matched, by position an
 - It does not see what a person types into an [open terminal](../later.md#remote-control) on a node.
 - It does not clean a transcript the harness has already written. Hive's copy is checked. The harness's own file belongs to the harness.
 - It does not check what the person reads of a [conversation](session.md#the-conversation-read-live). Each value of the vault stands there as its handle. A secret that no handle covers is shown, as the harness shows it.
-- It does not read images. A screenshot can show a key, and a text matcher will not find it.
+- It does not read images. A screenshot can show a key, and a text matcher will not find it. The data of one is searched as text. Where a value stands in it, or it was not searched, an image of a single point of the same type goes on in its place, since a provider refuses data that is no image and with it the whole request, and the model is told so beside the result. A document, and an image of a type for which Hive has no such point, give way to a text that says so. An image that lies within more than 64 objects and lists is not looked for, since no block of a message lies that deep: the handle or the words stay in its data. So they do in an image that a result names in another form than a block of the kind `image` or `document`, as in the output of a notebook: the value does not go on, and a provider may refuse what is left.
 
 ## Reused, and what Hive adds
 

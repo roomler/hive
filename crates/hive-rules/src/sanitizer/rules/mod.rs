@@ -173,12 +173,26 @@ pub fn unreached(guards: &Arc<dyn Guards>, ask: &Ask, mut answer: Answer) -> Ans
 const CUT: &str = "Hive gives on 1 MB of a result at the most, so lists in this one end before their end. What \
                    stands in it is not all that the tool gave.";
 
+/// What the model is told beside a result in which an image or a document gave way.
+const WITHHELD: &str = "Hive withheld an image or a document of this result: its data holds a secret, or it is too long \
+                        to be searched for one, or it was not searched in time. What stands in its place, an image of \
+                        a single point or words, is not what the tool gave. A smaller image can be searched.";
+
+/// What the model is told beside the result that goes on in the place of the one of which this was seen.
+fn beside(seen: &Seen) -> Vec<String> {
+    [(seen.is_cut(), CUT), (seen.is_without_an_image(), WITHHELD)]
+        .into_iter()
+        .filter(|(is_so, _)| *is_so)
+        .map(|(_, words)| words.to_owned())
+        .collect()
+}
+
 /// `answer`, that of the list to `ask` or that of [`unreached`], with a word for the model where the result that goes
-/// on in it was cut, which the result does not say itself. Whoever makes the ask calls it.
+/// on in it was cut, or where an image in it gave way, which the result does not say itself. Whoever makes the ask
+/// calls it.
 pub fn says_it_is_cut(guards: &Arc<dyn Guards>, ask: &Ask, mut answer: Answer) -> Answer {
-    let is_told = answer.rewritten.is_some() && ask.can.and(ask.point.most()).add_context;
-    if is_told && guards.look(ask).seen.is_cut() {
-        answer.context.push(CUT.to_owned());
+    if answer.rewritten.is_some() && ask.can.and(ask.point.most()).add_context {
+        answer.context.extend(beside(&guards.look(ask).seen));
     }
     answer
 }
@@ -245,16 +259,17 @@ impl Rule for OfTheSanitizer {
 }
 
 /// What [`PROMPT`] and [`RESULT`] say of `subject` where nobody searched it, for this reason, for whoever answers in
-/// the place of a list that nobody heard. Nothing is said of a call, which another rule closes, and of a result that
-/// holds no text.
-pub fn unsearched(subject: &Subject, why: Unsearched) -> Option<Action> {
+/// the place of a list that nobody heard, and what the model is told beside a result. Nothing is said of a call, which
+/// another rule closes, and of a result that holds no text.
+pub fn unsearched(subject: &Subject, why: Unsearched) -> Option<(Action, Vec<String>)> {
     let seen = Seen::not_searched(subject, why);
-    match subject {
+    let action = match subject {
         Subject::Prompt { .. } => holds(&seen, None).map(|reason| Action::Hold { reason }),
         _ => seen.masked().map(|with| Action::Rewrite {
             with: with.to_owned(),
         }),
-    }
+    };
+    action.map(|action| (action, beside(&seen)))
 }
 
 /// Holds a prompt in which a value stands, or which nobody could check.
