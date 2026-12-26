@@ -32,6 +32,6 @@ mod tests;
 pub use denied::Denied;
 pub use ends::handle_between;
 pub use event::{EventText, MaskedEvent, Stay, event};
-pub use input::{Input, VALUE_LEAST, Withheld, input};
+pub use input::{Input, Stood, VALUE_LEAST, Withheld, input};
 pub use mask::{Finder, Held, Hit, Masked, Place, Rewritten, Why, mask};
 pub use patterns::{Patterns, Together};
