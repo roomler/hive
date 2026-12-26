@@ -2,9 +2,10 @@
 //! the sessions that wait.
 //!
 //! Where the inbox was read, the rows are the items of `inbox.list`, in its order, by what waiting
-//! costs: the open ones, those that a standing rule took and the person may still overturn, and
-//! those put aside. After them stands each session that waits and that no open item names, with no
-//! number, as one that cannot be answered here, so that no wait is lost and none stands twice.
+//! costs: the open ones, those that a standing rule took and the person may still overturn, those
+//! whose answer may not have reached its session, and those put aside. After them stands each session
+//! that waits on no item of the list, with no number, as one that cannot be answered here, so that no
+//! wait is lost and none stands twice.
 //! Where the inbox has more than the page that was read, an item behind it may name the session,
 //! so nothing is said of its answer.
 //!
@@ -13,8 +14,14 @@
 //! the same sessions with no number, since a number is then that of an item that the page does not
 //! hold, and the page says that the inbox was not read ([`super::Page::inbox_unread`]).
 //!
+//! An answered item whose session may wait still says how far its answer came ([`went`]). It is an alarm as
+//! an open one is where it asks something of the person again: the answer was not given, the session may
+//! have it and may not, or it has not arrived for a minute. It is never open, so the conversation does
+//! not ask for an answer to it.
+//!
 //! An item that this build does not read, as one of a kind that a newer daemon knows, is one row that
-//! says so, and takes no other from the list.
+//! says so, and takes no other from the list. Where it was answered it is an alarm, as how far its answer
+//! came is not known.
 //!
 //! The words of an item are words of an agent, and an answer to them may grant a permission. They are
 //! written as text alone: a control character, a mark of direction and what a terminal does not
@@ -29,7 +36,9 @@
 use core::fmt;
 use core::ops::ControlFlow;
 
-use hive_api::contract::inbox::{InboxItemView, ItemState, WORDS_MOST, WayView, Words};
+use hive_api::contract::inbox::{
+    AnswerInForce, InboxItemView, ItemState, WORDS_MOST, WayView, Went, Words,
+};
 use hive_api::contract::views::{CostSum, SessionState, SessionView};
 use hive_core::decider::Decider;
 use hive_core::id::{AgentId, ProjectId, RunId, SessionId};
@@ -50,6 +59,17 @@ pub const NOT_KNOWN: &str = "not known";
 
 /// What NEEDS YOU says where the read of the inbox failed.
 pub const UNREAD: &str = "The inbox was not read, and is asked again.";
+
+/// How long an answer may have not reached its session before the row of its item is an alarm, in
+/// milliseconds.
+const LATE_AFTER_MS: i64 = 60_000;
+
+/// What a row says of an answered item whose answer asks something of the person again.
+const LOOK: &str = "answered, look";
+
+/// What is said of an answered item that this build does not read.
+const ANSWERED_UNREAD: &str =
+    "answered, and how far that came is not known to this build, so look at the session";
 
 /// The most lines that one text of an item takes under its row.
 pub const LINES_MOST: usize = 40;
@@ -152,9 +172,12 @@ pub struct NeedsRow {
     pub cold_in: Option<String>,
     /// What the row says beside its wait of where it stands, in a word or two.
     pub mark: Option<&'static str>,
-    /// Whether it waits for the person now, as far as this build knows: it is neither put aside nor
-    /// answered.
+    /// Whether it waits for an answer of the person now, as far as this build knows: it is neither put
+    /// aside nor answered.
     pub open: bool,
+    /// Whether it asks something of the person: it is open, or it was answered and the person is to look
+    /// again (the module).
+    pub alarm: bool,
     /// Where it stands in whole: put aside, taken by a rule, its deadline, what waits on it.
     pub notes: Vec<String>,
 }
@@ -216,14 +239,16 @@ pub(super) fn rows(
         Inbox::Read { items, more } => (items, *more),
     };
     // An item that a rule took stands until the person may no longer overturn it, and its session
-    // may wait again meanwhile, so only an open item names a session.
+    // may wait again meanwhile, so it names none. An answered one is in the list only while its session
+    // may wait on it still.
     let named = |item: &Listed| match item {
         Listed::Item(item) => (item.state, item.session),
         Listed::Unread(item) => (item.state, item.session),
     };
     let unnamed = waiting.iter().filter(|session| {
-        let open = (ItemState::Open, Some(session.session.id));
-        !items.iter().any(|item| named(item) == open)
+        !items.iter().map(named).any(|(state, of)| {
+            matches!(state, ItemState::Open | ItemState::Answered) && of == Some(session.session.id)
+        })
     });
     items
         .iter()
@@ -280,6 +305,7 @@ fn of_session(
             .and_then(|cache| words::countdown(now, cache.cold_at)),
         mark: None,
         open: true,
+        alarm: true,
         notes: Vec::new(),
     }
 }
@@ -337,31 +363,107 @@ fn raised(need: Need, number: u32, by: &Raised, names: &Names<'_>, now: Timestam
         cold_in: None,
         mark: None,
         open: true,
+        alarm: true,
         notes: Vec::new(),
     }
 }
 
-/// What a row says beside its wait of an item in this state, and whether it waits for the person
-/// now. An item that was put aside until a time that has passed waits again, and one in a state
-/// that this build does not know may.
-fn standing(
-    state: ItemState,
-    aside_until: Option<Timestamp>,
-    now: Timestamp,
-) -> (Option<&'static str>, bool) {
-    if over(state).is_none() && aside_until.is_some_and(|until| until > now) {
-        return (Some("aside"), false);
-    }
-    match state {
+/// Where an item stands, as its row shows it.
+struct Standing {
+    /// [`NeedsRow::mark`].
+    mark: Option<&'static str>,
+    /// [`NeedsRow::open`].
+    open: bool,
+    /// [`NeedsRow::alarm`].
+    alarm: bool,
+}
+
+/// Where an item in this state stands, but for an answered one of the list ([`answered_standing`]). An item
+/// that was put aside until a time that has passed waits again, and one in a state that this build does not
+/// know may.
+fn standing(state: ItemState, aside_until: Option<Timestamp>, now: Timestamp) -> Standing {
+    let is_aside = over(state).is_none() && aside_until.is_some_and(|until| until > now);
+    let (mark, open) = match state {
+        _ if is_aside => (Some("aside"), false),
         ItemState::Open => (None, true),
         ItemState::Taken => (Some("by a rule"), false),
         ItemState::Other => (Some("state not known"), true),
         ItemState::Answered | ItemState::Expired | ItemState::Withdrawn => (over(state), false),
+    };
+    Standing {
+        mark,
+        open,
+        alarm: open,
     }
 }
 
+/// Where an answered item stands that the list gives, whose answer asks something of the person again where
+/// `calls` says so.
+fn answered_standing(aside_until: Option<Timestamp>, calls: bool, now: Timestamp) -> Standing {
+    let is_aside = aside_until.is_some_and(|until| until > now);
+    let mark = match calls {
+        _ if is_aside => "aside",
+        true => LOOK,
+        false => "answered",
+    };
+    Standing {
+        mark: Some(mark),
+        open: false,
+        alarm: calls && !is_aside,
+    }
+}
+
+/// Where an item stands that this build reads: of the answered ones the list gives those alone whose answer
+/// may not have reached its session.
+fn item_standing(item: &InboxItemView, now: Timestamp) -> Standing {
+    if item.state != ItemState::Answered || ended(item).is_some() {
+        return standing(item.state, item.aside_until, now);
+    }
+    let calls = (item.answer.as_ref()).is_some_and(|answer| calls(answer, now));
+    answered_standing(item.aside_until, calls, now)
+}
+
+/// Whether `answer` asks something of the person again: it does not go in, nobody knows whether it did, or
+/// it has not for a minute. A word that this build does not know may ask something, so it counts.
+fn calls(answer: &AnswerInForce, now: Timestamp) -> bool {
+    match answer.went {
+        Some(
+            Went::NeedsWords | Went::AnotherCall | Went::RuleOver | Went::Unknown | Went::Other,
+        ) => true,
+        Some(Went::NotReached) => {
+            now.unix_millis().saturating_sub(answer.at.unix_millis()) >= LATE_AFTER_MS
+        }
+        _ => false,
+    }
+}
+
+/// How far `answer` came on its way to the session that asked, or `None` where the server says nothing
+/// of it.
+pub fn went(answer: &AnswerInForce) -> Option<&'static str> {
+    Some(match answer.went.as_ref()? {
+        Went::OnItsWay => "on its way to the session",
+        Went::Reached => "the session was given it",
+        Went::Earlier { .. } => "the session was given an earlier answer, and that one stands",
+        Went::Gone => "the request waits no longer, and Hive gave the session no answer",
+        Went::NotReached => "not in the session yet, and given again by itself",
+        Went::NeedsWords => "not given, as the call asks a question, which a yes does not answer",
+        Went::AnotherCall => {
+            "not given, as the call that waits is not the one that this item shows"
+        }
+        Went::RuleOver => "not given, as the rule stands no more as you confirmed it: you answer",
+        Went::Unknown => "the session may have it and may not, so look at the session",
+        Went::Other => "how far it came is not known to this build, so look at the session",
+    })
+}
+
+/// What became of `item`, which waits for the person no more, or `None` where it waits, may wait, may
+/// still be overturned, or was answered and its session may wait still.
+fn ended(item: &InboxItemView) -> Option<&'static str> {
+    over(item.state).filter(|_| !item.listed())
+}
+
 /// What became of an item in this state, which waits for the person no more, or `None` where it waits,
-/// may wait, or may still be overturned.
+/// may wait, or may still be overturned. Of an answered one [`ended`] knows more.
 fn over(state: ItemState) -> Option<&'static str> {
     match state {
         ItemState::Answered => Some("answered"),
@@ -380,14 +482,15 @@ fn of_item(item: &InboxItemView, names: &Names<'_>, now: Timestamp, zone: &Zone)
         session: item.session,
         at: item.raised_at,
     };
-    let (mark, open) = standing(item.state, item.aside_until, now);
+    let standing = item_standing(item, now);
     let not_here = matches!(item.way, WayView::Attach { .. }).then_some("not here");
     NeedsRow {
         item: Some(Box::new(item.clone())),
         what: kind(&item.kind),
         cold_in: item.cold_at.and_then(|cold| words::countdown(now, cold)),
-        mark: mark.or(not_here),
-        open,
+        mark: standing.mark.or(not_here),
+        open: standing.open,
+        alarm: standing.alarm,
         notes: notes(item, zone, now),
         ..raised(Need::Item(item.item), item.number, &by, names, now)
     }
@@ -402,10 +505,15 @@ fn of_unread(item: &UnreadItem, names: &Names<'_>, now: Timestamp, zone: &Zone) 
         session: item.session,
         at: item.raised_at,
     };
-    let (mark, open) = standing(item.state, item.aside_until, now);
+    let standing = if item.state == ItemState::Answered {
+        answered_standing(item.aside_until, true, now)
+    } else {
+        standing(item.state, item.aside_until, now)
+    };
     NeedsRow {
-        mark,
-        open,
+        mark: standing.mark,
+        open: standing.open,
+        alarm: standing.alarm,
         notes: unread_notes(item, zone, now),
         ..raised(Need::Item(item.item), item.number, &by, names, now)
     }
@@ -421,21 +529,26 @@ pub fn unread_notes(item: &UnreadItem, zone: &Zone, now: Timestamp) -> Vec<Strin
         "this build does not read an item{kind}, so nothing of what it asks is shown here: \
          a newer hive shows it"
     )];
-    notes.extend(stands(item.state, item.aside_until, zone, now));
+    match over(item.state).filter(|_| item.state != ItemState::Answered) {
+        Some(over) => notes.push(over.to_owned()),
+        None => {
+            // The list gives an answered one only while its session may wait on it still.
+            let answered = item.state == ItemState::Answered;
+            notes.extend(answered.then(|| ANSWERED_UNREAD.to_owned()));
+            notes.extend(stands(item.state, item.aside_until, zone, now));
+        }
+    }
     notes
 }
 
-/// Where an item in this state stands: what became of one that waits no more, and else where it is put
-/// aside or in a state that this build does not know.
+/// Where an item in this state stands that may wait: until when it is put aside, or that this build does
+/// not know the state.
 fn stands(
     state: ItemState,
     aside_until: Option<Timestamp>,
     zone: &Zone,
     now: Timestamp,
 ) -> Vec<String> {
-    if let Some(over) = over(state) {
-        return vec![over.to_owned()];
-    }
     let mut notes = Vec::new();
     if let Some(until) = aside_until.filter(|until| *until > now) {
         // The day stands before the time where it is another one.
@@ -470,25 +583,37 @@ pub fn kind(kind: &NeedsYouKind) -> &'static str {
     }
 }
 
-/// Where an item stands at `now`: put aside, taken by a rule, about to be taken, its deadline,
-/// what waits on it, what a late answer costs, and whether only its terminal answers it. Of an item
-/// that waits no more it is what became of it alone.
+/// That `answer` was given: with which option, and by which rule where it was one.
+fn answered(answer: &AnswerInForce) -> String {
+    let with = answer
+        .choice
+        .map(|choice| format!(" with option {}", u64::from(choice) + 1));
+    let by = match &answer.by {
+        Decider::Rule { rule, .. } => format!(" by the rule {rule}"),
+        Decider::Person { .. } => String::new(),
+    };
+    format!("answered{}{by}", with.unwrap_or_default())
+}
+
+/// Where an item stands at `now`: answered and how far that came, put aside, taken by a rule, about to be
+/// taken, its deadline, what waits on it, what a late answer costs, and whether only its terminal answers
+/// it. Of an item that waits no more it is what became of it alone.
 pub fn notes(item: &InboxItemView, zone: &Zone, now: Timestamp) -> Vec<String> {
-    let mut notes = stands(item.state, item.aside_until, zone, now);
-    if over(item.state).is_some() {
-        return notes;
+    if let Some(ended) = ended(item) {
+        return vec![ended.to_owned()];
     }
+    let mut notes = Vec::new();
+    let given = item.state == ItemState::Answered;
+    if let Some(answer) = item.answer.as_ref().filter(|_| given) {
+        notes.push(answered(answer));
+        notes.extend(went(answer).map(str::to_owned));
+    }
+    notes.extend(stands(item.state, item.aside_until, zone, now));
     if item.state == ItemState::Taken
         && let Some(answer) = &item.answer
-        && let Decider::Rule { rule, .. } = &answer.by
+        && let Decider::Rule { .. } = &answer.by
     {
-        let with = answer
-            .choice
-            .map(|choice| format!(" with option {}", u64::from(choice) + 1));
-        notes.push(format!(
-            "answered{} by the rule {rule} and open to be overturned",
-            with.unwrap_or_default()
-        ));
+        notes.push(format!("{} and open to be overturned", answered(answer)));
     }
     if let Some(takes) = &item.rule_takes {
         let when = words::countdown(now, takes.at)
@@ -498,7 +623,8 @@ pub fn notes(item: &InboxItemView, zone: &Zone, now: Timestamp) -> Vec<String> {
             takes.rule
         ));
     }
-    if let Some(deadline) = item.deadline {
+    // What was answered expires no more.
+    if let Some(deadline) = item.deadline.filter(|_| !given) {
         notes.push(words::countdown(now, deadline).map_or_else(
             || "past its deadline".to_owned(),
             |left| format!("expires in {left}"),
@@ -527,7 +653,7 @@ pub fn notes(item: &InboxItemView, zone: &Zone, now: Timestamp) -> Vec<String> {
 /// of `room` columns. It stands whole and behind [`MARK`], as it comes from the harness. An item that
 /// waits no more takes no answer there either, so it has none.
 pub fn attach(item: &InboxItemView, room: u16) -> Vec<String> {
-    if over(item.state).is_some() {
+    if ended(item).is_some() {
         return Vec::new();
     }
     let WayView::Attach {
@@ -605,7 +731,7 @@ fn said_in_parts(item: &InboxItemView, room: u16, most: usize) -> (Vec<String>, 
     }
     let mut note = Vec::new();
     let notes = unseen.notes(item.session.is_some());
-    if !notes.is_empty() && over(item.state).is_none() {
+    if !notes.is_empty() && ended(item).is_none() {
         wrap(&mut note, "", "", &notes.join(" "), room);
     }
     if let Some(answer) = said.and_then(|said| said.answer.as_ref()) {

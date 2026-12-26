@@ -2,6 +2,7 @@
 //! between the cockpit and the threads that read it.
 
 use hive_api::contract::cursor::TranscriptCursor;
+use hive_api::contract::views::SessionState;
 use hive_core::id::{AgentId, SessionId};
 use serde_json::json;
 
@@ -11,11 +12,11 @@ use crate::draw::colour::Ink;
 use crate::draw::paint::Piece as Row;
 use crate::extend::{Panel, PanelStep, Reply};
 use crate::load::load;
-use crate::page::sample::Table;
+use crate::page::sample::{AT, Table, id, id_of};
 use crate::transcript::field::{Does, Field};
 use crate::transcript::hand::Places;
 use crate::transcript::pages::{Piece, Whose};
-use crate::transcript::view::Came;
+use crate::transcript::view::{Came, State};
 use crate::view::keys::Binding;
 use crate::view::{Marked, NO_CONVERSATION, Selected};
 
@@ -121,6 +122,69 @@ fn no_key_and_no_word_of_a_conversation_stands_where_the_installation_gives_none
     assert_eq!(press(&mut cockpit, 'c', at), []);
     press(&mut cockpit, '?', at);
     assert!(!screen(&cockpit).contains("the conversation of the row"));
+}
+
+/// The conversation asks for an answer to an open item of its session, and never for one to an item that was
+/// answered, whatever its answer asks of the person.
+#[test]
+fn the_conversation_asks_for_no_answer_to_an_item_that_was_answered() {
+    let asks = |more: serde_json::Value| {
+        let mut table = Table::new();
+        let installation = table.answers.get_mut("/v1/installation");
+        installation.expect("the installation")["serves"] = json!(["transcripts", "inbox"]);
+        let mut item = json!({
+            "item": id(961), "number": 1, "kind": {"kind": "permission", "request": id(962)},
+            "question": format!("sha256:{}", "a".repeat(64)), "options": [], "recommended": null, "deadline": null,
+            "raised_at": "2030-01-04T09:56:00.000Z", "project": id(910), "run": id(930),
+            "agent": id(944), "session": id(953), "state": "open", "answer": null,
+            "aside_until": null, "blocked": 0, "cold_at": null, "late_costs": null,
+            "unpriced": false, "way": {"kind": "session"}, "rule_takes": null,
+        });
+        for (name, value) in more.as_object().expect("the members") {
+            item[name] = value.clone();
+        }
+        let page =
+            json!({"cursor": "m1.ab.7", "at": AT, "narrowed": null, "items": [item], "next": null});
+        table.answers.insert("/v1/inbox".to_owned(), page);
+        let (narrowing, stale) = (ProjectSet::default(), Stale::all());
+        let loaded = load(&mut table, &narrowing, &stale, None).expect("the sample loads");
+        let inbox = crate::load::inbox(&mut table, &narrowing, &stale, &loaded);
+        let inbox = inbox.expect("the lists were asked");
+        let (mut cockpit, _) = Cockpit::new(narrowing);
+        let at = loaded.at;
+        cockpit.on(Input::Inbox(Box::new(inbox)), at);
+        cockpit.on(Input::Loaded(Box::new(Ok(loaded))), at);
+        mark(&mut cockpit, |row, _| matches!(row, Selected::NeedsYou(_)));
+        let (number, whose) = opened(&mut cockpit, at).expect("a conversation opens");
+        assert_eq!(whose.session, id_of(953));
+        let state = State {
+            session: Some((SessionState::Waiting, at)),
+            tool: None,
+            by_hand: Some(false),
+        };
+        cockpit.on(came(number, Came::State(state)), at);
+        cockpit.on(came(number, end("The words of the session.")), at);
+        screen(&cockpit).contains("The session asks for your permission.")
+    };
+    assert!(asks(json!({})), "an open one is asked for");
+    for went in [
+        "on_its_way",
+        "not_reached",
+        "needs_words",
+        "another_call",
+        "rule_over",
+        "unknown",
+        "later",
+    ] {
+        let answer = json!({
+            "event": id(970), "by": {"kind": "person", "person": id(900)},
+            "at": "2030-01-04T09:57:00.000Z", "choice": 0, "went": {"kind": went},
+        });
+        assert!(
+            !asks(json!({"state": "answered", "answer": answer})),
+            "{went}"
+        );
+    }
 }
 
 #[test]

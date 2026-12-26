@@ -249,6 +249,145 @@ fn waited(state: &str) -> Value {
     })
 }
 
+/// The members of an item that the person answered with its first option a minute ago, less `less`
+/// milliseconds, where the answer came as far as `went`.
+fn sent(went: &str, less: i64) -> Value {
+    let at: Timestamp = AT.parse().expect("a time");
+    let at = Timestamp::from_unix_millis(at.unix_millis() - 60_000 + less).expect("a time");
+    json!({
+        "state": "answered",
+        "answer": {
+            "event": id(970), "by": {"kind": "person", "person": id(900)}, "at": at.to_string(),
+            "choice": 0, "went": {"kind": went, "event": id(971)},
+        },
+    })
+}
+
+/// An answered item that the list gives says that it was answered and how far that came, and never reads
+/// as one that nobody answered. It is an alarm where the answer asks something of the person again, and
+/// where the session has not got it for a minute. One that came to an end says that it was answered. None
+/// waits for an answer, so nothing asks for one.
+#[test]
+fn an_answered_item_says_how_far_its_answer_came() {
+    let now: Timestamp = AT.parse().expect("a time");
+    let given = |went: &str| format!("answered with option 1, {went}");
+    let cases = [
+        ("on_its_way", 0, given("on its way to the session"), false),
+        (
+            "not_reached",
+            1,
+            given("not in the session yet, and given again by itself"),
+            false,
+        ),
+        (
+            "not_reached",
+            0,
+            given("not in the session yet, and given again by itself"),
+            true,
+        ),
+        (
+            "needs_words",
+            1,
+            given("not given, as the call asks a question, which a yes does not answer"),
+            true,
+        ),
+        (
+            "another_call",
+            1,
+            given("not given, as the call that waits is not the one that this item shows"),
+            true,
+        ),
+        (
+            "rule_over",
+            1,
+            given("not given, as the rule stands no more as you confirmed it: you answer"),
+            true,
+        ),
+        (
+            "unknown",
+            1,
+            given("the session may have it and may not, so look at the session"),
+            true,
+        ),
+        ("reached", 0, "answered".to_owned(), false),
+        ("earlier", 0, "answered".to_owned(), false),
+        ("gone", 0, "answered".to_owned(), false),
+        // The list of a later server decides, so its item never reads as one that is over.
+        (
+            "a_later_word",
+            1,
+            given("how far it came is not known to this build, so look at the session"),
+            true,
+        ),
+    ];
+    for (went, less, want, alarm) in cases {
+        let read = view(sent(went, less));
+        assert_eq!(notes(&read, &Zone::utc(), now).join(", "), want, "{went}");
+        let page = page_of(table(vec![item(961, 1, sent(went, less))], false));
+        let row = &page.needs_you[0];
+        let mark = if alarm { "answered, look" } else { "answered" };
+        assert_eq!(
+            (row.mark, row.alarm, row.open),
+            (Some(mark), alarm, false),
+            "{went}, {less}"
+        );
+        let said = format!("question 4m, {mark} ");
+        let screen = drawn(&page, None, 80);
+        assert!(screen.contains(&said), "{said}: {screen}");
+    }
+
+    // What waits on it is said as of an open one. It does not expire any more.
+    let mut more = sent("unknown", 0);
+    more["blocked"] = json!(3);
+    more["deadline"] = json!(after(30));
+    more["aside_until"] = json!(after(20));
+    more["answer"]["by"] = json!({"kind": "rule", "rule": "late-yes"});
+    let said = notes(&view(more.clone()), &Zone::utc(), now);
+    assert_eq!(
+        said,
+        [
+            "answered with option 1 by the rule late-yes",
+            "the session may have it and may not, so look at the session",
+            "put aside until 10:20",
+            "3 blocked",
+        ]
+    );
+    let page = page_of(table(vec![item(961, 1, more)], false));
+    let row = &page.needs_you[0];
+    assert_eq!(
+        (row.mark, row.alarm, row.open),
+        (Some("aside"), false, false)
+    );
+
+    // The person looks at the session, so what the session shows of the item stands as of an open one.
+    let mut looks = sent("unknown", 0);
+    looks["options"] = options(1);
+    looks["way"] =
+        json!({"kind": "attach", "harness_session": null, "command": "claude --resume a"});
+    let looks = view(looks);
+    assert_eq!(attach(&looks, 200).len(), 2);
+    assert_eq!(
+        super::said(&looks, 200)[0],
+        format!("{MISSING} {READ_FIRST}")
+    );
+
+    // Of one that is over the words stand where it is asked for by itself.
+    for (word, want) in [
+        ("reached", "the session was given it"),
+        (
+            "earlier",
+            "the session was given an earlier answer, and that one stands",
+        ),
+        (
+            "gone",
+            "the request waits no longer, and Hive gave the session no answer",
+        ),
+    ] {
+        let read = view(sent(word, 0));
+        assert_eq!(read.answer.as_ref().and_then(went), Some(want), "{word}");
+    }
+}
+
 #[test]
 fn an_item_says_where_it_stands() {
     let now: Timestamp = AT.parse().expect("a time");
@@ -341,7 +480,11 @@ fn a_row_says_beside_its_wait_where_it_stands_and_is_an_alarm_only_while_it_wait
     let page = page_of(table(items, false));
     let screen = drawn(&page, Some(inbox(&page, 0)), 100);
     for (row, (more, mark, open)) in page.needs_you.iter().zip(cases) {
-        assert_eq!((row.mark, row.open), (mark, open), "{more}");
+        assert_eq!(
+            (row.mark, row.open, row.alarm),
+            (mark, open, open),
+            "{more}"
+        );
         let said = mark.map_or("question 4m ".to_owned(), |mark| {
             format!("question 4m, {mark}")
         });
@@ -510,7 +653,31 @@ fn an_item_that_does_not_read_is_one_row_that_says_so() {
         "{screen}"
     );
 
-    // It stands where every other does: put aside, and answered, where its session waits again.
+    // Answered, its session waits on it still, and nobody knows how far the answer came.
+    let mut answered = of_reviewer();
+    answered["kind"] = json!("new_kind");
+    answered["state"] = json!("answered");
+    let page = page_of(table(vec![item(962, 2, answered.clone())], false));
+    let numbers: Vec<_> = (held(&page).into_iter())
+        .map(|(_, number, _)| number)
+        .collect();
+    assert_eq!(numbers, ["2", "-"], "its session stands once");
+    let row = &page.needs_you[0];
+    assert_eq!(
+        (row.mark, row.alarm, row.open),
+        (Some("answered, look"), true, false)
+    );
+    assert_eq!(
+        row.notes[1..],
+        ["answered, and how far that came is not known to this build, so look at the session"]
+    );
+    answered["aside_until"] = json!(after(20));
+    let page = page_of(table(vec![item(962, 2, answered)], false));
+    let row = &page.needs_you[0];
+    assert_eq!((row.mark, row.alarm), (Some("aside"), false));
+    assert_eq!(row.notes[2], "put aside until 10:20");
+
+    // It stands where every other does: put aside, and taken by a rule, where its session waits again.
     let mut aside = of_reviewer();
     aside["kind"] = json!("new_kind");
     aside["state"] = json!("taken");
@@ -543,7 +710,8 @@ fn the_command_that_attaches_is_shown_behind_the_mark_and_whole() {
     assert_eq!(read_back(&lines[at + 1..], 58), plain(&command));
 }
 
-/// A session that waits again while the item that a rule took stands is a row of its own.
+/// A session that waits again while the item that a rule took stands is a row of its own. One whose answer
+/// may not have reached it waits on that item, and stands there alone.
 #[test]
 fn a_session_is_not_lost_behind_its_item_that_a_rule_took() {
     let held_by = |more: Value| {
@@ -563,6 +731,7 @@ fn a_session_is_not_lost_behind_its_item_that_a_rule_took() {
     let answer = json!({"event": id(990), "at": after(-1), "by": by, "choice": 0});
     let taken = json!({"state": "taken", "answer": answer});
     assert_eq!(held_by(taken), [item, Need::Session(id_of(953))]);
+    assert_eq!(held_by(sent("not_reached", 0)), [item]);
 }
 
 /// So many options, by their bodies.
