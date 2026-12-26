@@ -1804,9 +1804,11 @@ fn a_launch_gives_its_session_a_hook_that_waits_at_each_point_of_a_rule() {
         "onFailure": "block",
     }] }]);
     let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    // The harness takes a settings file over that changed while the session runs, and this one ranks above those
+    // that a session can write.
     assert_eq!(
         written,
-        json!({ "hooks": {
+        json!({ "disableAllHooks": false, "disableSkillShellExecution": true, "hooks": {
             "UserPromptSubmit": stops,
             "PreToolUse": stops,
             "PermissionRequest": goes_on,
