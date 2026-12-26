@@ -19,7 +19,11 @@
 //!    for a script. It does not go round the daemon's own question whose the launch is
 //!    (`daemon/inbox/sender.rs`): a launch that comes from a process of a session is refused, whatever its
 //!    words.
-//! 5. The launch goes to the daemon as `sessions.launch`, with the ids of the project and of the workspace
+//! 5. The folder is resolved once more, and one that leads to another place than the one that was shown, or that
+//!    is gone, launches nothing ([`moved`]). A question may wait for hours, and the id that goes to the daemon is
+//!    made of the text of the folder alone: a link that took its name meanwhile would lead the launch elsewhere.
+//!    What happens between this look and that of the daemon nobody sees here.
+//! 6. The launch goes to the daemon as `sessions.launch`, with the ids of the project and of the workspace
 //!    and with the tier where the person named one. The daemon places it, holds it to the budgets and
 //!    searches the brief for secrets, and a refusal of any of them ends the command with 1 and its words.
 //!    Where no answer comes, the daemon may have taken the launch, and a second one would be a second session
@@ -122,6 +126,8 @@ fn said(call: &mut Call<'_, '_>, words: &str, code: Code) -> Code {
 
 /// Where a session would run, as the files say.
 struct Where {
+    /// The folder as the words name it, or the shell.
+    named: PathBuf,
     place: ProjectFolder,
     /// The path of the project in the tree.
     project: String,
@@ -159,6 +165,9 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
         if !confirmed(call, &question) {
             return said(call, NOT_LAUNCHED, Code::Failed);
         }
+    }
+    if let Some((words, code)) = moved(&at) {
+        return said(call, &words, code);
     }
     let body = LaunchBody {
         project: at.place.project,
@@ -312,12 +321,35 @@ fn at(call: &Call<'_, '_>, here: &Here<'_>, look: &Look<'_>) -> Result<Where, No
         }
     }
     Ok(Where {
+        named: path,
         project: project_named(&snapshot, place.project),
         place: place.clone(),
         files,
         snapshot,
         of_the_checkout,
     })
+}
+
+/// Why nothing is launched where the folder is not the one any more that it was as the command found it.
+fn moved(at: &Where) -> Option<Not> {
+    let (shown, was) = (at.named.display().to_string(), at.place.folder.as_str());
+    let (shown, was) = (printable(&shown), printable(was));
+    match folder_there(&at.named) {
+        Some(now) if now == at.place.folder => None,
+        Some(now) => Some((
+            format!(
+                "Nothing was launched: the folder {shown} leads to {} now, and led to {was} as this command began. Look which one you mean, and launch again.",
+                printable(now.as_str())
+            ),
+            Code::Failed,
+        )),
+        None => Some((
+            format!(
+                "Nothing was launched: the folder {shown} is not there any more. It was {was} as this command began."
+            ),
+            Code::NotThere,
+        )),
+    }
 }
 
 /// What the command says where the file of a repository alone names the folder and the daemon may not have read
