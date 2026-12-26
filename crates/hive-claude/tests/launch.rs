@@ -1778,7 +1778,8 @@ fn a_launch_makes_its_folder_first_and_sends_the_brief_under_its_id() {
 /// The hooks that a launch gives its session: at each point where a rule can act, one command
 /// that the harness waits for, which names the daemon's own program and home whatever the profile
 /// names, in a file for its user alone that is there before the process starts, and is written
-/// again at a resume.
+/// again at a resume. At a call and at a prompt the harness stops where that hook fails, since it would go
+/// on otherwise with what nobody judged.
 #[test]
 fn a_launch_gives_its_session_a_hook_that_waits_at_each_point_of_a_rule() {
     let scratch = Scratch::new("control-rules");
@@ -1789,23 +1790,30 @@ fn a_launch_gives_its_session_a_hook_that_waits_at_each_point_of_a_rule() {
         .unwrap();
     let file = rules::file(&folder(&scratch.0.join("sessions"), &id(NEW)));
     let hook = hook(&scratch);
-    let group = json!([{ "hooks": [{
+    let goes_on = json!([{ "hooks": [{
         "type": "command",
         "command": hook.binary,
         "args": ["hook", "claude-code", "--launched", "--home", hook.home],
         "timeout": 5,
     }] }]);
+    let stops = json!([{ "hooks": [{
+        "type": "command",
+        "command": hook.binary,
+        "args": ["hook", "claude-code", "--launched", "--home", hook.home],
+        "timeout": 10,
+        "onFailure": "block",
+    }] }]);
     let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     assert_eq!(
         written,
         json!({ "hooks": {
-            "UserPromptSubmit": group,
-            "PreToolUse": group,
-            "PermissionRequest": group,
-            "PostToolUse": group,
-            "SubagentStart": group,
-            "SubagentStop": group,
-            "Stop": group,
+            "UserPromptSubmit": stops,
+            "PreToolUse": stops,
+            "PermissionRequest": goes_on,
+            "PostToolUse": goes_on,
+            "SubagentStart": goes_on,
+            "SubagentStop": goes_on,
+            "Stop": goes_on,
         } }),
         "look at settings in crates/hive-claude/src/launch/rules.rs"
     );
@@ -1840,6 +1848,22 @@ fn a_launch_gives_its_session_a_hook_that_waits_at_each_point_of_a_rule() {
             written["hooks"].get(point.name()).is_some(),
             "{}: look at points in crates/hive-claude/src/launch/rules.rs",
             point.name()
+        );
+    }
+}
+
+/// Each release that a launch starts reads `onFailure`. One that does not would go on with a call whose hook
+/// it cancelled, and no word of the file would say so.
+#[test]
+fn every_release_that_a_launch_starts_stops_where_a_hook_fails() {
+    let from = HarnessVersion::from_reported(rules::STOPS_FROM).expect("a release");
+    for (first, _) in hive_claude::versions::TESTED {
+        let first = HarnessVersion::from_reported(first).expect("a release");
+        assert!(
+            first >= from,
+            "{first} goes on with a call whose hook it cancelled: refuse its launch where a rule closes the call, \
+             or test Hive with no release before {}",
+            rules::STOPS_FROM
         );
     }
 }
