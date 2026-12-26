@@ -35,6 +35,8 @@
 //!
 //! A swarm of a project replaces the swarm of one name of the installation. Hive ships none.
 
+use std::collections::BTreeMap;
+
 use hive_core::cost::Money;
 use hive_core::event::tool::ToolClass;
 use hive_core::name::{HarnessName, RoleName, SwarmName};
@@ -50,7 +52,7 @@ use crate::kinds::role::{HostingWord, RoleDefinition, RoleKind};
 use crate::kinds::rules::limit_of;
 use crate::place::Places;
 use crate::problem::{Code, Problem};
-use crate::registry::{Origin, Snapshot};
+use crate::registry::{Near, Origin, Snapshot};
 use crate::value::Amount;
 
 mod shape;
@@ -368,21 +370,30 @@ impl Kind for SwarmKind {
         }
     }
 
-    fn check(&self, snapshot: &Snapshot, problems: &mut Vec<Problem>) {
-        for one in snapshot.all::<Self>() {
+    /// A swarm means the roles of its own root, of the home and those that ship, as [`role_of`] finds them,
+    /// so its check sees those alone.
+    fn check_near(&self, near: &Near<'_>, problems: &mut Vec<Problem>) {
+        let mut swarms = near.own::<Self>().peekable();
+        if swarms.peek().is_none() {
+            return;
+        }
+        // Each name is looked for once for each worker of each swarm.
+        let mut roles: BTreeMap<&RoleName, &RoleDefinition> = BTreeMap::new();
+        for role in near.outward::<RoleKind>() {
+            let role = &role.definition;
+            roles.entry(&role.name).or_insert(role);
+        }
+        for one in swarms {
             let swarm = &one.definition;
             let mut warn = |at: &str, message: &str| {
-                let at = snapshot.place(&one.origin, &one.path, at);
-                let file = snapshot.shown(&one.origin, &one.path).unwrap_or_default();
-                let warning = Problem::warning(file, at.line, at.column, Code::WrongValue, message);
-                problems.push(warning);
+                problems.push(near.warning(&one.path, at, Code::WrongValue, message));
             };
             for (index, worker) in swarm.workers.iter().enumerate() {
                 let at = Places::item("workers", index);
                 if worker.max > swarm.limits.concurrent {
                     warn(&Places::key(&at, "max"), ABOVE_CONCURRENT);
                 }
-                let role = role_of(snapshot, &one.origin, &worker.role);
+                let role = roles.get(&worker.role).copied();
                 if worker.worktree || swarm.hosting(worker, role) == Hosting::InSession {
                     continue;
                 }

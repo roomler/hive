@@ -690,6 +690,52 @@ fn the_role_of_a_project_stands_before_that_of_the_home() {
     assert_eq!(of(repository(), "gardener"), None);
 }
 
+/// The check of a swarm holds each worker against the role that [`role_of`] gives, whatever stands in another
+/// root and in whatever order the files of one stand.
+#[test]
+fn the_check_means_the_role_that_the_swarm_means() {
+    let other = || Root::Repository(PathBuf::from("a-first"));
+    let writes = "---\ntools: [write]\n---\n";
+    let named = "---\nname: writer\ntools: [write]\n---\n";
+    type Roles<'a> = &'a [(Root, &'a str)];
+    let roles: [(Roles<'_>, Option<&str>); 6] = [
+        (&[(repository(), READS), (home(), writes)], None),
+        (
+            &[(repository(), writes), (home(), READS)],
+            Some(SHARES_A_FOLDER),
+        ),
+        (&[(home(), READS), (other(), writes)], None),
+        (&[(home(), writes), (other(), READS)], Some(SHARES_A_FOLDER)),
+        (&[(other(), READS)], Some(NO_ROLE_FILE)),
+        (
+            &[(repository(), named), (home(), READS)],
+            Some(SHARES_A_FOLDER),
+        ),
+    ];
+    for (roles, warning) in roles {
+        let memory = Memory::new();
+        let write = |root: &Root, file: &str, text: &str| {
+            memory.write(&root.folder().join(Path::new(file)), text.as_bytes());
+        };
+        write(&repository(), "swarms/delivery.yaml", SMALL);
+        for (root, text) in roles {
+            write(root, "roles/writer.md", text);
+        }
+        let kinds = Kinds::new().with(RoleKind).with(SwarmKind);
+        let snapshot = load(&kinds, &[home(), other(), repository()], &memory);
+        let said: Vec<&str> = (snapshot.problems().iter())
+            .map(|problem| problem.message.as_str())
+            .collect();
+        assert_eq!(said, Vec::from_iter(warning), "{roles:?}");
+        let meant = role_of(&snapshot, &Origin::Root(repository()), &role("writer"));
+        assert_eq!(
+            meant.is_some_and(may_write),
+            warning == Some(SHARES_A_FOLDER)
+        );
+        assert_eq!(meant.is_none(), warning == Some(NO_ROLE_FILE));
+    }
+}
+
 #[test]
 fn a_role_that_hive_ships_is_found_last() {
     let (project, home) = (Origin::Root(repository()), Origin::Root(home()));
