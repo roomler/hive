@@ -1005,7 +1005,7 @@ fn start_from(
             }
             let defined = watching.defined();
             guard.adds(defined.sanitizer);
-            for line in guard.for_the_log() {
+            for line in guard.log_lines() {
                 diagnostics.say(format!("hive daemon: {line}"));
             }
             let given = Given {
@@ -3202,11 +3202,11 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
 
 /// Waits for the job of `waiting` outside the lock of the hub, and gives `takes` what became of it once
 /// the projections caught up with what it wrote, with the hub free for that ([`on_the_hub_with`]).
-async fn once_kept(
-    hub: &Arc<Mutex<Hub<SqliteStore>>>,
-    waiting: Waiting,
-    takes: fn(&mut Hub<SqliteStore>, JobKept),
-) {
+async fn once_kept<S>(hub: &Arc<Mutex<Hub<S>>>, waiting: Waiting, takes: fn(&mut Hub<S>, JobKept))
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
     let kept = waiting.kept().await;
     let _ = on_the_hub_with(hub, kept, takes).await;
 }
@@ -3393,6 +3393,8 @@ async fn scan_on_the_clock(
         }
         if std::mem::take(&mut first) {
             let _ = on_the_hub(&hub, Hub::folders_were_read).await;
+            // An entry that went while no daemon ran was found as the hub was made.
+            end_yeses(&hub).await;
         }
     }
 }
@@ -4038,6 +4040,19 @@ where
     settle_rules(hub).await;
     if let Some(rebuild) = rebuild {
         rebuilt_apart(hub, rebuild).await;
+    }
+    end_yeses(hub).await;
+}
+
+/// Writes at once which yeses to a text of `sanitizer.toml` are spent, where the hub found that one is
+/// (`Hub::end_yeses`).
+async fn end_yeses<S>(hub: &Arc<Mutex<Hub<S>>>)
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync + 'static,
+{
+    if let Some(Some(waiting)) = on_the_hub(hub, Hub::end_yeses).await {
+        once_kept(hub, waiting, Hub::fell_due).await;
     }
 }
 
@@ -4955,14 +4970,14 @@ where
         return hook_of_the_key(hub, (door, &stop.places), pace, (owned, ruled), parts).await;
     }
     let (asked, asking) = (Arc::clone(&owned), Arc::clone(&owned));
-    // The door asks for the projections only for a hook with the previous key of the hooks.
+    // The door asks for the projections only for a hook with the previous key of the hooks, and for a command on an
+    // item of the inbox.
     let needs = move |hub: &Hub<S>| {
-        matches!(Own::of(&asking.path), Some(Own::Hook { .. }))
-            && hub.needs_projections(&Asked {
-                method: &asking.method,
-                path: &asking.path,
-                headers: &asking.headers(),
-            })
+        hub.door_needs_projections(&Asked {
+            method: &asking.method,
+            path: &asking.path,
+            headers: &asking.headers(),
+        })
     };
     let door = on_the_hub_where(hub, needs, move |hub| {
         let headers = asked.headers();
@@ -7656,6 +7671,68 @@ mod tests {
             drop(locked.hand_over(keeper).expect("a keeper"));
         }
         hub
+    }
+
+    /// A scan that finds the entry of a yes gone has the log say so at once, and not at the next tick of the ends, so that a
+    /// daemon that stops before it does not forget the end.
+    #[test]
+    fn a_scan_that_ends_a_yes_writes_the_end_at_once() {
+        use hive_core::id::RANDOM_BYTES;
+        use hive_registry::kinds::sanitizer::AllowedText;
+
+        use crate::sanitizer::consent::{self, Spent, Yes};
+
+        let at = Timestamp::MIN;
+        let entry = AllowedText {
+            pattern: "shop".parse().expect("a name"),
+            print: "0".repeat(64).parse().expect("a print"),
+            at,
+            note: "a test".to_owned(),
+            line: 5,
+        };
+        let yes = Yes::now(&entry, &Spent::default());
+        let by = Actor::Person {
+            person: PersonId::new(at, [8; RANDOM_BYTES]),
+        };
+        let given = consent::given((&entry, yes), (by, at), NodeId::new(at, [7; RANDOM_BYTES]));
+        let given = serde_json::to_string(&given.expect("an event")).expect("it is JSON");
+        let (hub, token) = hub_over(|id| {
+            let mut store = MemoryStore::new(id);
+            (store.append(vec![given])).expect("the store takes the yes");
+            store
+        });
+        let (sanitizer, ..) = crate::sanitizer::tests::guarding();
+        {
+            let mut locked = hub.lock().unwrap_or_else(PoisonError::into_inner);
+            let guards = Arc::new(HomeGuards::new(sanitizer.clone()));
+            locked.guarded_by(sanitizer, guards);
+            let keeper = |store| crate::daemon::keep::InMemory::start(store, QUEUE_OF_JOBS);
+            drop(locked.hand_over(keeper).expect("a keeper"));
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let mut file = InForce::default();
+        file.adds.allowed = vec![entry];
+        for (sanitizer, ends) in [(file, 0), (InForce::default(), 1)] {
+            runtime.block_on(take_defined(
+                &hub,
+                Defined {
+                    world: hive_api::server::read::World::default(),
+                    prices: None,
+                    declarations: Arc::new(hive_store::ingest::attribute::NoDeclarations),
+                    policies: Arc::new(crate::daemon::router::NoPolicies),
+                    rules: Ok(Definitions::default()),
+                    standing: Arc::default(),
+                    sanitizer,
+                },
+            ));
+            let (status, page) = handled(&hub, &token, "/v1/events?kind=secret.allowance_ended");
+            assert_eq!(status, 200);
+            let page: serde_json::Value = serde_json::from_slice(&page).expect("a page");
+            assert_eq!(page["items"].as_array().map(Vec::len), Some(ends), "{page}");
+        }
     }
 
     /// The standing rules of a scan are compared with the confirmed ones with no lock of the hub held. A comparison
@@ -13982,6 +14059,112 @@ mod tests {
             !unknown.contains(&named) && !unknown.contains("hangs"),
             "{unknown}"
         );
+    }
+
+    /// An entry that left the file while no daemon ran is found by the start, and the first scan has the log say so. A
+    /// daemon that is stopped before its first tick of the ends then forgot nothing.
+    #[test]
+    fn a_start_that_finds_a_yes_ended_writes_the_end_at_once() {
+        use hive_core::id::RANDOM_BYTES;
+        use hive_registry::kinds::sanitizer::AllowedText;
+
+        use crate::sanitizer::consent::{self, Spent, Yes};
+
+        let home = TestHome::new("ends-a-yes").expect("a home of the test");
+        let at = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+        stop(started(&home)).expect("the daemon before stops");
+        let ids = ids::read_ids(home.folder())
+            .expect("the ids of the home read")
+            .expect("the first start keeps the ids of the home");
+        let entry = AllowedText {
+            pattern: "shop".parse().expect("a name"),
+            print: "0".repeat(64).parse().expect("a print"),
+            at,
+            note: "a test".to_owned(),
+            line: 5,
+        };
+        let yes = Yes::now(&entry, &Spent::default());
+        let by = Actor::Person {
+            person: PersonId::new(at, [8; RANDOM_BYTES]),
+        };
+        let given = consent::given((&entry, yes), (by, at), ids.node).expect("an event");
+        let mut store = SqliteStore::open(
+            home.folder(),
+            draw(&SimulatedClock::new(at), &SeededEntropy::new(8)).expect("an id"),
+            &Roots::of_this_process(),
+            crate::cli::db::pause(),
+        )
+        .expect("the store of the home opens")
+        .store;
+        let given = serde_json::to_string(&given).expect("it is JSON");
+        store.append(vec![given]).expect("the store takes the yes");
+        store.close().expect("the store closes");
+        let (stop, served) = serving(started_by(&home, Diagnostics::new().0, 9));
+        let client = Client::find(home.folder()).expect("the client finds the daemon");
+        let ends = || {
+            let target = "/v1/events?kind=secret.allowance_ended";
+            let answered = client.ask("GET", target, b"", WAIT).expect("an answer");
+            let page: serde_json::Value = serde_json::from_slice(&answered.body).expect("a page");
+            page["items"].as_array().map_or(0, Vec::len) == 1
+        };
+        // It waits for less time than the first tick of the ends takes to come.
+        assert!(comes(ends), "the log has no end of the yes");
+        stop_serving(stop, &served);
+    }
+
+    /// The whole way of a text that `sanitizer.toml` allows, over the socket of a daemon: a tick asks the person, their
+    /// answer is taken, and the next tick records it. The jobs of this daemon run apart, so a call on the hub that said
+    /// that it needs no projections may not take them (`hub/turn.rs`): the hubs of the other tests of this run their
+    /// jobs themselves, and nothing holds them to it.
+    #[test]
+    fn the_person_says_yes_to_an_allowed_text_over_the_socket() {
+        use crate::cli::client::Commanded;
+        use crate::sanitizer::allowed::AllowKey;
+
+        let home = TestHome::new("says-yes").expect("a home of the test");
+        // Steer is on from the next start.
+        let before = started(&home);
+        let turn = crate::daemon::paths::STEER_ON;
+        assert_eq!(asked(&before, "POST", turn, b"").0, 200);
+        stop(before).expect("the daemon before stops");
+        AllowKey::made(home.folder(), &SeededEntropy::new(8)).expect("a key");
+        let entry = format!(
+            "[[allow]]\npattern = \"github-token\"\nprint = \"{}\"\nat = \"2029-12-31T00:00:00.000Z\"\nnote = \"a test\"\n",
+            "0".repeat(64)
+        );
+        fs::write(home.folder().join("sanitizer.toml"), entry).expect("a file");
+        let started = started_by(&home, Diagnostics::new().0, 9);
+        let hub = Arc::clone(&started.hub);
+        let (stop, served) = serving(started);
+        let client = Client::find(home.folder()).expect("the client finds the daemon");
+        let read = |target: &str| {
+            let answered = client.ask("GET", target, b"", WAIT).expect("an answer");
+            assert_eq!(answered.status, 200, "{target}");
+            let page: serde_json::Value = serde_json::from_slice(&answered.body).expect("a page");
+            page["items"].as_array().cloned().expect("the items")
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let tick = || runtime.block_on(tick_of_the_ends(&hub));
+        tick();
+        let waits = read("/v1/inbox");
+        assert_eq!(waits.len(), 1, "{waits:?}");
+        let answer = format!(
+            "/v1/inbox/{}/answer",
+            waits[0]["item"].as_str().expect("an id")
+        );
+        let yes = format!("{{\"choice\":{}}}", crate::sanitizer::consent::YES);
+        let took = client.command(&answer, yes.as_bytes(), WAIT);
+        let took = took.expect("an answer to the answer");
+        assert!(matches!(took, Commanded::Accepted(_)), "{took:?}");
+        tick();
+        let recorded = read("/v1/events?kind=secret.allowed");
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert!(read("/v1/inbox").is_empty());
+        drop(hub);
+        stop_serving(stop, &served);
     }
 
     /// A start says that it starts, and how far it is, from the lock of its home until it writes

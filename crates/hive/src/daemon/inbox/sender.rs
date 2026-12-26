@@ -813,6 +813,18 @@ pub fn steer_unheld(sessions: &[SessionId], learns: Learns) -> Problem {
     )
 }
 
+/// The refusal of an answer to a question about a text that `sanitizer.toml` allows, while the watch knows no process of
+/// any of `sessions`, the live sessions that are in the way and come to be known as `learns` says.
+pub fn allowed_unheld(sessions: &[SessionId], learns: Learns) -> Problem {
+    let (which, shown, helps) = unheld(sessions, learns, "answer again");
+    Problem::new(
+        ErrorCode::CommandRefused,
+        format!(
+            "Any session can have written the entry that the question is about, and the daemon does not know which process runs {which}, so the answer may come from there: answer it in the web UI, which hive open opens. Or have the daemon know the process first: hive sessions shows {shown} by the last characters of its id. {helps}"
+        ),
+    )
+}
+
 /// Why a request for `asked`, which only the person does, is not taken as the person's, or `None`
 /// where it is: `whose` its connection is, the live session that asked the item that it is about, or
 /// into which it is a prompt, or any one where it starts a session or confirms the standing rules, where

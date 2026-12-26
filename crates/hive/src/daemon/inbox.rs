@@ -149,6 +149,7 @@ use hive_store::projections::tree::Tree;
 use self::held::{Hold, Holds};
 use self::place::Folders;
 
+pub mod allowed;
 pub mod called;
 pub mod confirmed;
 pub mod held;

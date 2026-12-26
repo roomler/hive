@@ -2253,8 +2253,10 @@ fn a_launched_session_is_held_by_what_the_file_of_the_home_adds() {
         (1, 0)
     );
     hub.hub.define_sanitizer(allows.clone());
+    assert!(hub.hub.fall_due().is_none(), "the items are off");
     let line = said.taken();
-    let words = "hive daemon: what is allowed in `sanitizer.toml` passes `hive sanitize` alone.";
+    let words =
+        "hive daemon: what `sanitizer.toml` allows at line 5 has no yes of the person in the inbox";
     assert!(line.contains(words), "{line}");
     let held = answer_to(&mut hub, "asked", used);
     assert_eq!(held["decision"], "block", "{held}");
