@@ -104,7 +104,7 @@ pub trait HeldSessions: Send + Sync {
     ///
     /// A yes goes out only where the call that waits has the input of [`Says::Allow`], byte for byte, with
     /// words beside it or without. Where it has another nothing goes out, and the answer is told as
-    /// [`Outcome::ShownAnother`].
+    /// [`Outcome::ShownAnother`], and where the call that waits holds a secret, as [`Outcome::HoldsASecret`].
     ///
     /// # Errors
     ///
@@ -404,6 +404,12 @@ fn words(became: Result<Outcome, Unsaid>, session: SessionId) -> String {
         Ok(Outcome::AsksAQuestion) => format!(
             "was not given: the call asks a question, which a yes does not answer, and waits on in the session {session}"
         ),
+        Ok(Outcome::ShownAnother) => format!(
+            "was not given: the call that waits in the session {session} is not the one that its item showed, and it waits on until the person interrupts the session"
+        ),
+        Ok(Outcome::HoldsASecret) => format!(
+            "was not given: Hive keeps the call that waits in the session {session} masked, since it holds a secret or could not be searched for one. A yes would let another call run than the one that asked, and it waits on until the person interrupts the session"
+        ),
         Ok(Outcome::NotReached) => format!(
             "did not reach the session {session}, and is given again while its request waits"
         ),
@@ -412,10 +418,6 @@ fn words(became: Result<Outcome, Unsaid>, session: SessionId) -> String {
         ),
         Ok(Outcome::Unknown) => format!(
             "may have reached the session {session} and may not. It is given again while its request waits, and a session that has it takes it no second time. Where nothing more is said of it, the person looks at the session"
-        ),
-        // Outcome::ShownAnother, and a reason that the part gives later until it has words of its own here.
-        Ok(_) => format!(
-            "was not given: the call that waits in the session {session} is not the one that its item showed, and it waits on until the person interrupts the session"
         ),
         Err(Unsaid::NotHeld) => format!(
             "waits: the daemon does not hold the session {session} now, and gives it the answer once it does; or it holds the session and answers none of its version, which was not tested, and the person stops the session"

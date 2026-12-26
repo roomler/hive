@@ -3644,6 +3644,9 @@ fn started_parts(
     let mut started: Vec<Box<dyn Part>> = Vec::new();
     for mut part in parts::parts() {
         part.home_stands(stands);
+        if let Some(guard) = &guard {
+            part.masks_by(guard);
+        }
         if let Some(files) = files {
             part.may_launch_by(files, guard.as_ref());
         }
@@ -10155,6 +10158,51 @@ mod tests {
         }
         drop(parts);
         stop(started).expect("the daemon stops");
+    }
+
+    /// The start tells each part of the sanitizer of the daemon before it starts it, also with steer off: the part
+    /// that takes up a session of before does not say that it was given none.
+    #[test]
+    fn the_parts_of_a_daemon_are_given_its_sanitizer_before_they_start() {
+        use crate::daemon::launched::part::{KEPT, SESSIONS};
+        let home = TestHome::new("parts-that-mask").expect("a home of the test");
+        let started = started(&home);
+        let harness = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let id = "019af463-8f9b-7001-8203-04050607080a";
+        let folder = home.folder().join(SESSIONS).join(harness);
+        std::fs::create_dir_all(&folder).expect("the folder of a session");
+        let reach = serde_json::json!({"session": harness, "version": "2.1.4", "process": "one"});
+        let kept = serde_json::json!({
+            "session": id, "run": id, "agent": id, "reach": reach.to_string(),
+        });
+        std::fs::write(folder.join(KEPT), kept.to_string()).expect("its record");
+        let (diagnostics, said) = Diagnostics::new();
+        let stands: Stands = Arc::new(|| true);
+        let mut parts = started_parts(
+            home.folder(),
+            &stands,
+            None,
+            &diagnostics,
+            9,
+            &started.hub,
+            WAIT,
+        )
+        .expect("the parts start");
+        // The part takes the session up on a thread of its own, which a stop before that ends.
+        let (_open, pause) = mpsc::channel::<()>();
+        let deadline = hive_testkit::runner::process::Deadline::after(WAIT);
+        let mut log = said.taken();
+        while !log.contains(id) {
+            assert!(!deadline.passed(), "the session is not taken up: {log}");
+            let _ = pause.recv_timeout(std::time::Duration::from_millis(20));
+            log += &said.taken();
+        }
+        for part in parts.iter_mut().rev() {
+            part.stop();
+        }
+        drop(parts);
+        stop(started).expect("the daemon stops");
+        assert!(!log.contains("the seam of the sanitizer"), "{log}");
     }
 
     /// A daemon one of whose parts did not start says why, and removes its `api.json`. One whose home was

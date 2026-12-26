@@ -105,6 +105,13 @@ pub trait Part: Send {
         let _ = stands;
     }
 
+    /// Is told before its start of the sanitizer of the home, whatever the setting steer says: a session that Hive
+    /// launched runs on after that setting is turned off, and its keeper is handed what changes. A part that holds
+    /// no session leaves it.
+    fn masks_by(&mut self, guard: &HomeSanitizer) {
+        let _ = guard;
+    }
+
     /// Is told before its start what the definition files say (`defined.rs`), where the setting steer of the
     /// installation is on: with it off the daemon starts no session, and no part is told. A part that starts
     /// none leaves it. `guard` is the sanitizer of the home, by which it searches what it sends.

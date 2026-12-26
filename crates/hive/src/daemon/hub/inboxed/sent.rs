@@ -805,6 +805,7 @@ fn an_answer_with_an_end_goes_in_once() {
         Outcome::Gone,
         Outcome::AsksAQuestion,
         Outcome::ShownAnother,
+        Outcome::HoldsASecret,
     ] {
         let mut case = case(true, None);
         case.asks_on_stream();
@@ -819,7 +820,7 @@ fn an_answer_with_an_end_goes_in_once() {
         case.tick();
         assert!(case.holds.took().is_empty(), "{outcome:?}");
     }
-    assert_eq!(lines.len(), 4, "each is said in its own words: {lines:?}");
+    assert_eq!(lines.len(), 5, "each is said in its own words: {lines:?}");
 }
 
 /// What is to be given stands in the log alone, so a daemon that was killed before the answer arrived
