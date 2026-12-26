@@ -6,7 +6,7 @@
 //! restart all three are attached and none lost a turn.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{self, BufRead as _, BufReader};
+use std::io::{self, BufRead as _, BufReader, Read as _};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -27,8 +27,9 @@ use hive::daemon::launched::keeper::{
 };
 use hive::daemon::launched::part::{
     ACT_MOST, Answers, Given, Intake, KEPT, Keeper, LAUNCHING, LIMITS, Launched, Launching, Lets,
-    NotHeld, Outcome, PENDING, Pending, SESSIONS, SPENT, Versions, seek_in,
+    NotHeld, Outcome, PENDING, Pending, SESSIONS, SPENT, Versions,
 };
+use hive::daemon::launched::seeking::LOOK;
 use hive::daemon::launched::spawn::{AGAIN_MOST, KeeperSpawn};
 use hive::daemon::live::{Growth, Watch};
 use hive::daemon::parts::{Known, Log, Part, With};
@@ -1202,7 +1203,7 @@ fn a_launch_is_refused_naming_the_first_seam_that_the_daemon_is_not_given() {
     let home = Home::new("launched-part-seams").expect("a folder");
     let daemon = Daemon::new(home.folder());
     let every = every_seam(home.folder());
-    let steps: [(&str, Give); 8] = [
+    let steps: [(&str, Give); 9] = [
         ("placement (B36", |seams, every| {
             seams.placement.clone_from(&every.placement)
         }),
@@ -1226,6 +1227,9 @@ fn a_launch_is_refused_naming_the_first_seam_that_the_daemon_is_not_given() {
         }),
         ("store of bodies (B08", |seams, every| {
             seams.bodies.clone_from(&every.bodies)
+        }),
+        ("sanitizer (B30", |seams, every| {
+            seams.sanitizer.clone_from(&every.sanitizer);
         }),
     ];
     let mut seams = LaunchSeams::default();
@@ -1542,7 +1546,7 @@ fn a_kept_session_whose_keeper_does_not_answer_is_kept_and_asked_again_and_forgo
     let mut launched = part_asking(LaunchSeams::default(), home.folder(), &taken, 300);
     daemon.start(&mut launched);
     daemon.within("the part asks the keeper again", || {
-        daemon.diagnosed().matches("did not answer").count() >= 2
+        daemon.diagnosed().matches("and asked again in").count() >= 2
     });
     assert_eq!(
         launched.held(),
@@ -4410,7 +4414,8 @@ fn a_process_under_the_id_of_the_harness_created_at_another_time_than_the_harnes
 
 /// A clock of the daemon that moves an hour on at each reading, so that each pause of the part
 /// ends after one slice of its wait, and that counts its readings: each pause of the part's thread
-/// that takes the kept sessions up reads it twice.
+/// that takes the kept sessions up reads it twice, and so does each of the thread that hands their
+/// keepers what they search by.
 #[cfg(windows)]
 #[derive(Default)]
 struct Stepping(AtomicU64);
@@ -4429,12 +4434,12 @@ impl Clock for Stepping {
 
 #[cfg(windows)]
 impl Stepping {
-    /// Waits until the part's thread paused six more times, and so asked again at least five
-    /// times.
+    /// Waits until the threads of the part paused eighteen more times, one as often as the other, and so
+    /// the sessions were asked again at least five times.
     fn asked_again(&self, daemon: &Daemon) {
         let read = self.0.load(Ordering::SeqCst);
         daemon.within("the part asks again five times", || {
-            self.0.load(Ordering::SeqCst) >= read + 12
+            self.0.load(Ordering::SeqCst) >= read + 36
         });
     }
 }
@@ -6634,6 +6639,10 @@ fn a_slow_keeper_is_asked_after_a_growing_pause_in_which_another_session_goes_on
             taken.count(*session) == stream_lines(folder).len()
         });
     }
+    // What the keepers are handed at the start comes to the port of the test no more.
+    daemon.within("each keeper took what the vault holds", || {
+        again.handed().len() == 2
+    });
     let [(slow, slow_folder), (other, other_folder)] = &folders[..] else {
         panic!("two sessions are kept");
     };
@@ -7644,14 +7653,7 @@ impl Guarded for Growing {
 
     fn matcher(&self) -> Result<Matcher, Closed> {
         let guarded = 1 + usize::from(self.grown.load(Ordering::SeqCst));
-        let key = MatchKey::from_bytes([7; 32]);
-        let mut known = hive_vault::matcher::Known::under(key.id());
-        for (handle, value) in &PLANTED[..guarded] {
-            let handle = Handle::try_from((*handle).to_owned()).expect("a handle");
-            let prints = hive_vault::matcher::Known::prints_of(&key, &handle, value.as_bytes());
-            known.put(&handle, prints.expect("a long value"));
-        }
-        Ok(Matcher::of(key, known))
+        Ok(guarding(&PLANTED[..guarded]))
     }
 
     fn keeps_a_short_one(&self) -> Result<bool, Closed> {
@@ -7663,8 +7665,21 @@ impl Guarded for Growing {
     }
 }
 
-/// A vault of a test that cannot be read.
-struct Locked;
+/// The matcher of a vault that guards `values`.
+fn guarding(values: &[(&str, &str)]) -> Matcher {
+    let key = MatchKey::from_bytes([7; 32]);
+    let mut known = hive_vault::matcher::Known::under(key.id());
+    for (handle, value) in values {
+        let handle = Handle::try_from((*handle).to_owned()).expect("a handle");
+        let prints = hive_vault::matcher::Known::prints_of(&key, &handle, value.as_bytes());
+        known.put(&handle, prints.expect("a long value"));
+    }
+    Matcher::of(key, known)
+}
+
+/// A vault of a test that cannot be read until it is opened. As with a store of the system that was locked,
+/// no file of it changes as it opens.
+struct Locked(Arc<AtomicBool>);
 
 impl Guarded for Locked {
     /// The files of a home without a vault are another mark than none.
@@ -7673,7 +7688,11 @@ impl Guarded for Locked {
     }
 
     fn matcher(&self) -> Result<Matcher, Closed> {
-        Err(Closed("locked".into()))
+        if self.0.load(Ordering::SeqCst) {
+            Ok(guarding(&PLANTED))
+        } else {
+            Err(Closed("locked".into()))
+        }
     }
 
     fn keeps_a_short_one(&self) -> Result<bool, Closed> {
@@ -7685,8 +7704,26 @@ impl Guarded for Locked {
     }
 }
 
+/// A step in which the harness asks whether it may run a command that holds `value`.
+fn holding(call: &str, value: &str) -> Step {
+    Step::Permission {
+        id: call.into(),
+        tool: "Bash".into(),
+        input: format!("deploy --with {value}"),
+    }
+}
+
+/// The line of the stream of `folder` by which the session asked for the permission of `call`.
+fn line_of(folder: &Path, call: &str) -> String {
+    let named = format!("{call:?}");
+    (stream_lines(folder).into_iter())
+        .find(|line| line.contains("can_use_tool") && line.contains(&named))
+        .expect("the line of the request")
+}
+
 /// The keeper of a session that the part takes up again is handed what the vault holds then. Where the
-/// vault cannot be read the session is taken up all the same, and the log says by what it is searched.
+/// vault cannot be read the session is taken up all the same, the log says by what it is searched, and it
+/// is handed over once the vault opens.
 #[test]
 fn a_session_that_the_part_takes_up_again_is_searched_by_what_the_vault_holds_then() {
     let home = Home::new("launched-part-seeks").expect("a folder");
@@ -7697,34 +7734,75 @@ fn a_session_that_the_part_takes_up_again_is_searched_by_what_the_vault_holds_th
         vec![
             Step::Start { resumed_from: None },
             Step::Await(Awaited::FollowUp),
-            Step::Permission {
-                id: "call-1".into(),
-                tool: "Bash".into(),
-                input: "ls".into(),
-            },
+            holding("call-1", PLANTED[0].1),
+            Step::Await(Awaited::Answer),
+            holding("call-2", PLANTED[0].1),
             Step::Await(Awaited::Answer),
             Step::End { exit: 0 },
         ],
     );
     let taken = Arc::new(Taken::default());
     let first = part(every_seam(home.folder()), &kit, &taken);
-    let (daemon, first, session, folder, _) = asking_of(&home, daemon, first, taken);
-    let says = format!(
-        "what the session in {} writes is searched for secrets by what its keeper was given before",
-        folder.display()
+    let (mut daemon, first, session, folder, _) = asking_of(&home, daemon, first, taken);
+    assert!(
+        line_of(&folder, "call-1").contains(PLANTED[0].1),
+        "no vault guards it yet"
     );
-    assert!(!daemon.diagnosed().contains(&says));
+    let said = |what: &str| {
+        format!("what the session {session} writes is searched for secrets by what {what}")
+    };
+    let before = said("its keeper was given before");
+    let now = said("the vault and sanitizer.toml hold now");
+    assert!(!daemon.diagnosed().contains(&before));
     drop(first);
+    let clock = SimulatedClock::new(SystemClock.now());
+    daemon.clock = Arc::new(clock.clone());
+    let opens = Arc::new(AtomicBool::new(false));
+    let vault = Box::new(Locked(Arc::clone(&opens)));
     let mut seams = every_seam(home.folder());
-    seams.sanitizer = Some(HomeSanitizer::over(Box::new(Locked), Arc::new(SystemClock)));
-    let mut again = part(seams, &kit, &Arc::new(Taken::default()));
+    seams.sanitizer = Some(HomeSanitizer::over(vault, Arc::new(clock.clone())));
+    let taken = Arc::new(Taken::default());
+    let mut again = part(seams, &kit, &taken);
     daemon.start(&mut again);
+    let second = || {
+        let second = hive_core::time::Duration::from_millis(1_000);
+        clock.advance(second.expect("a duration"));
+    };
     daemon.within("the log says by what the session is searched", || {
-        daemon.diagnosed().contains(&says)
+        second();
+        daemon.diagnosed().contains(&before)
     });
     assert_eq!(again.held(), [session]);
+    assert!(!daemon.diagnosed().contains(&now));
+    opens.store(true, Ordering::SeqCst);
+    daemon.within("the keeper is asked again until it took it", || {
+        second();
+        daemon.diagnosed().contains(&now)
+    });
+    assert_eq!(
+        daemon.diagnosed().matches(&before).count(),
+        1,
+        "the log says the same at each ask: look at HandedOver::told in crates/hive/src/daemon/launched/seeking.rs"
+    );
+    let judged = became(judged_of(
+        a_record(&daemon),
+        &again.answers(),
+        session,
+        "call-1",
+        Judged::No,
+    ));
+    assert_eq!(judged, Outcome::Reached);
+    daemon.within("the session goes on after the no", || {
+        asked_for(&taken, session, &folder, "call-2")
+    });
+    let line = line_of(&folder, "call-2");
+    assert!(
+        line.contains(PLANTED[0].0) && !line.contains(PLANTED[0].1),
+        "{line}"
+    );
     drop(again);
-    // A daemon that is given no sanitizer says what it does not look for in a session that it holds from before.
+    // A daemon that is given no sanitizer launches nothing, and says what it does not look for in a session
+    // that it holds from before.
     let without = "not for what sanitizer.toml adds";
     assert!(!daemon.diagnosed().contains(without));
     let mut seams = every_seam(home.folder());
@@ -7737,13 +7815,14 @@ fn a_session_that_the_part_takes_up_again_is_searched_by_what_the_vault_holds_th
     assert_eq!(again.held(), [session]);
 }
 
-/// What a launched session writes is stored with the handle in the place of a value. A yes to a call that
-/// holds one is refused with its reason and the call waits on, since the session would run another call than
-/// it asked for. A value that the person puts into the vault while the session runs is masked as well once
-/// it was handed over, and a session whose keeper did not take it is named.
+/// A value that the person puts into the vault while a session runs is masked in what the session writes
+/// from the next look on: a second later by the clock of the daemon, and for no longer than a keeper takes to
+/// be told of it. What was written before stays as it is.
 #[test]
-fn a_session_that_the_part_holds_stores_no_value_of_the_vault() {
-    let home = Home::new("launched-part-masked").expect("a folder");
+fn a_value_that_comes_into_the_vault_while_a_session_runs_is_masked_from_the_next_look_on() {
+    /// How often the session asks, a twentieth of a second apart, for a keeper that is told late.
+    const ASKS: usize = 200;
+    let home = Home::new("launched-part-grows").expect("a folder");
     let _ends = Ends(home.folder().to_owned());
     let kit = installed(home.folder());
     let grown = Arc::new(AtomicBool::new(false));
@@ -7751,10 +7830,160 @@ fn a_session_that_the_part_holds_stores_no_value_of_the_vault() {
         home: home.folder().to_owned(),
         grown: Arc::clone(&grown),
     };
-    let holding = |call: &str, value: &str| Step::Permission {
-        id: call.into(),
-        tool: "Bash".into(),
-        input: format!("deploy --with {value}"),
+    let mut steps = vec![
+        Step::Start { resumed_from: None },
+        Step::Await(Awaited::FollowUp),
+    ];
+    for n in 1..=ASKS {
+        steps.push(holding(&format!("call-{n}"), PLANTED[1].1));
+        steps.push(Step::Await(Awaited::Answer));
+    }
+    steps.push(Step::End { exit: 0 });
+    let mut daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
+    let clock = SimulatedClock::new(SystemClock.now());
+    daemon.clock = Arc::new(clock.clone());
+    let taken = Arc::new(Taken::default());
+    let mut seams = every_seam(home.folder());
+    seams.sanitizer = Some(HomeSanitizer::over(
+        Box::new(vault),
+        Arc::new(clock.clone()),
+    ));
+    let launched = part(seams, &kit, &taken);
+    let (daemon, launched, session, folder, taken) = asking_of(&home, daemon, launched, taken);
+    let answers = launched.answers();
+    // The line of the request behind that of `n`.
+    let next = |n: usize| {
+        let call = format!("call-{n}");
+        let judged = judged_of(a_record(&daemon), &answers, session, &call, Judged::No);
+        assert_eq!(became(judged), Outcome::Reached);
+        let call = format!("call-{}", n + 1);
+        daemon.within("the session asks again", || {
+            asked_for(&taken, session, &folder, &call)
+        });
+        line_of(&folder, &call)
+    };
+    let is_masked = |line: &str| {
+        assert_ne!(
+            line.contains(PLANTED[1].0),
+            line.contains(PLANTED[1].1),
+            "{line}"
+        );
+        line.contains(PLANTED[1].0)
+    };
+    grown.store(true, Ordering::SeqCst);
+    assert!((1..4).all(|n| !is_masked(&next(n))), "the clock stands");
+    let look = hive_core::time::Duration::from_millis(LOOK).expect("a duration");
+    clock.advance(look);
+    let (_open, pause) = mpsc::channel::<()>();
+    let first = (4..ASKS - 1).find(|&n| {
+        let _ = pause.recv_timeout(Duration::from_millis(50));
+        is_masked(&next(n))
+    });
+    let first = first.expect(
+        "one look is enough: look at Seeker::run in crates/hive/src/daemon/launched/seeking.rs",
+    );
+    assert!(is_masked(&next(first + 1)));
+    let in_the_clear = |line: &String| line.contains(PLANTED[1].1);
+    assert!(
+        stream_lines(&folder).iter().any(in_the_clear),
+        "what was written stays"
+    );
+    assert!(!daemon.diagnosed().contains(PLANTED[1].1));
+}
+
+/// A keeper that takes the connection and says nothing holds up no other: the one of another session is handed
+/// what changed at the same look.
+#[test]
+fn a_keeper_that_says_nothing_holds_up_no_other_that_is_handed_a_value() {
+    let home = Home::new("launched-part-two-grow").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (mut daemon, launched, _, _) = one_session(&home, &kit, turns(1));
+    daemon
+        .ask(
+            &launched,
+            "sessions.launch",
+            None,
+            &launch_body("Pick the pears."),
+        )
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status));
+    daemon.within("the other session is launched", || {
+        launched.held().len() == 2
+    });
+    let folders: Vec<(SessionId, PathBuf)> = kept_folders(home.folder()).into_iter().collect();
+    for (_, folder) in &folders {
+        daemon.within("each session takes its brief", || {
+            stream_lines(folder).len() >= 2
+        });
+    }
+    drop(launched);
+    let clock = SimulatedClock::new(at());
+    daemon.clock = Arc::new(clock.clone());
+    let grown = Arc::new(AtomicBool::new(false));
+    let vault = Growing {
+        home: home.folder().to_owned(),
+        grown: Arc::clone(&grown),
+    };
+    let mut seams = every_seam(home.folder());
+    seams.sanitizer = Some(HomeSanitizer::over(
+        Box::new(vault),
+        Arc::new(clock.clone()),
+    ));
+    let mut again = part(seams, &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut again);
+    daemon.within("each keeper took what the vault holds", || {
+        again.handed().len() == 2
+    });
+    // The silent one is the first in the order of the ids, in which they are asked.
+    let [(_, silent), (other, _)] = &folders[..] else {
+        panic!("two sessions are kept");
+    };
+    let (listener, own) = in_the_place_of(silent);
+    listener.set_nonblocking(true).expect("the port");
+    grown.store(true, Ordering::SeqCst);
+    clock.advance(hive_core::time::Duration::from_millis(LOOK).expect("a duration"));
+    let mut held = None;
+    daemon.within("the silent keeper is asked", || {
+        held = listener.accept().ok().map(|(stream, _)| stream);
+        held.is_some()
+    });
+    let mut held = held.expect("a connection");
+    daemon.within("the other keeper took what the vault holds now", || {
+        again.handed() == [*other]
+    });
+    // The silent one was not given up before that: its connection still stands.
+    held.set_nonblocking(true)
+        .expect("a look that waits for nothing");
+    let mut asked = [0; 4096];
+    let ends = loop {
+        match held.read(&mut asked) {
+            Ok(0) => break None,
+            Ok(_) => {}
+            Err(why) => break Some(why.kind()),
+        }
+    };
+    assert_eq!(ends, Some(io::ErrorKind::WouldBlock));
+    std::fs::write(silent.join(REACH), own).expect("the reach");
+    drop(held);
+    drop(listener);
+    let second = hive_core::time::Duration::from_millis(LOOK).expect("a duration");
+    daemon.within("the first one is asked again until it took it", || {
+        clock.advance(second);
+        again.handed().len() == 2
+    });
+}
+
+/// What a launched session writes is stored with the handle in the place of a value. A yes to a call that
+/// holds one is refused with its reason and the call waits on, since the session would run another call than
+/// it asked for.
+#[test]
+fn a_session_that_the_part_holds_stores_no_value_of_the_vault() {
+    let home = Home::new("launched-part-masked").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let vault = Growing {
+        home: home.folder().to_owned(),
+        grown: Arc::new(AtomicBool::new(true)),
     };
     let daemon = Daemon::new(home.folder()).with_kit(
         &kit,
@@ -7770,8 +7999,7 @@ fn a_session_that_the_part_holds_stores_no_value_of_the_vault() {
     );
     let taken = Arc::new(Taken::default());
     let mut seams = every_seam(home.folder());
-    let sanitizer = HomeSanitizer::over(Box::new(vault), Arc::new(SystemClock));
-    seams.sanitizer = Some(sanitizer.clone());
+    seams.sanitizer = Some(HomeSanitizer::over(Box::new(vault), Arc::new(SystemClock)));
     let launched = part(seams, &kit, &taken);
     let (daemon, launched, session, folder, taken) = asking_of(&home, daemon, launched, taken);
     let answers = launched.answers();
@@ -7784,13 +8012,7 @@ fn a_session_that_the_part_holds_stores_no_value_of_the_vault() {
             judged,
         ))
     };
-    let line_of = |call: &str| {
-        let mut lines = stream_lines(&folder).into_iter();
-        lines
-            .find(|line| line.contains("can_use_tool") && line.contains(call))
-            .expect("the line of the request")
-    };
-    let first = line_of("call-1");
+    let first = line_of(&folder, "call-1");
     assert!(
         first.contains(PLANTED[0].0) && first.ends_with(r#""hive_masked":true}"#),
         "{first}"
@@ -7809,15 +8031,11 @@ fn a_session_that_the_part_holds_stores_no_value_of_the_vault() {
     daemon.within("the daemon's log says why", || {
         daemon.diagnosed().contains("the call holds a secret")
     });
-
-    grown.store(true, Ordering::SeqCst);
-    let handed = seek_in(home.folder(), &sanitizer).expect("the sessions list");
-    assert_eq!(handed, [], "a keeper did not take the new value");
     assert_eq!(given("call-1", Judged::No), Outcome::Reached);
     daemon.within("the session goes on after the no", || {
         asked_for(&taken, session, &folder, "call-2")
     });
-    assert!(line_of("call-2").contains(PLANTED[1].0));
+    assert!(line_of(&folder, "call-2").contains(PLANTED[1].0));
     assert_eq!(given("call-2", Judged::No), Outcome::Reached);
     daemon.within("the session ends", || !folder.join(REACH).exists());
     let stored = stream_lines(&folder).join("\n");
@@ -7828,16 +8046,6 @@ fn a_session_that_the_part_holds_stores_no_value_of_the_vault() {
         );
         assert!(!daemon.diagnosed().contains(value));
     }
-    let handed = seek_in(home.folder(), &sanitizer).expect("the sessions list");
-    assert_eq!(handed, [], "a session that ended writes nothing more");
-    // One whose keeper went without a word may write on.
-    std::fs::write(folder.join(TREE), "{}").expect("a record that was left");
-    let handed = seek_in(home.folder(), &sanitizer).expect("the sessions list");
-    assert_eq!(handed.len(), 1, "{handed:?}");
-    assert_eq!(
-        (&handed[0].folder, handed[0].session),
-        (&folder, Some(session))
-    );
 }
 
 /// A launched session asks for two permissions and then a question. The person's yes and no, each
@@ -9488,7 +9696,8 @@ enum Loses {
 }
 
 /// Puts a way to the keeper of the session in `folder` in its place, which proves itself and then
-/// loses what `loses` says, and gives the bytes of the keeper's own reach and the count of the asks.
+/// loses what `loses` says, and gives the bytes of the keeper's own reach and the count of the asks. What the
+/// part hands the keeper by itself, as the vault changes, goes through and is no ask of these tests.
 fn lossy_keeper(folder: &Path, loses: Loses) -> (Vec<u8>, Arc<AtomicUsize>) {
     use std::io::Write as _;
     let (listener, own) = in_the_place_of(folder);
@@ -9513,8 +9722,15 @@ fn lossy_keeper(folder: &Path, loses: Loses) -> (Vec<u8>, Arc<AtomicUsize>) {
             pass(&mut from_near, Some(&far));
             pass(&mut from_far, Some(&near));
             pass(&mut from_near, Some(&far));
-            let asked = (!matches!(loses, Loses::Ask)).then_some(&far);
-            pass(&mut from_near, asked);
+            let ask = pass(&mut from_near, None);
+            let hands_over = ask.contains(r#""ask":"seek""#);
+            if hands_over || !matches!(loses, Loses::Ask) {
+                let _ = (&far).write_all(ask.as_bytes());
+            }
+            if hands_over {
+                pass(&mut from_far, Some(&near));
+                continue;
+            }
             // Counted before the part is told anything.
             count.fetch_add(1, Ordering::SeqCst);
             match loses {

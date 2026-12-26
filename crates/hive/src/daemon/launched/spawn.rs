@@ -21,9 +21,8 @@
 //!   the daemon was down loses none of its lines.
 //! - **seek:** gives a running keeper what the output of its session is searched by from then on
 //!   ([`seek`]). A start hands it over with the spec, and starts nothing while the vault
-//!   cannot be read: nobody could take its values out of what the session writes. Whoever takes a session
-//!   up again hands it over as well ([`KeeperSpawn::seeks_again`]), since the vault may have changed while
-//!   no daemon ran.
+//!   cannot be read: nobody could take its values out of what the session writes. The part hands it over
+//!   as the vault changes, and to the sessions that it takes up again ([`super::seeking`]).
 //! - **version:** runs the program with `--version`, with the environment of the plan, and reads
 //!   its answer within [`ANSWER_WAIT`]; a program that still runs then is killed.
 //!

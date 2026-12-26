@@ -252,8 +252,8 @@ pub struct LaunchSeams {
     /// The store of bodies, in which the text of a prompt is kept: B08 behind B30.
     pub bodies: Option<Arc<dyn Bodies>>,
     /// The sanitizer of the home, by which the keeper of a session masks what the session writes: B30. It has
-    /// to be the one that is given what the file `sanitizer.toml` adds. Without one a session is searched by the
-    /// vault of the home and by the patterns that ship with Hive.
+    /// to be the one that is given what the file `sanitizer.toml` adds. Without one no session is launched,
+    /// and one that was launched before is searched by the vault of the home alone.
     pub sanitizer: Option<HomeSanitizer>,
 }
 
@@ -299,7 +299,7 @@ fn refused(message: &str) -> Answer {
 
 impl LaunchSeams {
     /// The refusal of a launch for the first seam of the table of the module doc that is missing,
-    /// then the program and the store of bodies.
+    /// with the program and the store of bodies before the sanitizer.
     fn launch_missing(&self) -> Option<Answer> {
         const LAUNCHES: &str = "launches no session";
         if self.placement.is_none() {
@@ -331,7 +331,10 @@ impl LaunchSeams {
         if self.program.is_none() {
             return Some(refused(NO_PROGRAM));
         }
-        self.bodies_missing("launches no session")
+        self.bodies_missing(LAUNCHES).or_else(|| {
+            let missing = || missing("sanitizer", "B30, the sanitizer", LAUNCHES);
+            self.sanitizer.is_none().then(missing)
+        })
     }
 
     /// The refusal of a command that keeps a text, where the store of bodies is missing.
