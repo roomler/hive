@@ -125,6 +125,17 @@ pub fn rules(guards: &Arc<dyn Guards>) -> Vec<Arc<dyn Rule>> {
     ]
 }
 
+/// Whether one of the rules stands at `point`, so that what the daemon knows is asked there.
+pub fn stand_at(point: Point) -> bool {
+    matches!(
+        point,
+        Point::PromptSubmitted
+            | Point::ToolAboutToRun
+            | Point::WorkerAboutToStart
+            | Point::ToolResultBack
+    )
+}
+
 /// The rule that is asked after every other, so that each refusal stands and is not turned into a question.
 pub fn last(guards: &Arc<dyn Guards>) -> Arc<dyn Rule> {
     let calls = &[Point::ToolAboutToRun];
