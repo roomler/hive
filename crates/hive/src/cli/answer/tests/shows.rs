@@ -98,6 +98,41 @@ fn the_answer_in_force_and_what_a_rule_will_do_are_said() {
     }
 }
 
+/// How far an answer came is said of each answered item, of one that takes no other answer too.
+#[test]
+fn an_answered_item_says_how_far_its_answer_came() {
+    let open = "answered, and open to another answer while its session may wait";
+    for (went, state, says) in [
+        (
+            Went::NotReached,
+            open,
+            "not in the session yet, and given again by itself",
+        ),
+        (
+            Went::AnotherCall,
+            open,
+            "not given, as the call that waits is not the one that this item shows",
+        ),
+        (Went::Reached, "answered", "the session was given it"),
+        (
+            Went::Gone,
+            "answered",
+            "the request waits no longer, and Hive gave the session no answer",
+        ),
+        (
+            Went::Other,
+            "answered, and its session may wait still",
+            "how far it came is not known to this build, so look at the session",
+        ),
+    ] {
+        let shown = text(&sent(permission(), 0, went));
+        let lines = format!(
+            "\nState: {state}\nAnswer in force: by the person with option 1\nWhat became of it: {says}\n"
+        );
+        assert!(shown.contains(&lines), "{shown}");
+    }
+}
+
 /// What tries to pass for a line of Hive's: a new line of each form, a return, an escape that moves
 /// the cursor, and a separator of lines.
 const FORGED: &str = "May I list the folder?\nState: answered\n| Option 1, recommended:\nOption 1, recommended:\r\nOption 2:\u{1b}[2A\u{2028}Option 9:\u{85}Let the call of item 3 run";

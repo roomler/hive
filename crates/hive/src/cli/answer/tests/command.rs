@@ -976,6 +976,78 @@ fn an_answer_names_what_it_read_and_a_deferral_counts_from_the_reading() {
     );
 }
 
+/// An answered item takes another answer while its session may wait: the refusal goes with the event of the
+/// answer in force, after the person read whose place it takes. What was given already is not sent a second
+/// time, nor a yes to a call that takes none.
+#[test]
+fn an_answer_that_may_not_have_arrived_is_changed_and_never_given_twice() {
+    let waiting = [
+        Went::OnItsWay,
+        Went::NotReached,
+        Went::NeedsWords,
+        Went::AnotherCall,
+        Went::RuleOver,
+        Went::Unknown,
+    ];
+    let given = |item: &InboxItemView, words: &[&str]| {
+        run_as(At::Terminal("yes\n"), inbox(item), words, &took)
+    };
+    for went in waiting {
+        let item = sent(permission(), 0, went.clone());
+        let ran = given(&item, &["answer", "3", "no"]);
+        assert_eq!(ran.code, Code::Done, "{went:?}: {}", ran.errors);
+        let body = json!({"choice": 1, "text": null, "seen": EVENT});
+        assert_eq!(ran.sent, [(path("answer"), body)], "{went:?}");
+        let place = "This takes the place of the answer by the person with option 1.\n";
+        assert!(ran.errors.contains(place), "{went:?}: {}", ran.errors);
+
+        let ran = given(&item, &["answer", "3", "yes"]);
+        assert_eq!((ran.code, ran.sent.len()), (Code::Failed, 0), "{went:?}");
+        // A yes to a call that takes none is given by nobody any more: the person refuses the call.
+        let takes_none = matches!(went, Went::NeedsWords | Went::AnotherCall);
+        let already = "you gave this answer to item 3 already";
+        let refuses = format!("hive answer {ITEM} no refuses it");
+        let says = (ran.errors.contains(already), ran.errors.contains(&refuses));
+        assert_eq!(says, (!takes_none, takes_none), "{went:?}: {}", ran.errors);
+
+        let ran = given(&item, &["answer", "3", "--defer", "2h"]);
+        assert_eq!((ran.code, ran.sent.len()), (Code::Done, 1), "{went:?}");
+    }
+
+    // The answer to give after a word of a later version nobody knows here.
+    let later = sent(permission(), 0, Went::Other);
+    let ran = given(&later, &["answer", "3", "no"]);
+    assert_eq!((ran.code, ran.sent.len()), (Code::Failed, 0));
+    let looks = "Item 3 was answered, and how far that came is not known to this build";
+    assert!(ran.errors.contains(looks), "{}", ran.errors);
+
+    // The yes of a rule that stands no more is not the person's: theirs goes in.
+    let mut ruled = taken(permission(), 0);
+    ruled.state = ItemState::Answered;
+    ruled.answer.as_mut().expect("an answer").went = Some(Went::RuleOver);
+    assert_eq!(given(&ruled, &["answer", "3", "yes"]).sent.len(), 1);
+
+    // To another call than the one that was shown goes no yes at all, whoever gave the first.
+    for (went, why) in [
+        (Went::NeedsWords, "the call of item 3 asks a question"),
+        (
+            Went::AnotherCall,
+            "the call that waits is not the one that item 3 shows",
+        ),
+    ] {
+        ruled.answer.as_mut().expect("an answer").went = Some(went.clone());
+        let ran = given(&ruled, &["answer", "3", "yes"]);
+        assert_eq!((ran.code, ran.sent.len()), (Code::Failed, 0), "{why}");
+        assert!(ran.errors.contains(why), "{}", ran.errors);
+        let refuses = format!("hive answer {ITEM} no refuses it");
+        assert!(ran.errors.contains(&refuses), "{}", ran.errors);
+        assert_eq!(given(&ruled, &["answer", "3", "no"]).sent.len(), 1);
+        // No answer that ended so is given again, so a refusal goes in also after one of the person.
+        let refused = sent(permission(), 1, went);
+        assert_eq!(given(&refused, &["answer", "3", "no"]).sent.len(), 1);
+    }
+}
+
 #[test]
 fn an_item_that_no_longer_waits_is_not_asked_about() {
     for (state, why) in [

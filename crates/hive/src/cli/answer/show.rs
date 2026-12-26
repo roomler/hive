@@ -26,6 +26,7 @@ use hive_core::decider::Decider;
 use hive_core::needs::NeedsYouKind;
 use hive_core::time::Timestamp;
 use hive_tui::draw::layout::cut_path;
+use hive_tui::page::needs;
 
 use crate::cli::out::figure;
 use crate::cli::out::text::{CUT, WIDTH, printable};
@@ -230,6 +231,10 @@ fn stands(text: &mut String, item: &InboxItemView, at: Timestamp, fit: Fit) {
     let state = match item.state {
         ItemState::Open => "open, nobody answered it",
         ItemState::Taken => "answered by a rule, and open to be overturned",
+        ItemState::Answered if item.answerable() => {
+            "answered, and open to another answer while its session may wait"
+        }
+        ItemState::Answered if item.listed() => "answered, and its session may wait still",
         ItemState::Answered => "answered",
         ItemState::Expired => "expired",
         ItemState::Withdrawn => "withdrawn, as what it asked about went away",
@@ -238,6 +243,9 @@ fn stands(text: &mut String, item: &InboxItemView, at: Timestamp, fit: Fit) {
     let _ = writeln!(text, "State: {state}");
     if let Some(given) = in_force(item) {
         let _ = writeln!(text, "Answer in force: by {given}");
+    }
+    if let Some(went) = item.answer.as_ref().and_then(needs::went) {
+        let _ = writeln!(text, "What became of it: {went}");
     }
     if let Some(until) = item.aside_until {
         let _ = writeln!(text, "Put aside until: {until}");

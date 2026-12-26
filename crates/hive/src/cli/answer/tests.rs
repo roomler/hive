@@ -121,6 +121,24 @@ fn taken(mut item: InboxItemView, choice: u32) -> InboxItemView {
     item
 }
 
+/// `item`, answered by the person with the option at the place `choice`, where the answer came as far as
+/// `went` on its way to the session.
+fn sent(mut item: InboxItemView, choice: u32, went: Went) -> InboxItemView {
+    item.state = ItemState::Answered;
+    let mut answer = AnswerInForce::new(
+        EVENT.parse().expect("an event"),
+        serde_json::from_value::<Decider>(serde_json::json!({
+            "kind": "person", "person": "019af463-8f9b-7004-8203-040506070809",
+        }))
+        .expect("a decider"),
+        fake::AT.parse().expect("a time"),
+        Some(choice),
+    );
+    answer.went = Some(went);
+    item.answer = Some(answer);
+    item
+}
+
 /// `item` with no word of it held by the daemon.
 fn wordless(mut item: InboxItemView) -> InboxItemView {
     item.said = None;
