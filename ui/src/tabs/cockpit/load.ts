@@ -44,6 +44,9 @@
 // the start of today, no account and no item of the inbox (`holdsNothing`), it asks the list of the
 // runs that ended with no time, a page of one, last; a load that holds anything asks nothing more.
 //
+// While an answer is on its way to its session the inbox alone is read again (`readInbox`), since how far it came
+// changes with no event.
+//
 // A load after a mark asks only what the mark makes stale: the lists, and the trees of the marked
 // runs. It keeps the rest of the load before, and drops the tree of a run that left the page, and
 // of a run that ended while the page showed it and that the person did not open, as a load of a new
@@ -193,6 +196,17 @@ async function inboxOf(api: Api, asking: Asking): Promise<Inbox> {
     if (error instanceof Unreached) return { read: "failed", why: error.message };
     throw error;
   }
+}
+
+/** Reads the inbox again by itself, over the load `before`, which stands with its time, its cursors and the projects
+ * that it was narrowed to, also where the person chose others and the load of those has not come. It gives
+ * `before` itself where the inbox is as it was, so that nothing is drawn anew, and `null` where the read brought no
+ * answer. */
+export async function readInbox(api: Api, asking: Asking, before: Loaded): Promise<Loaded | null> {
+  const inbox = await inboxOf(api, { ...asking, chosen: before.chosen });
+  if (inbox.read !== "whole") return null;
+  const what = (one: Inbox): string => (one.read === "whole" ? JSON.stringify([one.page.items, one.page.next ?? null]) : "");
+  return what(inbox) === what(before.inbox) ? before : { ...before, inbox };
 }
 
 /** The time since which the runs that ended today are asked: the start of `today` in `zone`, as

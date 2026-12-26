@@ -11,6 +11,7 @@
 
 import type { ItemState } from "../../../api/generated.ts";
 import type { RunTone } from "../../../shell/words.ts";
+import type { WentWord } from "./went.ts";
 
 /** The head of the page. */
 export interface HeadRow {
@@ -33,9 +34,12 @@ export interface NeedRow {
   item: string | null;
   /** Where the item stands, as the API says it, or nothing for a session that no item names. */
   state: ItemState | null;
+  /** How far the answer in force of the item came on its way to its session, as the API says it, or nothing
+   * where it says nothing of it (`./went.ts`). */
+  went: WentWord | null;
   /** Whether it waits for the person: a session that waits, an item that is open or that a rule took,
-   * and one in a state that this page does not know, which may. A row that does not is no alarm, and
-   * the count of the panel leaves it out. */
+   * one in a state that this page does not know, which may, and an answered one whose answer asks something
+   * of the person again. A row that does not is no alarm, and the count of the panel leaves it out. */
   waits: boolean;
   /** The session that waits, or nothing for an item of no session, such as a plan, and for one whose
    * session ended, as a failure, on which no part can act. */
@@ -65,8 +69,9 @@ export interface NeedRow {
   /** What its next message costs once the cache is cold: `$4.10`. */
   coldStart: string | null;
   /** What more an item says, each in a few words: `3 blocked`, `a late answer costs $4.10`, `put
-   * aside until 22:15`, `answered by the rule late-yes`. Of an item that waits no more it is what
-   * became of it alone: `answered`. */
+   * aside until 22:15`, `answered by the rule late-yes`. Of an answered item whose session may wait still they begin with
+   * that and with how far the answer came. Of an item that waits no more it is what became of it alone:
+   * `answered`. */
   notes: string[];
   /** The words of the item, or nothing for a session that no item names. */
   said: SaidRow | null;

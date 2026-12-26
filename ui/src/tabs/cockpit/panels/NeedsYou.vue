@@ -9,8 +9,9 @@ the parts, in which the person answers. Where the API cut a list, the
 count says `+` and the foot says that there are more. Where the read of the inbox failed, the panel
 says so and never that nothing needs the person. While the sanitizer is closed, a line above the rows
 says for how long, what the person does, and why. It is no live region, since its minutes change. An item that waits no more says what became of it, is
-no alarm and is left out of the count. A part beside a row is given the session, the `id`, and the item
-with its state, each where the row has one, with the agent, the run and the node by which the person
+no alarm and is left out of the count. An answered item whose session may wait still says how far its answer
+came, and is an alarm only where that asks something of the person again. A part beside a row is given the
+session, the `id`, and the item with its state and how far its answer came, `went`, each where the row has one, with the agent, the run and the node by which the person
 tells the session from another. -->
 <script setup lang="ts">
 import type { CockpitPart } from "../parts.ts";
@@ -46,7 +47,7 @@ defineProps<{ rows: NeedRow[]; more: boolean; unread: boolean; sanitizer: string
           <template v-if="row.said.answer !== null"><p class="label">answered</p><Words :text="row.said.answer" of="the answer in force" /></template>
         </div>
         <p v-if="row.unseen.length > 0" class="alarm unseen">{{ row.unseen.join(" ") }}</p>
-        <template v-for="part in parts" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'row'" :id="row.session" :item="row.item" :state="row.state" :worker="row.worker" :name="row.agent" :run="row.run" :node="row.node" /></template>
+        <template v-for="part in parts" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'row'" :id="row.session" :item="row.item" :state="row.state" :went="row.went" :worker="row.worker" :name="row.agent" :run="row.run" :node="row.node" /></template>
       </li>
     </ol>
     <p v-if="more" class="more">{{ rows.some((row) => row.item !== null) ? MORE_ITEMS : MORE_NEEDS }}</p>

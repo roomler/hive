@@ -257,6 +257,71 @@ test("a log released while the page is open ends on the figures of its last chec
   }
 });
 
+test("how far an answer came is read again with no event, which draws its word, takes no focus and asks the inbox alone", async () => {
+  const LOG = "export-214";
+  await within(LOG, async (running, browser, tabs) => {
+    const [before, last] = checkpoints(LOG).slice(-2) as [number, number];
+    await release(running, before);
+    const tab = await tabOf(running, browser, tabs);
+    await open(running, tab);
+    await tab.wait(".cockpit[data-cursor] .panel.needs");
+    // No golden log says what became of an answer, so the page reads an item of its last checkpoint as answered now, its
+    // answer as far as the flow says, for as long as the flow says one.
+    await tab.run(`{
+      globalThis.word = "on_its_way";
+      const json = Response.prototype.json, text = Response.prototype.text;
+      const other = (body, url) => {
+        if (new URL(url).pathname !== "/v1/inbox") return body;
+        const [first, ...rest] = body.items;
+        if (first === undefined) return body;
+        if (globalThis.word === null) return { ...body, items: rest };
+        globalThis.since ??= body.at;
+        const answer = { event: first.item, at: globalThis.since, by: { kind: "person", person: first.item }, choice: 0, went: { kind: globalThis.word } };
+        return { ...body, items: [{ ...first, state: "answered", answer }, ...rest] };
+      };
+      Response.prototype.json = async function () { return other(await json.call(this), this.url); };
+      Response.prototype.text = async function () { const body = await text.call(this); try { return JSON.stringify(other(JSON.parse(body), this.url)); } catch { return body; } };
+      null
+    }`);
+    await release(running, last);
+    const [item] = ((await running.ask("/v1/inbox")) as { items: { item: string }[] }).items;
+    const row = `.cockpit .panel.needs li[data-id="${item!.item}"]`;
+    const says = (word: string): Promise<unknown> => tab.waitFor(([of, want]) => [...document.querySelectorAll(`${of} .note`)].some((note) => note.textContent === want), [`${row}`, word] as const);
+    await says("on its way to the session");
+    const counted = async (): Promise<string> => (await tab.texts("#needs-title"))[0]!;
+    const rows = (await tab.texts(".cockpit .panel.needs > ol > li")).length;
+    const count = await counted();
+
+    // The session of the row keeps its buttons, and the one that has the focus keeps it.
+    const stop = `${row} button[aria-label^="Stop "]`;
+    await tab.focus(stop);
+    const focused = await tab.focused();
+    assert.equal(focused.role, "button");
+    /** Lets the answer come as far as `word`, waits until the row says `note`, and gives the routes asked for it. */
+    const comes = async (word: string, note: string): Promise<string[]> => {
+      const asked = tab.requests().length;
+      await tab.run(`globalThis.word = ${JSON.stringify(word)}; null`);
+      await says(note);
+      return [...new Set(tab.requests().slice(asked).map((sent) => new URL(sent.target).pathname))];
+    };
+    // The events of the release may still bring a load of the lists. Once they brought the last, no event comes.
+    let asks: string[] = [];
+    for (let turn = 0; turn < 10 && asks.join() !== "/v1/inbox"; turn += 1) {
+      asks = await (turn % 2 === 0 ? comes("not_reached", "not in the session yet, and given again by itself") : comes("on_its_way", "on its way to the session"));
+    }
+    assert.deepEqual(asks, ["/v1/inbox"], "the inbox alone is asked");
+    for (const [word, note] of [["needs_words", "not given, as the call asks a question, which a yes does not answer"], ["a_later_word", "how far it came is not known to this page, so look at the session"]] as const) {
+      assert.deepEqual(await comes(word, note), ["/v1/inbox"]);
+      assert.notEqual(await counted(), count, "it waits for the person again");
+      assert.deepEqual(await tab.focused(), focused);
+    }
+    assert.equal((await tab.texts(".cockpit .panel.needs > ol > li")).length, rows, "its session stands once");
+    // The item leaves with the answer that arrived.
+    await tab.run("globalThis.word = null; null");
+    await tab.waitFor((of) => document.querySelector(of) === null, row);
+  });
+});
+
 test("the filter set to one project changes every panel and survives a reload", async () => {
   await within(TREE, async (running, browser, tabs) => {
     const tab = await tabOf(running, browser, tabs);

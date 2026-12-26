@@ -89,6 +89,8 @@ export type Connect = (
 /** The one stream of the page. */
 export class LiveHub {
   readonly state: Ref<LiveState> = ref("idle");
+  /** Whether the page is hidden now, in which nothing is read that no event asks for. */
+  readonly isHidden: Ref<boolean> = ref(false);
   readonly #clock: PageClock;
   readonly #connect: Connect;
   readonly #listeners = new Set<(mark: Mark) => void>();
@@ -101,8 +103,6 @@ export class LiveHub {
   #abort: AbortController | null = null;
   #cancelRetry: (() => void) | null = null;
   #cancelHidden: (() => void) | null = null;
-  /** Whether the page is hidden now. */
-  #hidden = false;
   /** Whether the connection is one after a break, whose `caught_up` makes the tab load again. */
   #again = false;
 
@@ -135,7 +135,7 @@ export class LiveHub {
     this.#retryMs = RETRY_MS;
     this.#projects = projects;
     this.#again = false;
-    if (this.#hidden || this.state.value === "paused") {
+    if (this.isHidden.value || this.state.value === "paused") {
       this.state.value = "paused";
       return;
     }
@@ -144,7 +144,7 @@ export class LiveHub {
 
   /** The page was hidden, or starts hidden. */
   hidden(): void {
-    this.#hidden = true;
+    this.isHidden.value = true;
     this.#cancelHidden?.();
     this.#cancelHidden = this.#clock.after(HIDDEN_CLOSE_MS, () => {
       this.#cancelHidden = null;
@@ -157,7 +157,7 @@ export class LiveHub {
   /** The page was shown. After a pause, every view is stale, and the stream waits for the next
    * load to `start` it. */
   shown(): void {
-    this.#hidden = false;
+    this.isHidden.value = false;
     this.#cancelHidden?.();
     this.#cancelHidden = null;
     if (this.state.value === "paused") {

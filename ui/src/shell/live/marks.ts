@@ -22,6 +22,9 @@ export interface Mark {
   lists: boolean;
   /** The trees of these runs, by id. */
   runs: Set<string>;
+  /** The inbox, which every list holds too. No frame marks it by itself: a tab asks for it alone while an
+   * answer is on its way to its session, which changes with no event. */
+  inbox?: boolean;
 }
 
 /** Nothing stale. */
@@ -36,7 +39,7 @@ export function all(): Mark {
 
 /** Whether a mark marks anything. */
 export function any(mark: Mark): boolean {
-  return mark.all || mark.lists || mark.runs.size > 0;
+  return mark.all || mark.lists || mark.runs.size > 0 || mark.inbox === true;
 }
 
 /** Adds what `frame` marks to `mark`. */
@@ -61,5 +64,6 @@ export function markOf(mark: Mark, frame: Frame): Mark {
 
 /** Two marks as one. */
 export function join(a: Mark, b: Mark): Mark {
-  return { all: a.all || b.all, lists: a.lists || b.lists, runs: new Set([...a.runs, ...b.runs]) };
+  const inbox = a.inbox === true || b.inbox === true ? { inbox: true } : {};
+  return { all: a.all || b.all, lists: a.lists || b.lists, runs: new Set([...a.runs, ...b.runs]), ...inbox };
 }
