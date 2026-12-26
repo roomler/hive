@@ -94,7 +94,6 @@ fn seams_with(files: OfFiles, program: Option<PathBuf>, managed: Vec<PathBuf>) -
         managed: managed.clone(),
     });
     LaunchSeams {
-        placement: None,
         workspace: Some(Arc::clone(&first) as Arc<dyn Workspaces>),
         profile: Some(Arc::clone(&first) as Arc<dyn Profiles>),
         logins: Some(Arc::clone(&first) as Arc<dyn Logins>),
@@ -102,7 +101,8 @@ fn seams_with(files: OfFiles, program: Option<PathBuf>, managed: Vec<PathBuf>) -
         runs: Some(first),
         program,
         managed,
-        bodies: None,
+        // What is not named here is a seam that is not given.
+        ..LaunchSeams::default()
     }
 }
 
