@@ -7,6 +7,8 @@
 //!   while it is silent or starts, and where there is none.
 //! - `budget.rs`: how many calls of a launched session go unjudged with ten sessions beside it.
 //! - `allow.rs`: a command that a session runs allows no text.
+//! - `keeper.rs`: a planted secret that a launched session writes, on its output or among its errors, stands
+//!   in no file of the session. It starts the keeper of a session and no daemon.
 //!
 //! But for `program.rs` the daemon serves its socket in the process of the test, with a vault of invented values
 //! (`daemon.rs`), since the launches of a home are said by the test. No test opens a store of the system.
@@ -15,4 +17,5 @@ mod allow;
 mod budget;
 mod daemon;
 mod doors;
+mod keeper;
 mod program;
