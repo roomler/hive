@@ -65,7 +65,7 @@ const PART: usize = 128;
 type Decode = fn(Raw, StoreId) -> Result<Stored, StoreError>;
 
 /// What a thread is started with, or why the system gives none.
-type Starts = fn() -> io::Result<thread::Builder>;
+pub(super) type Starts = fn() -> io::Result<thread::Builder>;
 
 /// What the threads work with. A test changes one of them.
 #[derive(Clone, Copy, Debug)]
@@ -89,7 +89,7 @@ type Stretch = VecDeque<Result<Page, ReadError>>;
 
 /// The threads that a reader ahead has beside the one of its caller.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Threads {
+pub(super) enum Threads {
     /// None: every read is a plain one.
     None,
     /// One that reads, which decodes with as many others as make this number.
@@ -97,6 +97,19 @@ enum Threads {
 }
 
 impl Threads {
+    /// The threads for this machine.
+    pub(super) fn here() -> Self {
+        Self::on(thread::available_parallelism().map_or(1, NonZeroUsize::get))
+    }
+
+    /// How many decode.
+    pub(super) fn decoding(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Decoding(threads) => threads.get(),
+        }
+    }
+
     /// The threads for a machine with so many processors: the caller keeps one.
     fn on(processors: usize) -> Self {
         NonZeroUsize::new(processors.saturating_sub(1))
@@ -130,8 +143,7 @@ struct Run {
 impl LogAhead {
     /// A reader ahead beside `reader`, whose store and connections it reads.
     pub(super) fn new(reader: SqliteReader) -> Self {
-        let processors = thread::available_parallelism().map_or(1, NonZeroUsize::get);
-        Self::with(reader, Threads::on(processors), MEANS)
+        Self::with(reader, Threads::here(), MEANS)
     }
 
     fn with(reader: SqliteReader, threads: Threads, means: Means) -> Self {
