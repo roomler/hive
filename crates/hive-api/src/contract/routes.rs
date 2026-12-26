@@ -484,7 +484,7 @@ pub const ROUTES: &[Route] = &[
         request: Some(schema::<LaunchBody>),
         answer: Answer::Accepted,
         errors: COMMAND,
-        summary: "Launches a session of a new agent with a brief, placed by the router, and records it as session.launched. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
+        summary: "Launches a session of a new agent with a brief, placed by the router, and records it as session.launched. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting. While the server does not know yet every session that runs, one of which may have sent it, it is 503 busy: nothing was started, and the same command may be sent again.",
     },
     Route {
         id: "sessions.prompt",
@@ -804,7 +804,7 @@ pub const ROUTES: &[Route] = &[
         request: Some(schema::<ConfirmRulesRequest>),
         answer: Answer::Accepted,
         errors: COMMAND,
-        summary: "Confirms the declared standing rules as a whole, by the hash that the person was shown, so that those that answer come into force. Where the files declare something else by now, where the person confirmed since, or where other folders fall to another project than the person was shown, it is 409 command_conflict. It is the person's alone, as an answer is.",
+        summary: "Confirms the declared standing rules as a whole, by the hash that the person was shown, so that those that answer come into force. Where the files declare something else by now, where the person confirmed since, or where other folders fall to another project than the person was shown, it is 409 command_conflict. It is the person's alone, as an answer is. While the server does not know yet every session that runs, one of which may have sent it, it is 503 busy: nothing was confirmed, and the same command may be sent again.",
     },
     Route {
         id: "inbox.get",

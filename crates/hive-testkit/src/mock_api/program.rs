@@ -21,6 +21,9 @@
 //! `unread <why>` takes them away with a reason of the contract, such as `gone`, until `unread none`
 //! gives them back. `busy <n>` refuses their next n pages.
 //!
+//! With or without them, the line `busy-on <route> <n>` refuses the next n requests of a route of the
+//! contract, such as `inbox.rules.confirm`, with `503 busy`, as a server does that still starts.
+//!
 //! A process that is killed removes nothing: `api.json` stays behind and names a port where no
 //! server listens, and a client that reads it finds no answer there. The next start in the same
 //! home writes `api.json` anew over the stale file. The program has no handler of signals.
@@ -133,6 +136,11 @@ fn main() -> ExitCode {
                 }
                 Err(_) => eprintln!("{n:?} is no number of lines, of bytes or of pages"),
             },
+            ["busy-on", route, n] => match n.parse() {
+                Ok(n) if api.busy_on(route, n) => println!("busy-on {route} {n}"),
+                Ok(_) => eprintln!("{route:?} is no route of the contract"),
+                Err(_) => eprintln!("{n:?} is no number of requests"),
+            },
             ["unread", why] => match reason(why) {
                 Some(reason) => {
                     api.unread(reason);
@@ -143,7 +151,7 @@ fn main() -> ExitCode {
             ["stop"] => return ExitCode::SUCCESS,
             [] => {}
             _ => eprintln!(
-                "the lines it reads are release <n>, append <n>, begin <n>, again <n>, replace <n>, cut <n>, hold-back <n>, busy <n>, unread <why> and stop"
+                "the lines it reads are release <n>, append <n>, begin <n>, again <n>, replace <n>, cut <n>, hold-back <n>, busy <n>, unread <why>, busy-on <route> <n> and stop"
             ),
         }
     }

@@ -100,6 +100,7 @@ use hive_api::contract::door::{
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::findings::FindingView;
 use hive_api::contract::inbox::{ConfirmRulesRequest, InboxItemView, RuleView};
+use hive_api::contract::launch;
 use hive_api::contract::live::{
     ALIVE_AFTER_MS, CONTENT_TYPE, CUT_OFF_MS, CaughtUp, EventItem, EventPage, Frame, Narrowing,
     Reset, ResetReason, STREAMS_MOST, start_after,
@@ -112,7 +113,7 @@ use hive_api::contract::query::{
 };
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::{RouterDecision, RouterSessionView, WorkerDecision};
-use hive_api::contract::routes::{Method, Route, path_value};
+use hive_api::contract::routes::{Method, Route, path_value, route};
 use hive_api::contract::tasks::TaskView;
 use hive_api::contract::transcripts::VIEWERS_MOST;
 use hive_api::contract::views::{
@@ -417,6 +418,18 @@ impl MockApi {
         &self.api_file
     }
 
+    /// Refuses the next `times` requests of the route `id` with `503 busy`, as a server does that still
+    /// starts, or that does not know yet every session that runs. It does nothing of what they ask and
+    /// keeps no command of them, so the same command is taken when it is sent again. `false` where no
+    /// route has the id.
+    pub fn busy_on(&self, id: &str, times: u32) -> bool {
+        let Some(route) = route(id) else {
+            return false;
+        };
+        self.shared.lock().busy_on.insert(route.id, times);
+        true
+    }
+
     /// Releases the log up to its `n`th event, or up to its end where it is shorter. A release
     /// never takes back what was released: a smaller `n` changes nothing. Every stream wakes and
     /// gives what came.
@@ -677,6 +690,8 @@ struct State {
     /// What it answered to each command, by the id of the command, with the route, the item, if any,
     /// and the body that it was asked with ([`inbox`], [`budgets`]).
     commands: BTreeMap<AnyUuid, (Vec<u8>, Result<String, Problem>)>,
+    /// How many requests of a route it still refuses, by the id of the route ([`MockApi::busy_on`]).
+    busy_on: BTreeMap<&'static str, u32>,
     /// When the mock notices that the client of a stream is gone, as a test sets it.
     #[cfg(test)]
     notice: Notice,
@@ -781,6 +796,15 @@ fn commanded(headers: &[(&str, &str)]) -> Result<AnyUuid, Problem> {
         })
 }
 
+/// Whether `path` is one of `route`, with a value for each parameter of it.
+fn fits(route: &Route, path: &str) -> bool {
+    let (form, path) = (route.path.split('/'), path.split('/'));
+    form.clone().count() == path.clone().count()
+        && form
+            .zip(path)
+            .all(|(part, segment)| part == segment || part.starts_with('{') && !segment.is_empty())
+}
+
 fn not_found(what: &str) -> Problem {
     Problem::new(ErrorCode::NotFound, format!("No {what} has this id."))
 }
@@ -851,6 +875,7 @@ impl Shared {
                 accepted: 0,
                 closed_streams: 0,
                 commands: BTreeMap::new(),
+                busy_on: BTreeMap::new(),
                 #[cfg(test)]
                 notice: Notice::AtOnce,
                 #[cfg(test)]
@@ -1109,8 +1134,18 @@ impl Shared {
             headers,
             body,
         };
+        let (method, path) = (passed.method(), passed.path());
         let answered = match passed.reach() {
-            Reached::Refused { problem, allow } => return Reply::Problem(problem, allow),
+            Reached::Refused { problem, allow } => {
+                // The commands of a session are refused at the door for the setting, which names no route.
+                let mut steers = launch::COMMANDS.iter().filter_map(|id| route(id));
+                let is_asked = |route: &Route| route.method.name() == method && fits(route, path);
+                let asked = steers.find(|route| is_asked(route));
+                return match asked.map_or(Ok(()), |route| self.not_busy_on(route)) {
+                    Ok(()) => Reply::Problem(problem, allow),
+                    Err(busy) => Reply::from(busy),
+                };
+            }
             Reached::Credential {
                 route,
                 params,
@@ -1124,6 +1159,7 @@ impl Shared {
     /// The steps of a route after the door, in the order of the contract: the values of the path,
     /// the query, the body, and the route itself.
     fn route(&self, ask: &Ask<'_>, actor: Option<Actor>) -> Answered {
+        self.not_busy_on(ask.route)?;
         let released = self.lock().released;
         let checkpoint = self.log.checkpoint(released);
         let cursor = self.cursor(checkpoint.after);
@@ -1683,6 +1719,19 @@ impl Shared {
                 format!("The mock server serves no route {other}: add it to serve.rs."),
             )),
         }
+    }
+
+    /// The refusal of one request of `route` that [`MockApi::busy_on`] asked for.
+    fn not_busy_on(&self, route: &Route) -> Result<(), Problem> {
+        let mut state = self.lock();
+        match state.busy_on.get_mut(route.id) {
+            Some(left) if *left > 0 => *left -= 1,
+            _ => return Ok(()),
+        }
+        Err(Problem::new(
+            ErrorCode::Busy,
+            "The server is not ready for this yet, and did nothing of it. Ask again in a moment.",
+        ))
     }
 
     /// Answers the command `commanded`, asked by the bytes of `asked`: its `refusal`, or `202` with what
@@ -2714,6 +2763,8 @@ pub(crate) mod tests {
 
     use serde::de::DeserializeOwned;
 
+    use hive_api::contract::inbox::DeclaredRules;
+    use hive_api::contract::routes::{ROUTES, Takes};
     use hive_api::contract::views::{RunPage, RunView};
     use hive_core::clock::Draw;
     use hive_core::id::RANDOM_BYTES;
@@ -3550,6 +3601,64 @@ Authorization: Bearer {}
             "what came after the backlog, on release(8), is not positions 6 to 8 once each: the mock wakes each stream on a release and reads from what it sent last, in Shared::stream of mock_api/serve.rs"
         );
         frames_until(&mut reader, |frame| *frame == Frame::Alive);
+    }
+
+    /// The mock refuses the requests of a route as often as it is asked to and those of no other, for every
+    /// route of the contract: also one that takes no credential, one of a resource that it does not serve, and
+    /// one that the door refuses for the setting steer.
+    #[test]
+    fn every_route_is_busy_as_often_as_asked_and_no_other_with_it() {
+        let api = start(false);
+        let address = api.address().to_string();
+        let ask = |asked: &Route| {
+            let mut headers = passing(&api);
+            if asked.takes == Takes::Code {
+                headers.pop();
+            }
+            let (method, path) = (asked.method.name(), asked.example_path());
+            let answer = client::ask(&address, method, &path, &headers, b"")
+                .unwrap_or_else(|why| panic!("{method} {path} is answered: {why}"));
+            let is_busy = answer.status == 503;
+            if is_busy {
+                assert_eq!(body::<Problem>(&answer).error, ErrorCode::Busy, "{path}");
+            }
+            is_busy
+        };
+        for (n, asked) in ROUTES.iter().enumerate() {
+            assert!(api.busy_on(asked.id, 1), "{}", asked.id);
+            let other = &ROUTES[(n + 1) % ROUTES.len()];
+            assert!(!ask(other), "{} for {}", other.id, asked.id);
+            assert!(ask(asked), "{}", asked.id);
+            assert!(!ask(asked), "{} once more", asked.id);
+        }
+        let named = api.busy_on("no.such.route", 1);
+        assert!(!named, "no route of the contract has this id");
+    }
+
+    /// The mock keeps no command that it refused as busy, and takes the same command after it. One that it
+    /// took before is refused as well while it is busy, and then answered as before.
+    #[test]
+    fn a_command_that_met_a_busy_server_is_taken_when_it_is_sent_again() {
+        let api = start(false);
+        let declared: One<DeclaredRules> = body(&get(&api, "/v1/inbox/rules/declared"));
+        let rules = declared.item.confirmation().expect("what may be confirmed");
+        let rules = serde_json::to_vec(&rules).expect("the body of the confirmation");
+        let confirm = || {
+            let mut headers = passing(&api);
+            headers.push((COMMAND, "019af463-8f9b-7c00-8abc-000000000023".to_owned()));
+            let address = api.address().to_string();
+            let path = "/v1/inbox/rules/confirm";
+            let answer = client::ask(&address, "POST", path, &headers, &rules);
+            answer.expect("the confirmation is answered")
+        };
+        api.busy_on("inbox.rules.confirm", 2);
+        assert_eq!([confirm().status, confirm().status], [503, 503]);
+        let taken = confirm();
+        assert_eq!(taken.status, 202, "the same command, sent again");
+        api.busy_on("inbox.rules.confirm", 1);
+        assert_eq!(confirm().status, 503, "of a command that was taken, too");
+        let again = confirm();
+        assert_eq!((again.status, again.body), (202, taken.body), "as before");
     }
 
     #[test]
