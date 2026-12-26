@@ -16,12 +16,14 @@
 //! key does, a variable, a name of a program, a word such as `password`, a password that is the name of its
 //! user or has fewer than six signs, a row of few signs, and the keys of the documentation of AWS, which
 //! hold the word EXAMPLE. A held prompt or a refused call for one of these
-//! would teach whoever reads it to pass over the next one.
+//! would teach whoever reads it to pass over the next one. So does what the person allowed ([`allowed`]), and what
+//! reaches out of such a text is none of it.
 //!
 //! A text is read once. At each byte its next two are looked up, and only where a pattern begins with
 //! them is that pattern asked, which reads as far as its bound.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use hive_core::handle::{PatternName, SecretRef};
 use hive_core::id::ProjectId;
@@ -30,6 +32,7 @@ use super::mask::{Finder, Hit};
 #[cfg(test)]
 use super::steps;
 
+pub mod allowed;
 pub mod form;
 mod shipped;
 mod spoken;
@@ -37,7 +40,10 @@ mod spoken;
 #[cfg(test)]
 mod tests;
 
+pub use allowed::{Allows, TextPrint};
 pub use form::{Form, FormError, NoForm};
+
+use form::{Row, apart};
 
 /// The names of the patterns that ship with Hive and that no form writes.
 const PRIVATE_KEY: &str = "private-key";
@@ -52,7 +58,7 @@ const DIFFERENT: usize = 4;
 /// What the documentation of AWS writes into a key that is none.
 const EXAMPLE: &[u8] = b"EXAMPLE";
 
-/// A pattern that the person or a project adds.
+/// A pattern that the person adds.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Added {
     /// Its name.
@@ -71,6 +77,8 @@ pub struct Patterns {
     /// The two bytes that one of them begins with, one bit for each pair.
     pairs: Box<[u64]>,
     longest: usize,
+    /// What is found and passes all the same.
+    allowed: Option<Arc<dyn Allows>>,
 }
 
 /// One thing that is looked for.
@@ -78,8 +86,12 @@ pub struct Patterns {
 struct Sought {
     /// What it begins with: two bytes or more.
     begins: Vec<u8>,
+    /// How far behind a beginning the next one can stand: one as `acme-a` can overlap with itself.
+    apart: usize,
     /// What a hit names.
     secret: SecretRef,
+    /// The place of the first that names the same, among all that is looked for.
+    named: usize,
     how: How,
 }
 
@@ -91,7 +103,7 @@ enum How {
         form: Form,
         keeps: usize,
     },
-    /// By a form that the person or a project adds.
+    /// By a form that the person adds.
     Added(Form),
     Key,
     Basic,
@@ -111,19 +123,13 @@ impl Patterns {
                     .parse()
                     .unwrap_or_else(|why| unreachable!("{form} is a form: {why:?}"));
                 let keeps = shipped.keeps;
-                sought.push(Sought {
-                    begins: form.begins().to_vec(),
-                    secret: of_hive(shipped.name),
-                    how: How::Shipped { form, keeps },
-                });
+                let begins = form.begins().to_vec();
+                let how = How::Shipped { form, keeps };
+                sought.push(Sought::new(begins, of_hive(shipped.name), how));
             }
         }
         let mut spoken = |begins: &[u8], name, how| {
-            sought.push(Sought {
-                begins: begins.to_vec(),
-                secret: of_hive(name),
-                how,
-            });
+            sought.push(Sought::new(begins.to_vec(), of_hive(name), how));
         };
         spoken(spoken::KEY_BEGINS, PRIVATE_KEY, How::Key);
         for word in spoken::BASIC {
@@ -137,19 +143,25 @@ impl Patterns {
         for name in shipped::AWS_SECRET_NAMES {
             spoken(name.as_bytes(), AWS_SECRET_KEY, How::AwsSecret);
         }
-        sought.extend(added.into_iter().map(|added| Sought {
-            begins: added.form.begins().to_vec(),
-            secret: SecretRef::Pattern {
+        sought.extend(added.into_iter().map(|added| {
+            let secret = SecretRef::Pattern {
                 pattern: added.name,
                 project: added.project,
-            },
-            how: How::Added(added.form),
+            };
+            let begins = added.form.begins().to_vec();
+            Sought::new(begins, secret, How::Added(added.form))
         }));
         Self::of(sought)
     }
 
     fn of(mut sought: Vec<Sought>) -> Self {
         sought.sort_by(|one, other| one.begins.cmp(&other.begins));
+        for nth in 0..sought.len() {
+            let first = sought[..nth]
+                .iter()
+                .position(|one| one.secret == sought[nth].secret);
+            sought[nth].named = first.unwrap_or(nth);
+        }
         let mut pairs = vec![0; 1 << 10].into_boxed_slice();
         for one in &sought {
             let pair = pair(&one.begins);
@@ -160,6 +172,7 @@ impl Patterns {
             sought,
             pairs,
             longest,
+            allowed: None,
         }
     }
 
@@ -195,6 +208,16 @@ fn pair(text: &[u8]) -> usize {
 }
 
 impl Sought {
+    fn new(begins: Vec<u8>, secret: SecretRef, how: How) -> Self {
+        Self {
+            apart: apart(&begins),
+            begins,
+            secret,
+            named: 0,
+            how,
+        }
+    }
+
     /// What it finds in `text` at `at`, where it begins, and the byte before which it is not asked again.
     ///
     /// What it finds can reach over the beginning of the next one: behind the first `Bearer` of
@@ -204,15 +227,6 @@ impl Sought {
     /// them, and one of a thousand signs can hold hundreds.
     fn at(&self, text: &[u8], at: usize) -> (Option<Range<usize>>, usize) {
         let end = at + self.begins.len();
-        // The next place at which it can begin: a beginning as `acme-a` can overlap with itself.
-        let next =
-            (1..self.begins.len()).find(|&next| self.begins.starts_with(&self.begins[next..]));
-        let next = at + next.unwrap_or(self.begins.len());
-        // A letter or a digit right before the beginning says that it is a part of something longer, but for
-        // the one that ends the colour of a terminal.
-        let is_within = |at: usize| {
-            at > 0 && text[at - 1].is_ascii_alphanumeric() && !spoken::ends_a_colour(text, at)
-        };
         let found = match &self.how {
             How::Added(form) => form.at(&text[at..]).map(|length| at..at + length),
             How::Key => spoken::private_key(text, at),
@@ -221,7 +235,7 @@ impl Sought {
             How::AwsSecret => {
                 spoken::aws_secret(text, end).filter(|found| differ(&text[found.clone()]))
             }
-            How::Basic | How::Token | How::Shipped { .. } if is_within(at) => None,
+            How::Basic | How::Token | How::Shipped { .. } if is_within(text, at) => None,
             How::Basic => spoken::basic(text, end),
             How::Token => return spoken::signed_token(text, at),
             How::Shipped { form, keeps } => form.at(&text[at..]).and_then(|length| {
@@ -234,20 +248,45 @@ impl Sought {
                 drawn.then_some(at + keeps..at + length)
             }),
         };
-        let next = match (&self.how, &found) {
-            (How::Shipped { form, .. } | How::Added(form), Some(found)) if form.is_a_row() => {
-                // From here on a beginning goes on behind what was found.
-                let over = (found.end + 1).saturating_sub(self.begins.len()).max(next);
-                let is_cut = found.end - at == form.longest();
-                let mut asked = next..if is_cut { over } else { next };
-                let is_added = matches!(self.how, How::Added(_));
-                let last = asked
-                    .rfind(|&at| form.at(&text[at..]).is_some() && (is_added || !is_within(at)));
-                last.unwrap_or(over)
-            }
-            _ => next,
+        let row = match &self.how {
+            How::Shipped { form, .. } | How::Added(form) => form.row(),
+            _ => None,
         };
+        let next = row.map_or(at + self.apart, |row| {
+            self.behind_a_row(text, at, row, found.is_some())
+        });
         (found, next)
+    }
+
+    /// The byte before which it is not asked again where a `row` of one class stands behind its beginning at `at`.
+    /// A row ends at the same byte from each beginning within it. So where it is too short from this one, it is
+    /// from each, and where it was found to its end, each finds a part of that.
+    fn behind_a_row(&self, text: &[u8], at: usize, row: Row<'_>, is_found: bool) -> usize {
+        let next = at + self.apart;
+        let begins = at + self.begins.len();
+        let (least, most) = row.bounds();
+        // No more are counted than say whether it is found again at a beginning within what it finds.
+        let counted = if is_found { most + least } else { least };
+        let signs = row.signs(&text[begins..], counted);
+        if signs >= least && !is_found {
+            return next;
+        }
+        // From here on a beginning goes on behind that end.
+        let over = begins + signs.min(most) + 1;
+        let over = over.saturating_sub(self.begins.len()).max(next);
+        if signs <= most {
+            return over;
+        }
+        // The row goes on, and the last beginning within what was found reaches furthest.
+        let is_added = matches!(self.how, How::Added(_));
+        let finds = |&at: &usize| {
+            #[cfg(test)]
+            steps::count(1);
+            at + self.begins.len() + least <= begins + signs
+                && text[at..].starts_with(&self.begins)
+                && (is_added || !is_within(text, at))
+        };
+        (next..over).rev().find(finds).unwrap_or(over)
     }
 
     /// The most bytes from the first that it reads to the last.
@@ -275,11 +314,93 @@ fn differ(secret: &[u8]) -> bool {
     !example && signs.iter().filter(|&&sign| sign).count() >= DIFFERENT
 }
 
-impl Finder for Patterns {
-    fn find(&self, text: &[u8]) -> Vec<Hit> {
-        let mut hits = Vec::new();
+/// Whether a letter or a digit right before `at` says that what begins there is a part of something longer. The one
+/// that ends the colour of a terminal does not.
+fn is_within(text: &[u8], at: usize) -> bool {
+    at > 0 && text[at - 1].is_ascii_alphanumeric() && !spoken::ends_a_colour(text, at)
+}
+
+/// How many of the patterns that a file adds say by their name what they find at one place. Where more of them
+/// find something there, the first of these counts for it as well, so that there are never many more hits than a
+/// text has places.
+const AT_ONE_PLACE: usize = 8;
+
+/// The hits of the patterns that a file adds which reach on, each with the number of its pattern.
+#[derive(Default)]
+struct Open(Vec<(usize, usize)>);
+
+impl Open {
+    /// Adds what the pattern `nth` found to `hits`. Where it goes on with what the same one found before, the two
+    /// are one.
+    fn add(&mut self, hits: &mut Vec<Hit>, nth: usize, found: Range<usize>, secret: &SecretRef) {
+        self.0.retain(|&(_, hit)| hits[hit].end > found.start);
+        let same = self.0.iter().find(|(of, _)| *of == nth);
+        let first = || (self.0.first()).filter(|_| self.0.len() >= AT_ONE_PLACE);
+        if let Some(&(_, hit)) = same.or_else(first) {
+            hits[hit].end = hits[hit].end.max(found.end);
+        } else {
+            self.0.push((nth, hits.len()));
+            hits.push(Hit {
+                start: found.start,
+                end: found.end,
+                secret: secret.clone(),
+            });
+        }
+    }
+}
+
+impl Patterns {
+    /// The same, which pass what `allowed` holds.
+    #[must_use]
+    pub fn allowing(self, allowed: Option<Arc<dyn Allows>>) -> Self {
+        Self { allowed, ..self }
+    }
+
+    /// Whether the person allowed `text`, which was found as `secret`.
+    fn allows(&self, secret: &SecretRef, text: &[u8]) -> bool {
+        match (&self.allowed, secret) {
+            (Some(allowed), SecretRef::Pattern { pattern, .. }) => allowed.allows(pattern, text),
+            _ => false,
+        }
+    }
+
+    /// What the patterns find at the byte `at` of `text` and the person did not allow: the name of each and what it
+    /// takes for a secret, each once.
+    pub fn found_at(&self, text: &[u8], at: usize) -> Vec<(PatternName, Range<usize>)> {
+        let mut there: Vec<(PatternName, Range<usize>)> = Vec::new();
+        self.each_place(text, |found| {
+            for (one, found) in found {
+                let SecretRef::Pattern { pattern, .. } = &one.secret else {
+                    continue;
+                };
+                let is_new = || {
+                    there
+                        .iter()
+                        .all(|one| *one != (pattern.clone(), found.clone()))
+                };
+                let holds = found.contains(&at) && is_new();
+                if holds && !self.allows(&one.secret, &text[found.clone()]) {
+                    there.push((pattern.clone(), found.clone()));
+                }
+            }
+        });
+        there
+    }
+
+    /// What finds in a text only what these patterns find and `names` has a name for, each under that name. By it
+    /// whoever lets a text pass can say afterwards which places of it passed, however they are written there.
+    pub fn those_of<'a>(&'a self, names: &'a Names) -> ThoseOf<'a> {
+        ThoseOf {
+            patterns: self,
+            names,
+        }
+    }
+
+    /// Hands to `gives` what is found at each place of `text` at which something is.
+    fn each_place<'p>(&'p self, text: &[u8], mut gives: impl FnMut(&[(&'p Sought, Range<usize>)])) {
         // The byte before which each is not asked again.
         let mut until = vec![0; self.sought.len()];
+        let mut there = Vec::new();
         for (at, two) in text.windows(2).enumerate() {
             let pair = pair(two);
             if self.pairs[pair >> 6] >> (pair & 63) & 1 == 0 {
@@ -297,18 +418,87 @@ impl Finder for Patterns {
                 }
                 let (found, next) = one.at(text, at);
                 *until = next;
-                hits.extend(found.map(|found| Hit {
-                    start: found.start,
-                    end: found.end,
-                    secret: one.secret.clone(),
-                }));
+                there.extend(found.map(|found| (one, found)));
+            }
+            if !there.is_empty() {
+                gives(&there);
+                there.clear();
             }
         }
+    }
+}
+
+impl Finder for Patterns {
+    fn find(&self, text: &[u8]) -> Vec<Hit> {
+        let mut hits = Vec::new();
+        let mut open = Open::default();
+        // What the person allowed that reaches furthest, for each name. A part of it is allowed with it. What begins
+        // before it or reaches out of it is another text, and is found also where it is asked later: an address
+        // finds its password far behind the place at which it is asked.
+        let mut lifted = vec![0..0; self.sought.len()];
+        self.each_place(text, |found| {
+            for (one, found) in found {
+                let reaches = found.end > lifted[one.named].end;
+                if reaches && self.allows(&one.secret, &text[found.clone()]) {
+                    lifted[one.named] = found.clone();
+                }
+            }
+            for (one, found) in found {
+                let lifted = &lifted[one.named];
+                if lifted.start <= found.start && found.end <= lifted.end {
+                    continue;
+                }
+                if matches!(one.how, How::Added(_)) {
+                    open.add(&mut hits, one.named, found.clone(), &one.secret);
+                } else {
+                    hits.push(Hit {
+                        start: found.start,
+                        end: found.end,
+                        secret: one.secret.clone(),
+                    });
+                }
+            }
+        });
         hits
     }
 
     fn longest(&self) -> usize {
         self.longest
+    }
+}
+
+/// Gives what a pattern found the name under which it is told, or none where nobody asks for it.
+pub type Names = dyn Fn(&PatternName, &[u8]) -> Option<SecretRef> + Send + Sync;
+
+/// A part of what the patterns find ([`Patterns::those_of`]).
+#[derive(Clone, Copy)]
+pub struct ThoseOf<'a> {
+    patterns: &'a Patterns,
+    names: &'a Names,
+}
+
+impl Finder for ThoseOf<'_> {
+    fn find(&self, text: &[u8]) -> Vec<Hit> {
+        let mut hits = Vec::new();
+        self.patterns.each_place(text, |found| {
+            for (one, found) in found {
+                let SecretRef::Pattern { pattern, .. } = &one.secret else {
+                    continue;
+                };
+                hits.extend(
+                    (self.names)(pattern, &text[found.clone()]).map(|secret| Hit {
+                        start: found.start,
+                        end: found.end,
+                        secret,
+                    }),
+                );
+            }
+        });
+        hits
+    }
+
+    fn longest(&self) -> usize {
+        self.patterns.longest
     }
 }
 

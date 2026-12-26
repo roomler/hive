@@ -40,6 +40,7 @@ use crate::guard::answers::commands::{
 };
 use crate::guard::halves::made_whole;
 
+mod commands;
 mod goes;
 mod paths;
 mod programs;
@@ -48,6 +49,7 @@ mod variables;
 #[cfg(test)]
 mod tests;
 
+pub use commands::{DeniedCommand, NoCommand};
 use goes::{into_a_file, is_put_away};
 pub use paths::{DeniedPath, NoPath};
 use paths::{Written, written};
@@ -138,7 +140,7 @@ const LISTS: [&str; 10] = [
 pub struct Denied {
     /// The paths that ship with Hive, but for the names beside them that hold no secret.
     shipped: Vec<DeniedPath>,
-    /// The paths that the person or a project adds.
+    /// The paths that the person adds.
     added: Vec<DeniedPath>,
     /// The commands that they add, by their first words.
     commands: Vec<Vec<String>>,
@@ -197,7 +199,7 @@ impl Denied {
     /// What ships with Hive, and `paths` and `commands`, each by its first words.
     pub fn new(
         paths: impl IntoIterator<Item = DeniedPath>,
-        commands: impl IntoIterator<Item = String>,
+        commands: impl IntoIterator<Item = DeniedCommand>,
     ) -> Self {
         let shipped = PATHS.iter().map(|path| {
             path.parse()
@@ -206,11 +208,7 @@ impl Denied {
         Self {
             shipped: shipped.collect(),
             added: paths.into_iter().collect(),
-            commands: commands
-                .into_iter()
-                .map(|command| command.split_whitespace().map(str::to_lowercase).collect())
-                .filter(|words: &Vec<String>| !words.is_empty())
-                .collect(),
+            commands: commands.into_iter().map(|command| command.0).collect(),
         }
     }
 

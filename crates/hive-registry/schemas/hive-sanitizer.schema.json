@@ -1,0 +1,151 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "SanitizerFile",
+  "description": "The file as it is written.",
+  "type": "object",
+  "properties": {
+    "allow": {
+      "description": "The texts that are no secret.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/AllowEntry"
+      },
+      "maxItems": 256
+    },
+    "deny": {
+      "description": "What no call may do.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/DenyEntry"
+        }
+      ],
+      "default": {
+        "execute": [],
+        "read": []
+      }
+    },
+    "pattern": {
+      "description": "The patterns that it adds.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/PatternEntry"
+      },
+      "maxItems": 64
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AllowEntry": {
+      "description": "An `[[allow]]` as it is written.",
+      "type": "object",
+      "properties": {
+        "at": {
+          "description": "When the person allowed it, as `2026-12-24T22:40:00.000Z`. The command writes it. An entry that has none is\nread, so that its problem can say how one comes by it.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Timestamp"
+            }
+          ]
+        },
+        "note": {
+          "description": "What it is, for whoever reads the file.",
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "pattern": {
+          "description": "The pattern that takes the text for a secret.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/PatternName"
+            }
+          ]
+        },
+        "print": {
+          "description": "The print of the text under the key of the home.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pattern",
+        "print",
+        "at",
+        "note"
+      ]
+    },
+    "DenyEntry": {
+      "description": "The table `[deny]` as it is written.",
+      "type": "object",
+      "properties": {
+        "execute": {
+          "description": "Commands that no call may run, each by its first words, as `kubectl get secret`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "maxLength": 256,
+            "minLength": 1
+          },
+          "maxItems": 64
+        },
+        "read": {
+          "description": "Paths that no call may read, as `**/customers.csv`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "maxLength": 256,
+            "minLength": 1
+          },
+          "maxItems": 64
+        }
+      },
+      "additionalProperties": false
+    },
+    "PatternEntry": {
+      "description": "A `[[pattern]]` as it is written.",
+      "type": "object",
+      "properties": {
+        "match": {
+          "description": "The form of the secret, as `itk_[A-Za-z0-9]{32}`.",
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "description": "Its name, unique in its file, which stands in the place of what it finds.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/PatternName"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "match"
+      ]
+    },
+    "PatternName": {
+      "description": "The name of a pattern of the sanitizer, such as `aws-access-key`, by which it found a\nsecret's value. It is unique within the project whose files add the pattern, and among the\ninstallation's own patterns, the ones that ship with Hive among them, so a reference by a\npattern names that project beside it, or none for one of the installation's own\n([`SecretRef`]).",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "Timestamp": {
+      "description": "A point in time, in whole milliseconds since 1970-01-01T00:00:00.000Z, in UTC.\n\nThe range is 1970-01-01T00:00:00.000Z to 9999-12-31T23:59:59.999Z. The serialised form is\nRFC 3339 in one fixed spelling, `2026-12-06T15:25:00.123Z`: always UTC, always three digits of\nthe second's fraction, so that one instant has one spelling and the text sorts as time does.",
+      "type": "string",
+      "maxLength": 24,
+      "minLength": 24,
+      "pattern": "^(?:(?:19[7-9][0-9]|[2-9][0-9]{3})-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12][0-9]|3[01])|(?:0[469]|11)-(?:0[1-9]|[12][0-9]|30)|02-(?:0[1-9]|1[0-9]|2[0-8]))|(?:19(?:7[26]|8[048]|9[26])|[2-9][0-9](?:0[48]|[2468][048]|[13579][26])|(?:[2468][048]|[3579][26])00)-02-29)T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\\.[0-9]{3}Z$"
+    }
+  }
+}

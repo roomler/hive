@@ -555,6 +555,62 @@ fn what_was_found_clean_before_goes_on() {
     assert_eq!(clean(&runs(&json!({"command": "ls"})), false), CALL);
 }
 
+/// A text in which nothing was found is stopped as well where somebody could not look for all there is, and each
+/// reason for that has words of its own.
+#[test]
+fn a_text_that_is_unchecked_says_why() {
+    struct Because(Unchecked);
+    impl Guards for Because {
+        fn look(&self, _: &Ask) -> Look {
+            Look {
+                seen: Arc::new(Seen::clean()),
+                open: false,
+                shows: Judged::Passes,
+            }
+        }
+
+        fn unchecked(&self) -> Unchecked {
+            self.0
+        }
+    }
+    let file = "the file `sanitizer.toml` in the home of Hive does not read, at line 7";
+    for (why, words, prompt) in [
+        (
+            Unchecked::Vault,
+            "the vault cannot be read now",
+            "when the vault is open",
+        ),
+        (
+            Unchecked::File(7),
+            file,
+            "Mend that line, of which `hive check` says what is wrong",
+        ),
+        (
+            Unchecked::Changed,
+            "what the sanitizer looks for changed",
+            "Send it again",
+        ),
+    ] {
+        let guards: Arc<dyn Guards> = Arc::new(Because(why));
+        let list = list(&guards);
+        let Go::Held { reason, .. } = list.answer(&typed("a")).go else {
+            panic!("{why:?}: the prompt is held")
+        };
+        assert!(
+            reason.contains(words) && reason.contains(prompt),
+            "{reason}"
+        );
+        let Go::Refused { reason, .. } = list.answer(&runs(&json!({"command": "ls"}))).go else {
+            panic!("{why:?}: the call is refused")
+        };
+        assert!(
+            reason.contains(words) && reason.contains("Make the call again"),
+            "{reason}"
+        );
+        assert_eq!(list.answer(&gave(&json!("a"))), Answer::go_on(), "{why:?}");
+    }
+}
+
 /// What was seen in one text is said of no other: not of one as long that differs in the middle, of a longer one with
 /// the same ends, or of the same signs at another point.
 #[test]
@@ -1107,4 +1163,37 @@ proptest! {
             other => prop_assert!(false, "{:?}", other),
         }
     }
+}
+
+/// Whoever answers in the place of a list that was not heard in time says what its rules say of a text that nobody
+/// searched, and nothing of what holds no text or is closed by another rule. The list names the rule at each point.
+#[test]
+fn who_answers_for_the_list_says_what_its_rules_say_of_an_unsearched_text() {
+    let nobody: fn(&Ask) -> Seen = |ask| Seen::nobody(&ask.subject);
+    let guards: Arc<dyn Guards> = Arc::new(Daemon {
+        seen: nobody,
+        open: true,
+    });
+    // The rule at a point that searches what passes there and does not close it.
+    let list = list(&guards);
+    let searched_at = |point: Point| {
+        let mut rules = list.rules().map(|(rule, _)| rule);
+        let found = rules
+            .find(|rule| rule.unreachable() == Unreachable::Open && rule.points().contains(&point));
+        found.map(|rule| rule.name().to_string())
+    };
+    let result = gave(&json!({"stdout": VALUE, "code": 1}));
+    for (ask, rule) in [(typed("Say hello."), PROMPT), (result, RESULT)] {
+        let answered = answer_by(&ask, nobody, true);
+        let said =
+            unsearched(&ask.subject, Unsearched::Nobody).map(|action| (rule.to_owned(), action));
+        assert!(said.is_some() && said == answered, "{said:?}: {answered:?}");
+        assert_eq!(searched_at(ask.point).as_deref(), Some(rule));
+    }
+    for ask in [runs(&json!({"command": VALUE})), gave(&json!({"code": 1}))] {
+        assert_eq!(unsearched(&ask.subject, Unsearched::Nobody), None);
+    }
+    let searches = |point: &Point| searched_at(*point).is_some();
+    let named: Vec<Point> = Point::ALL.iter().copied().filter(searches).collect();
+    assert_eq!(named, [Point::PromptSubmitted, Point::ToolResultBack]);
 }

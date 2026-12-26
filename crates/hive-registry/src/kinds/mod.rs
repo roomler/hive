@@ -63,21 +63,7 @@ pub fn every() -> Kinds {
             personal: true,
         })
         // B30
-        .later(Later {
-            kind: "sanitizer",
-            block: "B30",
-            patterns: &[
-                Pattern {
-                    scope: Installation,
-                    glob: "sanitizer.toml",
-                },
-                Pattern {
-                    scope: Project,
-                    glob: "sanitizer.toml",
-                },
-            ],
-            personal: false,
-        })
+        .with(sanitizer::SanitizerKind)
         // B47
         .later(Later {
             kind: "schedule",

@@ -452,6 +452,7 @@ B30 = [
   "crates/hive-registry/src/kinds/sanitizer/**",
   "crates/hive/src/cli/sanitize/**",
   "crates/hive/src/sanitizer/**",
+  "crates/hive/tests/sanitizer/**",
   "crates/hive-registry/schemas/hive-sanitizer.schema.json",
 ]
 

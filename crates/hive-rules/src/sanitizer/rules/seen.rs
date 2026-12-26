@@ -39,7 +39,8 @@ const NAMED: usize = 3;
 /// The most bytes of the name of a member that a reason names.
 const NAME_MOST: usize = 64;
 
-/// Which text it is that something was seen in, by its length and by hashes of it. The key of the hashes is that of
+/// Which text it is that something was seen in, by its length and by hashes of it, of the part that can be searched
+/// ([`SEARCHED_MOST`]) and of its ends. The key of the hashes is that of
 /// this process, so none of them says anything of a text to whoever reads it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct OfText {
@@ -54,12 +55,12 @@ const ENDS: usize = 4 * 1024;
 static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 impl OfText {
-    /// The text that `subject` carries. It takes some milliseconds for 8 MB, so it is asked before the list is.
+    /// The text that `subject` carries. It takes up to a millisecond, so it is asked before the list is.
     pub fn of(subject: &Subject) -> Self {
         let (text, ends) = Self::parts(subject);
         Self {
             length: text.len(),
-            whole: KEY.hash_one(text),
+            whole: KEY.hash_one(&text[..text.len().min(SEARCHED_MOST)]),
             ends,
         }
     }
@@ -106,6 +107,12 @@ pub struct Seen {
 pub enum Unsearched {
     /// Nobody searched it, or the search was not back in time.
     Nobody,
+    /// The daemon, which searches it, did not answer.
+    Silent,
+    /// The same, and it says that it starts.
+    Starts,
+    /// The daemon knows no session of this name, though the hook is of one that it launched.
+    Unknown,
     /// Its layers of escapes hold more than is read.
     Layers,
     /// It is longer than is read.
@@ -119,6 +126,16 @@ impl Unsearched {
     pub fn words(self) -> &'static str {
         match self {
             Self::Nobody => "was not searched for secrets in time",
+            Self::Silent => {
+                "could not be searched for secrets, since the daemon of Hive does not answer"
+            }
+            Self::Starts => {
+                "could not be searched for secrets, since the daemon of Hive is starting"
+            }
+            Self::Unknown => {
+                "could not be searched for secrets, since Hive does not know this session any more: its id changed, \
+                 as at a `/clear`"
+            }
             Self::Layers => "has too many layers of escapes to be searched to its end",
             Self::Long => "is too long to be searched for secrets",
             Self::Stays => "holds a secret that cannot be masked in it",
@@ -153,10 +170,15 @@ impl Seen {
     /// What is seen in the text that `subject` carries, which nobody searched, or not in time. In the place of a
     /// result words are written over all of it that could hold a value, before the ask as in a search ([`seen`]).
     pub fn nobody(subject: &Subject) -> Self {
-        let (masked, cut) = unread_in(subject).unzip();
+        Self::not_searched(subject, Unsearched::Nobody)
+    }
+
+    /// The same, where it is known `why` nobody did.
+    pub(super) fn not_searched(subject: &Subject, why: Unsearched) -> Self {
+        let (masked, cut) = unread_in(subject, why).unzip();
         Self {
             of: Some(OfText::of(subject)),
-            unsearched: Some(Unsearched::Nobody),
+            unsearched: Some(why),
             masked,
             cut: cut.unwrap_or_default(),
             ..Self::clean()
@@ -169,9 +191,9 @@ impl Seen {
     pub fn nothing(subject: &Subject) -> Self {
         let masked = match subject {
             Subject::ToolResult { output, .. } if output.get().len() > WRITTEN_MOST => {
-                Some(words_alone(&nobody_searched()))
+                Some(words_alone(&unsearched_for(Unsearched::Nobody)))
             }
-            _ => unread_in(subject).map(|(masked, _)| masked),
+            _ => unread_in(subject, Unsearched::Nobody).map(|(masked, _)| masked),
         };
         Self {
             unsearched: Some(Unsearched::Nobody),
@@ -220,19 +242,26 @@ impl Seen {
     }
 }
 
-/// The words in the place of what nobody searched.
-fn nobody_searched() -> String {
-    format!("[withheld: it {}]", Unsearched::Nobody.words())
+/// The words in the place of what was not searched, for this reason. The call of a result has run, so whoever is told
+/// to make it again is told that too.
+fn unsearched_for(why: Unsearched) -> String {
+    let again = match why {
+        Unsearched::Silent => ". The call ran. Make it again later, where that does no harm",
+        Unsearched::Starts => ". The call ran. Make it again in a moment, where that does no harm",
+        Unsearched::Unknown => ". The call ran. Tell the person that another session is needed",
+        _ => "",
+    };
+    format!("[withheld: it {}{again}]", why.words())
 }
 
 /// The result that `subject` carries with these words over all of it that could hold a value, and whether it was cut,
 /// or `None` where nothing in it could.
-fn unread_in(subject: &Subject) -> Option<(Box<RawValue>, bool)> {
+fn unread_in(subject: &Subject, why: Unsearched) -> Option<(Box<RawValue>, bool)> {
     let Subject::ToolResult { output, .. } = subject else {
         return None;
     };
     let came = output.get().as_bytes();
-    let is = unread(came, &nobody_searched());
+    let is = unread(came, &unsearched_for(why));
     (is != came).then(|| {
         let (is, cut) = short(is);
         (as_json(is), cut)
@@ -401,7 +430,7 @@ fn each_once<'s>(secrets: impl Iterator<Item = &'s SecretRef>) -> Vec<SecretRef>
 
 /// The words for secrets: each by its handle or by what it looks like, or none of the two where the name
 /// itself would hold a value.
-fn names(secrets: &[SecretRef], finder: &dyn Finder) -> String {
+pub fn names(secrets: &[SecretRef], finder: &dyn Finder) -> String {
     let named = secrets.iter().map(|secret| {
         let words = match secret {
             SecretRef::Handle { handle } => format!("the value of `{}`", handle.as_str()),

@@ -1,5 +1,5 @@
 //! What the rules of the sanitizer ask in a daemon ([`Guards`]), and the events that say what they found
-//! ([`found_by`], [`caught`]).
+//! ([`found_by`], [`caught`]). And what they say where no daemon let them say it in time ([`unsearched`]).
 //!
 //! The rules ask on the thread of the asker, which may not wait: neither for the vault, which the
 //! sanitizer of the home reads on a thread of its own, nor for the lock of the hub, nor for a search. So
@@ -12,7 +12,7 @@
 //! the same thread ([`HomeSanitizer::sees`]). What nobody searched, or not in time, is not said to be clean: the
 //! rules hold it, refuse it, or put words in its place. Those are written before the ask as well
 //! ([`SeenBefore::nobody`]), and so is it judged before which files a call shows. Where a value came into the
-//! vault between the search and the ask, the text counts as one of a vault that is closed.
+//! vault between the search and the ask, or the file `sanitizer.toml` changed, the text counts as unchecked.
 //!
 //! **A list that gives no answer in time lets no value go on.** What was put down stands there also for whoever
 //! asked, who gives that on then ([`unreached`](hive_rules::sanitizer::rules::unreached)).
@@ -22,10 +22,15 @@ use std::sync::{Arc, Mutex};
 use hive_core::event::rule::Call;
 use hive_core::event::secret::{Action, Caught, Door};
 use hive_core::handle::SecretRef;
-use hive_core::id::ProjectId;
-use hive_rules::contract::{Ask, Subject};
+use hive_core::id::{ExternalId, ProjectId};
+use hive_rules::contract::{Action as Act, Answer, Ask, Go, Subject, Typed};
+use hive_rules::guard::halves::made_whole;
 use hive_rules::sanitizer::denied::Judged;
-use hive_rules::sanitizer::rules::{CALL, Guards, Look, OfText, PROMPT, RESULT, Seen, seen};
+use hive_rules::sanitizer::rules::{
+    self, CALL, Guards, Look, OfText, PROMPT, RESULT, Seen, Unchecked, Unsearched, seen,
+};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use super::{HomeSanitizer, Known, Values, lock};
 
@@ -76,11 +81,125 @@ impl HomeSanitizer {
     }
 }
 
+/// The text that the rules are asked about for `input`, that of a hook of Claude Code, as the adapter gives it to
+/// them (`hooks/ask.rs` of `hive-claude`), or `None` where they are asked about none. The type of the tool is
+/// said by nobody here. What was seen in another text than that of the ask counts for nothing, so a point that is
+/// missed here holds a session and lets nothing by.
+pub fn subject_of(input: &[u8]) -> Option<Subject> {
+    #[derive(Deserialize)]
+    struct Said {
+        hook_event_name: String,
+        #[serde(default)]
+        prompt: Option<Box<RawValue>>,
+        #[serde(default)]
+        tool_name: Option<String>,
+        #[serde(default)]
+        tool_input: Option<Box<RawValue>>,
+        #[serde(default)]
+        tool_response: Option<Box<RawValue>>,
+    }
+
+    let said: Said = serde_json::from_slice(input).ok()?;
+    let tool = || ExternalId::from_reported(said.tool_name.as_deref()?).ok();
+    let or_null =
+        |value: &Option<Box<RawValue>>| value.clone().unwrap_or_else(|| RawValue::NULL.to_owned());
+    Some(match said.hook_event_name.as_str() {
+        "UserPromptSubmit" => Subject::Prompt {
+            text: serde_json::from_str(&made_whole(said.prompt?.get())).ok()?,
+            typed: Typed::Nobody,
+        },
+        "PreToolUse" | "PermissionRequest" => Subject::ToolCall {
+            tool: tool()?,
+            class: None,
+            input: or_null(&said.tool_input),
+        },
+        "PostToolUse" => Subject::ToolResult {
+            tool: tool()?,
+            class: None,
+            output: or_null(&said.tool_response),
+        },
+        "SubagentStart" => Subject::Spawn {
+            role: None,
+            model: None,
+            input: serde_json::from_slice(input).ok()?,
+        },
+        _ => return None,
+    })
+}
+
+/// The same for an input of which the point alone reads, as where it names a member twice: a prompt or a result that
+/// holds words of Hive in the place of its text, which nobody can say.
+fn at_the_point_of(input: &[u8]) -> Option<Subject> {
+    #[derive(Deserialize)]
+    struct Said {
+        hook_event_name: String,
+    }
+
+    let said: Said = serde_json::from_slice(input).ok()?;
+    Some(match said.hook_event_name.as_str() {
+        "UserPromptSubmit" => Subject::Prompt {
+            text: String::new(),
+            typed: Typed::Nobody,
+        },
+        "PostToolUse" => Subject::ToolResult {
+            tool: ExternalId::from_reported("unknown").ok()?,
+            class: None,
+            output: serde_json::value::to_raw_value("a result that does not read").ok()?,
+        },
+        _ => return None,
+    })
+}
+
+/// Whether `input`, that of a hook of Claude Code, does not read, or is at a point at which the rules are asked and
+/// does not say what about. No rule can be asked then, and whoever is told so holds it.
+pub fn does_not_read(input: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Said {
+        #[serde(default)]
+        hook_event_name: Option<String>,
+    }
+
+    const ASKED: [&str; 4] = [
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PermissionRequest",
+        "PostToolUse",
+    ];
+    match serde_json::from_slice::<Said>(input) {
+        Ok(Said {
+            hook_event_name: Some(point),
+        }) => ASKED.contains(&point.as_str()) && subject_of(input).is_none(),
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// What the rules of the sanitizer say to `input`, that of a hook of Claude Code, where nobody searched it for this
+/// reason: a prompt is held, and words stand in the place of each string of a result, so that it keeps its shape.
+/// Words alone stand in the place of one that does not read. `None` for every other input, and for a result with no
+/// text. The hook program answers with it where the list gave no answer in time.
+pub fn unsearched(input: &[u8], why: Unsearched) -> Option<Answer> {
+    let subject = subject_of(input).or_else(|| at_the_point_of(input))?;
+    let action = rules::unsearched(&subject, why)?;
+    let mut answer = Answer::go_on();
+    match action {
+        Act::Hold { reason } => {
+            answer.go = Go::Held {
+                by: PROMPT.parse().ok()?,
+                reason,
+                item: None,
+            };
+        }
+        Act::Rewrite { with } => answer.rewritten = Some(with),
+        _ => return None,
+    }
+    Some(answer)
+}
+
 /// What the job that makes an ask knows beside it.
 #[derive(Clone, Debug, Default)]
 pub struct Beside {
-    /// The project of the session, or `None` where nobody can say it: only what the installation adds is
-    /// then looked for.
+    /// The project of the session, or `None` where nobody can say it.
     pub project: Option<ProjectId>,
     /// What was seen in the text of the ask before it, or `None` where nobody searched it.
     pub before: Option<SeenBefore>,
@@ -150,15 +269,23 @@ impl Guards for HomeGuards {
                 shows: Judged::Nobody,
             };
         };
-        let (now, open) = match self.sanitizer.known_in(project) {
-            Known::Now(values) => (Some(values), true),
-            Known::Before { values, .. } => (values, false),
+        let open = match self.sanitizer.known_in(project) {
+            Known::Now(now) => (before.by.as_ref()).is_none_or(|by| by.are_those_of(&now)),
+            Known::Before { .. } => false,
         };
-        let is_by_these = |by: &Arc<Values>| now.is_some_and(|now| by.are_those_of(&now));
         Look {
-            open: open && before.by.as_ref().is_none_or(is_by_these),
+            open,
             seen: before.seen,
             shows,
+        }
+    }
+
+    fn unchecked(&self) -> Unchecked {
+        match (self.sanitizer.unread(), self.sanitizer.closed()) {
+            (Some(line), _) => Unchecked::File(line),
+            (None, Some(_)) => Unchecked::Vault,
+            // What is known now is another than that by which the text was searched.
+            (None, None) => Unchecked::Changed,
         }
     }
 }
@@ -209,6 +336,8 @@ mod tests {
     use serde_json::json;
     use serde_json::value::to_raw_value;
 
+    use hive_registry::kinds::sanitizer::InForce;
+
     use super::super::tests::{HANDLE, VALUE, guarding};
     use super::*;
 
@@ -225,6 +354,120 @@ mod tests {
 
     fn tool() -> ExternalId {
         ExternalId::from_reported("Bash").expect("a tool")
+    }
+
+    /// A hook whose text nobody searched is answered in the name of the rule of its point: a prompt is held, and a
+    /// result keeps its shape, with words in the place of each string that say why. No other input is answered.
+    #[test]
+    fn a_hook_that_nobody_searched_is_answered_by_the_rule_of_its_point() {
+        let result = |response: serde_json::Value| {
+            json!({
+                "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_response": response,
+            })
+        };
+        for (why, says, again) in [
+            (Unsearched::Nobody, "in time", "again"),
+            (Unsearched::Silent, "does not answer", "again later"),
+            (Unsearched::Starts, "is starting", "again in a moment"),
+            (Unsearched::Unknown, "`/clear`", "another"),
+        ] {
+            let prompt = json!({"hook_event_name": "UserPromptSubmit", "prompt": VALUE});
+            let answer = unsearched(prompt.to_string().as_bytes(), why).expect("a hold");
+            let Go::Held { by, reason, .. } = &answer.go else {
+                panic!("a hold: {answer:?}");
+            };
+            assert!(by.as_str() == PROMPT && !reason.contains(VALUE), "{reason}");
+            assert!(reason.contains(says) && reason.contains(again), "{reason}");
+            assert!(answer.rewritten.is_none());
+
+            let gave = result(json!({"stdout": VALUE, "interrupted": false}));
+            let answer = unsearched(gave.to_string().as_bytes(), why).expect("a rewrite");
+            assert_eq!(answer.go, Go::On);
+            let with = answer.rewritten.expect("a result");
+            let with: serde_json::Value = serde_json::from_str(with.get()).expect("JSON");
+            assert_eq!(with["interrupted"], false);
+            let text = with["stdout"].as_str().expect("a text");
+            assert!(
+                text.starts_with("[withheld: it ") && text.contains(says),
+                "{text}"
+            );
+            assert_eq!(text.contains(again), why != Unsearched::Nobody, "{text}");
+            // An agent that makes it again has to know that it ran.
+            let ran = text.contains(". The call ran. ");
+            assert_eq!(ran, why != Unsearched::Nobody, "{text}");
+        }
+        // One that names a member twice does not read, and neither does a prompt that is no text.
+        let twice =
+            r#"{"hook_event_name":"PostToolUse","tool_response":"ok","tool_response":"planted"}"#;
+        let answer = unsearched(twice.as_bytes(), Unsearched::Nobody).expect("a rewrite");
+        let with = answer.rewritten.expect("a result");
+        assert!(with.get().starts_with("\"[withheld: "), "{with}");
+        for prompt in [json!({}), json!({"prompt": [VALUE]})] {
+            let mut prompt = prompt;
+            prompt["hook_event_name"] = "UserPromptSubmit".into();
+            let answer = unsearched(prompt.to_string().as_bytes(), Unsearched::Nobody);
+            assert!(
+                matches!(answer.expect("a hold").go, Go::Held { .. }),
+                "{prompt}"
+            );
+        }
+        for other in [
+            result(json!({"interrupted": false})),
+            json!({
+                "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": VALUE},
+            }),
+            json!({"hook_event_name": "Stop", "last_assistant_message": VALUE}),
+            json!([]),
+        ] {
+            let input = other.to_string();
+            assert_eq!(
+                unsearched(input.as_bytes(), Unsearched::Silent),
+                None,
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_input_that_names_a_member_twice_or_is_cut_does_not_read() {
+        for (input, unread) in [
+            (
+                r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_response":"a"}"#,
+                false,
+            ),
+            (
+                r#"{"hook_event_name":"PostToolUse","tool_name":"Bash"}"#,
+                false,
+            ),
+            (
+                r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_response":"a","tool_response":"b"}"#,
+                true,
+            ),
+            (
+                r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{},"tool_input":{}}"#,
+                true,
+            ),
+            (r#"{"hook_event_name":"PreToolUse","tool_input":{}}"#, true),
+            (r#"{"hook_event_name":"UserPromptSubmit"}"#, true),
+            (
+                r#"{"hook_event_name":"UserPromptSubmit","prompt":["a"]}"#,
+                true,
+            ),
+            (
+                r#"{"hook_event_name":"UserPromptSubmit","prompt":"a"}"#,
+                false,
+            ),
+            (r#"{"hook_event_name":"UserPromptSubmit","prompt":"a"#, true),
+            (
+                r#"{"hook_event_name":"Stop","stop_hook_active":true,"stop_hook_active":true}"#,
+                false,
+            ),
+            (r#"{"hook_event_name":"SessionStart"}"#, false),
+            ("{}", false),
+            ("", true),
+        ] {
+            assert_eq!(does_not_read(input.as_bytes()), unread, "{input}");
+        }
     }
 
     /// Each match is one event for each secret, which its door allows, and which names no value.
@@ -300,6 +543,7 @@ mod tests {
         sanitizer.ready();
         put(&prompt);
         assert!(!guards.look(&prompt).open);
+        assert_eq!(guards.unchecked(), Unchecked::Vault);
         assert_eq!(found_by(PROMPT, &prompt, &guards).len(), 2);
     }
 
@@ -319,7 +563,8 @@ mod tests {
         );
         let looked = || {
             let look = guards.look(&ask);
-            (look.seen.is_clean(), look.open)
+            let why = (!look.open).then(|| guards.unchecked());
+            (look.seen.is_clean(), why)
         };
         let is_clean = |before: Option<SeenBefore>| {
             let beside = Beside {
@@ -329,10 +574,11 @@ mod tests {
             guards.put(beside, &ask.subject);
             looked()
         };
-        assert_eq!(looked(), (false, false), "nobody put anything down yet");
+        let changed = Some(Unchecked::Changed);
+        assert_eq!(looked(), (false, changed), "nobody put anything down yet");
         let before = Some(sanitizer.sees(&ask.subject));
-        assert_eq!(is_clean(before.clone()), (true, true));
-        assert_eq!(is_clean(None), (false, true));
+        assert_eq!(is_clean(before.clone()), (true, None));
+        assert_eq!(is_clean(None), (false, None));
         // What was seen in another text says nothing of this one, however like it that is, and neither does what was
         // put down before.
         for other in ["another", "b"] {
@@ -340,25 +586,39 @@ mod tests {
                 text: other.to_owned(),
                 typed: Typed::Person,
             };
-            assert_eq!(is_clean(before.clone()), (true, true));
-            assert_eq!(is_clean(Some(sanitizer.sees(&other))), (false, true));
+            assert_eq!(is_clean(before.clone()), (true, None));
+            assert_eq!(is_clean(Some(sanitizer.sees(&other))), (false, None));
             let beside = Beside {
                 project: None,
                 before: Some(sanitizer.sees(&other)),
             };
             guards.put(beside, &other);
-            assert_eq!(looked(), (false, false), "that is of another ask");
+            assert_eq!(looked(), (false, changed), "that is of another ask");
         }
-        assert_eq!(is_clean(before.clone()), (true, true));
-        assert_eq!(is_clean(None), (false, true));
+        assert_eq!(is_clean(before.clone()), (true, None));
+        assert_eq!(is_clean(None), (false, None));
         // Another value came into the vault between the search and the ask.
         told.guards(&[(HANDLE, VALUE), ("vault:shop/api", "planted-second-value")]);
         sanitizer.ready();
-        assert_eq!(is_clean(before), (true, false));
+        assert_eq!(is_clean(before), (true, changed));
         let Known::Now(values) = sanitizer.known() else {
             panic!("the vault is open")
         };
-        assert_eq!(is_clean(Some(SeenBefore::clean(values))), (true, true));
+        assert_eq!(is_clean(Some(SeenBefore::clean(values))), (true, None));
+        // So it is where the file `sanitizer.toml` changed, and where it does not read.
+        let before = Some(sanitizer.sees(&ask.subject));
+        let mut file = InForce::default();
+        file.adds.execute = vec!["pass show".parse().expect("a command")];
+        sanitizer.adds(file.clone());
+        assert_eq!(is_clean(before), (true, changed));
+        file.unread = Some(7);
+        sanitizer.adds(file.clone());
+        let before = Some(sanitizer.sees(&ask.subject));
+        assert_eq!(is_clean(before), (true, Some(Unchecked::File(7))));
+        file.unread = None;
+        sanitizer.adds(file);
+        let before = Some(sanitizer.sees(&ask.subject));
+        assert_eq!(is_clean(before), (true, None));
     }
 
     /// The words for a result that nobody searched, and what a call shows, are there before the rules ask.
