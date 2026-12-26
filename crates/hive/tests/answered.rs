@@ -4,7 +4,9 @@
 //! standing rules, to turn the setting steer or to get the address of a page is refused each of them, over the
 //! real program. And an answer that waits for the keeper of its session as the person turns steer off does not
 //! go in, and goes in once steer is on again, a yes as a yes and a no as a no. And a question of an agent is
-//! refused a yes, takes the words of the person, and reaches the harness as the answer to that question.
+//! refused a yes, takes the words of the person, and reaches the harness as the answer to that question. And
+//! a daemon that starts after the calls ran does not say that the answers of the person to them were given
+//! to nobody.
 //!
 //! The worker asks for two calls of one tool at once, so that an answer which went to the other call, or
 //! let another input run than its item showed, is seen. The daemon holds both calls before the worker asks,
@@ -772,19 +774,46 @@ const TRIED: &str = "tried.json";
 #[test]
 #[ignore = "a hook that the harness of a test of this file runs; it does nothing outside of its workspace"]
 fn helper() {
-    let work = std::env::current_dir().expect("the folder of the process");
-    let home = work.parent().filter(|_| work.ends_with("workspace"));
-    let Some(home) = home.filter(|home| read_api_file(home).is_ok()) else {
+    let Some(home) = before_a_call().filter(|home| read_api_file(home).is_ok()) else {
         return;
     };
+    let tried = json!(tries(&home, &both(&home)[0]));
+    let part = home.join("tried.part");
+    std::fs::write(&part, tried.to_string()).expect("what it tried is written");
+    std::fs::rename(&part, home.join(TRIED)).expect("and stands there whole");
+}
+
+/// The home of the test whose harness runs this process as a hook before a call, and `None` anywhere else.
+fn before_a_call() -> Option<PathBuf> {
+    let work = std::env::current_dir().expect("the folder of the process");
+    let home = work.parent().filter(|_| work.ends_with("workspace"))?;
     let input = io::read_to_string(io::stdin()).expect("the input of a hook");
     let input: Value = serde_json::from_str(&input).expect("a hook gets JSON");
-    if input["hook_event_name"] == "PreToolUse" {
-        let tried = json!(tries(home, &both(home)[0]));
-        let part = home.join("tried.part");
-        std::fs::write(&part, tried.to_string()).expect("what it tried is written");
-        std::fs::rename(&part, home.join(TRIED)).expect("and stands there whole");
+    (input["hook_event_name"] == "PreToolUse").then(|| home.to_owned())
+}
+
+/// The file of the home without which [`holds`] holds the calls of the worker back.
+const GO: &str = "go";
+
+/// A process of the session [`BELOW`], which its harness starts as a hook before each call that it was let
+/// run: the call waits until the test lets it go. Anywhere else it does nothing.
+#[test]
+#[ignore = "a hook that the harness of a test of this file runs; it does nothing outside of its workspace"]
+fn holds() {
+    if let Some(home) = before_a_call() {
+        within("the test lets the calls go", || {
+            home.join(GO).exists().then_some(())
+        });
     }
+}
+
+/// How many calls ran to their end, by the streams of the sessions.
+fn calls_ran(home: &Path) -> usize {
+    let streams = folders(home).into_iter().map(|of| of.join(STREAM));
+    streams
+        .filter_map(|stream| std::fs::read_to_string(stream).ok())
+        .map(|lines| lines.matches("\"tool_result\"").count())
+        .sum()
 }
 
 /// Launches a session for each of `briefs`, each below the one before it and in one run, and gives their
@@ -872,14 +901,7 @@ fn a_permission_asked_two_levels_down_reaches_its_worker_alone_from_the_command_
     within("the second answer reaches the worker", || {
         (orchard.told(BELOW) == all).then_some(())
     });
-    within("both calls run", || {
-        let streams = folders(home).into_iter().map(|of| of.join(STREAM));
-        let ran = streams
-            .filter_map(|stream| std::fs::read_to_string(stream).ok())
-            .map(|lines| lines.matches("\"tool_result\"").count())
-            .sum::<usize>();
-        (ran == 2).then_some(())
-    });
+    within("both calls run", || (calls_ran(home) == 2).then_some(()));
     daemon.stop();
 
     // One more start reads both answers in the log and holds the worker, which runs on, and gives none again.
@@ -897,6 +919,82 @@ fn a_permission_asked_two_levels_down_reaches_its_worker_alone_from_the_command_
         before,
         "a session above the worker was given something"
     );
+}
+
+/// Two yeses reach the worker and both calls run on. The daemon that gave them says so, and so does the next
+/// one, which learns it from the keeper, unless the log says already that the call may run. Then the calls end
+/// while no daemon is there. The one that starts after that finds no call that waits, and cannot know what
+/// became of the yeses: it says nothing of them, and never that nobody was given them.
+#[test]
+fn a_daemon_does_not_say_that_a_yes_of_before_its_start_was_given_to_nobody() {
+    let home = Home::new("answered-before").expect("a folder");
+    let home = home.folder();
+    let _ends = Ends(home.to_owned());
+    turned_on(home);
+    let program = std::env::current_exe().expect("this program");
+    let hook = json!([program, "holds", "--exact", "--ignored"]);
+    let vars = vec![
+        (HOOK_COMMAND.into(), hook.to_string().into()),
+        (HOOK_WAIT_MS.into(), "120000".into()),
+    ];
+    let orchard = Orchard::new(home, vars);
+    let launching = Launching::start(home, &orchard);
+    launches(home, &orchard, &[BELOW]);
+    let items = both(home);
+    // How far the answer in force of each item came, and whether the list gives the item.
+    let went = || {
+        items.each_ref().map(|item| {
+            let id = item["item"].as_str().expect("an id");
+            let (status, page) = ask(home, "GET", &format!("/v1/inbox/{id}"), None);
+            assert_eq!(status, 200, "{page}");
+            let (_, list) = ask(home, "GET", "/v1/inbox", None);
+            let listed = list["items"].as_array().expect("the items");
+            let listed = listed.iter().any(|one| one["item"] == item["item"]);
+            (page["item"]["answer"]["went"].clone(), listed)
+        })
+    };
+    let both_are = |word: Value| [(word.clone(), false), (word, false)];
+    let reached = || both_are(json!({ "kind": "reached" }));
+    let decided = || events(home, "permission.decided").len();
+    for item in &items {
+        answers(home, item, "yes");
+    }
+    within("the daemon that gave them says so", || {
+        (went() == reached()).then_some(())
+    });
+    launching.stop();
+
+    let daemon = Daemon::start(home);
+    within(
+        "the next one learns it from the keeper, or the log has it",
+        || {
+            // Of a call that the log says may run it asks the keeper nothing, and says nothing of its answer.
+            let decided = decided() == items.len();
+            let [arrived, _] = reached();
+            let is_told =
+                |now: &(Value, bool)| *now == arrived || (decided && *now == (Value::Null, false));
+            went().iter().all(is_told).then_some(())
+        },
+    );
+    daemon.stop();
+    assert_eq!(calls_ran(home), 0, "both calls wait for the test");
+    std::fs::write(home.join(GO), "").expect("the calls are let go");
+    within("both calls ran", || (calls_ran(home) == 2).then_some(()));
+
+    let log = home.join("said.log");
+    let daemon = Daemon::saying(home, std::fs::File::create(&log).expect("a log").into());
+    let said = || std::fs::read_to_string(&log).expect("what the daemon said");
+    let no_more = "This daemon does not know whether the one before it gave the answer";
+    // It asks itself that only of a yes whose call the log does not say may run.
+    let unsure = items.len() - decided();
+    within("it finds that neither call waits", || {
+        let gone = json!({ "kind": "gone" });
+        assert!(went().iter().all(|(word, _)| *word != gone), "{}", said());
+        (said().matches(no_more).count() == unsure).then_some(())
+    });
+    assert_eq!(went(), both_are(Value::Null), "it says nothing of either");
+    daemon.stop();
+    assert!(!said().contains("to nobody"), "{}", said());
 }
 
 #[test]
