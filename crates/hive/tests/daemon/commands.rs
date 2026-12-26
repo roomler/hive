@@ -16,14 +16,15 @@ use hive::cli::client::Client;
 use hive::daemon::command::{NOT_RUNNING, START_IN_SESSION};
 use hive::daemon::harness::{Role, of_the_system};
 use hive::daemon::home::{HOME_VAR, write_api_file};
-use hive::daemon::kept::{KEPT_FILE, Kept, read_kept};
+use hive::daemon::kept::{KEPT_FILE, Kept, read_kept, write_kept};
 use hive::daemon::lock::HomeLock;
 use hive::daemon::logs::{LOG_FILE, LOGS};
-use hive::daemon::sources::{Variable, pause, process, variable};
+use hive::daemon::sources::{Variable, created, pause, process, variable};
 use hive::daemon::starting::{STARTING_FILE, Step, Word, word, write_word};
 use hive_api::contract::MAJOR;
 use hive_api::contract::door::{API_FILE, ApiFile, Token};
 use hive_api::contract::proof::ProofKey;
+use hive_core::time::Timestamp;
 use hive_testkit::runner::home::Home;
 
 /// The program.
@@ -210,11 +211,11 @@ fn says_whose(home: &Path, daemon: &Kept) {
     #[cfg(not(windows))]
     let line = "";
     says(&format!(
-        "end of {of}: {id} of {noted} is GIVEN AGAIN at {made} to HIVE, which this end kills: {line}"
+        "end of {of}: {id} of {noted} is GIVEN AGAIN at {made} to HIVE: {line}"
     ));
 }
 
-/// Notes the process that the `daemon.json` of the home names now.
+/// Notes the daemon that the `daemon.json` of the home names now.
 pub(crate) fn note(home: &Path) {
     if let Ok(Some(kept)) = read_kept(home) {
         let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -226,9 +227,10 @@ pub(crate) fn note(home: &Path) {
 }
 
 /// A home in which the test starts daemons: its drop stops the daemon of the home with
-/// `hive daemon stop`, and then ends every process of the program of the test that a
-/// `daemon.json` of the home named after a command and that still runs, so that no daemon outlives
-/// a test that failed, also one whose lock did not hold. The home goes after it.
+/// `hive daemon stop`, and then ends every daemon that a `daemon.json` of the home named after a
+/// command and that still runs, so that no daemon outlives a test that failed, also one whose lock did
+/// not hold. A later process with the id of such a daemon is left alone ([`end_process`]). The home goes
+/// after it.
 pub(crate) struct Started {
     /// The folder of the home.
     pub(crate) folder: PathBuf,
@@ -262,14 +264,14 @@ impl Drop for Started {
             let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
             let (these, others) = seen.drain(..).partition(|(home, _)| *home == self.folder);
             *seen = others;
-            these.into_iter().map(|(_, process)| process).collect()
+            these.into_iter().map(|(_, daemon)| daemon).collect()
         };
         for daemon in seen {
             says_whose(&self.folder, &daemon);
-            let process = daemon.process;
-            // A process that ended may give its id to another: only the program of the test ends.
-            if program_of(process).is_some_and(|program| same(&program, hive())) {
-                end_process(process);
+            // A test may have written the file itself: only the program of the test ends.
+            if program_of(daemon.process).is_some_and(|program| same(&program, hive())) {
+                let ended = end_process(daemon.process, daemon.started_at);
+                says(&format!("the end of it, by the mend: {} ended: {ended}", daemon.process));
             }
         }
     }
@@ -289,7 +291,7 @@ pub(crate) fn is_another(now: &Kept, before: &Kept) -> bool {
 /// A daemon that has the id of the one before it is another one, and the same one stays itself.
 #[test]
 fn a_daemon_is_another_one_by_the_time_of_its_start() {
-    let at = |millis| hive_core::time::Timestamp::from_unix_millis(millis).expect("a time");
+    let at = |millis| Timestamp::from_unix_millis(millis).expect("a time");
     let before = Kept {
         port: 4317,
         process: 8,
@@ -373,14 +375,83 @@ fn program_of(process: u32) -> Option<PathBuf> {
     (listed.status.success() && !program.is_empty()).then(|| PathBuf::from(program))
 }
 
-/// Ends the process of this id, a daemon of a home of the test.
-pub(crate) fn end_process(process: u32) {
+/// Whether the process that the system made at `made`, which runs, is the one that had its id at `at`.
+/// The system gives the id of a process that ended to a later one, and only that one is made after `at`.
+fn had_the_id(made: Option<Timestamp>, at: Timestamp) -> bool {
+    made.is_some_and(|made| made <= at)
+}
+
+/// Ends the process that had the id `process` at `at`, as a daemon has at the start that its `daemon.json`
+/// names, and says whether it still ran. A later process with that id is left alone: it may be the daemon
+/// of another home, or a starter that waits to start one, and a program that the test started all the same.
+pub(crate) fn end_process(process: u32, at: Timestamp) -> bool {
+    if !had_the_id(created(process), at) {
+        return false;
+    }
     let id = process.to_string();
     #[cfg(windows)]
     let ended = Command::new("taskkill").args(["/PID", &id, "/F"]).output();
     #[cfg(not(windows))]
     let ended = Command::new("kill").args(["-9", &id]).output();
     drop(ended);
+    true
+}
+
+/// Ends this daemon, which runs ([`end_process`]).
+pub(crate) fn end_daemon(daemon: &Kept) {
+    assert!(
+        end_process(daemon.process, daemon.started_at),
+        "the daemon that the test ends has ended before: {daemon:?}"
+    );
+}
+
+/// A process that was made after the time at which a test knew its id is a later one, and one that has
+/// ended is none.
+#[test]
+fn a_process_has_its_id_from_the_time_at_which_it_was_made() {
+    let at = |millis| Timestamp::from_unix_millis(millis).expect("a time");
+    let known = at(1_893_456_000_000);
+    assert!(had_the_id(Some(at(1_893_455_999_990)), known), "the daemon");
+    assert!(had_the_id(Some(known), known), "in the same millisecond");
+    assert!(
+        !had_the_id(Some(at(1_893_456_000_001)), known),
+        "a later one"
+    );
+    assert!(!had_the_id(None, known), "it has ended");
+}
+
+/// The end of a home of the tests ends the daemon that its `daemon.json` names, and not a later process
+/// of the program that got the id of that daemon, as the starter or the daemon of another home may.
+#[test]
+fn the_end_of_a_home_of_the_tests_leaves_a_later_process_with_the_id_of_its_daemon() {
+    let other = Started::new("id-later");
+    let started = run(&other.folder, &["daemon", "start"]);
+    assert_eq!(started.code(), Some(0), "{started:?}");
+    let later = daemon_of(&other.folder).expect("a daemon");
+    // The daemon of a home that goes had the same id a minute before.
+    let before = Kept {
+        started_at: Timestamp::from_unix_millis(later.started_at.unix_millis() - 60_000)
+            .expect("a time"),
+        ..later
+    };
+    let home = Started::new("id-before");
+    write_kept(&home.folder, &before).expect("daemon.json is written");
+    drop(home);
+    let status = run(&other.folder, &["daemon", "status"]);
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the end of a home ended the daemon of another one: {status:?}"
+    );
+    assert_eq!(daemon_of(&other.folder), Some(later), "and it is the same");
+    // A home that names the daemon itself, whose lock it does not hold, ends it.
+    let home = Started::new("id-its-own");
+    write_kept(&home.folder, &later).expect("daemon.json is written");
+    drop(home);
+    assert!(
+        until(|| !had_the_id(created(later.process), later.started_at)),
+        "the end of a home left its daemon"
+    );
 }
 
 /// How many pauses of a tenth of a second a test waits at most for what nothing signals, a count

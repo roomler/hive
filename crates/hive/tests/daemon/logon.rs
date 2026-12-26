@@ -28,7 +28,7 @@ use hive::daemon::sources::{Variable, pause};
 use hive_api::contract::door::API_FILE;
 
 use super::commands::{
-    COMMAND_MOST, Harness, Ran, Started, daemon_of, end_process, held, hive, is_another, run,
+    COMMAND_MOST, Harness, Ran, Started, daemon_of, end_daemon, held, hive, is_another, run,
     run_below, until, variable_of,
 };
 
@@ -396,7 +396,7 @@ fn comes_again(failure: Failure, looks: u32) -> Result<u32, String> {
     assert_eq!(done.code(), Some(0), "{done:?}");
     let first = daemon_of(home.folder()).expect("the entry has a daemon");
     match failure {
-        Failure::Killed => end_process(first.process),
+        Failure::Killed => end_daemon(&first),
         Failure::Held => {
             let stopped = run(home.folder(), &["daemon", "stop"]);
             assert_eq!(stopped.code(), Some(0), "{stopped:?}");
@@ -479,7 +479,7 @@ fn starts_by_the_entry() {
             "{word}: a starter waits for the end of the daemon"
         );
         let first = daemon_of(home.folder()).expect("a daemon");
-        end_process(first.process);
+        end_daemon(&first);
         assert!(
             until(
                 || daemon_of(home.folder()).is_some_and(|now| is_another(&now, &first))
@@ -502,7 +502,7 @@ fn stays_away(failed: bool) {
     assert_eq!(done.code(), Some(0), "{done:?}");
     if failed {
         let kept = read_kept(home.folder()).expect("daemon.json reads");
-        end_process(kept.expect("the entry has a daemon").process);
+        end_daemon(&kept.expect("the entry has a daemon"));
         let log = home.folder().join("logs").join("daemon.log");
         assert!(
             until(|| std::fs::read_to_string(&log)
@@ -528,20 +528,26 @@ fn stays_away(failed: bool) {
         "the next logon starts the daemon"
     );
     // The daemon needs nothing of the process of its task, not in the job of the task either.
-    let daemon = kept().expect("the daemon of the logon").process;
+    let daemon = kept().expect("the daemon of the logon");
     let asked = Command::new("powershell")
         .args(["-NoProfile", "-Command"])
         .arg(format!(
-            "(Get-CimInstance Win32_Process -Filter 'ProcessId={daemon}').ParentProcessId"
+            "(Get-CimInstance Win32_Process -Filter 'ProcessId={}').ParentProcessId",
+            daemon.process
         ))
         .output()
         .expect("powershell runs");
     let starter = String::from_utf8_lossy(&asked.stdout).trim().parse();
-    end_process(starter.expect("the process that started the daemon"));
+    // It runs since before the daemon that it started.
+    let starter = starter.expect("the process that started the daemon");
+    assert!(
+        super::commands::end_process(starter, daemon.started_at),
+        "the starter runs"
+    );
     pause(Duration::from_secs(2));
     let status = run(home.folder(), &["daemon", "status"]);
     assert_eq!(status.code(), Some(0), "the daemon runs on: {status:?}");
-    assert_eq!(kept().map(|kept| kept.process), Some(daemon));
+    assert_eq!(kept(), Some(daemon));
 }
 
 /// PROBE, never merged: the homes of the red test and the one that goes beside it, round after round. The
