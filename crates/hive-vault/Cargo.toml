@@ -33,6 +33,9 @@ proptest.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { workspace = true, features = ["service"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework.workspace = true
 
