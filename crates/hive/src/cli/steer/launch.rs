@@ -15,17 +15,24 @@
 //!    words beside it.
 //! 4. The person is asked once more, on the standard error, with what the session would be: its project, its
 //!    folder, the tier with its model and its effort as the files give them now, the profile on whose login
-//!    it runs, the sessions that work in the same folder already, and the brief. `--yes` gives the answer
-//!    for a script. It does not go round the daemon's own question whose the launch is
-//!    (`daemon/inbox/sender.rs`): a launch that comes from a process of a session is refused, whatever its
-//!    words.
+//!    it runs, the sessions that work in the same folder already, and the brief. Where the folder or the
+//!    profile brings hooks, servers or the like that the person did not say yes to yet, they are listed, and
+//!    the yes counts for them too (`brought.rs`). `--yes` gives the answer for a script, and none to that
+//!    list: where the list needs a yes, a launch with `--yes`, or one whose question no terminal shows and
+//!    answers, says the list whole and starts nothing. Where nothing that is brought reads on any profile, the
+//!    command says what to mend and asks nothing. `--yes` does not go round the daemon's own question whose the
+//!    launch is either (`daemon/inbox/sender.rs`): one that comes from a process of a session is refused,
+//!    whatever its words.
 //! 5. The folder is resolved once more, and one that leads to another place than the one that was shown, or that
 //!    is gone, launches nothing ([`moved`]). A question may wait for hours, and the id that goes to the daemon is
 //!    made of the text of the folder alone: a link that took its name meanwhile would lead the launch elsewhere.
 //!    What happens between this look and that of the daemon nobody sees here.
 //! 6. The launch goes to the daemon as `sessions.launch`, with the ids of the project and of the workspace
-//!    and with the tier where the person named one. The daemon places it, holds it to the budgets and
-//!    searches the brief for secrets, and a refusal of any of them ends the command with 1 and its words.
+//!    and with the tier where the person named one. The yes to what the folder brings is kept in the home before,
+//!    since the daemon goes by it, and is taken back where the daemon did not take the launch. The daemon places
+//!    it, holds it to the budgets and searches the brief for secrets, and a refusal of any of them ends the
+//!    command with 1 and its words. Where it finds no yes although this command holds one, the two may be of
+//!    different builds, and the command says so.
 //!    Where no answer comes, the daemon may have taken the launch, and a second one would be a second session
 //!    on the same files. So the command says that nobody knows it and where to look ([`MAY_STAND`]), as it
 //!    does of a prompt.
@@ -36,7 +43,7 @@
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::io::Read as _;
+use std::io::{self, IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -52,6 +59,7 @@ use hive_router::contract::{For, Policy, Request};
 use hive_router::rules::matcher::matched;
 use hive_router::shadow::writer::OfRoutes;
 
+use super::brought::{Brought, LINES};
 use super::session::{Daemon, confirmed, sent};
 use crate::cli::client::{Client, Commanded};
 use crate::cli::code::Code;
@@ -60,6 +68,9 @@ use crate::cli::out::text::printable;
 use crate::cli::words::Call;
 use crate::daemon::defined::{OfFiles, ProjectFolder, folder_there, path_of};
 use crate::daemon::ids::read_ids;
+use crate::daemon::launched::said::NO_YES;
+use crate::daemon::launched::spawn::{POLICY, policy_under};
+use crate::doctor::machine::{Machine as _, Real};
 
 /// The words of the tiers, as the files write them.
 pub const TIERS: &[&str] = &["deep", "standard", "fast", "bulk", "max"];
@@ -84,6 +95,18 @@ const CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 pub const NOT_LAUNCHED: &str =
     "Nothing was launched: no line said yes. --yes launches without asking.";
 
+/// The same where the question asked for a yes to what the folder and the profile bring.
+pub const NOT_SAID: &str = "Nothing was launched, and no yes is kept: no line said yes.";
+
+/// What the command says where the list of what is brought needs a yes and nobody was asked for it.
+pub const NOT_ASKED: &str = "Nothing was launched: what is listed here needs your yes, and neither --yes nor a pipe gives it. Launch once at a terminal without --yes, and type it there. Hive asks again only once something of the list changes.";
+
+/// What the command says where nobody knows what a session would take up.
+pub const NOT_READ: &str = "Nothing was launched: nobody knows what the session would take up, since something here does not read. Mend it or take it away, and launch again.";
+
+/// What the command says where the daemon looks for a yes that this command did not find wanting.
+pub const ANOTHER_BUILD: &str = "You said yes to all that this command found in the folder and the profile, and the daemon found another list. Something changed in this moment, or the daemon is of another build than this command. Launch again, and where that says the same, stop the daemon with hive daemon stop and start it again.";
+
 /// Where the command runs.
 pub struct Here<'a> {
     /// The folder that the shell stands in.
@@ -94,6 +117,13 @@ pub struct Here<'a> {
     pub env: &'a dyn Fn(&str) -> Option<OsString>,
     /// The files.
     pub files: &'a dyn Files,
+    /// Where the harness reads the settings that the administrator of the machine manages.
+    pub managed: Vec<PathBuf>,
+    /// The policy of the harness that the keys of the user hold, as the start of a session asks for it.
+    pub policy: &'a dyn Fn() -> io::Result<Option<String>>,
+    /// Whether a terminal shows the question and gives the answer, so that a person may have read the one and
+    /// typed the other.
+    pub is_terminal: bool,
 }
 
 /// Runs the command with the words of `call`, against the daemon of its home.
@@ -110,6 +140,9 @@ pub fn run(call: &mut Call<'_, '_>) -> Code {
         person: std::env::home_dir(),
         env: &|name| std::env::var_os(name),
         files: &FilesOnDisk,
+        managed: Real.managed_settings(),
+        policy: &|| policy_under(POLICY),
+        is_terminal: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
     };
     match Client::find(call.home) {
         Ok(client) => launch(call, &client, &here),
@@ -156,19 +189,48 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
     };
     // The words are held to the names of the tiers by the table of the commands.
     let tier = call.parsed.one("--tier").and_then(tier_of);
-    if !call.parsed.flag("--yes") {
+    let folder = Path::new(at.place.folder.as_str());
+    let brought = Brought::of(&at.files, &at.snapshot, folder, here);
+    let list = |most| brought.list(most).unwrap_or_default();
+    let yes = call.parsed.flag("--yes");
+    let ends = if brought.starts_nowhere() {
+        Some(NOT_READ)
+    } else {
+        (brought.needs_a_yes() && (yes || !here.is_terminal)).then_some(NOT_ASKED)
+    };
+    if yes || ends.is_some() {
+        let _ = write!(call.errors, "{}", list(usize::MAX));
+    }
+    if let Some(words) = ends {
+        return said(call, words, Code::Failed);
+    }
+    if !yes {
         let beside = match beside(&look, at.place.workspace) {
             Ok(beside) => beside,
             Err(fault) => return call.fault(&fault),
         };
-        let question = question(&at, tier, &brief, &beside, here);
+        let question = question(&at, tier, &brief, &beside, &list(LINES), here);
         if !confirmed(call, &question) {
-            return said(call, NOT_LAUNCHED, Code::Failed);
+            let words = if brought.needs_a_yes() {
+                NOT_SAID
+            } else {
+                NOT_LAUNCHED
+            };
+            return said(call, words, Code::Failed);
         }
     }
     if let Some((words, code)) = moved(&at) {
         return said(call, &words, code);
     }
+    let kept = match brought.keep() {
+        Ok(kept) => kept,
+        Err(error) => {
+            let words = format!(
+                "Nothing was launched: your yes to what the folder brings could not be kept in the home: {error}"
+            );
+            return said(call, &words, Code::Failed);
+        }
+    };
     let body = LaunchBody {
         project: at.place.project,
         run: None,
@@ -179,7 +241,15 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
     };
     let body = serde_json::to_vec(&body).unwrap_or_default();
     let commanded = daemon.command("/v1/sessions", &body);
+    if !matches!(commanded, Ok(Commanded::Accepted(_)))
+        && let Err(error) = kept.take_back()
+    {
+        let words = format!("Your yes to what the folder brings stays kept in the home: {error}");
+        said(call, &words, Code::Failed);
+    }
     let may_be_unseen = at.of_the_checkout && matches!(commanded, Ok(Commanded::Refused(_)));
+    let finds_no_yes =
+        matches!(&commanded, Ok(Commanded::Refused(no)) if no.message.contains(NO_YES));
     let (newer, may_stand) = (look.is_newer(), Some(MAY_STAND));
     let done = |accepted: &Accepted| {
         // The event names the session. Where it does not read, the launch stands all the same.
@@ -189,6 +259,9 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
         launched(session, &accepted.event.to_string())
     };
     let code = sent(call, "sessions.launch", commanded, newer, may_stand, done);
+    if finds_no_yes {
+        return said(call, ANOTHER_BUILD, code);
+    }
     if may_be_unseen {
         let words = format!(
             "Where it does not know the folder: {}",
@@ -419,6 +492,7 @@ fn question(
     tier: Option<Tier>,
     brief: &str,
     beside: &[SessionId],
+    list: &str,
     here: &Here<'_>,
 ) -> String {
     let mut words = String::from("A new session of Claude Code, which Hive starts:\n");
@@ -463,6 +537,7 @@ fn question(
         "brief",
         &format!("{}{}", printable(&shown), if is_whole { "" } else { &rest }),
     );
+    words.push_str(list);
     words.push_str(
         "It works there by itself, and asks you in the inbox where it needs a permission. A budget can lower its tier or refuse it. Where none holds it, only you stop what it spends, and the daemon's log says so.\nType yes to launch it: ",
     );
