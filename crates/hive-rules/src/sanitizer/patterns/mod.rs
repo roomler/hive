@@ -23,6 +23,7 @@
 //! A text is read once. At each byte its next two are looked up, and only where a pattern begins with
 //! them is that pattern asked, which reads as far as its bound.
 
+use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -455,14 +456,18 @@ impl Finder for Patterns {
         let mut lifted = vec![0..0; self.sought.len()];
         self.each_place(text, |found| {
             for (one, found) in found {
-                let reaches = found.end > lifted[one.named].end;
+                // Of two that end at one byte the longer one holds the other.
+                let reach = |range: &Range<usize>| (range.end, Reverse(range.start));
+                let reaches = reach(found) > reach(&lifted[one.named]);
                 if reaches && self.allows(&one.secret, &text[found.clone()]) {
                     lifted[one.named] = found.clone();
                 }
             }
             for (one, found) in found {
                 let lifted = &lifted[one.named];
-                if lifted.start <= found.start && found.end <= lifted.end {
+                let is_part = lifted.start <= found.start && found.end <= lifted.end;
+                // It is allowed itself also where one that reaches further took the place.
+                if is_part || self.allows(&one.secret, &text[found.clone()]) {
                     continue;
                 }
                 if matches!(one.how, How::Added(_)) {
