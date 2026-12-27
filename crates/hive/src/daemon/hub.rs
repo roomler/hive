@@ -292,6 +292,7 @@ use super::inbox::sender::{
     self, Commanded, Learns, NotThePersons, Persons, Sender, Sessions, UNASKED,
 };
 use super::inbox::serve::Shown;
+use super::inbox::uninterrupted::{self, NotInterrupted};
 use super::inbox::unstopped::{self, NotStopped, Still};
 use super::inbox::{self as items, Unwritten};
 use super::keep::{Busy, Keeper};
@@ -1867,6 +1868,53 @@ fn inboxed<S: Store>(
                 .map_err(not_taken)?,
         );
         viewed.catch_up(writer, view)?;
+    }
+    Ok(appended)
+}
+
+/// Takes away what the person was told of an interrupt of each of the sessions `ended`, of which a hook told the end of a
+/// turn or of the session, where that end came after the interrupt (`inbox/uninterrupted.rs`) and the setting of the inbox
+/// is on. The inbox as the writer sees it decides alone whether the log is read: next to no turn that ends was
+/// interrupted, and each of them comes here.
+fn turned<S: Store>(
+    (switched, ended): (Option<&Switched>, &[SessionId]),
+    viewed: &mut Viewed,
+    writer: &mut S,
+    view: Viewing<S>,
+    (ingest, node): (Ingest, NodeId),
+    around: &Around<'_>,
+) -> Result<Vec<Appended>, StoreError> {
+    let mut appended = Vec::new();
+    let Some(Switched { sanitizer, .. }) = switched else {
+        return Ok(appended);
+    };
+    for session in ended {
+        let of = viewed.tree.run_and_agent(*session);
+        let waits = of.filter(|(run, _)| unstopped::may_wait(&viewed.inbox, Some(*run)));
+        let Some((_, agent)) = waits else {
+            continue;
+        };
+        let mut ends = Ok(unstopped::Ends::default());
+        view(writer, &mut |reader| {
+            ends = unstopped::Ends::of(reader, *session, agent);
+        });
+        let ends = ends.map_err(StoreError::new)?;
+        let words = items::Around {
+            node,
+            clock: around.clock,
+            entropy: around.entropy,
+            sanitizer: sanitizer.as_ref(),
+        };
+        let gone = uninterrupted::turned(*session, (&ends, &viewed.inbox), &words);
+        let gone = gone.map_err(StoreError::new)?;
+        if !gone.is_empty() {
+            appended.extend(
+                ingest
+                    .take_given(gone.into(), &viewed.tree, writer, around)
+                    .map_err(not_taken)?,
+            );
+            viewed.catch_up(writer, view)?;
+        }
     }
     Ok(appended)
 }
@@ -6129,6 +6177,10 @@ where
             // and does not start is met under (`session.met`).
             let named = &adapter.declaration().harness;
             let asked_in = seen.clone();
+            let turns = events
+                .iter()
+                .filter(|event| matches!(event.data, Data::TurnEnded(_) | Data::SessionEnded(_)));
+            let turns: Vec<_> = turns.filter_map(|event| event.session).collect();
             let handed = Handed { events, seen };
             let mut appended = ingest
                 .take_given_of(Some(named), handed, &viewed.tree, writer, &around)
@@ -6185,6 +6237,14 @@ where
                 (ingest, node),
                 &around,
                 (refusal.as_ref(), (&taking.through, &asked_in), false),
+            )?);
+            appended.extend(turned(
+                (inbox.as_ref(), &turns),
+                &mut viewed,
+                writer,
+                view,
+                (ingest, node),
+                &around,
             )?);
             drop(hiding);
             drop(kept_ends);
@@ -7478,8 +7538,41 @@ where
         cause: EventId,
     ) -> Result<Waiting, NotWritten> {
         // Each stop that is done comes here, and next to none of them was told before.
-        self.on_a_stop(of, unstopped::may_wait, move |by, _, around| {
+        let waits = |inbox: &Inbox| unstopped::may_wait(inbox, None);
+        self.on_a_stop(of, waits, move |by, _, around| {
             unstopped::over(of.0, cause, by, around)
+        })
+    }
+
+    /// Writes that an interrupt of a session was not carried out, or that nobody knows it (`inbox/uninterrupted.rs`). It
+    /// gives the wait for the job, which [`Hub::written`] takes back.
+    ///
+    /// # Errors
+    ///
+    /// Where the writer takes no job.
+    pub fn not_interrupted(&mut self, told: NotInterrupted) -> Result<Waiting, NotWritten> {
+        let raises = self.door.steer;
+        self.on_a_stop(
+            (told.session, told.agent),
+            move |_| raises,
+            move |by, blobs, around| uninterrupted::told(told, by, blobs, around),
+        )
+    }
+
+    /// Takes away each item about an interrupt of a session, given with its agent, that waits, once `cause` records a
+    /// later one that reached it. It gives the wait for the job, which [`Hub::written`] takes back.
+    ///
+    /// # Errors
+    ///
+    /// Where the writer takes no job.
+    pub fn interrupt_over(
+        &mut self,
+        of: (SessionId, AgentId),
+        cause: EventId,
+    ) -> Result<Waiting, NotWritten> {
+        let waits = |inbox: &Inbox| unstopped::may_wait(inbox, None);
+        self.on_a_stop(of, waits, move |by, _, around| {
+            uninterrupted::over(of.0, cause, by, around)
         })
     }
 

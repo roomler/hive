@@ -46,7 +46,7 @@ use hive_orch::inbox::record::Inbox;
 use hive_store::contract::{Blobs, Entry, Projection as _, ReadError, Reader, Scope};
 use hive_store::projections::tree::Tree;
 
-use super::{Around, Unwritten, Words, event};
+use super::{Around, Unwritten, Words, event, uninterrupted};
 
 /// What the part that holds the sessions found of a harness that a stop did not end.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -142,13 +142,15 @@ fn question(session: SessionId, harness: Harness, on_windows: bool) -> String {
     }
 }
 
-/// What the log says of a session that was stopped.
+/// What the log says of a session that was stopped or interrupted.
 #[derive(Default)]
 pub struct Ends {
     /// Whether Hive launched it.
     launched: bool,
     /// The events of its stops.
     stops: Vec<EventId>,
+    /// The events of its interrupts, each with the first end of a turn of its agent or of the session after it.
+    interrupts: Vec<(EventId, Option<EventId>)>,
     /// Whether an end of it stands.
     stands: bool,
     /// The time of its latest end, whether it stands or not.
@@ -182,7 +184,18 @@ impl Ends {
                 let ReadEvent::Read(event) = &stored.event else {
                     continue;
                 };
+                let ends_a_turn = match event.data {
+                    Data::TurnEnded(_) => event.agent == Some(agent),
+                    Data::SessionEnded(_) => true,
+                    _ => false,
+                };
+                if ends_a_turn {
+                    (ends.interrupts.iter_mut()).for_each(|(_, over)| {
+                        over.get_or_insert(event.id);
+                    });
+                }
                 match &event.data {
+                    Data::SessionInterrupted(_) => ends.interrupts.push((event.id, None)),
                     Data::SessionLaunched(_) => ends.launched = true,
                     Data::SessionEnded(end) => {
                         ends.last = ends.last.max(Some(event.at));
@@ -225,22 +238,51 @@ impl Ends {
         (0..).map_while(of).collect()
     }
 
-    /// The items about its stops that wait in `inbox`.
+    /// The items about its stops and its interrupts that wait in `inbox`.
     fn waiting(&self, inbox: &Inbox, session: SessionId) -> Vec<NeedsYouId> {
         let told = |stop: &EventId| Self::told_of(inbox, session, *stop);
         let waits = |last: Point| last.state.waits().then_some(last.item);
         (self.stops.iter().flat_map(told))
             .filter_map(waits)
+            .chain(self.waits_of_interrupts(inbox, session))
             .collect()
+    }
+
+    /// The items about its interrupts that wait in `inbox`.
+    pub(super) fn waits_of_interrupts(&self, inbox: &Inbox, session: SessionId) -> Vec<NeedsYouId> {
+        let items = self.interrupts.iter();
+        let items = items.filter_map(|(of, _)| uninterrupted::item_of(session, *of));
+        let waits = |item: &NeedsYouId| inbox.entry(*item).is_some_and(|of| of.state().waits());
+        items.filter(waits).collect()
+    }
+
+    /// The items about its interrupts that wait in `inbox` though a turn or the session ended after the interrupt, each
+    /// with the event of that end.
+    pub(super) fn waits_after_an_end(
+        &self,
+        inbox: &Inbox,
+        session: SessionId,
+    ) -> Vec<(NeedsYouId, EventId)> {
+        let over = (self.interrupts.iter()).filter_map(|(of, over)| Some((of, (*over)?)));
+        over.filter_map(|(of, over)| Some((uninterrupted::item_of(session, *of)?, over)))
+            .filter(|(item, _)| inbox.entry(*item).is_some_and(|of| of.state().waits()))
+            .collect()
+    }
+
+    /// Whether Hive launched the session, the log holds its interrupt `interrupt`, and no turn of it and no end came
+    /// after that.
+    pub(super) fn may_go_on(&self, interrupt: EventId) -> bool {
+        self.launched && self.interrupts.contains(&(interrupt, None))
     }
 }
 
-/// Whether an item waits in `inbox` that can be one about a stop: a question at a run and at no session. The log is read
-/// only then.
-pub fn may_wait(inbox: &Inbox) -> bool {
+/// Whether an item waits in `inbox` that can be one about a stop or an interrupt: a question at a run, at `run` where that
+/// is given, and at no session. The log is read only then.
+pub fn may_wait(inbox: &Inbox, run: Option<RunId>) -> bool {
     (inbox.waiting().iter()).any(|entry| {
         let asks = matches!(entry.raised.kind, NeedsYouKind::Question {});
-        asks && entry.run.is_some() && entry.session.is_none()
+        let there = entry.run.is_some_and(|of| run.is_none_or(|run| run == of));
+        asks && there && entry.session.is_none()
     })
 }
 
@@ -250,7 +292,7 @@ fn after(at: Timestamp) -> Option<Timestamp> {
 }
 
 /// The events that withdraw `items`, whose cause the event `cause` took away.
-fn withdrawn(
+pub(super) fn withdrawn(
     items: Vec<NeedsYouId>,
     inbox: &Inbox,
     (at, cause): (Timestamp, EventId),
@@ -340,8 +382,8 @@ pub fn told(
     Ok(events)
 }
 
-/// The events that take away each item about a stop of `session` that waits, once `cause` settled what became of the
-/// session: its end, or a prompt of the person after the stop.
+/// The events that take away each item about a stop or an interrupt of `session` that waits, once `cause` settled what
+/// became of the session: its end, or a prompt of the person after the stop.
 ///
 /// # Errors
 ///

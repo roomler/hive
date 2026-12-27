@@ -37,13 +37,13 @@ const READ_IT: &[(&str, &str)] = &[(
 const ONE_BY_ID: &str = "/v1/events/{event}";
 
 /// A store in memory whose readers count the events that they give.
-struct Counted {
-    store: MemoryStore,
-    gave: Arc<AtomicUsize>,
+pub(super) struct Counted {
+    pub(super) store: MemoryStore,
+    pub(super) gave: Arc<AtomicUsize>,
 }
 
 /// A reader of a [`Counted`] store.
-struct CountedReader {
+pub(super) struct CountedReader {
     reader: MemoryReader,
     gave: Arc<AtomicUsize>,
 }
