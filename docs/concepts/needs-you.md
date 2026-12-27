@@ -13,7 +13,7 @@ A needs-you item gives every such moment the same form and puts it in one list.
 | Kind | Raised when |
 |---|---|
 | **permission** | a tool call needs a yes |
-| **question** | an agent or a [loop](loop.md) asks something only the person can answer. A loop whose condition is a person's answer asks a question about that condition |
+| **question** | an agent or a [loop](loop.md) asks something only the person can answer. A loop whose condition is a person's answer asks a question about that condition. Hive asks one of its own where it [could not carry out a stop](session.md) of the person: the item names the process that still runs and how to end it by hand |
 | **plan** | the [planner](planner.md) has questions before the first agent of the work starts, a plan waits for approval, or its preflight failed. One item for the whole interview. The needs that were not ready are in the plan's latest check |
 | **gate** | a [workflow](workflow.md) reaches a step that needs a decision. The item names the step, its visit and its item |
 | **done, awaiting you** | an agent finished its turn and nobody else is working |
@@ -39,7 +39,7 @@ An agent can ask the person a question through its harness. Claude Code asks for
 
 The item of a permission goes once the harness decided the request, or once what asked has ended: the turn, where its own agent asked, the worker, where a worker inside the session did, and in each case the session. A worker in the background goes on after the turn that launched it, and so does the item of what it asks. Where the harness reports no end of a worker, the item stands until the session ends. Where Hive stops a session that it launched, the end of the session has the time of the stop. So the item of what the session asks after that, while its harness still shuts down, outlasts the end: it goes once Hive finds the harness gone, and where no hook had named the harness it stands until you put it aside.
 
-The item of a question, or of a session that is done, goes with the end of its session, unless the harness reports that the session was taken up again, or a turn of it that started after the end, before the item came. Where a session goes on after its end and its harness reports neither, or late, such an item goes although the session runs. Nothing raises an item of these two kinds yet.
+The item of a question, or of a session that is done, goes with the end of its session, unless the harness reports that the session was taken up again, or a turn of it that started after the end, before the item came. Where a session goes on after its end and its harness reports neither, or late, such an item goes although the session runs. The item of a stop that was not carried out stands at the run and names the session in its words, so the session does not wait for you by it, and your answer changes nothing in the session. A session has one such item at a time, with what Hive found last. It goes once Hive finds the harness gone, or once you prompt the session.
 
 An item's options do not change once it is raised. The recommendation and the choice of an answer name an option by its place in the list, and rest on that.
 

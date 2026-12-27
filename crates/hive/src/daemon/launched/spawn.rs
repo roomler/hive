@@ -682,7 +682,7 @@ fn ended_without_keeper(process: &str, error: &io::Error) -> io::Result<()> {
         Err(missing) if missing.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(unread) => Err(unread),
         Ok(_) => Err(io::Error::other(format!(
-            "no keeper of the session answered ({error}), and {TREE} is left in its folder: a process of its tree may still run, which the daemon ends at its next start once the keeper is gone"
+            "no keeper of the session answered ({error}), and {TREE} is left in its folder: a process of its tree may still run, which the daemon ends once the keeper is gone"
         ))),
     }
 }

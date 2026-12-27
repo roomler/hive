@@ -42,6 +42,8 @@ use std::time::Duration;
 use hive::cli::client::{Client, Commanded};
 use hive::daemon::diagnostics::Diagnostics;
 use hive::daemon::home::{HOME_VAR, read_api_file};
+#[cfg(unix)]
+use hive::daemon::launched::keeper::Reach;
 use hive::daemon::launched::keeper::{ERRORS, REACH, Record, STREAM, TREE};
 use hive::daemon::launched::part::{KEPT, SESSIONS};
 use hive::daemon::launched::spawn::KeeperSpawn;
@@ -513,8 +515,8 @@ impl Whole {
     }
 
     /// Runs the hook of the profile at `point` of the turn `turn` of `session`, with `more` beside the keys that
-    /// every hook has.
-    fn hooks(&self, session: &str, point: &str, turn: usize, more: Value) {
+    /// every hook has, and gives what it answers the harness.
+    fn hooks(&self, session: &str, point: &str, turn: usize, more: Value) -> String {
         let folder = self.folder(session).expect("the folder of the session");
         let harness_id = folder.file_name().and_then(|name| name.to_str());
         let harness_id = harness_id.expect("the id that the harness gives the session");
@@ -533,14 +535,16 @@ impl Whole {
         let mut ran = self
             .command(&words)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
             .expect("the hook runs");
         let mut stdin = ran.stdin.take().expect("its input");
         stdin.write_all(input.to_string().as_bytes()).expect("read");
         drop(stdin);
-        let ended = ran.wait().expect("the hook ends");
+        let ran = ran.wait_with_output().expect("the hook ends");
+        let ended = ran.status;
         assert!(ended.success(), "a hook never fails its harness: {ended}");
+        String::from_utf8(ran.stdout).expect("what the hook answers")
     }
 
     /// The transcript that Claude Code keeps of `session` in the profile of the test, which the fake harness
@@ -1091,6 +1095,163 @@ fn the_daemon_is_killed_while_three_launched_sessions_run_and_none_loses_a_turn(
     for session in &sessions {
         whole.ends(session);
     }
+}
+
+/// A process that is halted, as one that hangs. It is killed with the test.
+#[cfg(unix)]
+struct Halted(u32);
+
+#[cfg(unix)]
+impl Halted {
+    fn new(process: u32) -> Self {
+        let sent = Command::new("kill")
+            .args(["-s", "STOP", "--", &process.to_string()])
+            .status();
+        assert!(sent.is_ok_and(|status| status.success()), "it is halted");
+        Self(process)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Halted {
+    fn drop(&mut self) {
+        orphan::kill(self.0);
+    }
+}
+
+/// The keeper of a session hangs, so the stop of the person cannot be carried out. The session is shown as one that
+/// runs and waits for nobody, and the inbox names its process and the command that ends it. The other session takes its
+/// prompt meanwhile. A daemon that is killed and starts again says the same, once. The command of the inbox ends the
+/// harness, and the end of the session stands again, as the stop of the person, with no act of theirs: the point leaves
+/// the inbox.
+#[cfg(unix)]
+#[test]
+fn a_stop_that_cannot_be_carried_out_is_told_and_goes_once_the_person_ended_the_session_by_hand() {
+    let mut whole = Whole::steered("launched-whole-hung");
+    let stopped = whole.launch("Pick the apples.", [turn(), turn()].concat());
+    whole.finishes(&stopped, 1);
+    let other = whole.launch("Pick the pears.", [turn(), turn()].concat());
+    whole.finishes(&other, 1);
+    let folder = whole.folder(&stopped).expect("the folder of the session");
+    let reach = std::fs::read(folder.join(REACH)).expect("the reach of the keeper");
+    let reach: Reach = serde_json::from_slice(&reach).expect("a reach");
+    let harness = whole.harness(&stopped);
+    let halted = Halted::new(reach.keeper);
+
+    whole.done(&["steer", "stop", &stopped, "--yes"]);
+    whole.done(&["steer", "prompt", &other, "Count the baskets."]);
+    whole.takes(&other, "Count the baskets.", 2);
+    let words = format!("its harness still runs, as the process {harness}");
+    let item = whole.asked_for(&stopped, &words);
+    assert_eq!(item["kind"]["kind"], "question", "{item}");
+    assert_eq!(whole.state(&stopped), "idle");
+    assert_eq!(orphan::runs(harness), Ok(true));
+    let kinds = |whole: &Whole| {
+        ["session.ended", "session.resumed"].map(|kind| whole.count(&stopped, kind))
+    };
+    let points = |whole: &Whole| {
+        let inbox = whole.asked("/v1/inbox").unwrap_or_default();
+        let items = inbox["items"].as_array().cloned().unwrap_or_default();
+        let of_it = items.iter().filter(|item| {
+            let item = item.to_string();
+            item.contains("Hive could not carry that out") && item.contains(&stopped)
+        });
+        of_it.count()
+    };
+    assert_eq!((kinds(&whole), points(&whole)), ([1, 1], 1));
+
+    whole.kills();
+    whole.starts();
+    assert_eq!(whole.state(&stopped), "idle");
+    let again = whole.asked_for(&stopped, &words);
+    assert_eq!(again["item"], item["item"], "the stop has one point");
+    assert_eq!((kinds(&whole), points(&whole)), ([1, 1], 1));
+    let folder = whole.folder(&stopped).expect("the session is still held");
+    assert!(folder.join(KEPT).exists());
+
+    // What the person reads in the inbox, whole on a row of its own, and runs.
+    let command = format!("kill -s KILL -- -{harness}");
+    let id = item["item"].as_str().expect("the id of the item");
+    for words in [&["inbox"][..], &["answer", id]] {
+        let shown = whole.done(words);
+        let mut rows = shown.lines().filter_map(|row| row.split_once("| "));
+        assert!(rows.any(|(_, row)| row == command), "{words:?}: {shown}");
+    }
+    let sessions = whole.done(&["sessions"]);
+    assert!(sessions.contains("idle"), "{sessions}");
+    let ran = Command::new("sh").args(["-c", &command]).status();
+    assert!(ran.is_ok_and(|status| status.success()), "{command}");
+    whole.within("the session ended", || whole.state(&stopped) == "ended");
+    whole.within("the point leaves the inbox", || points(&whole) == 0);
+    assert_eq!(kinds(&whole), [2, 1], "{}", whole.said());
+    let events = whole.events(&stopped);
+    let ends = (events.iter()).filter(|event| event["kind"] == "session.ended");
+    let ends: Vec<_> = ends
+        .map(|event| (&event["data"]["cause"]["kind"], &event["actor"]["kind"]))
+        .collect();
+    assert_eq!(ends[1], ends[0], "the end is the stop of the person");
+    assert_eq!(ends[0].0, "stopped");
+    drop(halted);
+    whole.ends(&other);
+}
+
+/// The keeper of a session was killed, and what it kept of its harness, which runs on, does not read. The daemon that
+/// starts then cannot tell whether that harness runs, and holds the session as its own: a call that a rule closes is
+/// refused as before, at that start, after a stop of the person and at the start after it. The stop ends nothing by a
+/// guess, and the inbox says that Hive does not know.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_whose_harness_nobody_can_name_keeps_the_rules_that_close_its_calls() {
+    let mut whole = Whole::steered("launched-whole-unnamed");
+    let session = whole.launch("Pick the apples.", [turn(), turn()].concat());
+    whole.finishes(&session, 1);
+    let folder = whole.folder(&session).expect("the folder of the session");
+    let reach = std::fs::read(folder.join(REACH)).expect("the reach of the keeper");
+    let reach: Reach = serde_json::from_slice(&reach).expect("a reach");
+    let harness = whole.harness(&session);
+    let is_closed = |whole: &Whole, when: &str| {
+        let call = json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "hive steer launch shop --brief Pick" },
+            "tool_use_id": "toolu_unnamed",
+        });
+        let said = whole.hooks(&session, CALLED, 1, call);
+        assert!(
+            said.contains("\"deny\"") && said.contains("Hive asks the person alone"),
+            "{when}, a call that a rule closes is let through: {said:?}; {}",
+            whole.said()
+        );
+    };
+    is_closed(&whole, "while the keeper runs");
+    whole.kills();
+    // The input of the harness is held open, so that the harness does not end with its keeper.
+    let input = std::fs::File::options()
+        .write(true)
+        .open(format!("/proc/{harness}/fd/0"))
+        .expect("the input of the harness");
+    orphan::kill(reach.keeper);
+    whole.within("the keeper is gone", || {
+        orphan::runs(reach.keeper) == Ok(false)
+    });
+    std::fs::write(folder.join(TREE), "{").expect("the record");
+
+    whole.starts();
+    is_closed(&whole, "at the start of the daemon");
+    whole.done(&["steer", "stop", &session, "--yes"]);
+    whole.asked_for(&session, "Hive does not know whether it still runs");
+    is_closed(&whole, "after the stop");
+    whole.kills();
+    whole.starts();
+    is_closed(&whole, "at the start after the stop");
+    whole.asked_for(&session, "Hive does not know whether it still runs");
+    assert_eq!(
+        orphan::runs(harness),
+        Ok(true),
+        "a process is ended by a guess"
+    );
+    assert!(folder.join(KEPT).exists(), "{}", whole.said());
+    drop(input);
+    whole.within("the harness ended", || orphan::runs(harness) == Ok(false));
 }
 
 /// A client that lost the answer to its launch sends it again by the same id, and meanwhile the daemon was
