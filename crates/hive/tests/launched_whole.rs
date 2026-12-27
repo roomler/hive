@@ -872,6 +872,30 @@ impl Whole {
         record.harness
     }
 
+    /// How many harnesses run of the sessions of this home, by what the system says of its processes: also one that no
+    /// record names.
+    fn harnesses(&self) -> usize {
+        let (program, words) = if cfg!(windows) {
+            let list = "Get-CimInstance Win32_Process | ForEach-Object CommandLine";
+            (
+                "powershell",
+                ["-NoProfile", "-NonInteractive", "-Command", list],
+            )
+        } else {
+            ("ps", ["-A", "-ww", "-o", "command="])
+        };
+        let listed = Command::new(program).args(words).output();
+        let listed = listed.expect("the system lists its processes");
+        assert!(listed.status.success(), "{listed:?}");
+        let home = self.root.folder().file_name();
+        let home = home.and_then(|name| name.to_str()).expect("a name");
+        let listed = String::from_utf8_lossy(&listed.stdout);
+        let harnesses = listed
+            .lines()
+            .filter(|words| words.contains(home) && words.contains("--session-id"));
+        harnesses.count()
+    }
+
     /// Ends `session` by the command of the person, and waits until neither its harness nor its keeper runs.
     fn ends(&self, session: &str) {
         let folder = self.folder(session).expect("the folder of the session");
@@ -2519,4 +2543,112 @@ fn what_the_folder_brings_waits_for_the_yes_that_the_person_types() {
     brings("./two.sh");
     refused("once the hook changed");
     assert_eq!(whole.started(), 2, "no other session starts");
+}
+
+/// Every session that Hive launched and that may run is named and stopped at once: one that started, one whose
+/// harness never says that it started, and one that is only being launched as the stop comes. One whose harness ended
+/// by itself is named no more, and is left alone once a person took it up again in a terminal.
+#[test]
+fn every_launched_session_is_stopped_at_once_and_none_that_a_person_took_up() {
+    const ALL: [&str; 4] = ["steer", "stop", "--all", "--yes"];
+    let whole = Whole::steered("stop-all");
+    let named = || {
+        let said = whole.asked("/daemon/steer").expect("how steer stands");
+        assert_eq!(said["launched_known"], true, "it knows what it holds");
+        let named = said["launched"].as_array().expect("a list").clone();
+        let named = named.iter().filter_map(Value::as_str).map(str::to_owned);
+        named.collect::<Vec<String>>()
+    };
+    let shop = whole.shop().display().to_string();
+    let launched = |brief: &str| {
+        let words = [
+            "steer", "launch", &shop, "--brief", brief, "--yes", "--json",
+        ];
+        let raw: Value = serde_json::from_str(&whole.done(&words)).expect("the answer");
+        let event = raw["event"].as_str().expect("the event of the launch");
+        let event = whole.asked(&format!("/v1/events/{event}"));
+        let session = event.expect("the event is in the log")["item"]["event"]["session"].clone();
+        session.as_str().expect("the session").to_owned()
+    };
+
+    whole.scripts(vec![Step::Stop, Step::End { exit: 3 }]);
+    let by_hand = launched("One.");
+    whole.within("it ended by itself", || whole.state(&by_hand) == "ended");
+    let folder = whole.folder(&by_hand).expect("the folder of the session");
+    let transcript = whole.transcript(&by_hand);
+    whole.within("nothing of it runs", || named().is_empty());
+
+    let started = whole.launch("Two.", turn().into());
+    // A harness that says nothing after its start, as one that hangs.
+    whole
+        .kit
+        .put_for_any(&Script {
+            script: SCRIPT,
+            harness: HARNESS.into(),
+            version: whole.kit.version(),
+            session: "any".into(),
+            parent: None,
+            model: "claude-orchard-1".into(),
+            workspace: whole.resolved(),
+            start_ms: 1_790_000_000_000,
+            steps: vec![Timed {
+                at_ms: 0,
+                turn_of: 0,
+                step: Step::Await(Awaited::Stop),
+            }],
+        })
+        .expect("the script of the next sessions");
+    let silent = launched("Three.");
+    whole.within("its harness runs", || {
+        (whole.folder(&silent)).is_some_and(|folder| folder.join(TREE).exists())
+    });
+    assert_eq!(whole.harnesses(), 2, "the system names each");
+    let refused = whole.hive(&["steer", "off"]);
+    let words = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert_eq!(refused.status.code(), Some(1), "{words}");
+    assert!(words.contains(&silent), "{words}");
+
+    let last = launched("Four.");
+    let mut expected = vec![started, silent, last];
+    expected.sort_unstable();
+    assert_eq!(named(), expected);
+    // The last one was launched a moment ago, so its harness starts while the command runs.
+    let said = whole.done(&ALL);
+    for session in &expected {
+        assert!(
+            said.contains(&format!("The session {session} has ended.")),
+            "{said}"
+        );
+    }
+    assert!(!said.contains(&by_hand), "it ended before: {said}");
+    assert_eq!(whole.harnesses(), 0, "{said}");
+    assert_eq!(named(), Vec::<String>::new());
+
+    let input = json!({
+        "session_id": folder.file_name().and_then(|name| name.to_str()),
+        "transcript_path": transcript,
+        "cwd": whole.resolved(),
+        "hook_event_name": "SessionStart",
+        "source": "resume",
+        "model": "claude-orchard-1",
+    });
+    let hook = whole.hook();
+    let words: Vec<&str> = hook[1..].iter().map(String::as_str).collect();
+    let mut resumed = (whole
+        .command(&words)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null()))
+    .spawn()
+    .expect("the hook runs");
+    let mut given = resumed.stdin.take().expect("its input");
+    given
+        .write_all(input.to_string().as_bytes())
+        .expect("the input is given");
+    drop(given);
+    resumed.wait().expect("the hook ends");
+    whole.within("it goes on", || whole.state(&by_hand) != "ended");
+    assert_eq!(named(), Vec::<String>::new(), "Hive runs it no more");
+    assert!(whole.done(&ALL).contains("There is nothing to stop."));
+    assert_ne!(whole.state(&by_hand), "ended", "the person's own goes on");
+    assert_eq!(whole.harnesses(), 0, "none came later");
 }
