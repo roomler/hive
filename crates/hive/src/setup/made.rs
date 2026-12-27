@@ -400,6 +400,23 @@ static HOME: &[Made] = &[
     ),
 ];
 
+/// The folders that Hive makes straight in a home, by the names of the list, for the test of a part that has to know
+/// each of them.
+#[cfg(test)]
+pub(crate) fn folders_of_a_home() -> std::collections::BTreeSet<&'static str> {
+    let folders = HOME.iter().filter(|made| {
+        matches!(
+            made.what,
+            What::Folder(_) | What::AnyFolder(_) | What::Ahead(_)
+        )
+    });
+    let names = folders.map(|made| match made.name {
+        Name::Is(name) | Name::Written(name) => name,
+        Name::Form(_) => panic!("a folder straight in a home has one name"),
+    });
+    names.collect()
+}
+
 /// What is kept of the profiles that `hive setup claude` set up, each in a folder of its key.
 static PROFILES: &[Made] = &[folders(
     |name| hex(name, hive_core::id::ProfileKey::DIGITS),
