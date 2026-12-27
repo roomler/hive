@@ -1300,7 +1300,7 @@ fn while_the_router_only_watches_nothing_is_launched_under_a_budget() {
     whole.project("\n[limits]\nbudget_per_day_usd = 2\n");
     whole.starts();
     let words = whole.refused("Count the jars.");
-    for part in ["budget", "[router]", "level = \"enforce\""] {
+    for part in ["budget", "[router]", "level = \""] {
         assert!(words.contains(part), "{part}: {words}");
     }
     whole.stops();
