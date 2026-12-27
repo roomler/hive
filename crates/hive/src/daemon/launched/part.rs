@@ -3,9 +3,9 @@
 //! At its start the part makes the control of Claude Code over the daemon's spawn
 //! ([`super::spawn::KeeperSpawn`]), whose keepers are the program in its mode [`KEEP`], and takes
 //! up again each session that it kept ([`KEPT`] in the session's folder under `sessions` of the
-//! home). It holds each such session at once, so that a command may name it, and takes them up one
-//! after another on one thread of its own: a keeper that does not answer is asked again for up to a
-//! minute, and holds back the sessions after it for that long. The control follows such a session's
+//! home). It holds each such session at once, so that a command may name it, and takes them up beside
+//! each other, each on a thread of its own that also asks for it again: a keeper that takes a connection and
+//! says nothing holds back no session but its own. The control follows such a session's
 //! stream from its first byte, so the intake is given every line again: the events of the stream
 //! have the ids that the harness's own ids derive, so the store takes each once, and no line that
 //! the session wrote while no daemon ran is lost.
@@ -223,6 +223,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender, TryRecvError};
@@ -4781,7 +4782,7 @@ impl Ender {
     }
 }
 
-/// The thread of the part that takes up again the sessions that it kept, at its start.
+/// The thread of the part that takes up again the sessions that it kept, at its start, each on a thread of its own.
 struct Attacher {
     ender: Ender,
     shared: Arc<Shared>,
@@ -4816,70 +4817,76 @@ impl Again {
     }
 }
 
+/// How far the take-up of a session that the part keeps came.
+#[derive(Default)]
+struct Taking {
+    /// When it is asked for again.
+    again: Again,
+    /// How often its keeper did not answer.
+    asked: u32,
+    /// Where its keeper is gone and its stream was given, so that it waits only for the end of what the keeper left:
+    /// what the part last said of it. Its stream is not given again, and the same words are not said again.
+    given: Option<Option<String>>,
+}
+
 impl Attacher {
-    /// Takes up each session of `kept` again, and asks again after a pause of its own each one
-    /// whose keeper did not answer, or whose keeper is gone and whose tree may run, until each is
-    /// taken up or forgotten or the part shuts. `pauses` gives nothing, and ends a pause once the
-    /// part shuts.
-    fn run(&self, kept: Vec<SessionId>, pauses: &Receiver<()>) {
-        // The milliseconds by the daemon's clock that the pauses of this thread counted.
-        let mut now = 0_u64;
-        let mut pending: BTreeMap<SessionId, Again> = kept
-            .into_iter()
-            .map(|session| (session, Again::default()))
-            .collect();
-        let mut asked: BTreeMap<SessionId, u32> = BTreeMap::new();
-        // The sessions whose keeper is gone and whose stream was given, which wait only for the
-        // end of what their keeper left, with what the part last said of each: they are not given
-        // again, and the same words are not said again.
-        let mut given: BTreeMap<SessionId, Option<String>> = BTreeMap::new();
-        loop {
-            let due: Vec<(SessionId, u64)> = pending
-                .iter()
-                .filter(|(_, again)| again.at <= now)
-                .map(|(session, again)| (*session, again.pause))
-                .collect();
-            for (session, pause) in due {
-                if !self.open.load(Ordering::SeqCst) {
+    /// Takes up each session of `kept` again, each on a thread of its own ([`Attacher::takes`]), so that no session waits
+    /// for the keeper of another, however often it is asked for. One to which the system gives no thread has one after a
+    /// pause. `pauses` gives nothing, and ends a pause once the part shuts.
+    fn run(&self, mut kept: Vec<SessionId>, pauses: &Receiver<()>) {
+        std::thread::scope(|beside| {
+            loop {
+                kept.retain(|session| {
+                    let session = *session;
+                    let thread = std::thread::Builder::new().name("hive-launched-take".into());
+                    let begun = thread.spawn_scoped(beside, move || self.takes(session));
+                    begun.is_err()
+                });
+                if kept.is_empty() || !paused(&*self.clock, AGAIN_FIRST, pauses, &self.open) {
                     return;
                 }
-                match self.take_up(session, pause, &mut asked, &mut given) {
-                    Some(longest) => {
-                        if let Some(again) = pending.get_mut(&session) {
-                            again.after(now, longest);
-                        }
-                    }
-                    None => {
-                        pending.remove(&session);
-                    }
-                }
             }
-            let Some(next) = pending.values().map(|again| again.at).min() else {
+        });
+    }
+
+    /// Takes up the session `session` again, and asks for it again after a pause where its keeper did not answer, where
+    /// its keeper is gone and its tree may run, and where a fault ended the ask, until it is taken up or forgotten or the
+    /// part shuts.
+    fn takes(&self, session: SessionId) {
+        let (_awake, pauses) = mpsc::channel();
+        let mut taking = Taking::default();
+        // The milliseconds by the daemon's clock that the pauses of this thread counted.
+        let mut now = 0_u64;
+        loop {
+            let asked = AssertUnwindSafe(|| self.take_up(session, &mut taking));
+            let Some(longest) = catch_unwind(asked).unwrap_or(Some(AGAIN_LONGEST)) else {
                 return;
             };
-            if !paused(&*self.clock, next.saturating_sub(now), pauses, &self.open) {
+            taking.again.after(now, longest);
+            let next = taking.again.at;
+            if !paused(&*self.clock, next.saturating_sub(now), &pauses, &self.open) {
                 return;
             }
             now = next;
         }
     }
 
-    /// Takes up the session `session` again, and gives the longest pause after which it is asked
-    /// again where it is kept, or `None` where it is taken up, forgotten or no longer held. `pause`
-    /// is the pause after which it would be asked again.
-    fn take_up(
-        &self,
-        session: SessionId,
-        pause: u64,
-        asked: &mut BTreeMap<SessionId, u32>,
-        given: &mut BTreeMap<SessionId, Option<String>>,
-    ) -> Option<u64> {
+    /// Takes up the session `session` again, which came as far as `taking`, and gives the longest pause after which it
+    /// is asked again where it is kept, or `None` where it is taken up, forgotten or no longer held.
+    fn take_up(&self, session: SessionId, taking: &mut Taking) -> Option<u64> {
+        if !self.open.load(Ordering::SeqCst) {
+            return Some(AGAIN_LONGEST);
+        }
         // A session no longer held was stopped first.
         let holding = holding(&self.shared, session)?;
-        let kept_for_its_tree = |given: &mut BTreeMap<SessionId, Option<String>>| {
-            (!self.forget(session, &holding, given)).then_some(AGAIN_TREE_LONGEST)
+        // The pause after which it would be asked again.
+        let pause = taking.again.pause;
+        let given = &mut taking.given;
+        let kept_for_its_tree = |given: &mut Option<Option<String>>| {
+            let said = given.get_or_insert_default();
+            (!self.forget(session, &holding, said)).then_some(AGAIN_TREE_LONGEST)
         };
-        if given.contains_key(&session) {
+        if given.is_some() {
             return kept_for_its_tree(given);
         }
         if absent(&holding.folder.join(REACH)) && absent(&holding.folder.join(STREAM)) {
@@ -4900,7 +4907,6 @@ impl Attacher {
                     "launched: the session {session} was cut before its keeper started; it is forgotten"
                 )
             });
-            given.insert(session, None);
             return kept_for_its_tree(given);
         }
         let sink = SessionSink::new(
@@ -4923,9 +4929,10 @@ impl Attacher {
         }
         match attached {
             Ok(()) => {
-                if let Some(times) = asked.get(&session) {
+                if taking.asked > 0 {
                     self.diagnostics.say(format!(
-                        "launched: the session {session} is taken up again, after {times} asks that its keeper did not answer"
+                        "launched: the session {session} is taken up again, after {} asks that its keeper did not answer",
+                        taking.asked
                     ));
                 }
                 knows_harness(&self.shared, session);
@@ -4946,12 +4953,10 @@ impl Attacher {
                     ));
                     return Some(AGAIN_LONGEST);
                 }
-                given.insert(session, None);
                 kept_for_its_tree(given)
             }
             Err(error) => {
-                let times = asked.entry(session).or_default();
-                *times += 1;
+                taking.asked += 1;
                 self.diagnostics.say(format!(
                     "launched: the keeper of the session {session} did not answer ({error}); the session is kept, and asked again in {} s",
                     pause.min(AGAIN_LONGEST) / 1000
@@ -4965,27 +4970,21 @@ impl Attacher {
     /// left, removes what the part kept of it, and holds it no more. False, and the session kept,
     /// where its harness may run (`end_left_tree`). What the
     /// part says of a session that it keeps is said once, and again only where it changes, as
-    /// `said` holds what was said last. The end is done outside the lock of the part, since on
+    /// `said` holds what was said last of it. The end is done outside the lock of the part, since on
     /// Windows it may wait for the end of a harness and on Linux it reads every process, while each
     /// command's check waits for that lock. Nothing is forgotten once the part is shut, which it
     /// reads under the lock, so that a part started since is not changed.
-    fn forget(
-        &self,
-        session: SessionId,
-        holding: &Holding,
-        said: &mut BTreeMap<SessionId, Option<String>>,
-    ) -> bool {
+    fn forget(&self, session: SessionId, holding: &Holding, said: &mut Option<String>) -> bool {
         if !self.open.load(Ordering::SeqCst) {
             return true;
         }
         let folder = &holding.folder;
         let left = end_left_tree(holding);
         if let Some(words) = left.words {
-            let again = said.get(&session).and_then(Option::as_ref) == Some(&words);
-            if left.forget || !again {
+            if left.forget || said.as_ref() != Some(&words) {
                 self.diagnostics.say(words.clone());
             }
-            said.insert(session, Some(words));
+            *said = Some(words);
         }
         if !left.forget {
             return false;
@@ -4999,13 +4998,12 @@ impl Attacher {
             let words = format!(
                 "launched: the session {session} is stopped, and its end is not recorded yet: {why}; the session is kept and asked again"
             );
-            if said.get(&session).and_then(Option::as_ref) != Some(&words) {
+            if said.as_ref() != Some(&words) {
                 self.diagnostics.say(words.clone());
             }
-            said.insert(session, Some(words));
+            *said = Some(words);
             return false;
         }
-        said.remove(&session);
         let mut running = self
             .shared
             .running
