@@ -403,6 +403,10 @@ impl Kind for Compacted {
 /// live sessions, as when a node that was presumed lost comes back after a later generation
 /// started, is a finding of the projection and never a reason to refuse this event.
 ///
+/// Hive writes one too where it sees that a stop was not carried out. A stop is recorded with the end of
+/// its session before it is done, so the harness of such a session never ended, and the end is taken back
+/// until a later one stands. Nobody asked for that resume, so it names no actor.
+///
 /// The actor is none, a person, an agent, a schedule or a rule: who asked for the resume, where
 /// someone did. The kind has no key: Hive writes a resume that it made, and one source writes any
 /// other for its occurrence, the one that the adapter of the harness names. Serialised as

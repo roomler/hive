@@ -139,7 +139,9 @@ impl Kind for Expired {
 /// `needs_you.withdrawn`: the cause of an item went away before an answer closed it.
 ///
 /// The cause is the event that took it away: the harness's decision of the permission that the
-/// item asked about, the end of the turn or the session that waited, or a new prompt into it. Hive
+/// item asked about, the end of the turn or the session that waited, or a new prompt into it. Where the
+/// item says that a stop was not carried out, it is that stop or a later one, the resume that says that the
+/// session runs, or the prompt of the person that takes the stop back. Hive
 /// writes it, and nobody acts in it, so it names no actor. Serialised as
 /// `{"item":"<id>","cause":"<event id>"}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]

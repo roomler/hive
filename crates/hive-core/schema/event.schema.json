@@ -6889,7 +6889,7 @@
           ]
         },
         {
-          "description": "An agent or a loop asks something only the person can answer. A loop whose condition is a\nperson's answer asks a question each time it checks it: what the question is about names\nthe condition of the loop, and the iteration names the item whose answer decided.",
+          "description": "An agent or a loop asks something only the person can answer. A loop whose condition is a\nperson's answer asks a question each time it checks it: what the question is about names\nthe condition of the loop, and the iteration names the item whose answer decided. Hive asks one\nof its own where it could not carry out a stop of the person: it says what it knows of the\nharness, and the answer says that the person has seen it.",
           "type": "object",
           "properties": {
             "kind": {
@@ -10696,7 +10696,7 @@
       ]
     },
     "needs_you.withdrawn": {
-      "description": "`needs_you.withdrawn`: the cause of an item went away before an answer closed it.\n\nThe cause is the event that took it away: the harness's decision of the permission that the\nitem asked about, the end of the turn or the session that waited, or a new prompt into it. Hive\nwrites it, and nobody acts in it, so it names no actor. Serialised as\n`{\"item\":\"<id>\",\"cause\":\"<event id>\"}`.",
+      "description": "`needs_you.withdrawn`: the cause of an item went away before an answer closed it.\n\nThe cause is the event that took it away: the harness's decision of the permission that the\nitem asked about, the end of the turn or the session that waited, or a new prompt into it. Where the\nitem says that a stop was not carried out, it is that stop or a later one, the resume that says that the\nsession runs, or the prompt of the person that takes the stop back. Hive\nwrites it, and nobody acts in it, so it names no actor. Serialised as\n`{\"item\":\"<id>\",\"cause\":\"<event id>\"}`.",
       "type": "object",
       "properties": {
         "cause": {
@@ -11851,7 +11851,7 @@
       ]
     },
     "session.resumed": {
-      "description": "`session.resumed`: a session that had ended goes on under the same id of the harness, with its\nwhole context.\n\nWhat the harness reports under the id of a session belongs to that session, whenever it comes.\nSo a resume is never a new generation, for every generation of the agent and every kind of end,\na presumed loss included (`docs/concepts/rotation.md`, on coming back). The projection takes\nthe session's end back to `None` when it sees this event, and the end of its agent with it, and\nthe end of its run unless a template started the agent. A conversation that the harness continues under a new id of its own is a new session\n(see [`DerivedHow::Resumed`]). A session that is packed and continued instead starts a new\ngeneration with the cause `cache`, which is `session.launched`. That the agent then has two\nlive sessions, as when a node that was presumed lost comes back after a later generation\nstarted, is a finding of the projection and never a reason to refuse this event.\n\nThe actor is none, a person, an agent, a schedule or a rule: who asked for the resume, where\nsomeone did. The kind has no key: Hive writes a resume that it made, and one source writes any\nother for its occurrence, the one that the adapter of the harness names. Serialised as\n`{\"rotation\":\"context\",\"placement\":null}`.",
+      "description": "`session.resumed`: a session that had ended goes on under the same id of the harness, with its\nwhole context.\n\nWhat the harness reports under the id of a session belongs to that session, whenever it comes.\nSo a resume is never a new generation, for every generation of the agent and every kind of end,\na presumed loss included (`docs/concepts/rotation.md`, on coming back). The projection takes\nthe session's end back to `None` when it sees this event, and the end of its agent with it, and\nthe end of its run unless a template started the agent. A conversation that the harness continues under a new id of its own is a new session\n(see [`DerivedHow::Resumed`]). A session that is packed and continued instead starts a new\ngeneration with the cause `cache`, which is `session.launched`. That the agent then has two\nlive sessions, as when a node that was presumed lost comes back after a later generation\nstarted, is a finding of the projection and never a reason to refuse this event.\n\nHive writes one too where it sees that a stop was not carried out. A stop is recorded with the end of\nits session before it is done, so the harness of such a session never ended, and the end is taken back\nuntil a later one stands. Nobody asked for that resume, so it names no actor.\n\nThe actor is none, a person, an agent, a schedule or a rule: who asked for the resume, where\nsomeone did. The kind has no key: Hive writes a resume that it made, and one source writes any\nother for its occurrence, the one that the adapter of the harness names. Serialised as\n`{\"rotation\":\"context\",\"placement\":null}`.",
       "type": "object",
       "properties": {
         "placement": {
