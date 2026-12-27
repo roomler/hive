@@ -76,7 +76,9 @@ pub enum NeedsYouKind {
     },
     /// An agent or a loop asks something only the person can answer. A loop whose condition is a
     /// person's answer asks a question each time it checks it: what the question is about names
-    /// the condition of the loop, and the iteration names the item whose answer decided.
+    /// the condition of the loop, and the iteration names the item whose answer decided. Hive asks one
+    /// of its own where it could not carry out a stop of the person: it says what it knows of the
+    /// harness, and the answer says that the person has seen it.
     Question {},
     /// The planner has questions before the first agent of the work starts, a plan waits for
     /// approval, or a plan's preflight failed, with the needs that are not ready in its latest
