@@ -253,7 +253,8 @@ pub enum CapStands {
 /// What nobody could ask for a cap that may hold all the work of a place. Serialised with its kind:
 /// `{"kind":"project_file","file":"acme/.hive/project.toml"}`,
 /// `{"kind":"project_above","file":"acme/.hive/project.toml"}`,
-/// `{"kind":"accounts_file","file":"<its path>"}` or `{"kind":"run_above"}`.
+/// `{"kind":"accounts_file","file":"<its path>"}`, `{"kind":"run_above"}`,
+/// `{"kind":"run_folder","run":"<id>"}` or `{"kind":"project_unknown","project":"<id>"}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Unasked {
@@ -279,6 +280,20 @@ pub enum Unasked {
     },
     /// A run above the place is not known, and so no budget of it.
     RunAbove {},
+    /// The folder of a run was not asked for its project files yet, or not at all: the daemon is at it still, nobody
+    /// knows the folder, the rules in force ask for no folder, or it lies on a drive that is away. A file there, or in the main checkout
+    /// beside it, may declare any project and set a cap on it. Where that is so of several runs the answer
+    /// may name one of them for all.
+    RunFolder {
+        /// The run.
+        run: RunId,
+    },
+    /// Neither a file nor the project tree gives a project that holds the work, which the log alone names. So
+    /// what stands above it is not known, and no cap of its file.
+    ProjectUnknown {
+        /// The project.
+        project: ProjectId,
+    },
     /// Something that this build does not know, from a later revision.
     #[serde(other)]
     Other,
@@ -410,6 +425,8 @@ mod tests {
                 { "kind": "project_file", "file": "group/.hive/project.toml" },
                 { "kind": "run_above" },
                 { "kind": "project_above", "file": "acme/.hive/project.toml" },
+                { "kind": "run_folder", "run": ID },
+                { "kind": "project_unknown", "project": ID },
             ],
         })
     }
@@ -419,7 +436,10 @@ mod tests {
         let answer = answer();
         let read: BudgetAccepted =
             serde_json::from_value(answer.clone()).expect("the answer reads as its type");
-        assert_eq!((read.binds.len(), read.unweighed.len()), (3, 3));
+        assert_eq!((read.binds.len(), read.unweighed.len()), (3, 5));
+        let of_a_run = matches!(read.unweighed[3], Unasked::RunFolder { .. });
+        let of_a_project = matches!(read.unweighed[4], Unasked::ProjectUnknown { .. });
+        assert!(of_a_run && of_a_project, "{:?}", read.unweighed);
         assert_eq!(read.binds[2].stands, CapStands::Command {});
         let accepted: Accepted =
             serde_json::from_value(answer.clone()).expect("a client reads it as that of a command");
@@ -499,6 +519,6 @@ mod tests {
         assert_eq!(read.binds[0].stands, CapStands::Other);
         assert_eq!(read.unweighed[1], Unasked::Other);
         // What it does not know is still told from nothing.
-        assert_eq!((read.binds.len(), read.unweighed.len()), (3, 3));
+        assert_eq!((read.binds.len(), read.unweighed.len()), (3, 5));
     }
 }
