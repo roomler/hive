@@ -1,4 +1,4 @@
-// Usage: node tools/nightly/lane.mjs <measure|tests|kill|schema|ledger> --system <name> --night <date> [--scale <n>] [--tries <n>]
+// Usage: node tools/nightly/lane.mjs <measure|tests|kill|schema|ledger> --system <name> --night <date> [--scale <n>] [--tries <n>] [--temp <folder>]
 //
 // Runs one lane of the night on one system, and writes a result for each ticket of the lane to
 // nightly-out/<ticket>-<system>.json, beside the report of nextest of each run, which is
@@ -14,7 +14,8 @@
 //             `load`, run TRIES times, one test at a time, for a minute each where the test reads
 //             HIVE_LOAD_SECONDS: the ticket `budgets`. The tests of every module named `soak`, at
 //             any depth, and of every test binary named `soak`, run once, at the scale of the night
-//             or the week, which HIVE_SOAK_SCALE names: the ticket `soak`. Both run the tests that
+//             or the week, which HIVE_SOAK_SCALE names, with `temp` as the temporary folder on
+//             Windows where it names one: the ticket `soak`. Both run the tests that
 //             are ignored too, since a soak is ignored on every change.
 //   tests     every test of the Cargo workspace, once more, under the nextest profile `nightly`,
 //             which tries a failed test once more: the ticket `tests`, and the flaky tests that
@@ -114,17 +115,17 @@ export const OUT = "nightly-out";
  * A run of nextest gives a report; a `step` is a command that gives none and is named by its
  * step, and the step that holds `judged` writes the judgement of the schema lane there.
  * @param {string} lane
- * @param {{ scale?: number, tries?: number, targets?: Set<string>, target?: string }} [how] `targets` names the test targets of the workspace, `target` the folder of the build
+ * @param {{ scale?: number, tries?: number, temp?: string, targets?: Set<string>, target?: string }} [how] `targets` names the test targets of the workspace, `target` the folder of the build, and `temp` the temporary folder of the soak on Windows, or nothing for that of the system
  * @returns {{ ticket: string, argv: string[], env: Record<string, string>, step?: string, judged?: string }[]}
  */
-export function commandsOf(lane, { scale = NIGHT_SCALE, tries = TRIES, targets = new Set(), target = "target" } = {}) {
+export function commandsOf(lane, { scale = NIGHT_SCALE, tries = TRIES, temp = "", targets = new Set(), target = "target" } = {}) {
   const run = ["cargo", "nextest", "run", "--workspace", "--locked", "--profile", "nightly", "--no-fail-fast"];
   const release = [...run, "--cargo-profile", "release", "--run-ignored", "all", "--test-threads", "1"];
   switch (lane) {
     case "measure":
       return [
         ...Array.from({ length: tries }, () => ({ ticket: "budgets", argv: [...release, "-E", filterOf("load", targets)], env: { [SECONDS_VAR]: String(LOAD_SECONDS) } })),
-        { ticket: "soak", argv: [...release, "-E", filterOf("soak", targets)], env: { [SCALE_VAR]: String(scale) } },
+        { ticket: "soak", argv: [...release, "-E", filterOf("soak", targets)], env: { [SCALE_VAR]: String(scale), ...(temp ? { TMP: temp, TEMP: temp } : {}) } },
       ];
     case "tests":
       return [{ ticket: "tests", argv: run, env: {} }];
@@ -255,7 +256,7 @@ export async function runLedger(how, check = (argv, io) => ledgerMain(argv, io),
 /**
  * Runs a lane and writes its results.
  * @param {string} lane
- * @param {{ system: string, night: string, image?: string | null, scale?: number, tries?: number, targets?: Set<string>, root: string, target: string }} how
+ * @param {{ system: string, night: string, image?: string | null, scale?: number, tries?: number, temp?: string, targets?: Set<string>, root: string, target: string }} how
  * @param {(argv: string[], env: Record<string, string>) => number | null} [spawn] what runs a command, which a test replaces
  * @returns {boolean} whether every ticket of the lane passed
  */
@@ -297,7 +298,7 @@ export function runLane(lane, how, spawn = (argv, env) => spawnSync(argv[0], arg
 
 if (isMain(import.meta.url)) {
   const [lane, ...rest] = process.argv.slice(2);
-  const flags = flagsOf(rest, ["system", "night", "scale", "tries"]);
+  const flags = flagsOf(rest, ["system", "night", "scale", "tries", "temp"]);
   const root = process.cwd();
   const target = process.env.CARGO_TARGET_DIR ? path.resolve(process.env.CARGO_TARGET_DIR) : path.join(root, "target");
   const number = (/** @type {string | undefined} */ value, /** @type {number} */ otherwise) => (value === undefined ? otherwise : Number.parseInt(value, 10));
@@ -305,6 +306,6 @@ if (isMain(import.meta.url)) {
   const passed =
     lane === "ledger"
       ? await runLedger({ system: flags.system ?? "", night: flags.night ?? "", image, root })
-      : runLane(lane ?? "", { system: flags.system ?? "", night: flags.night ?? "", image, scale: number(flags.scale, NIGHT_SCALE), tries: number(flags.tries, TRIES), targets: targetsOf(lane ?? "", root), root, target });
+      : runLane(lane ?? "", { system: flags.system ?? "", night: flags.night ?? "", image, scale: number(flags.scale, NIGHT_SCALE), tries: number(flags.tries, TRIES), temp: flags.temp, targets: targetsOf(lane ?? "", root), root, target });
   process.exitCode = passed ? 0 : 1;
 }

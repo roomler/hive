@@ -8,9 +8,16 @@
 // A pure core is a source file under `crates/<crate>/src/` whose module doc says, in a sentence of
 // its own, that it is a pure core of the nightly mutation lane, or the functions that such a
 // sentence names as links ([`name`]), or a function whose own doc says so. The block that writes
-// it says so, and adds no line here. The lane mutates those files and functions with cargo-mutants,
+// it says so, and adds its module to mutants.json where the crate names modules there, which the lane
+// asks for by name. The lane mutates those files and functions with cargo-mutants,
 // crate by crate, and runs the unit tests of the crate against each mutant, and the test targets
-// that mutants.json names for that crate beside them.
+// that mutants.json names for that crate beside them. Where mutants.json names modules of the crate,
+// the unit tests of those alone run: the crate can hold tests of minutes that touch no core. That is
+// the stricter way for a mutant that only another test would catch, which is then one that survives.
+// It would be the laxer way for one that only makes the tests slow: cargo-mutants sets the time of a
+// mutant from that of the tests without one, and a mutant out of its time counts as caught. So
+// mutants.json says for such a crate also the least time of a mutant, that which all its unit tests
+// gave it.
 //
 //   cores    the pure cores of the repository, one a line: the file, and the functions where the
 //            core is not the whole file
@@ -147,19 +154,55 @@ export function examineOf(cores) {
 }
 
 /**
+ * The path of the module that a source file of a crate holds, as `a::b`, and nothing for its root.
+ * @param {string} file `crates/<crate>/src/a/b.rs` or `crates/<crate>/src/a/b/mod.rs`
+ */
+export const moduleOf = (file) => file.replace(/^crates\/[^/]+\/src\//, "").replace(/(?:^|\/)(?:mod|lib|main)\.rs$|\.rs$/, "").replaceAll("/", "::");
+
+/**
+ * What the modules that a crate names in mutants.json leave out of the code: a core that lies in none
+ * of them, whose mutants no test would judge, and a module without a file or without a test, whose
+ * name would then match nothing and let the tests pass.
+ * @param {string} crate
+ * @param {string[]} modules
+ * @param {Map<string, string>} files a path from the root, with `/`, and its text
+ * @returns {string[]}
+ */
+export function moduleProblemsOf(crate, modules, files) {
+  const isIn = (/** @type {string} */ file, /** @type {string} */ module) => `${moduleOf(file)}::`.startsWith(`${module}::`);
+  const own = [...files.keys()].filter((file) => file.startsWith(`crates/${crate}/src/`));
+  const problems = [];
+  for (const { file } of coresOf(new Map(own.map((file) => [file, files.get(file) ?? ""])))) {
+    if (!modules.some((module) => isIn(file, module))) problems.push(`${crate}: no module of the crate here judges the core ${file}, so each of its mutants would survive: add "${moduleOf(file)}" to its modules, or the module above it that holds its tests`);
+  }
+  for (const module of modules) {
+    const held = own.filter((file) => isIn(file, module));
+    if (held.length === 0) problems.push(`${crate}: there is no module ${module}: name it as the code does, or take it out`);
+    else if (!held.some((file) => /^\s*#\[test\]/m.test(files.get(file) ?? ""))) problems.push(`${crate}: the module ${module} holds no test, so it judges nothing`);
+  }
+  return problems;
+}
+
+/**
  * The problems of mutants.json: each crate with its test targets, a floor between 0 and 1, and the
  * mutants that change nothing, each with its file, its mutant and its reason. A crate that holds no
  * pure core is no line of it, so that a line does not outlive its core.
  * @param {any} config
  * @param {Set<string> | null} [withCores] the crates that hold a pure core, where they are known
+ * @param {Map<string, string> | null} [files] the source files of the crates and their text, where the modules are held against them
  * @returns {string[]}
  */
-export function configProblemsOf(config, withCores = null) {
+export function configProblemsOf(config, withCores = null, files = null) {
   const problems = [];
   if (typeof config?.crates !== "object" || config.crates === null) return ["mutants.json holds no object crates"];
   for (const [crate, c] of Object.entries(/** @type {Record<string, any>} */ (config.crates))) {
     if (withCores !== null && !withCores.has(crate)) problems.push(`${crate}: the crate holds no pure core`);
     if (!Array.isArray(c.tests) || !c.tests.every((t) => typeof t === "string")) problems.push(`${crate}: tests is a list of the names of test targets`);
+    if (c.modules !== undefined && (!Array.isArray(c.modules) || c.modules.length === 0 || !c.modules.every((/** @type {unknown} */ m) => typeof m === "string" && /^[a-z_0-9]+(::[a-z_0-9]+)*$/.test(m)))) problems.push(`${crate}: modules is a list of modules of the crate, as a::b`);
+    // The names of modules are read by every test binary of the run, and one beside the unit tests has others.
+    else if (c.modules !== undefined && c.tests?.length) problems.push(`${crate}: modules stands where tests names no test target`);
+    else if (c.modules !== undefined && files !== null) problems.push(...moduleProblemsOf(crate, c.modules, files));
+    if ((c.modules === undefined) !== (c.timeout === undefined) || (c.timeout !== undefined && !(Number.isInteger(c.timeout) && c.timeout > 0))) problems.push(`${crate}: timeout is the least time of a mutant in whole seconds, and stands where modules does`);
     if (typeof c.floor !== "number" || c.floor < 0 || c.floor > 1) problems.push(`${crate}: floor is a share between 0 and 1`);
     if (!Array.isArray(c.same)) problems.push(`${crate}: same is a list`);
     for (const s of Array.isArray(c.same) ? c.same : []) {
@@ -173,7 +216,7 @@ export function configProblemsOf(config, withCores = null) {
  * The arguments of cargo-mutants for the cores of one crate on one shard.
  * @param {string} crate
  * @param {{ file: string, functions: string[] }[]} cores the cores of the crate
- * @param {{ tests?: string[] }} config the line of the crate in mutants.json, or nothing
+ * @param {{ tests?: string[], modules?: string[], timeout?: number }} config the line of the crate in mutants.json, or nothing
  * @param {{ shard: string, out: string, diff?: string | null }} how `diff` is the file of the diff of a night, and none in the week
  */
 export function argsOf(crate, cores, config, { shard, out, diff = null }) {
@@ -182,7 +225,9 @@ export function argsOf(crate, cores, config, { shard, out, diff = null }) {
     ...cores.flatMap((c) => ["--file", c.file]),
     "--re", examineOf(cores),
     ...(diff === null ? [] : ["--in-diff", diff]),
+    ...(config.timeout === undefined ? [] : ["--minimum-test-timeout", String(config.timeout)]),
     "--", "--lib", ...(config.tests ?? []).flatMap((t) => ["--test", t]),
+    ...(config.modules === undefined ? [] : ["--", ...config.modules.map((m) => `${m}::`)]),
   ];
 }
 
@@ -303,13 +348,20 @@ export function shardsIn(paths) {
 /** @param {string} root */
 const pathsOf = (root) => execFileSync("git", ["ls-files", "-z", "--", "crates"], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\0").filter(Boolean);
 
+/**
+ * The source files of the crates and their text.
+ * @param {string} root
+ */
+export const filesIn = (root) => new Map(pathsOf(root).filter((p) => p.endsWith(".rs")).map((p) => [p, fs.readFileSync(path.join(root, p), "utf8")]));
+
 /** @param {string} root */
-const coresIn = (root) => coresOf(new Map(pathsOf(root).filter((p) => p.endsWith(".rs")).map((p) => [p, fs.readFileSync(path.join(root, p), "utf8")])));
+const coresIn = (root) => coresOf(filesIn(root));
 
 /** @param {string} root */
 function configIn(root) {
   const config = JSON.parse(fs.readFileSync(path.join(root, CONFIG), "utf8"));
-  const problems = configProblemsOf(config, new Set(coresIn(root).map((c) => c.crate)));
+  const files = filesIn(root);
+  const problems = configProblemsOf(config, new Set(coresOf(files).map((c) => c.crate)), files);
   if (problems.length) throw new Error(`${CONFIG}:\n${problems.join("\n")}`);
   return config;
 }
