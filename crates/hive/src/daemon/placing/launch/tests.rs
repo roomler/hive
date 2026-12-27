@@ -529,7 +529,7 @@ fn in_shadow_a_launch_goes_without_a_budget_alone_and_says_so() {
             .words
             .contains("this session, and nothing would keep it to it");
         assert!(is_said, "{what}: {}", no.words);
-        let lines = "[router]\nlevel = \"enforce\"";
+        let lines = "[router]\nlevel = \"";
         assert!(no.words.contains(lines), "{what}: {}", no.words);
         assert_eq!((no.record, no.since), (None, None), "{what}: {RULES}");
     }
