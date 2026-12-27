@@ -4,8 +4,8 @@
 //! makes it (`crate::rules::file` and `crate::rules::making`), and prints it: one line for each
 //! rule, in order, with where it comes from, its points, what it runs, what it does when it cannot
 //! be asked and where it is answered, and whether it only reports; then each point that fails
-//! closed, with the rule that makes it. The line of the router's rule says its level too, and whose
-//! workers it is for. The command needs no daemon. It then reads the table that the daemon published
+//! closed, with the rule that makes it. The line of the router's rule says its level too, and for
+//! which sessions it holds. The command needs no daemon. It then reads the table that the daemon published
 //! (`crate::rules::table`) and says whether the daemon holds this list, another, or none.
 //!
 //! Whether the daemon takes the person's answers to the items of the inbox is a setting of the
@@ -212,8 +212,8 @@ pub fn print(
     }
 }
 
-/// What the line of the router's rule says beside the rest: its level, and whose workers the daemon answers
-/// it for. Nothing for every other rule.
+/// What the line of the router's rule says beside the rest: its level, and for which sessions it holds.
+/// Nothing for every other rule.
 fn level_of(row: &Row, router: Option<Level>) -> String {
     let level = match router {
         Some(level) if row.from == Origin::BuiltIn && row.name.as_str() == enforce::NAME => level,
@@ -225,7 +225,7 @@ fn level_of(row: &Row, router: Option<Level>) -> String {
         Level::Enforce => "enforce, which closes the calls that start workers and no other",
     };
     format!(
-        "  level {level}, for the workers of the sessions that Hive launched: the daemon launches none yet"
+        "  level {level}, for the sessions that Hive launches and for their workers, and for no other"
     )
 }
 
