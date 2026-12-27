@@ -249,7 +249,10 @@ fn guarding_each(values: &[(&str, &str)]) -> Masks {
         let prints = Known::prints_of(&key, &handle, value.as_bytes());
         known.put(&handle, prints.expect("a value of 12 bytes"));
     }
-    Masks::of(Matcher::of(key, known))
+    Masks::of(
+        Some(Arc::new(Matcher::of(key, known))),
+        Arc::new(Matcher::empty()),
+    )
 }
 
 // The cursor.
