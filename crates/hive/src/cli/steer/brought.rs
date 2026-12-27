@@ -3,10 +3,16 @@
 //!
 //! The command does not know on which account the daemon places the session, so it looks at each profile on
 //! which it may run: the default one, and the one of each account of the accounts file that has a login of its
-//! own. A profile with several names is one entry with all of them. One that `hive setup` did not set up for
-//! this home, or with whose settings no launch may start, is passed over, since the daemon refuses a launch
-//! there in words of its own. The command looks by the function by which the daemon does (`said::look`), so one
-//! folder has one print.
+//! own. A profile with several names is one entry with all of them. The command looks by the function by which the
+//! daemon does (`said::look`), so one folder has one print.
+//!
+//! **What refuses a start.** The same function refuses the settings with which no launch may start, and gives
+//! the file and the name of what stands in it, and no value. So does the daemon where `hive setup` did not set
+//! the profile up for this home, or where its folder is gone. The command says that before it asks
+//! ([`Brought::refusals`]), so a try shows it also while steer is off. Of a profile that was not set up it says
+//! beside it what else refuses, as far as the function comes to that. The profile of an account that was not set
+//! up is passed over. Where the daemon starts nothing the command asks nothing and sends nothing
+//! ([`Brought::starts_nowhere`]).
 //!
 //! What was said yes to before and did not change is not shown again (`daemon/launched/said.rs`). The list has
 //! a line for each thing that a yes is asked for, with the file that brings it, and the variables of a file
@@ -30,6 +36,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use hive_claude::adapter::harness;
+use hive_claude::launch::Refused;
 use hive_claude::launch::brings::{Asks, Brings, Found, Kind};
 use hive_claude::launch::env::DEFAULT_PROFILE;
 use hive_core::account::AccountKind;
@@ -54,11 +61,37 @@ pub const LINES: usize = 50;
 /// The last line of a list: what the yes is for, and what nobody looked at.
 const LOOKED: &str = "Your yes counts for these too, and Hive asks again once one of them changes. It does not look at the text of a script or a module that one of them names, at the inside of an installed plugin, or at the servers that you added for yourself, which claude mcp list shows.\n";
 
+/// What the command says of the default profile where the home keeps no record of its setup, in the words of the
+/// daemon (`daemon/launching/first.rs`).
+pub(super) const SET_UP_FIRST: &str = "Hive did not set up the profile of Claude Code on which this session would run, so nothing would report it: run hive setup claude first, with --config-dir where it is not the default profile.";
+
 /// What a launch in one folder brings on each profile that it may run on.
 pub(super) struct Brought {
     home: PathBuf,
     workspace: PathBuf,
+    /// The default profile, where the folder of the person is known.
+    default: Option<PathBuf>,
     on: Vec<On>,
+    refused: Vec<No>,
+}
+
+/// A profile on which no launch may start.
+struct No {
+    profile: PathBuf,
+    names: Vec<String>,
+    /// Whether the home keeps a record of its setup.
+    is_set_up: bool,
+    /// What the settings refuse.
+    why: Option<Refused>,
+}
+
+/// Why the daemon starts no session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Nowhere {
+    /// Something of what a session would take up does not read.
+    Unread,
+    /// The profile was not set up, or the settings let no launch start.
+    Refused,
 }
 
 /// What it brings on one profile.
@@ -76,8 +109,7 @@ impl On {
 }
 
 impl Brought {
-    /// Looks at the folder `workspace` and at the profiles that the files name. `here` says what is managed. A
-    /// profile on which managed settings let no launch start is passed over: the daemon refuses it in its words.
+    /// Looks at the folder `workspace` and at the profiles that the files name. `here` says what is managed.
     pub(super) fn of(
         files: &OfFiles,
         snapshot: &Snapshot,
@@ -85,7 +117,7 @@ impl Brought {
         here: &Here<'_>,
     ) -> Self {
         let default = files.person().map(|person| person.join(DEFAULT_PROFILE));
-        let default = default.map(|folder| ("the default profile".to_owned(), folder));
+        let first = (default.clone()).map(|folder| ("the default profile".to_owned(), folder));
         let listed = accounts::of(snapshot)
             .into_iter()
             .flat_map(|file| &file.listed)
@@ -99,28 +131,44 @@ impl Brought {
             Some((name, PathBuf::from(folder.as_str())))
         });
         let mut on: Vec<On> = Vec::new();
-        for (name, profile) in default.into_iter().chain(listed) {
+        let mut refused: Vec<No> = Vec::new();
+        for (name, profile) in first.into_iter().chain(listed) {
             if let Some(known) = on.iter_mut().find(|one| one.profile == profile) {
                 known.names.push(name);
                 continue;
             }
-            if !keeps(files.home(), &profile) {
+            if let Some(known) = refused.iter_mut().find(|one| one.profile == profile) {
+                known.names.push(name);
+                continue;
+            }
+            let is_set_up = keeps(files.home(), &profile);
+            if !is_set_up && default.as_ref() != Some(&profile) {
                 continue;
             }
             let policy = (here.policy)();
             let looked = said::look(files.home(), &profile, workspace, &here.managed, policy);
-            if let Ok(brings) = looked {
-                on.push(On {
+            let names = vec![name];
+            match looked {
+                Ok(brings) if is_set_up => on.push(On {
                     profile,
-                    names: vec![name],
+                    names,
                     brings,
-                });
+                }),
+                looked => refused.push(No {
+                    profile,
+                    names,
+                    is_set_up,
+                    // One line says that it was not set up, and not two.
+                    why: (looked.err()).filter(|why| is_set_up || *why != Refused::NotSetUp),
+                }),
             }
         }
         Self {
             home: files.home().to_owned(),
             workspace: workspace.to_owned(),
+            default,
             on,
+            refused,
         }
     }
 
@@ -135,9 +183,38 @@ impl Brought {
         on.any(|on| matches!(on.brings.asks(), Asks::Print(_)) && !self.stands(on))
     }
 
-    /// Whether the daemon starts no session here on any profile, since nobody knows what it would take up.
-    pub(super) fn starts_nowhere(&self) -> bool {
-        !self.on.is_empty() && self.on.iter().all(On::is_unread)
+    /// Why the daemon starts no session here, or `None` where it may start one.
+    ///
+    /// It places each launch on the default profile, whatever accounts are listed, as long as the hub gives the
+    /// router none of them (`NoneListed`, `daemon/hub/spawned.rs`). So that profile alone decides here, and this
+    /// is the one place that says so. Once accounts are placed, a launch ends here where no profile is left.
+    pub(super) fn starts_nowhere(&self) -> Option<Nowhere> {
+        let default = self.default.as_ref()?;
+        if self.refused.iter().any(|no| no.profile == *default) {
+            return Some(Nowhere::Refused);
+        }
+        let on = self.on.iter().find(|on| on.profile == *default)?;
+        on.is_unread().then_some(Nowhere::Unread)
+    }
+
+    /// The lines of the profiles on which no launch may start, in the words of the daemon: that Hive did not set
+    /// the profile up, and the file and the name of what refuses in the settings.
+    pub(super) fn refusals(&self) -> String {
+        let mut words = String::new();
+        for no in &self.refused {
+            if !no.is_set_up {
+                let _ = writeln!(words, "{SET_UP_FIRST}");
+            }
+            if let Some(why) = &no.why {
+                let _ = writeln!(
+                    words,
+                    "Hive starts no session on {}: {}.",
+                    no.names.join(", which is "),
+                    printable(&why.to_string())
+                );
+            }
+        }
+        words
     }
 
     /// The list, or `None` where there is nothing to say yes to and nothing to mend. It shows `most` lines of

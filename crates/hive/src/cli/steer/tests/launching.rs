@@ -14,9 +14,10 @@ use hive_registry::file::Disk as FilesOnDisk;
 use hive_testkit::runner::home::Home as TestHome;
 use serde_json::{Value, json};
 
-use super::super::brought::LINES;
+use super::super::brought::{LINES, SET_UP_FIRST};
 use super::super::launch::{
-    self, ANOTHER_BUILD, Here, MAY_STAND, NOT_ASKED, NOT_LAUNCHED, NOT_READ, NOT_SAID, TEXT_MOST,
+    self, ANOTHER_BUILD, Here, MAY_STAND, NOT_ASKED, NOT_LAUNCHED, NOT_READ, NOT_SAID, NOT_STARTED,
+    TEXT_MOST,
 };
 use super::super::session::Daemon;
 use super::{EVENT, Ran, SESSION, Stub, Then, fake, nothing};
@@ -43,7 +44,14 @@ struct At {
 }
 
 impl At {
+    /// A home that set up the default profile.
     fn new(label: &str) -> Self {
+        let at = Self::not_set_up(label);
+        at.set_up(".claude");
+        at
+    }
+
+    fn not_set_up(label: &str) -> Self {
         let at = Self {
             home: TestHome::new(label).expect("a home of the test"),
             is_terminal: true,
@@ -675,7 +683,6 @@ impl Daemon for By<'_> {
 #[test]
 fn what_the_folder_brings_is_listed_until_the_person_said_yes_to_it() {
     let at = At::new("steer-launch-brings");
-    at.set_up(".claude");
     let shop = at.folder("shop");
     let asked = |input: &[u8]| {
         let stub = takes();
@@ -723,7 +730,6 @@ fn what_the_folder_brings_is_listed_until_the_person_said_yes_to_it() {
 #[test]
 fn what_is_new_since_the_last_yes_stands_first() {
     let at = At::new("steer-launch-new");
-    at.set_up(".claude");
     let shop = at.folder("shop");
     let write = |servers: &[&str], pears: &str| {
         let server = |name: &&str| {
@@ -778,7 +784,6 @@ fn what_is_new_since_the_last_yes_stands_first() {
 #[test]
 fn neither_yes_as_a_word_nor_a_pipe_says_yes_to_a_list() {
     let mut at = At::new("steer-launch-no-word");
-    at.set_up(".claude");
     let shop = at.folder("shop");
     let script = ["--brief", "Go on.", "--yes"];
     let pipe = &script[..2];
@@ -818,7 +823,6 @@ fn neither_yes_as_a_word_nor_a_pipe_says_yes_to_a_list() {
 #[test]
 fn a_yes_stands_as_the_launch_is_sent_and_only_where_the_daemon_took_it() {
     let at = At::new("steer-launch-refused-yes");
-    at.set_up(".claude");
     let shop = at.folder("shop");
     let words = ["--brief", "Go on."];
     let kept = |at: &At| at.said().matches("\"print\"").count();
@@ -856,7 +860,6 @@ fn a_yes_stands_as_the_launch_is_sent_and_only_where_the_daemon_took_it() {
 #[test]
 fn what_changes_while_the_question_waits_has_no_yes() {
     let at = At::new("steer-launch-meanwhile");
-    at.set_up(".claude");
     let shop = at.folder("shop");
     at.write(SETTINGS, &with_hook("./shown.sh", &[]));
     let change = || at.write(SETTINGS, &with_hook("./slipped-in.sh", &[]));
@@ -873,7 +876,6 @@ fn what_changes_while_the_question_waits_has_no_yes() {
 #[test]
 fn a_daemon_that_finds_another_list_is_told_from_one_that_refuses() {
     let at = At::new("steer-launch-other-build");
-    at.set_up(".claude");
     let shop = at.folder("shop");
     at.write(SETTINGS, &with_hook("one", &[]));
     for (words, finds) in [(NO_YES, true), ("for want of a tier", false)] {
@@ -899,7 +901,7 @@ fn account(n: u8, name: &str, kind: &str, profile: &str) -> String {
 /// that was set up for another home, so nothing is said of either.
 #[test]
 fn each_profile_that_the_launch_may_run_on_is_listed_once() {
-    let at = At::new("steer-launch-accounts");
+    let at = At::not_set_up("steer-launch-accounts");
     let accounts = [
         account(1, "home", "subscription", ".claude"),
         account(2, "studio", "subscription", ".claude-studio"),
@@ -948,38 +950,188 @@ fn each_profile_that_the_launch_may_run_on_is_listed_once() {
     }
 }
 
-/// On a profile on which managed settings let no launch start, the policy of the user among them, nothing is
-/// listed and no yes is kept, whatever the folder brings. The daemon refuses the launch in its words.
+/// Where the settings of the only profile let no launch start, the command says which file and which name it is,
+/// and no value. It asks nothing, sends nothing and keeps no yes, with `--yes` too, whatever the folder brings.
 #[test]
-fn where_managed_settings_refuse_no_yes_is_asked_for() {
+fn what_refuses_a_start_is_said_and_nothing_is_asked() {
     let at = At::new("steer-launch-refused");
-    at.set_up(".claude");
     at.write(SETTINGS, &with_hook("./one.sh", &[]));
     let shop = at.folder("shop");
-    for (file, text) in [
-        ("managed.json", r#"{"allowManagedHooksOnly": true}"#),
+    let policy = "the policy in the registry of the user";
+    let local = "work/shop/.claude/settings.local.json";
+    let of_local = "the workspace's .claude/settings.local.json";
+    let model = r#"{"env": {"ANTHROPIC_MODEL": "plum-jam"}}"#;
+    let helper = r#"{"apiKeyHelper": "plum-jam"}"#;
+    for (file, text, named, what) in [
+        (
+            "managed.json",
+            r#"{"allowManagedHooksOnly": true}"#,
+            "the managed settings of the machine",
+            "allowManagedHooksOnly",
+        ),
         (
             "person/.claude/remote-settings.json",
             r#"{"disableAllHooks": true}"#,
+            "the profile's remote-settings.json",
+            "disableAllHooks",
         ),
-        ("policy.json", r#"{"disableAllHooks": true}"#),
-        ("policy.json", "{,}"),
+        (
+            "policy.json",
+            r#"{"disableAllHooks": true}"#,
+            policy,
+            "disableAllHooks",
+        ),
+        ("policy.json", "{,}", policy, "does not read as JSON"),
+        (local, model, of_local, "ANTHROPIC_MODEL"),
+        (local, helper, of_local, "apiKeyHelper"),
+        (local, "plum-jam", of_local, "does not read as JSON"),
+        (
+            local,
+            r#"{"disableAllHooks": true}"#,
+            of_local,
+            "disableAllHooks",
+        ),
     ] {
         at.write(file, text);
-        let stub = takes();
-        let ran = at.launch(&stub, &shop, &["--brief", "Go on."], b"yes\n");
-        assert!(!ran.errors.contains("./one.sh"), "{file}: {}", ran.errors);
-        assert_eq!(stub.commands.borrow().len(), 1, "{file}: {}", ran.errors);
-        assert_eq!(at.said(), "", "{file}");
-        at.write(file, "");
+        for words in [&["--brief", "Go on."][..], &["--brief", "Go on.", "--yes"]] {
+            let stub = takes();
+            let ran = at.launch(&stub, &shop, words, b"yes\n");
+            let line = (ran.errors.lines())
+                .find(|line| line.starts_with("Hive starts no session on the default profile: "))
+                .unwrap_or_else(|| panic!("{file}: {}", ran.errors));
+            assert!(line.contains(named) && line.contains(what), "{line}");
+            for never in ["plum-jam", "./one.sh", "Type yes"] {
+                assert!(!ran.errors.contains(never), "{file}: {}", ran.errors);
+            }
+            let ends = format!("hive steer launch: {NOT_STARTED}\n");
+            assert!(ran.errors.ends_with(&ends), "{file}: {}", ran.errors);
+            assert_eq!(ran.code, Code::Failed, "{file}");
+            assert_eq!(stub.commands.borrow().len(), 0, "{file}: {}", ran.errors);
+            assert_eq!(at.said(), "", "{file}");
+        }
+        at.write(file, "{}");
     }
     let ran = at.launch(&takes(), &shop, &["--brief", "Go on."], b"yes\n");
     assert!(ran.errors.contains("./one.sh"), "{}", ran.errors);
     assert_ne!(at.said(), "");
 }
 
-/// A file that does not read is said with its reason, and no yes is kept for it. Where another profile is left on
-/// which a session may start the person is asked, and where none is the command ends there.
+/// The two ways to launch: with the question, and with `--yes`.
+const WAYS: [&[&str]; 2] = [&["--brief", "Go on."], &["--brief", "Go on.", "--yes"]];
+
+/// The settings of a profile with which no launch may start.
+const REFUSES: &str = r#"{"disableAllHooks": true}"#;
+
+/// Where the settings of the profile of an account refuse and the default one is left, the refusal is said, before
+/// the question too, and the launch goes on. Where the default one refuses, the command ends there, whatever
+/// other one is left, since the daemon places each launch on it.
+#[test]
+fn the_default_profile_decides_and_the_refusal_of_another_is_said() {
+    let at = At::new("steer-launch-refused-one");
+    let accounts = [
+        account(1, "home", "subscription", ".claude"),
+        account(2, "studio", "subscription", ".claude-studio"),
+    ];
+    at.write("hive/accounts.toml", &accounts.concat());
+    at.set_up(".claude-studio");
+    let shop = at.folder("shop");
+    let launch = |words: &[&str], names: &str| {
+        let stub = takes();
+        let ran = at.launch(&stub, &shop, words, b"yes\n");
+        let says = format!("Hive starts no session on {names}: ");
+        assert_eq!(ran.errors.matches(&says).count(), 1, "{}", ran.errors);
+        let sent = stub.commands.borrow().len();
+        (ran, says, sent)
+    };
+    at.write("person/.claude-studio/remote-settings.json", REFUSES);
+    for words in WAYS {
+        let (ran, says, sent) = launch(words, "the profile of the account studio");
+        assert_eq!((ran.code, sent), (Code::Done, 1), "{}", ran.errors);
+        if let Some(asks) = ran.errors.find("Type yes") {
+            assert!(ran.errors.find(&says) < Some(asks), "{}", ran.errors);
+        }
+    }
+    at.write("person/.claude-studio/remote-settings.json", "{}");
+    at.write("person/.claude/remote-settings.json", REFUSES);
+    let names = "the default profile, which is the profile of the account home";
+    // The other profile is one that does not read the second time.
+    for odd in ["", &" ".repeat(2 * 1024 * 1024)] {
+        at.write("person/.claude-studio/agents/odd.md", odd);
+        for words in WAYS {
+            let (ran, _, sent) = launch(words, names);
+            assert_eq!((ran.code, sent), (Code::Failed, 0), "{}", ran.errors);
+            assert!(!ran.errors.contains("Type yes"), "{}", ran.errors);
+            let ends = format!("hive steer launch: {NOT_STARTED}\n");
+            assert!(ran.errors.ends_with(&ends), "{}", ran.errors);
+        }
+    }
+    // The default one does not read, and the other one refuses.
+    at.write("person/.claude/remote-settings.json", "{}");
+    at.write("person/.claude-studio/remote-settings.json", REFUSES);
+    let odd = " ".repeat(2 * 1024 * 1024);
+    at.write("person/.claude/agents/odd.md", &odd);
+    for words in WAYS {
+        let (ran, _, sent) = launch(words, "the profile of the account studio");
+        assert_eq!((ran.code, sent), (Code::Failed, 0), "{}", ran.errors);
+        assert!(!ran.errors.contains("Type yes"), "{}", ran.errors);
+        let ends = format!("hive steer launch: {NOT_READ}\n");
+        assert!(ran.errors.ends_with(&ends), "{}", ran.errors);
+    }
+}
+
+/// A default profile that was never set up, that was set up for another home or whose folder is gone is said, with
+/// the command that sets it up. Nothing is asked and nothing is sent, also where the profile of an account is
+/// left. What the folder sets is said beside it where the look comes to that.
+#[test]
+fn a_default_profile_that_was_not_set_up_is_said_and_nothing_is_asked() {
+    for (what, names_the_folder) in [("never", false), ("for another", true), ("gone", false)] {
+        let at = At::not_set_up(&format!("steer-launch-{}", what.replace(' ', "-")));
+        match what {
+            "for another" => at.set_up_for(&at.folder("other-hive"), ".claude"),
+            "gone" => {
+                at.set_up(".claude");
+                let profile = at.home.folder().join("person").join(".claude");
+                std::fs::remove_dir_all(profile).expect("the folder goes");
+            }
+            _ => {}
+        }
+        at.write(
+            "hive/accounts.toml",
+            &account(2, "studio", "subscription", ".claude-studio"),
+        );
+        at.set_up(".claude-studio");
+        at.write(
+            "work/shop/.claude/settings.local.json",
+            r#"{"env": {"ANTHROPIC_MODEL": "plum-jam"}}"#,
+        );
+        for words in WAYS {
+            let stub = takes();
+            let ran = at.launch(&stub, &at.folder("shop"), words, b"yes\n");
+            let says = format!("{SET_UP_FIRST}\n");
+            assert_eq!(
+                ran.errors.matches(&says).count(),
+                1,
+                "{what}: {}",
+                ran.errors
+            );
+            let of_the_folder = "on the default profile: the workspace's .claude/settings.local.json sets ANTHROPIC_MODEL";
+            let is_named = ran.errors.contains(of_the_folder);
+            assert_eq!(is_named, names_the_folder, "{what}: {}", ran.errors);
+            assert!(!ran.errors.contains("Type yes"), "{what}: {}", ran.errors);
+            assert!(!ran.errors.contains("plum-jam"), "{what}: {}", ran.errors);
+            let ends = format!("hive steer launch: {NOT_STARTED}\n");
+            assert!(ran.errors.ends_with(&ends), "{what}: {}", ran.errors);
+            assert_eq!(ran.code, Code::Failed, "{what}");
+            assert!(
+                stub.commands.borrow().is_empty(),
+                "{what}: it sends nothing"
+            );
+        }
+    }
+}
+
+/// A file that does not read is said with its reason, and no yes is kept for it. Where the default profile
+/// is left the person is asked, and where it is not the command ends there.
 #[test]
 fn where_nobody_knows_what_is_brought_nothing_is_asked() {
     let at = At::new("steer-launch-unread");
@@ -987,7 +1139,6 @@ fn where_nobody_knows_what_is_brought_nothing_is_asked() {
         "hive/accounts.toml",
         &account(2, "studio", "subscription", ".claude-studio"),
     );
-    at.set_up(".claude");
     at.set_up(".claude-studio");
     let shop = at.folder("shop");
     let too_long = " ".repeat(2 * 1024 * 1024);
@@ -1033,7 +1184,6 @@ fn where_nobody_knows_what_is_brought_nothing_is_asked() {
 #[test]
 fn a_long_list_is_counted_by_its_kinds() {
     let at = At::new("steer-launch-long");
-    at.set_up(".claude");
     let server = |n: usize| (format!("tool{n:03}"), json!({"command": "npx"}));
     let servers = Value::Object((0..LINES + 10).map(server).collect());
     at.write(
@@ -1076,7 +1226,6 @@ fn a_long_list_is_counted_by_its_kinds() {
 #[test]
 fn each_thing_that_is_brought_has_its_line() {
     let at = At::new("steer-launch-kinds");
-    at.set_up(".claude");
     at.write("managed.json", "{}");
     let settings = json!({
         "enabledPlugins": {"plums@orchard": true},
