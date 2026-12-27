@@ -6,6 +6,7 @@
 //! take the same options of a permission ([`alike`]).
 
 mod alike;
+mod all;
 mod hub;
 mod launching;
 mod rules;
@@ -449,14 +450,33 @@ fn a_session_is_named_as_for_every_command_and_nothing_is_sent_where_none_is() {
     }
 }
 
+/// A pause takes a session, and a stop takes one or `--all`, and never both.
 #[test]
-fn the_session_is_a_required_word_of_both_actions() {
-    for action in ["stop", "pause"] {
-        assert!(
-            engine::read(crate::cli::COMMANDS, &["steer", action]).is_err(),
-            "hive steer {action} without a session is wrong words"
-        );
+fn an_action_says_what_it_is_for() {
+    for words in [
+        &["steer", "pause"][..],
+        &["steer", "pause", "--all"],
+        &["steer", "stop", SESSION, "--all"],
+        &["steer", "stop", "--all", "--json"],
+    ] {
+        let read = engine::read(crate::cli::COMMANDS, words);
+        assert!(read.is_err(), "hive {} is wrong words", words.join(" "));
     }
+    let Ok(Asked::Run(_, parsed)) = engine::read(crate::cli::COMMANDS, &["steer", "stop"]) else {
+        panic!("hive steer stop reads, and says itself what it lacks");
+    };
+    let (mut output, mut errors) = (Vec::new(), Vec::new());
+    let code = super::stop(&mut Call {
+        home: Path::new("home"),
+        parsed: &parsed,
+        look: None,
+        out: &mut Out::new(&mut output, Style::PLAIN),
+        errors: &mut errors,
+        input: &mut io::empty(),
+    });
+    let errors = String::from_utf8_lossy(&errors);
+    assert_eq!(code, Code::Words);
+    assert_eq!(errors, format!("hive steer stop: {}\n", super::NO_SESSION));
     assert!(
         engine::read(crate::cli::COMMANDS, &["steer", "pause", SESSION, "--yes"]).is_err(),
         "a pause asks nothing, so it takes no --yes"

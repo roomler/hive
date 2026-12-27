@@ -14,7 +14,8 @@
 //!   `sessions.prompt` ([`launch::prompt`]).
 //! - `hive steer stop <session>`: stops a live session that Hive launched, `sessions.stop`. A stop
 //!   cannot be undone, so the command asks once more, on the standard error, and reads the answer
-//!   from the standard input, unless `--yes` gives it ([`session`]).
+//!   from the standard input, unless `--yes` gives it ([`session`]). With `--all` it stops every
+//!   session that Hive launched and that may run ([`all`]).
 //! - `hive steer pause <session>`: interrupts the turn of a live session that Hive launched, which
 //!   then waits for its next prompt, `sessions.interrupt`. A pause is undone by the next prompt,
 //!   so it asks nothing.
@@ -24,6 +25,7 @@
 //! The answers of the inbox are `hive answer` (B33), a rotation `hive rotate` (B35) and the
 //! proposals `hive proposals` (B37): each is the command of the block that builds what it does.
 
+pub mod all;
 mod brought;
 pub mod launch;
 pub mod rules;
@@ -58,6 +60,21 @@ pub const SESSION: Word = Word {
     many: false,
     required: true,
     about: "The session, by its id, its last 8 characters or the name of its run.",
+};
+
+/// The word that names the session, or `--all` in its place.
+pub const ONE: Word = Word {
+    required: false,
+    ..SESSION
+};
+
+/// The word that stops every session that Hive launched.
+pub const ALL: Word = Word {
+    name: "--all",
+    value: Value::Flag,
+    many: false,
+    required: false,
+    about: "Every session that Hive launched and that may run, one that is being launched too.",
 };
 
 /// The word that prints the answer that took the command as JSON: the fields that this build reads
@@ -194,8 +211,8 @@ pub const STOP: Command = Command {
     block: "B38",
     kind: Kind::Local,
     about: "Stops a session that Hive launched; it cannot be undone.",
-    words: &[SESSION, YES, JSON],
-    clashes: &[],
+    words: &[ONE, ALL, YES, JSON],
+    clashes: &[("<session>", "--all"), ("--all", "--json")],
     subcommands: &[],
     run: Run::Parsed(stop),
 };
@@ -249,8 +266,20 @@ pub const RULES: Command = Command {
     run: Run::Parsed(rules::run),
 };
 
+/// What the command says where no word says what to stop.
+pub const NO_SESSION: &str =
+    "Name the session to stop, or stop every one that Hive launched with --all.";
+
 /// `hive steer stop`.
 fn stop(call: &mut Call<'_, '_>) -> Code {
+    if call.parsed.flag(ALL.name) {
+        return all::run(call);
+    }
+    if call.parsed.one(ONE.name).is_none() {
+        let command = call.command();
+        let _ = writeln!(call.errors, "{command}: {NO_SESSION}");
+        return Code::Words;
+    }
     session::run(call, Action::Stop)
 }
 

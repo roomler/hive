@@ -19,7 +19,9 @@
 //!    with 0. That answer comes once the event is kept, and the daemon acts on the session after
 //!    it, so the command never says that the session stopped or paused, but where the person sees
 //!    it: a failure is said in the daemon's log alone (`daemon/launched/part.rs`). A refusal ends with the code of its error ([`Code::of`]): `404 not_found` with 4,
-//!    `422 command_refused`, as while the setting steer of the installation is off, with 1.
+//!    `422 command_refused`, as while the setting steer of the installation is off, with 1. A `404` for a session that
+//!    the daemon names among those that it launched ([`all::launched`]) is one that is just being started: the
+//!    command says so, and ends with 1.
 //!
 //! The command line reads no clock: what it says comes from the daemon's answer.
 
@@ -29,6 +31,7 @@ use hive_api::contract::command::Accepted;
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_core::id::SessionId;
 
+use super::all;
 use crate::cli::client::{
     Answered, Api, Client, Commanded, NoPort, NotTheDaemon, NothingListens, Silent, WAIT,
 };
@@ -140,11 +143,65 @@ pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, action: Action) -> Code
         return Code::Failed;
     }
     let commanded = daemon.command(&action.target(session), b"");
-    let newer = newer.is_some();
+    let took = judged(action.route(), commanded, newer.is_some());
+    if took.as_ref().is_err_and(NotTaken::is_not_found) && is_starting(&look, session) {
+        let command = call.command();
+        let _ = writeln!(call.errors, "{command}: {}", starting(session));
+        return Code::Failed;
+    }
     // A second stop or pause does nothing more, so nothing is said of one that may stand.
-    sent(call, action.route(), commanded, newer, None, |accepted| {
-        action.done(session, accepted)
-    })
+    told(call, took, None, |accepted| action.done(session, accepted))
+}
+
+/// Whether the daemon names `session` among those that it launched and that may run, though it knew none of that id as
+/// it was sent a command: so it is while a launch looks at the program and the profile.
+fn is_starting(look: &Look<'_>, session: SessionId) -> bool {
+    let named = all::stands(look).and_then(|said| all::launched(look, &said));
+    named.is_ok_and(|named| named.contains(&session))
+}
+
+/// What the command says of such a session.
+pub fn starting(session: SessionId) -> String {
+    format!(
+        "The session {session} is just being started, and Hive does not hold it yet, so nothing was sent into it. Type this again in a few seconds."
+    )
+}
+
+/// A command that the daemon did not take, or did not say that it took.
+pub(super) struct NotTaken {
+    /// Why, for the person.
+    pub fault: Fault,
+    /// Whether the daemon may have taken it all the same.
+    may_stand: bool,
+}
+
+impl NotTaken {
+    /// Whether the daemon knows no session of the id that the command named.
+    pub fn is_not_found(&self) -> bool {
+        matches!(&self.fault, Fault::Refused { problem, .. } if problem.error == ErrorCode::NotFound)
+    }
+}
+
+/// What became of a command to `route`, by the answer to it. `newer` says whether the daemon is of a later revision.
+pub(super) fn judged(
+    route: &'static str,
+    commanded: io::Result<Commanded>,
+    newer: bool,
+) -> Result<Accepted, NotTaken> {
+    let (fault, may_stand) = match commanded {
+        Ok(Commanded::Accepted(accepted)) => return Ok(accepted),
+        Ok(Commanded::Conflict(problem)) => (refused(409, problem), false),
+        Ok(Commanded::Refused(problem)) => (refused(422, problem), false),
+        Ok(Commanded::Other(answered)) => {
+            let fault = other_of(route, &answered, newer);
+            // A problem of the request or of what the daemon serves is said before anything is kept.
+            let is_kept_out = matches!(&fault, Fault::Refused { problem, .. }
+                if !matches!(problem.error, ErrorCode::Internal | ErrorCode::Other));
+            (fault, !is_kept_out)
+        }
+        Err(error) => (unanswered(&error), true),
+    };
+    Err(NotTaken { fault, may_stand })
 }
 
 /// Says what became of a command to `route`: where the daemon took it, what `done` makes of its answer, or
@@ -160,27 +217,25 @@ pub(super) fn sent(
     may_stand: Option<&str>,
     done: impl FnOnce(&Accepted) -> String,
 ) -> Code {
-    let fault = match commanded {
-        Ok(Commanded::Accepted(accepted)) => {
+    told(call, judged(route, commanded, newer), may_stand, done)
+}
+
+/// Says `took`, what became of a command, as [`sent`] does.
+fn told(
+    call: &mut Call<'_, '_>,
+    took: Result<Accepted, NotTaken>,
+    may_stand: Option<&str>,
+    done: impl FnOnce(&Accepted) -> String,
+) -> Code {
+    let not = match took {
+        Ok(accepted) => {
             let raw = serde_json::to_value(&accepted).unwrap_or_default();
             return call.show(&raw, |_| done(&accepted));
         }
-        Ok(Commanded::Conflict(problem)) => return call.fault(&refused(409, problem)),
-        Ok(Commanded::Refused(problem)) => return call.fault(&refused(422, problem)),
-        Ok(Commanded::Other(answered)) => {
-            let fault = other_of(route, &answered, newer);
-            // A problem of the request or of what the daemon serves is said before anything is kept.
-            if matches!(&fault, Fault::Refused { problem, .. }
-                if !matches!(problem.error, ErrorCode::Internal | ErrorCode::Other))
-            {
-                return call.fault(&fault);
-            }
-            fault
-        }
-        Err(error) => unanswered(&error),
+        Err(not) => not,
     };
-    let code = call.fault(&fault);
-    if let Some(may_stand) = may_stand {
+    let code = call.fault(&not.fault);
+    if let Some(may_stand) = may_stand.filter(|_| not.may_stand) {
         let command = call.command();
         let _ = writeln!(call.errors, "{command}: {may_stand}");
     }
