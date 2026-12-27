@@ -156,7 +156,7 @@
 //! a minute at the most.
 
 use core::time::Duration;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use hive_adapter::{Adapter, HarnessVersion, Tree};
@@ -165,6 +165,7 @@ use hive_core::clock::draw;
 use hive_core::event::rule::{self, Done};
 use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source};
 use hive_core::handle::SecretRef;
+use hive_core::id::SessionId;
 use hive_core::name::RuleName;
 use hive_core::time::{self, Timestamp};
 use hive_rules::contract::{Answer, Answered, Ask, Can, Done as Did, Go, Point, Subject, Typed};
@@ -860,6 +861,14 @@ pub trait Launches: Send + Sync {
     /// is told of a session of the spool too. `None` where the daemon knows it by the log alone.
     fn tree(&self, harness: &str, session: &str) -> Option<Tree> {
         let _ = (harness, session);
+        None
+    }
+
+    /// Hive's ids of the sessions that this home launched, that the daemon holds now and of which something may run:
+    /// each from before its harness starts until its keeper found that nothing of it runs any more. So one whose stop
+    /// is recorded and not done yet is among them, and so is one whose keeper alone is gone. `None` where that is not
+    /// known, and the log alone says which have no end.
+    fn held(&self) -> Option<BTreeSet<SessionId>> {
         None
     }
 }

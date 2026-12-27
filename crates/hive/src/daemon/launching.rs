@@ -67,7 +67,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -88,7 +88,7 @@ use super::defined::OfFiles;
 use super::inbox::send::{HeldSessions, Says, ToSession, Told};
 use super::launched;
 use super::launched::commands::LaunchSeams;
-use super::launched::keeper::REACH;
+use super::launched::keeper::{ERRORS, REACH, TREE};
 use super::launched::part::{
     Answers, Given, Intake, KEPT, Keeper, Launched, Lets, NotHeld, SESSIONS, Versions, folders_in,
     paused, unlisted,
@@ -257,6 +257,11 @@ pub struct OfThisHome {
     listed: bool,
     /// Those that the part holds, once it runs.
     held: Option<Versions>,
+    /// Where the part stands while it runs, which says the ids of those that it holds. The part holds the hub, and
+    /// the hub holds this.
+    place: Weak<Mutex<Place>>,
+    /// The folder of the sessions, once the part runs.
+    sessions: PathBuf,
 }
 
 impl OfThisHome {
@@ -287,6 +292,8 @@ impl OfThisHome {
             placed: BTreeMap::new(),
             listed,
             held: None,
+            place: Weak::new(),
+            sessions: PathBuf::new(),
         }
     }
 
@@ -388,6 +395,14 @@ fn gone(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
+/// Whether nothing runs any more of the session in `folder`, whose keeper held it: as it ends, the keeper takes away
+/// the record of the tree once no process of the tree runs, and then its own reach. The file for the errors of the
+/// harness stands behind the reach and before the harness starts, so where it is missing the keeper did not come to
+/// that yet, or somebody took the folder away.
+fn is_over(folder: &Path) -> bool {
+    !gone(&folder.join(ERRORS)) && gone(&folder.join(TREE)) && gone(&folder.join(REACH))
+}
+
 /// The harness's id, the version and the tree of the session whose record holds `bytes`. A record that does
 /// not read gives none: the part says so as it starts.
 fn launched_by(bytes: &[u8]) -> Option<(String, (HarnessVersion, Tree))> {
@@ -433,6 +448,33 @@ impl Launches for OfThisHome {
                 let placed = self.placed.get(session).copied();
                 placed.filter(|_| harness == HARNESS)
             })
+    }
+
+    /// One whose record did not read may run, and nobody holds it, so it counts as held. The part holds a session that
+    /// ended by itself until its next start, so the folder of each is asked whether anything runs of it
+    /// ([`is_over`]): where that does not say so, something may. Where the folder of the sessions did not list, or the
+    /// part does not run, nobody knows which run.
+    fn held(&self) -> Option<BTreeSet<SessionId>> {
+        let place = self.place.upgrade().filter(|_| self.listed)?;
+        let mut held: BTreeSet<SessionId> = {
+            let place = place.lock().unwrap_or_else(PoisonError::into_inner);
+            place.held.as_ref()?.launched.held().into_iter().collect()
+        };
+        let session = |name: &str| {
+            let id = ExternalId::from_reported(name).ok()?;
+            Some(SessionId::derived(&harness(), None, &id))
+        };
+        held.extend(self.unread.iter().filter_map(|name| session(name)));
+        for folder in folders_in(&self.sessions).unwrap_or_default() {
+            if let Some(session) =
+                (folder.file_name().and_then(|name| name.to_str())).and_then(session)
+                && held.contains(&session)
+                && is_over(&folder)
+            {
+                held.remove(&session);
+            }
+        }
+        Some(held)
     }
 }
 
@@ -670,6 +712,8 @@ impl Launching {
         launched.start(with)?;
         known.not_taken_over(with.home, &launched.versions());
         known.held = Some(launched.versions());
+        known.place = Arc::downgrade(&self.held);
+        known.sessions = with.home.join(SESSIONS);
         let (commands, answers) = (launched.commands(), launched.answers());
         let held = Held {
             launched,
@@ -701,8 +745,6 @@ impl Launching {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use hive_adapter::{Control as _, Input, Reach, Sink};
     use hive_api::server::read::World;
     use hive_claude::launch::args::Definition;
@@ -1321,6 +1363,70 @@ mod tests {
             let version = known(HARNESS, hook.as_bytes(), None, Some(&*launches));
             assert!(version.is_some(), "its hook is asked of no rule: {when}");
         }
+    }
+
+    /// While the part runs the hub is told which sessions it holds, one whose record does not read among them, until
+    /// the files of the keeper say that nothing of one runs. Before and after that nobody says it.
+    #[test]
+    fn what_the_part_holds_is_known_while_it_runs() {
+        let cut = "0b2d7e90-61c4-4f3a-b8e2-0c9a1d4f7e36";
+        let home = Home::new("launching-holds").expect("a folder");
+        let (tested, _) = TESTED[0];
+        let (folder, other) = (kept(&home, SESSION, tested), kept(&home, cut, tested));
+        let of = |name: &str| {
+            let id = ExternalId::from_reported(name).expect("an id");
+            SessionId::derived(&harness(), None, &id)
+        };
+        let (ended, unread) = (of(SESSION), of(cut));
+        // The record as a launch keeps it, under the id that Hive makes of the harness's own.
+        let record = std::fs::read(folder.join(KEPT)).expect("its record");
+        let mut record: Value = serde_json::from_slice(&record).expect("a record");
+        record["session"] = json!(ended);
+        std::fs::write(folder.join(KEPT), record.to_string()).expect("its record");
+        std::fs::write(other.join(KEPT), "{").expect("a record that was cut");
+        // A keeper that is gone left the record of a tree. The part goes on asking after it, and the clock of the
+        // test stands.
+        for folder in [&folder, &other] {
+            for name in [TREE, ERRORS] {
+                std::fs::write(folder.join(name), "{}").expect("a file of the keeper");
+            }
+        }
+        assert_eq!(OfThisHome::kept_in(home.folder()).held(), None, "no part");
+        let told = Arc::new(told(true));
+        let writer: Arc<dyn Write> = Arc::clone(&told) as Arc<dyn Write>;
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        let clock: Arc<dyn Clock> = Arc::new(SimulatedClock::new(at));
+        let mut part = Launching::default();
+        part.start(&With {
+            home: home.folder(),
+            diagnostics: &Diagnostics::new().0,
+            writer: &writer,
+            clock: &clock,
+            port: 0,
+            log: told.as_ref(),
+            grace: std::time::Duration::ZERO,
+        })
+        .expect("the part starts");
+        let launches = told
+            .launches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let launches = launches.expect("the hub is told");
+        assert_eq!(launches.held(), Some(BTreeSet::from([unread, ended])));
+        // What a keeper takes away as it ends, once nothing of the session runs.
+        for (folder, stays) in [(&folder, vec![unread]), (&other, vec![])] {
+            std::fs::remove_file(folder.join(TREE)).expect("no tree runs");
+            assert_eq!(launches.held(), Some(stays.into_iter().collect()));
+        }
+        // A keeper that is gone took nothing away, and neither did one that did not start the harness yet.
+        std::fs::write(folder.join(REACH), "{}").expect("the reach of a keeper");
+        assert_eq!(launches.held(), Some(BTreeSet::from([ended])));
+        std::fs::remove_file(folder.join(REACH)).expect("it is taken away");
+        std::fs::remove_file(folder.join(ERRORS)).expect("it stands no more");
+        assert_eq!(launches.held(), Some(BTreeSet::from([ended])));
+        part.stop();
+        assert_eq!(launches.held(), None, "the part stopped");
     }
 
     /// A writer that keeps what the part tells the hub of its launches, and an empty log, or one that does
