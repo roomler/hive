@@ -225,7 +225,9 @@ use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::cost::{PriceTable, PriceTableFields};
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
 use hive_core::handle::SecretRef;
-use hive_core::id::{ExternalId, NodeId, PersonId, ProjectId, SessionId, TurnId, WorkspaceId};
+use hive_core::id::{
+    AgentId, ExternalId, NodeId, PersonId, ProjectId, SessionId, TurnId, WorkspaceId,
+};
 use hive_core::name::HarnessName;
 use hive_core::needs::NeedsYouId;
 use hive_core::spine::{EndCause, Project, ProjectFields, SessionEnd};
@@ -247,7 +249,7 @@ use hive_store::contract::{
 use hive_store::ingest::attribute::{Declarations, NoDeclarations};
 use hive_store::ingest::places::{Disk, Resolve};
 use hive_store::ingest::{Around, Given as Handed, Ingest, NotTaken, Seen as SeenSession};
-use hive_store::log::fold::{FoldedRead, Mark, Row};
+use hive_store::log::fold::{FoldedRead, Key, Mark, Row};
 use hive_store::log::follow::{Followers, Mended, Reached as CaughtUp, Twice, catch_up_mended};
 use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::day::Zone;
@@ -290,6 +292,7 @@ use super::inbox::sender::{
     self, Commanded, Learns, NotThePersons, Persons, Sender, Sessions, UNASKED,
 };
 use super::inbox::serve::Shown;
+use super::inbox::unstopped::{self, NotStopped, Still};
 use super::inbox::{self as items, Unwritten};
 use super::keep::{Busy, Keeper};
 use super::live::{Ending, Growth, OwnReader, Place, Places, Room, Watch};
@@ -7441,6 +7444,100 @@ where
         };
         let waiting = self.hand_off_counted(job, |_| {}, Durability::Written, false)?;
         Ok((waiting, says))
+    }
+
+    /// Writes what a part found of a session whose stop it could not carry out (`inbox/unstopped.rs`), where `still`
+    /// says in the job that it holds. It gives the wait for the job, which [`Hub::written`] takes back.
+    ///
+    /// # Errors
+    ///
+    /// Where the writer takes no job.
+    pub fn not_stopped(&mut self, told: NotStopped, still: Still) -> Result<Waiting, NotWritten> {
+        let raises = self.door.steer;
+        let of = (told.session, told.agent);
+        self.on_a_stop(
+            of,
+            |_| true,
+            move |by, blobs, around| {
+                if !still() {
+                    return Ok(Vec::new());
+                }
+                unstopped::told(told, by, (raises, blobs), around)
+            },
+        )
+    }
+
+    /// Takes away each item about a stop of a session, given with its agent, that waits, once `cause` settled what
+    /// became of it. It gives the wait for the job, which [`Hub::written`] takes back.
+    ///
+    /// # Errors
+    ///
+    /// Where the writer takes no job.
+    pub fn stop_over(
+        &mut self,
+        of: (SessionId, AgentId),
+        cause: EventId,
+    ) -> Result<Waiting, NotWritten> {
+        // Each stop that is done comes here, and next to none of them was told before.
+        self.on_a_stop(of, unstopped::may_wait, move |by, _, around| {
+            unstopped::over(of.0, cause, by, around)
+        })
+    }
+
+    /// Runs `makes` in a job of the writer, by the ends of the session, given with its agent, and the inbox as the
+    /// writer sees them, and appends the events that it makes. It reads nothing where `looks` finds that the inbox
+    /// gives it nothing to do.
+    fn on_a_stop(
+        &mut self,
+        (session, agent): (SessionId, AgentId),
+        looks: impl FnOnce(&Inbox) -> bool + Send + 'static,
+        makes: impl FnOnce(
+            (&unstopped::Ends, &Inbox),
+            &mut dyn Blobs,
+            &items::Around<'_>,
+        ) -> Result<Vec<Event>, Unwritten>
+        + Send
+        + 'static,
+    ) -> Result<Waiting, NotWritten> {
+        let (taking, sanitizer) = (self.taking(None), Arc::clone(&self.sanitizer));
+        let (declarations, viewed) = (Arc::clone(&self.declarations), Arc::clone(&self.viewed));
+        let (ingest, node) = (self.ingest, self.installation.node);
+        let back = self.back();
+        let settle = fold::Back::settle(back.as_ref(), |_| {});
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let mut viewed = lock(&viewed);
+            viewed.catch_up(writer, view)?;
+            if !looks(&viewed.inbox) {
+                return Ok(Took::Written);
+            }
+            // A session that folded since its stop comes back with what the person was told of it.
+            if let Some(back) = &back {
+                let keys = vec![Key::Agent(agent), Key::Session(session)];
+                back.door_of(&mut viewed, writer, view, &keys)?;
+            }
+            let around = taking.around(declarations.as_ref());
+            let words = items::Around {
+                node,
+                clock: around.clock,
+                entropy: around.entropy,
+                sanitizer: sanitizer.as_ref(),
+            };
+            let mut ends = Ok(unstopped::Ends::default());
+            view(writer, &mut |reader| {
+                ends = unstopped::Ends::of(reader, session, agent);
+            });
+            let ends = ends.map_err(StoreError::new)?;
+            let events = makes((&ends, &viewed.inbox), writer, &words);
+            let events = events.map_err(StoreError::new)?;
+            if !events.is_empty() {
+                ingest
+                    .take_given(events.into(), &viewed.tree, writer, &around)
+                    .map_err(not_taken)?;
+                viewed.catch_up(writer, view)?;
+            }
+            Ok(Took::Written)
+        };
+        self.hand_off_settled(job, settle, Durability::Synced)
     }
 
     /// Whether steer is on in this daemon, and the person did not turn it off.
