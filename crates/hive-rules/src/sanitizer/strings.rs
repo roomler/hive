@@ -2,7 +2,8 @@
 
 use std::ops::Range;
 
-use super::mask::{Finder, Held, Masked, Share, WORK, WORK_LEAST, mask_within};
+use super::images::data_in;
+use super::mask::{Finder, Held, KnownAlone, Masked, Share, WORK, WORK_LEAST, mask_within};
 use super::places::{Token, tokens};
 
 /// The bytes that a string counts as at the least. To read a short one takes longer than its bytes say.
@@ -22,6 +23,9 @@ pub(super) fn whole(text: &[u8], token: &Token) -> Range<usize> {
 /// The shortest are read first, so that an id, a folder or a name is read however much work a long
 /// text beside it takes. One whose escapes stand in more than [`WORK`] layers is held, also where it
 /// could be read to its end alone: beside others it would cost as many times the bytes of all.
+///
+/// A string that is the data of an image or a document says so nowhere itself, so it is told by the text around it that
+/// no pattern is looked for in it.
 pub(super) fn by_strings(
     text: &[u8],
     finder: &dyn Finder,
@@ -30,6 +34,7 @@ pub(super) fn by_strings(
 ) -> Option<Vec<(Token, Masked)>> {
     let mut strings = tokens(text)?;
     strings.sort_by_key(|token| token.at.len());
+    let data = data_in(text);
     let mut found: Vec<(Token, Masked)> = Vec::new();
     for token in strings {
         if token.at.is_empty() {
@@ -45,6 +50,9 @@ pub(super) fn by_strings(
             layers: WORK,
             left: &mut left,
         };
+        let is_data = data.binary_search_by_key(&token.at.start, |data| data.start);
+        let known = KnownAlone(finder);
+        let finder = if is_data.is_ok() { &known } else { finder };
         let masked = mask_within(&text[whole(text, &token)], finder, share);
         if masked != Masked::Clean {
             found.push((token, masked));

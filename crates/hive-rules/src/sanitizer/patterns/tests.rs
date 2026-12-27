@@ -15,6 +15,7 @@ use super::super::tests::{Planted, pattern};
 use super::allowed::NoPrint;
 use super::*;
 
+mod beside;
 mod lists;
 
 const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";

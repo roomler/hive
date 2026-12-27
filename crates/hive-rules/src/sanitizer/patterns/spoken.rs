@@ -125,7 +125,7 @@ fn is_base64(byte: u8) -> bool {
 }
 
 /// What a row of base64 says, as far as its signs make whole bytes.
-fn plain(row: &[u8]) -> Vec<u8> {
+pub(in super::super) fn plain(row: &[u8]) -> Vec<u8> {
     let mut said = Vec::with_capacity(row.len() / 4 * 3 + 3);
     let (mut held, mut bits) = (0_u32, 0);
     for &sign in row {

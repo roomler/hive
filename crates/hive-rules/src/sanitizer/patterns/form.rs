@@ -243,6 +243,30 @@ impl Form {
         compared + self.within().div_ceil(apart(&self.begins))
     }
 
+    /// The share of the places in a text of signs drawn from `alphabet`, each as often as the others, at which the form
+    /// is found. It is a little more than that where a part before the last has several lengths, since it counts each.
+    #[cfg(test)]
+    pub(super) fn chance(&self, alphabet: &[u8]) -> f64 {
+        let number = |many: usize| f64::from(u32::try_from(many).unwrap_or(u32::MAX));
+        let share = |signs: Signs| {
+            let held = alphabet.iter().filter(|&&sign| signs.holds(sign));
+            number(held.count()) / number(alphabet.len())
+        };
+        let begins = self.begins.iter();
+        let begins = begins.map(|&sign| share(Signs::default().with(sign)));
+        let last = self.parts.len().saturating_sub(1);
+        let parts = self.parts.iter().enumerate().map(|(nth, part)| {
+            let least = i32::try_from(part.least).unwrap_or(i32::MAX);
+            let lengths = if nth == last {
+                0
+            } else {
+                part.most - part.least
+            };
+            share(part.signs).powi(least) * number(1 + lengths)
+        });
+        begins.chain(parts).product()
+    }
+
     /// The most looks at one byte that its parts take from one beginning. From each byte at which the parts until then
     /// can end, a part is as long as it can be.
     fn within(&self) -> usize {

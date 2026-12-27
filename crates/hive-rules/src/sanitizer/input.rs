@@ -24,7 +24,7 @@ use std::ops::Range;
 use hive_core::handle::SecretRef;
 
 use super::mask::{BARE, Finder, Held, Masked, Place, Rewritten, Share, WORK, WORK_LEAST, Why};
-use super::mask::{mask, mask_in, mask_within, words_of};
+use super::mask::{finds, mask, mask_in, mask_within, words_of};
 use super::places::tokens;
 use super::strings::{by_strings, whole};
 
@@ -457,7 +457,7 @@ fn string_by_string(
         // answer says so.
         Masked::Held(held) => {
             input.searched = false;
-            let read = held.why() == Why::Layers && finder.find(&input.text).is_empty();
+            let read = held.why() == Why::Layers && !finds(&input.text, finder);
             read.then_some(input)
         }
     }
