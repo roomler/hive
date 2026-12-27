@@ -18,7 +18,9 @@
 //!    what it asked and the event that records it, or prints the answer with `--json`, and ends
 //!    with 0. That answer comes once the event is kept, and the daemon acts on the session after
 //!    it, so the command never says that the session stopped or paused, but where the person sees
-//!    it: a failure is said in the daemon's log alone (`daemon/launched/part.rs`). A refusal ends with the code of its error ([`Code::of`]): `404 not_found` with 4,
+//!    it. Where a stop fails and the harness runs on, or the daemon cannot tell, an item of the inbox says so
+//!    (`daemon/inbox/unstopped.rs`), and any other failure is said in the daemon's log alone
+//!    (`daemon/launched/part.rs`). A refusal ends with the code of its error ([`Code::of`]): `404 not_found` with 4,
 //!    `422 command_refused`, as while the setting steer of the installation is off, with 1. A `404` for a session that
 //!    the daemon names among those that it launched ([`all::launched`]) is one that is just being started: the
 //!    command says so, and ends with 1.
@@ -73,12 +75,12 @@ impl Action {
 
     /// What the command says where the daemon took it: what is recorded, and where the person sees
     /// what came of it. The end of a stopped session is recorded with the stop itself, so the
-    /// sessions would show it whatever became of its processes: only the log says that a stop
-    /// failed.
+    /// sessions show it until the daemon found that the harness runs on. Then it takes the end back
+    /// and raises an item (`daemon/inbox/unstopped.rs`).
     pub fn done(self, session: SessionId, accepted: &Accepted) -> String {
         match self {
             Self::Stop => format!(
-                "The stop of the session {session} is recorded as the event {}, and the daemon now ends its processes. Where that fails, the daemon's log says so.\n",
+                "The stop of the session {session} is recorded as the event {}, and the daemon now ends its processes. Where its harness runs on, or Hive cannot tell, hive inbox says so after about a minute, with what to do. Any other failure is in the daemon's log.\n",
                 accepted.event
             ),
             Self::Pause => format!(

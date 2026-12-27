@@ -17,7 +17,7 @@ exports[`the buttons: a stop is recorded 1`] = `
 <div class="steer"><span class="id">session 00000000</span>
 <button type="button" aria-label="Stop &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Stop</button>
 <button type="button" aria-label="Pause &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Pause</button>
-<p class="became">The stop is recorded, and the daemon now ends its processes. Where that fails, the daemon&#39;s log says so.</p>
+<p class="became">The stop is recorded, and the daemon now ends its processes. Where its harness runs on, or Hive cannot tell, Needs you says so after about a minute.</p>
 <button type="button" aria-label="Put away what became of the stop of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000">Put away</button></div>
 `;
 
@@ -70,7 +70,7 @@ exports[`the buttons: the session ended 1`] = `
 <div class="steer"><span class="id">session 00000000</span>
 <button type="button" aria-label="Stop &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Stop</button>
 <button type="button" aria-label="Pause &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Pause</button>
-<p class="became">The session ended.</p>
+<p class="became">The end of the session is recorded. Where its harness runs on, or Hive cannot tell, Needs you says so after about a minute.</p>
 <button type="button" aria-label="Put away what became of the stop of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000">Put away</button></div>
 `;
 

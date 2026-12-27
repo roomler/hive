@@ -20,8 +20,9 @@ export type Deed = Action | "interrupt" | "answer" | "aside";
 export type Stand =
   /** It is on its way. */
   | { at: "sending" }
-  /** The daemon took it: the event that records it is kept. It acts on the session after that, and
-   * says a failure in its log alone, so the page does not say yet that the session stopped. */
+  /** The daemon took it: the event that records it is kept. It acts on the session after that, so the page does
+   * not say yet that the session stopped. Where a stop fails and the harness runs on, or the daemon cannot tell,
+   * an item of the inbox says so, and any other failure is said in the daemon's log alone. */
   | { at: "taken" }
   /** The daemon says that the session was given an answer, as `why` says. */
   | { at: "arrived"; why: string }
@@ -115,7 +116,7 @@ const WORDS: Record<Deed, { of: string; sending: string; taken: string; done: st
   stop: {
     of: "stop of",
     sending: "Sending the stop.",
-    taken: "The stop is recorded, and the daemon now ends its processes. Where that fails, the daemon's log says so.",
+    taken: "The stop is recorded, and the daemon now ends its processes. Where its harness runs on, or Hive cannot tell, Needs you says so after about a minute.",
     done: "stopped",
     on: "session",
   },
@@ -167,7 +168,11 @@ export function saidOf(deed: Deed, stand: Stand): string {
     case "taken":
       return WORDS[deed].taken;
     case "ended":
-      return "The session ended.";
+      // The end is recorded with a stop, before the daemon ended a process. After any other command the session
+      // ended by itself.
+      return deed === "stop"
+        ? "The end of the session is recorded. Where its harness runs on, or Hive cannot tell, Needs you says so after about a minute."
+        : "The session ended.";
     case "gone":
       return "The daemon no longer knows the session.";
     default:
