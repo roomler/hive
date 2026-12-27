@@ -5,6 +5,7 @@ use hive_api::contract::door::Asked;
 
 use super::*;
 use crate::daemon::holder::Whose;
+use crate::daemon::placing::door::testing::by_the_files;
 
 /// Where the rules are stated.
 const SETTING: &str = "the module doc of crates/hive/src/daemon/placing/setting.rs";
@@ -54,7 +55,7 @@ impl Grounds for Moves {
             person: None,
         };
         let none = (None, &Worktrees::default());
-        files::stands(&self.registry, &Disk, not, none, &mut || {})
+        files::stands(&self.registry, &Disk, not, none, &mut || {}, &by_the_files)
     }
 
     fn types(&self, place: Option<&Place>, config: Option<&Path>) -> Types {

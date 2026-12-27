@@ -433,6 +433,7 @@ mod tests {
     use hive_api::contract::views::CostSum;
     use hive_core::spine::{Project, ProjectFields};
 
+    use super::super::door::testing::by_the_files;
     use super::super::files::Stands;
     use super::*;
 
@@ -520,9 +521,9 @@ mod tests {
             own: None,
             roots: Vec::new(),
             mains: Vec::new(),
-            listed: None,
             alone: true,
             is_nowhere: false,
+            door: by_the_files(&Arc::default()),
         };
         held.learn([tree].into_iter(), &stands);
         held

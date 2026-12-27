@@ -276,8 +276,6 @@ pub(super) struct Taken {
     pub(super) adapters: Vec<Arc<dyn Adapter>>,
     /// The node of the home.
     pub(super) here: NodeId,
-    /// The project that the home keeps for the work of a folder which no project declares.
-    pub(super) unfiled: ProjectId,
     /// The rows of what folded, with their mark, where the hub reads any.
     pub(super) rows: Option<(Arc<dyn FoldedRead + Send + Sync>, Mark)>,
     /// A reader of the log apart of the hub.
@@ -566,7 +564,6 @@ impl Spawned {
             gives: None,
             stands,
             projects,
-            unfiled: taken.unfiled,
             held: &held,
             all,
             unnamed: &unnamed,
@@ -661,11 +658,10 @@ impl Spawned {
             let run = run.filter(|run| run.project == asked.project);
             run.map(|run| (run.id, run.project))
         };
-        let had = self.placing.grounds.stood(asked.project);
         let reads = lock(&self.placing.unlearned).reads();
         let mut judged = None;
         let placed = self.around((tree, told), of, run, now, |around, cost| {
-            let facts = launch::facts(asked, (folder, had.as_ref()), (now, level), &around);
+            let facts = launch::facts(asked, folder, (now, level), &around);
             let facts = facts.map_err(|why| (Kind::Unjudged, unjudged(&why)))?;
             let reads = reads.map(|(folder, of)| launch::Reads {
                 folder,

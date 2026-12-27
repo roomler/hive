@@ -637,7 +637,7 @@ impl Unplaced {
             return None;
         }
         let line = format!(
-            "hive daemon: the limits of {} hold a {work} whose project stood below and is named elsewhere now: they hold it until the daemon starts again",
+            "hive daemon: the limits of {} hold a {work} whose project stood below and is named elsewhere now: they hold it until the daemon starts again, and after that while the move waits for the word of the person",
             projects.join(", "),
         );
         self.line(line, now)

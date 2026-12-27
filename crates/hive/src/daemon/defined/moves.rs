@@ -150,9 +150,49 @@ pub struct Moves {
     pub(super) remembered: kept::Remembered,
     /// Held over a scan.
     pub(super) scanning: Arc<Mutex<()>>,
+    /// Held over each write of the file that keeps them, which may take as long as the disk does. `held` is not.
+    pub(super) writing: Arc<Mutex<()>>,
+}
+
+/// The word of the person on a project.
+struct Word {
+    project: ProjectId,
+    /// Whether they say that it is gone, and not that it has another place.
+    is_gone: bool,
+    /// The project to which a checkout goes that declared this one, where another file keeps this one its place.
+    names: Option<ProjectId>,
 }
 
 impl Places {
+    /// The places once the person said `word`, which was held against the files of `snapshot`.
+    fn by_the_word(&self, snapshot: &Snapshot, says: &Says, word: &Word) -> Self {
+        let (mut places, project) = (self.clone(), word.project);
+        if word.is_gone {
+            places.stood.remove(&project);
+        } else {
+            let now = says.place(project);
+            places.stood.extend(now.map(|now| (project, now.clone())));
+        }
+        for (checkout, declares) in declaring(snapshot) {
+            let declared_it = places.declared.get(&checkout) == Some(&project);
+            match declares {
+                // What was shown is the place of one project. A checkout that names a further one is the next entry.
+                Some(declares) if declared_it && (word.is_gone || word.names == Some(declares)) => {
+                    places.declared.insert(checkout, declares);
+                }
+                // A project that moved is declared by another file, and the one of this checkout is lost.
+                None if declared_it && word.is_gone => {
+                    places.let_go.insert(checkout);
+                }
+                _ => {}
+            }
+        }
+        if word.is_gone {
+            places.declared.retain(|_, declared| *declared != project);
+        }
+        places
+    }
+
     /// The projects that have not the place that they had, by what the files of a snapshot say, and where each stands.
     pub(super) fn waiting(&self, says: &Says) -> BTreeMap<ProjectId, stood::Now> {
         (self.stood.iter())
@@ -575,10 +615,11 @@ impl Moves {
                 break;
             }
         }
+        let _alone = (self.writing.lock()).unwrap_or_else(PoisonError::into_inner);
         let snapshot = self.current();
         let says = Says::of(&snapshot);
         let silent = self.silent(&snapshot);
-        let mut held = self.held();
+        let held = self.held();
         if let Some(before) = held
             .answers
             .iter()
@@ -606,41 +647,24 @@ impl Moves {
         let Some((shown, names)) = shown else {
             return Err(conflict(SHOWN_ANOTHER));
         };
-        let mut places = Places::clone(&held.places);
         let goes = match (sent.said, &shown.now) {
-            (SaidOfMove::Moved, Now::Moved { place }) => {
-                let now = says.place(project);
-                places.stood.extend(now.map(|now| (project, now.clone())));
-                Some(place.path.clone())
-            }
-            (SaidOfMove::Gone, Now::Gone) => {
-                places.stood.remove(&project);
-                None
-            }
+            (SaidOfMove::Moved, Now::Moved { place }) => Some(place.path.clone()),
+            (SaidOfMove::Gone, Now::Gone) => None,
             (_, now) => return Err(Problem::new(ErrorCode::CommandRefused, unfit(now))),
         };
-        let is_gone = goes.is_none();
-        for (checkout, declares) in declaring(&snapshot) {
-            let declared_it = places.declared.get(&checkout) == Some(&project);
-            match declares {
-                // What was shown is the place of one project. A checkout that names a further one is the next entry.
-                Some(declares) if declared_it && (is_gone || names == Some(declares)) => {
-                    places.declared.insert(checkout, declares);
-                }
-                // A project that moved is declared by another file, and the one of this checkout is lost.
-                None if declared_it && is_gone => {
-                    places.let_go.insert(checkout);
-                }
-                _ => {}
-            }
-        }
-        if is_gone {
-            places.declared.retain(|_, declared| *declared != project);
-        }
+        let word = Word {
+            project,
+            is_gone: goes.is_none(),
+            names,
+        };
+        // The project that the person let a checkout go to has its first place from here on.
+        let after = |places: &Places| {
+            let places = places.by_the_word(&snapshot, &says, &word);
+            Arc::new(places.after(&snapshot, self.unfiled))
+        };
+        let places = after(&held.places);
         // Where a checkout went over to another project, this one stands where it stood.
         let path = places.stood.get(&project).map(|at| text(&at.path));
-        // The project that the person let a checkout go to has its first place from here on.
-        let places = places.after(&snapshot, self.unfiled);
         let answer = MoveAccepted {
             command,
             project,
@@ -654,7 +678,9 @@ impl Moves {
         while answers.len() > ANSWERS_MOST {
             answers.pop_front();
         }
-        let contents = Contents::of(checkouts, Arc::new(places), answers);
+        let contents = Contents::of(checkouts, places, answers);
+        // Whoever places work asks for the places meanwhile, and may keep the first one of a project.
+        drop(held);
         kept::write(&self.home, &contents, self.stands.as_ref()).map_err(|error| {
             Problem::new(
                 ErrorCode::Internal,
@@ -663,6 +689,7 @@ impl Moves {
                 ),
             )
         })?;
+        let mut held = self.held();
         held.news.push(match &goes {
             Some(path) if names.is_some() => format!(
                 "hive daemon: the person confirmed that a checkout of the project {} is of the project {path} now",
@@ -677,8 +704,8 @@ impl Moves {
                 shown.kept.path
             ),
         });
-        held.checkouts = Some(contents.checkouts);
-        held.places = contents.places;
+        held.places = after(&held.places);
+        held.seen = None;
         held.answers = contents.answers;
         Ok(answer)
     }

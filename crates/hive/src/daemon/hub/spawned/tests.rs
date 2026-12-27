@@ -3,7 +3,7 @@
 //! and what the harness reads and what the log holds are compared with what the desk decided.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -23,8 +23,10 @@ use hive_core::needs::NeedsYouKind;
 use hive_core::place::{Folder, Spelling};
 use hive_core::time::Duration;
 use hive_registry::file::Disk;
-use hive_registry::kinds::project::ProjectKind;
-use hive_registry::registry::{Origin, Registry};
+use hive_registry::kinds::project::{ProjectKind, ProjectPath};
+use hive_registry::registry::{Origin, Registry, Snapshot};
+use hive_router::rules::stood::Now;
+use hive_router::rules::ways::Why;
 use hive_rules::contract::{Point, StartsOn, Unreachable};
 use hive_rules::list::defined::{Act, Definition, When};
 use hive_rules::points;
@@ -45,6 +47,7 @@ use super::super::{
 use super::*;
 use crate::cli::hook::HARNESS_VERSION;
 use crate::daemon::ends::Ends;
+use crate::daemon::placing::door::testing::{by_the_files, by_the_places, waiting};
 use crate::daemon::placing::files::{self, Not, Stands, Worktrees};
 use crate::daemon::placing::laid::{Ahead, Call, Reading, SoFar};
 use crate::daemon::placing::types::{self, Types};
@@ -99,7 +102,7 @@ impl Grounds for Ground {
             person: None,
         };
         let none = (None, &Worktrees::default());
-        let stands = files::stands(&self.registry, &Disk, not, none, &mut || {});
+        let stands = files::stands(&self.registry, &Disk, not, none, &mut || {}, &by_the_files);
         Stands { mains, ..stands }
     }
 
@@ -133,14 +136,18 @@ struct Checkouts {
     registry: Mutex<Registry>,
     home: std::path::PathBuf,
     known: Worktrees,
+    /// The project that the home keeps for the work of a folder which no project declares.
+    unfiled: ProjectId,
     /// Since when each checkout is one, or `None` for since ever.
     since: Option<Timestamp>,
 }
 
 impl Checkouts {
-    /// A daemon over `home` that has asked no place yet.
-    fn of(home: &Homely) -> Self {
+    /// A daemon over the home of `played` that has asked no place yet.
+    fn of(played: &Played) -> Self {
+        let home = &played.home;
         Self {
+            unfiled: played.hubbed.hub.ingest.home().unfiled,
             registry: Mutex::new(home.registry()),
             home: home.home.folder().to_owned(),
             known: Worktrees::default(),
@@ -156,7 +163,9 @@ impl Grounds for Checkouts {
             person: None,
         };
         let of = (place, &self.known);
-        let mut stands = files::stands(&self.registry, &Disk, not, of, &mut || {});
+        let door =
+            |snapshot: &Arc<Snapshot>| by_the_places(snapshot, self.unfiled, BTreeMap::new());
+        let mut stands = files::stands(&self.registry, &Disk, not, of, &mut || {}, &door);
         // The folder of the session `s1` is on no disk. It is taken for one that stands and holds no file.
         let is_of_s1 = |place: &Place| {
             place
@@ -2032,7 +2041,7 @@ fn what_was_spent_in_a_checkout_that_a_new_daemon_has_not_read_counts_in_the_pro
             .home
             .writes("till/.hive/project.toml", &world::declares(3, of_till));
         let begins = |played: &mut Played| {
-            let checkouts = Checkouts::of(&played.home);
+            let checkouts = Checkouts::of(played);
             let desk = Arc::clone(&played.desk);
             played.hubbed.hub.place_workers(desk, Arc::new(checkouts));
         };
@@ -2110,7 +2119,7 @@ fn counts_once_a_hook_names_it(by_link: bool) {
     // A hook names a folder that stands.
     std::fs::create_dir_all(folder.join("other")).expect("a folder beside it");
     let begins = |played: &mut Played| {
-        let checkouts = Checkouts::of(&played.home);
+        let checkouts = Checkouts::of(played);
         let desk = Arc::clone(&played.desk);
         played.hubbed.hub.place_workers(desk, Arc::new(checkouts));
     };
@@ -2254,7 +2263,7 @@ fn work_in_checkouts_that_disagree_is_held_by_what_each_of_them_says() {
         }
         let mut played = played(home, Some(level));
         let begins = |played: &mut Played| {
-            let checkouts = Checkouts::of(&played.home);
+            let checkouts = Checkouts::of(played);
             let desk = Arc::clone(&played.desk);
             played.hubbed.hub.place_workers(desk, Arc::new(checkouts));
         };
@@ -2332,7 +2341,7 @@ fn a_worker_waits_where_its_session_took_the_project_file_of_its_checkout_away()
         home.writes(&format!("{folder}/.hive/project.toml"), &of_shop);
         home.defines("reviewer", "model: opus\n");
         let mut played = played(home, Some(level));
-        let checkouts = Arc::new(Checkouts::of(&played.home));
+        let checkouts = Arc::new(Checkouts::of(&played));
         let desk = Arc::clone(&played.desk);
         let hub = &mut played.hubbed.hub;
         hub.place_workers(desk, Arc::clone(&checkouts) as Arc<dyn Grounds>);
@@ -2380,6 +2389,87 @@ fn a_worker_waits_where_its_session_took_the_project_file_of_its_checkout_away()
     }
 }
 
+/// The files of a home that has all work wait for this reason.
+struct Waits {
+    of: Arc<dyn Grounds>,
+    why: Why,
+}
+
+impl Grounds for Waits {
+    fn stands(&self, place: Option<&Place>) -> Stands {
+        let door = waiting(self.why.clone());
+        Stands {
+            door,
+            ..self.of.stands(place)
+        }
+    }
+
+    fn types(&self, place: Option<&Place>, config: Option<&Path>) -> Types {
+        self.of.types(place, config)
+    }
+
+    fn folders(&self, project: ProjectId, here: NodeId) -> Vec<Place> {
+        self.of.folders(project, here)
+    }
+}
+
+/// The project moved, its checkout is away, or the file of the checkouts cannot be read. A session that the person
+/// started by themselves is held up by none of it, at no level: not its start, no prompt and no worker of it. In one
+/// that Hive launched a worker is refused at `enforce` alone, and that shows that the work waits.
+#[test]
+fn a_session_of_the_person_is_refused_nothing_where_a_launch_would_wait() {
+    let file = "/far/file".to_owned();
+    let waits = [
+        Why::Moved {
+            project: ProjectPath::new("shop/web").expect("a path"),
+            now: Now::Gone,
+        },
+        Why::Unknown { file: file.clone() },
+        Why::Forgotten { file },
+    ];
+    for why in waits {
+        for level in [Level::Shadow, Level::Advise, Level::Enforce] {
+            let home = Homely::new("hub-by-hand");
+            home.defines("reviewer", "model: opus\n");
+            let mut played = played(home, Some(level));
+            let (desk, hub) = (Arc::clone(&played.desk), &mut played.hubbed.hub);
+            let placing = hub.placing.as_ref().expect("the hub places workers");
+            let of = Arc::clone(&placing.grounds);
+            let why = why.clone();
+            let case = format!("{why}, {level:?}: {RULES}");
+            hub.place_workers(desk, Arc::new(Waits { of, why }));
+            for (session, by_hive) in [("by-hand", false), ("s1", true)] {
+                played.session = session;
+                if !by_hive {
+                    let start = json!({
+                        "hook_event_name": "SessionStart",
+                        "cwd": "/work/shop",
+                        "source": "startup",
+                        "model": model("opus").as_str(),
+                    });
+                    let prompt = json!({
+                        "hook_event_name": "UserPromptSubmit",
+                        "prompt_id": "p1",
+                        "prompt": "go on",
+                    });
+                    for hook in [start, prompt] {
+                        let told = played.posts(hook);
+                        assert_ne!(told["decision"], "block", "{case}: {told}");
+                        assert_ne!(told["continue"], false, "{case}: {told}");
+                    }
+                }
+                let told = played.spawns(&format!("toolu_{session}"));
+                let is_refused = told["permissionDecision"] == "deny";
+                let is_held = by_hive && level == Level::Enforce;
+                assert_eq!(is_refused, is_held, "{session}: {case}: {told}");
+                let says = told.to_string().contains("no worker here yet");
+                let is_told = by_hive && level != Level::Shadow;
+                assert_eq!(says, is_told, "{session}: {case}: {told}");
+            }
+        }
+    }
+}
+
 /// The home of a daemon whose pin gives a reviewer below the shop the tier fast, and a session `s3` that starts in the
 /// folder `at` of it, which `files` wrote. No folder of these names is one that the declarations of the test know.
 fn started_below_a_pin(
@@ -2399,7 +2489,7 @@ fn started_below_a_pin(
     }
     home.defines("reviewer", "model: opus\n");
     let mut played = played(home, Some(Level::Enforce));
-    let mut checkouts = Checkouts::of(&played.home);
+    let mut checkouts = Checkouts::of(&played);
     checkouts.since = since;
     let checkouts = Arc::new(checkouts);
     let desk = Arc::clone(&played.desk);
@@ -2475,7 +2565,7 @@ fn work_in_a_folder_of_a_checkout_is_held_by_the_project_of_the_checkout_above_i
     home.writes("till/api/.hive/project.toml", &below);
     home.defines("reviewer", "model: opus\n");
     let mut played = played(home, Some(Level::Enforce));
-    let checkouts = Checkouts::of(&played.home);
+    let checkouts = Checkouts::of(&played);
     let desk = Arc::clone(&played.desk);
     let hub = &mut played.hubbed.hub;
     hub.place_workers(desk, Arc::new(checkouts));
@@ -2519,7 +2609,7 @@ fn work_in_a_project_that_a_worktree_alone_has_is_held_by_its_cap() {
     home.writes("branch/site/.hive/project.toml", &site);
     home.defines("reviewer", "model: opus\n");
     let mut played = played(home, Some(Level::Enforce));
-    let checkouts = Checkouts::of(&played.home);
+    let checkouts = Checkouts::of(&played);
     let desk = Arc::clone(&played.desk);
     let hub = &mut played.hubbed.hub;
     hub.place_workers(desk, Arc::new(checkouts));

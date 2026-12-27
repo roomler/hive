@@ -4,12 +4,13 @@ use hive_core::placement::Tier;
 use hive_registry::file::{Disk as FilesOnDisk, Item, Stamp, Standing};
 use hive_router::rules::stood::Now as At;
 use hive_router::rules::ways::Why;
+use hive_router::shadow::decide::request;
 use hive_router::shadow::writer::OfRoutes;
 
-use super::super::Watching;
 use super::super::kept::tests::{
-    CLIENTS, SHOP, World, asked, at, given, gone, id, ids, session, tier, unknown,
+    CLIENTS, SHOP, World, asked, at, given, gone, id, ids, placed, session, text, tier, unknown,
 };
+use super::super::{OfFiles, Watching};
 use super::*;
 
 /// Where the rules are stated.
@@ -145,6 +146,69 @@ fn a_project_waits_at_another_place_until_the_person_confirms_it() {
     );
 }
 
+/// A worker and a launch go through the door by which shadow mode decides, before a restart and after it, and until
+/// the word of the person.
+#[test]
+fn a_worker_and_a_launch_wait_where_a_session_does() {
+    let (world, shop, mut watching) = shop_of_clients("moves-door");
+    // What shadow mode says is asked last, since a worker may come before any session does.
+    let all = |watching: &Watching, project: u8| {
+        let waits = placed(watching, id(project), &shop);
+        let shadow = given(watching, &session(id(project), at(1)), &shop);
+        let shadow = Some(shadow).filter(|given| matches!(given, OfRoutes::Waits(_)));
+        assert_eq!(waits, shadow, "{RULE}");
+        waits
+    };
+    let above = |watching: &Watching| {
+        let door = watching.grounds(None).stands(None).door;
+        let stood = door.stood().get(&id(SHOP));
+        stood.map(|stood| stood.above.clone())
+    };
+    assert_eq!(all(&watching, SHOP), None, "{RULE}");
+    world.declare("shop", (SHOP, "shop"), None);
+    world.scan(&mut watching);
+    assert_eq!(all(&watching, SHOP), Some(moved("shop")), "{RULE}");
+    drop(watching);
+    let mut watching = world.start();
+    let waits = all(&watching, SHOP);
+    assert_eq!(waits, Some(moved("shop")), "a restart: {RULE}");
+    assert_eq!(above(&watching), Some(vec![id(CLIENTS)]), "{RULE}");
+    let shown = page(&watching);
+    let answer = (watching.moves).confirm(command(1), sent(&shown[0], SaidOfMove::Moved));
+    answer.expect("the person's word");
+    assert_eq!(all(&watching, SHOP), None, "{RULE}");
+    assert_eq!(above(&watching), Some(Vec::new()), "{RULE}");
+    // Its file goes, while another checkout still declares the project at its place.
+    let twin = world.declare("twin", (SHOP, "shop"), None);
+    given(&watching, &session(id(SHOP), at(1)), &twin);
+    std::fs::remove_file(kept::project_file(&shop)).expect("the file goes");
+    world.scan(&mut watching);
+    assert_eq!(all(&watching, SHOP), Some(unknown(&shop)), "{RULE}");
+    std::fs::remove_dir_all(&twin).expect("the other checkout goes");
+    // The checkout takes another id. Its new work waits for the project that it declared.
+    world.declare("shop", (NEW, "mine"), None);
+    world.scan(&mut watching);
+    for project in [SHOP, NEW] {
+        let waits = all(&watching, project);
+        assert_eq!(waits, Some(gone("shop")), "{project}: {RULE}");
+    }
+}
+
+/// A command says before a launch that it waits, by the place that the home keeps.
+#[test]
+fn the_words_before_a_launch_know_the_place_that_the_home_keeps() {
+    let (world, shop, _) = shop_of_clients("moves-words");
+    let of_shop = session(id(SHOP), at(1));
+    let words = || {
+        let files = OfFiles::read(&world.hive(), ids(), &FilesOnDisk, None);
+        let files = files.with_the_checkout_of(&text(&shop), &FilesOnDisk);
+        files.policy(&files.snapshot(), &request(&of_shop), &text(&shop))
+    };
+    assert_eq!(tier(words()), Tier::Fast, "{RULE}");
+    world.declare("shop", (SHOP, "shop"), None);
+    assert_eq!(words(), moved("shop"), "{RULE}");
+}
+
 /// The clients of the home, whose routes are the pin, a main checkout with the shop below them, and a worktree of it
 /// whose file names no parent.
 fn worktree_of_clients(name: &str) -> (World, PathBuf, PathBuf) {
@@ -183,6 +247,8 @@ fn a_place_that_a_worktree_alone_gave_is_shown_and_waits_for_the_person() {
     });
     for folder in [&tree, &main] {
         assert_eq!(given(&watching, &of_shop, folder), waits, "{RULE}");
+        let placed = placed(&watching, id(SHOP), folder);
+        assert_eq!(placed.as_ref(), Some(&waits), "{RULE}");
     }
     let shown = page(&watching);
     let [shown] = shown.as_slice() else {
@@ -201,6 +267,7 @@ fn a_place_that_a_worktree_alone_gave_is_shown_and_waits_for_the_person() {
         assert_eq!(page(&watching), [], "{RULE}");
         for folder in [&tree, &main] {
             assert_eq!(tier(given(&watching, &of_shop, folder)), Tier::Fast);
+            assert_eq!(placed(&watching, id(SHOP), folder), None, "{RULE}");
         }
         drop(watching);
         watching = world.start();
@@ -433,6 +500,8 @@ fn a_project_on_a_drive_that_is_away_can_be_let_go() {
     let said = lines.taken();
     assert!(said.contains("1 kept checkouts cannot be read"), "{said}");
     for checkout in [&far, &shop] {
+        let waits = placed(&watching, id(NEW), checkout);
+        assert_eq!(waits, Some(unknown(&far)), "{RULE}");
         assert_eq!(given(&watching, &of_far, checkout), unknown(&far), "{RULE}");
     }
     let deep = session(ids().unfiled, at(9));
@@ -831,6 +900,52 @@ fn a_checkout_of_a_known_project_is_not_held_by_one_that_took_its_id() {
     assert_eq!(tier(given_later), Tier::Fast, "{RULE}");
     let given_one = given(&watching, &of_office, &one);
     assert_eq!(given_one, moved("clients/office"), "{RULE}");
+}
+
+/// Each worker and each launch asks for the places, and the file is written as long as the disk takes. So nobody waits
+/// for a write who asks for them. A project that gets its first place meanwhile, and that another scan finds elsewhere
+/// before the word is written, has it still.
+#[test]
+fn a_write_of_the_file_holds_up_nobody_who_asks_for_the_places() {
+    let (world, _, watching) = shop_of_clients("moves-writing");
+    let office = world.declare("office", (NEW, "office"), Some("clients"));
+    let home = world.home.folder().to_owned();
+    let of_nobody = format!("id = \"{}\"\nname = \"office\"\n", id(NEW));
+    let (moves, comes) = (watching.moves.clone(), Arc::new(AtomicBool::new(false)));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let stands = {
+        let (comes, asked) = (Arc::clone(&comes), Arc::clone(&asked));
+        move || {
+            let is_free = moves.held.try_lock().is_ok();
+            asked.lock().expect("the answers").push(is_free);
+            if is_free && comes.swap(false, Ordering::SeqCst) {
+                Registry::add_repository_shared(&moves.registry, &office, &FilesOnDisk);
+                moves.see(&moves.current());
+                let file = home.join("office").join(".hive").join("project.toml");
+                std::fs::write(file, &of_nobody).expect("the file of the office");
+                assert!(moves.scan().0.is_some(), "it changed");
+            }
+            true
+        }
+    };
+    let mut watching = watching.while_stands(Arc::new(stands));
+    let is_free = |when: &str| {
+        let asked = std::mem::take(&mut *asked.lock().expect("the answers"));
+        assert!(!asked.is_empty(), "{when} the file is written: {RULE}");
+        assert!(asked.iter().all(|one| *one), "{when}: {asked:?}: {RULE}");
+    };
+    world.declare("shop", (SHOP, "shop"), None);
+    world.declare("later", (NEW + 1, "later"), None);
+    let _ = (watching.checkouts(None)).below(&kept::tests::text(&folder(&world, "later")));
+    world.scan(&mut watching);
+    is_free("with a scan");
+    let [shown] = page(&watching).try_into().expect("one project waits");
+    comes.store(true, Ordering::SeqCst);
+    let answer = (watching.moves).confirm(command(1), sent(&shown, SaidOfMove::Moved));
+    answer.expect("the person's word");
+    is_free("with a word");
+    let [shown] = page(&watching).try_into().expect("the office waits");
+    assert_eq!(shown.kept.path, "clients/office", "{RULE}");
 }
 
 /// The disk, on which something happens each time that the files of the home are listed.

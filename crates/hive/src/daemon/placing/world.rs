@@ -2,7 +2,7 @@
 //! a session in a run below another, and the lines of cost that a test gives.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use hive_adapter::{AdapterLevel, Declaration, IdScope};
@@ -30,6 +30,8 @@ use hive_core::time::Timestamp;
 use hive_registry::file::{Disk, Root};
 use hive_registry::kinds::{self, prices, project};
 use hive_registry::registry::{Origin, Registry};
+use hive_router::rules::stood::Stood;
+use hive_router::rules::ways::Why;
 use hive_router::tiers::cost_of;
 use hive_store::contract::{MemoryStore, Store, StoreId, Writer, rebuild};
 use hive_store::projections::cost::day::Zone;
@@ -38,6 +40,7 @@ use hive_store::projections::tree::places::Place;
 use hive_testkit::runner::home::Home;
 
 use super::budgets::Told;
+use super::door::testing::{by_the_places, waiting};
 use super::files::{Near, Stands};
 use super::kept::{Keeper, Kept};
 use super::line::Lines;
@@ -137,8 +140,6 @@ pub struct World {
     pub checkouts: Vec<&'static str>,
     /// Whether no main checkout has a project at the folder of the first of them.
     pub alone: bool,
-    /// The project for which the home lists the repository of the work ([`Stands::listed`]).
-    pub listed: Option<u8>,
     /// Whether an earlier session of the agent, at three minutes, went before the one that asks.
     pub resumed: bool,
     /// One more folder that is a checkout, of another session.
@@ -150,6 +151,10 @@ pub struct World {
     pub unloaded: bool,
     /// The project trees that the daemon had before the one of the files.
     pub trees: Vec<Vec<Project>>,
+    /// The places that the home keeps.
+    pub stood: BTreeMap<ProjectId, Stood>,
+    /// Why all work waits, where it does.
+    pub waits: Option<Why>,
     /// The runs that the tree forgot, since they folded.
     pub folded: Vec<u8>,
     /// The runs whose start the log does not hold.
@@ -189,12 +194,13 @@ impl World {
             more: Vec::new(),
             checkouts: Vec::new(),
             alone: false,
-            listed: None,
             resumed: false,
             other: None,
             roots: Vec::new(),
             unloaded: false,
             trees: Vec::new(),
+            stood: BTreeMap::new(),
+            waits: None,
             folded: Vec::new(),
             lost: Vec::new(),
             no_spend: false,
@@ -535,12 +541,14 @@ impl World {
             root: Origin::Root(Root::Repository(self.home.folder().join(one))),
             since,
         });
+        let snapshot = self.registry().current();
+        let of_the_files = || by_the_places(&snapshot, project_id(UNFILED), self.stood.clone());
         let stands = Stands {
-            snapshot: self.registry().current(),
+            door: self.waits.clone().map_or_else(of_the_files, waiting),
+            snapshot,
             own: named(0),
             roots: roots.collect(),
             mains: named(1).into_iter().collect(),
-            listed: self.listed.map(project_id),
             alone,
             is_nowhere: false,
         };
@@ -587,7 +595,6 @@ impl World {
                 gives: None,
                 stands: &stands,
                 projects: trees.last().expect("the tree of the files"),
-                unfiled: project_id(UNFILED),
                 held: &held,
                 all: self.all,
                 unnamed: &self.unnamed,
@@ -698,6 +705,40 @@ pub fn link_to_folder(target: &Path, link: &Path) {
             .expect("mklink runs");
         assert!(made.status.success(), "a junction is made: {made:?}");
     }
+}
+
+/// Makes the file one that cannot be read until what it gives is dropped.
+#[cfg(windows)]
+pub fn held(file: &Path) -> impl Drop + use<> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    struct Held(#[expect(dead_code, reason = "the handle is what holds")] std::fs::File);
+    impl Drop for Held {
+        fn drop(&mut self) {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    Held(
+        options
+            .read(true)
+            .share_mode(0)
+            .open(file)
+            .expect("the file"),
+    )
+}
+
+/// Makes the file one that cannot be read until what it gives is dropped.
+#[cfg(unix)]
+pub fn held(file: &Path) -> impl Drop + use<> {
+    use std::os::unix::fs::PermissionsExt as _;
+    struct Held(std::path::PathBuf);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let readable = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(&self.0, readable).expect("the file");
+        }
+    }
+    let none = std::fs::Permissions::from_mode(0o000);
+    std::fs::set_permissions(file, none).expect("the file");
+    Held(file.to_owned())
 }
 
 /// Takes such a link away, and nothing of the folder to which it leads.
