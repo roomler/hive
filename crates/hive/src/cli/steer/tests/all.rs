@@ -1,0 +1,432 @@
+//! `hive steer stop --all` against a daemon of a unit test: which sessions it names, what it asks, what it
+//! sends, how long it looks for the ends, and what it says of each.
+
+use std::cell::{Cell, RefCell};
+use std::io;
+use std::path::Path;
+
+use hive_core::id::SessionId;
+use serde_json::{Value, json};
+
+use super::super::all::{
+    self, ENDS_WITHIN, KEPT, NONE, NOT_ASKED, NOT_KNOWN, STARTS_WITHIN, STEER_IS_OFF, question,
+};
+use super::super::session::{Action, Daemon, act, starting};
+use super::{EVENT, Ran, Stub, Then};
+use crate::cli::client::{Answered, Api, Commanded};
+use crate::cli::code::Code;
+use crate::cli::look::fake::{self, Fake};
+use crate::cli::out::{Out, Style};
+use crate::cli::words::{Asked, Call, engine};
+use crate::daemon::paths::STEER;
+
+/// A daemon that names the sessions of `lists` as those that it launched, one list at each look and the last at
+/// every later one, and that takes each stop but those of `refuses` and `unknown`.
+struct Of {
+    stub: Stub,
+    is_on: bool,
+    lists: Vec<Vec<SessionId>>,
+    looks: Cell<usize>,
+    /// From which look on the list does not read any more.
+    unread_from: usize,
+    refuses: Option<SessionId>,
+    /// A session that the daemon does not know, for so many stops.
+    unknown: Option<(SessionId, Cell<usize>)>,
+    asked: RefCell<Vec<String>>,
+    pauses: Cell<usize>,
+}
+
+impl Api for Of {
+    fn get(&self, target: &str) -> io::Result<Answered> {
+        if target != STEER {
+            return self.stub.get(target);
+        }
+        let look = self.looks.replace(self.looks.get() + 1);
+        let list = &self.lists[look.min(self.lists.len() - 1)];
+        let list: Vec<String> = list.iter().map(ToString::to_string).collect();
+        let said = json!({
+            "holds": self.is_on, "next": self.is_on, "why": null, "start_ms": 1, "launched": list,
+        });
+        let body = serde_json::to_vec(&said).expect("the setting writes");
+        Ok(Answered {
+            status: 200,
+            body: if look < self.unread_from {
+                body
+            } else {
+                b"{".to_vec()
+            },
+        })
+    }
+}
+
+impl Daemon for Of {
+    fn command(&self, target: &str, body: &[u8]) -> io::Result<Commanded> {
+        self.asked.borrow_mut().push(target.to_owned());
+        let is_of = |one: SessionId| target.contains(&one.to_string());
+        if self.refuses.is_some_and(is_of) {
+            return Stub::new(Then::Problem(422, "command_refused")).command(target, body);
+        }
+        if let Some((_, left)) = self.unknown.as_ref().filter(|(one, _)| is_of(*one))
+            && left.get() > 0
+        {
+            left.set(left.get() - 1);
+            return Stub::new(Then::Other(404, Some("not_found"))).command(target, body);
+        }
+        self.stub.command(target, body)
+    }
+}
+
+/// The session `n` of the tests.
+fn session(n: u16) -> SessionId {
+    fake::id(n)
+}
+
+/// A daemon with steer on that names these sessions at each look.
+fn of(lists: &[&[u16]]) -> Of {
+    let view = |n: u16, state: &str| -> Value { fake::session(n, (801, 701), state, None, None) };
+    let mut stub = Stub::new(Then::Took);
+    stub.fake = stub
+        .fake
+        .with(
+            "/v1/projects",
+            fake::page(json!([fake::project(901, "pears")])),
+        )
+        .with(
+            "/v1/sessions",
+            fake::page(json!([
+                view(3, "running"),
+                view(2, "waiting"),
+                view(1, "idle")
+            ])),
+        );
+    let ids = |of: &&[u16]| of.iter().map(|n| session(*n)).collect();
+    Of {
+        stub,
+        is_on: true,
+        lists: lists.iter().map(ids).collect(),
+        looks: Cell::new(0),
+        unread_from: usize::MAX,
+        refuses: None,
+        unknown: None,
+        asked: RefCell::new(Vec::new()),
+        pauses: Cell::new(0),
+    }
+}
+
+/// An output that takes nothing, as a full disk behind `>`.
+struct Full;
+
+impl io::Write for Full {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::other("the disk is full"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn ran(daemon: &Of, words: &[&str], input: &[u8], is_terminal: bool) -> Ran {
+    let mut output = Vec::new();
+    let (code, errors) = ran_into(daemon, words, input, is_terminal, &mut output);
+    Ran {
+        code,
+        output: String::from_utf8_lossy(&output).into_owned(),
+        errors,
+    }
+}
+
+/// [`ran`], with `output` as the standard output: the code and the errors.
+fn ran_into(
+    daemon: &Of,
+    words: &[&str],
+    mut input: &[u8],
+    is_terminal: bool,
+    output: &mut dyn io::Write,
+) -> (Code, String) {
+    let words = [&["steer", "stop"], words].concat();
+    let mut errors = Vec::new();
+    let code = {
+        let Ok(Asked::Run(_, parsed)) = engine::read(crate::cli::COMMANDS, &words) else {
+            panic!("hive {} reads", words.join(" "));
+        };
+        let mut out = Out::new(output, Style::PLAIN);
+        let mut call = Call {
+            home: Path::new("home"),
+            parsed: &parsed,
+            look: None,
+            out: &mut out,
+            errors: &mut errors,
+            input: &mut input,
+        };
+        if parsed.flag("--all") {
+            all::stop(&mut call, daemon, is_terminal, &|_| {
+                daemon.pauses.set(daemon.pauses.get() + 1);
+            })
+        } else {
+            act(&mut call, daemon, Action::Stop)
+        }
+    };
+    (code, String::from_utf8_lossy(&errors).into_owned())
+}
+
+/// The targets of the stops of these sessions, in this order.
+fn stops(of: &[u16]) -> Vec<String> {
+    let target = |n: &u16| format!("/v1/sessions/{}/stop", session(*n));
+    of.iter().map(target).collect()
+}
+
+/// The end of the id of the session `n`, as the list shows it.
+fn shown(n: u16) -> String {
+    let id = session(n).to_string();
+    id[id.len() - 8..].to_owned()
+}
+
+fn recorded(n: u16) -> String {
+    let id = session(n);
+    format!("The stop of the session {id} is recorded as the event {EVENT}.\n")
+}
+
+fn ended(n: u16) -> String {
+    format!("The session {} has ended.\n", session(n))
+}
+
+/// The sessions stand before the one question, each with its state and its project, and after a yes each is
+/// stopped, and said to have ended once the daemon names it no more. A session that Hive did not launch is neither
+/// named nor stopped.
+#[test]
+fn all_are_named_and_asked_about_once_and_each_is_followed_to_its_end() {
+    let daemon = of(&[&[1, 3], &[1, 3], &[3], &[]]);
+    let ran = ran(&daemon, &["--all"], b"yes\n", true);
+    assert_eq!(ran.code, Code::Done, "{}", ran.errors);
+    let asks = format!(
+        "Hive launched these sessions, and they may run:\n  {}  idle  pears\n  {}  running  pears\n{}\n",
+        shown(1),
+        shown(3),
+        question(2)
+    );
+    assert_eq!(ran.errors, asks);
+    assert_eq!(*daemon.asked.borrow(), stops(&[1, 3]));
+    let says = [recorded(1), recorded(3), ended(1), ended(3)].concat();
+    assert_eq!(ran.output, says);
+    assert_eq!(daemon.pauses.get(), 2);
+}
+
+/// No line that says yes stops nothing, and neither does a question that no terminal shows, whatever the input
+/// says. `--yes` stops without one, and reads nothing for a list that nobody is asked about.
+#[test]
+fn nothing_is_stopped_without_a_yes() {
+    for (input, is_terminal, says) in [
+        (&b"no\n"[..], true, KEPT),
+        (b"", true, KEPT),
+        (b"yes\n", false, NOT_ASKED),
+    ] {
+        let daemon = of(&[&[1, 2]]);
+        let ran = ran(&daemon, &["--all"], input, is_terminal);
+        assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+        assert!(ran.errors.ends_with(&format!("{says}\n")), "{}", ran.errors);
+        assert!(daemon.asked.borrow().is_empty(), "{}", ran.errors);
+    }
+    let daemon = of(&[&[1, 2], &[]]);
+    let ran = ran(&daemon, &["--all", "--yes"], b"", false);
+    assert_eq!((ran.code, ran.errors.as_str()), (Code::Done, ""));
+    assert_eq!(*daemon.asked.borrow(), stops(&[1, 2]));
+    let read = daemon.stub.fake.asked();
+    let of_a_list = |target: &&String| !target.starts_with("/v1/installation");
+    assert_eq!(read.iter().find(of_a_list), None);
+}
+
+/// With steer off no stop goes in, which the command says once and before anything is asked, with what to do. It
+/// sends nothing.
+#[test]
+fn with_steer_off_that_is_said_once_and_nothing_is_sent() {
+    for words in [&["--all"][..], &["--all", "--yes"]] {
+        let mut daemon = of(&[&[1, 2]]);
+        daemon.is_on = false;
+        let ran = ran(&daemon, words, b"yes\n", true);
+        assert_eq!((ran.code, ran.output.as_str()), (Code::Failed, ""));
+        assert!(daemon.asked.borrow().is_empty(), "{}", ran.errors);
+        assert!(ran.errors.contains(&shown(2)), "{}", ran.errors);
+        assert!(!ran.errors.contains("Type yes"), "{}", ran.errors);
+        assert_eq!(ran.errors.matches("steer is off").count(), 1);
+        let last = ran.errors.lines().last().unwrap_or_default();
+        assert!(last.ends_with(STEER_IS_OFF), "{last}");
+    }
+}
+
+/// A daemon that does not say the names of the sessions asks and stops them all the same.
+#[test]
+fn what_has_no_name_is_stopped_all_the_same() {
+    let mut daemon = of(&[&[1, 2], &[]]);
+    daemon.stub.fake = Fake::new()
+        .refusing("/v1/projects", 500, "internal")
+        .refusing("/v1/sessions", 500, "internal");
+    let ran = ran(&daemon, &["--all"], b"yes\n", true);
+    assert_eq!(ran.code, Code::Done, "{}", ran.errors);
+    assert_eq!(ran.errors.matches("not known").count(), 4, "{}", ran.errors);
+    assert_eq!(*daemon.asked.borrow(), stops(&[1, 2]));
+}
+
+/// A session that stands on the second page of the sessions has its state, and a project is shown without what
+/// would steer the terminal.
+#[test]
+fn the_list_reads_each_page_and_shows_no_control_character() {
+    let mut daemon = of(&[&[1, 3], &[]]);
+    let mut project = fake::project(901, "pears");
+    project["path"] = json!("pe\u{1b}[2Jars");
+    let mut first = fake::page(json!([fake::session(3, (801, 701), "running", None, None)]));
+    first["next"] = json!("store.2");
+    let second = fake::page(json!([fake::session(1, (801, 701), "idle", None, None)]));
+    let fake = std::mem::take(&mut daemon.stub.fake);
+    daemon.stub.fake = fake
+        .with("/v1/projects", fake::page(json!([project])))
+        .with("/v1/sessions", first)
+        .with("/v1/sessions?limit=200&next=", second);
+    let ran = ran(&daemon, &["--all"], b"yes\n", true);
+    assert_eq!(ran.code, Code::Done, "{}", ran.errors);
+    assert!(
+        ran.errors.contains(&format!("{}  idle  pe", shown(1))),
+        "{}",
+        ran.errors
+    );
+    assert!(!ran.errors.contains('\u{1b}'), "{:?}", ran.errors);
+}
+
+/// A stop that the daemon refuses is said with its session, the next one goes out all the same, and the command
+/// ends with 1. It waits for none that was refused.
+#[test]
+fn one_that_is_not_stopped_holds_up_no_other_and_changes_the_code() {
+    let mut daemon = of(&[&[1, 2, 3], &[2]]);
+    daemon.refuses = Some(session(2));
+    let ran = ran(&daemon, &["--all", "--yes"], b"", false);
+    assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+    assert_eq!(*daemon.asked.borrow(), stops(&[1, 2, 3]));
+    assert_eq!(
+        ran.output,
+        [recorded(1), recorded(3), ended(1), ended(3)].concat()
+    );
+    assert!(ran.errors.contains("refused by the test"), "{}", ran.errors);
+    let not = all::not_stopped(session(2));
+    assert!(ran.errors.ends_with(&format!("{not}\n")), "{}", ran.errors);
+    assert_eq!(daemon.pauses.get(), 0);
+}
+
+/// A session that is just being launched is not known to the daemon yet, so its stop goes out again until it is. The
+/// daemon that never comes to know it is given a minute.
+#[test]
+fn the_stop_of_one_that_is_just_being_launched_is_sent_again() {
+    let mut daemon = of(&[&[1, 2], &[2], &[2], &[2], &[]]);
+    daemon.unknown = Some((session(2), Cell::new(2)));
+    let one = ran(&daemon, &["--all", "--yes"], b"", false);
+    assert_eq!((one.code, one.errors.as_str()), (Code::Done, ""));
+    assert_eq!(*daemon.asked.borrow(), stops(&[1, 2, 2, 2]));
+    assert_eq!(
+        one.output,
+        [recorded(1), ended(1), recorded(2), ended(2)].concat()
+    );
+
+    let mut daemon = of(&[&[2]]);
+    daemon.unknown = Some((session(2), Cell::new(usize::MAX)));
+    let never = ran(&daemon, &["--all", "--yes"], b"", false);
+    assert_eq!(never.code, Code::Failed, "{}", never.errors);
+    assert_eq!(daemon.pauses.get(), STARTS_WITHIN);
+    let last = never.errors.lines().last().unwrap_or_default();
+    assert!(last.ends_with(&all::not_known(session(2))), "{last}");
+}
+
+/// One that the daemon did not know and names no more is not run by Hive, which is no failure.
+#[test]
+fn one_that_hive_runs_no_more_is_no_failure() {
+    let mut daemon = of(&[&[1, 2], &[]]);
+    daemon.unknown = Some((session(2), Cell::new(usize::MAX)));
+    let ran = ran(&daemon, &["--all", "--yes"], b"", false);
+    assert_eq!((ran.code, ran.errors.as_str()), (Code::Done, ""));
+    assert_eq!(
+        ran.output,
+        [recorded(1), ended(1), all::not_run(session(2))].concat()
+    );
+}
+
+/// One whose stop is recorded and that the daemon still holds after half a minute may run, and is said to.
+#[test]
+fn one_that_does_not_end_is_said_and_changes_the_code() {
+    let daemon = of(&[&[1, 2], &[2]]);
+    let ran = ran(&daemon, &["--all", "--yes"], b"", false);
+    assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+    assert_eq!(ran.output, [recorded(1), recorded(2), ended(1)].concat());
+    assert_eq!(daemon.pauses.get(), ENDS_WITHIN);
+    let last = ran.errors.lines().last().unwrap_or_default();
+    assert!(last.ends_with(&all::still_ending(&[session(2)])), "{last}");
+}
+
+/// A session that came while the others were stopped was in no question: it is named, not stopped, and the code
+/// is 1.
+#[test]
+fn one_that_came_meanwhile_is_named_and_not_stopped() {
+    let daemon = of(&[&[1], &[1, 3], &[3]]);
+    let ran = ran(&daemon, &["--all", "--yes"], b"", false);
+    assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+    assert_eq!(*daemon.asked.borrow(), stops(&[1]));
+    let last = ran.errors.lines().last().unwrap_or_default();
+    assert!(last.contains(&session(3).to_string()), "{last}");
+    assert!(!last.contains(&session(1).to_string()), "{last}");
+}
+
+/// Where the daemon does not say the list again, nobody knows what ended, and the code is 1.
+#[test]
+fn a_list_that_does_not_come_again_is_said() {
+    let mut daemon = of(&[&[1]]);
+    daemon.unread_from = 1;
+    let ran = ran(&daemon, &["--all", "--yes"], b"", false);
+    assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+    assert!(
+        ran.errors.ends_with(&format!("{NOT_KNOWN}\n")),
+        "{}",
+        ran.errors
+    );
+}
+
+/// An output that takes nothing changes the code alone: no stop that the daemon took is said to be in doubt, and
+/// each of the others still goes out.
+#[test]
+fn an_output_that_takes_nothing_holds_up_no_stop() {
+    let daemon = of(&[&[1, 2], &[]]);
+    let (code, errors) = ran_into(&daemon, &["--all", "--yes"], b"", false, &mut Full);
+    assert_ne!(code, Code::Done, "{errors}");
+    assert_eq!(errors, "");
+    assert_eq!(*daemon.asked.borrow(), stops(&[1, 2]));
+}
+
+/// Where Hive holds none, nothing is asked and the code is 0, with steer off too.
+#[test]
+fn none_to_stop_is_said_and_is_no_failure() {
+    for is_on in [true, false] {
+        let mut daemon = of(&[&[]]);
+        daemon.is_on = is_on;
+        let ran = ran(&daemon, &["--all"], b"", false);
+        assert_eq!((ran.code, ran.output.as_str()), (Code::Done, NONE));
+        assert_eq!(ran.errors, "");
+        assert!(daemon.asked.borrow().is_empty());
+    }
+}
+
+/// The stop of one session says that it is just being started, where the daemon names it and does not know it yet,
+/// and that there is none of that id where it does not name it.
+#[test]
+fn a_stop_of_one_that_is_just_being_launched_says_so() {
+    let id = session(2).to_string();
+    for (list, is_starting) in [(&[2][..], true), (&[][..], false)] {
+        let mut daemon = of(&[list]);
+        daemon.unknown = Some((session(2), Cell::new(usize::MAX)));
+        let ran = ran(&daemon, &[&id, "--yes"], b"", false);
+        let code = if is_starting {
+            Code::Failed
+        } else {
+            Code::NotThere
+        };
+        assert_eq!(ran.code, code, "{}", ran.errors);
+        let says = ran.errors.contains(&starting(session(2)));
+        assert_eq!(says, is_starting, "{}", ran.errors);
+        assert_eq!(ran.errors.lines().count(), 1, "{}", ran.errors);
+    }
+}

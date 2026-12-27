@@ -93,7 +93,7 @@ pub struct Said {
     pub why: Option<String>,
     /// How long its start took, in milliseconds.
     pub start_ms: Option<u64>,
-    /// The sessions that Hive launched and that have no end.
+    /// The sessions that Hive launched and that may run.
     #[serde(default)]
     pub launched: Vec<String>,
 }
@@ -460,15 +460,15 @@ fn leaves(call: &mut Call<'_, '_>, stands: &Said) -> Result<(), Code> {
         call,
         Code::Failed,
         &format!(
-            "Steer was not turned off. {left} Stop each with hive steer stop, or turn steer off all the same with --yes."
+            "Steer was not turned off. {left} Stop them with hive steer stop --all, or turn steer off all the same with --yes."
         ),
     ))
 }
 
-/// What the person reads of the launched sessions that have no end.
+/// What the person reads of the launched sessions that may run.
 fn left_behind(stands: &Said) -> String {
     let sessions = stands.launched.join(", ");
     format!(
-        "Hive launched sessions that have no end yet: {sessions}. They have no terminal, so with steer off no answer, prompt or stop reaches them, and a call of theirs that asks waits."
+        "Hive launched sessions that may still run: {sessions}. One that was stopped a moment ago may still be ending. They have no terminal, so with steer off no answer, prompt or stop reaches them, and a call of theirs that asks waits."
     )
 }
