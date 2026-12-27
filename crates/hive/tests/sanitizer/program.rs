@@ -8,24 +8,29 @@
 //! `/clear`, by which the harness goes on under another id with the hooks of the launch, nothing goes on either.
 //! A session that the person started is held nowhere.
 //!
+//! A key of Hive itself goes on at no door either, and `hive open`, the page, `hive steer` and the hooks of the form
+//! `http` go on with it, also once the daemon was started again.
+//!
 //! The length of a text opens no door: a value at the end of one goes on nowhere, where it is searched in time, where
 //! it is not, and where the input is too long for the daemon and the hook answers by itself.
 
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use hive::cli::client::{Client, read_answer};
 use hive::daemon::home::{HOME_VAR, read_api_file, write_api_file};
+use hive::daemon::hook_key;
 use hive::daemon::hub::HOOK_MOST;
 use hive::daemon::launched::part::{KEPT, SESSIONS};
 use hive::daemon::sources::pause;
 use hive::daemon::spool::waiting;
 use hive::daemon::starting::Starting;
-use hive_api::contract::door::ApiFile;
+use hive_api::contract::door::{API_FILE, ApiFile};
 use hive_claude::setup::{LAUNCHED_VERSION, LAUNCHED_WORD};
 use hive_claude::versions::TESTED;
 use hive_testkit::canary::Canary;
@@ -354,4 +359,130 @@ fn no_value_goes_on_through_the_program_whatever_becomes_of_the_daemon() {
         assert!(is_held(2, &given, &value) && given.contains(why), "{given}");
         drop(begun);
     }
+}
+
+/// Asks the daemon at `port` on a connection of its own with the credential `key`, and gives the status and the body.
+fn asked(port: u16, asks: &str, key: Option<&str>, body: &str) -> (u16, String) {
+    let key = key.map_or_else(String::new, |key| {
+        format!("Authorization: Bearer {key}\r\n")
+    });
+    let request = format!(
+        "{asks} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{key}Content-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("a connection");
+    stream.set_read_timeout(Some(WAIT)).expect("a timeout");
+    stream.write_all(request.as_bytes()).expect("it is written");
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    let read = read_answer(&answer).unwrap_or_else(|| panic!("no answer to {asks}"));
+    let body = String::from_utf8(read.body).expect("a body of text");
+    (read.status, body)
+}
+
+/// The files below `folder` in which `value` stands.
+fn holding(folder: &Path, value: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(folder).expect("a folder").flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(holding(&path, value));
+        } else if fs::read(&path).is_ok_and(|bytes| {
+            (bytes.windows(value.len())).any(|window| window == value.as_bytes())
+        }) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+impl Place {
+    /// What `hive <words>` over the home ends with and prints on both of its outputs.
+    fn runs(&self, words: &[&str]) -> (Option<i32>, String) {
+        let mut command = hive();
+        let output = (self.of(&mut command).args(words).stdin(Stdio::null()))
+            .output()
+            .expect("the binary runs");
+        let said = [output.stdout, output.stderr].concat();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    }
+
+    /// Holds that `value` goes on at no door of the launched session, and that each door names `handle` for it.
+    fn names(&self, value: &str, handle: &str) {
+        for (nth, input) in hooks_with(value, &launched(0)).iter().enumerate() {
+            let mut last = String::new();
+            let is_named = (0..AGAIN).any(|_| {
+                last = self.hook(true, input);
+                assert!(is_held(nth, &last, value), "{handle}, {nth}: {last}");
+                last.contains(handle)
+            });
+            assert!(is_named, "{handle} at the door {nth}: {last}");
+        }
+    }
+
+    /// Holds that what carries a key of Hive itself works as it is meant to: `hive open` and the page that it opens,
+    /// `hive steer`, and a hook of the form `http` with the key `of_hooks`.
+    fn ways_are_open(&self, of_hooks: &str) {
+        let port = read_api_file(&self.home).expect("api.json").port;
+        let (code, said) = self.runs(&["open", "--print"]);
+        assert_eq!(code, Some(0), "{said}");
+        let (_, once) = said.split_once("#code=").expect("an address with a code");
+        let once = once.split_whitespace().next().expect("a code");
+        let (status, opened) = asked(
+            port,
+            "POST /v1/open",
+            None,
+            &json!({"code": once}).to_string(),
+        );
+        assert_eq!(status, 200, "{opened}");
+        let opened: Value = serde_json::from_str(&opened).expect("a body of JSON");
+        let page = opened["token"].as_str().expect("the credential of a page");
+        let (status, said) = asked(port, "GET /v1/sessions", Some(page), "");
+        assert_eq!(status, 200, "{said}");
+        // Steer is off in this build, which the daemon says once it took the token.
+        let (code, said) = self.runs(&["steer", "pause", "019af463-8f9b-7101-8203-040506070809"]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("steer"), "{said}");
+        let by_hand = "9c1e9c2d-7a40-4f3e-9d61-000000000003";
+        let [prompt, ..] = hooks_with("a word", by_hand);
+        let (status, said) = asked(port, "POST /hooks/claude-code", Some(of_hooks), &prompt);
+        assert_eq!(status, 200, "{said}");
+    }
+}
+
+/// The keys of Hive itself, which stand in its home, go on at no door, and whatever Hive does with them goes on. A
+/// daemon that starts again draws another token, which is known from then on.
+#[test]
+fn a_key_of_hive_itself_goes_on_at_no_door_and_opens_what_it_opened() {
+    let place = Place::new();
+    let mut daemon = Daemon::start(&place);
+    let made = Client::find(&place.home)
+        .expect("the daemon is found")
+        .ask("POST", "/daemon/hook-key", b"{}", WAIT)
+        .expect("it answers");
+    assert_eq!(made.status, 200);
+    let made: Value = serde_json::from_slice(&made.body).expect("a body of JSON");
+    let of_hooks = made["key"].as_str().expect("the key in the clear");
+    let mut before: Option<String> = None;
+    for _ in 0..2 {
+        let token = read_api_file(&place.home).expect("api.json").token;
+        let token = token.as_str().to_owned();
+        assert_ne!(before.as_ref(), Some(&token), "a start draws a token");
+        place.names(&token, "vault:hive/api-token");
+        place.names(of_hooks, "vault:hive/hook-key");
+        place.ways_are_open(of_hooks);
+        daemon.stop();
+        for (value, file) in [(token.as_str(), API_FILE), (of_hooks, hook_key::FILE)] {
+            let found = holding(place.made.folder(), value);
+            let is_its_own = |path: &PathBuf| path == &place.home.join(file);
+            assert!(found.iter().all(is_its_own), "{file}: {found:?}");
+        }
+        before = Some(token);
+        daemon = Daemon::start(&place);
+    }
+    daemon.stop();
 }

@@ -24,6 +24,7 @@ use hive_vault::vault::Add;
 
 use super::allowed::{AllowKey, KEY};
 use super::consent::{Spent, Yes};
+use super::own::Own;
 use super::{
     AGAIN_MS, Closed, FAULT, Guarded, HomeSanitizer, LOST, MAKES, Mark, OVERTAKEN, READING,
     Reading, SILENT, Searched, SentIn, Values, VaultOf, WITHIN, left_out, lock, seen,
@@ -165,6 +166,7 @@ fn over(told: &Arc<Told>, clock: &SimulatedClock, limit: std::time::Duration) ->
     HomeSanitizer::waiting(
         Box::new(Arc::clone(told)),
         Vec::new(),
+        Own::of(None),
         Arc::new(clock.clone()),
         limit,
     )
