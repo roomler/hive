@@ -31,6 +31,7 @@
 
 use std::sync::Arc;
 
+use hive_core::event::tool::ToolClass;
 use hive_core::name::RuleName;
 
 use super::denied::{Judged, Refused};
@@ -416,15 +417,29 @@ fn files(guards: &dyn Guards, ask: &Ask) -> Option<Action> {
     Some(Action::Deny { reason })
 }
 
-/// Asks the person about a call that is too long to be read, and refuses it where nobody can be asked.
+/// Asks the person about a call that is too long or nested too deep to be read, and refuses it where nobody can be asked. The reason says
+/// how the work goes on, since the agent reads it where the call is refused, and the person where they are asked.
 fn unread(guards: &dyn Guards, ask: &Ask) -> Option<Action> {
     if !is_judged(ask) || guards.look(ask).shows != Judged::Unread {
         return None;
     }
-    let reason =
-        "Hive does not read a call of more than 16 KiB, so this one may show a file that holds \
-                  secrets, or the environment. A shorter one is read"
-            .to_owned();
+    let runs = matches!(
+        ask.subject,
+        Subject::ToolCall {
+            class: Some(ToolClass::Execute),
+            ..
+        }
+    );
+    let reason = if runs {
+        "Hive did not read this command, since its input is longer than 16 KiB or nested too deep, so it may show a \
+         file that holds secrets, or the environment. Write a long text or script into a file with the tool of the \
+         harness that writes files, which is not held for its length, and then run a shorter command that uses that \
+         file"
+    } else {
+        "Hive did not read what this call asks for, since its input is longer than 16 KiB or nested too deep, so it \
+         may name a file that holds secrets. Make the call with a shorter input, for fewer files at once"
+    };
+    let reason = reason.to_owned();
     Some(if ask.can.hold {
         Action::Hold { reason }
     } else {
