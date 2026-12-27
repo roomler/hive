@@ -105,7 +105,9 @@
 //!   So it is at a parent that is gone, and at one made after its child, which is a later process
 //!   under the id of a parent that ended ([`Untold::Gone`]). Windows keeps the id of a parent that
 //!   ended, so this is where the climb from an orphan ends there, as that of a browser or a
-//!   terminal whose starter ended, which many a person's are. Linux and macOS hand an orphan to
+//!   terminal whose starter ended, which many a person's are. Windows gives that id to any later
+//!   process, so also to one below the orphan, which the climb came by, as the program that sent the
+//!   request, its shell or its terminal. It is told by its time like any other. Linux and macOS hand an orphan to
 //!   another parent, the first process or the nearest above it that takes up orphans, and the climb
 //!   goes on from that one. A parent that the system refuses to name breaks the climb off
 //!   ([`Untold::Refused`]).
@@ -115,9 +117,10 @@
 //! - A process whose id the watch holds as the harness of a session whose question failed
 //!   (`Held::Unanswered`) is taken for that harness where it runs the program of one
 //!   (`harness.rs`) and the climb meets no other.
-//! - A climb at which a question fails, that meets a process twice, or that passes [`CLIMB_MOST`] processes
-//!   says nothing of what stands further up, and nothing in the system makes a person's program such a one: the
-//!   connection is untold ([`Untold::Unanswered`]), so the question is asked once more.
+//! - A climb at which a question fails, that meets a process twice which was not made after its child, or that
+//!   passes [`CLIMB_MOST`] processes says nothing of what stands further up, and nothing in the system makes a
+//!   person's program such a one: the connection is untold ([`Untold::Unanswered`]), so the question is asked
+//!   once more.
 //!
 //! A connection is a session's where the climb from any of its holders meets that session's
 //! harness, or an environment on that climb leads to one (The environment). Otherwise the first
@@ -1061,9 +1064,11 @@ fn climb(
     // What a process that it went past makes of a climb that meets no harness.
     let mut doubt: Option<Whose> = None;
     let end = loop {
-        if met.len() >= CLIMB_MOST || !met.insert(id) {
-            break Whose::Unplaced(Untold::Unanswered, Around::Silent);
+        let nothing_further = Whose::Unplaced(Untold::Unanswered, Around::Silent);
+        if met.len() >= CLIMB_MOST {
+            break nothing_further;
         }
+        let is_new = met.insert(id);
         // The system has to name the holder itself, and may break off further up.
         let breaks_off: fn(Untold) -> Whose = if met.len() == 1 {
             |why| match why {
@@ -1079,8 +1084,13 @@ fn climb(
             Named::Refused => break breaks_off(Untold::Refused),
             Named::Unanswered => break breaks_off(Untold::Unanswered),
         };
+        // Before a second meeting counts for a circle: a process that the climb came by may have the id of a
+        // parent that ended.
         if made.zip(below).is_some_and(|(made, below)| made > below) {
             break breaks_off(Untold::Gone);
+        }
+        if !is_new {
+            break nothing_further;
         }
         for (session, held) in harnesses {
             match (*held, made) {
