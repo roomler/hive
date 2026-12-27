@@ -8,7 +8,9 @@
 //!
 //! So it is with the file `sanitizer.toml` of the home where that does not read: nobody knows what it was meant to
 //! add, so the sanitizer is closed until it does. The check says so with the line, once the vault is found well. Where
-//! entries of the file do not hold, nobody looks for them, which is a `warn` with their lines.
+//! entries of the file do not hold, nobody looks for them, which is a `warn` with their lines. And where the file
+//! allows texts to which the person did not say yes in the inbox, Hive holds these texts all the same, which is a
+//! `warn` with their lines too. The daemon knows each yes, so the check asks it, where the file allows anything.
 //!
 //! A home without a vault has no values to mask, which is a `pass`: the patterns hold there
 //! as well.
@@ -21,6 +23,7 @@ use std::sync::Arc;
 use hive_registry::file::Disk;
 
 use super::{Given, needs};
+use crate::cli::sanitize::yes;
 use crate::daemon::sources::SystemClock;
 use crate::doctor::report::{Check, Id};
 use crate::sanitizer::{Closed, HomeSanitizer, file_of, left_out};
@@ -40,6 +43,13 @@ enum Shut {
     File(Closed),
     /// It is open, and entries of the file do not hold.
     Entries(String),
+    /// It is open, and entries of the file have no yes, or nobody can say whether they have.
+    Yes {
+        /// What is so.
+        why: String,
+        /// Whether the daemon said it.
+        is_known: bool,
+    },
 }
 
 /// Why the sanitizer of the home is closed, where it is.
@@ -51,8 +61,15 @@ fn asked(home: &Path) -> Option<Shut> {
     }
     let file = file_of(home, &Disk);
     let left_out = left_out(&file);
+    let allowed = file.adds.allowed.clone();
     sanitizer.adds(file);
-    (sanitizer.closed().map(Shut::File)).or(left_out.map(Shut::Entries))
+    if let Some(shut) = (sanitizer.closed().map(Shut::File)).or(left_out.map(Shut::Entries)) {
+        return Some(shut);
+    }
+    let yeses = yes::given(home, &allowed);
+    let why = yes::said(&allowed, yeses.as_ref())?;
+    let is_known = yeses.is_some();
+    Some(Shut::Yes { why, is_known })
 }
 
 /// Whether the home has a vault. A folder that lost the file with the id of its vault has none either, and
@@ -77,6 +94,16 @@ fn told(closed: Option<Shut>, stands: bool) -> Check {
             Id::Vault,
             why,
             "mend the entries, or take them out of the file",
+        ),
+        Some(Shut::Yes { why, is_known }) => Check::warn(
+            Id::Vault,
+            why,
+            if is_known {
+                "answer the questions about the entries in the inbox. An entry that you said no to is not asked about again: take \
+                 it out of the file, and allow the text again where you want it"
+            } else {
+                "start the daemon and run hive doctor again"
+            },
         ),
         Some(Shut::Vault(Closed(why))) => Check::warn(
             Id::Vault,
@@ -161,6 +188,20 @@ mod tests {
                 "{file:?}"
             );
         }
+
+        // An allowed text needs a yes, which the daemon alone knows, and none runs here.
+        let allowed = format!(
+            "[[allow]]\npattern = \"github-token\"\nprint = \"{}\"\nat = \"2030-01-01T00:00:00.000Z\"\nnote = \"a\"\n",
+            "0".repeat(64)
+        );
+        fs::write(&adds, allowed).expect("the file of the sanitizer");
+        let nobody = found();
+        assert_eq!(nobody.state, State::Warn, "{nobody:?}");
+        assert!(
+            nobody.says.contains("at line 1") && nobody.says.contains("nobody can say now"),
+            "{nobody:?}"
+        );
+        fs::write(&adds, "[deny]\n\nreads = []\n").expect("the file of the sanitizer");
 
         fs::remove_file(id).expect("the file with the id goes");
         let shut = found();
