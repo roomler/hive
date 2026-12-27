@@ -631,6 +631,8 @@ fn a_command_that_shows_a_denied_file_is_refused_and_one_that_uses_it_passes() {
     ] {
         assert_eq!(command(text), None, "{text}");
     }
+    // A shell writes three names here, and none of them is that of the file.
+    assert_eq!(command("cat notes{1,.env,2}.md"), None);
     let given = denied().command(ran(&["wc", "-l"], &[".env"]));
     assert_eq!(given, None, "a count shows no value");
     let given = denied().command(ran(&["cat"], &[".env"]));
@@ -1380,6 +1382,7 @@ fn a_command_that_prints_the_environment_is_refused() {
         "env -i A=1",
         "env --version",
         "set -euo pipefail",
+        "set -x",
         "export A=1",
         "declare -a list",
         "declare -p PATH",
@@ -1390,14 +1393,24 @@ fn a_command_that_prints_the_environment_is_refused() {
     ] {
         assert_eq!(command(text), None, "{text}");
     }
+    // Behind the `in` stands a command by itself, and the words before it are none of its own.
+    assert_eq!(
+        shell("PowerShell", "foreach ($line in env) { $line }"),
+        Some(Refused::Runs("env".into()))
+    );
 }
 
 #[test]
 fn what_the_person_adds_is_denied_beside_what_ships() {
     let denied = Denied::new(
         ["**/customers.csv".parse().expect("a path")],
-        ["kubectl get  secret", "Vault", "scripts/dump.sh"]
-            .map(|command| command.parse().expect("a command")),
+        [
+            "kubectl get  secret",
+            "gcloud secrets versions access",
+            "Vault",
+            "scripts/dump.sh",
+        ]
+        .map(|command| command.parse().expect("a command")),
     );
     let of = |text: &str| {
         let words: Vec<&str> = text.split(' ').collect();
@@ -1416,6 +1429,10 @@ fn what_the_person_adds_is_denied_beside_what_ships() {
     assert_eq!(of("kubectl get pods secret"), None);
     assert_eq!(of("kubectl get pods"), None);
     assert_eq!(of("kubectl get"), None);
+    // A word that stands twice is one word of the command, and not the next one as well.
+    let exported = Some(Refused::Runs("gcloud secrets versions access".into()));
+    assert_eq!(of("gcloud secrets versions access 1"), exported);
+    assert_eq!(of("gcloud secrets versions versions access"), None);
     assert_eq!(of("vault read x"), Some(Refused::Runs("vault".into())));
     // It is denied wherever its output goes.
     for text in [
@@ -1474,6 +1491,8 @@ fn a_command_is_found_where_a_shell_would_run_it() {
         "X=1 cat .env",
         "ls; /bin/cat .env 2> out.txt",
         "cat <<EOF\n$(cat .env)\nEOF",
+        // The words of a list run nothing, and what stands behind it is read all the same.
+        "files=(a.txt b.txt); cat .env",
     ] {
         assert_eq!(shell("Bash", text), Some(reads("**/.env")), "{text}");
     }

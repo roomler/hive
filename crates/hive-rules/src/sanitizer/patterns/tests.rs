@@ -9,14 +9,17 @@ use hive_core::strategy::config;
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
 
+use super::super::images::data_in;
 use super::super::mask::{Masked, mask};
 use super::super::steps;
+use super::super::strings::by_strings;
 use super::super::tests::{Planted, pattern};
 use super::allowed::NoPrint;
 use super::*;
 
 mod beside;
 mod lists;
+mod reach;
 
 const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const HEX: &[u8] = b"0123456789abcdef";
@@ -996,6 +999,18 @@ fn the_margin_of_a_known_value_is_told_without_the_patterns() {
     let now = steps::within(64 * text.len(), || mask(text.as_bytes(), &both));
     let Masked::Rewritten(now) = now else {
         panic!("each is masked");
+    };
+    assert_eq!(now.places().len(), 1600);
+    // The same in the data of an image, in which what the patterns find is none.
+    let image = format!(
+        "{{\"type\":\"image\",\"data\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6{text}\"}}"
+    );
+    assert_eq!(data_in(image.as_bytes()).len(), 1);
+    let now = steps::within(64 * image.len(), || {
+        by_strings(image.as_bytes(), &both, usize::MAX, usize::MAX)
+    });
+    let Some([(_, Masked::Rewritten(now))]) = now.as_deref() else {
+        panic!("the data gives way");
     };
     assert_eq!(now.places().len(), 1600);
 }

@@ -950,6 +950,10 @@ mod tests {
         }
         assert_eq!(now.withheld().len(), 1);
         assert_eq!(mask(now.text(), &finder), Masked::Clean);
+        assert!(now.names_stand());
+        // A name that gave way is told also where the line is written once more.
+        let came = format!("{{\"a\":[7,8,9,10],{}:1}}", json!(deep()));
+        assert!(!given(&came, &finder).names_stand());
     }
 
     /// What stands right beside a string, as in a line that was written wrongly, is none of it.

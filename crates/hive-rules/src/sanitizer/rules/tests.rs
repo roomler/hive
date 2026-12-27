@@ -15,6 +15,7 @@ use crate::list::asker::{ASK_MOST, Asked, Asker};
 use crate::list::{Ordered, Unreachables};
 use crate::sanitizer::images::data_in;
 use crate::sanitizer::patterns::Added;
+use crate::sanitizer::strings::by_strings;
 use crate::sanitizer::tests::Planted;
 use crate::sanitizer::{Denied, Finder, Hit, Masked, Patterns, Together, mask};
 
@@ -1025,12 +1026,43 @@ fn a_value_of_letters_is_found_in_the_data_of_an_image() {
     }
 }
 
+/// The data of an image is searched for the values of the vault as it is read by itself, and not only where the line is
+/// searched as a whole once more, which a line of too many layers is not.
+#[test]
+fn a_value_gives_way_in_the_data_of_an_image_that_is_read_by_itself() {
+    let known = Planted::new(&[("Planted0f3b/7c61d2Value", "vault:shop/db")]);
+    let both = Together {
+        known: &known,
+        patterns: &Patterns::new([]),
+    };
+    let key = format!("AKIA{}", "A2B3C4D5".repeat(2));
+    // As it is, and with the slash as an escape, as some programs write JSON.
+    for writing in ["Planted0f3b/7c61d2Value", "Planted0f3b\\/7c61d2Value"] {
+        let image = format!(
+            "{{\"type\":\"image\",\"data\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6/{key}/{writing}/AAAA\"}}"
+        );
+        assert_eq!(data_in(image.as_bytes()).len(), 1, "{image}");
+        let found = by_strings(image.as_bytes(), &both, usize::MAX, usize::MAX).expect("JSON");
+        let [(token, Masked::Rewritten(now))] = found.as_slice() else {
+            panic!("one string gives way, of {image}: {}", found.len());
+        };
+        assert!(image[token.at.clone()].contains(writing));
+        let places: Vec<_> = now.places().iter().flat_map(|one| &one.secrets).collect();
+        assert_eq!(places, [&handle("shop/db")], "the key is there by chance");
+    }
+}
+
 /// A pattern of a person can reach out of the data of an image into what stands behind it, and is found then.
 #[test]
 fn what_reaches_out_of_the_data_of_an_image_is_found() {
     let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6QUJD";
     let result = json!([{"type": "image", "data": data, "name": "a-pear-of-the-shop"}]);
-    for (form, is_found) in [("QUJD[\",:a-z]{10}", true), ("BCAA[A-Z0-9]{8}", false)] {
+    for (form, is_found) in [
+        ("QUJD[\",:a-z]{10}", true),
+        ("BCAA[A-Z0-9]{8}", false),
+        // To the last sign of the data, and no further.
+        ("BCAA[A-Z0-9]{9}", false),
+    ] {
         let added = Added {
             name: "of-a-person".parse().expect("a name"),
             project: None,
