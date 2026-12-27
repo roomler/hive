@@ -4237,8 +4237,13 @@ fn kept_with_a_line(folder: &Path, session: SessionId) {
 /// Writes in `folder` the reach of a keeper of the id `keeper` whose port refuses connections, as
 /// a keeper that no longer runs leaves it.
 fn reach_left(folder: &Path, keeper: u32) {
+    reach_left_at(folder, keeper, closed_port());
+}
+
+/// Writes in `folder` the reach of a keeper of the id `keeper` at `port`.
+fn reach_left_at(folder: &Path, keeper: u32, port: u16) {
     let reach = Reach {
-        port: closed_port(),
+        port,
         token: "d4".repeat(32),
         proof: ProofKey::from_bytes([0x3c; 32]),
         keeper,
@@ -11572,6 +11577,146 @@ fn an_answer_to_a_session_that_a_stop_lets_go_is_told_as_gone() {
         "look at answer in crates/hive/src/daemon/launched/part.rs: {}",
         daemon.diagnosed()
     );
+}
+
+/// After a start of the daemon, a keeper that takes a connection and says nothing holds back the take-up of no other
+/// session: the last of three is read from its first line while the two before it still wait for a word of theirs. Each
+/// of them is taken up once its keeper answers.
+#[test]
+fn a_keeper_that_says_nothing_holds_back_no_other_session_after_a_start() {
+    let home = Home::new("launched-part-silent-start").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, _, _) = one_session(&home, &kit, turns(2));
+    for fruit in ["pears", "plums"] {
+        let body = launch_body(&format!("Pick the {fruit}."));
+        let session = daemon
+            .ask(&launched, "sessions.launch", None, &body)
+            .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+            .expect("a launch names its session");
+        daemon.within("the session takes its brief", || {
+            let folder = kept_folders(home.folder()).remove(&session);
+            folder.is_some_and(|folder| stream_lines(&folder).len() >= 2)
+        });
+    }
+    drop(launched);
+    // The part takes them up in the order of their ids.
+    let mut folders: Vec<_> = kept_folders(home.folder()).into_iter().collect();
+    let (last, folder) = folders.pop().expect("a session");
+    assert_eq!(folders.len(), 2);
+    let silent: Vec<_> = (folders.iter())
+        .map(|(_, folder)| {
+            let own = std::fs::read(folder.join(REACH)).expect("the reach");
+            let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+            let mut reach: serde_json::Value =
+                serde_json::from_slice(&own).expect("the reach reads");
+            let port = silent.local_addr().expect("the port's address").port();
+            reach["port"] = serde_json::json!(port);
+            std::fs::write(folder.join(REACH), reach.to_string()).expect("the reach");
+            (silent, own)
+        })
+        .collect();
+    let taken = Arc::new(Taken::default());
+    // A follower whose ask is closed asks again at the port that it knows for this long, and then reads the reach anew.
+    let mut again = part_asking(every_seam(home.folder()), &kit, &taken, 600);
+    daemon.start(&mut again);
+    let asked: Vec<_> = (silent.iter())
+        .map(|(silent, _)| silent.accept().expect("the part asks each silent keeper"))
+        .collect();
+    daemon.within("the last session is read", || {
+        taken.count(last) == stream_lines(&folder).len()
+    });
+    assert!(
+        !daemon.diagnosed().contains("did not answer"),
+        "a silent keeper was waited for first: look at Attacher::run in crates/hive/src/daemon/launched/part.rs"
+    );
+    for ((session, folder), (_, own)) in folders.iter().zip(&silent) {
+        assert_eq!(taken.count(*session), 0, "a silent keeper gives no line");
+        std::fs::write(folder.join(REACH), own).expect("the reach");
+    }
+    // The silent ports close each connection from now on, and stay open to the end of the test: a port that refuses says
+    // that the keeper is gone.
+    drop(asked);
+    let silent = silent.into_iter().map(|(silent, _)| {
+        let (open, over) = mpsc::channel::<()>();
+        silent.set_nonblocking(true).expect("a port that waits not");
+        std::thread::spawn(move || {
+            let pause = Duration::from_millis(10);
+            while over.recv_timeout(pause) == Err(mpsc::RecvTimeoutError::Timeout) {
+                while silent.accept().is_ok() {}
+            }
+        });
+        open
+    });
+    let _open: Vec<_> = silent.collect();
+    for (session, folder) in &folders {
+        daemon.within("each other session is taken up again", || {
+            taken.count(*session) == stream_lines(folder).len()
+        });
+    }
+    daemon.within("each is said to be taken up again", || {
+        let said = daemon.diagnosed();
+        said.matches("is taken up again, after").count() == folders.len()
+    });
+    let said = daemon.diagnosed();
+    assert!(!said.contains("no longer runs"), "{said}");
+}
+
+/// An intake in which a fault ends the thread that gives it the first line.
+struct FallsOnce {
+    fell: AtomicBool,
+    taken: Taken,
+}
+
+impl Intake for FallsOnce {
+    fn take(&self, session: SessionId, observed: Observed) -> io::Result<()> {
+        assert!(
+            self.fell.swap(true, Ordering::SeqCst),
+            "the fault of the test"
+        );
+        self.taken.take(session, observed)
+    }
+}
+
+/// A fault that ends the take-up of a session loses no session: it is taken up again after a pause. That second ask waits
+/// for no other session either: one beside it, whose keeper takes the connection and says nothing, still waits for its first.
+#[test]
+fn a_session_whose_take_up_a_fault_ended_is_taken_up_again() {
+    let home = Home::new("launched-part-fault").expect("a folder");
+    let mut daemon = Daemon::new(home.folder());
+    let clock = Arc::new(SimulatedClock::new(at()));
+    daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+    let folder = home.folder().join(SESSIONS).join("fault");
+    let session = SessionId::new(at(), [17; RANDOM_BYTES]);
+    // Its keeper took its reach away. A port that the test closed could be that of another test by the time of the ask.
+    kept_with_a_line(&folder, session);
+    let beside = home.folder().join(SESSIONS).join("silent");
+    let silent = SessionId::new(at(), [18; RANDOM_BYTES]);
+    kept_with_a_line(&beside, silent);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let port = listener.local_addr().expect("the port's address").port();
+    reach_left_at(&beside, NO_PROCESS, port);
+    let faulty = Arc::new(FallsOnce {
+        fell: AtomicBool::new(false),
+        taken: Taken::default(),
+    });
+    let intake = Arc::clone(&faulty) as Arc<dyn Intake>;
+    let mut launched = part_into(home.folder(), home.folder(), intake, 1);
+    daemon.start(&mut launched);
+    let asked = listener.accept().expect("the part asks the silent keeper");
+    daemon.within("the session is read and let go", || {
+        clock.advance(hive_core::time::Duration::from_millis(1_000).expect("a second"));
+        !launched.held().contains(&session)
+    });
+    assert!(faulty.fell.load(Ordering::SeqCst));
+    assert_eq!(faulty.taken.count(session), 1, "its line is not read");
+    let unanswered = format!("the keeper of the session {silent} did not answer");
+    assert!(
+        !daemon.diagnosed().contains(&unanswered),
+        "the second ask waited for the first of another session: look at Attacher::run in crates/hive/src/daemon/launched/part.rs"
+    );
+    assert_eq!(launched.held(), [silent]);
+    drop((asked, listener));
 }
 
 /// A session whose keeper takes a connection and says nothing holds up no other: while a prompt to
