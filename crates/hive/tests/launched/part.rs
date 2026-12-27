@@ -4360,10 +4360,23 @@ fn a_kept_session_whose_keepers_id_names_a_process_of_the_start_that_the_keeper_
 
 /// A process of the test that waits on its input, killed and reaped as this is dropped, whatever
 /// the test asserts.
-#[cfg(windows)]
 struct Waiting(std::process::Child);
 
-#[cfg(windows)]
+impl Waiting {
+    /// Its record, as the keeper of a harness writes it that has the times of `of`.
+    fn record(&self, of: Record) -> Record {
+        Record {
+            harness: self.0.id(),
+            start: start_of(self.0.id()),
+            ..of
+        }
+    }
+
+    fn runs(&mut self) -> bool {
+        matches!(self.0.try_wait(), Ok(None))
+    }
+}
+
 impl Drop for Waiting {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -4371,20 +4384,21 @@ impl Drop for Waiting {
     }
 }
 
-/// A process of the test that waits on its input, as a harness that waits for its next prompt.
-#[cfg(windows)]
+/// A process of the test that waits on its input, as a harness that waits for its next prompt. On Linux and macOS it leads
+/// a group, as a harness does.
 fn waiting() -> Waiting {
     use std::process::{Command, Stdio};
-    Waiting(
-        Command::new(std::env::current_exe().expect("the path of the test executable"))
-            .args([HELPER, "--exact", "--ignored", ONE_THREAD])
-            .env(ROLE, "keep")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("a process of the test"),
-    )
+    let mut command =
+        Command::new(std::env::current_exe().expect("the path of the test executable"));
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    command
+        .args([HELPER, "--exact", "--ignored", ONE_THREAD])
+        .env(ROLE, "keep")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Waiting(command.spawn().expect("a process of the test"))
 }
 
 /// A keeper gone is no tree ended (#750): on Windows the keeper's job ends the tree as it closes,
@@ -4550,7 +4564,10 @@ fn a_session_kept_for_a_tree_that_may_run_is_given_once_and_said_once_until_what
         folder.join(KEPT).exists() && folder.join(TREE).exists(),
         "a session whose harness may run is not kept with the record of its tree"
     );
-    // What changes is said once: a record of an earlier build while a process holds the id.
+    // What changes is said once: at a later start, a record of an earlier build while a process holds the id.
+    drop(launched);
+    let later = Arc::new(Taken::default());
+    let mut launched = part(LaunchSeams::default(), home.folder(), &later);
     let mut holder = waiting();
     tree_left(
         &folder,
@@ -4559,13 +4576,13 @@ fn a_session_kept_for_a_tree_that_may_run_is_given_once_and_said_once_until_what
             ..untold
         },
     );
+    daemon.start(&mut launched);
     let earlier = "the record of an earlier build names by no start";
     daemon.within("the part says what changed", || {
         daemon.diagnosed().contains(earlier)
     });
-    let runs = |holder: &mut Waiting| matches!(holder.0.try_wait(), Ok(None));
     assert!(
-        runs(&mut holder),
+        holder.runs(),
         "a process was ended by the id of a harness alone: look at end_left_tree in crates/hive/src/daemon/launched/part.rs"
     );
     clock.asked_again(&daemon);
@@ -4575,7 +4592,7 @@ fn a_session_kept_for_a_tree_that_may_run_is_given_once_and_said_once_until_what
         "the part says the same of a session that it keeps at each ask"
     );
     assert!(
-        runs(&mut holder),
+        holder.runs(),
         "a process was ended by the id of a harness alone at a later ask"
     );
     assert_eq!(launched.held(), [session]);
@@ -4586,8 +4603,8 @@ fn a_session_kept_for_a_tree_that_may_run_is_given_once_and_said_once_until_what
         launched.held().is_empty() && !folder.join(KEPT).exists()
     });
     assert_eq!(
-        taken.count(session),
-        1,
+        [taken.count(session), later.count(session)],
+        [1, 1],
         "the lines of a session whose tree is not yet ended are given again: look at Attacher in crates/hive/src/daemon/launched/part.rs"
     );
 }
@@ -5294,6 +5311,16 @@ fn busy_keeper(folder: &Path) -> Vec<u8> {
     own
 }
 
+/// Has the record of the tree in `folder` name another start of the harness, as where the harness ended and the system
+/// gave its id again: a part that starts after it takes the harness for gone, and gives a stop that no keeper takes up at
+/// its bound.
+fn harness_seems_gone(folder: &Path) {
+    let bytes = std::fs::read(folder.join(TREE)).expect("the record of its tree");
+    let record: Record = serde_json::from_slice(&bytes).expect("the record reads");
+    let start = record.start.map(|start| start.wrapping_add(1));
+    tree_left(folder, &Record { start, ..record });
+}
+
 /// The daemon asks the keeper of a session what a command left behind in it, and where the keeper is not there or
 /// does not answer it says why, never that there is nothing.
 #[test]
@@ -5357,7 +5384,7 @@ fn a_command_that_the_keeper_does_not_answer_is_tried_again_until_it_does() {
 }
 
 /// A keeper that never answers is asked up to the bound: the prompt is then given up with words and
-/// kept no more, and the stop is said and left to the next start.
+/// kept no more, and the stop of a session whose harness is gone is said and left to the next start.
 #[test]
 fn a_command_that_no_keeper_answers_within_the_bound_is_given_up_with_words() {
     for (route, words, left) in [
@@ -5375,6 +5402,7 @@ fn a_command_that_no_keeper_answers_within_the_bound_is_given_up_with_words() {
         };
         left_kept(&daemon, launched, &[(route, session, body)]);
         let own = busy_keeper(&folder);
+        harness_seems_gone(&folder);
         let taken = Arc::new(Taken::default());
         let mut again = part_into(home.folder(), &kit, taken, 1_500);
         daemon.start(&mut again);
@@ -6919,6 +6947,7 @@ fn a_prompt_after_a_stop_left_at_its_bound_wins_over_it() {
         &[("sessions.stop", session, serde_json::json!({}))],
     );
     let own = busy_keeper(&folder);
+    harness_seems_gone(&folder);
     let mut again = part_into(home.folder(), &kit, Arc::new(Taken::default()), 1_500);
     daemon.start(&mut again);
     daemon.within("the stop is left", || {
@@ -8585,6 +8614,7 @@ fn a_prompt_of_a_rule_after_a_stop_left_at_its_bound_is_not_sent() {
         &Arc::new(Taken::default()),
         keeper,
     );
+    harness_seems_gone(&folder);
     daemon.start(&mut again);
     let own = busy_keeper(&folder);
     daemon
@@ -11623,3 +11653,5 @@ fn a_session_whose_keeper_says_nothing_holds_up_no_other() {
     drop(held_up);
     drop(silent);
 }
+
+mod unstopped;

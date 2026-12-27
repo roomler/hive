@@ -54,9 +54,8 @@
 //! whose folder is there already is refused, so that an id of the harness drawn again never takes
 //! the folder of another session. A launch that fails removes what it kept, where the folder
 //! holds no reach of a keeper and no record of a tree. Where it holds one, a harness may run, so the part holds
-//! the session on: its hooks stay those of a launched session, and a stop ends it where its keeper runs. Where
-//! that is gone too, the stop is tried in vain, and the next start ends what is left of it. That start
-//! takes the session up, or writes its end.
+//! the session on: its hooks stay those of a launched session, and a stop ends it, also where its keeper is
+//! gone. A start takes the session up, or writes its end.
 //!
 //! A launch is kept in the folder [`LAUNCHING`] of the home from before its record is written until
 //! its session began, so that the record `session.launched` never stands in the log with nothing
@@ -87,7 +86,7 @@
 //! of every prompt that was left, those that were taken twice among them, since nothing more is to begin, and
 //! of the stop that such a prompt took back. They are said as not sent. A keeper that
 //! does not answer is asked for [`ACT_MOST`] at the most: a prompt is then given up, and a stop is
-//! left to the next start of the part. What a running part does not do of a command whose record is
+//! left to the next start of the part, but where the harness may still run (below). What a running part does not do of a command whose record is
 //! kept, it says in the daemon's log, and so does a start of a prompt or a stop that an earlier
 //! daemon kept. Of an interrupt that a kill cut nothing is said, since nothing is kept of it. Two
 //! commands do not wait:
@@ -102,6 +101,30 @@
 //!   while the session is still held for its stream.
 //! - An interrupt is tried once. Where a command before it waits, it goes ahead of it, since a late
 //!   one would cut a later turn.
+//!
+//! A stop is recorded as the end of its session before it is done. So where a try of it fails, the part looks at the
+//! harness itself, by the id, the start and the boot that its keeper recorded (`harness_in`), and never takes another
+//! process that holds the id now for it:
+//!
+//! - It runs: the part says so through [`Write::not_stopped`], by which the end is taken back and the person asked
+//!   (`daemon/inbox/unstopped.rs`). It says it once for each stop and each thing that it found. What it found is asked
+//!   for again in the job of the writer, so that no session is said to run that this part let go of since.
+//! - The record or the system does not say whether it runs: the person is told that, and the end stands.
+//! - It is gone, or was never there: an end of the session is made to stand, by the stop, and what was told goes.
+//!
+//! While the harness may run, the stop is tried for as long as it takes, with no bound. Where the keeper itself is gone
+//! and left the harness, a try of the stop ends what is left by itself, as a start of the part does.
+//!
+//! No session is let go, and with it the rules that close its calls, but where its harness is gone (`harness_of`). The part
+//! holds the record of the harness in memory from the end of the launch, or from its own start on. A record in the folder
+//! that is not that one, that does not read or that went with the whole folder is "does not know": the session stays
+//! held, no process is ended or named by it, and the look at the harness goes by the record in memory. After a start
+//! the file is all there is, and a folder without it and without a reach is that of a session that ended. Nothing but the
+//! rights of the folder guards it, which are the person's: a session runs as that user and could write or remove it, and
+//! no rule of Hive refuses that. A forged one can bring the end of a process of that user, which the session can end by
+//! itself, and one that names no process that runs has the next start of the daemon let the session go with its rules.
+//!
+//! A resume that Hive wrote is no resume by hand: the end after it is written as that of any session that the part holds, at a time after it.
 //!
 //! A session is let go after a stop only once its stream was given to its end: the lines of the turn
 //! that it wrote while no daemon ran, or as it was stopped, reach the intake first, and a daemon
@@ -232,10 +255,13 @@ use hive_store::contract::{Entry, Projection as _, Scope, StoreError, Stored};
 use super::commands::{Commands, LaunchSeams, Recorded, text_of};
 #[cfg(target_os = "linux")]
 use super::keeper::boot;
+#[cfg(unix)]
+use super::keeper::start_of;
 use super::keeper::{REACH, Record, STREAM, TREE, arrived, once, the_prompt};
 use super::seeking::{HandedOver, Seeker};
 use super::spawn::{AGAIN_MOST, AGAIN_PACE, Ends, Given as Gave, KeeperSpawn};
 use crate::daemon::diagnostics::Diagnostics;
+use crate::daemon::inbox::unstopped::{Harness, NotStopped};
 use crate::daemon::parts::{Part, With};
 use crate::daemon::served::Write;
 use crate::sanitizer::HomeSanitizer;
@@ -335,7 +361,7 @@ pub const AGAIN_FIRST: u64 = 1_000;
 pub const AGAIN_LONGEST: u64 = 60_000;
 
 /// How long, in milliseconds by the daemon's clock, the part tries a command of a session whose
-/// keeper does not answer: ten minutes.
+/// keeper does not answer: ten minutes. A stop is tried on for as long as the harness may run.
 pub const ACT_MOST: u64 = 600_000;
 
 /// The first pause, in milliseconds by the daemon's clock, before the part looks again whether the
@@ -660,6 +686,9 @@ pub(super) struct Holding {
     tested: Option<Tested>,
     /// Whether a stop ended it, and it is held only until its stream was taken to its end.
     pub(super) stopped: bool,
+    /// The record of its tree ([`TREE`]) as the part read it once the launch was done, or as it started over the
+    /// session, by which it knows the harness from then on ([`harness_of`]). `None` where there was none that reads.
+    harness: Option<Record>,
 }
 
 impl Holding {
@@ -1683,6 +1712,7 @@ impl Part for Launched {
             }
             let tested = tested_of(&given.declaration, &kept.reach);
             let stopped = ended_by_a_stop(&folder);
+            let harness = recorded(&folder);
             let account = Limits::of(&folder).ok().and_then(|limits| limits.account);
             held.insert(
                 kept.session,
@@ -1692,6 +1722,7 @@ impl Part for Launched {
                     account,
                     tested,
                     stopped,
+                    harness,
                 },
             );
         }
@@ -1931,10 +1962,11 @@ fn stop_meant(folder: &Path) -> Option<EventId> {
 }
 
 /// Whether a stop ended the session in `folder` before the part started: a stop of it is kept, and
-/// its keeper, which wrote the stream, is gone.
+/// its keeper, which wrote the stream, is gone with its harness.
 fn ended_by_a_stop(folder: &Path) -> bool {
     absent(&folder.join(REACH))
         && !absent(&folder.join(STREAM))
+        && harness_in(folder) == Found::Gone
         && places_in(&folder.join(PENDING))
             .iter()
             .any(|(_, path)| matches!(pending_at(path), Ok(Pending::Stop { .. })))
@@ -2137,79 +2169,237 @@ fn does_not_list(why: io::Error) -> io::Error {
     io::Error::new(why.kind(), Unlisted(why))
 }
 
+/// The record of the tree that the keeper of the session in `folder` wrote, where it reads.
+fn recorded(folder: &Path) -> Option<Record> {
+    serde_json::from_slice(&fs::read(folder.join(TREE)).ok()?).ok()
+}
+
+/// What the system says of the process of a harness.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Found {
+    /// It runs, as the process of this id.
+    Runs(u32),
+    /// Nothing tells whether it runs. It was the process of this id, where the record of its keeper names one.
+    Unknown(Option<u32>),
+    /// It runs no more.
+    Gone,
+}
+
+/// Looks at the harness of the session in `folder`, by what its keeper recorded of it ([`looked_at`]). Where the record
+/// does not read, nobody knows. A folder without the record is that of a session whose harness never ran or
+/// ended with its whole tree, unless its keeper still holds its reach. A folder that is gone as a whole says nothing: no
+/// keeper removes it.
+fn harness_in(folder: &Path) -> Found {
+    if absent(&folder.join(TREE)) {
+        return if !absent(folder) && (absent(&folder.join(REACH)) || keeper_is_gone(folder)) {
+            Found::Gone
+        } else {
+            Found::Unknown(None)
+        };
+    }
+    recorded(folder).map_or(Found::Unknown(None), |record| looked_at(&record))
+}
+
+/// Looks at the harness of the session of `holding`, by the record that the part holds of it, and as [`harness_in`]
+/// where it holds none. A record in the folder that is not that one, or is gone while the harness that the part holds may
+/// run, was written by another hand. Nobody knows of that harness then, so that no process that another hand names
+/// is ended, or named to the person.
+fn harness_of(holding: &Holding) -> Found {
+    let Some(held) = &holding.harness else {
+        return harness_in(&holding.folder);
+    };
+    match looked_at(held) {
+        Found::Gone => Found::Gone,
+        found if recorded(&holding.folder).as_ref() == Some(held) => found,
+        _ => Found::Unknown(None),
+    }
+}
+
+/// Has the part hold the record of the tree of the session `session` from now on, where it holds none yet.
+fn knows_harness(shared: &Shared, session: SessionId) {
+    let running = shared.running.lock();
+    let mut running = running.unwrap_or_else(PoisonError::into_inner);
+    let held = running
+        .as_mut()
+        .and_then(|running| running.held.get_mut(session));
+    if let Some(holding) = held.filter(|holding| holding.harness.is_none()) {
+        holding.harness = recorded(&holding.folder);
+    }
+}
+
+/// Looks at the harness that `record` names: the process that holds its id now is the harness where it started at the
+/// recorded time, and on Linux in the recorded boot, and is another one where it did not. A zombie runs no more, and no
+/// process holds an id beyond those that the system gives. Where the record names no start or no boot while a process
+/// holds the id, and where the system does not tell, nobody knows.
+fn looked_at(record: &Record) -> Found {
+    let id = record.harness;
+    #[cfg(unix)]
+    {
+        let Some(process) = left::id_of(id) else {
+            return if id > 1 {
+                Found::Gone
+            } else {
+                Found::Unknown(None)
+            };
+        };
+        #[cfg(target_os = "linux")]
+        let boots = match (record.boot, boot()) {
+            (Some(then), Some(now)) if then != now => return Found::Gone,
+            (then, now) => then.is_some() && now.is_some(),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let boots = true;
+        // The start first: a process that ends between the two is gone, and not unknown.
+        let start = start_of(id);
+        let runs = left::lives(process);
+        match (start, record.start) {
+            (Some(now), Some(then)) if now != then => Found::Gone,
+            _ if !runs => Found::Gone,
+            (Some(_), Some(_)) if boots => Found::Runs(id),
+            _ => Found::Unknown(Some(id)),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use processes::Created;
+        match (processes::created(id), record.start) {
+            (Created::None, _) => Found::Gone,
+            (Created::At(at), Some(start)) if at == start => Found::Runs(id),
+            (Created::At(_), Some(_)) => Found::Gone,
+            // The id 0 is that of no process of a launch.
+            _ => Found::Unknown((id > 0).then_some(id)),
+        }
+    }
+}
+
+/// Whether the keeper of the session in `folder` surely runs no more: it removed its reach, as it does as it ends, no
+/// process holds its id, or the one that holds it started at another time than the keeper recorded of itself.
+fn keeper_is_gone(folder: &Path) -> bool {
+    if absent(&folder.join(REACH)) {
+        return true;
+    }
+    let Some(keeper) = keeper_in(folder) else {
+        return false;
+    };
+    let recorded = recorded(folder).and_then(|record| record.keeper_start);
+    #[cfg(unix)]
+    {
+        let start = start_of(keeper);
+        let another = matches!((start, recorded), (Some(now), Some(then)) if now != then);
+        another || left::id_of(keeper).is_some_and(|keeper| !left::lives(keeper))
+    }
+    #[cfg(windows)]
+    {
+        use processes::Created;
+        match (processes::created(keeper), recorded) {
+            (Created::None, _) => true,
+            (Created::At(at), Some(start)) => at != start,
+            _ => false,
+        }
+    }
+}
+
 /// What [`end_left_tree`] did of the tree of a session whose keeper no longer runs.
 struct Left {
-    /// Whether the session may be forgotten: nothing of its tree runs that the part could end.
+    /// Whether the session may be forgotten: its harness is gone, and nothing of its tree runs that the part could end.
     forget: bool,
-    /// What the part says of it in the daemon's log, where it says anything.
+    /// Whether something was ended.
+    ended: bool,
+    /// What the part says of it.
     words: Option<String>,
 }
 
-/// Ends what a keeper that no longer runs left of its tree in `folder`, where it is surely of the
+/// Ends what a keeper that no longer runs left of its tree in the folder of `holding`, where it is surely of the
 /// session's tree, and says whether the session may be forgotten, with what to say of it: a keeper
 /// gone is no tree ended (#750). On Linux and macOS the harness's group is ended (`left::end`).
 /// On Windows the keeper's job ends the tree as the job closes, which the end of the keeper's
 /// process does not prove: the harness is ended where the process of its id was created at the
 /// start that the keeper recorded, which no change of the clock moves, and a process of its id
-/// created at another time is another one, under which nothing of the tree runs. Where the harness
-/// runs and cannot be ended, where Windows does not tell, and where the record holds no start of
-/// the harness, as one of an earlier build, while a process holds its id, the session is kept,
-/// with the record of its tree, and asked again: an id alone ends nothing.
-fn end_left_tree(folder: &Path) -> Left {
-    let Ok(bytes) = fs::read(folder.join(TREE)) else {
-        return Left {
-            forget: true,
-            words: None,
+/// created at another time is another one, under which nothing of the tree runs. **The session is forgotten only
+/// where its harness is gone** ([`harness_of`]): the rules hold the calls of a session for as long as the part holds
+/// it. Where the harness runs and cannot be ended, or was sent its end a moment ago, where the system does not tell, and
+/// where the record does not read, holds no start of the harness, as one of an earlier build, while a process holds its
+/// id, or is not the one that the part holds, the session is kept, with the record of its tree, and asked again: an id
+/// alone ends nothing.
+fn end_left_tree(holding: &Holding) -> Left {
+    let folder = &holding.folder;
+    let record = recorded(folder);
+    let record = record.filter(|record| holding.harness.is_none_or(|held| held == *record));
+    let Some(record) = record else {
+        let was_there = !absent(&folder.join(TREE));
+        // The keeper removes the record once the whole tree ended.
+        let forget = if was_there || holding.harness.is_some() || absent(folder) {
+            harness_of(holding) == Found::Gone
+        } else {
+            true
         };
-    };
-    let Ok(record) = serde_json::from_slice::<Record>(&bytes) else {
+        if forget {
+            let _ = fs::remove_file(folder.join(TREE));
+            let _ = fs::remove_file(folder.join(REACH));
+        }
         return Left {
-            forget: true,
-            words: Some(format!(
-                "launched: the record of the tree in {} does not read; nothing of the tree is ended",
-                folder.display()
-            )),
+            forget,
+            ended: false,
+            words: (!forget || was_there).then(|| {
+                let then = if forget {
+                    "its harness no longer runs"
+                } else if was_there && holding.harness.is_none() {
+                    "the session is kept and asked again until that file is removed, which only a person can do who sees that no harness of it runs"
+                } else {
+                    "the session is kept and asked again until its harness is gone"
+                };
+                format!(
+                    "launched: the record of the tree in {} is gone, does not read or is not the one that its keeper wrote; nothing of the tree is ended, and {then}",
+                    folder.display()
+                )
+            }),
         };
     };
     #[cfg(unix)]
-    let (said, forget) = if left::end(&record, keeper_in(folder)) {
+    let (said, ended) = if left::end(&record, keeper_in(folder)) {
         ("the group of its harness that it left is ended", true)
     } else {
         (
             "no group of its harness runs that is surely of its tree, and nothing is ended",
-            true,
+            false,
         )
     };
     #[cfg(windows)]
-    let (said, forget) = {
+    let (said, ended) = {
         use processes::Created;
         match (processes::created(record.harness), record.start) {
-            (Created::None, _) => ("no harness of its tree runs", true),
+            (Created::None, _) => ("no harness of its tree runs", false),
             (Created::At(at), Some(start)) if at != start => (
                 "the process that holds the id of its harness was created at another time than the harness, so no harness of its tree runs, and nothing is ended",
-                true,
+                false,
             ),
             (Created::At(at), Some(_)) if processes::end(record.harness, at) => {
                 ("the harness that it left ran, and is ended", true)
             }
-            (Created::At(_), None) => (
-                "a process holds the id of its harness, which the record of an earlier build names by no start, so it is not ended; the session is kept and asked again",
-                false,
-            ),
-            _ => (
-                "a harness of its tree may run and is not ended; the session is kept and asked again",
-                false,
-            ),
+            _ => ("nothing is ended", false),
         }
     };
+    let found = harness_of(holding);
+    let forget = found == Found::Gone;
     if forget {
         let _ = fs::remove_file(folder.join(TREE));
         let _ = fs::remove_file(folder.join(REACH));
     }
+    let then = match found {
+        Found::Gone => "",
+        _ if ended => "; the session is kept until its harness is gone",
+        Found::Unknown(Some(_)) if record.start.is_none() => {
+            "; a process holds the id of its harness, which the record of an earlier build names by no start, so the session is kept and asked again"
+        }
+        _ => {
+            "; a harness of its tree may run and is not ended, so the session is kept and asked again"
+        }
+    };
     Left {
         forget,
+        ended,
         words: Some(format!(
-            "launched: the keeper of the session in {} no longer runs; {said}",
+            "launched: the keeper of the session in {} no longer runs; {said}{then}",
             folder.display()
         )),
     }
@@ -2806,6 +2996,14 @@ struct Queue {
     said: Option<String>,
     /// Whether the session was stopped, and only its stream is still taken.
     ended: bool,
+    /// Whether the harness that a gone keeper left was ended, and only the next look tells whether it is gone.
+    killed: bool,
+    /// What was last said of what a gone keeper left, and why the hub was not told of a stop that failed: each beside
+    /// what is said of the first command (`said`), so that none has another one said again at each try.
+    said_of_left: Option<String>,
+    untold: Option<String>,
+    /// The stop that stands as the end of the session, whose harness was found gone ([`Worker::not_stopped`]).
+    settled: Option<EventId>,
     /// The commands that earlier threads of the session left as a fault ended them.
     left: LeftByFaults,
 }
@@ -3086,7 +3284,7 @@ impl Worker {
             What::Answer(_, answer) => self.answer(session, answer, act.record.event, queue),
             What::Stop(_) => {
                 let before = queue.ended;
-                let tried = self.stop(session, act.record.event, &mut queue.ended);
+                let tried = self.stop(session, act.record.event, queue);
                 if queue.ended && !before {
                     // Only the stream is waited for from now on.
                     queue.again.pause = LOOK_FIRST;
@@ -3129,9 +3327,14 @@ impl Worker {
                 queue.again.after(now, longest);
             }
             Tried::Unanswered(words) => {
+                let runs_on = stop.is_some() && self.not_stopped(session, act.record.event, queue);
+                // The bound counts from when the harness of a stopped session was last not known to be gone.
                 let since = *queue.since.get_or_insert(began);
+                if runs_on {
+                    queue.since = None;
+                }
                 let tried = now.saturating_sub(since);
-                if tried < self.shared.given.keeper.act_most {
+                if runs_on || tried < self.shared.given.keeper.act_most {
                     let words = format!("{words}; it is tried again");
                     let is_new = self.is_new(session, &act, &words);
                     queue.acts.push_front(act);
@@ -3310,6 +3513,11 @@ impl Worker {
             if !person {
                 return Ok(false);
             }
+            // What the person was told of that stop goes with it, and first, so that no try leaves it behind.
+            if let Some(holding) = holding(&self.shared, session) {
+                let over = (self.writer).stop_over(session, holding.kept.agent, act.record.event);
+                over.map_err(|error| io::Error::other(error.to_string()))?;
+            }
             match fs::remove_file(&path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                 _ => self.diagnostics.say(format!(
@@ -3411,9 +3619,14 @@ impl Worker {
 
     /// Says `words` of the first command of `queue`, where they are not what was last said of it.
     fn say_once(&self, queue: &mut Queue, words: String) {
-        if queue.said.as_ref() != Some(&words) {
+        self.say_new(&mut queue.said, words);
+    }
+
+    /// Says `words` where they are not what `said` holds, which holds them then.
+    fn say_new(&self, said: &mut Option<String>, words: String) {
+        if said.as_ref() != Some(&words) {
             self.diagnostics.say(words.clone());
-            queue.said = Some(words);
+            *said = Some(words);
         }
     }
 
@@ -3523,6 +3736,7 @@ impl Worker {
             account,
             tested: Some(tested.clone()),
             stopped: false,
+            harness: None,
         };
         self.hold(session, Some(holding.clone()));
         let sink = SessionSink::new(
@@ -3541,9 +3755,13 @@ impl Worker {
                     ));
                 }
                 self.hold(session, Some(holding));
+                knows_harness(&self.shared, session);
                 true
             }
-            Ok(_) => true,
+            Ok(_) => {
+                knows_harness(&self.shared, session);
+                true
+            }
             Err(error) => {
                 failed(error.to_string());
                 // Held on where a keeper or a tree of it may be left: its hooks are still those of a session
@@ -3551,6 +3769,8 @@ impl Worker {
                 let let_go = self.unkeep(session, &holding.folder);
                 if let_go {
                     self.hold(session, None);
+                } else {
+                    knows_harness(&self.shared, session);
                 }
                 !let_go
             }
@@ -3583,7 +3803,7 @@ impl Worker {
             true
         } else {
             self.diagnostics.say(format!(
-                "launched: the session {session} whose launch failed is kept, since a keeper or a tree of it may be left in {}; a stop ends it where its keeper runs, and the next start of the daemon takes it up or ends what is left",
+                "launched: the session {session} whose launch failed is kept, since a keeper or a tree of it may be left in {}; a stop ends it, and the next start of the daemon takes it up or ends what is left",
                 folder.display()
             ));
             false
@@ -3852,12 +4072,99 @@ impl Worker {
         }
     }
 
+    /// Looks at the harness of the session `session`, whose stop was not carried out, and says whether it may run. The hub
+    /// is told what it finds after each try ([`Write::not_stopped`]), as of the last stop of the queue whose record is
+    /// kept, or of `by` where that holds no other: a session that runs is none that ended. It is told each time, since
+    /// an end may have been written meanwhile, as by the hook of a harness that says that it ends and runs on, and it
+    /// writes nothing twice. Where the harness is gone, the stop stands as the
+    /// end, and what the person was told goes: what is left of the stop is the keeper's, and the daemon's log says it.
+    fn not_stopped(&self, session: SessionId, by: EventId, queue: &mut Queue) -> bool {
+        if queue.ended {
+            return false;
+        }
+        let Ok(Some(held)) = self.held(session) else {
+            return false;
+        };
+        // A later stop counts once its record is kept. That of `by` is, since it was tried.
+        let later = queue.acts.iter().rev();
+        let later = later.filter(|act| matches!(act.what, What::Stop(_)));
+        let mut later = later.map(|act| act.record.event);
+        let stop = later
+            .find(|stop| self.kept(*stop) == Some(true))
+            .unwrap_or(by);
+        let kept = &held.kept;
+        let found = harness_of(&held);
+        let harness = match found {
+            Found::Runs(process) => Harness::Runs(process),
+            Found::Unknown(process) => Harness::Unknown(process),
+            Found::Gone => {
+                if queue.settled != Some(stop) {
+                    match self.ender.settles(kept, stop) {
+                        Ok(()) => queue.settled = Some(stop),
+                        Err(why) => self.untold(session, queue, &why),
+                    }
+                }
+                return false;
+            }
+        };
+        let told = NotStopped {
+            session,
+            run: kept.run,
+            agent: kept.agent,
+            stop,
+            harness,
+        };
+        let (open, shared) = (Arc::clone(&self.open), Arc::clone(&self.shared));
+        // The part may let the session go, or its harness may end, before the writer takes the job.
+        let still = move || {
+            open.load(Ordering::SeqCst)
+                && holding(&shared, session)
+                    .is_some_and(|held| !held.stopped && harness_of(&held) == found)
+        };
+        match self.writer.not_stopped(told, Box::new(still)) {
+            Ok(()) => queue.untold = None,
+            Err(why) => self.untold(session, queue, &why.to_string()),
+        }
+        true
+    }
+
+    /// Says that the hub does not know yet what became of the stop of the session `session`, for this reason.
+    fn untold(&self, session: SessionId, queue: &mut Queue, why: &str) {
+        self.say_new(
+            &mut queue.untold,
+            format!(
+                "launched: what became of the stop of the session {session} is not told to the person yet: {why}"
+            ),
+        );
+    }
+
+    /// Ends what the keeper of the session of `holding` left of its tree, where that keeper surely runs no more, as the
+    /// start of the part does. `None` where the keeper may run, or the harness may still run after an end that an earlier
+    /// try sent, and otherwise whether the harness is gone: on Linux and macOS the end counts after the call returned.
+    fn ends_left(&self, holding: &Holding, queue: &mut Queue) -> Option<bool> {
+        let folder = &holding.folder;
+        if absent(&folder.join(TREE)) || !keeper_is_gone(folder) {
+            return None;
+        }
+        let left = end_left_tree(holding);
+        if let Some(words) = left.words {
+            self.say_new(&mut queue.said_of_left, words);
+        }
+        let is_first = !queue.killed;
+        queue.killed |= left.ended;
+        if left.forget {
+            return Some(true);
+        }
+        (left.ended && is_first).then_some(false)
+    }
+
     /// Stops the session `session`, as the event `by` records it, takes its stream to its end, and holds it no
-    /// more once that stop stands in the log as its end. `ended` says whether an earlier try stopped it. A session whose version the declaration does not test, as
+    /// more once that stop stands in the log as its end. `queue` says whether an earlier try stopped it. A session whose version the declaration does not test, as
     /// after an update of the harness, is ended through the spawn: its keeper ends its tree whatever
-    /// the harness's version. A session that the part no longer holds was given to its end and
+    /// the harness's version. What a keeper that is gone left of the tree is ended here ([`Worker::ends_left`]). A
+    /// session that the part no longer holds was given to its end and
     /// forgotten, and nothing of it is left to stop.
-    fn stop(&self, session: SessionId, by: EventId, ended: &mut bool) -> Tried {
+    fn stop(&self, session: SessionId, by: EventId, queue: &mut Queue) -> Tried {
         let holding = match self.held(session) {
             Ok(Some(holding)) => holding,
             Ok(None) => return Tried::Done,
@@ -3869,7 +4176,7 @@ impl Worker {
             ));
         };
         let reach = Reach::new(holding.kept.reach.clone());
-        if !*ended {
+        if !queue.ended {
             let stopped = match &holding.tested {
                 Some(tested) => self.control.stop(&reach, tested),
                 None => self
@@ -3878,11 +4185,28 @@ impl Worker {
                     .map_err(|error| ControlError::Harness(Box::new(error))),
             };
             if let Err(error) = stopped {
+                match self.ends_left(&holding, queue) {
+                    Some(true) => {}
+                    Some(false) => return Tried::Goes(AGAIN_FIRST),
+                    None => {
+                        return Tried::Unanswered(format!(
+                            "launched: the stop of the session {session} is not done yet: {error}"
+                        ));
+                    }
+                }
+            }
+            // The keeper removes its record once it ended the whole tree. A harness that the part knows and that runs on
+            // all the same is no ended one, and a folder that is gone as a whole tells of no end.
+            let ended = match &holding.harness {
+                Some(held) => looked_at(held) == Found::Gone,
+                None => !absent(&holding.folder),
+            };
+            if !ended {
                 return Tried::Unanswered(format!(
-                    "launched: the stop of the session {session} is not done yet: {error}"
+                    "launched: the stop of the session {session} is not done yet: its harness may still run"
                 ));
             }
-            *ended = true;
+            queue.ended = true;
             if let Some(running) = self
                 .shared
                 .running
@@ -3936,9 +4260,8 @@ impl Worker {
             }
         }
         // What the session did after the record of the stop took the end of that record back, or a hook of its
-        // harness told another.
-        let now = self.clock.now();
-        if let Err(why) = self.ender.end_of(&holding.kept, None, now, Some(by)) {
+        // harness told another, or Hive took it back since the harness ran on.
+        if let Err(why) = self.ender.settles(&holding.kept, by) {
             return Tried::Unanswered(format!(
                 "launched: the session {session} is stopped, and its end is not recorded yet: {why}"
             ));
@@ -4309,11 +4632,37 @@ impl Ender {
     /// part saw it, and a loss at the last time that the session showed life: that of its launch, where the log
     /// holds no start of it.
     ///
+    /// Where a stop is meant and the keeper went without a word on its harness (`code` is `None`), it writes nothing
+    /// unless that harness is gone: the thread that carries the stop out and the one that takes the session up have the
+    /// stop stand as the end once it is ([`Ender::settles`]).
+    ///
     /// The job reads the whole session while it holds the writer, once for each end and once more at each start
     /// of the part that still holds the session: 35 ms with 5,000 events, on the store in memory.
     fn end(&self, kept: &Kept, code: Option<i32>, seen: Timestamp) -> Result<(), String> {
-        let meant = holding(&self.shared, kept.session).and_then(|held| stop_meant(&held.folder));
-        self.end_of(kept, code, seen, meant)
+        let held = holding(&self.shared, kept.session);
+        let meant = held.as_ref().and_then(|held| stop_meant(&held.folder));
+        if code.is_none()
+            && meant.is_some()
+            && held.is_some_and(|held| harness_of(&held) != Found::Gone)
+        {
+            return Ok(());
+        }
+        self.end_of(kept, code, seen, meant)?;
+        meant.map_or(Ok(()), |stop| self.is_over(kept, stop))
+    }
+
+    /// Has the stop that `by` records stand as the end of the session of `kept`, whose harness is gone, and takes away
+    /// what the person was told of a stop that was not carried out.
+    fn settles(&self, kept: &Kept, by: EventId) -> Result<(), String> {
+        self.end_of(kept, None, self.clock.now(), Some(by))?;
+        self.is_over(kept, by)
+    }
+
+    /// Takes away what the person was told of a stop of the session of `kept` that was not carried out, once the end that
+    /// `by` records stands. Nothing else in the daemon does, so an end that the part writes comes here each time.
+    fn is_over(&self, kept: &Kept, by: EventId) -> Result<(), String> {
+        let over = self.writer.stop_over(kept.session, kept.agent, by);
+        over.map_err(|error| error.to_string())
     }
 
     /// Writes the end of a session as [`Ender::end`] does, where `meant` is the event of the stop that its end
@@ -4342,6 +4691,8 @@ impl Ender {
         let written = self.writer.write(Box::new(move |writing| {
             let (mut launch, mut ended, mut read) = (None, false, Ok(()));
             let (mut stopped, mut resumed) = (None, false);
+            // When Hive last took an end back since the harness ran on (`inbox/unstopped.rs`).
+            let mut taken_back = None;
             let mut meant_by = None;
             let mut tree = hive_store::projections::tree::Tree::default();
             writing.view(&mut |reader| {
@@ -4357,6 +4708,10 @@ impl Ender {
                                 stopped = (end.cause == EndCause::Stopped {})
                                     .then(|| event.actor.clone())
                                     .flatten();
+                            }
+                            // Not by hand: the harness runs under its keeper, and the stop is still meant.
+                            Data::SessionResumed(_) if event.source == Source::Hive => {
+                                (ended, taken_back) = (false, taken_back.max(Some(event.at)));
                             }
                             Data::SessionResumed(_) => (stopped, resumed) = (None, true),
                             Data::SessionPrompted(_)
@@ -4397,7 +4752,10 @@ impl Ender {
                 let least = hive_core::time::Duration::from_millis(1).ok()?;
                 told.checked_add(least)
             };
-            let at = told.and_then(after).map_or(at, |after| at.max(after));
+            let at = told
+                .max(taken_back)
+                .and_then(after)
+                .map_or(at, |after| at.max(after));
             let cause = match &stopped {
                 Some(_) => EndCause::Stopped {},
                 None => cause,
@@ -4519,7 +4877,7 @@ impl Attacher {
         // A session no longer held was stopped first.
         let holding = holding(&self.shared, session)?;
         let kept_for_its_tree = |given: &mut BTreeMap<SessionId, Option<String>>| {
-            (!self.forget(session, &holding.folder, given)).then_some(AGAIN_TREE_LONGEST)
+            (!self.forget(session, &holding, given)).then_some(AGAIN_TREE_LONGEST)
         };
         if given.contains_key(&session) {
             return kept_for_its_tree(given);
@@ -4570,6 +4928,7 @@ impl Attacher {
                         "launched: the session {session} is taken up again, after {times} asks that its keeper did not answer"
                     ));
                 }
+                knows_harness(&self.shared, session);
                 None
             }
             Err(ControlError::Gone) => {
@@ -4604,7 +4963,7 @@ impl Attacher {
 
     /// Forgets the session `session`, whose keeper no longer runs: ends the tree that its keeper
     /// left, removes what the part kept of it, and holds it no more. False, and the session kept,
-    /// where a process of its tree may run that the part could not end (`end_left_tree`). What the
+    /// where its harness may run (`end_left_tree`). What the
     /// part says of a session that it keeps is said once, and again only where it changes, as
     /// `said` holds what was said last. The end is done outside the lock of the part, since on
     /// Windows it may wait for the end of a harness and on Linux it reads every process, while each
@@ -4613,13 +4972,14 @@ impl Attacher {
     fn forget(
         &self,
         session: SessionId,
-        folder: &Path,
+        holding: &Holding,
         said: &mut BTreeMap<SessionId, Option<String>>,
     ) -> bool {
         if !self.open.load(Ordering::SeqCst) {
             return true;
         }
-        let left = end_left_tree(folder);
+        let folder = &holding.folder;
+        let left = end_left_tree(holding);
         if let Some(words) = left.words {
             let again = said.get(&session).and_then(Option::as_ref) == Some(&words);
             if left.forget || !again {
@@ -4628,6 +4988,21 @@ impl Attacher {
             said.insert(session, Some(words));
         }
         if !left.forget {
+            return false;
+        }
+        // The thread of the session may have found the harness alive just before, and have taken the end back. Once
+        // the session is marked it does that no more, and the end stands before the session is let go.
+        if let Some(by) = stop_meant(folder)
+            && let Some(kept) = self.marks_stopped(session)
+            && let Err(why) = self.ender.settles(&kept, by)
+        {
+            let words = format!(
+                "launched: the session {session} is stopped, and its end is not recorded yet: {why}; the session is kept and asked again"
+            );
+            if said.get(&session).and_then(Option::as_ref) != Some(&words) {
+                self.diagnostics.say(words.clone());
+            }
+            said.insert(session, Some(words));
             return false;
         }
         said.remove(&session);
@@ -4644,6 +5019,15 @@ impl Attacher {
             running.held.remove(session);
         }
         true
+    }
+
+    /// Marks the session `session` as one that a stop ended, where the part holds it, and gives what it keeps of it.
+    fn marks_stopped(&self, session: SessionId) -> Option<Kept> {
+        let running = self.shared.running.lock();
+        let mut running = running.unwrap_or_else(PoisonError::into_inner);
+        let holding = running.as_mut()?.held.get_mut(session)?;
+        holding.stopped = true;
+        Some(holding.kept.clone())
     }
 }
 
@@ -4694,8 +5078,6 @@ fn forget(folder: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use crate::daemon::launched::keeper::start_of;
 
     #[test]
     fn a_record_reads_back_and_takes_no_field_it_does_not_name() {
@@ -4711,6 +5093,124 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(&text).expect("JSON");
         value["more"] = serde_json::json!(1);
         assert!(serde_json::from_value::<Kept>(value).is_err());
+    }
+
+    /// Only the process of the recorded id, start and boot is the harness. Another one that holds the id now is not it,
+    /// and where the record or the system leaves a part of that open nobody says that the harness runs, or that it is
+    /// gone.
+    #[test]
+    fn a_harness_runs_only_where_its_id_its_start_and_its_boot_say_so() {
+        use super::super::keeper::{boot, start_of};
+
+        let own = std::process::id();
+        let start = start_of(own);
+        assert!(
+            start.is_some(),
+            "the start of the test's process is not read"
+        );
+        // A process that ended and that its parent waited for: the system may give its id again, and to a process of
+        // another start.
+        let ended = {
+            let program = std::env::current_exe().expect("the program of the tests");
+            let mut child = std::process::Command::new(program)
+                .arg("--list")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("a process");
+            let of = (child.id(), start_of(child.id()));
+            child.wait().expect("it ends");
+            of
+        };
+        let record = |harness, start, boot| Record {
+            harness,
+            start,
+            keeper_start: None,
+            boot,
+        };
+        let another = Some(uuid::Uuid::from_bytes([7; 16]));
+        let other = start.map(|start| start.wrapping_add(1));
+        let on_linux = |then, otherwise| {
+            if cfg!(target_os = "linux") {
+                then
+            } else {
+                otherwise
+            }
+        };
+        for (case, record, found) in [
+            ("itself", record(own, start, boot()), Found::Runs(own)),
+            ("no such id", record(u32::MAX - 2, None, None), Found::Gone),
+            ("the id 0", record(0, start, boot()), Found::Unknown(None)),
+            ("another start", record(own, other, boot()), Found::Gone),
+            (
+                "no start",
+                record(own, None, boot()),
+                Found::Unknown(Some(own)),
+            ),
+            (
+                "another boot",
+                record(own, start, another),
+                on_linux(Found::Gone, Found::Runs(own)),
+            ),
+            (
+                "no boot",
+                record(own, start, None),
+                on_linux(Found::Unknown(Some(own)), Found::Runs(own)),
+            ),
+            ("ended", record(ended.0, ended.1, boot()), Found::Gone),
+        ] {
+            let home = hive_testkit::runner::home::Home::new("launched-found").expect("a folder");
+            let bytes = serde_json::to_vec(&record).expect("JSON");
+            fs::write(home.folder().join(TREE), bytes).expect("the record");
+            assert_eq!(
+                harness_in(home.folder()),
+                found,
+                "{case}: look at harness_in"
+            );
+        }
+        let home = hive_testkit::runner::home::Home::new("launched-found").expect("a folder");
+        assert_eq!(
+            harness_in(&home.folder().join("removed")),
+            Found::Unknown(None),
+            "a folder that is gone tells of no end"
+        );
+        assert_eq!(
+            harness_in(home.folder()),
+            Found::Gone,
+            "nothing was ever there"
+        );
+        assert!(keeper_is_gone(home.folder()));
+        fs::write(home.folder().join(REACH), format!(r#"{{"keeper":{own}}}"#)).expect("a reach");
+        assert_eq!(
+            harness_in(home.folder()),
+            Found::Unknown(None),
+            "a keeper with no record"
+        );
+        fs::write(home.folder().join(TREE), "no record").expect("the record");
+        assert_eq!(
+            harness_in(home.folder()),
+            Found::Unknown(None),
+            "a record that does not read"
+        );
+        for (case, keeper_start, gone) in [("itself", start, false), ("another start", other, true)]
+        {
+            let record = Record {
+                keeper_start,
+                ..record(own, start, boot())
+            };
+            let bytes = serde_json::to_vec(&record).expect("JSON");
+            fs::write(home.folder().join(TREE), bytes).expect("the record");
+            assert_eq!(
+                keeper_is_gone(home.folder()),
+                gone,
+                "{case}: look at keeper_is_gone"
+            );
+        }
+        let reach = format!(r#"{{"keeper":{}}}"#, ended.0);
+        fs::write(home.folder().join(REACH), reach).expect("a reach");
+        assert!(
+            keeper_is_gone(home.folder()),
+            "an ended keeper: look at keeper_is_gone"
+        );
     }
 
     /// The end of a session is the last stop that is kept, but where a person prompted it after that stop. The
@@ -4967,6 +5467,7 @@ mod tests {
             account: None,
             tested: None,
             stopped: false,
+            harness: None,
         };
         let any = Arc::new(AtomicBool::new(true));
         let stands = || any.load(Ordering::SeqCst);

@@ -103,7 +103,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, PipeWriter, Read, Seek as _, SeekFrom, Write};
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -801,7 +801,9 @@ pub fn read_tell(from: &mut impl BufRead) -> io::Result<Option<(Tell, Vec<u8>)>>
 /// without the key. Nothing of the ask went out where any of these is given. Where the write of the
 /// ask fails, the keeper may have it whole, which the error says ([`Untold`]).
 pub fn ask(reach: &Reach, ask: &Ask) -> io::Result<BufReader<TcpStream>> {
-    let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, reach.port))?;
+    // A keeper that takes no connection may leave the connect without an answer for minutes.
+    let port = SocketAddr::from((Ipv4Addr::LOCALHOST, reach.port));
+    let stream = TcpStream::connect_timeout(&port, HELLO_WAIT)?;
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
     let nonce = Nonce::from_bytes(bytes);
