@@ -3,7 +3,7 @@
 //! after a scan that finds them changed, and after a restart, by the registry that the daemon keeps
 //! (`hive::daemon::defined`) and the policies by which its writer of shadow mode decides a session.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hive::daemon::defined::Watching;
@@ -112,11 +112,11 @@ fn routes(checkouts: &dyn Checkouts) -> Option<(Vec<String>, Tier)> {
     Some((names.collect(), policy.default))
 }
 
-#[test]
-fn the_daemon_decides_no_session_while_the_files_of_its_project_disagree() {
-    let home = TestHome::new("routes-disagree").expect("a home of the test");
-    let work = home.folder().join("work");
-    let (shop, tree) = (work.join("shop"), work.join("shop-tree"));
+/// A home with the two projects that may stand above the shop, and two clones of the repository of the shop, the
+/// first with its files.
+fn two_clones(name: &str) -> (TestHome, [PathBuf; 2]) {
+    let home = TestHome::new(name).expect("a home of the test");
+    let clones = ["shop", "shop-clone"].map(|name| home.folder().join("work").join(name));
     for (name, id) in [("clients", CLIENTS), ("play", PLAY)] {
         let folder = home.folder().join("projects").join(name);
         write(&folder.join("project.toml"), &format!("id = \"{id}\"\n"));
@@ -126,44 +126,51 @@ fn the_daemon_decides_no_session_while_the_files_of_its_project_disagree() {
     let dial = "\n[tiers.claude-code]\nfast = { model = \"m-play\" }\n";
     let play = home.folder().join("projects").join("play");
     write(&play.join("router.toml"), &(router("play", "bulk") + dial));
-    declare(&shop, "clients");
+    for clone in &clones {
+        write(&clone.join(".git").join("HEAD"), "ref: refs/heads/main\n");
+    }
+    let [shop, _] = &clones;
+    declare(shop, "clients");
     write(
         &shop.join(".hive").join("router.toml"),
         &router("shop", "max"),
     );
-    write(&shop.join(".git").join("HEAD"), "ref: refs/heads/main\n");
-    let main = shop.display().to_string().replace('\\', "/");
-    write(
-        &tree.join(".git"),
-        &format!("gitdir: {main}/.git/worktrees/shop-tree\n"),
-    );
+    (home, clones)
+}
 
+/// The files that disagree are those of two clones, of which none goes before the other. The file of a worktree gives
+/// way to the one of its main checkout (docs/concepts/project.md).
+#[test]
+fn the_daemon_decides_no_session_while_the_files_of_its_project_disagree() {
     let names = ["clients-pin", "shop-pin", "shop-rule", "clients-rule"];
     let names = names.iter().map(|one| (*one).to_owned()).collect();
     let agreed = Some((names, Tier::Max));
 
     let clock = Arc::new(SimulatedClock::new(start()));
     let every = Duration::from_millis(SCAN_EVERY_MS).expect("a duration");
+    let (home, [shop, _]) = two_clones("routes-one-clone");
     let (_, checkouts) = started(home.folder(), &clock);
     starts(checkouts.as_ref(), &shop);
-    assert_eq!(
-        routes(checkouts.as_ref()),
-        agreed,
-        "the main checkout alone"
-    );
+    assert_eq!(routes(checkouts.as_ref()), agreed, "one clone alone");
 
-    // The file of the worktree says another parent from the start on, so the files never agreed.
-    declare(&tree, "play");
+    // The file of the other clone says another parent from the start on, so the files never agreed. The home is
+    // another one, since a home may keep what they once agreed on.
+    let (home, [shop, clone]) = two_clones("routes-disagree");
+    declare(&clone, "play");
     let (mut watching, checkouts) = started(home.folder(), &clock);
     starts(checkouts.as_ref(), &shop);
-    starts(checkouts.as_ref(), &tree);
+    starts(checkouts.as_ref(), &clone);
     assert_eq!(routes(checkouts.as_ref()), None, "{RULE}");
     clock.advance(every);
     watching.scan();
     assert_eq!(routes(checkouts.as_ref()), None, "{RULE}");
+    let (mut watching, checkouts) = started(home.folder(), &clock);
+    starts(checkouts.as_ref(), &shop);
+    starts(checkouts.as_ref(), &clone);
+    assert_eq!(routes(checkouts.as_ref()), None, "after a restart: {RULE}");
 
     // The files agree.
-    declare(&tree, "clients");
+    declare(&clone, "clients");
     clock.advance(every);
     assert!(watching.scan().is_some(), "the scan sees the change");
     assert_eq!(routes(checkouts.as_ref()), agreed, "the files agree");
