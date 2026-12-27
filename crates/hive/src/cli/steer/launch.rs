@@ -19,9 +19,10 @@
 //!    profile brings hooks, servers or the like that the person did not say yes to yet, they are listed, and
 //!    the yes counts for them too (`brought.rs`). `--yes` gives the answer for a script, and none to that
 //!    list: where the list needs a yes, a launch with `--yes`, or one whose question no terminal shows and
-//!    answers, says the list whole and starts nothing. Where nothing that is brought reads on any profile, the
-//!    command says what to mend and asks nothing. `--yes` does not go round the daemon's own question whose the
-//!    launch is either (`daemon/inbox/sender.rs`): one that comes from a process of a session is refused,
+//!    answers, says the list whole and starts nothing. Where the default profile was not set up, its settings
+//!    or those of the folder let no launch start, or something that is brought there does not read, the daemon
+//!    starts nothing. Then the command says what to mend and asks nothing, whether steer is on or off.
+//!    `--yes` does not go round the daemon's own question whose the launch is either (`daemon/inbox/sender.rs`): one that comes from a process of a session is refused,
 //!    whatever its words.
 //! 5. The folder is resolved once more, and one that leads to another place than the one that was shown, or that
 //!    is gone, launches nothing ([`moved`]). A question may wait for hours, and the id that goes to the daemon is
@@ -59,7 +60,7 @@ use hive_router::contract::{For, Policy, Request};
 use hive_router::rules::matcher::matched;
 use hive_router::shadow::writer::OfRoutes;
 
-use super::brought::{Brought, LINES};
+use super::brought::{Brought, LINES, Nowhere};
 use super::session::{Daemon, confirmed, sent};
 use crate::cli::client::{Client, Commanded};
 use crate::cli::code::Code;
@@ -103,6 +104,9 @@ pub const NOT_ASKED: &str = "Nothing was launched: what is listed here needs you
 
 /// What the command says where nobody knows what a session would take up.
 pub const NOT_READ: &str = "Nothing was launched: nobody knows what the session would take up, since something here does not read. Mend it or take it away, and launch again.";
+
+/// What the command says where the profile or the settings let no session start, behind the lines that say why.
+pub const NOT_STARTED: &str = "Nothing was launched: Hive starts no session here as long as that stands. Mend it, and launch again.";
 
 /// What the command says where the daemon looks for a yes that this command did not find wanting.
 pub const ANOTHER_BUILD: &str = "You said yes to all that this command found in the folder and the profile, and the daemon found another list. Something changed in this moment, or the daemon is of another build than this command. Launch again, and where that says the same, stop the daemon with hive daemon stop and start it again.";
@@ -191,12 +195,12 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
     let tier = call.parsed.one("--tier").and_then(tier_of);
     let folder = Path::new(at.place.folder.as_str());
     let brought = Brought::of(&at.files, &at.snapshot, folder, here);
-    let list = |most| brought.list(most).unwrap_or_default();
+    let list = |most| brought.refusals() + &brought.list(most).unwrap_or_default();
     let yes = call.parsed.flag("--yes");
-    let ends = if brought.starts_nowhere() {
-        Some(NOT_READ)
-    } else {
-        (brought.needs_a_yes() && (yes || !here.is_terminal)).then_some(NOT_ASKED)
+    let ends = match brought.starts_nowhere() {
+        Some(Nowhere::Unread) => Some(NOT_READ),
+        Some(Nowhere::Refused) => Some(NOT_STARTED),
+        None => (brought.needs_a_yes() && (yes || !here.is_terminal)).then_some(NOT_ASKED),
     };
     if yes || ends.is_some() {
         let _ = write!(call.errors, "{}", list(usize::MAX));
