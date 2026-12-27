@@ -21,6 +21,13 @@
 //!   ([`REMOVE_PAUSE`] on `crate::daemon::sources::pause`). An old file that is still held then is
 //!   left and said, and the next setup or undo removes it. `hive doctor` names it.
 //!
+//! Windows refuses to move a file that another program holds open without leave to move it, as a
+//! virus scanner may hold a program that was just written. So each move is tried again there as often,
+//! with the same pause, where the system says that the file is held or that access is denied, which it
+//! says of both. It is not tried again on any other error. Where the new file does not take the name
+//! for good, the old program goes back to it, by a move that is tried again too, and past every try by a
+//! copy of its bytes.
+//!
 //! The folders that it makes are returned outermost first, for the record.
 
 use std::fs;
@@ -28,10 +35,11 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// How often the removal of a binary that was moved aside is tried.
+/// How often the removal of a binary that was moved aside is tried, and each move of a binary that
+/// another program holds.
 pub const REMOVE_TRIES: u32 = 20;
 
-/// The pause between two tries of a removal.
+/// The pause between two tries of a removal or of a move.
 pub const REMOVE_PAUSE: Duration = Duration::from_millis(50);
 
 /// The ending of the new file before it takes its name.
@@ -68,9 +76,22 @@ pub fn beside(target: &Path, ending: &str) -> PathBuf {
     target.with_file_name(name)
 }
 
+/// A move of a file from one path to another.
+type Rename<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
+
 /// Puts the bytes of `source` in place as `target`, as the module doc says. `pause` is what is
-/// done between two tries of a removal.
+/// done between two tries of a removal or of a move.
 pub fn place(source: &Path, target: &Path, pause: &dyn Fn(Duration)) -> io::Result<Placed> {
+    place_by(source, target, pause, &|from, to| fs::rename(from, to))
+}
+
+/// [`place`], with `rename` for each move.
+fn place_by(
+    source: &Path,
+    target: &Path,
+    pause: &dyn Fn(Duration),
+    rename: Rename<'_>,
+) -> io::Result<Placed> {
     if target.exists() && same_file(source, target) {
         // `hive doctor` sends the person here for them. One that is still held stays, and the
         // doctor names it again.
@@ -90,7 +111,8 @@ pub fn place(source: &Path, target: &Path, pause: &dyn Fn(Duration)) -> io::Resu
     remove_if_there(&new)?;
     copy_fresh(source, &new)?;
     if !target.exists() {
-        fs::rename(&new, target)?;
+        moved(&new, target, pause, rename)
+            .map_err(|error| not_moved(&error, &new, "no program is in place yet"))?;
         return Ok(Placed::Written { made });
     }
     if cfg!(windows) {
@@ -105,16 +127,25 @@ pub fn place(source: &Path, target: &Path, pause: &dyn Fn(Duration)) -> io::Resu
                 ),
             )
         })?;
-        fs::rename(target, &old)?;
-        if let Err(error) = fs::rename(&new, target) {
+        moved(target, &old, pause, rename)
+            .map_err(|error| not_moved(&error, target, "the program in place is as it was"))?;
+        if let Err(error) = moved(&new, target, pause, rename) {
             // The old program goes back to its name, so that the hooks that name it still run.
-            let _ = fs::rename(&old, target);
-            return Err(error);
+            let stands = if goes_back(&old, target, pause, rename) {
+                "the program that was in place is there again".to_owned()
+            } else {
+                format!(
+                    "the program that was in place is now {}, and none is at {}",
+                    old.display(),
+                    target.display()
+                )
+            };
+            return Err(not_moved(&error, &new, &stands));
         }
         let left = (!removed(&old, pause)).then_some(old);
         Ok(Placed::Replaced { left })
     } else {
-        fs::rename(&new, target)?;
+        moved(&new, target, pause, rename)?;
         let _ = remove_if_there(&beside(target, OLD));
         Ok(Placed::Replaced { left: None })
     }
@@ -160,6 +191,81 @@ fn copy_fresh(source: &Path, new: &Path) -> io::Result<()> {
         to.set_permissions(fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
+}
+
+/// Moves `from` to `to` by `rename`, and tries again up to [`REMOVE_TRIES`] times with `pause` between
+/// two tries while another program may hold the file ([`may_be_held`]).
+fn moved(from: &Path, to: &Path, pause: &dyn Fn(Duration), rename: Rename<'_>) -> io::Result<()> {
+    let mut tried = 1;
+    loop {
+        match rename(from, to) {
+            Err(error) if tried < REMOVE_TRIES && may_be_held(&error) => {
+                tried += 1;
+                pause(REMOVE_PAUSE);
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Puts the program that was moved aside to `old` back as `target`: by a move, or where that is refused
+/// past every try, by a copy, which a program that lets others read the file allows. Whether it is
+/// there.
+fn goes_back(old: &Path, target: &Path, pause: &dyn Fn(Duration), rename: Rename<'_>) -> bool {
+    if moved(old, target, pause, rename).is_ok() {
+        return true;
+    }
+    // A file of that name is not of this setup, and the copy writes over none.
+    if target.exists() {
+        return false;
+    }
+    let copied = copy_fresh(old, target).is_ok();
+    if !copied {
+        let _ = remove_if_there(target);
+    }
+    copied
+}
+
+/// Whether the system refused a move because another program holds the file, as far as its error says:
+/// Windows says "access denied" for some of these too. Linux and macOS move a file that is held.
+#[cfg(windows)]
+fn may_be_held(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+    [
+        ERROR_SHARING_VIOLATION,
+        ERROR_LOCK_VIOLATION,
+        ERROR_ACCESS_DENIED,
+    ]
+    .iter()
+    .any(|code| error.raw_os_error() == Some(code.cast_signed()))
+}
+
+/// See the twin for Windows.
+#[cfg(not(windows))]
+fn may_be_held(_error: &io::Error) -> bool {
+    false
+}
+
+/// The error of a move of `path` that failed for good, with why as far as it is known, what `stands`
+/// now, and what to do.
+fn not_moved(error: &io::Error, path: &Path, stands: &str) -> io::Error {
+    let (why, first) = if may_be_held(error) {
+        (
+            ": another program holds it, as a virus scanner may, or you may not change it",
+            ", and where that fails too, end the program that holds the file first",
+        )
+    } else {
+        ("", "")
+    };
+    io::Error::new(
+        error.kind(),
+        format!(
+            "{} cannot be moved{why}. Now {stands}. Run setup again{first}: {error}",
+            path.display()
+        ),
+    )
 }
 
 /// Removes `path`, and tries again [`REMOVE_TRIES`] times with `pause` between two tries while the
@@ -260,6 +366,9 @@ mod tests {
 
     /// The bytes of an invented program.
     const PROGRAM: &[u8] = b"an invented program\n";
+
+    /// The bytes of the program that it replaces.
+    const OLDER: &[u8] = b"an older program\n";
 
     #[test]
     fn a_new_file_carries_no_mark_of_the_download() {
@@ -366,6 +475,168 @@ mod tests {
             !folder.folder().join("bin").exists(),
             "an empty folder goes"
         );
+    }
+
+    /// A folder with an older program in place, the program that replaces it, and the path of the first.
+    fn older(name: &str) -> (Home, PathBuf, PathBuf) {
+        let folder = Home::new(name).expect("a folder of the test");
+        let source = folder.folder().join("hive-new");
+        fs::write(&source, PROGRAM).expect("the new program is written");
+        let target = folder.folder().join("hive");
+        fs::write(&target, OLDER).expect("the older program is written");
+        (folder, source, target)
+    }
+
+    #[test]
+    fn a_move_that_fails_for_another_reason_is_not_tried_again() {
+        let (_folder, source, target) = older("setup-binary-full");
+        let new = beside(&target, NEW);
+        let error = place_by(
+            &source,
+            &target,
+            &|_| panic!("it is tried again"),
+            &|from, to| {
+                if from == new {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                fs::rename(from, to)
+            },
+        )
+        .expect_err("the new program does not take the name");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read(&target).expect("the program reads"), OLDER);
+        assert_eq!(leftovers(&target), [new]);
+    }
+
+    /// Only Windows refuses to move a file that another program holds open.
+    #[cfg(windows)]
+    mod held {
+        use std::cell::{Cell, RefCell};
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        use super::*;
+
+        /// The pauses of a move that is refused at every try.
+        const EVERY: u32 = REMOVE_TRIES - 1;
+
+        /// What is held of a case, by its ending, and until which pause.
+        type Holds = &'static [(&'static str, u32)];
+
+        /// Holds `path` as a scanner does: others read it, and none moves or removes it.
+        fn hold(path: &Path) -> fs::File {
+            // FILE_SHARE_READ, without FILE_SHARE_DELETE.
+            let mut options = fs::OpenOptions::new();
+            options.read(true).share_mode(1);
+            options.open(path).expect("the file is held")
+        }
+
+        /// Places the new program while each file of `holds` is held from the first move of it on, and
+        /// let go after so many pauses in all. The answer, and the pauses.
+        fn placed(
+            source: &Path,
+            target: &Path,
+            holds: &[(PathBuf, u32)],
+        ) -> (io::Result<Placed>, u32) {
+            let held: Vec<RefCell<Option<fs::File>>> =
+                holds.iter().map(|_| RefCell::new(None)).collect();
+            let met: Vec<Cell<bool>> = holds.iter().map(|_| Cell::new(false)).collect();
+            let paused = Cell::new(0);
+            let done = place_by(
+                source,
+                target,
+                &|_| {
+                    paused.set(paused.get() + 1);
+                    for ((_, until), held) in holds.iter().zip(&held) {
+                        if paused.get() >= *until {
+                            held.replace(None);
+                        }
+                    }
+                },
+                &|from, to| {
+                    for (((path, _), held), met) in holds.iter().zip(&held).zip(&met) {
+                        if from == path && !met.replace(true) {
+                            held.replace(Some(hold(path)));
+                        }
+                    }
+                    fs::rename(from, to)
+                },
+            );
+            (done, paused.get())
+        }
+
+        #[test]
+        fn a_file_that_is_let_go_after_two_tries_is_moved() {
+            for ending in [None, Some(NEW)] {
+                let (_folder, source, target) = older("setup-binary-let-go");
+                let path = ending.map_or_else(|| target.clone(), |ending| beside(&target, ending));
+                let (done, paused) = placed(&source, &target, &[(path, 2)]);
+                assert_eq!(
+                    done.expect("the program is replaced"),
+                    Placed::Replaced { left: None },
+                    "{ending:?}"
+                );
+                assert_eq!(paused, 2, "{ending:?}");
+                assert_eq!(fs::read(&target).expect("the program reads"), PROGRAM);
+            }
+        }
+
+        #[test]
+        fn a_first_program_that_is_held_for_two_tries_is_written() {
+            let (_folder, source, target) = older("setup-binary-first");
+            fs::remove_file(&target).expect("no program is in place");
+            let (done, paused) = placed(&source, &target, &[(beside(&target, NEW), 2)]);
+            assert_eq!(
+                done.expect("the program is written"),
+                Placed::Written { made: Vec::new() }
+            );
+            assert_eq!(paused, 2);
+            assert_eq!(fs::read(&target).expect("the program reads"), PROGRAM);
+        }
+
+        #[test]
+        fn past_every_try_the_old_program_stands_and_the_error_says_why() {
+            // What is held, by its ending, until which pause, how many there are, and what is left
+            // beside the program.
+            const GOOD: u32 = u32::MAX;
+            let cases: [(&str, Holds, u32, &[&str]); 4] = [
+                ("the program in place", &[("", GOOD)], EVERY, &[NEW]),
+                ("the new one", &[(NEW, GOOD)], EVERY, &[NEW]),
+                (
+                    "the new one, and the old one for two tries of its way back",
+                    &[(NEW, GOOD), (OLD, EVERY + 2)],
+                    EVERY + 2,
+                    &[NEW],
+                ),
+                (
+                    "both for good, so the old one is copied",
+                    &[(NEW, GOOD), (OLD, GOOD)],
+                    2 * EVERY,
+                    &[OLD, NEW],
+                ),
+            ];
+            for (what, holds, pauses, left) in cases {
+                let (_folder, source, target) = older("setup-binary-stands");
+                let holds: Vec<_> = holds
+                    .iter()
+                    .map(|(ending, until)| match *ending {
+                        "" => (target.clone(), *until),
+                        ending => (beside(&target, ending), *until),
+                    })
+                    .collect();
+                let (done, paused) = placed(&source, &target, &holds);
+                let error = done.expect_err(what).to_string();
+                assert_eq!(paused, pauses, "{what}");
+                assert_eq!(
+                    fs::read(&target).expect("the program reads"),
+                    OLDER,
+                    "{what}"
+                );
+                let left: Vec<PathBuf> = left.iter().map(|left| beside(&target, left)).collect();
+                assert_eq!(leftovers(&target), left, "{what}");
+                assert!(error.contains("another program holds it"), "{error}");
+                assert!(error.contains("Run setup again"), "{error}");
+            }
+        }
     }
 
     #[test]
