@@ -859,13 +859,16 @@ fn decisions_of(serving: &Serving, projects: &[&str]) -> BTreeMap<String, String
                 )
             })
             .collect();
-        if projects
-            .iter()
-            .all(|project| decided.contains_key(*project))
-            && projects
-                .first()
-                .and_then(|first| decided.get(*first))
-                .is_some_and(|decision| decision.contains("\"decided\""))
+        // A pass decides one session after another, so the list may name one before the router said
+        // anything of it.
+        if projects.iter().all(|project| {
+            decided
+                .get(*project)
+                .is_some_and(|decision| !decision.contains("\"undecided\""))
+        }) && projects
+            .first()
+            .and_then(|first| decided.get(*first))
+            .is_some_and(|decision| decision.contains("\"decided\""))
         {
             return decided;
         }
