@@ -5270,8 +5270,16 @@ impl Attacher {
         let holding = holding(&self.shared, session)?;
         // The pause after which it would be asked again.
         let pause = taking.again.pause;
-        let kept_for_its_tree =
-            |over: &mut Over| (!self.forget(session, &holding, over)).then_some(AGAIN_TREE_LONGEST);
+        // A session whose harness is gone waits for its end in the log alone, and is shown as one that runs until then: it
+        // is asked again within a minute, as one whose keeper did not answer.
+        let kept_for_its_tree = |over: &mut Over| {
+            let kept = !self.forget(session, &holding, over);
+            kept.then_some(if over.gone {
+                AGAIN_LONGEST
+            } else {
+                AGAIN_TREE_LONGEST
+            })
+        };
         if let Some(over) = &mut taking.over {
             return kept_for_its_tree(over);
         }
@@ -5301,12 +5309,19 @@ impl Attacher {
         );
         let reach = Reach::new(holding.kept.reach.clone());
         let mut attached = reattached(&self.shared, &self.control, &reach, &sink);
+        let mut over = Over {
+            ends: true,
+            gone: false,
+            said: None,
+        };
         if matches!(attached, Err(ControlError::Harness(_))) && keeper_is_gone(&holding.folder) {
             // The reach is a keeper's that is gone: without it the spawn gives the stream's lines
-            // from its file and says that the keeper no longer runs.
+            // from its file and says that the keeper no longer runs. It names that keeper, by which alone the group of a
+            // harness that is gone is known, so what is left of the tree is ended before the reach goes.
             self.diagnostics.say(format!(
                 "launched: the keeper of the session {session} no longer runs, though its id or its port answers for another process; the session is taken up as one whose keeper no longer runs"
             ));
+            self.ends_what_is_left(&holding, &mut over);
             let _ = fs::remove_file(holding.folder.join(REACH));
             attached = reattached(&self.shared, &self.control, &reach, &sink);
         }
@@ -5329,11 +5344,7 @@ impl Attacher {
                     ));
                     return Some(AGAIN_LONGEST);
                 }
-                kept_for_its_tree(taking.over.insert(Over {
-                    ends: true,
-                    gone: false,
-                    said: None,
-                }))
+                kept_for_its_tree(taking.over.insert(over))
             }
             Err(error) => {
                 taking.asked += 1;
@@ -5360,17 +5371,10 @@ impl Attacher {
         }
         let folder = &holding.folder;
         if !over.gone {
-            let left = end_left_tree(holding, &*self.clock);
-            if let Some(words) = left.words {
-                if left.forget || over.said.as_ref() != Some(&words) {
-                    self.diagnostics.say(words.clone());
-                }
-                over.said = Some(words);
-            }
-            if !left.forget {
-                return false;
-            }
-            over.gone = true;
+            self.ends_what_is_left(holding, over);
+        }
+        if !over.gone {
+            return false;
         }
         match self.ender.end_of_left(&holding.kept, folder, over.ends) {
             Ok(true) => {}
@@ -5399,6 +5403,19 @@ impl Attacher {
             running.held.remove(session);
         }
         true
+    }
+
+    /// Ends what the keeper of the session of `holding`, which no longer runs, left of its tree (`end_left_tree`), and
+    /// keeps in `over` whether its harness is gone and what the part said of it.
+    fn ends_what_is_left(&self, holding: &Holding, over: &mut Over) {
+        let left = end_left_tree(holding, &*self.clock);
+        if let Some(words) = left.words {
+            if left.forget || over.said.as_ref() != Some(&words) {
+                self.diagnostics.say(words.clone());
+            }
+            over.said = Some(words);
+        }
+        over.gone = left.forget;
     }
 }
 

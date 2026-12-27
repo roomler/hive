@@ -210,10 +210,15 @@ impl Drop for Case {
 
 impl Case {
     fn new(name: &str, waits: bool) -> Self {
+        Self::of(name, waits, turns(4))
+    }
+
+    /// The same of a session that takes these steps.
+    fn of(name: &str, waits: bool, steps: Vec<Step>) -> Self {
         let home = Home::new(name).expect("a folder");
         let ends = Ends(home.folder().to_owned());
         let kit = installed(home.folder());
-        let (mut daemon, launched, session, folder) = one_session(&home, &kit, turns(4));
+        let (mut daemon, launched, session, folder) = one_session(&home, &kit, steps);
         let start = r#","source":"startup""#;
         hook(&daemon, &launched, &id_in(&folder), "SessionStart", start);
         drop(launched);
@@ -1431,6 +1436,92 @@ fn a_keeper_that_is_gone_holds_no_session_though_another_program_has_its_port() 
         "the session is let go: look at Attacher::take_up in crates/hive/src/daemon/launched/part.rs",
         || {
             passes(&clock);
+            part.held().is_empty()
+        },
+    );
+    assert_eq!(case.end(), Some(EndCause::Lost {}));
+}
+
+/// The harness of such a session left a process in its group. The next start ends that process too, which it knows as one of
+/// the session by the keeper alone that the reach names.
+#[test]
+fn what_a_harness_left_is_ended_though_another_program_has_the_port_of_its_keeper() {
+    let mut steps = turns(4);
+    steps.insert(1, Step::Orphan { new_session: false });
+    let mut case = Case::of("launched-part-port-group", false, steps);
+    let orphans = Orphans::of(&case.kit);
+    let orphan = the_orphan(&orphans);
+    case.both_are_killed();
+    let clock = case.by_hand();
+    let part = case.starts();
+    case.daemon.within("the session is let go", || {
+        passes(&clock);
+        part.held().is_empty()
+    });
+    assert!(
+        gone_within(orphan),
+        "what the harness left runs on: look at Attacher::take_up in crates/hive/src/daemon/launched/part.rs"
+    );
+    assert_eq!(case.end(), Some(EndCause::Lost {}));
+}
+
+/// The writer of a store that is busy at each of the next jobs, as many as `left` says, and does each one after them.
+struct BusyAtFirst {
+    memory: Arc<Memory>,
+    left: AtomicUsize,
+}
+
+impl Write for BusyAtFirst {
+    fn write(&self, job: PartJob) -> Result<(), NotWritten> {
+        let one_less = |left: usize| left.checked_sub(1);
+        let busy = (self.left).try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+        if busy.is_ok() {
+            return Err(NotWritten::Busy(hive::daemon::keep::Busy::Full));
+        }
+        self.memory.write(job)
+    }
+
+    fn hand(&self, handing: Handing) -> Result<Observed, NotWritten> {
+        self.memory.hand(handing)
+    }
+
+    fn ask_shadow(&self) {}
+
+    fn flight(&self) -> Arc<Flight> {
+        self.memory.flight()
+    }
+}
+
+/// The keeper and the harness of a session went while no daemon ran, and the log refuses its end so often that a pause
+/// which doubles each time would be an hour long. The session, which is shown as running until then, has its end within
+/// minutes once the log takes it.
+#[test]
+fn the_end_of_a_session_whose_harness_is_gone_stands_soon_after_the_log_takes_it() {
+    let mut case = Case::new("launched-part-end-refused", false);
+    case.both_are_killed();
+    let clock = case.by_hand();
+    let writer = Arc::new(BusyAtFirst {
+        memory: Arc::clone(&case.daemon.memory),
+        left: AtomicUsize::new(16),
+    });
+    case.daemon.writer = Arc::clone(&writer) as Arc<dyn Write>;
+    let part = case.starts();
+    let pass = |seconds: u64| {
+        let by = hive_core::time::Duration::from_millis(seconds * 1_000);
+        clock.advance(by.expect("a duration"));
+    };
+    case.daemon.within("the log refuses the end", || {
+        pass(60);
+        writer.left.load(Ordering::SeqCst) == 0
+    });
+    assert!(!part.held().is_empty() && case.end().is_none());
+    let mut steps = 0..300;
+    case.daemon.within(
+        "the end stands within 50 min of the clock: look at Attacher::take_up in crates/hive/src/daemon/launched/part.rs",
+        || {
+            if steps.next().is_some() {
+                pass(10);
+            }
             part.held().is_empty()
         },
     );
