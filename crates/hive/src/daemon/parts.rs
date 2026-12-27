@@ -195,6 +195,7 @@ pub fn serves() -> Vec<Box<dyn Serve>> {
         Box::new(crate::transcript::serve::TranscriptServe),
         Box::new(super::inbox::serve::InboxServe),
         Box::new(super::placing::setting::BudgetsServe),
+        Box::new(super::defined::moves::MovesServe),
     ]
 }
 

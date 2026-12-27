@@ -57,8 +57,8 @@ impl Serve for Stand {
     }
 }
 
-/// The route of a command that [`Tells`] answers.
-const COMMAND: &str = "/v1/project-moves";
+/// The route of a command that [`Tells`] answers, one that the door asks nobody about.
+const COMMAND: &str = "/v1/account-order";
 
 /// Served resources of a test that ask who sent a request, a read or a command, and answer with what they
 /// are told.
@@ -74,7 +74,7 @@ struct Tells {
 
 impl Serve for Tells {
     fn resources(&self) -> &'static [Resource] {
-        &[Resource::Findings, Resource::ProjectMoves]
+        &[Resource::Findings, Resource::AccountOrder]
     }
 
     fn answer(&self, _asking: Asking<'_>, serving: &Serving<'_>) -> Reply {
@@ -90,7 +90,7 @@ impl Serve for Tells {
     }
 
     fn asks_sender(&self, route: &str) -> bool {
-        ["findings.list", "project-moves.confirm"].contains(&route)
+        ["findings.list", "account-order.set"].contains(&route)
     }
 }
 
@@ -1913,6 +1913,7 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
         "inbox.answer",
         "inbox.defer",
         "inbox.rules.confirm",
+        "project-moves.confirm",
         "sessions.continue",
         "sessions.interrupt",
         "sessions.launch",
@@ -1952,12 +1953,12 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
     }
     // The commands that the door asks nobody about. One that joins the contract stands here or in the list above,
     // by a decision and not by its silence, or this test is red: `Hub::persons` lets one that it does not name
-    // through as the person's. The two on the order of the accounts and those that confirm are the person's, and a
-    // request that has a daemon serve one of them moves it to the list above. The
-    // commands of the vault say what `hive secrets` did already, and a use of a secret is judged by its grant. The
-    // commands of the tasks that Hive keeps and that of a message are an agent's as well as the person's. No
-    // daemon serves them yet, so each is `501 not_built`, that of a message refused while steer is off, and all
-    // are done in nobody's name. The request that has a daemon serve them has their routes ask who sent each
+    // through as the person's. The two on the order of the accounts and the one that confirms a template are the
+    // person's, and a request that has a daemon serve one of them moves it to the list above. The commands of the
+    // vault say what `hive secrets` did already, and a use of a secret is judged by its grant. The commands of the
+    // tasks that Hive keeps and that of a message are an agent's as well as the person's. No daemon serves them
+    // yet, so each is `501 not_built`, that of a message refused while steer is off, and all are done in nobody's
+    // name. The request that has a daemon serve them has their routes ask who sent each
     // (`Serve::asks_sender`), and says so here.
     // None may before a session can no more be told as the person
     // (`no_route_asks_who_sent_a_request_while_a_session_can_be_told_as_the_person`).
@@ -1969,7 +1970,6 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
         "kept-tasks.tick",
         "kept-tasks.untick",
         "messages.send",
-        "project-moves.confirm",
         "secrets.remove",
         "secrets.rotated",
         "secrets.scope",

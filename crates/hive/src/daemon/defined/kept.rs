@@ -18,12 +18,14 @@
 //! says in which folder a session started and the top of its git checkout, and neither is always the folder whose
 //! `.hive/` was read.
 //!
-//! The scan writes it, on its own thread and with no lock held, where the checkouts are others than the file
-//! says, whole beside its place and then moved onto it. So a checkout is kept from the scan after its first
-//! session on, and a write that failed is tried again by each scan and said once. A daemon that ends before
-//! that scan keeps the checkout by its next session, and does not know that its file had not loaded. A file that
-//! goes while the daemon runs is written again by the next scan. Where the home itself went, or another stands at its
-//! path, nothing is written: the daemon stops then (`listen/standing.rs`), and the file there is another daemon's.
+//! The scan writes it, on its own thread, where the checkouts are others than the file says. While it does, and
+//! while a confirmation of the person is written, the lock of the places ([`super::moves`]) is held and no other,
+//! so whoever asks for a policy meanwhile waits for that write. It is written whole beside its place and then moved
+//! onto it. So a checkout is kept from the scan after its first session on, and a write that failed is tried again
+//! by each scan and said once. A daemon that ends before that scan keeps the checkout by its next session, and does
+//! not know that its file had not loaded. A file that goes while the daemon runs is written again by the next scan. Where
+//! the home itself went, or another stands at its path, nothing is written: the daemon stops then
+//! (`listen/standing.rs`), and the file there is another daemon's.
 //!
 //! A checkout leaves the file only where its folder is surely gone: nothing stands there, and the folder above
 //! it is there. A drive that is away, a folder that nobody may read and any other fault keep it. A mount whose
@@ -47,7 +49,9 @@
 //!
 //! # The start
 //!
-//! The start gives the registry each kept checkout, a few side by side. It binds its port first, so that a hook
+//! The start gives the registry each kept checkout, a few side by side, and with a worktree its main checkout, to
+//! whose file the one of the worktree gives way: the two come in one snapshot, so that no project is given the place
+//! that the worktree alone says. It binds its port first, so that a hook
 //! that comes meanwhile is held and not lost, and then waits [`WITHIN`] for them at the most. One that did not
 //! answer by then is added when it does. It holds up neither the start nor a scan, since it is no root yet. A
 //! session that starts below a kept checkout has it added before its run is filed, whether its project file is
@@ -70,11 +74,11 @@
 //! work whose project no file declares waits until it does. The log fills the file as well where that is not of
 //! its form, too long, or not the person's own: that is said and stops no start, and the file is set aside as
 //! [`ASIDE_FILE`] and not written over. The log does not know a checkout that lost its project file, nor which
-//! project one declared, so what waited for either waits no more.
+//! project one declared, nor where the projects stood, so what waited for one of these waits no more.
 //!
 //! A file that the system does not let the daemon read, as one that another program holds for a moment, may
 //! still name such a checkout. So nothing is written: the daemon says it once, and each scan reads the file
-//! again until it reads or is gone. Until then work whose project no file declares waits, since nobody knows
+//! again until it reads or is gone. Until then all work waits, since nobody knows
 //! whether the file of a checkout is lost ([`super::Policied`]).
 //!
 //! # What the file may name
@@ -97,6 +101,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
 use std::time::Duration;
 
+use hive_api::contract::cursor::AnyUuid;
+use hive_api::contract::project_moves::{ConfirmMove, MoveAccepted};
 use hive_core::clock::Clock;
 use hive_core::event::{Data, Kind as _, KindName, ReadEvent, workspace};
 use hive_core::id::{NodeId, ProjectId, WorkspaceId};
@@ -104,13 +110,15 @@ use hive_core::place::links::{Stands, Way};
 use hive_core::place::{Folder, Spelling};
 use hive_core::time::{Duration as Span, Timestamp};
 use hive_registry::file::{Files, Root, Standing, repository_of};
-use hive_registry::kinds::project;
+use hive_registry::kinds::project::{self, ProjectPath};
 use hive_registry::registry::{CheckoutRead, Origin, ReadCheckout, Registry, Snapshot};
+use hive_router::rules::stood::Stood;
 use hive_store::contract::{Entry, Reader};
 use hive_store::ingest::places::Resolve;
 use serde::{Deserialize, Serialize};
 
 use super::Watching;
+use super::moves::{self, Answered, Places};
 use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::home::{NotOwn, held_by_none, read_own, write_in_its_home};
 
@@ -145,6 +153,12 @@ const PAGE: NonZeroUsize = NonZeroUsize::new(1_000).expect("a page of events");
 struct KeptCheckouts {
     version: u32,
     checkouts: Vec<KeptCheckout>,
+    /// The place of each project ([`super::moves`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    projects: Vec<KeptProject>,
+    /// The last answers to confirmations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    answers: Vec<KeptAnswer>,
 }
 
 /// One checkout of the file.
@@ -157,11 +171,107 @@ struct KeptCheckout {
     project: Option<ProjectId>,
 }
 
-/// What the home keeps of a checkout.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Kept {
-    since: Timestamp,
-    project: Option<ProjectId>,
+/// The place that a project had: its path and the projects above it, nearest first.
+#[derive(Debug, Serialize, Deserialize)]
+struct KeptProject {
+    project: ProjectId,
+    path: String,
+    above: Vec<ProjectId>,
+}
+
+/// A confirmation and its answer.
+#[derive(Debug, Serialize, Deserialize)]
+struct KeptAnswer {
+    command: AnyUuid,
+    sent: ConfirmMove,
+    path: Option<String>,
+}
+
+/// What the file holds.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub(super) struct Contents {
+    /// The checkouts, each with the time since which it is one.
+    pub(super) checkouts: BTreeMap<PathBuf, Timestamp>,
+    /// Where the projects stood.
+    pub(super) places: Arc<Places>,
+    /// The last answers to confirmations.
+    pub(super) answers: VecDeque<Answered>,
+}
+
+impl Contents {
+    /// What is written of these parts: no checkout whose project the person let go.
+    pub(super) fn of(
+        mut checkouts: BTreeMap<PathBuf, Timestamp>,
+        places: Arc<Places>,
+        answers: VecDeque<Answered>,
+    ) -> Self {
+        checkouts.retain(|checkout, _| !places.let_go(checkout));
+        Self {
+            checkouts,
+            places,
+            answers,
+        }
+    }
+
+    /// The form of the file, which has no checkout whose folder is no text.
+    fn form(&self) -> KeptCheckouts {
+        KeptCheckouts {
+            version: VERSION,
+            checkouts: (self.checkouts.iter())
+                .filter_map(|(one, since)| {
+                    Some(KeptCheckout {
+                        folder: folder(one)?,
+                        since: *since,
+                        project: self.places.declared.get(one).copied(),
+                    })
+                })
+                .collect(),
+            projects: (self.places.stood.iter())
+                .map(|(project, stood)| KeptProject {
+                    project: *project,
+                    path: moves::text(&stood.path),
+                    above: stood.above.clone(),
+                })
+                .collect(),
+            answers: (self.answers.iter())
+                .map(|one| KeptAnswer {
+                    command: one.answer.command,
+                    sent: one.sent.clone(),
+                    path: one.answer.path.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// What a file of the form says, or `None` where a project has no path.
+    fn read(form: KeptCheckouts) -> Option<Self> {
+        let mut contents = Self::default();
+        let mut places = Places::default();
+        for one in form.checkouts {
+            let checkout = PathBuf::from(one.folder.as_str());
+            if let Some(project) = one.project {
+                places.declared.insert(checkout.clone(), project);
+            }
+            contents.checkouts.insert(checkout, one.since);
+        }
+        for one in form.projects {
+            let path = ProjectPath::new(&one.path)?;
+            let above = one.above;
+            places.stood.insert(one.project, Stood { path, above });
+        }
+        contents.places = Arc::new(places);
+        contents.answers = (form.answers.into_iter())
+            .map(|one| Answered {
+                answer: MoveAccepted {
+                    command: one.command,
+                    project: one.sent.project,
+                    path: one.path,
+                },
+                sent: one.sent,
+            })
+            .collect();
+        Some(contents)
+    }
 }
 
 /// Since when each checkout is one, by its canonical folder.
@@ -249,22 +359,24 @@ pub(super) struct Away {
     from: Option<Timestamp>,
     /// The key of its spelling on the node.
     key: String,
-    /// The project that its file declared last.
-    project: Option<ProjectId>,
+}
+
+/// Whether a checkout with the key `key` is one of `away`.
+pub(super) fn is_away(away: &BTreeMap<PathBuf, Away>, key: &str) -> bool {
+    away.values().any(|one| one.key == key)
 }
 
 /// The project file for which work waits: that of the checkout of `away` in which it runs, by the spelling `own`, or
-/// of the one that declared `project` last, which no file declares now.
+/// of the one that `declared` gives `project`, which no file declares now.
 pub(super) fn awaited(
     away: &BTreeMap<PathBuf, Away>,
+    declared: &BTreeMap<PathBuf, ProjectId>,
     own: Option<&str>,
     project: Option<ProjectId>,
 ) -> Option<String> {
     let named = (own.is_some()).then(|| away.iter().find(|(_, one)| Some(one.key.as_str()) == own));
-    let declared = || {
-        away.iter()
-            .find(|(_, one)| project.is_some() && one.project == project)
-    };
+    let declares = |checkout| project.is_some() && declared.get(checkout).copied() == project;
+    let declared = || away.iter().find(|(checkout, _)| declares(*checkout));
     let (checkout, _) = named.flatten().or_else(declared)?;
     let folder = Root::Repository(checkout.clone()).folder();
     Some(folder.join("project.toml").display().to_string())
@@ -274,7 +386,7 @@ pub(super) fn awaited(
 pub(super) struct Keeping {
     said: Diagnostics,
     /// What the file holds, or `None` where it is to be written whatever the checkouts are.
-    written: Option<BTreeMap<PathBuf, Kept>>,
+    written: Option<Contents>,
     /// Where the checkouts are to come from, while the home gave none that read. Nothing is written until then.
     fill: Option<Filling>,
     /// Whether a file stands in its place that names no checkouts, and is set aside before the next write.
@@ -311,7 +423,7 @@ struct Filling {
 
 /// What stands in the place of the file.
 enum Found {
-    Kept(BTreeMap<PathBuf, Kept>),
+    Kept(Contents),
     Nothing,
     /// It is no file of this form, or not the person's own.
     Broken(String),
@@ -327,21 +439,10 @@ fn read(home: &Path) -> Found {
         Err(error) => return Found::Unread(error.to_string()),
     };
     match serde_json::from_slice::<KeptCheckouts>(&bytes) {
-        Ok(kept) if kept.version == VERSION => {
-            let checkouts = kept.checkouts.into_iter();
-            Found::Kept(
-                checkouts
-                    .map(|one| {
-                        let KeptCheckout {
-                            folder,
-                            since,
-                            project,
-                        } = one;
-                        (PathBuf::from(folder.as_str()), Kept { since, project })
-                    })
-                    .collect(),
-            )
-        }
+        Ok(kept) if kept.version == VERSION => Contents::read(kept).map_or_else(
+            || Found::Broken("a project has no path".to_owned()),
+            Found::Kept,
+        ),
         Ok(kept) => Found::Broken(format!("it has the form {}", kept.version)),
         // The words of the reader may repeat what the file holds.
         Err(error) => Found::Broken(format!("line {} is not of its form", error.line())),
@@ -353,6 +454,11 @@ fn is_gone(files: &dyn Files, checkout: &Path) -> bool {
     let nothing = |path| matches!(files.standing(path), Err(error) if error.kind() == io::ErrorKind::NotFound);
     let above = |path| matches!(files.standing(path), Ok(Standing::Folder));
     nothing(checkout) && checkout.parent().is_some_and(above)
+}
+
+/// Whether the folder of a checkout gives no answer and is not surely gone either, as one whose drive is away.
+pub(super) fn is_silent(files: &dyn Files, checkout: &Path) -> bool {
+    !matches!(files.standing(checkout), Ok(Standing::Folder)) && !is_gone(files, checkout)
 }
 
 fn locked(remembered: &Remembered) -> MutexGuard<'_, Arc<BTreeMap<PathBuf, Away>>> {
@@ -409,8 +515,8 @@ enum Looked {
     Settled,
     /// It is surely gone.
     Gone,
-    /// It was read, and is to be added.
-    Read(Box<CheckoutRead>),
+    /// It was read, behind its main checkouts, and all are to be added.
+    Read(Vec<(PathBuf, CheckoutRead)>),
     /// It is asked for again later.
     Later,
 }
@@ -427,7 +533,7 @@ impl Looking {
                     self.gone.fetch_add(1, Ordering::SeqCst);
                 }
                 Looked::Read(read) => {
-                    self.those_read().push((checkout, *read));
+                    self.those_read().extend(read);
                     self.add_those_read();
                 }
                 Looked::Later => self.again(&checkout, after_a_while(self.clock.now())),
@@ -480,11 +586,24 @@ impl Looking {
         if !asked_of(&self.recorded).met.insert(checkout.clone()) {
             return;
         }
-        if let ReadCheckout::New(read) = Registry::read_repository(&self.registry, &checkout, files)
-        {
-            self.those_read().push((checkout, *read));
+        if let Some(read) = self.read(&checkout) {
+            self.those_read().extend(read);
             self.add_those_read();
         }
+    }
+
+    /// Reads a checkout that stands behind the main checkouts of its worktree, or gives `None` where it is a root.
+    fn read(&self, checkout: &Path) -> Option<Vec<(PathBuf, CheckoutRead)>> {
+        let files = self.files.as_ref();
+        let reads = |one: &Path| match Registry::read_repository(&self.registry, one, files) {
+            ReadCheckout::New(read) => Some((one.to_owned(), *read)),
+            ReadCheckout::Root(_) => None,
+        };
+        let own = reads(checkout)?;
+        let by = (files, self.places.as_ref());
+        let mains = super::mains_at(by, checkout, &self.home, self.person.as_deref());
+        let read = mains.iter().filter_map(|main| reads(main)).chain([own]);
+        Some(read.collect())
     }
 
     fn those_read(&self) -> MutexGuard<'_, Vec<(PathBuf, CheckoutRead)>> {
@@ -526,12 +645,7 @@ impl Looking {
             self.places.stands(path)
         });
         match way {
-            Way::To(_, Stands::Folder) => {
-                match Registry::read_repository(&self.registry, checkout, self.files.as_ref()) {
-                    ReadCheckout::New(read) => Looked::Read(read),
-                    ReadCheckout::Root(_) => Looked::Settled,
-                }
-            }
+            Way::To(_, Stands::Folder) => self.read(checkout).map_or(Looked::Settled, Looked::Read),
             Way::Nothing if is_gone(self.files.as_ref(), checkout) => Looked::Gone,
             Way::Nothing | Way::To(..) | Way::Elsewhere => Looked::Later,
         }
@@ -612,7 +726,7 @@ impl Watching {
             Found::Kept(_) | Found::Nothing => {}
             Found::Broken(why) => said.say(broken_line(&place, why)),
             Found::Unread(why) => said.say(format!(
-                "hive daemon: {} cannot be read, so the checkouts of the start before are not known yet. Work whose project no file declares waits until then. Nothing is written over the file, and each scan reads it again: {why}",
+                "hive daemon: {} cannot be read, so the checkouts of the start before are not known yet. All work waits until then, since nobody knows where its project stood. Nothing is written over the file, and each scan reads it again: {why}",
                 place.display()
             )),
         }
@@ -709,27 +823,28 @@ impl Watching {
     }
 
     /// Takes what the file held. A checkout that came since is one since the earlier time.
-    fn remember(&mut self, kept: BTreeMap<PathBuf, Kept>) {
+    fn remember(&mut self, contents: Contents) {
+        let kept = &contents.checkouts;
         {
             let mut since = self.since.lock().unwrap_or_else(PoisonError::into_inner);
-            for (checkout, kept) in &kept {
-                let since = since.entry(checkout.clone()).or_insert(kept.since);
-                *since = (*since).min(kept.since);
+            for (checkout, kept) in kept {
+                let since = since.entry(checkout.clone()).or_insert(*kept);
+                *since = (*since).min(*kept);
             }
         }
         let system = self.places.system();
-        let away = kept.iter().filter_map(|(checkout, kept)| {
+        let away = kept.keys().filter_map(|checkout| {
             let away = Away {
                 from: Some(ever()),
                 key: Spelling::of(system, &folder(checkout)?).key().to_owned(),
-                project: kept.project,
             };
             Some((checkout.clone(), away))
         });
         Arc::make_mut(&mut locked(&self.remembered)).extend(away);
         if let Some(keeping) = &mut self.keeping {
-            keeping.written = Some(kept);
+            keeping.written = Some(contents.clone());
         }
+        (self.moves).take(Places::clone(&contents.places), contents.answers);
     }
 
     /// The home as the system resolves it, beside which what its file names is asked for.
@@ -807,7 +922,7 @@ impl Watching {
                 Found::Kept(kept) => {
                     let line = format!(
                         "hive daemon: {CHECKOUTS_FILE} is read now, and names {} checkouts",
-                        kept.len()
+                        kept.checkouts.len()
                     );
                     self.remember(kept);
                     // The work that waited is placed once the checkouts are roots.
@@ -844,7 +959,7 @@ impl Watching {
                 }
                 if filling.missing && !folders.is_empty() {
                     self.say(format!(
-                        "hive daemon: the home has no {CHECKOUTS_FILE}, so the checkouts are taken from the folders of the log. A checkout that has no project file any more is not known by the log, and work there does not wait for the file"
+                        "hive daemon: the home has no {CHECKOUTS_FILE}, so the checkouts are taken from the folders of the log. A checkout that has no project file any more is not known by the log, and work there does not wait for the file. Nor does the log know where the projects stood, so one that waited for your word waits no more"
                     ));
                 }
                 // A home whose folder is no text names no folder beside it, and its checkouts come by sessions.
@@ -890,44 +1005,26 @@ impl Watching {
             return;
         }
         // The remembered ones are asked for on their own threads alone, since one may not answer.
-        let mut held: BTreeMap<PathBuf, Option<ProjectId>> = (away(&self.remembered).iter())
-            .map(|(checkout, away)| (checkout.clone(), away.project))
-            .collect();
-        let (roots, snapshot) = {
-            let registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
-            (registry.repositories(), registry.current())
-        };
-        let declared: BTreeMap<&Path, ProjectId> =
-            (snapshot.all::<project::ProjectKind>().into_iter())
-                .filter_map(|file| match &file.origin {
-                    Origin::Root(Root::Repository(checkout)) => {
-                        Some((checkout.as_path(), file.definition.id))
-                    }
-                    _ => None,
-                })
-                .collect();
-        for root in roots {
-            if is_gone(self.files.as_ref(), &root) {
-                continue;
-            }
-            // A checkout that lost its file keeps the project that the file declared last.
-            let before = || keeping.written.as_ref()?.get(&root)?.project;
-            let project = declared.get(root.as_path()).copied().or_else(before);
-            held.insert(root, project);
-        }
+        let mut held: BTreeSet<PathBuf> = away(&self.remembered).keys().cloned().collect();
+        let roots = (self.registry.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .repositories();
+        held.extend((roots.into_iter()).filter(|root| !is_gone(self.files.as_ref(), root)));
         // A folder that is no text cannot be written, and comes with its next session.
-        held.retain(|checkout, _| folder(checkout).is_some());
-        let held: BTreeMap<PathBuf, Kept> = {
+        held.retain(|checkout| folder(checkout).is_some());
+        let held: BTreeMap<PathBuf, Timestamp> = {
             let since = self.since.lock().unwrap_or_else(PoisonError::into_inner);
-            (held.into_iter())
-                .map(|(checkout, project)| {
-                    let since = since.get(&checkout).copied().unwrap_or_else(ever);
-                    (checkout, Kept { since, project })
-                })
+            let of = |checkout: &PathBuf| since.get(checkout).copied().unwrap_or_else(ever);
+            held.into_iter()
+                .map(|one| (one.clone(), of(&one)))
                 .collect()
         };
         let place = self.home.join(CHECKOUTS_FILE);
         let missing = matches!(std::fs::symlink_metadata(place), Err(error) if error.kind() == io::ErrorKind::NotFound);
+        // A confirmation writes the file as well.
+        let mut shared = (self.moves.held.lock()).unwrap_or_else(PoisonError::into_inner);
+        let held = Contents::of(held, Arc::clone(&shared.places), shared.answers.clone());
+        shared.checkouts = Some(held.checkouts.clone());
         if keeping.written.as_ref() == Some(&held) && !missing {
             return;
         }
@@ -958,9 +1055,14 @@ impl Watching {
 /// What the daemon says of a file that names no checkouts.
 fn broken_line(place: &Path, why: &str) -> String {
     format!(
-        "hive daemon: {} does not name the checkouts of the start before, so they are taken from the log, and it is set aside as {ASIDE_FILE}. A checkout that has no project file any more is not known by the log, and work there does not wait for the file: {why}",
+        "hive daemon: {} does not name the checkouts of the start before, so they are taken from the log, and it is set aside as {ASIDE_FILE}. A checkout that has no project file any more is not known by the log, and work there does not wait for the file. Nor does the log know where the projects stood, so one that waited for your word waits no more: {why}",
         place.display()
     )
+}
+
+/// The project file of a checkout, wherever it stands.
+pub(super) fn project_file(checkout: &Path) -> PathBuf {
+    (Root::Repository(checkout.to_owned()).folder()).join("project.toml")
 }
 
 /// Sets a file aside that names no checkouts, where it is still there and `stands` says that the home is the
@@ -981,24 +1083,13 @@ fn folder(checkout: &Path) -> Option<Folder> {
     Folder::new(checkout.to_str()?).ok()
 }
 
-fn write(home: &Path, held: &BTreeMap<PathBuf, Kept>, stands: &dyn Fn() -> bool) -> io::Result<()> {
-    let kept = KeptCheckouts {
-        version: VERSION,
-        checkouts: (held.iter())
-            .filter_map(|(one, kept)| {
-                Some(KeptCheckout {
-                    folder: folder(one)?,
-                    since: kept.since,
-                    project: kept.project,
-                })
-            })
-            .collect(),
-    };
-    let text = serde_json::to_vec(&kept).map_err(io::Error::other)?;
+/// Writes the file, where `stands` says that the home is the daemon's.
+pub(super) fn write(home: &Path, contents: &Contents, stands: &dyn Fn() -> bool) -> io::Result<()> {
+    let text = serde_json::to_vec(&contents.form()).map_err(io::Error::other)?;
     if text.len() > FILE_MOST {
         return Err(io::Error::other(format!(
             "{} checkouts are more than the file takes",
-            held.len()
+            contents.checkouts.len()
         )));
     }
     // On Windows a move onto a file waits for a program that holds it, and the scans with it.
@@ -1007,4 +1098,4 @@ fn write(home: &Path, held: &BTreeMap<PathBuf, Kept>, stands: &dyn Fn() -> bool)
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

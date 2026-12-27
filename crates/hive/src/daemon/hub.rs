@@ -278,6 +278,7 @@ pub use self::turn::while_a_job_has_them;
 pub use self::turn::with_the_turn;
 use self::turn::{Apart, Turn};
 use super::ahead::{Ahead, Pages};
+use super::defined::moves::Moves;
 use super::diagnostics::Diagnostics;
 use super::ends::{Ends, Gone, KeptEnd, needed};
 use super::findings::{Found as Findings, Recorded};
@@ -290,7 +291,7 @@ use super::inbox::held::Holds;
 use super::inbox::refused::{self, Settled};
 use super::inbox::send::{HeldSessions, Now, Sends};
 use super::inbox::sender::{
-    self, Commanded, Learns, NotThePersons, Persons, Sender, Sessions, UNASKED,
+    self, Commanded, Confirms, Learns, NotThePersons, Persons, Sender, Sessions, UNASKED,
 };
 use super::inbox::serve::Shown;
 use super::inbox::uninterrupted::{self, NotInterrupted};
@@ -1557,6 +1558,12 @@ pub trait Checkouts: Send + Sync {
     /// The policies of the snapshot of the registry that stands now, with every checkout added so
     /// far, by which the writer of shadow mode decides (`router.rs`, The policy of a session).
     fn policies(&self) -> Arc<dyn Policies>;
+
+    /// Where the projects stood, and what takes the word of the person that one moved or is gone
+    /// (`defined/moves.rs`), where the checkouts are those of a registry.
+    fn moves(&self) -> Option<Arc<Moves>> {
+        None
+    }
 }
 
 /// The folders that declare a project for the job of a hook whose observation starts sessions:
@@ -4112,6 +4119,10 @@ where
                         Origin::Spooled(..) => &UNASKED,
                     },
                     tasks: projected.tasks,
+                    moves: self
+                        .checkouts
+                        .as_ref()
+                        .and_then(|checkouts| checkouts.moves()),
                     inbox: Shown {
                         inbox: one_of(&followers),
                         facts: StoreFacts {
@@ -5035,9 +5046,9 @@ where
     /// The live sessions that `persons` is about: the one that asked the item, where the view holds
     /// the item and one asked it, the one that a prompt goes to, for a command that starts a session every
     /// one that may have sent it ([`Hub::may_have_sent_it`]), for a budget each of those whose work it
-    /// holds or may hold ([`Hub::held_by`]), and for a confirmation of the standing rules every live one,
-    /// since any of them may have written the file that declares them. So it is for a turn of the setting
-    /// steer that turns it on, which any of them may have sent. `None` where it is for the budget of a place
+    /// holds or may hold ([`Hub::held_by`]), and for a confirmation every live one, since any of them may
+    /// have written the files that it is about. So it is for a turn of the setting steer that turns it on,
+    /// which any of them may have sent. `None` where it is for the budget of a place
     /// that nothing in the log or in the files names (`placing/setting.rs`).
     fn about(&self, persons: Persons) -> Option<Vec<SessionId>> {
         if let Persons::Budget(place) = persons {
@@ -5057,7 +5068,7 @@ where
                 entry.and_then(|entry| entry.session)
             }
             Persons::Prompt(session) => Some(session),
-            Persons::Rules
+            Persons::Confirms(_)
             | Persons::Steer { .. }
             | Persons::Command(_)
             | Persons::Budget(_)
@@ -5139,11 +5150,12 @@ where
             })
     }
 
-    /// Whether `persons` is about what any live session may have written: the standing rules, the turn of the setting
-    /// steer on, and the answer to a question about a text that `sanitizer.toml` allows (`inbox/allowed.rs`).
+    /// Whether `persons` is about what any live session may have written: what a confirmation is about, the turn of
+    /// the setting steer on, and the answer to a question about a text that `sanitizer.toml` allows
+    /// (`inbox/allowed.rs`).
     fn is_about_any_session(&self, persons: &Persons) -> bool {
         match persons {
-            Persons::Rules | Persons::Steer { on: true } => true,
+            Persons::Confirms(_) | Persons::Steer { on: true } => true,
             Persons::Item(item) => {
                 let entry = one_of::<Inbox>(&self.projections()).entry(*item);
                 entry.is_some_and(|entry| allowed::is_about_one(&entry))
@@ -5206,7 +5218,8 @@ where
                     .map(|session| Persons::Command(Commanded::Interrupt(session))),
                 "sessions.stop" if steer => (path_value(params, "session").ok())
                     .map(|session| Persons::Command(Commanded::Stop(session))),
-                "inbox.rules.confirm" if steer => Some(Persons::Rules),
+                "inbox.rules.confirm" if steer => Some(Persons::Confirms(Confirms::Rules)),
+                "project-moves.confirm" if steer => Some(Persons::Confirms(Confirms::Moves)),
                 "budgets.set" => {
                     let body = body.and_then(|body| read_body::<BudgetBody>(body).ok());
                     Some(Persons::Budget(body.map(|body| body.place)))
@@ -13312,7 +13325,7 @@ mod tests {
                     let ids = Home {
                         node: hub.installation.node,
                         person: hub.installation.person,
-                        unfiled: project_id(0x62),
+                        unfiled: hub.ingest.home().unfiled,
                     };
                     let watching = crate::daemon::defined::Watching::load(
                         &home.folder().join("hive-home"),

@@ -959,53 +959,64 @@ fn a_session_below_a_checkout_is_decided_in_shadow_by_the_router_file_of_the_che
     serving.stop();
 }
 
-/// A checkout loses its project file while the daemon runs. After a restart of the daemon a session that starts
-/// there waits for the file, though the folder shows no checkout any more, since the home keeps which checkouts
-/// the daemon had read (`daemon/defined/kept.rs`).
+/// Three checkouts lose their project files while the daemon runs: the top of a repository, a folder without
+/// git, and one below the top of a repository. After a restart of the daemon a session that starts in a folder of
+/// one waits for the file, though the folder shows no checkout any more, since the home keeps which checkouts the
+/// daemon had read (`daemon/defined/kept.rs`).
 #[test]
 fn a_restart_ends_no_wait_for_a_checkout_that_lost_its_project_file() {
     let work = Home::new("registry-kept-work").expect("a folder of the work of the test");
-    let projects = [
-        "019af463-8f9b-7005-8203-040506070809",
-        "019af463-8f9b-7006-8203-040506070809",
+    let names = ["stays", "loses", "plain", "deep"];
+    let projects = [5, 6, 7, 8].map(|n| format!("019af463-8f9b-700{n}-8203-040506070809"));
+    let work = work.folder();
+    let folders = [
+        work.join("stays"),
+        work.join("loses"),
+        work.join("plain"),
+        work.join("whole").join("deep"),
     ];
-    let folders = ["stays", "loses"].map(|name| work.folder().join(name));
-    for (checkout, (id, name)) in folders.iter().zip(projects.iter().zip(["stays", "loses"])) {
+    for (checkout, (id, name)) in folders.iter().zip(projects.iter().zip(names)) {
         let project = format!("id = \"{id}\"\nname = \"{name}\"\n");
         write(checkout, ".hive/project.toml", &project);
-        // The log names the checkout of a session by its git folder.
-        std::fs::create_dir(checkout.join(".git")).expect("a git folder");
+        std::fs::create_dir(checkout.join("src")).expect("a folder of the checkout");
     }
-    let [stays, loses] = &folders;
-    let starts = |serving: &Serving, session: &str, checkout: &Path| {
-        serving.hook(&serde_json::json!({
-            "hook_event_name": "SessionStart",
-            "session_id": session,
-            "cwd": checkout.display().to_string(),
-            "source": "startup",
-        }));
+    // The log names the top of a repository by its git folder.
+    for top in ["stays", "loses", "whole"] {
+        std::fs::create_dir(work.join(top).join(".git")).expect("a git folder");
+    }
+    let [stays, lose @ ..] = &folders;
+    let starts = |serving: &Serving, when: &str| {
+        // The one that keeps its file starts last, so the pass that decides it has asked the others.
+        for checkout in lose.iter().chain([stays]) {
+            let name = checkout.file_name().expect("a name").to_string_lossy();
+            serving.hook(&serde_json::json!({
+                "hook_event_name": "SessionStart",
+                "session_id": format!("{when}-{name}"),
+                "cwd": checkout.join("src").display().to_string(),
+                "source": "startup",
+            }));
+        }
     };
     let serving = Serving::start(Home::new("registry-kept").expect("a home of the test"));
-    starts(&serving, "first", loses);
-    starts(&serving, "second", stays);
+    starts(&serving, "before");
     let bound = Deadline::after(WAIT);
     let file = serving.home.folder().join("checkouts.json");
     while !std::fs::read_to_string(&file)
-        .is_ok_and(|kept| ["stays", "loses"].iter().all(|name| kept.contains(name)))
+        .is_ok_and(|kept| names.iter().all(|name| kept.contains(name)))
     {
         assert!(
             !bound.passed(),
-            "no scan kept both checkouts within {WAIT:?}"
+            "no scan kept the checkouts within {WAIT:?}"
         );
         serving.past_the_next_scan();
         pause(Duration::from_millis(20));
     }
-    std::fs::remove_file(loses.join(".hive").join("project.toml")).expect("the file goes");
+    for checkout in lose {
+        std::fs::remove_file(checkout.join(".hive").join("project.toml")).expect("the file goes");
+    }
 
     let serving = serving.restarted();
-    // The session that starts last is decided by a pass that has asked the one before it.
-    starts(&serving, "third", loses);
-    starts(&serving, "fourth", stays);
+    starts(&serving, "after");
     let bound = Deadline::after(WAIT);
     let of_the_other = loop {
         let (status, page) = serving.get("/v1/router/sessions?limit=100");
@@ -1024,13 +1035,17 @@ fn a_restart_ends_no_wait_for_a_checkout_that_lost_its_project_file() {
         assert!(!bound.passed(), "no pass decided within {WAIT:?}: {page}");
         pause(Duration::from_millis(20));
     };
-    let [decision] = of_the_other.as_slice() else {
-        panic!("one session is filed as unfiled work: {of_the_other:?}");
-    };
-    assert!(
-        !decision.contains("\"decided\""),
-        "a session waits for the project file that its checkout lost: {decision}"
+    assert_eq!(
+        of_the_other.len(),
+        lose.len(),
+        "each is filed as unfiled work"
     );
+    for decision in of_the_other {
+        assert!(
+            !decision.contains("\"decided\""),
+            "a session waits for the project file that its checkout lost: {decision}"
+        );
+    }
     serving.stop();
 }
 

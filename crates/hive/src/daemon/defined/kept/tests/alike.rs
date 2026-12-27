@@ -62,53 +62,42 @@ use Is::{Pinned, Unpinned, Waits};
 enum Given {
     /// Both the same.
     Both(Is),
-    /// Shadow mode asks by the top of the checkout of git, and a worker is asked by the nearest checkout. This row is to
-    /// be `Both` of the second once shadow mode asks by the nearest one as well. A launch that Hive makes goes by the
-    /// nearest checkout that has a project file.
-    ByGit(Is, Is),
-    /// The home lists the checkout for the project, and it lost a project file of its own. A launch that Hive makes sees
-    /// no checkout without its file, so it goes on by the home and is pinned. Shadow mode and a worker wait for the file.
-    /// This row is to be `Both` once all are asked by one door to the files.
+    /// The home lists the folder for the project. The checkout there lost its own project file, or one above it did. A
+    /// launch that Hive makes sees no checkout without its file, so it goes on by the home and is pinned. Shadow mode and
+    /// a worker wait for the file. Where a checkout above lost its own, this row is to be `Both(Pinned)` once the list of
+    /// the home goes before what stands above the folder, and each is to be `Both` once all are asked by one door to the
+    /// files.
     ByHome,
-    /// The home lists the folder for the project, and a worker still waits for a folder above it that lost its project
-    /// file, since the list is asked only where git names the folder and no checkout is held in it. No launch waits.
-    /// This row is to be `Both(Pinned)` once the list of the home goes before what stands above the folder.
-    Above,
     /// What the home keeps of the checkouts is not asked for each worker, and not for each launch. This row is to be
     /// `Both(Waits)` once it is asked for all work.
     Kept(Is, Is),
-    /// Nothing stands at the checkout, and a new daemon reads no file of its project. A worker waits, since the log
-    /// names the checkout, and a launch goes on, since a checkout that nobody holds is none. This row is to be
-    /// `Both(Waits)` once work of a project that is gone waits for the person.
-    GoneWithIt,
-    /// The only project file of the project says another place for it, or is away and the work is elsewhere. Nobody
-    /// keeps the place that the project had, so both go past the pin. This row is to be `Both(Waits)` once work of a
-    /// project that moved or is gone waits for the person.
+    /// The only project file of the project says another place for it, or is gone and the work is elsewhere. Shadow mode
+    /// asks by the place that the home keeps, and waits for the person. A worker and a launch that Hive makes are not
+    /// asked by it yet, and go past the pin. This row is to be `Both(Waits)` once they are.
     PastThePin,
-    /// Nobody was in the main checkout before, and a worker is the first to ask for it. A launch before that goes by
-    /// what the worktree says alone, and one after it as the worker does.
-    Unmet,
+    /// The home lists the repository for the project, and the folder above it lost its own project file. A worker is
+    /// asked by the list, and shadow mode waits for the project that is gone from the folder above. This row is to be
+    /// `Both(Pinned)` once shadow mode is asked by the list as well.
+    Listed,
 }
-use Given::{Above, Both, ByGit, ByHome, GoneWithIt, Kept, PastThePin, Unmet};
+use Given::{Both, ByHome, Kept, Listed, PastThePin};
 
 impl Given {
     /// What a launch is given by shadow mode, a worker then, and a launch by shadow mode after it.
     fn each(self) -> [Is; 3] {
         match self {
             Both(both) => [both, both, both],
-            ByGit(launch, worker) | Kept(launch, worker) => [launch, worker, launch],
+            Kept(launch, worker) => [launch, worker, launch],
             ByHome => [Waits; 3],
-            Above => [Pinned, Waits, Pinned],
-            GoneWithIt => [Unpinned, Waits, Unpinned],
-            PastThePin => [Unpinned; 3],
-            Unmet => [Unpinned, Pinned, Pinned],
+            PastThePin => [Waits, Unpinned, Waits],
+            Listed => [Waits, Pinned, Waits],
         }
     }
 
     /// Whether `launch` is what a launch that Hive makes is given, or `None` where Hive launches nothing.
     fn is_by_hive(self, launch: Option<Is>) -> bool {
         match self {
-            ByHome | Above => launch == Some(Pinned),
+            ByHome => launch == Some(Pinned),
             _ => launch.is_none_or(|launch| launch == self.each()[1]),
         }
     }
@@ -256,7 +245,7 @@ const ROWS: &[Row] = &[
             &[("main", Office), ("main/till", Till)],
             &[("main/till", Gone)],
         ],
-        given: [Both(Waits), ByGit(Pinned, Waits)],
+        given: [Both(Waits), Both(Waits)],
         ..ROW
     },
     Row {
@@ -267,7 +256,7 @@ const ROWS: &[Row] = &[
             &[("main", Office), ("main/till", Till)],
             &[("main/till", Gone)],
         ],
-        given: [Both(Waits), ByGit(Pinned, Waits)],
+        given: [Both(Waits), Both(Waits)],
         between: Between::TakenOut("main/till"),
         again: Some([Both(Waits), Both(Pinned)]),
         ..ROW
@@ -302,28 +291,28 @@ const ROWS: &[Row] = &[
             ],
             &[("main/till", Gone)],
         ],
-        given: [ByGit(Pinned, Waits), ByGit(Pinned, Waits)],
+        given: [Both(Waits), Both(Waits)],
         ..ROW
     },
     Row {
         state: "below another, broken as the session began",
         at: ("main/till", "main/till"),
         files: [&[("main", Office), ("main/till", Broken)], &[]],
-        given: [ByGit(Pinned, Waits), ByGit(Pinned, Waits)],
+        given: [Both(Waits), Both(Waits)],
         ..ROW
     },
     Row {
         state: "below one that is broken",
         at: ("main/till", "main/till"),
         files: [&[("main", Broken), ("main/till", Shop)], &[]],
-        given: [ByGit(Waits, Pinned), ByGit(Waits, Pinned)],
+        given: [Both(Pinned), Both(Pinned)],
         ..ROW
     },
     Row {
         state: "below one that is deleted",
         at: ("main/till", "main/till"),
         files: [&[("main", Office), ("main/till", Shop)], &[("main", Gone)]],
-        given: [ByGit(Waits, Pinned), ByGit(Waits, Pinned)],
+        given: [Both(Pinned), Both(Pinned)],
         ..ROW
     },
     Row {
@@ -366,7 +355,7 @@ const ROWS: &[Row] = &[
             &[("main", Shop), ("tree", Broken)],
             &[("tree", Another), ("main", Another)],
         ],
-        given: [Both(Waits), Both(Unpinned)],
+        given: [Both(Waits), PastThePin],
         ..ROW
     },
     Row {
@@ -391,7 +380,7 @@ const ROWS: &[Row] = &[
             &[("main", Office), ("tree/till", Broken)],
             &[("tree/till", Another)],
         ],
-        given: [ByGit(Unpinned, Waits), Both(Unpinned)],
+        given: [Both(Waits), Both(Unpinned)],
         ..ROW
     },
     Row {
@@ -424,19 +413,18 @@ const ROWS: &[Row] = &[
         ..ROW
     },
     Row {
+        // The main checkout still gives the shop its place, and a new session is one of the other project.
         state: "a worktree that says another project later",
         at: ("tree", "tree"),
         met: &["main"],
         files: [&[("main", Shop), ("tree", Shop)], &[("tree", Another)]],
-        given: [Both(Pinned), Both(Unpinned)],
+        given: [Both(Pinned), PastThePin],
         ..ROW
     },
     Row {
         state: "a worktree that disagrees with a main checkout which nobody met",
         at: ("tree", "tree"),
         files: [&[("main", Shop), ("tree", Top)], &[]],
-        given: [Unmet, Both(Pinned)],
-        again: Some([Both(Pinned); 2]),
         ..ROW
     },
     Row {
@@ -472,14 +460,28 @@ const ROWS: &[Row] = &[
             &[("main", Shop), ("main/nested", Shop)],
             &[("main/nested", Another)],
         ],
-        given: [Both(Pinned), Both(Unpinned)],
+        given: [Both(Pinned), PastThePin],
+        ..ROW
+    },
+    Row {
+        state: "a main checkout that says another project later, beside a worktree",
+        met: &["tree"],
+        files: [&[("main", Shop), ("tree", Shop)], &[("main", Another)]],
+        given: [Both(Pinned), PastThePin],
+        ..ROW
+    },
+    Row {
+        state: "a clone that says another project later",
+        met: &["clone"],
+        files: [&[("clone", Shop), ("main", Shop)], &[("main", Another)]],
+        given: [Both(Pinned), PastThePin],
         ..ROW
     },
     Row {
         state: "a folder of no repository, broken as the session began",
         at: ("plain", "plain"),
         files: [&[("plain", Broken)], &[]],
-        given: [ByGit(Unpinned, Waits), ByGit(Unpinned, Waits)],
+        given: [Both(Waits), Both(Waits)],
         ..ROW
     },
     Row {
@@ -492,7 +494,7 @@ const ROWS: &[Row] = &[
         state: "a folder of no repository, deleted",
         at: ("plain", "plain"),
         files: [&[("plain", Shop)], &[("plain", Gone)]],
-        given: [ByGit(Unpinned, Waits), ByGit(Unpinned, Waits)],
+        given: [Both(Waits), Both(Waits)],
         ..ROW
     },
     Row {
@@ -501,6 +503,7 @@ const ROWS: &[Row] = &[
         at: ("plain/desk", "plain/desk"),
         met: &["plain"],
         files: [&[("plain", Another)], &[("plain", Gone)]],
+        given: [Listed, Listed],
         ..ROW
     },
     Row {
@@ -528,7 +531,7 @@ const ROWS: &[Row] = &[
             &[("plain", Another), ("plain/desk", Shop)],
             &[("plain", Gone)],
         ],
-        given: [Above, Above],
+        given: [ByHome, ByHome],
         ..ROW
     },
     Row {
@@ -536,21 +539,21 @@ const ROWS: &[Row] = &[
         at: ("plain/garden", "plain/garden"),
         met: &["plain"],
         files: [&[("plain", Another)], &[("plain", Gone)]],
-        given: [Above, Above],
+        given: [ByHome, ByHome],
         ..ROW
     },
     Row {
         state: "gone with its folder",
         files: [&[("main", Shop)], &[]],
         between: Between::Goes("main"),
-        again: Some([GoneWithIt; 2]),
+        again: Some([Both(Waits); 2]),
         ..ROW
     },
     Row {
         state: "work elsewhere of one whose only file is deleted",
         at: ("main", "plain"),
         files: [&[("main", Shop)], &[("main", Gone)]],
-        given: [PastThePin, PastThePin],
+        given: [PastThePin, Both(Unpinned)],
         ..ROW
     },
     Row {
@@ -700,7 +703,7 @@ fn sides(watching: &Watching, facts: &Facts, place: &Place) -> [OfRoutes; 3] {
     let launch = || {
         let checkouts = watching.checkouts(None);
         let _ = checkouts.below(&place.folder);
-        (checkouts.policies()).policy(facts, place.checkout.as_ref())
+        (checkouts.policies()).policy(facts, Some(&place.folder))
     };
     let before = launch();
     let stands = watching.grounds(None).stands(Some(place));
@@ -788,6 +791,51 @@ fn a_worker_is_the_first_to_ask_in_a_kept_checkout_that_no_start_has_read() {
         let given = sides(&watching, &first, &place);
         assert_eq!(given.each_ref().map(is), [wanted; 3], "{RULE}");
     }
+}
+
+/// The kept checkout is a worktree here, and its main checkout is read before it, by whose file the project has its
+/// place.
+#[test]
+fn a_kept_worktree_that_no_start_has_read_comes_behind_its_main_checkout() {
+    let world = World::new("kept-tree-not-read");
+    world.repositories();
+    world.says(&[("main", Shop), ("tree", Top)]);
+    let [main, tree] = ["main", "tree"].map(|name| world.at(name));
+    world.keep(&[&tree]);
+    let silent = Silent {
+        folder: text(&tree),
+        answers: AtomicBool::new(false),
+    };
+    let silent = Arc::new(silent);
+    let places = Arc::clone(&silent) as Arc<dyn Resolve>;
+    let (watching, _) = world.start_on(Arc::new(FilesOnDisk), places);
+    assert_eq!(watching.registry().repositories().len(), 0, "{RULE}");
+    silent.answers.store(true, Ordering::SeqCst);
+    watching.grounds(None).stands(Some(&place(&tree)));
+    let read = watching.registry().repositories();
+    assert_eq!(read, [main, tree], "{RULE}");
+}
+
+/// The kept worktree lost its project file as well, so nothing at its folder says that a checkout is there. A session
+/// brings the main checkout all the same, before the worktree.
+#[test]
+fn a_session_in_a_kept_worktree_that_lost_its_file_brings_the_main_checkout() {
+    let world = World::new("kept-tree-without-a-file");
+    world.repositories();
+    world.says(&[("main", Shop), ("tree", Shop), ("tree", Gone)]);
+    let [main, tree] = ["main", "tree"].map(|name| world.at(name));
+    world.keep(&[&tree]);
+    let silent = Arc::new(Silent {
+        folder: text(&tree),
+        answers: AtomicBool::new(false),
+    });
+    let places = Arc::clone(&silent) as Arc<dyn Resolve>;
+    let (watching, _) = world.start_on(Arc::new(FilesOnDisk), places);
+    assert_eq!(watching.registry().repositories().len(), 0, "{RULE}");
+    silent.answers.store(true, Ordering::SeqCst);
+    let _ = watching.checkouts(None).below(&text(&tree));
+    let read = watching.registry().repositories();
+    assert_eq!(read, [main, tree], "{RULE}");
 }
 
 /// Each state is asked while the daemon that met it runs, and after a restart.

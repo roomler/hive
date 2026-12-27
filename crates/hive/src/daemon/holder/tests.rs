@@ -1752,8 +1752,8 @@ mod system {
     use super::*;
     use crate::daemon::harness::testing::Claude;
     use crate::daemon::inbox::sender::{
-        Commanded, Learns, NotThePersons, Persons, Sender, Sessions, Unsure, not_the_persons,
-        not_the_persons_by_a_page, sender_of,
+        Commanded, Confirms, Learns, NotThePersons, Persons, Sender, Sessions, Unsure,
+        not_the_persons, not_the_persons_by_a_page, sender_of,
     };
     use crate::daemon::sources::{self, Seen};
     use crate::daemon::watch::{self, Watched};
@@ -2420,7 +2420,7 @@ mod system {
         let item = hive_core::needs::NeedsYouId::new(Timestamp::MIN, [7; RANDOM_BYTES]);
         [
             Persons::Item(item),
-            Persons::Rules,
+            Persons::Confirms(Confirms::Rules),
             Persons::Prompt(session(2)),
             Persons::Command(Commanded::Launch),
             Persons::Command(Commanded::Stop(session(2))),
@@ -4125,7 +4125,7 @@ mod linux {
     #[test]
     fn who_sends_is_told_at_a_login_with_a_capability_that_the_daemon_does_not_hold() {
         use crate::daemon::inbox::sender::{
-            Commanded, Persons, not_the_persons, not_the_persons_by_a_page,
+            Commanded, Confirms, Persons, not_the_persons, not_the_persons_by_a_page,
         };
 
         let the_sessions = Whose::Session(session(1), 30);
@@ -4168,7 +4168,11 @@ mod linux {
                         assert_eq!(open, taken, "{sends:?}, {node:?}: {step:?}");
                     }
                     let stop = Persons::Command(Commanded::Stop(session(1)));
-                    for asked in [Persons::Prompt(session(1)), Persons::Rules, stop] {
+                    for asked in [
+                        Persons::Prompt(session(1)),
+                        Persons::Confirms(Confirms::Rules),
+                        stop,
+                    ] {
                         let by_a_page = not_the_persons_by_a_page(told, asked, None, closed);
                         let taken = [Whose::NoSession, hidden].contains(&whose);
                         assert_eq!(by_a_page.is_none(), taken, "{sends:?}, {node:?}: {asked:?}");
