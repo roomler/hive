@@ -40,8 +40,10 @@ use std::time::Duration;
 
 use hive_core::clock::Clock;
 use hive_core::id::SessionId;
+use hive_core::place::System;
 use hive_core::time::Timestamp;
 use hive_rules::contract::{Ask, SanitizerRules};
+use hive_rules::guard::launches::records::Records;
 use hive_rules::guard::{CacheClocks, CacheNow};
 use hive_rules::list::asker::{Asked, Asker};
 use hive_rules::sanitizer::rules::Guards;
@@ -142,6 +144,7 @@ impl Rules {
             profiles,
             takes_answers,
             spawns,
+            records: records_of(home, std::env::home_dir().as_deref()),
         };
         let definitions = read.as_ref().ok().cloned();
         let (asker, started) = start::start(home, of(guards.as_ref()), read, &handles)?;
@@ -326,6 +329,19 @@ impl CacheClocks for Caches {
         let cache = (*self.0.lock().unwrap_or_else(PoisonError::into_inner))?;
         (cache.session == session && cache.at == at).then_some(cache.cache)
     }
+}
+
+/// Where the records of the sessions that the daemon of `home` launched stand, for the person whose folder is
+/// `user`: by the name of the home that the daemon was given, and by the one to which its links lead. The disk is
+/// asked here, at the start of the daemon, and by no call.
+fn records_of(home: &Path, user: Option<&Path>) -> Option<Records> {
+    let named = std::path::absolute(home).ok();
+    let led = std::fs::canonicalize(home).ok();
+    let homes: Vec<&str> = [&named, &led]
+        .into_iter()
+        .filter_map(|home| home.as_deref()?.to_str())
+        .collect();
+    Records::of(System::here(), &homes, user.and_then(Path::to_str))
 }
 
 /// The line that says that the table of the list in force was not published in `home`, where it

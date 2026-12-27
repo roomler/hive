@@ -14,6 +14,7 @@ use hive_rules::list::defined::Act;
 use hive_rules::sanitizer::rules::{Look, PROMPT, RESULT};
 
 use super::*;
+use crate::daemon::launched::part::SESSIONS;
 use crate::rules::making::tests::{ANSWERS, Home, Levels, deny, name, runs, spawns_a_worker};
 use crate::rules::making::{Holding, NoProfiles};
 use crate::rules::order::Settings;
@@ -280,7 +281,7 @@ fn what_the_list_gave_no_answer_to_is_searched_by_nobody_else() {
 }
 
 /// A daemon that takes the person's answers refuses the call that would give one, and the one that would give
-/// their yes to a launch, from its start, with no file of rules, and after each scan that puts another list in
+/// their yes to a launch, and those that remove or write the records of its sessions, from its start, with no file of rules, and after each scan that puts another list in
 /// force. A daemon that takes none has no such rules.
 #[test]
 fn the_answers_stay_the_persons_wherever_the_daemon_takes_them() {
@@ -294,10 +295,18 @@ fn the_answers_stay_the_persons_wherever_the_daemon_takes_them() {
         )
         .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(said, Vec::<String>::new());
+        // The folder by the name that the part of the daemon gives it which holds the sessions.
+        let records = home.path().join(SESSIONS);
+        let removes = format!("rm -rf '{}'", records.display());
+        let led = fs::canonicalize(home.path()).unwrap_or_else(|error| panic!("{error}"));
+        let writes = led.join(SESSIONS).join("one").join("tree.json");
+        let writes = format!("echo '{{}}' > '{}'", writes.display());
         let refused = |rules: &Rules| {
             let by = [
                 (ANSWERS, guard::answers::NAME),
                 ("hive steer launch .", guard::launches::NAME),
+                (removes.as_str(), guard::launches::NAME),
+                (writes.as_str(), guard::launches::NAME),
             ];
             by.map(|(command, rule)| {
                 let asked = rules.asker().ask(runs(command), WITHIN);
@@ -307,7 +316,7 @@ fn the_answers_stay_the_persons_wherever_the_daemon_takes_them() {
                 refused_by(&answer.go, rule)
             })
         };
-        assert_eq!(refused(&rules), [takes; 2], "at the start");
+        assert_eq!(refused(&rules), [takes; 4], "at the start");
         let elsewhere = Definitions {
             rules: vec![deny(
                 "no-prompt",
@@ -321,8 +330,32 @@ fn the_answers_stay_the_persons_wherever_the_daemon_takes_them() {
             &go_at(&rules, Point::PromptSubmitted),
             "no-prompt"
         ));
-        assert_eq!(refused(&rules), [takes; 2], "after a scan");
+        assert_eq!(refused(&rules), [takes; 4], "after a scan");
     }
+}
+
+/// The records are known by the name of the home that the daemon was given, by the folder to which its links lead, and
+/// from the folder of the person on.
+#[test]
+fn the_records_are_known_by_each_way_to_the_home() {
+    let folder = Home::new("daemon-records");
+    let (home, given) = (folder.path().join("home"), folder.path().join("given"));
+    fs::create_dir(&home).unwrap_or_else(|error| panic!("{error}"));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&home, &given).unwrap_or_else(|error| panic!("{error}"));
+    #[cfg(not(unix))]
+    fs::create_dir(&given).unwrap_or_else(|error| panic!("{error}"));
+    let records = records_of(&given, Some(folder.path()));
+    let rule = guard::launches::LaunchesAreThePersons::new(records);
+    let is_refused = |command: &str| {
+        let verdict = hive_rules::contract::Rule::evaluate(&rule, &runs(command));
+        verdict.is_some()
+    };
+    let removes = |home: &Path| format!("rm -rf '{}'", home.join(SESSIONS).display());
+    assert!(is_refused(&removes(&given)), "by the name that was given");
+    assert!(is_refused("rm -rf ~/given/sessions"), "from the person on");
+    assert_eq!(is_refused(&removes(&home)), cfg!(unix), "by its links");
+    assert!(!is_refused(&removes(folder.path())), "beside the home");
 }
 
 #[test]

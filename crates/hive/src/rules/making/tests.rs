@@ -59,6 +59,7 @@ pub(in crate::rules) fn handles() -> Handles {
         profiles: Arc::new(NoProfiles),
         takes_answers: false,
         spawns: Arc::new(NoSpawns),
+        records: None,
     }
 }
 

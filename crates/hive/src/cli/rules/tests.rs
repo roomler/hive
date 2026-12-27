@@ -162,6 +162,7 @@ fn a_file_that_makes_no_list_is_said_with_its_line_the_list_in_force_and_the_cod
             profiles: Arc::new(making::NoProfiles),
             takes_answers: false,
             spawns: Arc::new(NoSpawns),
+            records: None,
         },
     )
     .unwrap_or_else(|refused| panic!("{refused}"));
@@ -280,6 +281,7 @@ fn the_rules_of_what_is_the_persons_are_printed_where_the_daemon_holds_them() {
                 profiles: Arc::new(making::NoProfiles),
                 takes_answers,
                 spawns: Arc::new(NoSpawns),
+                records: None,
             },
         )
         .unwrap_or_else(|refused| panic!("{refused}"));
@@ -312,6 +314,7 @@ fn the_rules_of_the_sanitizer_are_printed_where_the_daemon_holds_them() {
             profiles: Arc::new(making::NoProfiles),
             takes_answers: false,
             spawns: Arc::new(NoSpawns),
+            records: None,
         };
         let list = making::make(sanitizer, &definitions, &handles)
             .unwrap_or_else(|refused| panic!("{refused}"));
@@ -344,6 +347,7 @@ fn a_rule_of_the_file_with_that_name_does_not_switch_it_on() {
         profiles: Arc::new(making::NoProfiles),
         takes_answers: false,
         spawns: Arc::new(NoSpawns),
+        records: None,
     };
     let list = making::make(SanitizerRules::of_this_build(), &definitions, &handles)
         .unwrap_or_else(|refused| panic!("{refused}"));
@@ -377,6 +381,7 @@ fn the_list_that_the_daemon_holds_is_said() {
         profiles: Arc::new(making::NoProfiles),
         takes_answers: false,
         spawns: Arc::new(NoSpawns),
+        records: None,
     };
     let list = making::make(SanitizerRules::of_this_build(), &definitions, &handles)
         .unwrap_or_else(|refused| panic!("{refused}"));

@@ -14,6 +14,7 @@ use hive_core::event::placement::Level;
 use hive_rules::contract::{Point, Rule};
 use hive_rules::guard::answers::AnswersAreThePersons;
 use hive_rules::guard::launches::LaunchesAreThePersons;
+use hive_rules::guard::launches::records::Records;
 use hive_rules::guard::unread::UnreadPart;
 use hive_rules::guard::{CacheClocks, CacheGuard, GuardSettings};
 
@@ -42,6 +43,9 @@ pub struct Handles {
     pub takes_answers: bool,
     /// What becomes of a worker that a session is about to spawn, from the router's enforcement.
     pub spawns: Arc<dyn Spawns>,
+    /// Where the records of the launched sessions stand, which no session writes, or `None` where the list is
+    /// made to be shown and asked nothing.
+    pub records: Option<Records>,
 }
 
 /// The rules built into Hive, in order: those that are on whatever the file says, then those that
@@ -60,7 +64,9 @@ pub fn whatever_the_file_says(handles: &Handles) -> Vec<Arc<dyn Rule>> {
     if handles.takes_answers {
         rules.push(Arc::new(AnswersAreThePersons::new()));
         // Steer is what launches as well.
-        rules.push(Arc::new(LaunchesAreThePersons::new()));
+        rules.push(Arc::new(LaunchesAreThePersons::new(
+            handles.records.clone(),
+        )));
     }
     rules
 }
