@@ -254,7 +254,7 @@ fn add<K: Ord>(sums: &mut BTreeMap<K, Sum>, key: K, line: &Sum) {
 
 /// What is held for one worker.
 #[derive(Clone, PartialEq, Debug)]
-struct Holder {
+pub struct Holder {
     /// The session that called the worker.
     session: SessionId,
     /// The call, as the harness names it.
@@ -316,6 +316,19 @@ impl Holds {
     pub fn given_back(&mut self, session: SessionId, call: &ExternalId) {
         self.0
             .retain(|one| one.session != session || one.call != *call);
+    }
+
+    /// What is held for the call `call` of `session` holds no more. It is given to the caller, who may have it hold
+    /// again ([`Self::again`]).
+    pub fn let_go(&mut self, session: SessionId, call: &ExternalId) -> Option<Holder> {
+        let of = |one: &Holder| one.session == session && one.call == *call;
+        let at = self.0.iter().position(of)?;
+        Some(self.0.remove(at))
+    }
+
+    /// What [`Self::let_go`] gave holds again, from the time on at which it was taken.
+    pub fn again(&mut self, held: Holder) {
+        self.0.push(held);
     }
 
     /// Lets go of each hold whose worker is done, and of each whose time is over at `at`, on either

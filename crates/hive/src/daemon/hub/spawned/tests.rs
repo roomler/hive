@@ -3207,8 +3207,8 @@ fn a_call_that_the_end_of_its_turn_closed_holds_again_as_its_hook_comes() {
     }
 }
 
-/// The end of a turn whose batch is not written did not come: the call that it closed waits again, and is closed as the
-/// end comes again. What was held for the call is not taken again meanwhile ([`Back::Ended`]).
+/// The end of a turn whose batch is not written did not come: the call that it closed waits again with what is held for
+/// it, and is closed as the end comes again.
 #[test]
 fn a_call_waits_again_where_the_end_of_its_turn_is_not_written() {
     let mut played = played(for_one("hub-end-not-kept"), Some(Level::Enforce));
@@ -3219,9 +3219,41 @@ fn a_call_waits_again_where_the_end_of_its_turn_is_not_written() {
     played.appends_fail.store(1, Ordering::SeqCst);
     let (status, _) = played.posted(of_the_call + 1, true, end.clone());
     assert_ne!(status, 200, "the store fails the batch");
-    assert_eq!(played.desk.stands(), (1, 0), "{RULES}");
+    assert_eq!(played.desk.stands(), (1, 1), "{RULES}");
     let (status, _) = played.posted(of_the_call + 1, true, end);
     assert_eq!((status, played.desk.stands()), (200, (0, 0)), "{RULES}");
+}
+
+/// The daemon took the call, the turn ended, and the result of the call comes alone after that, as where the daemon was
+/// away for a moment and its hook lay in the spool. The result names a worker, so that one runs: what the end of the
+/// turn gave back is held for it again, until it has ended, and the log holds the decision of its call.
+#[test]
+fn a_result_that_comes_after_the_end_of_its_turn_takes_the_hold_of_its_call_again() {
+    let mut played = played(for_one("hub-late-result"), Some(Level::Enforce));
+    let told = played.spawns("toolu_1");
+    assert_eq!(told["updatedInput"]["model"], "opus", "{RULES}: {told}");
+    played.posts(json!({ "hook_event_name": "Stop", "prompt_id": "p1" }));
+    assert_eq!(played.desk.stands(), (0, 0), "{RULES}");
+    let mut result = result("toolu_1", "a1", model("opus").as_str());
+    result["tool_response"]["status"] = json!("async_launched");
+    played.posts(result);
+    let (stands, events) = (played.desk.stands(), played.enforced());
+    let told = played.spawns("toolu_2");
+    let second = told["permissionDecision"].as_str();
+    assert_eq!(
+        (stands, events, second),
+        ((0, 1), vec!["decided"], Some("deny")),
+        "{RULES}: {told}"
+    );
+    for event in ["SubagentStart", "SubagentStop"] {
+        played.posts(json!({
+            "hook_event_name": event,
+            "agent_id": "a1",
+            "agent_type": "reviewer",
+        }));
+    }
+    let told = played.spawns("toolu_3");
+    assert_ne!(told["permissionDecision"], "deny", "{RULES}: {told}");
 }
 
 /// The rule says its level of the call of another session as well, as where it answers that one too late. A call
