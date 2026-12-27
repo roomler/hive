@@ -85,6 +85,9 @@ impl Server for Mock {
     }
 }
 
+/// The file of the home of a daemon that says that it starts, there until it serves.
+const STARTING_FILE: &str = "starting.json";
+
 /// The file of the home of a daemon that holds its standard output.
 const OUT: &str = "daemon.out";
 
@@ -95,8 +98,10 @@ const ERR: &str = "daemon.err";
 /// `hive daemon --until-stdin-ends` on a temporary home of its own, through the process layer.
 ///
 /// It starts as a person starts it, with [`HOME_VAR`] naming its home, and the runner knows that
-/// it serves once its `api.json` lies whole in that home: the daemon writes the file after it
-/// bound its port. It stops at the end of its standard input, which is how the process layer ends
+/// it serves once its `api.json` lies whole in that home and its `starting.json` does not. A daemon
+/// whose start takes longer than a moment writes `api.json` while it still reads its events, and
+/// answers every request `503 busy` until it serves. The word that it starts stands in the home
+/// before that file does, and goes once it serves. It stops at the end of its standard input, which is how the process layer ends
 /// a program on every system ([`Daemon::stop`]). Its standard output and error go to files of its
 /// home, and a failure shows its standard error. Where no stop came, the drop ends it as the
 /// process layer ends what is left, and then removes its home.
@@ -141,9 +146,9 @@ impl Daemon {
     }
 
     /// Starts the command that `command` makes for a new temporary home, and waits within `wait`
-    /// until a whole `api.json` lies in that home. A program that ends first, or that writes none
-    /// within the wait, is ended, and the error says what came and what the program wrote on its
-    /// standard error.
+    /// until it serves (the type's doc). A program that ends first, or that does not serve within
+    /// the wait, is ended, and the error says what came and what the program wrote on its standard
+    /// error.
     pub fn start_with(wait: Duration, command: impl FnOnce(&Path) -> Command) -> io::Result<Self> {
         let home = Home::new("daemon")?;
         let out = File::create(home.folder().join(OUT))?;
@@ -155,19 +160,22 @@ impl Daemon {
             .map(|started| started.id())
             .ok_or_else(|| io::Error::other("the group holds no daemon at the place it gave"))?;
         let path = home.folder().join(API_FILE);
+        let starting = home.folder().join(STARTING_FILE);
         let came = process::until(wait, TICK, || {
             // The daemon moves a whole file into place, so a file that does not read is one
-            // that is not there yet.
+            // that is not there yet. Its word is looked for after the file: it stands before the
+            // file does, so where the file is there and the word is not, the start is over.
             if let Some(file) = fs::read(&path)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<ApiFile>(&bytes).ok())
+                && matches!(starting.try_exists(), Ok(false))
             {
                 return Some(Ok(file));
             }
             match group.at(at).map(process::Proc::exited) {
                 Some(Ok(None)) => None,
                 Some(Ok(Some(code))) => Some(Err(format!(
-                    "the daemon ended with the exit code {code} before it wrote {API_FILE}"
+                    "the daemon ended with the exit code {code} before it served"
                 ))),
                 Some(Err(error)) => Some(Err(format!(
                     "the system did not say whether the daemon still runs: {error}"
@@ -186,7 +194,10 @@ impl Daemon {
                 });
             }
             Some(Err(why)) => why,
-            None => format!("the daemon wrote no whole {API_FILE} within {wait:?}"),
+            None => match fs::read_to_string(&starting) {
+                Ok(word) => format!("the daemon still starts after {wait:?}, and says {word}"),
+                Err(_) => format!("the daemon wrote no whole {API_FILE} within {wait:?}"),
+            },
         };
         let ended = group.end(at, Duration::ZERO);
         let errors = fs::read_to_string(home.folder().join(ERR)).unwrap_or_default();
@@ -324,12 +335,20 @@ mod tests {
     /// The file of the home of [`stands_for_a_daemon`] that names the id of its process.
     const PID_FILE: &str = "pid";
 
-    /// The daemon of [`a_daemon_serves_once_its_api_file_is_whole_and_stops_at_the_end_of_its_input`]
-    /// and of [`a_daemon_names_the_process_that_it_started`]: this test executable, run with this
-    /// test alone, binds a port of the loopback and moves an `api.json` that names it into the
-    /// home that [`HOME_VAR`] names, as the daemon does once it is bound, after it wrote the id of
-    /// its process into [`PID_FILE`] of the home. At the end of its standard input it removes the
-    /// file and ends with 0. It does nothing where no home was given, as in a run of every test.
+    /// The file of the home of [`stands_for_a_daemon`] that makes its start a long one, where the
+    /// test laid it there.
+    const LONG_FILE: &str = "long";
+
+    /// How often [`stands_for_a_daemon`] says how far its long start is: many looks of the kit.
+    const STEPS: u32 = 10;
+
+    /// The daemon of the tests of this module: this test executable, run with this test alone,
+    /// binds a port of the loopback and moves an `api.json` that names it into the home that
+    /// [`HOME_VAR`] names, as the daemon does once it is bound, after it wrote the id of its process
+    /// into [`PID_FILE`] of the home. Where [`LONG_FILE`] lies in the home, its word that it starts
+    /// stands there before that file and until all its steps are said, as in a long start of the
+    /// daemon. At the end of its standard input it removes the file and ends with 0. It does nothing
+    /// where no home was given, as in a run of every test.
     #[test]
     #[ignore = "a daemon that a test of this module runs; it serves nothing"]
     fn stands_for_a_daemon() {
@@ -352,10 +371,25 @@ mod tests {
             proof: ProofKey::from_bytes(draw()),
         })
         .unwrap_or_else(|error| panic!("an api.json writes: {error}"));
-        let partial = home.join("api.json.partial");
-        fs::write(&partial, text).unwrap_or_else(|error| panic!("no file writes: {error}"));
-        fs::rename(&partial, home.join(API_FILE))
-            .unwrap_or_else(|error| panic!("the file moves into place: {error}"));
+        let lay = |name: &str, text: &str| {
+            let partial = home.join("partial");
+            fs::write(&partial, text).unwrap_or_else(|error| panic!("no file writes: {error}"));
+            fs::rename(&partial, home.join(name))
+                .unwrap_or_else(|error| panic!("the file moves into place: {error}"));
+        };
+        let long = home.join(LONG_FILE).exists();
+        if long {
+            lay(STARTING_FILE, "0");
+        }
+        lay(API_FILE, &text);
+        if long {
+            for step in 1..=STEPS {
+                process::pause(TICK);
+                lay(STARTING_FILE, &step.to_string());
+            }
+            fs::remove_file(home.join(STARTING_FILE))
+                .unwrap_or_else(|error| panic!("the word of the start goes: {error}"));
+        }
         let mut input = Vec::new();
         let _ = std::io::stdin().read_to_end(&mut input);
         fs::remove_file(home.join(API_FILE))
@@ -405,6 +439,28 @@ mod tests {
     }
 
     #[test]
+    fn a_daemon_that_still_says_that_it_starts_does_not_serve_yet() {
+        let run = this_test(vec![
+            stands_for_a_daemon_test(),
+            "--exact".to_owned(),
+            "--ignored".to_owned(),
+        ]);
+        let mut daemon = Daemon::start_with(WAIT, |home| {
+            fs::write(home.join(LONG_FILE), "").expect("the home takes a file");
+            run(home)
+        })
+        .unwrap_or_else(|why| panic!("the daemon of the test does not serve: {why}"));
+        assert!(
+            !daemon.home().join(STARTING_FILE).exists(),
+            "the wait ends once the word that the daemon starts is gone, and not at its api.json"
+        );
+        let stopped = daemon
+            .stop(WAIT)
+            .unwrap_or_else(|why| panic!("the daemon of the test does not stop: {why}"));
+        assert_eq!(stopped.ended, Ended::Exit(0), "{}", stopped.errors);
+    }
+
+    #[test]
     fn a_daemon_names_the_process_that_it_started() {
         let mut daemon = Daemon::start_with(
             WAIT,
@@ -446,7 +502,7 @@ mod tests {
             Ok(_) => panic!("a program that ends at once serves as a daemon"),
             Err(why) => assert!(
                 why.to_string()
-                    .contains("the daemon ended with the exit code 0 before it wrote api.json"),
+                    .contains("the daemon ended with the exit code 0 before it served"),
                 "{why}"
             ),
         }
