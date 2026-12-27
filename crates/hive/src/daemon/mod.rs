@@ -103,6 +103,7 @@ pub mod hook_key;
 pub mod hub;
 pub mod ids;
 pub mod import;
+pub mod in_time;
 pub mod inbox;
 pub mod install;
 pub mod keep;

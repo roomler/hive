@@ -58,6 +58,7 @@ use crate::rules::making::{Definitions, NoProfiles};
 use crate::rules::order::Settings;
 
 mod launches;
+mod scans;
 
 /// Where the rules are stated.
 const RULES: &str = "the module doc of crates/hive/src/daemon/hub/spawned.rs";

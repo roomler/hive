@@ -894,7 +894,7 @@ impl Watching {
                 })
                 .collect();
         for root in roots {
-            if is_gone(self.files.as_ref(), &root) {
+            if is_gone(self.scanned.files.as_ref(), &root) {
                 continue;
             }
             // A checkout that lost its file keeps the project that the file declared last.

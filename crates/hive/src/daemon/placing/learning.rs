@@ -20,6 +20,9 @@
 //!   ([`Unlearned::reads`]), so that whoever is refused again and again hears of which project it is. Where the
 //!   disk has to say first where a folder leads that a hook named (`super::came`), it is asked for that in the same
 //!   turn, each folder once. So a share that is away holds up one reading, and no lock of the daemon.
+//! - **A place that gives no answer** holds up its reading for two seconds, and the ones behind it are asked then
+//!   ([`InTime`]). It is being read until it answers, on a thread of its own, and no other reading asks it meanwhile.
+//!   So a launch that waits for the places waits for it, and hears whose it is, and nothing else does.
 //! - **The runs above a launch** are asked once more at each launch into a run below them, where no file of their
 //!   project was read ([`Unlearned::again`]): their folder may be there again by now, or have its file. It says
 //!   whether one of them has a cap, and nobody else reads it, since a folder without a file is no root of the
@@ -32,6 +35,7 @@
 //!   there.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use hive_core::id::{NodeId, ProjectId, RunId, SessionId, WorkspaceId};
@@ -41,6 +45,7 @@ use hive_store::projections::tree::places::Place;
 
 use super::files::{Grounds, Stands};
 use super::line::Lines;
+use crate::daemon::in_time::InTime;
 use crate::daemon::through::JobDoor;
 
 /// A folder that is being read, with the projects of the runs there.
@@ -55,6 +60,10 @@ pub struct Unlearned {
     asked: BTreeSet<(RunId, WorkspaceId)>,
     /// The places that a reading was to ask and whose folder nobody knew.
     unnamed: BTreeSet<WorkspaceId>,
+    /// The folders that gave no answer in time, each with the projects of the runs there.
+    silent: Vec<At>,
+    /// How a place is asked, so that one without an answer holds up no other.
+    asks: InTime,
     /// Held by the reading that asks them (the module doc).
     turn: Arc<Mutex<()>>,
     /// The folder of the place that this reading is at, with the projects of the runs there.
@@ -63,9 +72,17 @@ pub struct Unlearned {
 
 impl Unlearned {
     /// The folder that is being read now, as the log shows it, with the projects of the runs there, or `None` where
-    /// none is.
+    /// none is. One that gave no answer in time is being read until it gives one.
     pub fn reads(&self) -> Option<At> {
-        lock(&self.at).clone()
+        let mut silent = self.silent.iter();
+        let silent = silent.find(|(folder, _)| self.asks.is_silent(path_of(folder)));
+        lock(&self.at).clone().or_else(|| silent.cloned())
+    }
+
+    /// Asks each place by `asks`.
+    #[cfg(test)]
+    pub fn asking(&mut self, asks: InTime) {
+        self.asks = asks;
     }
 
     /// The places that no reading could ask, since nobody knew their folder when the last one was at them.
@@ -152,6 +169,7 @@ pub struct Learning {
     held: Arc<Mutex<Lines>>,
     turn: Arc<Mutex<()>>,
     at: Arc<Mutex<Option<At>>>,
+    asks: InTime,
     places: Vec<(Place, BTreeSet<(RunId, ProjectId)>)>,
 }
 
@@ -167,6 +185,7 @@ impl Learning {
         let mut known = lock(unlearned);
         let places = known.places(tree, here);
         let (turn, at) = (Arc::clone(&known.turn), Arc::clone(&known.at));
+        let asks = known.asks.clone();
         drop(known);
         (!places.is_empty()).then(|| Self {
             grounds: Arc::clone(grounds),
@@ -175,6 +194,7 @@ impl Learning {
             held: Arc::clone(held),
             turn,
             at,
+            asks,
             places,
         })
     }
@@ -184,21 +204,21 @@ impl Learning {
     pub fn but_for(mut self, place: Option<&Place>, stands: &Stands) -> Option<Self> {
         if let Some(at) = (self.places.iter()).position(|(of, _)| Some(of) == place) {
             let (place, runs) = self.places.remove(at);
-            self.asked(&place, &runs, stands);
+            self.learns_into().asked(&place, &runs, stands);
         }
         (!self.places.is_empty()).then_some(self)
     }
 
     /// Reads the files of each place, and learns which projects hold the runs there. Whether each was asked, now
-    /// or before, or `None` where another reading does so now, so that whoever asks again in a while knows more.
-    /// No lock of the daemon is held while a place is read.
+    /// or before, or `None` where one is still being read, by another reading or since it gave no answer in time, so
+    /// that whoever asks again in a while knows more. No lock of the daemon is held while a place is read.
     pub fn learns(self) -> Option<bool> {
         let _turn = match self.turn.try_lock() {
             Ok(turn) => turn,
             Err(TryLockError::Poisoned(turn)) => turn.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
-        let mut all = true;
+        let (mut all, mut is_read) = (true, true);
         for (place, runs) in &self.places {
             // Another reading may have asked it since these were named.
             let is_asked = {
@@ -209,20 +229,77 @@ impl Learning {
             if is_asked {
                 continue;
             }
+            let path = path_of(&place.folder);
+            if self.asks.is_silent(path) {
+                is_read = false;
+                continue;
+            }
             let projects = runs.iter().map(|(_, project)| *project).collect();
-            *lock(&self.at) = Some((place.folder.clone(), projects));
-            match self.through.stood(place, None) {
-                Some(stood) => self.asked(place, runs, &self.grounds.stands(Some(&stood))),
+            let at = (place.folder.clone(), projects);
+            *lock(&self.at) = Some(at.clone());
+            let one = One {
+                grounds: Arc::clone(&self.grounds),
+                through: self.through.clone(),
+                learns: self.learns_into(),
+                place: place.clone(),
+                runs: runs.clone(),
+            };
+            match self.asks.ask((path, path), |_| true, move || one.reads()) {
+                Some(is_named) => all &= is_named,
                 None => {
-                    lock(&self.unlearned).unnamed.insert(place.workspace);
-                    all = false;
+                    is_read = false;
+                    let silent = &mut lock(&self.unlearned).silent;
+                    silent.retain(|(folder, _)| *folder != at.0);
+                    silent.push(at);
                 }
             }
         }
         *lock(&self.at) = None;
-        Some(all)
+        is_read.then_some(all)
     }
 
+    fn learns_into(&self) -> Learns {
+        Learns {
+            unlearned: Arc::clone(&self.unlearned),
+            held: Arc::clone(&self.held),
+        }
+    }
+}
+
+/// A place that is read on a thread of its own, which goes on where nobody waits for it any more.
+struct One {
+    grounds: Arc<dyn Grounds>,
+    through: JobDoor,
+    learns: Learns,
+    place: Place,
+    runs: BTreeSet<(RunId, ProjectId)>,
+}
+
+impl One {
+    /// Reads the files of the place and learns what they say. Whether anybody knew its folder.
+    fn reads(self) -> bool {
+        let stood = self.through.stood(&self.place, None);
+        match &stood {
+            Some(stood) => {
+                let stands = self.grounds.stands(Some(stood));
+                self.learns.asked(&self.place, &self.runs, &stands);
+            }
+            None => {
+                let mut unlearned = lock(&self.learns.unlearned);
+                unlearned.unnamed.insert(self.place.workspace);
+            }
+        }
+        stood.is_some()
+    }
+}
+
+/// Where what the places say goes.
+struct Learns {
+    unlearned: Arc<Mutex<Unlearned>>,
+    held: Arc<Mutex<Lines>>,
+}
+
+impl Learns {
     /// Learns what `stands` for `place` says of the runs there.
     fn asked(&self, place: &Place, runs: &BTreeSet<(RunId, ProjectId)>, stands: &Stands) {
         let mut held = lock(&self.held);
@@ -235,6 +312,11 @@ impl Learning {
         unlearned.asked.extend(asked);
         unlearned.unnamed.remove(&place.workspace);
     }
+}
+
+/// The path of a folder as the log shows it, by which a place that gives no answer is known.
+fn path_of(folder: &Folder) -> &Path {
+    Path::new(folder.as_str())
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {

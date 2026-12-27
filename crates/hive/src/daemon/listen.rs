@@ -3335,28 +3335,32 @@ async fn asked(hub: Arc<Mutex<Hub<SqliteStore>>>, firing: Outside, seams: Arc<dy
 /// The scans of the definition files: when the registry names its next scan, by the clock of the
 /// daemon, the files are scanned on a thread that may block, and where anything changed the hub
 /// takes what they define now, and the daemon says how many files changed (the module doc, The
-/// serving). Before each scan the places of the runs are read that nobody asked yet, where the list in force
-/// holds the rule of the router (`placing/learning.rs`), and the registry reads the folders that the person
+/// serving). Beside each scan the places of the runs are read that nobody asked yet, where the list in force
+/// holds the rule of the router (`placing/learning.rs`), and before it the registry reads the folders that the person
 /// confirmed with the standing rules of the inbox and that do not load. After a scan that changed no file the
 /// daemon looks at the folders of the projects again (`inbox/confirmed.rs`); without a confirmation it does
 /// neither. `rules` take their file again on the same thread, with no lock of the hub held, as they write
 /// their table, and what they say of it is said ([`scanned`]). It runs until the runtime of the serving ends;
 /// a scan that panicked ends it, and the panic is said as every panic is.
 /// A home that is not the daemon's any more, as `stands` says, ends it as well ([`scanned_at_home`]).
-async fn scan_on_the_clock(
+pub(super) async fn scan_on_the_clock<S>(
     mut watching: Watching,
     stands: Stands,
     rules: Option<Arc<Rules>>,
-    hub: Arc<Mutex<Hub<SqliteStore>>>,
+    hub: Arc<Mutex<Hub<S>>>,
     diagnostics: Diagnostics,
-) {
+) where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync + 'static,
+{
     let mut first = true;
     loop {
         // Also after a scan, since the list may hold the router from then on.
-        let learns = |hub: &mut Hub<SqliteStore>| hub.learns_ahead();
+        let learns = |hub: &mut Hub<S>| hub.learns_ahead();
         let learning = on_the_hub_where(&hub, Hub::asks_the_router, learns).await;
         if let Some(learning) = learning.flatten() {
-            let _ = tokio::task::spawn_blocking(move || learning.learns()).await;
+            // Nobody waits for it: a folder that gives no answer holds up no scan (`placing/learning.rs`).
+            drop(tokio::task::spawn_blocking(move || learning.learns()));
         }
         // The rules that the person confirmed answer nothing before their folders are read, so the
         // first scan waits for no time.

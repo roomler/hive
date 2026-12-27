@@ -339,10 +339,8 @@ impl Reading {
             let learnt = others.learns();
             files.all = learnt == Some(true);
             files.late = learnt.is_none();
-            if learnt.is_some() {
-                // What stands for the place knows the checkouts of every other one that was read then.
-                files.stands = self.grounds.stands(Some(&stood));
-            }
+            // What stands for the place knows the checkouts of every other one that was read by then.
+            files.stands = self.grounds.stands(Some(&stood));
         }
         Laid::Read {
             place,
