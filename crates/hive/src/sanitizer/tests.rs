@@ -1044,6 +1044,18 @@ fn the_lines_of_what_does_not_hold_are_named() {
     );
 }
 
+/// A home whose name is no text of Unicode is known behind its variable.
+#[cfg(unix)]
+#[test]
+fn the_keys_of_a_home_whose_name_is_no_text_are_denied_behind_the_variable() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let home = Path::new("/srv").join(std::ffi::OsStr::from_bytes(b"hive-\xff"));
+    let sanitizer = HomeSanitizer::of(&home, Arc::new(SimulatedClock::new(at(0))));
+    let denied = sanitizer.denied_in(None);
+    assert!(denied.path("$HIVE_HOME/api.json").is_some());
+    assert!(denied.path("/srv/shop/api.json").is_none());
+}
+
 /// The keys of the home are denied by the path at which it stands, which is no `.hive` here, and by the one to which
 /// its links lead, before the file of the person was given and after it.
 #[test]

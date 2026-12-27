@@ -313,6 +313,14 @@ fn a_call_that_shows_secrets_is_refused_by_the_name_of_its_rule() {
             "Hive refuses this call: it runs `printenv`, which shows secrets. Whether a variable is set is said by `echo ${NAME:+set}`, and in PowerShell by `Test-Path env:NAME`. A variable that holds no secret passes under a name that says none. For anything else ask the person"
         )
     );
+    // For a file of Hive's own nobody is told how to use it unseen.
+    assert_eq!(
+        by("cat ~/.hive/api.json"),
+        refused(
+            FILES,
+            "Hive refuses this call: it reads a file in the home of Hive that holds a key or a token, by the rule `**/.hive/api.json` of the sanitizer. The commands of Hive read it themselves, so run the one that you need, or ask the person"
+        )
+    );
     assert_eq!(by("source .env && make"), None);
     // What it says of the call holds no value, also where the path would.
     let reason = format!("{:?}", by(&format!("cat {}/.env", token())));

@@ -27,14 +27,28 @@ const HOMES: [&str; 6] = [
 ];
 
 /// The files of a home of Hive that hold a token or a key in the clear, by their paths in it: what reaches the daemon,
-/// the key of its hooks, what reaches the keeper of a session, with which a line is sent to that session and it is
-/// ended, and the key of the encrypted files of the vault.
-const OF_HIVE: [&str; 4] = [
+/// the headers of the export, the key of its hooks, what reaches the keeper of a session, with which a line is sent to
+/// that session and it is ended, the settings of a harness as they were before setup and after it, and the key of the
+/// encrypted files of the vault. Each stands for a moment under the name of a file beside it, while Hive writes it.
+const OF_HIVE: [&str; 14] = [
     "api.json",
+    "api.json.new",
+    "export.toml",
     "hook-key.json",
+    "hook-key.json.new",
     "sessions/*/keeper.json",
+    "sessions/*/keeper.json.new",
+    "setup/claude/*/after.json",
+    "setup/claude/*/after.json.hive-new",
+    "setup/claude/*/before.json",
+    "setup/claude/*/before.json.hive-new",
     "vault/key.txt",
+    "vault/key.txt.*.new",
+    "vault/key.txt.new",
 ];
+
+/// How the text of the rule of such a file begins: the home that the node knows, or one by its name.
+const IN_A_HOME: [&str; 2] = ["<home of Hive>/", "**/.hive/"];
 
 /// The variable that names the home of Hive, as a shell, PowerShell and Windows write it before a path.
 const HIVE_HOMES: [&str; 5] = [
@@ -128,6 +142,11 @@ impl DeniedPath {
         &self.text
     }
 
+    /// Whether it names a file of Hive's own home.
+    pub fn is_of_hive(&self) -> bool {
+        IN_A_HOME.iter().any(|home| self.text.starts_with(home))
+    }
+
     /// How much a comparison with it takes: its names, and the parts between the signs for any signs.
     pub fn steps(&self) -> usize {
         let stars = self.names.iter().map(|name| name.matches('*').count());
@@ -212,12 +231,9 @@ impl HiveHomes {
                     && self.0.iter().any(|known| known == home)
             })
         };
-        let file = OF_HIVE.iter().find(|file| {
-            is_in_a_home(&path.names, file)
-                || (path.at_home.as_ref()).is_some_and(|names| is_in_a_home(names, file))
-        })?;
+        let file = (OF_HIVE.iter()).find(|file| is_in_a_home(&path.names, file))?;
         Some(DeniedPath {
-            text: format!("<home of Hive>/{file}"),
+            text: format!("{}{file}", IN_A_HOME[0]),
             names: Vec::new(),
         })
     }
