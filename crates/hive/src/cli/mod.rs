@@ -554,7 +554,7 @@ pub fn run_with(
             }
             // A look: the daemon found and its installation read before the command asks
             // anything of its own (the module doc of `look`).
-            let client = match Client::find(&home) {
+            let client = match Client::find_started(&home) {
                 Ok(client) => client,
                 Err(error) => return call.fault(&look::found(&home, &error)).into(),
             };
