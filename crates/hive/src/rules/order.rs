@@ -43,7 +43,7 @@ pub struct Handles {
     pub takes_answers: bool,
     /// What becomes of a worker that a session is about to spawn, from the router's enforcement.
     pub spawns: Arc<dyn Spawns>,
-    /// Where the records of the launched sessions stand, which no session writes, or `None` where the list is
+    /// What of the home no session that Hive launched writes, or `None` where the list is
     /// made to be shown and asked nothing.
     pub records: Option<Records>,
 }

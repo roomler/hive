@@ -12,9 +12,9 @@
 //! - a call that writes one of the files ([`FILES`]) which hold the yes and those servers: of the class
 //!   `write` or of a connector by the path that it names, and of the class `execute` by a redirection and by
 //!   what the programs write that write what they name ([`writes`]). Every other program may name them;
-//! - a call that writes, moves or removes in the same ways a record of a session that Hive launched, or the folder
-//!   of these records or one above it ([`records`]). Whoever reads them is left alone. A call does not say in which
-//!   folder it runs, so one without a `cd` in its text is judged from no folder, and a relative path in it passes.
+//! - a call that writes, moves or removes in the same ways what stands in the home of Hive, the home itself or a
+//!   folder above it ([`records`]). Whoever reads there is left alone. A call does not say in which folder it runs, so
+//!   one without a `cd` in its text is judged from no folder, and a relative path in it passes.
 //!
 //! It keeps an agent from giving the yes by mistake, or because a text that it read told it to. It is no
 //! wall: a program that writes a file can be named, and a path put together, in more ways than a rule can
@@ -25,7 +25,7 @@
 //! rules (`crates/hive/src/rules/order.rs`). A command of more than [`READ_MOST`](commands::READ_MOST) bytes
 //! is not read. Of a call that writes a file the path is read however long its text is.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use hive_core::event::tool::ToolClass;
@@ -47,8 +47,22 @@ pub const NAME: &str = "launches-are-the-persons";
 /// The reason of its refusal, which the agent reads.
 pub const REASON: &str = "Hive asks the person alone what a session that it launches may take up from its folder and its profile. This call runs `hive steer launch`, has Claude Code take up a server or a plugin, or may write launch-yes.json, its lock or .claude.json. Say to the person which command you would run and why, so that they can type it themselves, and go on with work that does not need it, or end your turn. To read one of these files use the tool that reads files, or cat, grep or jq";
 
-/// The reason of its refusal of a call that writes the records of the sessions.
-pub const RECORDS_REASON: &str = "Hive keeps the records of the sessions that it launched in the folder sessions of its home, and ends the processes that they name. This call may write, move or remove one of them, or a folder that holds them. Leave them as they are. To end a session, say so to the person, who runs `hive steer stop`. To read a record use the tool that reads files, or cat, grep or jq";
+/// The reason of its refusal of a call that writes in the home of Hive.
+pub const HOME_REASON: &str = "Hive keeps its settings, its keys and the records of the sessions that it launched in its home, and a session that it launched changes nothing there. This call may write, move or remove something in the home, or a folder that holds it. Leave it as it is. Say to the person which change you would make and why, so that they can make it themselves, and go on with work that does not need it, or end your turn. To end a session, the person runs `hive steer stop`. A file of your own work belongs in the folder of the project. Where the call only names the path in a text that it writes elsewhere, write that text with the tool that edits files. To read a file there use the tool that reads files, or cat, grep or jq";
+
+/// That reason with `path`, as the call wrote it, so that the person knows what the change is about. It says nothing
+/// else of the call.
+fn home_reason(path: &str) -> String {
+    let shown: String = path
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(SHOWN_MOST)
+        .collect();
+    format!("{HOME_REASON}. The path in the words of the call: {shown}")
+}
+
+/// The most signs of a path that the reason shows.
+const SHOWN_MOST: usize = 300;
 
 /// The files that hold the yes of the person with its lock, in the home, and the person's own servers of Claude
 /// Code, in small letters.
@@ -169,8 +183,9 @@ const CHANGES: [&str; 9] = [
     "create", "delete", "edit", "move", "rename", "replace", "unlink", "update", "write",
 ];
 
-/// How the name of a tool of a connector begins that moves or removes what it names.
-const TAKES_AWAY: [&str; 6] = ["delete", "move", "remove", "rename", "rm", "unlink"];
+/// What the name of a tool of a connector holds that moves or removes what it names, `remove_directory` too. The word
+/// `rm` counts by itself, since `form` holds it.
+const TAKES_AWAY: [&str; 4] = ["delete", "move", "rename", "unlink"];
 
 /// How the name of a field begins for the place to which a connector moves a file.
 const MOVES_TO: [&str; 3] = ["dest", "new", "target"];
@@ -201,7 +216,7 @@ pub struct LaunchesAreThePersons {
 }
 
 impl LaunchesAreThePersons {
-    /// The rule, which has no settings, over the `records` of the sessions. Without them it keeps the yes alone.
+    /// The rule, which has no settings, over what `records` keeps of the home. Without it the rule keeps the yes alone.
     pub fn new(records: Option<Records>) -> Self {
         let name = NAME
             .parse()
@@ -210,28 +225,39 @@ impl LaunchesAreThePersons {
     }
 
     /// Why `tool`, which writes files, is refused with this input: by a path that it names.
-    fn refused_by_a_path(&self, tool: &str, input: &RawValue) -> Option<&'static str> {
+    fn refused_by_a_path(&self, tool: &str, input: &RawValue) -> Option<String> {
         let name = tool
             .rsplit("__")
             .next()
             .unwrap_or(tool)
             .to_ascii_lowercase();
-        let takes_away = TAKES_AWAY.iter().any(|begins| name.starts_with(begins));
+        let mut words = name.split(['_', '-', '.']);
+        let takes_away =
+            words.any(|word| word == "rm") || TAKES_AWAY.iter().any(|word| name.contains(word));
+        // `write_file` makes a file of that name, and `create_directory` a folder.
+        let is_over_a_folder = takes_away
+            || ["directory", "folder"].iter().any(|of| name.contains(of))
+            || tool.contains("__") && !CHANGES.iter().any(|change| name.contains(change));
         let near = Near::default();
         names_a_place(input, None, 0, &|field, path| {
             // What is copied stays as it is.
             let is_read = field.ends_with(SOURCE);
             if !is_read && names_a_file(path) {
-                return Some(REASON);
+                return Some(REASON.to_owned());
             }
-            let stands = self.records.as_ref()?.stands(path, &near);
+            let records = self.records.as_ref()?;
+            let stands = records.stands(path, &near);
             let is_left = takes_away && !MOVES_TO.iter().any(|to| field.starts_with(to));
+            // In a workspace of the person that stands in the home each tool works as elsewhere.
+            if !is_left && is_over_a_folder && records.is_workspace(path, &near) {
+                return None;
+            }
             let is_written = if is_left {
                 stands != Stands::Elsewhere
             } else {
                 stands.is_within() && !is_read
             };
-            is_written.then_some(RECORDS_REASON)
+            is_written.then(|| home_reason(path))
         })
     }
 }
@@ -281,11 +307,7 @@ impl Rule for LaunchesAreThePersons {
             ToolClass::Write | ToolClass::Connector(_) => self.refused_by_a_path(tool, input),
             ToolClass::Read | ToolClass::Network | ToolClass::Browser | ToolClass::Delegate => None,
         };
-        reason.map(|reason| {
-            Verdict::Act(Action::Deny {
-                reason: reason.to_owned(),
-            })
-        })
+        reason.map(|reason| Verdict::Act(Action::Deny { reason }))
     }
 }
 
@@ -294,8 +316,8 @@ struct Launches<'a> {
     records: Option<(&'a Records, Near)>,
     /// The folders into which the text went, each with how many texts hold the one that went there.
     folders: RefCell<Vec<(u8, Way)>>,
-    /// Whether one of the records was found to be written.
-    of_records: Cell<bool>,
+    /// The path in the home that was found to be written, as the call wrote it.
+    in_the_home: RefCell<Option<String>>,
 }
 
 impl<'a> Launches<'a> {
@@ -304,22 +326,20 @@ impl<'a> Launches<'a> {
         Self {
             records: records.map(|records| (records, Near::of(input.get()))),
             folders: RefCell::default(),
-            of_records: Cell::new(false),
+            in_the_home: RefCell::default(),
         }
     }
 
     /// The reason of the refusal of what was found.
-    fn reason(&self) -> &'static str {
-        if self.of_records.get() {
-            RECORDS_REASON
-        } else {
-            REASON
-        }
+    fn reason(&self) -> String {
+        let path = self.in_the_home.borrow();
+        path.as_deref()
+            .map_or_else(|| REASON.to_owned(), home_reason)
     }
 
-    /// Whether `command` writes one of the records, from the folder into which the commands before it went. A
+    /// Whether `command` writes in the home, from the folder into which the commands before it went. A
     /// command that ends a parenthesis leaves the folder unknown, since a shell goes back there.
-    fn writes_a_record(&self, command: &Simple<'_>) -> bool {
+    fn writes_in_the_home(&self, command: &Simple<'_>) -> bool {
         let Some((records, near)) = &self.records else {
             return false;
         };
@@ -337,10 +357,10 @@ impl<'a> Launches<'a> {
         let kept = Kept {
             records,
             near: &near,
+            found: &self.in_the_home,
         };
         let found = around.writes.iter().any(|word| kept.word(word))
-            || records.are_written(program, words, around.behind, &near);
-        self.of_records.set(found);
+            || kept.are_written(program, words, around.behind);
         let ends = around
             .behind
             .trim_start_matches([' ', '\t', '\r', '\n', ';']);
@@ -365,7 +385,7 @@ impl Judge for Launches<'_> {
                 .is_some_and(|words| TAKES_UP.iter().any(|taken| words::runs(words, taken)))
             || names(command.around.writes)
             || writes(program, words, command.around.behind, &ByName)
-            || self.writes_a_record(command)
+            || self.writes_in_the_home(command)
     }
 
     /// The words of a command are judged with its program, by [`writes`].
@@ -385,9 +405,15 @@ impl Judge for Launches<'_> {
             return true;
         }
         let mut records = self.records.iter();
-        let found = records.any(|(records, near)| Kept { records, near }.code(text));
-        self.of_records.set(found);
-        found
+        records.any(|(records, near)| {
+            let found = &self.in_the_home;
+            Kept {
+                records,
+                near,
+                found,
+            }
+            .code(text)
+        })
     }
 }
 
@@ -395,6 +421,11 @@ impl Judge for Launches<'_> {
 trait Files {
     /// Whether `word`, which names a file, names one of them.
     fn word(&self, word: &str) -> bool;
+
+    /// Whether `word`, to which a program copies something, names one of them.
+    fn target(&self, word: &str) -> bool {
+        self.word(word)
+    }
 
     /// Whether code that a program is given in its words may write one of them.
     fn code(&self, text: &str) -> bool;
@@ -447,7 +478,7 @@ fn writes(program: &str, words: &[&str], behind: &str, of: &dyn Files) -> bool {
         return words.iter().any(|word| of.word(word));
     }
     if TARGET.contains(&program) {
-        return target(words).is_some_and(|word| of.word(word));
+        return target(words).is_some_and(|word| of.target(word));
     }
     if TEXT_INTO.contains(&program) {
         return is_written_into(words, of);
@@ -593,8 +624,8 @@ fn names_a_place(
     input: &RawValue,
     place: Option<&str>,
     depth: u8,
-    said: &dyn Fn(&str, &str) -> Option<&'static str>,
-) -> Option<&'static str> {
+    said: &dyn Fn(&str, &str) -> Option<String>,
+) -> Option<String> {
     let text = input.get();
     if depth > DEEP_MOST {
         None

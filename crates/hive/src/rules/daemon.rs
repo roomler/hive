@@ -331,9 +331,9 @@ impl CacheClocks for Caches {
     }
 }
 
-/// Where the records of the sessions that the daemon of `home` launched stand, for the person whose folder is
-/// `user`: by the name of the home that the daemon was given, and by the one to which its links lead. The disk is
-/// asked here, at the start of the daemon, and by no call.
+/// What the sessions that the daemon of `home` launched leave alone in it, for the person whose folder is `user`: by the
+/// name of the home that the daemon was given, and by the one to which its links lead. The disk is asked here, at the
+/// start of the daemon, and by no call.
 fn records_of(home: &Path, user: Option<&Path>) -> Option<Records> {
     let named = std::path::absolute(home).ok();
     let led = std::fs::canonicalize(home).ok();

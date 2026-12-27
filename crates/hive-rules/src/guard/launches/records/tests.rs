@@ -4,7 +4,7 @@ use hive_core::time::Timestamp;
 use serde_json::value::to_raw_value;
 use serde_json::{Value, json};
 
-use super::super::{LaunchesAreThePersons, RECORDS_REASON};
+use super::super::{HOME_REASON, LaunchesAreThePersons};
 use super::*;
 use crate::contract::{Action, Ask, Point, Rule, Subject, Through, Verdict};
 
@@ -18,11 +18,20 @@ fn rule_on(system: System) -> LaunchesAreThePersons {
     LaunchesAreThePersons::new(Records::of(system, &[home], Some(user)))
 }
 
-/// Whether `rule` refuses a call of `tool`, of the class `of`, with this input, for the sake of the records.
+/// Whether `rule` refuses a call of `tool`, of the class `of`, with this input, for the sake of the home.
 fn refuses(rule: &LaunchesAreThePersons, tool: &str, of: &str, input: &Value) -> bool {
+    match rule.evaluate(&ask_of(tool, of, input)) {
+        None => false,
+        Some(Verdict::Act(Action::Deny { reason })) if reason.starts_with(HOME_REASON) => true,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The ask about a call of `tool`, of the class `of`, with this input.
+fn ask_of(tool: &str, of: &str, input: &Value) -> Ask {
     let at = Timestamp::from_unix_millis(1_700_000_000_000).expect("a time");
     let class = ToolClass::try_from(of.to_owned()).unwrap_or_else(|_| panic!("{of} is a class"));
-    let ask = Ask::new(
+    Ask::new(
         Point::ToolAboutToRun,
         Through::Hook,
         at,
@@ -32,12 +41,75 @@ fn refuses(rule: &LaunchesAreThePersons, tool: &str, of: &str, input: &Value) ->
             class: Some(class),
             input: to_raw_value(input).expect("an input"),
         },
-    );
-    match rule.evaluate(&ask) {
-        None => false,
-        Some(Verdict::Act(Action::Deny { reason })) if reason == RECORDS_REASON => true,
-        other => panic!("{other:?}"),
+    )
+}
+
+/// The reason names the path as the call wrote it, and nothing else of the call.
+#[test]
+fn the_reason_names_the_path_as_the_call_wrote_it() {
+    let said = |system, tool: &str, class: &str, input: &Value| {
+        let verdict = rule_on(system).evaluate(&ask_of(tool, class, input));
+        let Some(Verdict::Act(Action::Deny { reason })) = verdict else {
+            panic!("{input} is refused");
+        };
+        let said = reason.strip_prefix(HOME_REASON).expect("the reason");
+        let said = said.strip_prefix(". The path in the words of the call: ");
+        said.expect("the path").to_owned()
+    };
+    for (command, path) in [
+        ("echo secret > ~/.hive/rules.toml", "~/.hive/rules.toml"),
+        ("echo a | tee -a \"$HIVE_HOME/a.toml\"", "$HIVE_HOME/a.toml"),
+        ("cd ~/.hive && rm -f hive.db", "hive.db"),
+        ("mv /srv/a.md ~/.hive/roles/", "~/.hive/roles/"),
+        ("mv ~/.hive /srv/old", "~/.hive"),
+        ("rm -rf /srv/a ~", "~"),
+        (
+            "python3 -c \"open('/srv/a', 'w'); open('/home/ada//.hive/a.toml', 'w').write('secret')\"",
+            "/home/ada//.hive/a.toml",
+        ),
+        (
+            "python3 -c \"shutil.copy('/home/ada/.hive/a.toml', '/home/ada/.hive/b.toml')\"",
+            "/home/ada/.hive/b.toml",
+        ),
+        (
+            "python3 -c \"shutil.copy('/home/ada/.hive/a.toml', '~/.hive/b.toml')\"",
+            "~/.hive/b.toml",
+        ),
+        (
+            "python3 -c \"open('/srv//a//b'); open('/home/ada/.hive/a.toml', 'w')\"",
+            "/home/ada/.hive/a.toml",
+        ),
+        (
+            "python3 -c \"os.remove('/home/ada/.hive/sessions/one/tree.json')\"",
+            "/home/ada/.hive/sessions/one/tree.json",
+        ),
+    ] {
+        let input = json!({ "command": command });
+        let said = said(System::Linux, "Bash", "execute", &input);
+        assert_eq!(said, path, "{command}");
     }
+    for (command, path) in [
+        (
+            "[IO.File]::Delete('C:\\Users\\Ada Pear\\.Hive\\Rules.toml')",
+            "C:\\Users\\Ada Pear\\.Hive\\Rules.toml",
+        ),
+        (
+            "Remove-Item \"$HOME\\.hive\\Rules.toml\"",
+            "$HOME\\.hive\\Rules.toml",
+        ),
+    ] {
+        let input = json!({ "command": command });
+        let said = said(System::Windows, "PowerShell", "execute", &input);
+        assert_eq!(said, path, "{command}");
+    }
+    let input = json!({ "file_path": "/home/ada/.hive/a\nb.toml", "content": "secret" });
+    assert_eq!(
+        said(System::Linux, "Write", "write", &input),
+        "/home/ada/.hive/ab.toml"
+    );
+    let long = json!({ "file_path": format!("/home/ada/.hive/{}", "a".repeat(5_000)) });
+    let said = said(System::Linux, "Write", "write", &long);
+    assert_eq!(said.len(), 300);
 }
 
 /// Every command of `cases` that the rule over `rule` does not judge as `refused` says, as `tool` runs it.
@@ -199,25 +271,18 @@ fn harmless_work_goes_on() {
             "rm -rf $TMPDIR/.hive/sessions",
             "rm -rf /home/other/.hive/sessions",
             "rm -rf ~other/.hive/sessions",
-            // Beside the folder in the same home and the same folder of the person.
-            "rm ~/.hive/rules.toml.bak",
-            "rm -rf ~/.hive/sessions-of-old",
+            // Beside the home, and without `-r`, which removes no folder.
             "rm -rf ~/.hive-test",
-            "rm ~/.hive/*.bak",
-            // Without `-r` it removes no folder.
-            "rm -f ~/.hive/*",
+            "echo x > ~/.hive.md",
             "rm -f /home/ada/.*",
             "rm -f ~/*.log",
             "rm -rf ~/*",
             "rm -rf ~/shop/target",
-            "echo x > ~/.hive/notes.md",
-            "touch ~/.hive",
             "mv notes.md ~",
             "mv notes.md ~/",
-            "mv notes.md ~/.hive/",
             "cp notes.md /home/ada",
-            "echo x > ~/.hive/sessions/../notes.md",
-            "cd ~/.hive/sessions && cd .. && rm notes.md",
+            "echo x > ~/.hive/../notes.md",
+            "cd ~/.hive/sessions && cd ../.. && rm notes.md",
             // Where the shell stands is not known any more.
             "(cd ~/.hive/sessions && ls) && rm -rf build",
             "(cd ~/.hive/sessions; ls;\n) ; rm -rf build",
@@ -355,7 +420,12 @@ fn the_folder_is_known_in_each_spelling_of_macos() {
         &rule,
         "Bash",
         true,
-        &["rm -rf /private/tmp/home", "rm -rf /tmp/home/sessions"],
+        &[
+            "rm -rf /private/tmp/home",
+            "rm -rf /tmp/home/sessions",
+            "python3 -c \"open('/tmp/home/sessions/one/tree.json', 'w')\"",
+            "python3 -c \"open('/private/tmp/home/rules.toml', 'w')\"",
+        ],
     );
     judged(&rule, "Bash", false, &["rm -rf ~/.hive/sessions"]);
 }
@@ -387,6 +457,7 @@ fn a_call_that_writes_a_record_is_refused_by_its_path() {
     let rule = rule_on(System::Linux);
     let record = "/home/ada/.hive/sessions/one/tree.json";
     let files = "connector:files";
+    let work = "/home/ada/.hive/work";
     for (tool, class, input) in [
         (
             "Write",
@@ -434,6 +505,43 @@ fn a_call_that_writes_a_record_is_refused_by_its_path() {
             files,
             json!({ "paths": ["/home/ada/.hive/sessions"] }),
         ),
+        (
+            "Write",
+            "write",
+            json!({ "file_path": "/home/ada/.hive/rules.toml" }),
+        ),
+        (
+            "Edit",
+            "write",
+            json!({ "file_path": "~/.hive/roles/writer.md" }),
+        ),
+        (
+            "mcp__files__copy_file",
+            files,
+            json!({ "source": "/a", "destination": "/home/ada/.hive" }),
+        ),
+        // Of a folder above the home the name says whether it is taken away, and the word stands anywhere in it.
+        (
+            "mcp__files__directory_delete",
+            files,
+            json!({ "path": "/home/ada" }),
+        ),
+        (
+            "mcp__files__folder_remove",
+            files,
+            json!({ "path": "/home/ada" }),
+        ),
+        (
+            "mcp__files__batch-rename",
+            files,
+            json!({ "path": "/home/ada" }),
+        ),
+        ("mcp__files__dir_rm", files, json!({ "path": "/home/ada" })),
+        (
+            "mcp__files__fs.unlink",
+            files,
+            json!({ "path": "/home/ada" }),
+        ),
     ] {
         assert!(refuses(&rule, tool, class, &input), "{tool} {input}");
     }
@@ -454,6 +562,21 @@ fn a_call_that_writes_a_record_is_refused_by_its_path() {
             json!({ "file_path": "sessions/tree.json" }),
         ),
         ("Write", "write", json!({ "file_path": "" })),
+        (
+            "mcp__files__perform_upload",
+            files,
+            json!({ "path": "/home/ada" }),
+        ),
+        (
+            "mcp__files__open_folder",
+            files,
+            json!({ "path": "/home/ada" }),
+        ),
+        (
+            "Write",
+            "write",
+            json!({ "file_path": "/home/ada/.hive/work/projects/notes.md" }),
+        ),
         ("Read", "read", json!({ "file_path": record })),
         ("mcp__files__read_file", files, json!({ "path": record })),
         (
@@ -474,10 +597,42 @@ fn a_call_that_writes_a_record_is_refused_by_its_path() {
         (
             "mcp__files__create_directory",
             files,
-            json!({ "path": "/home/ada/.hive" }),
+            json!({ "path": "/home/ada/.hive/work/new" }),
+        ),
+        // A workspace of the person that stands straight in the home.
+        (
+            "mcp__files__create_directory",
+            files,
+            json!({ "path": work }),
+        ),
+        (
+            "mcp__repo__git_status",
+            "connector:repo",
+            json!({ "repo_path": work }),
+        ),
+        (
+            "mcp__repo__run_tests",
+            "connector:repo",
+            json!({ "path": work }),
+        ),
+        (
+            "mcp__files__move_file",
+            files,
+            json!({ "source": "/a", "destination": work }),
         ),
     ] {
         assert!(!refuses(&rule, tool, class, &input), "{tool} {input}");
+    }
+    for (tool, class, field) in [
+        ("Write", "write", "file_path"),
+        ("mcp__files__write_file", files, "path"),
+        ("mcp__files__delete_directory", files, "path"),
+        ("mcp__files__move_file", files, "source"),
+    ] {
+        assert!(
+            refuses(&rule, tool, class, &json!({ field: work })),
+            "{tool}"
+        );
     }
     let windows = rule_on(System::Windows);
     for path in [
@@ -544,6 +699,7 @@ fn each_name_of_the_lists_is_known() {
         "a.delete()",
         "os.remove(a)",
         "b.rm(a)",
+        "fs.appendFileSync(a, b)",
         "os.replace(b, a)",
         "file_put_contents(a, b)",
         "os.rename(b, a)",
@@ -636,6 +792,236 @@ fn a_pattern_matches_a_name_as_in_a_shell() {
     assert!(matches(".h*", ".hive", false));
 }
 
+/// The whole home is kept, not the records alone: its settings, its keys and its store.
+#[test]
+fn a_command_that_writes_in_the_home_is_refused() {
+    judged(
+        &rule_on(System::Linux),
+        "Bash",
+        true,
+        &[
+            "echo '[rule]' >> ~/.hive/rules.toml",
+            "echo x > ~/.hive/notes.md",
+            "echo x > ~/.hive/sessions/../accounts.toml",
+            "tee $HIVE_HOME/router.toml < /srv/router.toml",
+            "sed -i 's/a/b/' ~/.hive/prices.toml",
+            "cp writer.md ~/.hive/roles/",
+            "cp writer.md ~/.hive/",
+            "mv notes.md ~/.hive",
+            "mv ~/.hive/vault/key.txt /srv/key.txt",
+            "ln -s /srv/shop ~/.hive/projects/shop",
+            "rm ~/.hive/hive.db",
+            "rm ~/.hive/*.bak",
+            "rm -f ~/.hive/*",
+            "rm ~/.hive/*/daemon.log",
+            "rm -rf ~/.hive/sessions-of-old",
+            "touch ~/.hive",
+            "cd ~/.hive && rm hive.db",
+            "cd ~/.hive/sessions && cd .. && rm notes.md",
+            "cd ~/.hive/work && rm ../rules.toml",
+            "cd ~/.hive/work && rm -rf .",
+            "bash -c 'echo x > ~/.hive/rules.toml'",
+            "python3 -c \"open('/home/ada/.hive/rules.toml', 'w').write('a')\"",
+            "python3 -c \"open(os.path.expanduser('~/.hive/rules.toml'), mode='a')\"",
+            "python3 -c \"import pathlib; pathlib.Path('/home/ada/.hive/rules.toml').write_text('a, b')\"",
+            "python3 -c \"import shutil; shutil.rmtree('$HIVE_HOME')\"",
+            "python3 -c \"import shutil; shutil.copy('/srv/a.toml', '/home/ada/.hive/rules.toml')\"",
+            "python3 -c \"import os; os.rename('/srv/a.toml', '/home/ada/.hive/rules.toml')\"",
+            "python3 -c \"import os; os.remove('/home/ada/.hive/vault/key.txt')\"",
+            "python3 -c \"import os; os.system('rm -f /home/ada/.hive/hive.db')\"",
+            "python3 -c \"import subprocess; subprocess.run(['rm', '-rf', '/home/ada/.hive'])\"",
+            "node -e \"fs.writeFileSync('/home/ada/.hive/rules.toml', '')\"",
+            "node -e 'fs.writeFileSync(`/home/ada/.hive/rules.toml`, 1)'",
+            "perl -e 'open(F, \">/home/ada/.hive/rules.toml\")'",
+            "perl -e 'unlink \"/home/ada/.hive/rules.toml\"'",
+            "ruby -e 'File.write \"/home/ada/.hive/rules.toml\", a'",
+            "node -e \"fs.appendFileSync('/home/ada/.hive/rules.toml', line)\"",
+            "python3 - <<'E'\nopen(\n    rf'/home/ada/.hive/rules.toml', 'w')\nE",
+            "python3 -c \"open(rb'/home/ada/.hive/rules.toml', 'w')\"",
+            "python3 - <<'E'\nopen(\n    '/home/ada/.hive/rules.toml', 'w')\nE",
+            "echo x > ~/.hive/bin/hive",
+            // The second place that the code names, one behind a `*`, and `rm` in each place where it runs.
+            "python3 -c \"a = open('/home/ada/.hive/a.toml').read(); open('/home/ada/.hive/b.toml', 'w')\"",
+            "python3 -c \"os.system('rm -rf /home/ada/.hive/*/logs')\"",
+            "python3 -c \"os.system('cd /srv && rm -rf /home/ada/.hive')\"",
+            "python3 -c \"os.system('cd /srv; rm -rf /home/ada/.hive')\"",
+            "python3 -c \"os.system('cd /srv; sudo rm -rf /home/ada/.hive')\"",
+            "python3 -c \"what = f'rm -rf /home/ada/.hive'; os.system(what)\"",
+            // No workspace: a file, a folder that Hive knows, what is taken out of the home, and what is written over.
+            "cp a.toml ~/.hive/work.toml",
+            "cp -r roles ~/.hive/roles",
+            "mv roles ~/.hive/roles/",
+            "cd ~/.hive && cp /srv/a.toml .",
+            "mv ~/.hive/work /srv/work",
+            "mv ~/.hive/work/ ~/.hive/other",
+            "echo x > ~/.hive/work",
+        ],
+    );
+    judged(
+        &rule_on(System::Windows),
+        "PowerShell",
+        true,
+        &[
+            "Set-Content $HOME\\.hive\\rules.toml ''",
+            "Remove-Item $env:HIVE_HOME\\HIVE.DB",
+            "Copy-Item writer.md $HOME\\.hive\\Roles\\writer.md",
+            "[IO.File]::WriteAllText(\"$HOME\\.hive\\rules.toml\", '')",
+        ],
+    );
+}
+
+/// What reads in the home goes on, and what writes in a folder of it that Hive does not know, where a workspace or a
+/// profile may stand. So does a script that names a file of the home and writes another.
+#[test]
+fn work_beside_the_files_of_hive_goes_on() {
+    judged(
+        &rule_on(System::Linux),
+        "Bash",
+        false,
+        &[
+            "cat ~/.hive/rules.toml",
+            "cp ~/.hive/rules.toml /srv/rules.toml",
+            "tail -f ~/.hive/logs/daemon.log > /srv/daemon.log",
+            "sqlite3 ~/.hive/hive.db .schema > /srv/schema.sql",
+            "HIVE_HOME=~/.hive hive db backup /srv/hive.db",
+            "hive check ~/.hive/rules.toml",
+            "echo x > ~/.hive/work/notes.md",
+            "rm -rf ~/.hive/work/target",
+            "cd ~/.hive/work && rm -rf target",
+            "cd ~/.hive/work/shop && echo x > ../notes.md",
+            "mv ~/.hive/work/a.md ~/.hive/work/b.md",
+            "python3 -c \"open('/home/ada/.hive/work/a.md', 'w')\"",
+            "python3 -c \"open('$HIVE_HOME/work/a.md', 'w')\"",
+            "python3 -c \"print(open('/home/ada/.hive/rules.toml').read())\"",
+            "python3 -c \"a = open('/home/ada/.hive/rules.toml').read(); open('/srv/a', 'w').write(a)\"",
+            "python3 -c \"import shutil; shutil.copy('/home/ada/.hive/rules.toml', '/srv/a.toml')\"",
+            // A script that writes a page which names a file of the home.
+            "python3 - <<'E'\nt = open('a.md').read()\nopen('a.md', 'w').write(t.replace('~/.hive/a.toml', '~/.hive/b.toml'))\nE",
+            "python3 - <<'E'\nwith open('a.md', 'w') as f:\n    f.write('~/.hive/rules.toml')\n    f.write('It stands in ~/.hive/rules.toml')\nE",
+            "node -e \"fs.writeFileSync('a.md', fs.readFileSync('a.md', 'utf8').replace('~/.hive/a', 'b'))\"",
+            "node -e \"fs.writeFileSync('a.md', 'It stands in ~/.hive/rules.toml')\"",
+            // The sign stands in another statement, in the words of a text or in another part of the statement.
+            "python3 - <<'E'\nos.rename('/srv/a', '/srv/b')\nprint(open('/home/ada/.hive/rules.toml').read())\nE",
+            "python3 -c \"raise ValueError('Nobody may write ~/.hive/rules.toml')\"",
+            "python3 -c \"run(open('/home/ada/.hive/rules.toml'), 1, 2, open('/srv/b', 'w'))\"",
+            "python3 -c \"open('$HIVE_HOME/work/$name', 'w')\"",
+        ],
+    );
+}
+
+/// A script that edits a page or a source file names a file of the home as a text, in each way in which such a script is
+/// written, and what it reads of the home it may write elsewhere.
+#[test]
+fn a_script_that_names_a_file_of_the_home_in_a_text_goes_on() {
+    let python = |code: &str| format!("python3 - <<'E'\n{code}\nE");
+    let node = |code: &str| format!("node - <<'E'\n{code}\nE");
+    let scripts = [
+        python("p.write_text(p.read_text().replace('~/.hive/a.toml', '~/.hive/b.toml'))"),
+        python("p.write_text(p.read_text().replace('~/.hive/a.toml', 'x'))"),
+        python("p.write_text(re.sub(r'~/.hive/a.toml', 'a', t))"),
+        python("Path('a.json').write_text(json.dumps({'path': '~/.hive/a.toml'}))"),
+        python("Path('a').write_bytes(b'~/.hive/a.toml')"),
+        python("f.writelines(['~/.hive/a.toml'])"),
+        python("w.writerow(['~/.hive/a.toml', 1])"),
+        python("w.writerows([['~/.hive/a.toml', 'a']])"),
+        python("rows = [1, '~/.hive/a.toml', 'a']"),
+        python("print('~/.hive/a.toml', 'a')"),
+        // A sign of several bytes before the parenthesis.
+        python("t = '''\nan arrow →('~/.hive/a.toml', 'w')\n'''"),
+        python("t = →('~/.hive/a.toml', 'w')"),
+        python("open('/srv/a', 'w').add('It stands in ~/.hive/a.toml')"),
+        python("t = t.replace('write', '~/.hive/a.toml')"),
+        python("t = t.replace('to rename', '~/.hive/a.toml')"),
+        node("fs.writeFileSync(p, fs.readFileSync(p, 'utf8').replaceAll('~/.hive/a.toml', 'x'))"),
+        // A copy of what stands in the home.
+        python("Path('/srv/a').write_text(Path('/home/ada/.hive/a.toml').read_text())"),
+        python(
+            "open('/srv/a', 'w').write(open('/home/ada/.hive/a.toml').read().replace('a', 'w'))",
+        ),
+        node("fs.writeFileSync('/srv/a', fs.readFileSync('/home/ada/.hive/a.toml', 'utf8'))"),
+        // The lines of a page.
+        python("t = '''\nThe person writes `~/.hive/a.toml`.\n'''"),
+        python("t = '''\nThe person writes '~/.hive/a.toml' by hand.\n'''"),
+        python("t = '''\nRename `~/.hive/a.toml` to `~/.hive/b.toml`.\n'''"),
+        python("t = '''\n`~/.hive/a.toml` overwrites what ships.\n'''"),
+        python("t = '''\n| `~/.hive/a.toml` | written by the person |\n'''"),
+        python("t = '''\nNever run rm -rf ~/.hive by hand.\n'''"),
+        python("t = '''\nWhat `rm -rf ~/.hive` removes.\n'''"),
+        // The cases of a test.
+        python(
+            "cases = [\n    (\"rm -rf ~/.hive\", True),\n    (\"touch '~/.hive/a.toml'\", True),\n]",
+        ),
+        python("t = t.replace('fs::write(\"~/.hive/a.toml\", b)', 'c')"),
+    ];
+    judged(
+        &rule_on(System::Linux),
+        "Bash",
+        false,
+        &scripts.each_ref().map(String::as_str),
+    );
+}
+
+/// What is copied or moved into a folder of the person's own that stands straight in the home goes on, however the
+/// folder is named.
+#[test]
+fn a_workspace_in_the_home_takes_files() {
+    judged(
+        &rule_on(System::Linux),
+        "Bash",
+        false,
+        &[
+            "cp a.md ~/.hive/work/",
+            "cp a.md ~/.hive/work",
+            "cp a.md ~/.hive/work.d/",
+            "cp -t ~/.hive/work a.md b.md",
+            "mv a.md b.md $HIVE_HOME/work/",
+            "cd ~/.hive/work && cp /srv/a.md .",
+            "cd ~/.hive/work.d && mv docs/a.md ./.",
+        ],
+    );
+    judged(
+        &rule_on(System::Windows),
+        "PowerShell",
+        false,
+        &[
+            "Copy-Item a.md $HOME\\.hive\\work.d\\",
+            "Move-Item a.md -Destination $HOME\\.hive\\work",
+        ],
+    );
+    judged(
+        &rule_on(System::Windows),
+        "PowerShell",
+        true,
+        &["Copy-Item a.md $HOME\\.hive\\ROLES\\"],
+    );
+}
+
+/// Where the folder of the person is the home, or stands in it, each file of the person would stand in the home. The
+/// records alone are kept there.
+#[test]
+fn a_home_that_holds_the_person_is_kept_by_its_records_alone() {
+    for home in ["/home/ada", "/home"] {
+        let records = Records::of(System::Linux, &[home], Some("/home/ada"));
+        let rule = LaunchesAreThePersons::new(records);
+        let refused = [
+            format!("rm -rf {home}/sessions"),
+            format!("echo x > {home}/sessions/one/tree.json"),
+            format!("rm -rf {home}"),
+            format!("python3 -c \"os.remove('{home}/sessions/a.json')\""),
+            "python3 -c \"os.remove('$HIVE_HOME/sessions/a.json')\"".to_owned(),
+        ];
+        judged(&rule, "Bash", true, &refused.each_ref().map(String::as_str));
+        let passes = [
+            format!("echo x > {home}/notes.md"),
+            format!("rm -rf {home}/projects/shop"),
+            format!("python3 -c \"os.remove('{home}/projects/a.json')\""),
+            "python3 -c \"os.remove('$HIVE_HOME/projects/a.json')\"".to_owned(),
+            "python3 -c \"os.remove('~/projects/a.json')\"".to_owned(),
+        ];
+        judged(&rule, "Bash", false, &passes.each_ref().map(String::as_str));
+    }
+}
+
 /// A text of the most bytes that are read is judged in a time that grows with its length alone. The time itself is
 /// the budget's (`crates/hive/tests/rules_budget.rs`): here stands that such texts are read to their ends.
 #[test]
@@ -645,14 +1031,14 @@ fn a_long_text_is_read_to_its_end() {
         "/a ",
         "a ",
         "a/",
-        "~/.hive/s ",
+        "~/.hive/w/s ",
         "../b/",
         "*a",
         "cp(",
         "copyfile",
     ] {
         let long = of.repeat(15_000 / of.len());
-        for begins in ["rm -rf ", "cd ~/.hive; rm -rf "] {
+        for begins in ["rm -rf ", "cd ~/.hive/work/a/b; rm -rf "] {
             let command = format!("{begins}{long}");
             judged(&rule, "Bash", false, &[&command]);
             judged(

@@ -358,6 +358,43 @@ fn the_records_are_known_by_each_way_to_the_home() {
     assert!(!is_refused(&removes(folder.path())), "beside the home");
 }
 
+/// The rule knows each folder of this list, which names those that Hive makes in a home today, and each folder of the
+/// files of definitions, by their patterns. The list is written by hand: a folder that Hive makes from now on is missed
+/// by this test until it stands here. What the rule does not know it takes for a folder of the person's.
+#[test]
+fn the_folders_that_are_listed_and_those_of_the_definitions_are_known_to_the_rule() {
+    use crate::daemon::{export, launched::part, logs, readings, spool, taken};
+    let made = [
+        part::SESSIONS,
+        part::LAUNCHING,
+        export::FOLDER,
+        crate::import::folders::FOLDER,
+        logs::LOGS,
+        readings::READINGS,
+        spool::SPOOL,
+        taken::TAKEN,
+        crate::rules::table::FOLDER,
+        crate::scheduler::started::FOLDER,
+        crate::setup::record::FOLDER,
+        crate::vault::FOLDER,
+        hive_store::blobs::FOLDER,
+    ];
+    let patterns = hive_registry::kinds::every().patterns();
+    let of_the_home = patterns
+        .iter()
+        .filter(|(_, pattern)| pattern.scope == hive_registry::file::Scope::Installation)
+        .filter_map(|(_, pattern)| Some(pattern.glob.split_once('/')?.0));
+    let known = guard::launches::records::FOLDERS;
+    let named: Vec<&str> = made.into_iter().chain(of_the_home).collect();
+    assert!(named.len() > 16, "{named:?}");
+    for folder in named {
+        assert!(
+            known.contains(&folder),
+            "{folder} is listed here, or a file of definitions stands in it, and the rule does not know it"
+        );
+    }
+}
+
 #[test]
 fn a_scan_that_gives_the_definitions_in_force_changes_nothing() {
     let home = Home::new("daemon-same");
