@@ -235,14 +235,24 @@ fn a_person_allows_what_a_pattern_found() {
             says,
             "in every project",
             "until you take the entry out of sanitizer.toml",
-            "For now they pass `hive sanitize` alone",
+            "Hive holds them until you say yes once more",
             "once more before you answer",
             "Type 4827",
-            "For now what is allowed in `sanitizer.toml` passes `hive sanitize` alone.",
+            "Hive holds the text until you say yes to the question about it in the inbox",
         ] {
             assert!(words.contains(part), "{part}: {words}");
         }
         assert!(!words.contains(&one) && !words.contains(&two), "{words}");
+        // The code is that of the entry as the daemon reads it, and no other is said.
+        let key = AllowKey::of(home.folder()).expect("it reads");
+        let entries = file_of(home.folder(), &Disk).adds.allowed;
+        let own = entries.last().expect("the entry");
+        let code = key.expect("a key").code(own);
+        assert!(
+            words.contains(&format!("It opens with the code {code}.")),
+            "{words}"
+        );
+        assert_eq!(words.matches("the code ").count(), 1, "{words}");
         // The key is drawn for the first of them, and the second finds it.
         assert!(!words.contains("was drawn"), "{words}");
     }

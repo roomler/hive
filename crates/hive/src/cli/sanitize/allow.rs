@@ -6,8 +6,8 @@
 //! the text. From then on the text passes `hive sanitize`, wherever it stands. A value of the vault is not allowed this
 //! way: the vault finds it, and the person takes it out of the vault where it is no secret any more.
 //!
-//! **No door of Hive goes by an entry yet** ([`HomeSanitizer::adds`]), since a session can bring one about, by the
-//! command or by the file, and nobody tells the person of it. The question and the answer say so.
+//! **At the doors of Hive an entry holds once the person said yes to it in the inbox** (`crate::sanitizer::consent`),
+//! since a session can bring one about, by the command or by the file. The question and the answer say so.
 //!
 //! **The person says it, at a terminal.** A session that was refused a call must not be able to allow it for
 //! itself. So the command is refused below the harness of a session, by the question that `hive open` and
@@ -149,6 +149,9 @@ pub(super) fn allow(
             "nothing was allowed: {FILE} holds as many texts as it may. Take out those that you do not need any more"
         ));
     }
+    // The codes are of the entries as the file gives them, which is how the daemon reads them.
+    let new = force.adds.allowed.iter().skip(stood);
+    let codes: Vec<String> = new.map(|entry| key.code(entry).to_string()).collect();
     sanitizer.adds_and_allows(force);
     if let Some(why) = left(asked, at, &*now(sanitizer)?) {
         return Err(why);
@@ -175,9 +178,19 @@ pub(super) fn allow(
     let mut said = format!(
         "Allowed. {stands} at the end of {FILE} in the home, and the text is looked for again once {goes} from there."
     );
-    if let Some(why) = sanitizer.no_door_allows() {
-        said.push_str(&format!(" For now {why}."));
-    }
+    said.push_str(
+        " In its sessions and in what it stores Hive holds the text until you say yes to the question about it in the inbox. The question comes within about a minute where the setting steer is on, and `hive inbox` shows it. Where others wait before it, it comes later, and the log of the daemon says so.",
+    );
+    // It is said here alone: whoever reads another code in the inbox reads of an entry that they did not make.
+    said.push_str(&match codes.as_slice() {
+        [code] => format!(
+            " It opens with the code {code}. Compare all sixteen signs, say yes to that one alone, and no to a question with another code."
+        ),
+        codes => format!(
+            " There is one for each entry, and they open with the codes {}. Compare all sixteen signs of each, say yes to those alone, and no to a question with another code.",
+            codes.join(" and ")
+        ),
+    });
     if stood > 0 && !had_a_key {
         said.push_str(&format!(
             " The key of the home was not there, so a new one was drawn. The {stood} that the file allowed before were known by the old one, and none of them passes any more: take their entries out, and allow the texts again where you still need them."
@@ -294,7 +307,7 @@ fn question(asked: &Asked<'_>, found: &[(PatternName, Range<usize>)]) -> Vec<Lin
     }
     lines.push(Line::Gap);
     let wide = format!(
-        "It is these characters alone, and nothing that stands beside them, as the user and the host of an address with a password. They pass from now on in every project, wherever they stand, until you take the entry out of {FILE}. For now they pass `hive sanitize` alone: in its sessions and in what it stores Hive looks for them all the same."
+        "It is these characters alone, and nothing that stands beside them, as the user and the host of an address with a password. They pass from now on in every project, wherever they stand, until you take the entry out of {FILE}. `hive sanitize` lets them pass at once. In its sessions and in what it stores Hive holds them until you say yes once more, to the question about this entry in the inbox."
     );
     lines.push(Line::Says(wide));
     lines.push(Line::Gap);

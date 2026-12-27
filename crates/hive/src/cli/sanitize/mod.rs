@@ -1,7 +1,7 @@
 //! `hive sanitize <file>`: the sanitizer, on a text. It is the function that masks at every door
 //! (`crate::sanitizer`), with the values of the vault of the home, the patterns that ship with Hive and those that
-//! `sanitizer.toml` adds. What the person allowed in that file passes here alone, and at no door yet, which the command
-//! says where the file allows something.
+//! `sanitizer.toml` adds. What that file allows passes here at once. At the doors of Hive it does once the person said
+//! yes to its entry in the inbox, and the command names the lines of the entries that have none ([`yes`]).
 //!
 //! The text goes to the standard output, each value with its handle in its place and each secret of a
 //! known form masked. What was found goes to the standard error, one line for each place, by the line
@@ -29,7 +29,7 @@
 //! **Nothing that is unchecked is printed.** Where the home is not there, where its vault or its `sanitizer.toml`
 //! cannot be read, where a text cannot be searched to its end, and where the file is no text of UTF-8, the command
 //! prints none of it, says why and ends with 1. The vault is asked as the daemon asks it, so no store of the system asks the person.
-//! No daemon is needed.
+//! No daemon is needed. Without one the command cannot say which entries have a yes, and says that.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -48,11 +48,12 @@ use super::out::text::printable;
 use super::words::{Call, Command, Kind, Run, Value, Word};
 use crate::daemon::command::in_a_session;
 use crate::daemon::sources::{SystemClock, SystemEntropy};
-use crate::sanitizer::{Closed, HomeSanitizer, Known, Values, file_of};
+use crate::sanitizer::{Closed, HomeSanitizer, Known, Values, file_of, left_out};
 
 mod allow;
 #[cfg(test)]
 mod tests;
+pub mod yes;
 
 /// The most bytes of a text. A longer one would be held in memory several times over.
 const MOST: u64 = 64 << 20;
@@ -114,10 +115,18 @@ fn run(call: &mut Call<'_, '_>) -> Code {
         return Code::Failed;
     }
     let file = file_of(home, &Disk);
-    let is_whole = file.adds.problems.is_empty();
+    let left_out = left_out(&file);
+    let is_whole = left_out.is_none();
+    let texts = file.adds.allowed.clone();
+    let yeses = yes::given(home, &texts);
     let sanitizer = HomeSanitizer::of(home, Arc::new(SystemClock));
     sanitizer.adds_and_allows(file);
-    for why in (sanitizer.of_the_file().into_iter()).chain(sanitizer.lifts_nothing()) {
+    let of_the_file = [
+        left_out,
+        yes::said(&texts, yeses.as_ref()),
+        sanitizer.lifts_nothing(),
+    ];
+    for why in of_the_file.into_iter().flatten() {
         let _ = writeln!(call.errors, "{}: {why}", call.command());
     }
     if call.parsed.one("--allow").is_some() || call.parsed.one("--note").is_some() {

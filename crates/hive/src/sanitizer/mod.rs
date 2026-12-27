@@ -894,30 +894,6 @@ impl HomeSanitizer {
         places.collect()
     }
 
-    /// What the person is told of the file that was taken last: at which lines an entry does not hold, and that no
-    /// door goes by what it allows. `hive sanitize` says it, and the log of the daemon ([`Self::for_the_log`]).
-    pub fn of_the_file(&self) -> Vec<String> {
-        let out = left_out(&lock(&self.0.added).of);
-        out.into_iter().chain(self.no_door_allows()).collect()
-    }
-
-    /// The same for the log of the daemon, which says first that the file does not read, where it does not.
-    pub fn for_the_log(&self) -> Vec<String> {
-        let unread = self.unread().map(|line| does_not_read(line).0);
-        unread.into_iter().chain(self.of_the_file()).collect()
-    }
-
-    /// That no door of Hive goes by what the file allows, where it allows something.
-    pub fn no_door_allows(&self) -> Option<String> {
-        let allows = !lock(&self.0.added).of.adds.allowed.is_empty();
-        allows.then(|| {
-            format!(
-                "what is allowed in `{FILE}` passes `hive sanitize` alone. In its sessions and in what it stores Hive \
-                 looks for it all the same, since it cannot tell the person yet of an entry that they did not make"
-            )
-        })
-    }
-
     /// What the log of the daemon says of the file: that it does not read, at which lines an entry does not hold, and
     /// that nothing passes for want of the key. What waits for a yes it says once the inbox was asked, which knows what
     /// the person said before.
