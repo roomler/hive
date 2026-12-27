@@ -159,6 +159,15 @@ fn each_path_that_ships_is_denied() {
         ),
         ("a/.hive/api.json", "**/.hive/api.json"),
         ("a/.hive/hook-key.json", "**/.hive/hook-key.json"),
+        ("a/.hive/export.toml", "**/.hive/export.toml"),
+        (
+            "a/.hive/setup/claude/0123456789abcdef/before.json",
+            "**/.hive/setup/claude/*/before.json",
+        ),
+        (
+            "a/.hive/setup/claude/0123456789abcdef/after.json",
+            "**/.hive/setup/claude/*/after.json",
+        ),
         (
             "a/.hive/sessions/one/keeper.json",
             "**/.hive/sessions/*/keeper.json",
@@ -232,6 +241,41 @@ fn the_keys_of_a_home_of_any_name_are_denied_by_their_whole_path() {
         (&windows, "file:///D:/Hives/one/api.json", "api.json"),
         (&windows, "$env:HIVE_HOME\\vault\\key.txt", "vault/key.txt"),
         (&windows, "%HIVE_HOME%\\api.json", "api.json"),
+        (&windows, "${env:HIVE_HOME}\\api.json", "api.json"),
+        (&unix, "/srv/link/export.toml", "export.toml"),
+        (&unix, "/srv/link/api.json.new", "api.json.new"),
+        (&unix, "/srv/link/hook-key.json.new", "hook-key.json.new"),
+        (
+            &unix,
+            "/srv/link/sessions/one/keeper.json.new",
+            "sessions/*/keeper.json.new",
+        ),
+        (
+            &unix,
+            "/srv/link/setup/claude/0a/before.json",
+            "setup/claude/*/before.json",
+        ),
+        (
+            &unix,
+            "/srv/link/setup/claude/0a/before.json.hive-new",
+            "setup/claude/*/before.json.hive-new",
+        ),
+        (
+            &unix,
+            "/srv/link/setup/claude/0a/after.json",
+            "setup/claude/*/after.json",
+        ),
+        (
+            &unix,
+            "/srv/link/setup/claude/0a/after.json.hive-new",
+            "setup/claude/*/after.json.hive-new",
+        ),
+        (&unix, "/srv/link/vault/key.txt.new", "vault/key.txt.new"),
+        (
+            &unix,
+            "/srv/link/vault/key.txt.77-1.new",
+            "vault/key.txt.*.new",
+        ),
     ] {
         let by = match denied.path(path) {
             Some(Refused::Reads(by)) => by,
@@ -250,6 +294,12 @@ fn the_keys_of_a_home_of_any_name_are_denied_by_their_whole_path() {
         (&unix, "/srv/link/sessions/one/session.json"),
         (&unix, "/srv/link/sessions/one/harness.err"),
         (&unix, "/srv/link/rules.toml"),
+        (&unix, "/srv/link/setup/claude/0a/record.json"),
+        (&unix, "/srv/link/setup/install.json"),
+        (&unix, "/srv/shop/export.toml"),
+        // The same place below the folder of another person, and on another drive.
+        (&unix, "/home/bob/hives/one/api.json"),
+        (&unix, "D:/Users/ada/hives/one/api.json"),
         (&unix, "/srv/link/vault/key.json"),
         (&unix, "/srv/link/api.json.md"),
         (&unix, "$HOME_OF_SHOP/api.json"),

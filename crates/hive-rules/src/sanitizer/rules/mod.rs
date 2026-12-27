@@ -395,6 +395,11 @@ fn files(guards: &dyn Guards, ask: &Ask) -> Option<Action> {
                            environment. Make it again, and tell the person where it stays so"
                 .to_owned()
         }
+        Judged::Refused(Refused::Reads(path)) if path.is_of_hive() => format!(
+            "it reads a file in the home of Hive that holds a key or a token, by the rule `{}` of the sanitizer. \
+             The commands of Hive read it themselves, so run the one that you need, or ask the person",
+            path.as_str()
+        ),
         Judged::Refused(Refused::Reads(path)) => format!(
             "it reads a file that holds secrets, by the rule `{}` of the sanitizer. Work with the \
              file without showing it, as `source` and `--env-file` do, and in PowerShell `Get-Content` in a \

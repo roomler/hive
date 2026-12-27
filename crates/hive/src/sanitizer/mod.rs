@@ -555,7 +555,8 @@ impl HomeSanitizer {
         let named = std::path::absolute(home).ok();
         let led = std::fs::canonicalize(home).ok();
         let homes = [named, led].into_iter().flatten();
-        let homes = homes.filter_map(|home| home.to_str().map(str::to_owned));
+        // A home whose name is no text is known behind its variable all the same.
+        let homes = homes.map(|home| home.to_string_lossy().into_owned());
         let guarded = Box::new(VaultOf(home.to_owned()));
         Self::waiting(guarded, homes.collect(), clock, WITHIN)
     }
