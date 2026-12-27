@@ -41,11 +41,13 @@
 //! that one has spent or ended as every other. After one that failed it holds nothing. After a restart nobody
 //! knows what the result said: the call waits then as one whose result is still to come.
 //!
-//! What closes a call at the end of its turn is no result ([`Desk::refused`]). The harness said nothing of that call,
-//! and its hook and its result may lie in the spool. So its hold goes, and a hook of it that comes later takes it
-//! again, until the result comes, the next turn ends or its time is over.
+//! What closes a call at the end of its turn is no result ([`Desk::closed`]). The harness said nothing of that call. It
+//! may have refused it, so no budget waits for it any longer. Or its hook and its result lie in the spool, so what was
+//! held is laid aside and not lost ([`Aside`]). A hook of the call that comes later takes its price again, until the
+//! result comes, the next turn ends or its time is over. Where the result comes alone and names a worker, that one
+//! runs: what was laid aside is held for it again, and it has the decision of its call.
 //!
-//! **An end** of an agent, or of a turn of it, ends what its own calls left, and no more ([`Ends`]): a
+//! **An end** of an agent, or of a turn of it, lays aside what its own calls left, and no more ([`Ends`]): a
 //! worker that goes on while the agent that hosts it is done still waits for the results of its calls,
 //! and a call of an agent that nobody knows ends with no other one. Every call of a session ends with
 //! that session, as well where the daemon gives it as lost, and so does what is held for a worker of it that
@@ -95,7 +97,7 @@ use hive_rules::contract::{Ask, Rule, SaidBy, StartsOn};
 use super::item::Estimated;
 use super::launch::{self, Listed};
 use super::runs::Runs;
-use super::spent::Holds;
+use super::spent::{Holder, Holds};
 use super::worker::Facts;
 use crate::enforce::launch::{Launch, NoLaunch};
 use crate::enforce::worker::{Outcome, Record};
@@ -120,6 +122,8 @@ struct State {
     waiting: BTreeMap<(SessionId, ExternalId), Called>,
     /// What is held for those, and for the ones that are known and have not spent yet.
     holds: Holds,
+    /// The calls that the end of their turn closed, of which a result may still come.
+    aside: BTreeMap<(SessionId, ExternalId), Aside>,
     /// The ask that is open.
     open: Option<Open>,
     /// The spawn of an ask that is open and of which the daemon has no facts, and why it has none.
@@ -168,18 +172,38 @@ impl State {
     }
 
     /// The call `call` of `session` starts no worker, or none that is known: it waits no more, and what is
-    /// held for it is given back.
+    /// held for it is given back, for good.
     fn ends(&mut self, session: SessionId, call: &ExternalId) -> Option<Back> {
-        let called = self.waiting.remove(&(session, call.clone()))?;
+        let of = (session, call.clone());
+        self.aside.remove(&of);
+        let called = self.waiting.remove(&of)?;
         self.holds.given_back(session, call);
         Some(Back::Ended(session, call.clone(), called))
     }
 
-    /// What became of a call is taken back: it waits again, unless the call itself was taken back before.
-    fn waits_again(&mut self, call: (SessionId, ExternalId), called: Called) {
-        if !self.undone.remove(&call) {
+    /// The end of its turn closes the call `call` of `session`: it waits no more, and what is held for it holds
+    /// no more, until its hook or its result comes.
+    fn closes(&mut self, session: SessionId, call: &ExternalId) -> Option<Back> {
+        let of = (session, call.clone());
+        let called = self.waiting.remove(&of)?;
+        let held = self.holds.let_go(session, call);
+        if self.aside.len() >= MOST_WAITING
+            && let Some(oldest) = oldest(&self.aside, |aside| aside.called.since)
+        {
+            self.aside.remove(&oldest);
+        }
+        self.aside.insert(of, Aside { called, held });
+        Some(Back::Closed(session, call.clone()))
+    }
+
+    /// What became of a call is taken back: it waits again, unless the call itself was taken back before. It gives
+    /// whether it waits.
+    fn waits_again(&mut self, call: (SessionId, ExternalId), called: Called) -> bool {
+        let waits = !self.undone.remove(&call);
+        if waits {
             self.waiting.insert(call, called);
         }
+        waits
     }
 
     /// The calls that wait of which `of` says so.
@@ -188,6 +212,22 @@ impl State {
         let of = waiting.filter(|((session, _), called)| of(*session, called));
         of.map(|(call, _)| call.clone()).collect()
     }
+}
+
+/// The one of `calls` that the daemon took first, by `since`.
+fn oldest<T>(
+    calls: &BTreeMap<(SessionId, ExternalId), T>,
+    since: impl Fn(&T) -> Timestamp,
+) -> Option<(SessionId, ExternalId)> {
+    let oldest = calls.iter().min_by_key(|(_, one)| since(one));
+    oldest.map(|(call, _)| call.clone())
+}
+
+/// A call that the end of its turn closed, with what was held for it. It weighs on no budget.
+#[derive(Debug)]
+struct Aside {
+    called: Called,
+    held: Option<Holder>,
 }
 
 /// A worker that was called.
@@ -277,6 +317,8 @@ pub enum Back {
     Ended(SessionId, ExternalId, Called),
     /// A session was to be launched: what is held for it, by an id of the desk's own, is given back.
     Launched(SessionId, ExternalId),
+    /// The end of its turn closed a call that waited: it waits again, and what was laid aside holds again.
+    Closed(SessionId, ExternalId),
 }
 
 impl Desk {
@@ -309,6 +351,8 @@ impl Desk {
         for (session, call) in state.calls(|session, called| too_long(called) || is_over(session)) {
             state.ends(session, &call);
         }
+        let stays = |session, called: &Called| !too_long(called) && !is_over(session);
+        (state.aside).retain(|(session, _), aside| stays(*session, &aside.called));
         state.holds.settle(now, |session, agent| {
             is_over(session) || done(session, agent)
         });
@@ -467,22 +511,23 @@ impl Desk {
             state.holds.take(of, price, places, since);
         }
         state.undone.remove(&(session, call.clone()));
+        state.aside.remove(&(session, call.clone()));
         if let Some(worker) = result {
             state.holds.ran(session, &call, worker);
             return (outcome, Some(Back::Called(session, call)));
         }
-        if state.waiting.len() >= MOST_WAITING {
-            let oldest = (state.waiting.iter()).min_by_key(|(_, called)| called.since);
-            if let Some(oldest) = oldest.map(|(call, _)| call.clone()) {
-                state.waiting.remove(&oldest);
-            }
+        if state.waiting.len() >= MOST_WAITING
+            && let Some(oldest) = oldest(&state.waiting, |called| called.since)
+        {
+            state.waiting.remove(&oldest);
         }
         state.waiting.insert((session, call.clone()), called);
         (outcome, Some(Back::Called(session, call)))
     }
 
     /// The call `call` of `session` started the worker `agent`, as its result says: what was decided at
-    /// the call, or `None` where the call does not wait, with what takes the step back.
+    /// the call, or `None` where the call does not wait, with what takes the step back. Where the end of its turn
+    /// closed the call, what was laid aside is held for that worker.
     pub fn ran(
         &self,
         session: SessionId,
@@ -490,16 +535,23 @@ impl Desk {
         agent: AgentId,
     ) -> Option<(Called, Back)> {
         let mut state = self.state();
-        state.said((session, call.clone()), Some(agent));
-        let called = state.waiting.remove(&(session, call.clone()))?;
+        let of = (session, call.clone());
+        state.said(of.clone(), Some(agent));
+        let called = match state.waiting.remove(&of) {
+            Some(called) => called,
+            None => {
+                let Aside { called, held } = state.aside.remove(&of)?;
+                held.into_iter().for_each(|held| state.holds.again(held));
+                called
+            }
+        };
         state.holds.ran(session, call, Some(agent));
         let back = Back::Ran(session, call.clone(), called.clone());
         Some((called, back))
     }
 
-    /// The call `call` of `session` is taken to start no worker, since its shim refused it, or since the end of its turn
-    /// closed it: what is held for it is given back. That is no result of the call. Where another hook of it says that
-    /// it went on, it holds again.
+    /// The call `call` of `session` started no worker, as its shim says, which refused it: what is held for it is
+    /// given back. That is no result of the call. Where another hook of it says that it went on, it holds again.
     pub fn refused(&self, session: SessionId, call: &ExternalId) -> Option<Back> {
         self.state().ends(session, call)
     }
@@ -512,8 +564,15 @@ impl Desk {
         state.ends(session, call)
     }
 
-    /// Something of `session` ended: what its calls left waits no longer. Another agent of the session goes
-    /// on with its own calls.
+    /// The end of its turn closed the call `call` of `session`, of which the harness said nothing: what is held for it
+    /// is laid aside (the module doc).
+    pub fn closed(&self, session: SessionId, call: &ExternalId) -> Option<Back> {
+        self.state().closes(session, call)
+    }
+
+    /// Something of `session` ended: what its calls left waits no longer. The end of an agent or of its turn lays it
+    /// aside, as [`Self::closed`] does, and the end of the session gives it back for good. Another agent of the
+    /// session goes on with its own calls.
     pub fn ended(&self, session: SessionId, ends: Ends) -> Vec<Back> {
         let mut state = self.state();
         let calls = state.calls(|of, called| {
@@ -523,9 +582,13 @@ impl Desk {
                     Ends::Agent(agent) => called.agent == agent,
                 }
         });
-        let ended = calls
-            .iter()
-            .filter_map(|(_, call)| state.ends(session, call));
+        if ends == Ends::Session {
+            state.aside.retain(|(of, _), _| *of != session);
+        }
+        let ended = calls.iter().filter_map(|(_, call)| match ends {
+            Ends::Session => state.ends(session, call),
+            Ends::Agent(_) => state.closes(session, call),
+        });
         ended.collect()
     }
 
@@ -551,6 +614,14 @@ impl Desk {
                     state.waits_again((session, call), called);
                 }
                 Back::Launched(session, call) => state.holds.given_back(session, &call),
+                Back::Closed(session, call) => {
+                    let of = (session, call);
+                    if let Some(Aside { called, held }) = state.aside.remove(&of)
+                        && state.waits_again(of, called)
+                    {
+                        held.into_iter().for_each(|held| state.holds.again(held));
+                    }
+                }
             }
         }
     }
@@ -1262,6 +1333,89 @@ mod tests {
         called(&desk, &world, 12, "d");
         assert_eq!(desk.ended(session, Ends::Session).len(), 1, "{RULES}");
         assert_eq!(desk.stands(), (0, 0), "{RULES}");
+    }
+
+    /// The harness says nothing of a call that the end of its turn closes. So what was held is laid aside, and it is
+    /// held again for the worker that a result names after that. What says that none runs lets it go for good.
+    #[test]
+    fn what_the_end_of_a_turn_laid_aside_is_held_for_the_worker_that_a_result_names() {
+        let world = world("desk-aside");
+        let session = session_id(31);
+        let day = 24 * 60;
+        let closed = || {
+            let desk = Desk::default();
+            called(&desk, &world, 10, "a");
+            let back = desk.ended(session, Ends::Agent(Some(agent_id(21))));
+            assert_eq!((back.len(), desk.stands()), (1, (0, 0)), "{RULES}");
+            (desk, back)
+        };
+        let opens = |desk: &Desk, minutes: i64, (is_done, is_over): (bool, bool)| {
+            let facts = world.facts(at(minutes)).expect("the facts of a test");
+            let next = spawn(at(minutes), Some("reviewer"), None);
+            desk.open(facts, (next, None), |_, _| is_done, |_| is_over);
+            desk.leaves();
+        };
+        let runs = |desk: &Desk| {
+            let ran = desk.ran(session, &call("a"), agent_id(41));
+            (ran.is_some(), desk.stands())
+        };
+
+        let (desk, _) = closed();
+        opens(&desk, 11, (false, false));
+        assert_eq!(runs(&desk), (true, (0, 1)), "{RULES}");
+        assert_eq!(runs(&desk), (false, (0, 1)), "the result again: {RULES}");
+        opens(&desk, 11, (true, false));
+        assert_eq!(desk.stands(), (0, 0), "its worker is done: {RULES}");
+
+        type Act<'a> = &'a dyn Fn(&Desk);
+        let ends: [(&str, Act<'_>); 5] = [
+            ("its shim refused it", &|desk| {
+                desk.refused(session, &call("a"));
+            }),
+            ("it failed", &|desk| {
+                desk.failed(session, &call("a"));
+            }),
+            ("its session ended", &|desk| {
+                desk.ended(session, Ends::Session);
+            }),
+            ("its session is lost", &|desk| {
+                opens(desk, 11, (false, true));
+            }),
+            ("a day is over", &|desk| {
+                opens(desk, 10 + day, (false, false));
+            }),
+        ];
+        for (case, end) in ends {
+            let (desk, _) = closed();
+            end(&desk);
+            assert_eq!(runs(&desk), (false, (0, 0)), "{case}: {RULES}");
+        }
+
+        // The time of the hold is that of the call, however late the result comes.
+        let (desk, _) = closed();
+        assert_eq!(runs(&desk), (true, (0, 1)), "{RULES}");
+        opens(&desk, 20, (false, false));
+        assert_eq!(desk.stands(), (0, 0), "{RULES}");
+
+        // The hook of the call comes again before the result: it holds once.
+        let (desk, _) = closed();
+        called(&desk, &world, 10, "a");
+        assert_eq!(desk.stands(), (1, 1), "{RULES}");
+        assert_eq!(runs(&desk), (true, (0, 1)), "{RULES}");
+        assert_eq!(runs(&desk), (false, (0, 1)), "{RULES}");
+
+        // The end of the turn is taken back alone, or with the call, which then goes first.
+        let (desk, back) = closed();
+        desk.take_back(back);
+        assert_eq!(desk.stands(), (1, 1), "{RULES}");
+        let desk = Desk::default();
+        let (_, of_call) = called(&desk, &world, 10, "a");
+        let of_end = desk.ended(session, Ends::Agent(Some(agent_id(21))));
+        desk.take_back(of_call);
+        desk.take_back(of_end);
+        assert_eq!(desk.stands(), (0, 0), "{RULES}");
+        called(&desk, &world, 10, "a");
+        assert_eq!(desk.stands(), (1, 1), "the hook comes again: {RULES}");
     }
 
     #[test]

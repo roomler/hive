@@ -895,7 +895,7 @@ impl Spawned {
             if let Some((session, call)) = step::failed(event) {
                 steps.extend(match step::ended_by(observed) {
                     EndedBy::Result => desk.failed(session, call),
-                    EndedBy::Turn => desk.refused(session, call),
+                    EndedBy::Turn => desk.closed(session, call),
                     // Its hook says that it went on, so what is held for it waits for its result.
                     EndedBy::Call => None,
                 });
