@@ -16,8 +16,9 @@
 //! **Nothing is written of what the log does not hold**, or of what is over: a session that Hive did not launch, an
 //! interrupt that is not recorded, and one after which a turn of the session or the session itself ended.
 //!
-//! **It goes** once a turn of the session's own agent or the session ends after the interrupt, as a hook tells it
-//! ([`turned`]), once a later interrupt reached the session, once the session ended or the person prompted it after a stop
+//! **It goes** once a turn of the session's own agent or the session ends after the interrupt, as a hook tells it or as
+//! the watch of the processes finds the harness gone ([`turned`]), once a later interrupt reached the session, once the
+//! session ended or the person prompted it after a stop
 //! ([`Write::stop_over`](crate::daemon::served::Write::stop_over)), as the person answers it, and by itself after
 //! [`STANDS`]: by then the turn is over, or the person sees that it runs. A hook may tell the end of a turn late, as one
 //! that waited in the spool while no daemon ran.

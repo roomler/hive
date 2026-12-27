@@ -221,6 +221,38 @@ fn an_item_about_an_interrupt_goes_with_what_comes_after_it() {
     }
 }
 
+/// The harness of a session is killed while nobody can say what became of the interrupt: the tick that ends the session as
+/// lost takes the item away in the same job, by that end.
+#[test]
+fn an_item_about_an_interrupt_goes_with_the_harness_that_the_watch_finds_gone() {
+    let mut case = Case::not_stopped(true);
+    let harness = Arc::new(Harness(AtomicBool::new(false)));
+    let watched = Arc::clone(&harness) as Arc<dyn Processes>;
+    case.hubbed.hub.watch_with(watched);
+    let call = r#","tool_name":"Bash","tool_use_id":"toolu_01","tool_input":{}"#;
+    post_by(&mut case.hubbed, 1_000, 3, "PreToolUse", call, Some("41"));
+    case.clock.advance(ms(5_000));
+    let interrupt = case.interrupts();
+    case.not_interrupted(interrupt, Became::MayArrive);
+    let ticks = |case: &mut Case| {
+        for _ in 0..2 {
+            if let Some(waiting) = case.hubbed.hub.lose_gone() {
+                case.hubbed.hub.lost(waiting.kept_now());
+            }
+        }
+    };
+    ticks(&mut case);
+    assert_eq!(case.items().len(), 1, "the harness runs");
+    harness.0.store(true, Ordering::SeqCst);
+    ticks(&mut case);
+    let ended = of_kind(&case.hubbed, "session.ended");
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!(case.items(), Vec::<Value>::new());
+    let withdrawn = of_kind(&case.hubbed, "needs_you.withdrawn");
+    assert_eq!(withdrawn.len(), 1, "{withdrawn:?}");
+    assert_eq!(withdrawn[0]["data"]["cause"], ended[0]["id"]);
+}
+
 /// The end of a turn of a worker inside the session says nothing of the turn that the person paused: the item comes after
 /// it and stands beside it. The end of a turn that came before the interrupt takes nothing away either.
 #[test]

@@ -1873,9 +1873,9 @@ fn inboxed<S: Store>(
 }
 
 /// Takes away what the person was told of an interrupt of each of the sessions `ended`, of which a hook told the end of a
-/// turn or of the session, where that end came after the interrupt (`inbox/uninterrupted.rs`) and the setting of the inbox
-/// is on. The inbox as the writer sees it decides alone whether the log is read: next to no turn that ends was
-/// interrupted, and each of them comes here.
+/// turn or of the session, or whose process is gone, where that end came after the interrupt (`inbox/uninterrupted.rs`)
+/// and the setting of the inbox is on. The inbox as the writer sees it decides alone whether the log is read: next to no
+/// turn that ends was interrupted, and each of them comes here.
 fn turned<S: Store>(
     (switched, ended): (Option<&Switched>, &[SessionId]),
     viewed: &mut Viewed,
@@ -6631,7 +6631,7 @@ where
                 lose
             };
             let around = taking.around(declarations.as_ref());
-            for session in lose {
+            for session in lose.iter().copied() {
                 ingest
                     .lost(session, &viewed.tree, writer, &around)
                     .map_err(not_taken)?;
@@ -6652,6 +6652,14 @@ where
                 (ingest, node),
                 &around,
                 (None, (&taking.through, &[]), false),
+            )?;
+            turned(
+                (inbox.as_ref(), &lose),
+                &mut viewed,
+                writer,
+                view,
+                (ingest, node),
+                &around,
             )?;
             Ok(Took::Lost)
         };

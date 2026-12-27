@@ -1400,10 +1400,13 @@ mod tests {
         let writer: Arc<dyn Write> = Arc::clone(&told) as Arc<dyn Write>;
         let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
         let clock: Arc<dyn Clock> = Arc::new(SimulatedClock::new(at));
+        let (diagnostics, queue) = Diagnostics::new();
+        let (says, said) = mpsc::channel();
+        queue.write_to(Said(says)).expect("the log is written");
         let mut part = Launching::default();
         part.start(&With {
             home: home.folder(),
-            diagnostics: &Diagnostics::new().0,
+            diagnostics: &diagnostics,
             writer: &writer,
             clock: &clock,
             port: 0,
@@ -1418,6 +1421,11 @@ mod tests {
             .take();
         let launches = launches.expect("the hub is told");
         assert_eq!(launches.held(), Some(BTreeSet::from([unread, ended])));
+        // The part looks once at the session, beside this test, and then not before the clock moves. A look at files that
+        // the test took away already would let the session go.
+        let mut said = std::iter::from_fn(|| said.recv_timeout(WAIT).ok());
+        let looked = said.any(|line| line.contains("the session is kept"));
+        assert!(looked, "the part looks at nothing");
         // What a keeper takes away as it ends, once nothing of the session runs.
         for (folder, stays) in [(&folder, vec![unread]), (&other, vec![])] {
             std::fs::remove_file(folder.join(TREE)).expect("no tree runs");
