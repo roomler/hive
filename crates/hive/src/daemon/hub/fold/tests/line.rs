@@ -1386,8 +1386,14 @@ fn the_line_goes_on_after_a_job_that_the_writer_did_not_run() {
     }
     assert_eq!(returning.waiting(), 0, "none waits");
     assert_eq!(returning.order(), [0; 0], "nothing is kept");
+    // Each waits before the first is read, or the last could pass the hook of the other run.
+    let (gate, read) = Gate::before_the_lines(&returning.hub);
     let mut again = Vec::from(all());
+    read.recv_timeout(WAIT).expect("the events are read");
     again.push(returning.starts("child", 7));
+    returning.looked();
+    assert_eq!(returning.waiting(), 4, "each waits again");
+    gate.open();
     for answer in &again {
         assert_eq!(
             answer.recv_timeout(WAIT),
