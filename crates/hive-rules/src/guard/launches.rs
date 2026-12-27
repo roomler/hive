@@ -22,8 +22,8 @@
 //! to refuse harmless work costs more than one more way round it.
 //!
 //! It fails open, and is on wherever the daemon launches sessions, with no line in the installation's file of
-//! rules (`crates/hive/src/rules/order.rs`). A command of more than [`READ_MOST`](commands::READ_MOST) bytes
-//! is not read. Of a call that writes a file the path is read however long its text is.
+//! rules (`crates/hive/src/rules/order.rs`). A command of which more than [`READ_MOST`](commands::READ_MOST)
+//! bytes count is not read. Of a call that writes a file the path is read however long its text is.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

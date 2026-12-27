@@ -23,10 +23,11 @@
 //! It fails open: where the daemon is not reached, nobody is there who would take an answer. It
 //! is on wherever the daemon takes answers, with no line in the installation's file of rules
 //! (`crates/hive/src/rules/order.rs`). It is code whose time is linear in the size of the input,
-//! so it may stand on a point of milliseconds, and an input of more than
-//! [`READ_MOST`](commands::READ_MOST) bytes is not read, so that no call holds up the asks of another
-//! session.
+//! so it may stand on a point of milliseconds, and an input of which more than
+//! [`READ_MOST`](commands::READ_MOST) bytes count is not read, so that no call holds up the asks of another
+//! session. The body of a here-document that no shell reads does not count (`bodies.rs`).
 
+mod bodies;
 pub mod commands;
 pub(super) mod words;
 

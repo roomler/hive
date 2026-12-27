@@ -16,6 +16,7 @@
 
 use std::collections::BTreeSet;
 
+use super::bodies::{Kept, is_an_output};
 use super::commands::{Around, Dialect, Judge, NESTED_MOST, Simple, Words, nested};
 
 /// The name of the program of Hive.
@@ -312,7 +313,7 @@ impl<'w> Command<'w> {
 
 /// The word that names the program of a command, with the words after it, or `None` where the
 /// words name none.
-fn named<'w>(words: &'w [&'w str]) -> Option<(&'w str, &'w [&'w str])> {
+pub(super) fn named<'w>(words: &'w [&'w str]) -> Option<(&'w str, &'w [&'w str])> {
     let mut words = words;
     loop {
         let (first, rest) = words.split_first()?;
@@ -484,6 +485,61 @@ impl Input {
             _ => Self::Other,
         }
     }
+}
+
+/// Where the command of these words of a shell of POSIX gives what it reads from its standard input, where that is
+/// known to be no shell, and `None` where it is not. It writes to the files `writes`, and the text goes on with
+/// `behind`. It is known of two commands alone:
+///
+/// - `cat`, given nothing else, which writes it into one file. With a pipe behind it some shells give it to both.
+/// - Python and Node.js, which take it for their code where they are given no other. What code runs is not read,
+///   here as elsewhere.
+///
+/// Behind another program, as `sudo`, `env` and `xargs`, nothing is known of either.
+pub(super) fn keeps_its_input(words: &[&str], writes: &[&str], behind: &str) -> Option<Kept> {
+    let (word, given) = named(words)?;
+    let is_a_path = |sign: char| sign.is_ascii_alphanumeric() || " _-./\\:~".contains(sign);
+    if !word.chars().all(is_a_path) {
+        return None;
+    }
+    let program = program(word);
+    if program == "cat" {
+        let is_piped = behind.starts_with('|') && !behind.starts_with("||");
+        // A shell puts the name of an output in the place of a pattern, `/d?v/std?ut`, and of `{a,/dev/stdout}`.
+        let is_a_file = |file: &str| {
+            let is_a_pattern =
+                file.contains(['*', '?', '[']) || file.replace("${", "").contains('{');
+            !is_an_output(file) && !file.contains("$(") && !is_a_pattern
+        };
+        let is_kept =
+            matches!(given, [] | ["-"]) && matches!(writes, [file] if is_a_file(file)) && !is_piped;
+        return is_kept.then_some(Kept::InAFile);
+    }
+    let of_a_version = |sign: char| sign.is_ascii_digit() || sign == '.';
+    let is_option = |word: &str| match program.trim_end_matches(of_a_version) {
+        "python" => is_of_python(word),
+        "py" => {
+            let version = word.strip_prefix("-3");
+            version.is_some_and(|rest| rest.chars().all(of_a_version)) || is_of_python(word)
+        }
+        "node" => word.starts_with("--input-type="),
+        _ => false,
+    };
+    let is_known = matches!(
+        program.trim_end_matches(of_a_version),
+        "python" | "py" | "node"
+    );
+    // Behind the hyphen stands what the code is given.
+    let mut options = given.iter().take_while(|word| **word != "-");
+    (is_known && options.all(|word| is_option(word))).then_some(Kept::AsCode)
+}
+
+/// Whether `word` is options of Python that take no other word: `-u`, `-Bs`.
+fn is_of_python(word: &str) -> bool {
+    let options = word.strip_prefix('-');
+    options.is_some_and(|options| {
+        !options.is_empty() && options.chars().all(|of| "BEIOSsu".contains(of))
+    })
 }
 
 /// The words after `command`, with its place, where it is the first of `words` after the options,

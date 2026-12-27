@@ -97,9 +97,6 @@ const SIGNS: [&str; 16] = [
 /// written.
 const COPIES: [&str; 4] = [".cp(", "copyfile", "cpsync(", "shutil.copy"];
 
-/// The most copies in one code that are looked at, so that the time does not grow with the square of the code.
-const COPIES_MOST: usize = 16;
-
 /// What code calls to move a file, in small letters, where the place to which it goes stands behind a comma.
 const MOVED: [&str; 3] = ["move(", "os.replace(", "rename"];
 
@@ -535,24 +532,6 @@ impl Records {
             .is_some_and(|rest| rest.starts_with(|c| of_a_name(c) || matches!(c, '$' | '{' | '%')));
         (!is_deep || name.contains(['*', '?']) || FOLDERS.contains(&name)).then_some(name == FOLDER)
     }
-
-    /// Whether `text`, which is code or stands before it, names the folder that is kept or a path in it.
-    pub(super) fn is_in(&self, text: &str, near: &Near) -> bool {
-        !self.named(&self.plain(text), near).is_empty()
-    }
-
-    /// Whether `code` copies a file into the folder.
-    fn is_copied_into(&self, code: &str, near: &Near) -> bool {
-        let small = code.to_ascii_lowercase();
-        COPIES.iter().any(|copy| {
-            let mut calls = small.match_indices(copy).take(COPIES_MOST);
-            calls.any(|(at, _)| {
-                let given = code[at..].split([';', '\n']).next();
-                let to = given.and_then(|given| given.split_once(','));
-                to.is_some_and(|(_, to)| self.is_in(to, near))
-            })
-        })
-    }
 }
 
 /// What is kept of the home, as what a program writes is held against it.
@@ -646,8 +625,7 @@ impl Files for Kept<'_> {
         // Where the code copies a file into the home, the place to which it goes stands last.
         let written = written.or_else(|| {
             let last = named.last()?;
-            let is_copied = self.records.is_copied_into(text, self.near);
-            is_copied.then_some(last)
+            are_copied_into(&plain, &named).then_some(last)
         });
         written.is_some_and(|named| self.says(true, self.records.written(text, named)))
     }
@@ -697,6 +675,22 @@ impl Named {
             || is_called(&calls[from..])
             || opens_to_write(&code, from)
     }
+}
+
+/// Whether `code` copies a file to one of the places `named` in it, which stand in their order: whether a copy and a
+/// comma stand before it in its statement. Of the places in one statement the last is behind all that the others are
+/// behind. So each statement is looked at once, and the time does not grow with the square of the code.
+fn are_copied_into(code: &str, named: &[Named]) -> bool {
+    let mut looked_from = code.len();
+    named.iter().rev().any(|named| {
+        if named.at >= looked_from {
+            return false;
+        }
+        looked_from = begins(code, named.at);
+        let before = code[looked_from..named.at].to_ascii_lowercase();
+        let first = COPIES.iter().filter_map(|copy| before.find(copy)).min();
+        first.is_some_and(|at| before[at..].contains(','))
+    })
 }
 
 /// What ends a statement of code.

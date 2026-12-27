@@ -9,7 +9,8 @@
 //! a substitution runs within the last three is one, and so is a body that a shell reads.
 //!
 //! What one text holds within another is read `NESTED_MOST` texts deep, each a bounded number of times,
-//! so the time grows with the size of the text, and an input of more than [`READ_MOST`] bytes is not read.
+//! so the time grows with the size of the text, and an input of which more than [`READ_MOST`] bytes count is not
+//! read. The body of a here-document that no shell reads does not count (`bodies.rs`).
 //! A command that an alias, a script or an encoding names is not found, nor one that a program runs which
 //! is no shell.
 
@@ -18,14 +19,15 @@ use std::cell::RefCell;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use super::words::{Input, Variables, assigns, is_kept, judged, program_of, starts};
+use super::bodies::{
+    Body, Budget, Kept, changes_the_reading, is_a_plain_end, is_a_plain_variable, is_plain,
+    sets_the_reading,
+};
+pub use super::bodies::{READ_MOST, WHOLE_MOST};
+use super::words::{
+    Input, Variables, assigns, is_kept, judged, keeps_its_input, named, program_of, starts,
+};
 use crate::guard::halves::made_whole;
-
-/// The most bytes of a call's input, as the harness gives it, that are read: of all its texts together.
-/// Most texts of this size are read in a few milliseconds of the ten that an ask has
-/// ([`ASK_MOST`](crate::list::asker::ASK_MOST)). Lists of PowerShell within lists take longer than those
-/// ten, and then nobody judged the call.
-pub const READ_MOST: usize = 16 * 1024;
 
 /// How deep a text within a text is read: a substitution, a command given to a shell, the body of
 /// a here-document.
@@ -176,8 +178,8 @@ pub enum Looked {
     Found,
     /// It holds none that the reader knows.
     Nothing,
-    /// It was not read: it has more than [`READ_MOST`] bytes, or is nested deeper than the reader of JSON
-    /// goes, which no input is that a harness gives a tool.
+    /// It was not read to its end: more than [`READ_MOST`] bytes of it count, or it is nested deeper than the
+    /// reader of JSON goes, which no input is that a harness gives a tool.
     NotRead,
 }
 
@@ -188,39 +190,81 @@ pub enum Looked {
 /// that the reader found none and not that there is none. It passes over in silence what stands deeper than
 /// `NESTED_MOST` texts, and a here-string of PowerShell that is given to a shell, which it takes with its
 /// opening quote.
+///
+/// Of an input of more than [`READ_MOST`] bytes the bodies of here-documents that no shell reads do not count
+/// (`bodies.rs`), and a command that is found before the bound is found. The command line of Windows and PowerShell
+/// have no such bodies, so there the whole input counts.
 pub fn in_input(input: &RawValue, dialect: Dialect, judge: &dyn Judge) -> Looked {
-    match parsed(input) {
-        None => Looked::NotRead,
-        Some(input) if in_value(&input, dialect, judge) => Looked::Found,
-        Some(_) => Looked::Nothing,
+    let text = input.get();
+    let budget = if text.len() <= READ_MOST {
+        None
+    } else {
+        match Budget::of(text) {
+            Some(budget) if dialect == Dialect::Posix => Some(budget),
+            _ => return Looked::NotRead,
+        }
+    };
+    let Some(value) = read(text) else {
+        return Looked::NotRead;
+    };
+    let is_ended = in_value(&value, dialect, judge, budget.as_ref());
+    // The budget ends the reading as a yes of the judge does.
+    let is_used_up = budget.as_ref().is_some_and(Budget::is_used_up);
+    if is_ended && !is_used_up {
+        Looked::Found
+    } else if budget.is_some_and(|budget| budget.is_over()) {
+        Looked::NotRead
+    } else {
+        Looked::Nothing
     }
 }
 
-/// The input of a call as a value, or `None` where it is not read ([`Looked::NotRead`]).
+/// The input of a call as a value, or `None` where it has more than [`READ_MOST`] bytes or is nested too deep. It is
+/// for what looks for no command, so each of its bytes counts.
 pub(in crate::guard) fn parsed(input: &RawValue) -> Option<Value> {
     let text = input.get();
-    if text.len() > READ_MOST {
-        return None;
-    }
+    (text.len() <= READ_MOST).then(|| read(text)).flatten()
+}
+
+/// `text`, which is JSON, as a value, or `None` where it is nested deeper than the reader of JSON goes.
+fn read(text: &str) -> Option<Value> {
     serde_json::from_str(&made_whole(text)).ok()
 }
 
-fn in_value(input: &Value, dialect: Dialect, judge: &dyn Judge) -> bool {
+/// Whether `input` holds a command that `judge` asks about, or more than `budget` lets the reader read. That is no
+/// more than its bound where there is none.
+pub(super) fn in_value(
+    input: &Value,
+    dialect: Dialect,
+    judge: &dyn Judge,
+    budget: Option<&Budget>,
+) -> bool {
     match input {
-        Value::String(text) => Reader::new(text, dialect, 0, judge).commands(false),
+        Value::String(text) => {
+            let mut reader = Reader::new(text, dialect, 0, judge);
+            reader.is_bound_by(budget);
+            reader.commands(false)
+        }
         Value::Array(values) => {
             let words: Option<Vec<&str>> = values.iter().map(Value::as_str).collect();
             match words {
                 Some(words) => {
+                    // The words of one command are read each as a whole, so they count whole.
+                    if budget.is_some_and(|budget| !budget.takes(&words)) {
+                        return true;
+                    }
                     let words = Words::of(&words);
                     judged(words, dialect, 0, &Variables::default(), judge)
                 }
-                None => values.iter().any(|value| in_value(value, dialect, judge)),
+                None => {
+                    let mut values = values.iter();
+                    values.any(|value| in_value(value, dialect, judge, budget))
+                }
             }
         }
         Value::Object(fields) => fields
             .iter()
-            .any(|(field, value)| field != DESCRIPTION && in_value(value, dialect, judge)),
+            .any(|(field, value)| field != DESCRIPTION && in_value(value, dialect, judge, budget)),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }
@@ -241,12 +285,15 @@ enum Next {
     Read,
     /// A text that the command reads from its standard input, `<<<`.
     Given,
-    /// The word that ends a here-document, whose lines may begin with tabs where it says so.
-    Document { tabs: bool },
+    /// The word that ends a here-document, whose sign ends at the byte `at`, and whose lines may begin with tabs
+    /// where it says so.
+    Document { at: usize, tabs: bool },
 }
 
 /// A here-document whose body begins after the end of the line.
 struct Document {
+    /// The byte behind its sign.
+    at: usize,
     /// The line that ends it.
     end: String,
     /// Whether the tabs before the line that ends it are passed over.
@@ -255,6 +302,8 @@ struct Document {
     literal: bool,
     /// What its command does with it.
     input: Input,
+    /// Where it goes, where its command is known to give it to no shell ([`keeps_its_input`]).
+    kept: Option<Kept>,
 }
 
 /// The words of a simple command, with what stands around them.
@@ -302,6 +351,8 @@ struct Line {
     given: Vec<String>,
     /// Its here-documents.
     documents: Vec<Document>,
+    /// Whether an output of it goes where another one does: `>&2`, `&>file`.
+    is_joined: bool,
     /// Whether its words are known to be those of `Start-Process`, which no word after them changes.
     starts: bool,
 }
@@ -384,15 +435,22 @@ impl Line {
                 self.quotes.push(quoted);
             }
             Next::Target => {}
-            Next::Joined if is_open_already(&word) => {}
-            Next::Write | Next::Joined => self.writes.push(word),
+            Next::Joined => {
+                self.is_joined = true;
+                if !is_open_already(&word) {
+                    self.writes.push(word);
+                }
+            }
+            Next::Write => self.writes.push(word),
             Next::Read => self.reads.push(word),
             Next::Given => self.given.push(word),
-            Next::Document { tabs } => self.documents.push(Document {
+            Next::Document { at, tabs } => self.documents.push(Document {
+                at,
                 end: word,
                 tabs,
                 literal: quoted.is_some(),
                 input: Input::Other,
+                kept: None,
             }),
         }
     }
@@ -403,6 +461,12 @@ struct Reader<'a> {
     text: &'a str,
     /// The byte that is read next.
     at: usize,
+    /// The byte up to which it is read: its end, or as far as the budget of a long call goes.
+    limit: usize,
+    budget: Option<&'a Budget>,
+    /// Whether something stood in it that a shell can read in another way, so that a here-document from here on may
+    /// be none to the shell.
+    is_doubtful: bool,
     dialect: Dialect,
     /// How many texts hold this one.
     depth: u8,
@@ -428,6 +492,9 @@ impl<'a> Reader<'a> {
         Self {
             text,
             at: 0,
+            limit: text.len(),
+            budget: None,
+            is_doubtful: false,
             dialect,
             depth,
             documents: Vec::new(),
@@ -439,8 +506,28 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Has it read no further than `budget` lets it.
+    fn is_bound_by(&mut self, budget: Option<&'a Budget>) {
+        self.budget = budget;
+        if let Some(budget) = budget {
+            self.limit = budget.reach(self.text, 0);
+            // A shell leaves the sign out, and joins what stands around it.
+            self.is_doubtful = self.text.contains('\0');
+        }
+    }
+
+    /// Whether the budget ends the reading here, before the end of the text. Nobody is asked about what is read by
+    /// halves.
+    fn is_used_up(&self) -> bool {
+        let is_used_up = self.at >= self.limit && self.limit < self.text.len();
+        if is_used_up && let Some(budget) = self.budget {
+            budget.use_up();
+        }
+        is_used_up
+    }
+
     fn rest(&self) -> &'a str {
-        &self.text[self.at..]
+        &self.text[self.at..self.limit]
     }
 
     fn peek(&self) -> Option<char> {
@@ -485,6 +572,8 @@ impl<'a> Reader<'a> {
             let found = match c {
                 '\n' => self.ends(&mut line, from) || self.bodies(),
                 ' ' | '\t' | '\r' => {
+                    // A shell reads a carriage return as a letter of the word.
+                    self.is_doubtful |= c == '\r';
                     line.end_word();
                     false
                 }
@@ -494,6 +583,7 @@ impl<'a> Reader<'a> {
                     false
                 }
                 '&' if self.dialect == Dialect::Posix && self.peek() == Some('>') => {
+                    line.is_joined = true;
                     line.end_word();
                     false
                 }
@@ -529,10 +619,13 @@ impl<'a> Reader<'a> {
                         .as_ref()
                         .is_some_and(|word| word.ends_with('=') && assigns(word)) =>
                 {
+                    self.is_doubtful = true;
                     self.array()
                 }
                 '(' if self.dialect == Dialect::PowerShell && line.starts() => self.list(&mut line),
                 '(' => {
+                    // It opens a function, arithmetic, a pattern or commands.
+                    self.is_doubtful = true;
                     open += 1;
                     let first = within && self.at == start + 1;
                     if self.dialect == Dialect::Posix && (first || self.peek() == Some('(')) {
@@ -546,6 +639,7 @@ impl<'a> Reader<'a> {
                     if open == 0 && within {
                         return found;
                     }
+                    self.is_doubtful |= open == 0;
                     arithmetic = arithmetic.filter(|began| *began != open);
                     open = open.saturating_sub(1);
                     found
@@ -565,7 +659,7 @@ impl<'a> Reader<'a> {
                 return true;
             }
         }
-        self.finish(&mut line, self.at)
+        self.is_used_up() || self.finish(&mut line, self.at)
     }
 
     /// Ends the command `line` before the byte `from`, and the statement with it.
@@ -644,17 +738,29 @@ impl<'a> Reader<'a> {
             '@' if self.dialect == Dialect::PowerShell && line.word.is_none() => {
                 self.here_string(line)
             }
-            '$' if self.dialect != Dialect::Cmd => self.dollar(line),
-            '`' if self.dialect == Dialect::Posix => self.accents(line),
+            '$' if self.dialect != Dialect::Cmd => {
+                self.is_doubtful |= !is_a_plain_variable(self.rest());
+                self.dollar(line)
+            }
+            '`' if self.dialect == Dialect::Posix => {
+                self.is_doubtful = true;
+                self.accents(line)
+            }
             c if c == self.dialect.escape() => {
+                let before = &self.text[..self.at - c.len_utf8()];
                 // An escaped end of a line joins the two lines.
-                self.taken("\r");
-                if let Some(next) = self.take().filter(|next| *next != '\n') {
-                    line.push(next);
+                self.is_doubtful |= self.taken("\r");
+                match self.take() {
+                    // It joins a sign to the next one as well: `<` and `<`.
+                    Some('\n') => self.is_doubtful |= !before.ends_with([' ', '\t']),
+                    Some(next) => line.push(next),
+                    None => {}
                 }
                 false
             }
             c => {
+                // A bracket within a word can hold blanks and quotes: `a[...]=`.
+                self.is_doubtful |= !is_plain(c) || c == '[' && line.word.is_some();
                 line.push(c);
                 false
             }
@@ -680,6 +786,9 @@ impl<'a> Reader<'a> {
             if found {
                 return true;
             }
+        }
+        if self.is_used_up() {
+            return true;
         }
         elements.end_word();
         elements.words.iter().any(|word| self.judge.text(word))
@@ -767,15 +876,26 @@ impl<'a> Reader<'a> {
             return true;
         }
         self.variables.take(&words, self.dialect);
+        if self.budget.is_some() && !self.is_doubtful {
+            self.is_doubtful = words.iter().any(|word| changes_the_reading(word))
+                || named(&words).is_some_and(|(program, given)| {
+                    program.contains(['$', '{']) || program == "set" && sets_the_reading(given)
+                });
+        }
         if line.given.is_empty() && line.documents.is_empty() {
             return false;
         }
         let input = Input::of(&words, self.dialect, &self.variables, self.judge);
-        self.documents.extend(
-            line.documents
-                .into_iter()
-                .map(|document| Document { input, ..document }),
-        );
+        let is_alone = !line.is_joined && line.given.is_empty() && line.reads.is_empty();
+        let kept = (self.budget.is_some() && is_alone)
+            .then(|| keeps_its_input(&words, around.writes, around.behind))
+            .flatten();
+        self.documents
+            .extend(line.documents.into_iter().map(|document| Document {
+                input,
+                kept,
+                ..document
+            }));
         line.given.iter().any(|text| match input {
             Input::Run(dialect) => nested(text, dialect, self.depth, self.judge),
             Input::Text => false,
@@ -787,24 +907,36 @@ impl<'a> Reader<'a> {
     /// of them answers an item: as the commands of a shell, in a substitution, or by the route that
     /// it names to a program.
     fn bodies(&mut self) -> bool {
-        for document in std::mem::take(&mut self.documents) {
+        let documents = std::mem::take(&mut self.documents);
+        // What goes over several lines between the sign and the body, as a string does, may take the body with it.
+        let line = documents
+            .first()
+            .map_or("", |document| &self.text[document.at..self.at - 1]);
+        // Where the line ends within a substitution, a shell may first read the rest of that, which holds commands.
+        self.is_doubtful |= self.depth > 0 || line.contains('\n');
+        for document in documents {
             let from = self.at;
-            let mut to = self.at;
-            while !self.rest().is_empty() {
-                to = self.at;
-                let line = self.up_to("\n");
-                let line = line.strip_suffix('\r').unwrap_or(line);
-                let line = if document.tabs {
-                    line.trim_start_matches('\t')
-                } else {
-                    line
-                };
-                if line == document.end {
-                    break;
-                }
-                to = self.at;
-            }
+            let Body {
+                to,
+                behind,
+                is_ended,
+            } = Body::of(&self.text[from..], &document.end, document.tabs);
+            let (to, behind) = (from + to, from + behind);
             let body = &self.text[from..to];
+            // Where the end is not quoted, a shell joins the line of the end to one that ends with a backslash.
+            self.is_doubtful |= !is_ended || !document.literal && body.contains("\\\n");
+            if let Some(budget) = self.budget
+                && !self.is_doubtful
+                && document.literal
+                && let Some(kept) = document.kept
+            {
+                self.limit = budget.free(self.text, (from, to), kept, self.limit);
+            }
+            if behind > self.limit {
+                self.at = self.limit;
+                return self.is_used_up();
+            }
+            self.at = behind;
             let found = match document.input {
                 Input::Run(dialect) => nested(body, dialect, self.depth, self.judge),
                 input => {
@@ -831,17 +963,22 @@ impl<'a> Reader<'a> {
     fn redirection(&mut self, sign: char, line: &mut Line) -> bool {
         let is_number = |word: &String| word.chars().all(|c| c.is_ascii_digit());
         let number = (line.word).take_if(|word| line.quoted.is_none() && is_number(word));
+        // `{name}<<` opens another input than the first, as a number does, and it stays open behind the command.
+        let is_named = line.word.as_ref().is_some_and(|word| word.starts_with('{'));
         line.end_word();
         if self.taken("(") {
+            self.is_doubtful = true;
             return self.substitution(line);
         }
         let given = sign == '<' && self.dialect == Dialect::Posix;
         line.next = if given && self.taken("<<") {
             Next::Given
         } else if given && self.taken("<") {
-            Next::Document {
-                tabs: self.taken("-"),
-            }
+            let tabs = self.taken("-");
+            // Within a substitution a shell ends it at its parenthesis as well.
+            self.is_doubtful |=
+                self.depth > 0 || is_named || number.is_some() || !is_a_plain_end(self.rest());
+            Next::Document { at: self.at, tabs }
         } else if sign == '<'
             && self.dialect != Dialect::PowerShell
             && !matches!(self.peek(), Some('&' | '|'))
@@ -879,11 +1016,21 @@ impl<'a> Reader<'a> {
                     false
                 }
                 '$' if self.dialect != Dialect::Cmd && self.taken("(") => self.substitution(line),
-                '`' if self.dialect == Dialect::Posix => self.accents(line),
+                '$' if !is_a_plain_variable(self.rest()) => {
+                    self.is_doubtful = true;
+                    line.push('$');
+                    false
+                }
+                '`' if self.dialect == Dialect::Posix => {
+                    self.is_doubtful = true;
+                    self.accents(line)
+                }
                 '\\' if self.dialect == Dialect::Posix => {
                     match self.take() {
                         Some(next @ ('"' | '\\' | '$' | '`')) => line.push(next),
-                        Some('\n') | None => {}
+                        // It joins `$` to a parenthesis as well.
+                        Some('\n') => self.is_doubtful = true,
+                        None => {}
                         Some(next) => {
                             line.push('\\');
                             line.push(next);
@@ -966,7 +1113,7 @@ impl<'a> Reader<'a> {
                 c => text.push(c),
             }
         }
-        nested(&text, self.dialect, self.depth, self.judge)
+        self.is_used_up() || nested(&text, self.dialect, self.depth, self.judge)
     }
 
     /// Reads a here-string of PowerShell after its `@`, or the `@` alone where none begins.
