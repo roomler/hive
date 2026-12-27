@@ -89,7 +89,9 @@
 //! does not answer is asked for [`ACT_MOST`] at the most: a prompt is then given up, and of a stop whose harness is
 //! gone the keeper itself is ended (below). What a running part does not do of a command whose record is
 //! kept, it says in the daemon's log, and so does a start of a prompt or a stop that an earlier
-//! daemon kept. Of an interrupt that a kill cut nothing is said, since nothing is kept of it. Two
+//! daemon kept. An interrupt that did not reach its session, or of which nobody knows whether it did, is told to the
+//! person as well (`daemon/inbox/uninterrupted.rs`), also by the next start where the end of the daemon cut it: its event is
+//! kept for that alone ([`INTERRUPTS`]), and it is never sent late. Two
 //! commands do not wait:
 //!
 //! - A stop of the person goes ahead of what was not done yet. Those prompts are said as not sent.
@@ -215,8 +217,8 @@
 //! earlier build, whose session runs on across an update, does not refuse it: such a session may
 //! take the prompt a second time, where the daemon was killed between the send and the removal of
 //! the file. A stop of a session that its keeper ended
-//! already ends nothing more. An interrupt is never kept, and never done after a restart, since a
-//! late one would cut a later turn. What is kept survives the kill of the daemon's process, which
+//! already ends nothing more. An interrupt is never done after a restart, since a late one would cut a
+//! later turn: its event alone is kept, for the next start to tell of ([`INTERRUPTS`]). What is kept survives the kill of the daemon's process, which
 //! leaves what the process wrote to the system; a loss of the system's power before the system
 //! wrote it out is not held.
 //!
@@ -269,6 +271,7 @@ use super::keeper::{REACH, Record, STREAM, TREE, arrived, once, the_prompt};
 use super::seeking::{HandedOver, Seeker};
 use super::spawn::{AGAIN_MOST, AGAIN_PACE, Ends, Given as Gave, KeeperSpawn};
 use crate::daemon::diagnostics::Diagnostics;
+use crate::daemon::inbox::uninterrupted::{Became, NotInterrupted};
 use crate::daemon::inbox::unstopped::{Harness, NotStopped};
 use crate::daemon::parts::{Part, With};
 use crate::daemon::served::Write;
@@ -288,6 +291,12 @@ pub const SESSIONS: &str = "sessions";
 /// record is written until the part did it ([`Pending`]): one file each, named by its place in the
 /// order of the session's commands and its event.
 pub const PENDING: &str = "pending";
+
+/// The folder in a session's folder that holds the event of each interrupt of the session from before its record is
+/// written until it arrived, the person was told of it, or it is over: one file each, named by that event. It is not
+/// kept to be done, since a late interrupt would cut a later turn, but so that the next start tells the person of one
+/// that the end of the daemon cut.
+pub const INTERRUPTS: &str = "interrupts";
 
 /// The folder of the home that holds what is kept of each launch from before its record is written
 /// until the launch began or was said as not begun ([`Launching`]): one file each, named by the
@@ -562,6 +571,9 @@ pub(super) struct Shared {
     /// The threads of the part that read a stream themselves now ([`reattached`]), each with why
     /// its reading gives nothing more, where a look did not read.
     readings: Mutex<HashMap<ThreadId, Option<String>>>,
+    /// The interrupts that an earlier daemon left, until the person was told of them or a later interrupt of the
+    /// session was tried ([`Cut`]).
+    cut: Mutex<LeftInterrupts>,
     /// The requests that closed before the control told anybody of them, by their sessions, each with
     /// whether it named its call, until the listener looked into the log for them ([`Listener`]).
     unasked: Mutex<BTreeMap<SessionId, Vec<(String, bool)>>>,
@@ -573,6 +585,11 @@ pub(super) struct Shared {
 }
 
 impl Shared {
+    /// The interrupts that an earlier daemon left.
+    fn cut(&self) -> std::sync::MutexGuard<'_, LeftInterrupts> {
+        self.cut.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The folder of each session that the part holds and whose keeper told where it is reached.
     pub(super) fn running_folders(&self) -> BTreeMap<SessionId, PathBuf> {
         let folders: BTreeMap<_, _> = {
@@ -672,9 +689,9 @@ pub(super) struct Running {
     worker: Option<(JoinHandle<()>, Receiver<()>)>,
     /// The grace of the stop, for which the stop waits for that thread at most.
     grace: std::time::Duration,
-    /// Held while the part runs: the thread that takes up the kept sessions and the one that hands their
-    /// keepers what they search by end their pauses once these are dropped.
-    _awake: [Sender<()>; 2],
+    /// Held while the part runs: the thread that takes up the kept sessions, the one that hands their keepers what
+    /// they search by and the one that tells of the interrupts left end their pauses once these are dropped.
+    _awake: [Sender<()>; 3],
     /// The daemon's log, in which the commands say what they do not tell the client.
     pub(super) diagnostics: Diagnostics,
     /// The folder in which each launch is kept until it began ([`LAUNCHING`]).
@@ -1053,6 +1070,7 @@ impl Launched {
                 places: Mutex::default(),
                 unread: Mutex::default(),
                 readings: Mutex::default(),
+                cut: Mutex::default(),
                 lets: OnceLock::new(),
             }),
         }
@@ -1745,6 +1763,11 @@ impl Part for Launched {
         // What the commands kept and the part did not do before the daemon went, done first.
         let launching = with.home.join(LAUNCHING);
         let mut before = not_begun_in(&launching, &sessions, with.diagnostics);
+        // Read before any command of this daemon comes.
+        *self.shared.cut() = (held.iter())
+            .map(|(session, holding)| (*session, interrupts_in(&holding.folder)))
+            .filter(|(_, left)| !left.is_empty())
+            .collect();
         for (session, holding) in &held {
             before.extend(pending_in(&holding.folder, *session, with.diagnostics));
         }
@@ -1798,6 +1821,15 @@ impl Part for Launched {
             diagnostics: with.diagnostics.clone(),
             open: Arc::clone(&open),
         };
+        let (tells, waits) = mpsc::channel();
+        let cut = Cut {
+            shared: Arc::clone(&self.shared),
+            writer: Arc::clone(with.writer),
+            reader: with.log.reader()?,
+            clock: Arc::clone(with.clock),
+            diagnostics: with.diagnostics.clone(),
+            open: Arc::clone(&open),
+        };
         // The part runs before any of its threads starts, so that each finds what it holds.
         let mut running = self
             .shared
@@ -1823,7 +1855,7 @@ impl Part for Launched {
             open: Arc::clone(&open),
             worker: Some((thread, ended)),
             grace: with.grace,
-            _awake: [awake, looks],
+            _awake: [awake, looks, tells],
             diagnostics: with.diagnostics.clone(),
             launching,
         });
@@ -1846,6 +1878,11 @@ impl Part for Launched {
                 std::thread::Builder::new()
                     .name("hive-launched-ends".into())
                     .spawn(move || ender.run(&finished))
+            })
+            .and_then(|_| {
+                std::thread::Builder::new()
+                    .name("hive-launched-cut".into())
+                    .spawn(move || cut.run(&waits))
             })
         {
             self.shut();
@@ -1889,6 +1926,31 @@ pub(super) fn keep_pending(folder: &Path, pending: &Pending) -> io::Result<PathB
     );
     let bytes = serde_json::to_vec(pending).map_err(io::Error::other)?;
     crate::daemon::home::write_own_file(folder, &name, &bytes)
+}
+
+/// Keeps the interrupt that `event` records in the session's `folder` ([`INTERRUPTS`]), before its record is written, and
+/// gives the path of its file.
+pub(super) fn keep_interrupt(folder: &Path, event: EventId) -> io::Result<PathBuf> {
+    let name = format!("{}.json", uuid::Uuid::from_bytes(*event.as_bytes()));
+    let bytes = serde_json::to_vec(&event).map_err(io::Error::other)?;
+    crate::daemon::home::write_own_file(&folder.join(INTERRUPTS), &name, &bytes)
+}
+
+/// The interrupts of each session that an earlier daemon kept and said nothing of, each with its file.
+type LeftInterrupts = BTreeMap<SessionId, Vec<(EventId, PathBuf)>>;
+
+/// The interrupts kept in the session's `folder` ([`INTERRUPTS`]), each with its file. One that does not read, as what a
+/// daemon killed as it wrote one left, is none.
+fn interrupts_in(folder: &Path) -> Vec<(EventId, PathBuf)> {
+    let kept = fs::read_dir(folder.join(INTERRUPTS));
+    let paths = kept
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path());
+    paths
+        .filter_map(|path| Some((serde_json::from_slice(&fs::read(&path).ok()?).ok()?, path)))
+        .collect()
 }
 
 /// Keeps `launching` in `folder` ([`LAUNCHING`]), before its record is written, and gives the path of
@@ -3249,7 +3311,7 @@ impl Worker {
             .iter()
             .position(|act| matches!(act.what, What::Stop(_)));
         let place = stop.unwrap_or_default();
-        let Some(act) = queue.acts.remove(place) else {
+        let Some(mut act) = queue.acts.remove(place) else {
             return;
         };
         match self.kept(act.record.event) {
@@ -3302,6 +3364,8 @@ impl Worker {
             return queue.next(counted.now());
         }
         let began = counted.now();
+        // Whether what is kept of the command stays for the next start.
+        let mut is_left = false;
         let tried = match &act.what {
             // Asked first, so that a prompt that may not go takes no stop away.
             What::Prompt(_, _, prompt, _) if !self.shared.lets_command() => {
@@ -3322,6 +3386,7 @@ impl Worker {
                             prompt: prompt.clone(),
                         },
                         "prompt",
+                        &mut false,
                     ),
                     Err(error) => Tried::Unanswered(format!(
                         "launched: the prompt of the session {session} is not sent yet: a stop kept before it is not removed: {error}"
@@ -3330,7 +3395,9 @@ impl Worker {
             }
             What::Interrupt(_) => {
                 self.let_go_of_left(session, queue);
-                self.interrupt(session)
+                let (tried, is_over) = self.interrupt(session, act.record.event);
+                is_left = !is_over;
+                tried
             }
             What::Answer(_, answer) => self.answer(session, answer, act.record.event, queue),
             What::Stop(_) => {
@@ -3346,6 +3413,9 @@ impl Worker {
             What::NotBegun(_) => self.not_begun(session, &act),
             What::Launch(..) => Tried::Done,
         };
+        if is_left {
+            act.pending = None;
+        }
         let now = counted.now();
         match tried {
             Tried::Done => {
@@ -3458,16 +3528,25 @@ impl Worker {
             .into_iter()
             .partition(|act| matches!(act.what, What::Interrupt(_)));
         queue.acts = others;
-        for act in &interrupts {
+        for mut act in interrupts {
+            let kept = self.kept(act.record.event);
             if stopped {
-                self.not_done(session, act, "the session is stopped first");
-            } else if self.kept(act.record.event) != Some(true) {
-                self.not_done(session, act, "its record is not known to be kept");
-            } else {
+                self.not_done(session, &act, "the session is stopped first");
+            } else if kept == Some(true) {
                 self.let_go_of_left(session, queue);
-                if let Tried::GivenUp(words) = self.interrupt(session) {
+                let (tried, is_over) = self.interrupt(session, act.record.event);
+                if let Tried::GivenUp(words) = tried {
                     self.diagnostics.say(words);
                 }
+                if is_over {
+                    self.unkept(&act);
+                }
+            } else {
+                if kept.is_none() {
+                    // The next start finds out whether the log holds it, and tells of it.
+                    act.pending = None;
+                }
+                self.not_done(session, &act, "its record is not known to be kept");
             }
         }
         if first(queue) != waits {
@@ -3884,8 +3963,9 @@ impl Worker {
     }
 
     /// Steers the session `session`. A keeper that is there and did not answer is asked again. The
-    /// keeper that says that it wrote the id of the prompt before got it at an earlier try.
-    fn steer(&self, session: SessionId, steer: Steered, what: &str) -> Tried {
+    /// keeper that says that it wrote the id of the prompt before got it at an earlier try. `went` says afterwards whether
+    /// it went out and the keeper did not say that it is written.
+    fn steer(&self, session: SessionId, steer: Steered, what: &str, went: &mut bool) -> Tried {
         let steer = match steer {
             Steered::Prompt { text, prompt } => Steer::Prompt { text, prompt },
             Steered::Interrupt => Steer::Interrupt,
@@ -3922,9 +4002,12 @@ impl Worker {
                         "launched: the {what} of the session {session} failed: {error}"
                     ))
                 }
-                Some(_) if met_by(&error).is_some_and(Untold::is) => Tried::Unanswered(format!(
-                    "launched: the {what} of the session {session} went to its keeper, which has not said that it is written, so it may still arrive: {error}"
-                )),
+                Some(_) if met_by(&error).is_some_and(Untold::is) => {
+                    *went = true;
+                    Tried::Unanswered(format!(
+                        "launched: the {what} of the session {session} went to its keeper, which has not said that it is written, so it may still arrive: {error}"
+                    ))
+                }
                 Some(_) => Tried::Unanswered(format!(
                     "launched: the {what} of the session {session} is not sent yet: {error}"
                 )),
@@ -4124,14 +4207,54 @@ impl Worker {
         }
     }
 
-    /// Interrupts the session `session`, which is asked once.
-    fn interrupt(&self, session: SessionId) -> Tried {
-        match self.steer(session, Steered::Interrupt, "interrupt") {
+    /// Interrupts the session `session` as the event `by` records it, which is asked once. Where that did not reach the
+    /// session, or nobody knows whether it did, the person is told while the harness runs or may run
+    /// ([`Write::not_interrupted`]), and one that reached it takes away what was told of an earlier one. It says as well
+    /// whether the interrupt is over: it arrived, the person was told, or nothing of the session goes on. Of one that is
+    /// not, since the part shut meanwhile or the log did not take it, the next start tells.
+    fn interrupt(&self, session: SessionId, by: EventId) -> (Tried, bool) {
+        let mut went = false;
+        let tried = match self.steer(session, Steered::Interrupt, "interrupt", &mut went) {
             Tried::Unanswered(words) => Tried::GivenUp(format!(
                 "{words}; it is not tried again, since a late one would cut a later turn"
             )),
             tried => tried,
+        };
+        let arrived = matches!(tried, Tried::Done);
+        // A part that shut holds nothing any more, which says nothing of the session.
+        let Ok(held) = self.held(session) else {
+            return (tried, arrived);
+        };
+        let Some(held) = held.filter(|held| harness_of(held) != Found::Gone) else {
+            return (tried, true);
+        };
+        // What an earlier daemon left is older than this one, so nobody is told of it any more.
+        for (_, path) in self.shared.cut().remove(&session).unwrap_or_default() {
+            let _ = fs::remove_file(path);
         }
+        let (run, agent) = (held.kept.run, held.kept.agent);
+        let told = if arrived {
+            self.writer.interrupt_over(session, agent, by)
+        } else {
+            self.writer.not_interrupted(NotInterrupted {
+                session,
+                run,
+                agent,
+                interrupt: by,
+                became: if went {
+                    Became::MayArrive
+                } else {
+                    Became::NotSent
+                },
+            })
+        };
+        let is_over = arrived || told.is_ok();
+        if let Err(why) = told {
+            self.diagnostics.say(format!(
+                "launched: what became of the interrupt of the session {session} is not told to the person: {why}"
+            ));
+        }
+        (tried, is_over)
     }
 
     /// Looks at the harness of the session `session`, whose stop was not carried out, and says whether it may run. The hub
@@ -4958,6 +5081,85 @@ impl Ender {
     }
 }
 
+/// The thread of the part that tells the person of the interrupts that an earlier daemon recorded and said nothing of
+/// before it ended ([`INTERRUPTS`]). It sends none.
+struct Cut {
+    shared: Arc<Shared>,
+    writer: Arc<dyn Write>,
+    reader: Box<dyn hive_store::contract::Reader>,
+    clock: Arc<dyn Clock>,
+    diagnostics: Diagnostics,
+    open: Arc<AtomicBool>,
+}
+
+impl Cut {
+    /// Tells of them [`UNHEARD_MOST`] after the start: the hook of a turn that ended while no daemon ran waited in the
+    /// spool, and the hub says nothing of an interrupt after which a turn ended.
+    fn run(&self, pauses: &Receiver<()>) {
+        let left: Vec<SessionId> = self.shared.cut().keys().copied().collect();
+        if left.is_empty() || !paused(&*self.clock, UNHEARD_MOST, pauses, &self.open) {
+            return;
+        }
+        for session in left {
+            if let Err(why) = self.tells(session) {
+                self.diagnostics.say(format!(
+                    "launched: that an earlier daemon cut an interrupt of the session {session} is not told to the person: {why}"
+                ));
+            }
+        }
+    }
+
+    /// Tells of the last one of the session `session` whose record the log holds, while its harness runs or may run, and
+    /// lets go of all of them. Where the log does not read or does not take it, they are left for the next start, or until
+    /// a later one of the session is tried. The interrupts stay locked all the while, so that a later one is told after
+    /// them.
+    fn tells(&self, session: SessionId) -> Result<(), String> {
+        let mut cut = self.shared.cut();
+        let Some(left) = cut.get_mut(&session) else {
+            return Ok(());
+        };
+        let held = holding(&self.shared, session);
+        // A part that shut holds nothing any more, which says nothing of the session.
+        if held.is_none() && !self.open.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        left.sort();
+        if let Some(held) = held.filter(|held| harness_of(held) != Found::Gone)
+            && let Some(interrupt) = self.last_recorded(left)?
+        {
+            let told = self.writer.not_interrupted(NotInterrupted {
+                session,
+                run: held.kept.run,
+                agent: held.kept.agent,
+                interrupt,
+                became: Became::Cut,
+            });
+            told.map_err(|error| error.to_string())?;
+            self.diagnostics.say(format!(
+                "launched: the daemon ended before the interrupt of the session {session} was known to arrive; it is not sent again, and the person is told where no turn ended since"
+            ));
+        }
+        for (_, path) in cut.remove(&session).unwrap_or_default() {
+            let _ = fs::remove_file(path);
+        }
+        Ok(())
+    }
+
+    /// The last of `left` whose record the log holds once the writer kept what came before this call: the daemon may have
+    /// ended between the file of an interrupt and its record.
+    fn last_recorded(&self, left: &[(EventId, PathBuf)]) -> Result<Option<EventId>, String> {
+        let written = self.writer.write(Box::new(|_| Ok(())));
+        written.map_err(|error| error.to_string())?;
+        for (event, _) in left.iter().rev() {
+            let stored = self.reader.get(uuid::Uuid::from_bytes(*event.as_bytes()));
+            if stored.map_err(|error| error.to_string())?.is_some() {
+                return Ok(Some(*event));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// The thread of the part that takes up again the sessions that it kept, at its start, each on a thread of its own.
 struct Attacher {
     ender: Ender,
@@ -5246,6 +5448,7 @@ fn forget(folder: &Path) {
     let _ = fs::remove_file(folder.join(KEPT));
     let _ = fs::remove_file(folder.join(LIMITS));
     let _ = fs::remove_file(folder.join(SPENT));
+    let _ = fs::remove_dir_all(folder.join(INTERRUPTS));
 }
 
 #[cfg(test)]

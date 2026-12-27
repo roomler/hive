@@ -1134,6 +1134,15 @@ impl Halted {
         assert!(sent.is_ok_and(|status| status.success()), "it is halted");
         Self(process)
     }
+
+    /// It goes on.
+    fn goes_on(self) {
+        let sent = Command::new("kill")
+            .args(["-s", "CONT", "--", &self.0.to_string()])
+            .status();
+        assert!(sent.is_ok_and(|status| status.success()), "it goes on");
+        std::mem::forget(self);
+    }
 }
 
 #[cfg(unix)]
@@ -1217,6 +1226,68 @@ fn a_stop_that_cannot_be_carried_out_is_told_and_goes_once_the_person_ended_the_
     assert_eq!(ends[0].0, "stopped");
     drop(halted);
     whole.ends(&other);
+}
+
+/// The keeper of a session hangs as the person pauses the session, so its turn goes on, and the inbox says so. The daemon
+/// is killed right after they paused it again, and the next one says that of this pause, in the place of the first.
+/// Neither reaches the session once its keeper goes on. The command of the inbox does, and the point leaves the inbox.
+#[cfg(unix)]
+#[test]
+fn a_pause_that_did_not_reach_its_session_is_told_and_never_comes_late() {
+    let mut whole = Whole::steered("launched-whole-paused");
+    let steps = vec![
+        Step::Await(Awaited::Interrupt),
+        Step::Await(Awaited::FollowUp),
+    ];
+    let session = whole.launch("Count slowly to two hundred.", [steps, says()].concat());
+    let folder = whole.folder(&session).expect("the folder of the session");
+    let reach = std::fs::read(folder.join(REACH)).expect("the reach of the keeper");
+    let reach: Reach = serde_json::from_slice(&reach).expect("a reach");
+    let halted = Halted::new(reach.keeper);
+    let points = |whole: &Whole| {
+        let inbox = whole.asked("/v1/inbox").unwrap_or_default();
+        let items = inbox["items"].as_array().cloned().unwrap_or_default();
+        let items = items.iter().map(Value::to_string);
+        let of_it = items.filter(|item| item.contains("You paused the session"));
+        of_it.collect::<Vec<_>>()
+    };
+    let answered = |whole: &Whole| {
+        let lines = whole.stream(&session);
+        let answers = lines
+            .iter()
+            .filter(|line| line["type"] == "control_response");
+        answers.count()
+    };
+
+    whole.done(&["steer", "pause", &session]);
+    let item = whole.asked_for(&session, "did not reach the session");
+    assert_eq!(item["kind"]["kind"], "question", "{item}");
+    assert_eq!(
+        (points(&whole).len(), whole.state(&session)),
+        (1, "running".into())
+    );
+
+    whole.done(&["steer", "pause", &session]);
+    whole.kills();
+    whole.starts();
+    let item = whole.asked_for(&session, "the daemon ended first");
+    assert_eq!(
+        (points(&whole).len(), whole.state(&session)),
+        (1, "running".into())
+    );
+
+    halted.goes_on();
+    let id = item["item"].as_str().expect("the id of the item");
+    let shown = whole.done(&["answer", id]);
+    let command = format!("hive steer pause {session}");
+    let mut rows = shown.lines().filter_map(|row| row.split_once("| "));
+    assert!(rows.any(|(_, row)| row == command), "{shown}");
+    assert_eq!(answered(&whole), 0, "a pause came late: {}", whole.said());
+    whole.done(&["steer", "pause", &session]);
+    whole.within("the pause reaches the session", || answered(&whole) == 1);
+    whole.within("the point leaves the inbox", || points(&whole).is_empty());
+    assert_eq!(whole.count(&session, "session.interrupted"), 3);
+    whole.ends(&session);
 }
 
 /// The keeper of a session was killed, and what it kept of its harness, which runs on, does not read. The daemon that
