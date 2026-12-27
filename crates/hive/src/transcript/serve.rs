@@ -138,11 +138,11 @@ impl Open {
         clock: Arc<dyn Clock>,
     ) -> Self {
         let guard = Arc::new(guard);
-        let guards = Arc::clone(&guard);
+        let (guards, now) = (Arc::clone(&guard), Arc::clone(&clock));
         Self {
             tails: Tails::new(
                 Arc::clone(&shelf),
-                Arc::new(move || guards.masks()),
+                Arc::new(move || guards.masks(now.now())),
                 BOUNDS,
                 Some(EVERY),
             ),
@@ -252,7 +252,10 @@ impl Open {
             Asked::Never(why) => return Err(Not::Unread(*why)),
             Asked::NotNamed => return Err(Not::Unread(UnreadWhy::NotLooked)),
         };
-        let masks = self.guard.masks().ok_or(Not::Unread(UnreadWhy::Unmasked))?;
+        let masks = self
+            .guard
+            .masks(self.clock.now())
+            .ok_or(Not::Unread(UnreadWhy::Unmasked))?;
         let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
         let looks = Looks::default();
         for _ in 0..AGAIN {
@@ -302,7 +305,7 @@ impl Open {
     fn titles(&self, titled: &[(Key, ReadsTitles)]) -> TitlePage {
         let looks = Looks::default();
         // While the vault gives no matcher, no file is opened.
-        let masks = self.guard.masks();
+        let masks = self.guard.masks(self.clock.now());
         let of = |(key, reads): &(Key, ReadsTitles)| {
             let masks = masks.as_deref()?;
             let look = self.shelf.open(key, &looks).ok()?;

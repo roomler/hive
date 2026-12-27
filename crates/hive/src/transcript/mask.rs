@@ -1,5 +1,5 @@
-//! The masks of a conversation: each value of the vault that stands in a text is replaced by its
-//! handle before the text leaves the daemon.
+//! The masks of a conversation: each value of the vault that stands in a text, and each of Hive
+//! itself, is replaced by its handle before the text leaves the daemon.
 //!
 //! A text is searched after the adapter took it out of the JSON of its line and before it is cut
 //! to what is given, so neither an escape nor a cut hides a value. In the input of a call each
@@ -10,7 +10,8 @@
 //! by the rule of the sanitizer ([`handle_between()`]).
 //!
 //! What finds the values is the matcher of the vault (`hive_vault::matcher`), which knows each in
-//! 13 forms and holds none. The masks fail closed: where the vault guards values and gives no
+//! 13 forms and holds none, and one like it for the keys that Hive draws for itself
+//! ([`crate::sanitizer::own`]). The masks fail closed: where the vault guards values and gives no
 //! matcher, there are no masks and no text is given ([`UnreadWhy::Unmasked`]). A home with no vault,
 //! or whose vault guards nothing, has nothing to replace.
 //!
@@ -21,67 +22,90 @@
 //! [`UnreadWhy::Unmasked`]: hive_api::contract::transcripts::UnreadWhy::Unmasked
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::Arc;
 
 use hive_api::contract::transcripts::{Shown, TITLE_MOST};
+use hive_core::handle::{Handle, SecretRef};
 use hive_core::id::ExternalId;
-use hive_rules::sanitizer::handle_between;
+use hive_rules::sanitizer::{Finder as _, handle_between};
 use hive_vault::matcher::Matcher;
 use serde_json::Value;
 
-/// What replaces the values of the vault.
-pub struct Masks(Option<Matcher>);
+use crate::sanitizer::own::OfHive;
+
+/// What replaces the values of the vault and those of Hive itself.
+pub struct Masks {
+    /// What finds the values of the vault, or `None` where the home has none.
+    vault: Option<Arc<Matcher>>,
+    own: OfHive,
+}
 
 impl Masks {
-    /// The masks of a home that has no vault.
+    /// The masks that replace nothing.
     pub fn none() -> Self {
-        Self(None)
+        Self::of(None, Arc::new(Matcher::empty()))
     }
 
-    /// The masks of the values that `matcher` knows.
-    pub fn of(matcher: Matcher) -> Self {
-        Self(Some(matcher))
+    /// The masks of the values that `vault` knows, where there is one, and of those of Hive itself that
+    /// `own` knows.
+    pub fn of(vault: Option<Arc<Matcher>>, own: Arc<Matcher>) -> Self {
+        Self {
+            vault,
+            own: OfHive(own),
+        }
     }
 
-    /// Whether `one` and `other` replace the same values: they are of one opening of the vault, or none
-    /// replaces any.
+    /// Whether `one` and `other` replace the same values: they are of one opening of the vault and one
+    /// look at the values of Hive, or none replaces any.
     pub fn same(one: &Arc<Self>, other: &Arc<Self>) -> bool {
-        Arc::ptr_eq(one, other) || (one.0.is_none() && other.0.is_none())
+        let is_empty = |masks: &Self| masks.vault.is_none() && masks.own.longest() == 0;
+        Arc::ptr_eq(one, other) || (is_empty(one) && is_empty(other))
+    }
+
+    /// Where `text` holds a value, and its handle, in the order in which they begin.
+    fn found(&self, text: &[u8]) -> Vec<(Range<usize>, Handle)> {
+        let vault = self.vault.iter().flat_map(|vault| vault.find(text));
+        let vault = vault.map(|span| (span.start..span.end, span.handle));
+        let own = self.own.find(text).into_iter();
+        let own = own.filter_map(|hit| match hit.secret {
+            SecretRef::Handle { handle } => Some((hit.start..hit.end, handle)),
+            SecretRef::Pattern { .. } => None,
+        });
+        let mut found: Vec<_> = vault.chain(own).collect();
+        found.sort_by_key(|(place, _)| place.start);
+        found
     }
 
     /// `text` with the handle in the place of each value, and how many it replaced. Two values that
     /// overlap are replaced together by both handles, one after the other.
     fn put<'t>(&self, text: &'t str) -> (Cow<'t, str>, u32) {
-        let spans = match &self.0 {
-            Some(matcher) => matcher.find(text.as_bytes()),
-            None => Vec::new(),
-        };
-        if spans.is_empty() {
+        let found = self.found(text.as_bytes());
+        if found.is_empty() {
             return (Cow::Borrowed(text), 0);
         }
         let mut masked = String::with_capacity(text.len());
         let mut done = 0;
-        for (at, span) in spans.iter().enumerate() {
+        for (at, (place, handle)) in found.iter().enumerate() {
             // A span in base64 is widened by bytes and may begin or end within a character.
-            let start = text.floor_char_boundary(span.start);
-            let end = text.ceil_char_boundary(span.end);
+            let start = text.floor_char_boundary(place.start);
+            let end = text.ceil_char_boundary(place.end);
             if start > done {
                 masked.push_str(&text[done..start]);
             }
             done = done.max(end);
             // What comes behind the handle: the one of a value that begins before this one is over, or
             // right after it, and else the text.
-            let next =
-                (spans.get(at + 1)).filter(|next| text.floor_char_boundary(next.start) <= done);
-            let behind = next.map_or(&text[done..], |next| next.handle.as_str());
-            let handle = span.handle.as_str();
-            let handle = handle_between(masked.as_bytes(), handle, behind.as_bytes());
+            let next = (found.get(at + 1))
+                .filter(|(next, _)| text.floor_char_boundary(next.start) <= done);
+            let behind = next.map_or(&text[done..], |(_, handle)| handle.as_str());
+            let handle = handle_between(masked.as_bytes(), handle.as_str(), behind.as_bytes());
             masked.push_str(&handle);
         }
         masked.push_str(&text[done..]);
         (
             Cow::Owned(masked),
-            u32::try_from(spans.len()).unwrap_or(u32::MAX),
+            u32::try_from(found.len()).unwrap_or(u32::MAX),
         )
     }
 
