@@ -894,7 +894,8 @@ impl Asks<'_> {
     /// is to be mended, so the words leave that to the person. A run stays in the project of its start, so where the
     /// file reads and declares another project, only a new session there is of that one. Where the files disagree, the
     /// words name each file that is left out with the other one and what the two say otherwise. A session that began
-    /// then is of no project, so agreeing files help a new one alone.
+    /// then is of no project, so agreeing files help a new one alone. Where the file is gone for good, as one that the
+    /// person moved into the home, it does not come back, and the daemon waits for it by the checkouts that the home keeps.
     fn waits_for_files(&self, why: &Why) -> Outcome {
         let said = format!("{why}, so nobody knows which rule holds this work.");
         if self.known.level == Level::Enforce && self.known.only_advised().is_none() {
@@ -912,7 +913,7 @@ impl Asks<'_> {
             if !left_out.is_empty() {
                 words.push("Where this session began while the files stood so, a new session there is needed.".to_owned());
             } else if matches!(why, Why::Unknown { .. }) {
-                words.push("Where that file reads and declares another project now, a new session there is placed by it.".to_owned());
+                words.push("Where that file reads and declares another project now, a new session there is placed by it. Where the person took it away for good, the person takes the entry of its checkout out of checkouts.json in the home while the daemon is stopped, and starts a new session there.".to_owned());
             }
             return self.stops(words.join(" "), Some(Record::NoRoutes));
         }
