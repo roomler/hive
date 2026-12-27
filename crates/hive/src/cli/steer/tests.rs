@@ -215,7 +215,7 @@ fn a_pause_asks_nothing_and_sends_the_interrupt() {
     assert_eq!(
         ran.output,
         format!(
-            "The pause of the session {SESSION} is recorded as the event {EVENT}, and the daemon now interrupts its turn. hive sessions shows its state, and where the interrupt was not sent, the daemon's log says so.\n"
+            "The pause of the session {SESSION} is recorded as the event {EVENT}, and the daemon now interrupts its turn. hive sessions shows its state, and where the interrupt did not reach the session, or may not have, hive inbox says so, with what to do.\n"
         )
     );
     assert_eq!(ran.errors, "");

@@ -19,7 +19,8 @@
 //!    with 0. That answer comes once the event is kept, and the daemon acts on the session after
 //!    it, so the command never says that the session stopped or paused, but where the person sees
 //!    it. Where a stop fails and the harness runs on, or the daemon cannot tell, an item of the inbox says so
-//!    (`daemon/inbox/unstopped.rs`), and any other failure is said in the daemon's log alone
+//!    (`daemon/inbox/unstopped.rs`), and so it does where an interrupt did not reach the session, or may not have
+//!    (`daemon/inbox/uninterrupted.rs`). Any other failure is said in the daemon's log alone
 //!    (`daemon/launched/part.rs`). A refusal ends with the code of its error ([`Code::of`]): `404 not_found` with 4,
 //!    `422 command_refused`, as while the setting steer of the installation is off, with 1. A `404` for a session that
 //!    the daemon names among those that it launched ([`all::launched`]) is one that is just being started: the
@@ -84,7 +85,7 @@ impl Action {
                 accepted.event
             ),
             Self::Pause => format!(
-                "The pause of the session {session} is recorded as the event {}, and the daemon now interrupts its turn. hive sessions shows its state, and where the interrupt was not sent, the daemon's log says so.\n",
+                "The pause of the session {session} is recorded as the event {}, and the daemon now interrupts its turn. hive sessions shows its state, and where the interrupt did not reach the session, or may not have, hive inbox says so, with what to do.\n",
                 accepted.event
             ),
         }

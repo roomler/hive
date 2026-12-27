@@ -22,7 +22,8 @@ export type Stand =
   | { at: "sending" }
   /** The daemon took it: the event that records it is kept. It acts on the session after that, so the page does
    * not say yet that the session stopped. Where a stop fails and the harness runs on, or the daemon cannot tell,
-   * an item of the inbox says so, and any other failure is said in the daemon's log alone. */
+   * an item of the inbox says so, and so it does where an interrupt did not reach the session, or may not have. Any
+   * other failure is said in the daemon's log alone. */
   | { at: "taken" }
   /** The daemon says that the session was given an answer, as `why` says. */
   | { at: "arrived"; why: string }
@@ -123,14 +124,14 @@ const WORDS: Record<Deed, { of: string; sending: string; taken: string; done: st
   pause: {
     of: "pause of",
     sending: "Sending the pause.",
-    taken: "The pause is recorded, and the daemon now interrupts the turn. Where that fails, the daemon's log says so.",
+    taken: "The pause is recorded, and the daemon now interrupts the turn. Where that does not reach the session, or may not have, Needs you says so.",
     done: "paused",
     on: "session",
   },
   interrupt: {
     of: "interrupt of",
     sending: "Sending the interrupt.",
-    taken: "The interrupt is recorded, and the daemon now interrupts the turn.",
+    taken: "The interrupt is recorded, and the daemon now interrupts the turn. Where that does not reach the session, or may not have, Needs you says so.",
     done: "interrupted",
     on: "session",
   },
