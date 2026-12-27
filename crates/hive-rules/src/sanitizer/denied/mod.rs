@@ -19,8 +19,9 @@
 //! variable or through a pipe, a sign for any file (`cat .e*`), a program that shows a file and is not on the
 //! table. What such a call gives is searched as every result is.
 //!
-//! **A call that is too long to be read** says nothing of what it shows ([`Judged::Unread`]): a command, and the
-//! input of a tool that reads.
+//! **A call that is too long to be read** says nothing of what it shows ([`Judged::Unread`]): a command of which more
+//! than 16 KiB count, and so long an input of a tool that reads. Of a command the file that a here-document writes
+//! does not count (`guard/answers/bodies.rs`).
 //!
 //! **A call is judged before the list is asked about it** ([`Denied::judges`]). Each word of it that can be a path
 //! is held against each path that is denied, which can take longer than the few milliseconds of an ask, and an ask

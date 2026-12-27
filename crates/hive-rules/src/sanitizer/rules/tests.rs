@@ -150,9 +150,14 @@ fn tool(name: &str) -> ExternalId {
 }
 
 fn runs(input: &serde_json::Value) -> Ask {
+    calls("Bash", ToolClass::Execute, input)
+}
+
+/// A call of the tool `name`, about to run.
+fn calls(name: &str, class: ToolClass, input: &serde_json::Value) -> Ask {
     let subject = Subject::ToolCall {
-        tool: tool("Bash"),
-        class: Some(ToolClass::Execute),
+        tool: tool(name),
+        class: Some(class),
         input: to_raw_value(input).expect("JSON"),
     };
     ask(Point::ToolAboutToRun, subject)
@@ -334,19 +339,88 @@ fn a_call_that_shows_secrets_is_refused_by_the_name_of_its_rule() {
 /// can be asked.
 #[test]
 fn a_call_that_is_too_long_to_be_read_waits_for_the_person() {
-    let mut ask = runs(&json!({"command": format!("ls # {}", "a ".repeat(8 * 1024))}));
-    let is_said = |reason: &str| reason.contains("does not read a call of more than 16 KiB");
-    let said = answer(&ask, true);
-    assert!(
-        matches!(&said, Some((by, Action::Hold { reason })) if by == UNREAD && is_said(reason)),
-        "{said:?}"
+    let long = "a ".repeat(8 * 1024);
+    let connector = ToolClass::Connector("files".parse().expect("a name"));
+    let of_a_command = "Hive did not read this command, since its input is longer than 16 KiB or nested too deep, so it may show a file that holds secrets, or the environment. Write a long text or script into a file with the tool of the harness that writes files, which is not held for its length, and then run a shorter command that uses that file";
+    let of_a_read = "Hive did not read what this call asks for, since its input is longer than 16 KiB or nested too deep, so it may name a file that holds secrets. Make the call with a shorter input, for fewer files at once";
+    let deep = (0..200).fold(json!("ls"), |within, _| json!([within]));
+    for (tool, class, input, says) in [
+        (
+            "Bash",
+            ToolClass::Execute,
+            json!({ "command": deep }),
+            of_a_command,
+        ),
+        ("Read", ToolClass::Read, json!({ "paths": deep }), of_a_read),
+        (
+            "Bash",
+            ToolClass::Execute,
+            json!({"command": format!("ls # {long}")}),
+            of_a_command,
+        ),
+        (
+            "PowerShell",
+            ToolClass::Execute,
+            json!({"command": format!("ls # {long}")}),
+            of_a_command,
+        ),
+        (
+            "Read",
+            ToolClass::Read,
+            json!({"file_path": long}),
+            of_a_read,
+        ),
+        (
+            "mcp__files__read_files",
+            connector,
+            json!({"paths": [long]}),
+            of_a_read,
+        ),
+    ] {
+        let mut ask = calls(tool, class, &input);
+        let held = Action::Hold {
+            reason: says.to_owned(),
+        };
+        assert_eq!(
+            answer(&ask, true),
+            Some((UNREAD.to_owned(), held)),
+            "{tool}"
+        );
+        ask.can.hold = false;
+        assert_eq!(answer(&ask, true), refused(UNREAD, says), "{tool}");
+    }
+    // The way that the reason names is open: a file is written whatever its length, by the harness's own tool.
+    let written = json!({"file_path": "a.py", "content": long.repeat(4)});
+    assert_eq!(
+        answer(&calls("Write", ToolClass::Write, &written), true),
+        None
     );
-    ask.can.hold = false;
-    let said = answer(&ask, true);
-    assert!(
-        matches!(&said, Some((by, Action::Deny { reason })) if by == UNREAD && is_said(reason)),
-        "{said:?}"
-    );
+}
+
+/// The body of a here-document that no shell reads is no reason to hold a call, and a value in it is found all the
+/// same: the search looks at the whole text.
+#[test]
+fn a_long_file_in_a_command_is_searched_and_not_held() {
+    let lines = "let value = one.two(\"three\");\n".repeat(1_000);
+    let writes = |value: &str| {
+        let text = format!("cat > a.rs <<'EOF'\n{lines}{value}\n{lines}EOF\nwc -l a.rs");
+        answer(&runs(&json!({ "command": text })), true)
+    };
+    assert_eq!(writes("one"), None);
+    for value in [VALUE, &token()] {
+        let said = writes(value);
+        assert!(
+            matches!(&said, Some((by, Action::Deny { .. })) if by == CALL),
+            "{said:?}"
+        );
+        let said = format!("{said:?}");
+        assert!(!said.contains(value), "it says the value");
+    }
+    // What stands beside it is judged as in a short call.
+    let shows = format!("cat > a.rs <<'EOF'\n{lines}EOF\ncat .env");
+    assert!(stopped(&runs(&json!({ "command": shows })), FILES).contains("`**/.env`"));
+    let to_a_shell = format!("sh <<'EOF'\n{lines}EOF\n");
+    assert!(stopped(&runs(&json!({ "command": to_a_shell })), UNREAD).contains("16 KiB"));
 }
 
 /// A call of which nobody judged what it shows is refused, also where nothing was found in it.
