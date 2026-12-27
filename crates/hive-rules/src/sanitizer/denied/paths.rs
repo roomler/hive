@@ -26,6 +26,25 @@ const HOMES: [&str; 6] = [
     "${env:userprofile}",
 ];
 
+/// The files of a home of Hive that hold a token or a key in the clear, by their paths in it: what reaches the daemon,
+/// the key of its hooks, what reaches the keeper of a session, with which a line is sent to that session and it is
+/// ended, and the key of the encrypted files of the vault.
+const OF_HIVE: [&str; 4] = [
+    "api.json",
+    "hook-key.json",
+    "sessions/*/keeper.json",
+    "vault/key.txt",
+];
+
+/// The variable that names the home of Hive, as a shell, PowerShell and Windows write it before a path.
+const HIVE_HOMES: [&str; 5] = [
+    "$hive_home",
+    "${hive_home}",
+    "%hive_home%",
+    "$env:hive_home",
+    "${env:hive_home}",
+];
+
 /// The most bytes of a path whose braces are looked at, and the most paths that they are read as.
 const BRACES_MOST: (usize, usize) = (256, 32);
 
@@ -124,6 +143,83 @@ impl DeniedPath {
         }
         let at_home = |names: &Vec<String>| matches(&self.names, names);
         matches(&self.names, &path.names) || path.at_home.as_ref().is_some_and(at_home)
+    }
+}
+
+/// The homes of Hive that a node knows, whatever their names are, in which nobody reads [`OF_HIVE`].
+#[derive(Clone, Default, Debug)]
+pub(super) struct HiveHomes(Vec<Vec<String>>);
+
+/// The folders at the root of macOS that lead to those of the same names under `/private`, as `hive_core::place` has
+/// them.
+const UNDER_PRIVATE: [&str; 3] = ["var", "tmp", "etc"];
+
+/// The other way in which macOS writes the path of these names: `/private/var/x` for `/var/x`, and the reverse. No
+/// other system has a `/private` that leads elsewhere, so there it is a path that nobody writes.
+fn across_private(names: &[String]) -> Option<Vec<String>> {
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let other = match names[..] {
+        ["/", "private", folder, ..] if UNDER_PRIVATE.contains(&folder) => {
+            [&["/"], &names[2..]].concat()
+        }
+        ["/", folder, ..] if UNDER_PRIVATE.contains(&folder) => {
+            [&["/", "private"], &names[1..]].concat()
+        }
+        _ => return None,
+    };
+    Some(other.into_iter().map(str::to_owned).collect())
+}
+
+impl HiveHomes {
+    /// The homes at these whole paths, with each way in which a call writes the drive of Windows, and with and
+    /// without the folder under which macOS keeps three of its own.
+    pub(super) fn at(homes: &[&str]) -> Self {
+        let mut all = Vec::new();
+        for home in homes {
+            // The system gives the path to which links lead with this before the drive.
+            let home = home.strip_prefix("\\\\?\\").unwrap_or(home);
+            let Some(Written { names, at_home }) = Written::of(home).filter(|_| split(home).0)
+            else {
+                continue;
+            };
+            if let Some(drive) = names[0].strip_suffix(':') {
+                for before in [&["/"][..], &["/", "mnt"], &["/", "cygdrive"]] {
+                    let before = before.iter().copied().chain([drive]).map(str::to_owned);
+                    all.push(before.chain(names[1..].iter().cloned()).collect());
+                }
+                for before in [&["/"][..], &["/", "?"]] {
+                    let before = before.iter().copied().map(str::to_owned);
+                    all.push(before.chain(names.iter().cloned()).collect());
+                }
+            }
+            all.extend(at_home);
+            all.extend(across_private(&names));
+            all.push(names);
+        }
+        if !all.is_empty() {
+            all.extend(HIVE_HOMES.map(|home| vec![home.to_owned()]));
+        }
+        Self(all)
+    }
+
+    /// The path of [`OF_HIVE`] by which `path` is denied.
+    pub(super) fn denied(&self, path: &Written) -> Option<DeniedPath> {
+        let is_in_a_home = |names: &[String], file: &str| {
+            let below = file.split('/').count();
+            names.len().checked_sub(below).is_some_and(|at| {
+                let (home, names) = names.split_at(at);
+                file.split('/').zip(names).all(|(of, name)| is(of, name))
+                    && self.0.iter().any(|known| known == home)
+            })
+        };
+        let file = OF_HIVE.iter().find(|file| {
+            is_in_a_home(&path.names, file)
+                || (path.at_home.as_ref()).is_some_and(|names| is_in_a_home(names, file))
+        })?;
+        Some(DeniedPath {
+            text: format!("<home of Hive>/{file}"),
+            names: Vec::new(),
+        })
     }
 }
 
