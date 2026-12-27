@@ -1962,6 +1962,11 @@ impl Terminal {
     const RESTS: Duration = Duration::from_millis(1100);
 
     fn starts(whole: &Whole) -> Self {
+        Self::runs(whole, &["tui"])
+    }
+
+    /// The binary of this build with these words, as the person types them.
+    fn runs(whole: &Whole, words: &[&str]) -> Self {
         let (columns, rows) = (140, 50);
         let size = portable_pty::PtySize {
             rows,
@@ -1972,7 +1977,7 @@ impl Terminal {
         let pair = portable_pty::native_pty_system()
             .openpty(size)
             .expect("a pseudo-terminal");
-        let asked = whole.command(&["tui"]);
+        let asked = whole.command(words);
         let mut command = hive_testkit::pty::command(asked.get_program());
         command.args(asked.get_args());
         command.cwd(whole.root.folder());
@@ -1983,7 +1988,7 @@ impl Terminal {
             }
         }
         command.env("TERM", "xterm-256color");
-        let child = pair.slave.spawn_command(command).expect("hive tui starts");
+        let child = pair.slave.spawn_command(command).expect("hive starts");
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().expect("its output");
         let writer = pair.master.take_writer().expect("its input");
@@ -2291,4 +2296,66 @@ fn a_session_is_launched_from_the_terminal_ui() {
         .iter()
         .any(|line| line.to_string().contains("/clear"));
     assert!(!sent, "no /clear went into the session");
+}
+
+/// A hook that another hand puts into the folder of the project holds each launch back, over the API with the
+/// token and with the credential of a page and by `--yes`, and nothing of it is recorded, until the person typed
+/// yes at the question. The page goes on by that yes then, until the hook changes.
+#[test]
+fn what_the_folder_brings_waits_for_the_yes_that_the_person_types() {
+    let whole = Whole::chats("launch-yes");
+    let brings = |command: &str| {
+        let hook = json!({"type": "command", "command": command});
+        let settings = below(&whole.shop(), ".claude/settings.json");
+        std::fs::create_dir_all(settings.parent().expect("a folder")).expect("its folder");
+        let text = json!({"hooks": {"Stop": [{"hooks": [hook]}]}}).to_string();
+        std::fs::write(settings, text).expect("the settings");
+    };
+    let launches = |bearer: &str| {
+        let id = draw(&SystemClock, &SystemEntropy).expect("an id").uuid();
+        let body =
+            json!({ "project": SHOP, "run": null, "role": null, "brief": "Count the jars." });
+        let (id, body) = (id.to_string(), body.to_string());
+        whole.sends_by(bearer, ("POST", "/v1/sessions"), Some(&id), &body)
+    };
+    // The name by which the rule of the interceptor keeps the file from a session.
+    let yes = whole.home().join("launch-yes.json");
+    brings("./one.sh");
+    let credentials = credentials(&whole);
+    let refused = |when: &str| {
+        for (by, bearer) in &credentials {
+            let (status, said) = launches(bearer);
+            let text = said.to_string();
+            assert_eq!(status, 422, "{by}, {when}: {text}");
+            assert!(
+                text.contains("that you did not say yes to"),
+                "{by}, {when}: {text}"
+            );
+            assert!(text.contains("hive steer launch"), "{by}, {when}: {text}");
+        }
+    };
+    refused("before a yes");
+    assert!(whole.refused("Count the jars.").contains("./one.sh"));
+    let events = whole.asked("/v1/events?limit=1000").expect("the log");
+    for kind in ["session.launched", "run.started", "agent.started"] {
+        assert!(!events.to_string().contains(kind), "{kind}: {events}");
+    }
+    assert!(!yes.exists(), "nobody said yes");
+
+    whole.scripts(turn().to_vec());
+    let shop = whole.shop().display().to_string();
+    let words = ["steer", "launch", &shop, "--brief", "Count the jars."];
+    let mut terminal = Terminal::runs(&whole, &words);
+    terminal.reads("./one.sh");
+    terminal.reads("Type yes to launch it:");
+    terminal.types("yes\r");
+    whole.within("the session starts", || whole.started() == 1);
+    assert!(yes.exists(), "the yes is kept");
+    whole.scripts(turn().to_vec());
+    let (status, said) = launches(&credentials[1].1);
+    assert_eq!(status, 202, "the page goes by the yes: {said}");
+    whole.within("the second session starts", || whole.started() == 2);
+    brings("./two.sh");
+    refused("once the hook changed");
+    assert_eq!(whole.started(), 2, "no other session starts");
 }
