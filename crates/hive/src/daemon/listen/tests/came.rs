@@ -2,7 +2,12 @@
 //! folder. The log holds such a folder without the value, and the cap stands in the files of the folder as it came
 //! (`placing/came.rs`). Each daemon here starts again, so that it knows the places by its log alone.
 
+use std::sync::{OnceLock, Weak};
+
 use hive_core::event::secret::Delivery;
+use hive_core::place::links::Stands;
+use hive_core::place::{Folder, System};
+use hive_store::ingest::places::{Disk, Resolution, Resolve};
 use hive_vault::backends::Secret;
 use hive_vault::vault::Add;
 
@@ -29,6 +34,62 @@ const ANOTHER: &str = "5b2d7e90-61c4-4f3a-b8e2-0c9a1d4f7e37";
 /// What the harness reads of a call that a budget refuses.
 const BY_THE_BUDGET: &str = "leaves too little for it";
 
+/// The name of a link in the texts that [`Looks`] looks for.
+const BY_A_LINK: &str = "by-a-link";
+
+/// What was so as a folder was asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Then {
+    /// Nobody held the hub.
+    is_free: bool,
+    /// A pass of shadow mode was asked for and not handed over yet.
+    is_before_the_pass: bool,
+}
+
+/// The disk of the node, which looks at the hub each time that it is asked where a folder leads that is named by a link
+/// of the name [`BY_A_LINK`].
+#[derive(Default)]
+struct Looks {
+    hub: OnceLock<Weak<Mutex<Hub<SqliteStore>>>>,
+    then: Mutex<Vec<Then>>,
+}
+
+impl Resolve for Looks {
+    fn system(&self) -> System {
+        Disk.system()
+    }
+
+    fn resolve(&self, folder: &Folder) -> Resolution {
+        Disk.resolve(folder)
+    }
+
+    fn resolve_where(&self, folder: &Folder, may: &dyn Fn(&Folder) -> bool) -> Resolution {
+        Disk.resolve_where(folder, may)
+    }
+
+    fn stands(&self, path: &str) -> Stands {
+        Disk.stands(path)
+    }
+
+    fn resolve_named(&self, folder: &Folder, beside: &Folder) -> Resolution {
+        if folder.as_str().contains(BY_A_LINK)
+            && let Some(hub) = self.hub.get().and_then(Weak::upgrade)
+        {
+            // The test takes the hub for a moment as well. One who asks with the hub held keeps it so.
+            let mut is_due = None;
+            let is_free = comes(|| {
+                is_due = hub.try_lock().ok().map(|hub| hub.shadow_due());
+                is_due.is_some()
+            });
+            lock(&self.then).push(Then {
+                is_free,
+                is_before_the_pass: is_due == Some(true),
+            });
+        }
+        Disk.resolve_named(folder, beside)
+    }
+}
+
 /// A home whose vault guards [`HELD`] and whose router stands at a level, and a folder in which people work.
 struct Till {
     files: World,
@@ -37,6 +98,8 @@ struct Till {
     starts: u64,
     /// The session that Hive launched, whose hooks come.
     session: &'static str,
+    /// The disk that looks at the hub, where a test asks for it.
+    looks: Option<Arc<Looks>>,
 }
 
 impl Till {
@@ -51,6 +114,7 @@ impl Till {
             clock: Arc::new(SimulatedClock::new(at)),
             starts: 0,
             session: SESSION,
+            looks: None,
         };
         // The first start gives the home its ids, which the vault needs.
         till.serves().ends();
@@ -78,18 +142,30 @@ impl Till {
         self.session = id;
     }
 
-    /// The daemon of the home, started anew.
-    fn serves(&mut self) -> Serves {
+    /// The daemon of the home, started anew, which does not serve yet, and what it says.
+    fn started(&mut self) -> (Started, crate::daemon::diagnostics::Queue) {
         self.starts += 1;
         let (diagnostics, said) = Diagnostics::new();
         let clock = Arc::clone(&self.clock);
         let started = started_at(&self.files.home, diagnostics, self.starts, clock);
-        lock(&started.hub).reads_ahead_until(Hand::default());
+        {
+            let mut hub = lock(&started.hub);
+            hub.reads_ahead_until(Hand::default());
+            if let Some(looks) = &self.looks {
+                let is_first = looks.hub.set(Arc::downgrade(&started.hub)).is_ok();
+                assert!(is_first, "it looks at one daemon");
+                hub.resolve_on(Arc::clone(looks) as _);
+            }
+        }
+        (started, said)
+    }
+
+    /// The daemon of the home, started anew.
+    fn serves(&mut self) -> Serves {
+        let (started, said) = self.started();
         let (port, token) = (started.port, started.token.clone());
-        let hub = Arc::clone(&started.hub);
         let (stop, served) = serving(started);
         Serves {
-            hub,
             port,
             token,
             said,
@@ -121,7 +197,6 @@ impl Till {
 
 /// A daemon that serves.
 struct Serves {
-    hub: Arc<Mutex<Hub<SqliteStore>>>,
     port: u16,
     token: Token,
     said: crate::daemon::diagnostics::Queue,
@@ -185,19 +260,56 @@ impl Serves {
 
 /// A pass of shadow mode looks for the checkout of a session by the folder as it came. Where a hook named another text
 /// than the log holds, as by a link, the task of the passes asks the disk where it leads. It does so before a pass, with
-/// no lock held, and not in the job of the writer.
+/// no lock held, and not in the job of the writer. The task runs alone here: in a daemon that serves, others ask for
+/// passes too, so one that came too early would look like one that is still to come.
 #[test]
 fn the_task_of_shadow_mode_asks_where_a_named_folder_leads() {
     let mut till = Till::at("shadow");
     till.declares(HELD, "1.0");
-    let daemon = till.serves();
-    daemon.starts(&till.folder(HELD));
-    let is_asked = comes(|| lock(&daemon.hub).leads_ahead().is_none());
+    let looks = Arc::new(Looks::default());
+    till.looks = Some(Arc::clone(&looks));
+    let linked = TestHome::new("came-ahead").expect("a folder of the test");
+    let link = linked.folder().join(BY_A_LINK);
+    links(till.work.folder(), &link);
+    let (started, _said) = till.started();
+    let hook = serde_json::json!({
+        "session_id": SESSION,
+        "hook_event_name": "SessionStart",
+        "cwd": link.join(HELD),
+        "source": "startup",
+    });
+    let host = format!("127.0.0.1:{}", started.port);
+    let bearer = format!("Bearer {}", started.token.as_str());
+    let answer = lock(&started.hub).handle(&Request {
+        method: "POST",
+        path: "/hooks/claude-code",
+        query: "",
+        headers: &[("Host", &host), ("Authorization", &bearer)],
+        body: hook.to_string().as_bytes(),
+    });
+    assert_eq!(answer.status, 200, "{RULES}");
+    let waits = || lock(&started.hub).leads_ahead().is_some();
+    assert!(waits(), "{RULES}: the hook named no folder to ask for");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.spawn(decide_on_notice(Arc::clone(&started.hub)));
     assert!(
-        is_asked,
+        comes(|| !waits()),
         "{RULES}: the folder that the hook named still waits"
     );
-    daemon.ends();
+    let then = Then {
+        is_free: true,
+        is_before_the_pass: true,
+    };
+    assert_eq!(*lock(&looks.then), [then], "{RULES}");
+    assert!(
+        comes(|| !lock(&started.hub).shadow_due()),
+        "{RULES}: no pass came after it"
+    );
+    drop(runtime);
+    stop(started).expect("the daemon stops");
 }
 
 /// The cap of zero stands in the checkout of the session, or in the main checkout of its worktree, whose own file a

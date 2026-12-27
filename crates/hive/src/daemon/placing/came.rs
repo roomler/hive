@@ -20,7 +20,7 @@
 //! **Where a folder leads.** The log holds the folder to which the one of a session leads, so a hook that names it by a
 //! link, or by a short name of Windows, names another text. The folders that hooks named with a value are kept for
 //! that ([`Came::names`]), and where a place is not known the disk is asked where they lead, each once
-//! ([`Came::to_ask`]). A folder that a file named is not among them: it may be asked for beside that file alone.
+//! ([`Came::was_asked`]). A folder that a file named is not among them: it may be asked for beside that file alone.
 //!
 //! **What nobody knows** is a folder whose value came to no door of this daemon, as after a restart, and one whose
 //! part stands for two, as where a value was changed in the vault. A place there is not known to have no files:
@@ -138,6 +138,12 @@ impl Came {
         }
     }
 
+    /// How many folders are kept. It only grows: where it stands as it stood, a folder that nobody knew then is not
+    /// known now.
+    pub fn count(&self) -> usize {
+        self.known().values().map(BTreeSet::len).sum()
+    }
+
     /// Keeps `came`, a folder that a hook named and that holds a value, as [`Self::keeps`] does, and as one that may
     /// lead to the folder that the log holds.
     pub fn names(&self, came: &Folder, values: &dyn Finder) {
@@ -149,27 +155,22 @@ impl Came {
         }
     }
 
-    /// The next folder that a hook named of which the disk was not asked yet where it leads. It counts as asked from
-    /// then on, so one on a share that is away holds whoever asks for it, and nobody after that.
-    pub fn to_ask(&self) -> Option<Folder> {
-        let mut named = self.named();
-        let next = named.waits.pop_first()?;
-        named.asked.insert(next.clone());
-        Some(next)
-    }
-
-    /// The folders that hooks named and of which the disk was not asked yet, for one that asks ahead of any call. They
-    /// wait on until the disk answered ([`Self::was_asked`]), so that a call that comes meanwhile asks for itself.
+    /// The folders that hooks named and of which the disk was not asked yet where they lead. They wait on until one
+    /// counts as asked ([`Self::was_asked`]).
     pub fn waits(&self) -> Vec<Folder> {
         self.named().waits.iter().cloned().collect()
     }
 
-    /// The disk said where `named` leads.
-    pub fn was_asked(&self, named: &Folder) {
+    /// Counts `named` as one of which the disk was asked, and says whether it waited until now. Who asks ahead of any
+    /// call says it once the disk answered, so that a call that comes meanwhile asks for itself. A call says it before,
+    /// so one on a share that is away holds whoever asks for it, and nobody after that.
+    pub fn was_asked(&self, named: &Folder) -> bool {
         let mut state = self.named();
-        if state.waits.remove(named) {
+        let waited = state.waits.remove(named);
+        if waited {
             state.asked.insert(named.clone());
         }
+        waited
     }
 
     /// The folder that the log holds as `logged`, as it came, or `None` where nobody knows it.
@@ -308,10 +309,10 @@ mod tests {
             slice::from_ref(&named),
             "it waits on: {RULES}"
         );
-        came.was_asked(&named);
+        assert!(came.was_asked(&named), "it waited: {RULES}");
         came.names(&named, &vault);
         assert_eq!(came.waits(), [], "it is asked for once: {RULES}");
-        assert_eq!(came.to_ask(), None, "{RULES}");
+        assert!(!came.was_asked(&named), "{RULES}");
     }
 
     /// The systems by whose rules the tree spells a folder.

@@ -458,15 +458,17 @@ mod tests {
     use hive_core::clock::{Clock, Entropy, SeededEntropy, SimulatedClock};
     use hive_core::place::links::Stands as At;
     use hive_core::place::{Spelling, System};
+    use hive_rules::sanitizer::Finder as _;
     use hive_store::ingest::places::{Resolution, Resolve};
+    use hive_testkit::runner::home::Home as TestHome;
     use serde_json::{Value, json};
 
     use super::super::world::{self, World};
     use super::*;
     use crate::daemon::diagnostics::Diagnostics;
     use crate::daemon::through::Says;
-    use crate::sanitizer::HomeSanitizer;
     use crate::sanitizer::tests::{HANDLE, guarding};
+    use crate::sanitizer::{HomeSanitizer, Known};
 
     /// Where the rules are stated.
     const RULES: &str = "the module doc of crates/hive/src/daemon/placing/laid.rs";
@@ -723,6 +725,115 @@ mod tests {
         let count = asked();
         assert_eq!(door().stood(&logged, None), stood, "{RULES}");
         assert_eq!(asked(), count, "it is known: {RULES}");
+    }
+
+    /// The door that asks ahead of any call has the vault read first, and asks for no folder while nobody knows the
+    /// value that it holds: what the disk says could not be kept. Neither does the door of a call. The folder waits on,
+    /// and is asked for once the vault can be. So it is where another value of the vault is known, and where the one of
+    /// the folder is known the folder is asked for while the vault is closed.
+    #[test]
+    fn a_named_folder_waits_while_the_vault_is_closed_and_is_asked_for_as_it_opens() {
+        const OF_THE_FOLDER: (&str, &str) = (HANDLE, "planted-value-02");
+        waits_while_closed(&[], false);
+        waits_while_closed(&[("vault:acme/other", "planted-value-03")], false);
+        waits_while_closed(&[OF_THE_FOLDER], true);
+    }
+
+    /// What the test above says of a vault that held `before` as it closed, among them the value of the folder where
+    /// `is_known` says so.
+    fn waits_while_closed(before: &[(&'static str, &'static str)], is_known: bool) {
+        let (sanitizer, told, _) = guarding();
+        let values = [(HANDLE, "planted-value-02")];
+        told.guards(&values);
+        sanitizer.ready();
+        let world = World::new("laid-ahead");
+        let (up, srv) = LINKS[1];
+        let place = |value: &str| Place {
+            folder: spelled(format!("{srv}/{value}/till")),
+            checkout: None,
+            repository: None,
+            ..world.place()
+        };
+        let clock: Arc<dyn Clock> = Arc::new(SimulatedClock::new(world::at(0)));
+        let entropy: Arc<dyn Entropy> = Arc::new(SeededEntropy::new(1));
+        let says = Says::new(&Diagnostics::new().0, world.place().node, &clock, &entropy);
+        let node = Arc::new(Linked::default());
+        let door = || door_of(&sanitizer, &says, &node);
+        let asked = || node.0.lock().expect("what the node was asked").len();
+        door().names(&spelled(format!("{up}/planted-value-02/other")));
+
+        // The vault held others for a time, so those alone are known as it closes.
+        told.guards(before);
+        sanitizer.ready();
+        told.closes(Some("a test closed it"));
+        told.guards(&values);
+        let logged = place(&format!("[{HANDLE}]"));
+        if is_known {
+            door().leads();
+            assert_eq!((asked(), door().has_to_ask()), (1, false), "{RULES}");
+            return;
+        }
+        for _ in 0..2 {
+            door().leads();
+            assert_eq!((asked(), door().has_to_ask()), (0, true), "{RULES}");
+            assert_eq!(door().stood(&logged, None), None, "of a call: {RULES}");
+            assert_eq!(
+                (asked(), door().has_to_ask()),
+                (0, true),
+                "of a call: {RULES}"
+            );
+        }
+        told.closes(None);
+        told.guards(&values);
+        door().leads();
+        assert_eq!((asked(), door().has_to_ask()), (1, false), "{RULES}");
+        let known = says.came().place(&logged);
+        assert_eq!(known, Some(place("planted-value-02")), "{RULES}");
+    }
+
+    /// The home of a daemon that serves holds the values of Hive itself, which are known also while the vault is closed.
+    /// They say nothing of the folder, so it waits on, ahead of any call and at a call.
+    #[test]
+    fn a_named_folder_waits_while_the_vault_is_closed_in_a_home_with_the_values_of_hive() {
+        let world = World::new("laid-of-hive");
+        let home = TestHome::new("laid-of-hive-home").expect("a home of the test");
+        let drawn = "aB3dE5fG7hJ9kL1mN2pQ4rS6tU8vW0xY-z_AbCdEfGh";
+        let api = json!({ "api": 1, "port": 47123, "token": drawn, "proof": drawn });
+        std::fs::write(home.folder().join("api.json"), api.to_string()).expect("the file");
+        // The folder of a vault that lost its file is closed.
+        let vault = crate::vault::folder(home.folder());
+        std::fs::create_dir_all(vault.join("files")).expect("the folder of the vault");
+        let clock = Arc::new(SimulatedClock::new(world::at(0)));
+        let sanitizer = HomeSanitizer::of(home.folder(), Arc::clone(&clock) as _);
+        sanitizer.ready();
+        let Known::Before { values, .. } = sanitizer.known() else {
+            panic!("the vault is open");
+        };
+        let found = values.expect("what is known").find(drawn.as_bytes());
+        assert!(!found.is_empty(), "the values of Hive are known");
+
+        let clock: Arc<dyn Clock> = clock;
+        let entropy: Arc<dyn Entropy> = Arc::new(SeededEntropy::new(1));
+        let says = Says::new(&Diagnostics::new().0, world.place().node, &clock, &entropy);
+        let node = Arc::new(Linked::default());
+        let door = || door_of(&sanitizer, &says, &node);
+        let asked = || node.0.lock().expect("what the node was asked").len();
+        let (up, srv) = LINKS[1];
+        door().names(&spelled(format!("{up}/planted-value-02/other")));
+        door().leads();
+        assert_eq!((asked(), door().has_to_ask()), (0, true), "{RULES}");
+        let logged = Place {
+            folder: spelled(format!("{srv}/[{HANDLE}]/till")),
+            checkout: None,
+            repository: None,
+            ..world.place()
+        };
+        assert_eq!(door().stood(&logged, None), None, "of a call: {RULES}");
+        assert_eq!(
+            (asked(), door().has_to_ask()),
+            (0, true),
+            "of a call: {RULES}"
+        );
     }
 
     /// The input of a call of the tool `tool`.

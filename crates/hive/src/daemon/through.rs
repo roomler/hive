@@ -65,7 +65,7 @@ use hive_core::id::{NodeId, ProjectId, RunId};
 use hive_core::name::RunName;
 use hive_core::place::{Folder, System};
 use hive_rules::contract::Ask;
-use hive_rules::sanitizer::{self, Masked, MaskedEvent, Stay, Stood};
+use hive_rules::sanitizer::{self, Finder as _, Masked, MaskedEvent, Stay, Stood};
 use hive_store::contract::{Appended, Claim, Sanitizer, StoreError, Writer};
 use hive_store::ingest::door::{Door, Passed};
 use hive_store::ingest::places::{Disk, Resolution, Resolve};
@@ -463,6 +463,21 @@ impl JobDoor {
         self.said_or(words, "Hive has words about this launch that are left out, since they were not searched to their end for the values of the vault.")
     }
 
+    /// Whether the value is known now that `named` holds, a folder that a hook named with one. While the vault cannot
+    /// be asked only those are known that were found before, and what the disk says of a folder with another one could
+    /// not be kept. The folder is asked about by itself: that some values are known says nothing of it, since those of
+    /// Hive itself always are. What a pattern finds makes no folder known either.
+    fn knows_value_in(&self, named: &Folder) -> bool {
+        match self.now.get_or_init(|| self.looks()) {
+            None => false,
+            Some(Known::Now(_)) => true,
+            Some(Known::Before { values, .. }) => {
+                let known = values.as_ref().and_then(|values| values.known());
+                known.is_some_and(|known| !known.find(named.as_str().as_bytes()).is_empty())
+            }
+        }
+    }
+
     /// `text` with each value masked, or `or` where it cannot be searched to its end.
     fn said_or(&self, text: String, or: &str) -> String {
         let Some(values) = self.of_the_job() else {
@@ -601,7 +616,8 @@ impl JobDoor {
 
     /// Asks the disk where the folders lead that hooks named with a value, each once, and keeps what it says for the
     /// doors of other jobs: a place that the log holds by the folder behind a link is known then. It may wait for the
-    /// store of the system and for the disk, so no lock is held, and no job of the writer does it.
+    /// store of the system and for the disk, so no lock is held, and no job of the writer does it. A folder whose value
+    /// nobody knows while the vault is closed waits on ([`Self::knows_value_in`]).
     pub(crate) fn leads(&self) {
         let Some(said) = self.said.as_ref().filter(|_| self.has_to_ask()) else {
             return;
@@ -609,11 +625,8 @@ impl JobDoor {
         if let Some(sanitizer) = &self.sanitizer {
             sanitizer.ready();
         }
-        // What the disk says could not be kept.
-        if self.of_the_job().is_none() {
-            return;
-        }
-        for named in said.came.waits() {
+        let waits = said.came.waits().into_iter();
+        for named in waits.filter(|named| self.knows_value_in(named)) {
             self.keeps_all(&self.places.resolve_named(&named, &named));
             said.came.was_asked(&named);
         }
@@ -621,12 +634,12 @@ impl JobDoor {
 
     /// The folder that the log holds as `logged`, as the disk spells it, where `cwd` leads to it, or else one that
     /// a hook named before: by a link, or by a short name of Windows. Each is asked for beside itself, so a link to
-    /// another machine is not followed (`super::placing::near`).
+    /// another machine is not followed (`super::placing::near`). One that a hook named before is asked for once, and
+    /// waits on while nobody knows its value ([`Self::knows_value_in`]). `cwd` is asked for by each call.
     fn led_to(&self, logged: &Folder, cwd: Option<&Folder>) -> Option<Folder> {
         let said = self.said.as_ref()?;
-        // What the disk says could not be kept.
-        self.of_the_job()?;
-        let others = std::iter::from_fn(|| said.came.to_ask());
+        let waits = said.came.waits().into_iter();
+        let others = waits.filter(|named| self.knows_value_in(named) && said.came.was_asked(named));
         cwd.cloned().into_iter().chain(others).find_map(|named| {
             self.keeps_all(&self.places.resolve_named(&named, &named));
             said.came.folder(logged)
