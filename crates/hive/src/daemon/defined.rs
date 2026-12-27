@@ -50,6 +50,11 @@
 //! scan that a checkout was added beside is dropped by the registry, and the hub takes the world
 //! with the checkout, as after any checkout that was added.
 //!
+//! A folder that gives no answer, as on a drive that hangs, holds up no scan for longer than two seconds, once
+//! ([`InTime`]). From then on each scan passes it over, and what its files said stands, as for a drive that is away.
+//! The files of the others are read, and once the folder answers its own are read again. The places of the runs are
+//! asked beside the scans, each for as long at the most (`placing/learning.rs`).
+//!
 //! # A checkout that a session starts in
 //!
 //! Where the observation of a hook says that a session starts in a folder of the node of the home,
@@ -155,6 +160,7 @@ use hive_store::ingest::places::{Disk as OnDisk, Resolution, Resolve};
 use hive_store::projections::tree::places::Place;
 
 use super::hub::{Checkouts, first_world, unfiled};
+use super::in_time::{Asked, InTime};
 use super::inbox::confirmed::Declares;
 use super::inbox::place;
 use super::placing::files::{self as place_files, Grounds, Not, Stands, Worktrees};
@@ -764,6 +770,31 @@ impl Resolve for Once {
     }
 }
 
+/// The file system as a scan asks it.
+struct Scanned {
+    asks: InTime,
+    files: Arc<dyn Files>,
+    places: Arc<dyn Resolve>,
+}
+
+impl Scanned {
+    /// `files` and `places`, asked by `asks` in the daemon of the home `home`.
+    fn by(
+        asks: InTime,
+        (files, places): (&Arc<dyn Files>, &Arc<dyn Resolve>),
+        home: &Path,
+    ) -> Self {
+        let homes: Vec<PathBuf> = (files.canonical(home).into_iter())
+            .chain([home.to_owned()])
+            .collect();
+        Self {
+            files: Arc::new(Asked::new(Arc::clone(files), asks.clone(), homes.clone())),
+            places: Arc::new(Asked::new(Arc::clone(places), asks.clone(), homes)),
+            asks,
+        }
+    }
+}
+
 /// The registry of the home as the daemon keeps it: loaded at the start, scanned on the clock of
 /// the daemon, and given the checkouts that sessions start in (the module doc).
 pub struct Watching {
@@ -772,6 +803,10 @@ pub struct Watching {
     clock: Arc<dyn Clock>,
     files: Arc<dyn Files>,
     places: Arc<dyn Resolve>,
+    /// The same file system, as a scan asks it: each question ends in time ([`InTime`]).
+    scanned: Scanned,
+    /// How often a folder that gave a scan no answer had answered again by the last one.
+    back: u64,
     /// The same file system, as the declarations and the policies ask it.
     once: Arc<Once>,
     home: PathBuf,
@@ -814,14 +849,18 @@ impl Watching {
         person: Option<PathBuf>,
     ) -> Self {
         let mut registry = Registry::new(kinds::every(), home);
+        let scanned = Scanned::by(InTime::default(), (&files, &places), home);
+        // The start waits for the files: a home that is slow is no empty one.
         registry.load(files.as_ref(), clock.now());
         Self {
             registry: Arc::new(Mutex::new(registry)),
             ids,
             clock,
             files,
-            once: Arc::new(Once::new(Arc::clone(&places))),
+            once: Arc::new(Once::new(Arc::clone(&scanned.places))),
             places,
+            scanned,
+            back: 0,
             home: home.to_owned(),
             person,
             known: Arc::default(),
@@ -836,6 +875,14 @@ impl Watching {
             unread: Arc::default(),
             stands: crate::daemon::parts::stays(),
         }
+    }
+
+    /// The scans ask the file system by `asks`.
+    #[cfg(test)]
+    pub(crate) fn asking(mut self, asks: InTime) -> Self {
+        self.scanned = Scanned::by(asks, (&self.files, &self.places), &self.home);
+        self.once = Arc::new(Once::new(Arc::clone(&self.scanned.places)));
+        self
     }
 
     /// Writes into the home only while `stands` says that the one at the path is the daemon's still.
@@ -878,9 +925,10 @@ impl Watching {
     /// to it is walked first, one name at a time (`inbox/place.rs`), and the files are asked for the folder
     /// to which that leads, never for the path itself.
     pub fn read_folders(&self, folders: &[PathBuf]) {
-        let checkouts = self.checkouts(self.person.clone());
+        let files = Arc::clone(&self.scanned.files);
+        let checkouts = self.checkouts_by(files, self.person.clone());
         for folder in folders {
-            let real = place::real(self.places.as_ref(), folder);
+            let real = place::real(self.scanned.places.as_ref(), folder);
             if let Some(real) = real.and_then(|real| Folder::new(real.to_str()?).ok()) {
                 checkouts.below(&real);
             }
@@ -890,7 +938,8 @@ impl Watching {
     /// What the files declare of the standing rules where that is something else than the hub was
     /// given, though no file changed: a folder that a file names came, went or leads elsewhere now.
     pub fn look(&self) -> Option<Arc<Declares>> {
-        let now = Declares::of(&self.current(), self.ids.unfiled, self.places.as_ref());
+        let places = self.scanned.places.as_ref();
+        let now = Declares::of(&self.current(), self.ids.unfiled, places);
         let mut given = self.standing.lock().unwrap_or_else(PoisonError::into_inner);
         (**given != now).then(|| {
             *given = Arc::new(now);
@@ -912,19 +961,24 @@ impl Watching {
     /// What the daemon says of the profiles that have no key ([`keyless_line`]).
     fn keyless(&self, snapshot: &Snapshot) -> Option<String> {
         let person = self.person.as_deref();
-        keyless_line(snapshot, &self.home, self.places.as_ref(), person)
+        keyless_line(snapshot, &self.home, self.scanned.places.as_ref(), person)
     }
 
     /// The checkouts that sessions start in, which the hub asks before it files a run (the module
     /// doc, A checkout that a session starts in), for the person whose folder is `person`, which
     /// is no checkout.
     pub fn checkouts(&self, person: Option<PathBuf>) -> Arc<dyn Checkouts> {
-        Arc::new(Below {
+        Arc::new(self.checkouts_by(Arc::clone(&self.files), person))
+    }
+
+    /// [`Watching::checkouts`], read through `files`.
+    fn checkouts_by(&self, files: Arc<dyn Files>, person: Option<PathBuf>) -> Below {
+        Below {
             registry: Arc::clone(&self.registry),
             added: Arc::clone(&self.added),
             node: self.ids.node,
             unfiled: self.ids.unfiled,
-            files: Arc::clone(&self.files),
+            files,
             places: Arc::clone(&self.once),
             home: self.home.clone(),
             person,
@@ -934,7 +988,7 @@ impl Watching {
             clock: Arc::clone(&self.clock),
             declared: Mutex::new(None),
             policied: Mutex::new(None),
-        })
+        }
     }
 
     /// The files that a worker of a session is placed by, for the place of the session, with the person
@@ -994,14 +1048,24 @@ impl Watching {
     /// answer.
     fn scan_and_ask(&mut self) -> (Option<(Defined, String)>, mpsc::Receiver<()>) {
         let filled = self.fill();
-        let news = [filled, self.gone()]
+        let files = Arc::clone(&self.scanned.files);
+        let changed = Registry::scan_shared(&self.registry, files.as_ref(), self.clock.now());
+        let news = [filled, self.gone(), self.answers_again()]
             .into_iter()
             .flatten()
             .reduce(|one, other| format!("{one}; {other}"));
-        let changed = Registry::scan_shared(&self.registry, self.files.as_ref(), self.clock.now());
         self.keep();
         let looks = self.ask_for_the_kept();
         (self.changed(changed, news), looks)
+    }
+
+    /// The line for the folders that gave a scan no answer and answered since the scan before: what the files say of
+    /// them is asked for again.
+    fn answers_again(&mut self) -> Option<String> {
+        let back = self.scanned.asks.back();
+        let came = std::mem::replace(&mut self.back, back) != back;
+        let line = "hive daemon: a folder that gave no answer in time answers again";
+        came.then(|| line.to_owned())
     }
 
     /// What the hub is given after a scan that found `changed`, with `news` of the kept checkouts, or `None` where
