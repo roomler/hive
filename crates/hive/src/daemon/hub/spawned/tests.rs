@@ -3170,6 +3170,87 @@ fn a_call_of_the_spool_that_comes_after_its_result_holds_for_the_worker_that_run
     }
 }
 
+/// The end of a turn, of a worker that a message woke again, or of the life of a session before it was resumed, may lie in
+/// the spool while a worker is called after it. It ends nothing of that call, whether the end of its own turn laid it
+/// aside or not.
+#[test]
+fn an_end_that_comes_late_takes_nothing_of_a_call_that_was_made_after_it() {
+    let of_worker = |mut hook: Value| {
+        hook["agent_id"] = json!("w1");
+        hook["agent_type"] = json!("reviewer");
+        hook
+    };
+    let end = |of: &str, turn: &str| match of {
+        "Stop" => json!({ "hook_event_name": of, "prompt_id": turn }),
+        "SubagentStop" => of_worker(json!({ "hook_event_name": of })),
+        _ => json!({ "hook_event_name": of, "reason": "other" }),
+    };
+    for (of, is_aside) in [
+        ("Stop", false),
+        ("Stop", true),
+        ("SessionEnd", false),
+        ("SessionEnd", true),
+        ("SubagentStop", false),
+        ("SubagentStop", true),
+    ] {
+        let case = format!("{of}, laid aside: {is_aside}: {RULES}");
+        let is_worker = of == "SubagentStop";
+        let of_turn_two = |mut hook: Value| {
+            hook["prompt_id"] = json!("p2");
+            // Nobody knows the model of the worker yet, so its call has to name one.
+            if is_worker {
+                hook["tool_input"]["model"] = json!("opus");
+                hook = of_worker(hook);
+            }
+            hook
+        };
+        let mut played = played(for_one("hub-late-end"), Some(Level::Enforce));
+        played.stamped = played.hubbed.hub.clock.now().unix_millis() - 60_000;
+        let prompt = |turn: &str| {
+            json!({
+                "hook_event_name": "UserPromptSubmit",
+                "prompt_id": turn,
+                "prompt": "go on",
+            })
+        };
+        played.posts(prompt("p1"));
+        if is_worker {
+            played.posts(of_worker(json!({ "hook_event_name": "SubagentStart" })));
+        }
+        played.next += 1;
+        let of_the_end = played.next;
+        if of == "SessionEnd" {
+            played.posts(json!({
+                "hook_event_name": "SessionStart",
+                "cwd": "/work/shop",
+                "source": "resume",
+                "model": model("opus").as_str(),
+            }));
+        }
+        played.posts(prompt("p2"));
+        played.posts(of_turn_two(reviewer("toolu_1")));
+        assert_eq!(played.desk.stands(), (1, 1), "{case}");
+        if is_aside {
+            played.posts(end(if is_worker { of } else { "Stop" }, "p2"));
+            assert_eq!(played.desk.stands(), (0, 0), "{case}");
+        }
+        let before = played.desk.stands();
+        played.note = Some(Note {
+            stated: Some(VERSION.to_owned()),
+            ..Note::default()
+        });
+        let (status, _) = played.posted(of_the_end, true, end(of, "p1"));
+        assert_eq!((status, played.desk.stands()), (200, before), "{case}");
+        let mut result = result("toolu_1", "a1", model("opus").as_str());
+        result["tool_response"]["status"] = json!("async_launched");
+        played.posts(of_turn_two(result));
+        assert_eq!(played.desk.stands(), (0, 1), "{case}");
+        let told = played.posts(of_turn_two(reviewer("toolu_2")));
+        let told = &told["hookSpecificOutput"];
+        assert_eq!(told["permissionDecision"], "deny", "{case}: {told}");
+    }
+}
+
 /// The end of a turn closes each call that it leaves open, of which the harness said nothing: the hook of the call and
 /// its result may lie in the spool. So what is held for it goes with the turn and is taken again as its hook comes,
 /// whether the daemon took the call before or not, and a second worker does not go past the budget. Where the daemon
