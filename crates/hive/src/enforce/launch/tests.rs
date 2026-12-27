@@ -397,7 +397,7 @@ fn in_shadow_a_launch_that_a_budget_holds_is_refused_with_what_to_write() {
     let no = Desk::budget(Level::Shadow, 0, 0).refused();
     assert_eq!(
         no.words,
-        "Hive launches nothing here: the budget of the project's day holds this session, and nothing would keep it to it. The router of this home works in shadow, where no budget is asked, neither before a launch nor before a worker. You can write these two lines into the file rules.toml in the home of Hive, or change the level that it names, and launch this again:\n[router]\nlevel = \"enforce\"\nOr you take away what holds it. That stands in acme/.hive/project.toml."
+        "Hive launches nothing here: the budget of the project's day holds this session, and nothing would keep it to it. The router of this home works in shadow, where no budget is asked, neither before a launch nor before a worker. You can write these two lines into the file rules.toml in the home of Hive, or change the level that it names, and launch this again:\n[router]\nlevel = \"advise\"\nAt that level a budget lowers the tier of a launch where a lower one fits, one that is reached refuses the start, and the session gets what is left as its cap. Or you take away what holds it. That stands in acme/.hive/project.toml."
     );
     assert_eq!((no.record, no.since), (None, None));
     let of_run = Desk {
