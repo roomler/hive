@@ -1212,6 +1212,44 @@ fn the_longer_of_two_allowed_texts_at_one_place_passes_whole() {
     }
 }
 
+/// Of two allowed texts that end at one byte the longer one passes whole, whichever is found first. The password of a
+/// setting is cut at its bound, so it can end where that of an address does.
+#[test]
+fn the_longer_of_two_allowed_texts_with_one_end_passes_whole() {
+    let filled = |begins: &str| format!("{begins}{}", "k7Qz".repeat(64))[..256].to_owned();
+    // The address is asked first, and the setting that is asked later begins before its password.
+    let long = filled("abcdef:");
+    let text = format!("xx://host=a;password={long}@h/");
+    let short = &long["abcdef:".len()..];
+    assert_passes(&text, [&long, short]);
+    // The setting is asked first, and what is asked last stands in it, before the password of the address.
+    let long = filled("Zk9://u&password=planted-Word-77&host=b:");
+    let text = format!("host=a;password={long}@h/");
+    let short = &long[long.rfind(':').expect("a colon") + 1..];
+    assert_passes(&text, [&long, short]);
+    // The address is asked first, and what is asked last lies within the longer one and is allowed with it.
+    let long = filled("u&password=planted-Word-77&host=b:");
+    let text = format!("xx://host=a;password={long}@h/");
+    let short = &long[long.rfind(':').expect("a colon") + 1..];
+    assert_passes(&text, [&long, short]);
+}
+
+/// Of two allowed texts that overlap each one passes, though neither holds the other.
+#[test]
+fn two_allowed_texts_that_overlap_pass() {
+    let text = "xx://host=a;password=abcdef:moresecret7;port=1@h/";
+    assert_passes(text, ["abcdef:moresecret7", "moresecret7;port=1"]);
+}
+
+/// Whether `text` passes where the person allowed the passwords `allowed` of its connection strings, and only then.
+fn assert_passes(text: &str, allowed: [&str; 2]) {
+    let named = allowed.map(|one| ("connection-string", one));
+    assert_eq!(by(&allowing(named), text), text);
+    assert_ne!(masked(text), text, "the case is none");
+    let short = allowing([named[1]]);
+    assert_ne!(by(&short, text), text, "the case is none");
+}
+
 /// An address is asked at its `://` and finds its password far behind a setting that is asked later. The password
 /// that is allowed passes, and the one before it does not.
 #[test]
