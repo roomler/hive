@@ -350,6 +350,13 @@ fn every_name_that_hive_makes_or_made_goes_and_the_home_with_it() {
     take(&home, elsewhere()).expect("a home that is gone is nothing to do");
 }
 
+/// The names that the list gives for its folders are those of the text above, whole.
+#[test]
+fn the_folders_of_a_home_are_those_that_hold_what_hive_makes() {
+    let folders = MADE.iter().filter_map(|path| Some(path.split_once('/')?.0));
+    assert_eq!(folders_of_a_home(), folders.collect());
+}
+
 #[test]
 fn what_a_person_put_into_the_home_stays_wherever_it_lies_and_is_named() {
     let (_test, home) = home_of("setup-made-theirs", MADE);
