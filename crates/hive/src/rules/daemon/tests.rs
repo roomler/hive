@@ -358,27 +358,11 @@ fn the_records_are_known_by_each_way_to_the_home() {
     assert!(!is_refused(&removes(folder.path())), "beside the home");
 }
 
-/// The rule knows each folder of this list, which names those that Hive makes in a home today, and each folder of the
-/// files of definitions, by their patterns. The list is written by hand: a folder that Hive makes from now on is missed
-/// by this test until it stands here. What the rule does not know it takes for a folder of the person's.
+/// The rule knows each folder of the home: those that Hive makes there, by the list of what undo takes away, and those
+/// of the files of definitions, by their patterns. What it does not know it takes for a folder of the person's.
 #[test]
-fn the_folders_that_are_listed_and_those_of_the_definitions_are_known_to_the_rule() {
-    use crate::daemon::{export, launched::part, logs, readings, spool, taken};
-    let made = [
-        part::SESSIONS,
-        part::LAUNCHING,
-        export::FOLDER,
-        crate::import::folders::FOLDER,
-        logs::LOGS,
-        readings::READINGS,
-        spool::SPOOL,
-        taken::TAKEN,
-        crate::rules::table::FOLDER,
-        crate::scheduler::started::FOLDER,
-        crate::setup::record::FOLDER,
-        crate::vault::FOLDER,
-        hive_store::blobs::FOLDER,
-    ];
+fn each_folder_of_the_home_is_known_to_the_rule() {
+    let made = crate::setup::made::folders_of_a_home();
     let patterns = hive_registry::kinds::every().patterns();
     let of_the_home = patterns
         .iter()
@@ -390,7 +374,7 @@ fn the_folders_that_are_listed_and_those_of_the_definitions_are_known_to_the_rul
     for folder in named {
         assert!(
             known.contains(&folder),
-            "{folder} is listed here, or a file of definitions stands in it, and the rule does not know it"
+            "{folder} is no folder of the rule's (`FOLDERS` in guard/launches/records.rs)"
         );
     }
 }
