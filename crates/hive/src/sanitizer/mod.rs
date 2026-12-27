@@ -40,6 +40,9 @@
 //! not asked again before the vault changes: the reading that waits for it takes the answer whenever
 //! it comes.
 //!
+//! **The values of Hive itself** are looked for beside those of the vault: the token of the daemon, the key of its hooks
+//! and what reaches the keeper of a session ([`own`]). They never close it.
+//!
 //! It holds no value: the matcher keeps keyed fingerprints (`hive_vault::matcher`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,12 +81,14 @@ pub mod consent;
 pub mod guards;
 pub mod keeping;
 pub mod noticed;
+pub mod own;
 mod searched;
 #[cfg(test)]
 pub(crate) mod tests;
 
 use allowed::{AllowKey, Allowed};
 use consent::{Asking, End, Spent, Yes};
+use own::{OfHive, Own};
 pub use searched::{Reading, Searched};
 
 /// How long a sanitizer that is closed waits before it tries again without a change of the vault,
@@ -134,14 +139,14 @@ const FOLDERS: [&str; 2] = ["files", "grants"];
 /// patterns.
 #[derive(Clone, Debug)]
 pub struct Values {
-    known: OfVault,
+    known: WithOwn,
     patterns: Arc<Patterns>,
 }
 
 impl Values {
     /// Whether the vault guards a value among them.
     fn guards(&self) -> bool {
-        self.known.longest() > 0
+        self.known.vault.longest() > 0
     }
 
     /// What the patterns find in `text` at the byte `at`, and the person did not allow: the name of each pattern and
@@ -151,9 +156,11 @@ impl Values {
     }
 
     /// Whether these are the same as `other`: those of one matcher, with the same patterns. A vault that
-    /// changed in between has another matcher.
+    /// changed in between has another matcher. A value of Hive itself that came in between makes no other ones of them,
+    /// or each session that starts would hold the texts of the others.
     fn are_those_of(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.known.0, &other.known.0) && Arc::ptr_eq(&self.patterns, &other.patterns)
+        Arc::ptr_eq(&self.known.vault.0, &other.known.vault.0)
+            && Arc::ptr_eq(&self.patterns, &other.patterns)
     }
 
     fn both(&self) -> Together<'_> {
@@ -175,6 +182,25 @@ impl Finder for Values {
 
     fn known(&self) -> Option<&dyn Finder> {
         Some(&self.known)
+    }
+}
+
+/// The values that have a handle: those that a vault guards, and those of Hive itself.
+#[derive(Clone, Debug)]
+struct WithOwn {
+    vault: OfVault,
+    own: OfHive,
+}
+
+impl Finder for WithOwn {
+    fn find(&self, text: &[u8]) -> Vec<Hit> {
+        let mut hits = self.vault.find(text);
+        hits.extend(self.own.find(text));
+        hits
+    }
+
+    fn longest(&self) -> usize {
+        self.vault.longest().max(self.own.longest())
     }
 }
 
@@ -505,6 +531,8 @@ struct Of {
     made: Condvar,
     /// The whole paths by which the home is known, none where the vault is no home's.
     homes: Vec<String>,
+    /// The values of Hive itself in the home.
+    own: Own,
     /// Held only to read or to write what it holds, and taken after `making` where one holds both.
     held: Mutex<Option<Held>>,
     /// The values that the last look gave ([`Of::joined`]). Taken after `held`.
@@ -558,7 +586,7 @@ impl HomeSanitizer {
         // A home whose name is no text is known behind its variable all the same.
         let homes = homes.map(|home| home.to_string_lossy().into_owned());
         let guarded = Box::new(VaultOf(home.to_owned()));
-        Self::waiting(guarded, homes.collect(), clock, WITHIN)
+        Self::waiting(guarded, homes.collect(), Own::of(Some(home)), clock, WITHIN)
     }
 
     /// The sanitizer of `home` for a command, which runs once: with what the file `sanitizer.toml` adds as it
@@ -572,13 +600,14 @@ impl HomeSanitizer {
 
     /// The sanitizer over what `guarded` gives.
     pub fn over(guarded: Box<dyn Guarded>, clock: Arc<dyn Clock>) -> Self {
-        Self::waiting(guarded, Vec::new(), clock, WITHIN)
+        Self::waiting(guarded, Vec::new(), Own::of(None), clock, WITHIN)
     }
 
     /// The same, for which one waits as long as `within`, in the home that is known by `homes`.
     fn waiting(
         guarded: Box<dyn Guarded>,
         homes: Vec<String>,
+        own: Own,
         clock: Arc<dyn Clock>,
         within: Duration,
     ) -> Self {
@@ -593,6 +622,7 @@ impl HomeSanitizer {
                 &homes,
             )),
             homes,
+            own,
             yeses: Mutex::default(),
             empty: OfVault(Arc::new(Matcher::empty())),
             clock,
@@ -608,7 +638,10 @@ impl HomeSanitizer {
     /// Has the vault read where it changed since the last reading, or where a closed sanitizer waited
     /// long enough, and waits for that. It waits [`WITHIN`] at the most for each reading, not at all for
     /// a vault that took longer before, and for no more than [`OVERTAKEN`] readings.
+    ///
+    /// It looks for the values of Hive itself first ([`own`]).
     pub fn ready(&self) {
+        self.0.own.looks(self.0.clock.now());
         if self.0.stale().is_none() {
             return;
         }
@@ -971,9 +1004,13 @@ impl HomeSanitizer {
     }
 
     /// What the person is to be told by a job with the values `known`: that the sanitizer closed, that it
-    /// is closed for another reason, or that it opened again, each once however many jobs ask. A vault
-    /// that is being read is no news, unless that takes longer than one waits.
+    /// is closed for another reason, or that it opened again, and that a file with a value of Hive itself does not
+    /// read, each once however many jobs ask. A vault that is being read is no news, unless that takes longer than one
+    /// waits.
     pub fn news(&self, known: &Known) -> Option<String> {
+        if let Some(line) = self.0.own.line() {
+            return Some(line);
+        }
         let (closed, checked) = match known {
             Known::Now(_) => (None, true),
             Known::Before { values, why } => {
@@ -1053,8 +1090,12 @@ impl Of {
     /// are, so that whoever looks twice sees that nothing changed and searches nothing again.
     fn joined(&self, known: OfVault, patterns: Arc<Patterns>) -> Arc<Values> {
         let mut joined = lock(&self.joined);
+        let own = OfHive(self.own.matcher());
+        let known = WithOwn { vault: known, own };
         let is_same = |last: &&Arc<Values>| {
-            Arc::ptr_eq(&last.known.0, &known.0) && Arc::ptr_eq(&last.patterns, &patterns)
+            Arc::ptr_eq(&last.known.vault.0, &known.vault.0)
+                && Arc::ptr_eq(&last.known.own.0, &known.own.0)
+                && Arc::ptr_eq(&last.patterns, &patterns)
         };
         if let Some(last) = joined.as_ref().filter(is_same) {
             return Arc::clone(last);

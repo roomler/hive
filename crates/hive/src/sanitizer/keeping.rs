@@ -226,7 +226,7 @@ impl HomeSanitizer {
     pub fn sought_in_part(&self) -> Result<(Sought, Option<Closed>), Closed> {
         self.ready();
         let (known, lacks) = match self.known() {
-            Known::Now(values) => (values.known.clone(), None),
+            Known::Now(values) => (values.known.vault.clone(), None),
             Known::Before { why, .. } => {
                 (self.vault_alone().ok_or_else(|| why.clone())?, Some(why))
             }
