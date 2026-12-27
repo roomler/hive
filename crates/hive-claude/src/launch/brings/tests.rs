@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use super::super::control::settings;
+use super::super::profile::SERVED;
 use super::*;
 use crate::setup::{Entries, Form, STATUS_WORDS};
 
@@ -1149,6 +1150,73 @@ fn a_marketplace_is_looked_into_where_the_record_says_that_it_lies() {
             "{kind}: {HERE}"
         );
     }
+}
+
+/// Two sources that rank as managed can be written by a program of the user. What they bring is named and asked
+/// for, a hook with the words of Hive's too, and with nothing in them they leave the print as it was.
+#[test]
+fn what_a_program_of_the_user_may_manage_is_named() {
+    let scratch = Scratch::new("may-manage");
+    scratch.put("shop/.claude/settings.json", r#"{ "env": { "FIG": "1" } }"#);
+    let before = scratch.brings();
+    let with = |served: Option<&str>, policy: Option<&str>| {
+        let (profile, shop) = (scratch.0.join("profile"), scratch.0.join("shop"));
+        if let Some(served) = served {
+            scratch.put(&format!("profile/{SERVED}"), served);
+        }
+        let mut settings = settings(&profile, &shop).unwrap();
+        settings.policy = policy.map(str::to_owned);
+        let set_up = set_up(&json!({}));
+        let top = Some(scratch.0.as_path());
+        look(
+            &profile,
+            &shop,
+            &settings,
+            Some(set_up.as_bytes()),
+            None,
+            top,
+        )
+    };
+    for nothing in ["{}", "", " \n"] {
+        assert_eq!(with(None, Some(nothing)), before, "{nothing:?}: {HERE}");
+        assert_eq!(with(Some(nothing), None), before, "{nothing:?}: {HERE}");
+    }
+
+    let brought = json!({
+        "allowedHttpHookUrls": ["https://one.example/*"],
+        "enabledPlugins": { "plums@orchard": true },
+        "env": { "PLUM": "stone" },
+        "hooks": hook("", "one"),
+        "permissions": { "allow": ["Bash", "Read(./docs/**)"] },
+        "theme": "dark",
+    });
+    let brought = brought.to_string();
+    let served = with(Some(&brought), None);
+    let of_policy = with(Some("{}"), Some(&brought));
+    for (brings, at) in [(&served, Where::Served), (&of_policy, Where::OfUser)] {
+        let at = at.to_string();
+        let of_it = brings.found().iter().filter(|one| one.place == at);
+        let said =
+            Vec::from_iter(of_it.map(|one| (one.kind, one.words.as_str(), one.is_asked_for)));
+        let named = [
+            (Kind::Hook, r#""PreToolUse": "one""#, true),
+            (Kind::Plugin, r#""plums@orchard""#, true),
+            (Kind::Variable, r#""PLUM""#, true),
+            (Kind::Setting, r#""allowedHttpHookUrls": a list of 1"#, true),
+            (Kind::Allowed, r#""Bash""#, true),
+            (Kind::Allowed, r#""Read(./docs/**)""#, false),
+        ];
+        assert_eq!(said, named, "{at}: {HERE}");
+        assert_ne!(brings.asks(), before.asks(), "{at}: {HERE}");
+    }
+    assert_ne!(served.asks(), of_policy.asks(), "{HERE}");
+
+    // The hooks that setup wrote are Hive's in the settings of the profile alone.
+    let hives = with(None, Some(&set_up(&json!({}))));
+    let is_hives = |one: &Found| one.kind == Kind::Hook && one.is_asked_for;
+    assert!(hives.found().iter().any(is_hives), "{hives:?}: {HERE}");
+    // One that is no object leaves no print.
+    assert_eq!(with(None, Some("[]")).asks(), &Asks::Unknown, "{HERE}");
 }
 
 /// A plugin that lies in another one is looked into where a link makes it one of its own, and a second link to a

@@ -655,10 +655,14 @@ mod tests {
         let refused = look(&hive, &at.0, &at.1, &[managed], Ok(None));
         assert!(refused.is_err(), "{HERE}");
 
-        // The policy of the user is looked at, and one that does not read is never told as none.
+        // What the policy of the user brings is named, and one that does not read is never told as none.
         let policy = |policy| look(&hive, &at.0, &at.1, &[], policy);
         let calm = r#"{ "theme": "dark" }"#.to_owned();
         assert!(policy(Ok(Some(calm))).is_ok(), "{HERE}");
+        let one = r#"{ "env": { "PLUM": "stone" } }"#.to_owned();
+        let one = policy(Ok(Some(one))).expect("a launch may start");
+        let words = Vec::from_iter(one.found().iter().map(|one| one.words.as_str()));
+        assert_eq!(words, [named.as_str(), r#""PLUM""#], "{HERE}");
         let off = r#"{ "disableAllHooks": true }"#.to_owned();
         assert!(policy(Ok(Some(off))).is_err(), "{HERE}");
         let unread = policy(Err(io::Error::other("no such text")));

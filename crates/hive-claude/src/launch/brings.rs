@@ -19,7 +19,9 @@
 //! **Named, and no part of the print:** a rule that allows some calls of a tool, since each "always allow" of
 //! the person writes one and Hive judges an allowed call all the same. One that allows every call of a tool
 //! that writes or runs is part of it. And the managed settings of the machine, which are the policy of whoever
-//! runs it, are said to be there.
+//! runs it, are said to be there. Two sources rank as managed that a program of the user can write, and so a
+//! session: the copy that the harness keeps of what a server manages, and on Windows the policy in the registry
+//! of the user. They are looked at like the settings of the profile, and are part of the print.
 //!
 //! **The words** are names, commands and addresses. What a file chose of them stands in quotes, with its signs
 //! of control written out. No value of a variable, of a header or of a setting that Hive does not know stands in
@@ -35,15 +37,15 @@
 //! into where a settings file turns one of its plugins on, since the harness loads them from there at each start:
 //! from where its own record says that the marketplace lies ([`KNOWN_MARKETS`]), and that is in the print too.
 //!
-//! **What it leaves out.** The servers that the person added for themselves, since the harness keeps them beside
-//! the account, in a file that Hive does not open. The settings that the vendor's server sent into the profile.
-//! The inside of a plugin that was installed, which is a copy in the profile. The inside of the folders to which
-//! a variable such as `CLAUDE_CODE_PLUGIN_DIRS` leads: the variable is named. The skills of a folder below the
-//! workspace, and those of a folder that the settings add, which is named. What the settings of git have git
-//! run. The commands that a skill has the harness run as it loads, which a launch switches off. The status line
-//! and the command that suggests files, which no session of `claude -p` runs. What the model reads or starts, as
-//! `CLAUDE.md`, rules, styles of output, workflows and tasks that a session planned. And the text of a script
-//! that a hook or a server names: a script that changed gives the print that it gave before.
+//! **What it leaves out.** The servers that the person added for themselves, since the harness keeps them
+//! beside the account, in a file that Hive does not open. The inside of a plugin that was installed, which is a
+//! copy in the profile. The inside of the folders to which a variable such as `CLAUDE_CODE_PLUGIN_DIRS` leads:
+//! the variable is named. The skills of a folder below the workspace, and those of a folder that the settings
+//! add, which is named. What the settings of git have git run. The commands that a skill has the harness run as
+//! it loads, which a launch switches off. The status line and the command that suggests files, which no session
+//! of `claude -p` runs. What the model reads or starts, as `CLAUDE.md`, rules, styles of output, workflows and
+//! tasks that a session planned. And the text of a script that a hook or a server names: a script that changed
+//! gives the print that it gave before.
 //!
 //! **It fails closed.** A file or a folder that is there and does not read, that leads to another machine,
 //! or that lies past a bound is named with the reason ([`Brings::unread`]), and then there is no print, since
@@ -229,18 +231,19 @@ fn look(
         of_hive: set_up.map(hives_hooks).unwrap_or_default(),
         ..Look::default()
     };
-    for (at, bytes) in [
-        (Where::Profile, &settings.profile),
-        (Where::Project, &settings.project),
-        (Where::Local, &settings.local),
-        (Where::RootLocal, &settings.root_local),
+    // As the check of a launch has it, one of these two with nothing in it sets nothing.
+    let says = |bytes: &&[u8]| !bytes.trim_ascii().is_empty();
+    let served = settings.served.as_deref().filter(says);
+    let policy = settings.policy.as_deref().map(str::as_bytes).filter(says);
+    for (at, bytes, base) in [
+        (Where::Profile, settings.profile.as_deref(), profile),
+        (Where::Served, served, profile),
+        (Where::OfUser, policy, profile),
+        (Where::Project, settings.project.as_deref(), workspace),
+        (Where::Local, settings.local.as_deref(), workspace),
+        (Where::RootLocal, settings.root_local.as_deref(), workspace),
     ] {
         if let Some(bytes) = bytes {
-            let base = if at == Where::Profile {
-                profile
-            } else {
-                workspace
-            };
             look.settings(at, bytes, place(&Disk, base).as_ref());
         }
     }
