@@ -142,6 +142,7 @@ use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::Clock;
 use hive_core::event::{Data, EventId, Source};
+use hive_core::id::{AgentId, SessionId};
 use hive_core::name::HarnessName;
 use hive_core::place::Folder;
 use hive_core::time::Timestamp;
@@ -158,6 +159,7 @@ use super::hub::{Hub, NotWritten, with_the_log_followed, with_the_turn};
 use super::inbox::send::HeldSessions;
 use super::inbox::sender::Sender;
 use super::inbox::serve::Shown;
+use super::inbox::unstopped::{NotStopped, Still};
 use super::live::OwnReader;
 use super::parts::Serve;
 use super::placing::laid::{Looked, Looks};
@@ -695,6 +697,35 @@ pub trait Write: Send + Sync {
         None
     }
 
+    /// Says that a stop of the person was not carried out, and what the part found of the harness
+    /// (`inbox/unstopped.rs`): the end of the session is taken back where the harness runs, and the person has an
+    /// item about it. `still` is asked once more in the job, on the thread of the writer, whether that holds, and
+    /// where it does not nothing is written. A writer that serves no hub keeps nothing.
+    ///
+    /// # Errors
+    ///
+    /// Why what it wrote is not kept.
+    fn not_stopped(&self, told: NotStopped, still: Still) -> Result<(), NotWritten> {
+        let _ = (told, still);
+        Ok(())
+    }
+
+    /// Takes away each item about a stop of `session`, a session of `agent`, that waits, once `cause` settled what
+    /// became of it. A writer that serves no hub keeps nothing.
+    ///
+    /// # Errors
+    ///
+    /// Why what it wrote is not kept.
+    fn stop_over(
+        &self,
+        session: SessionId,
+        agent: AgentId,
+        cause: EventId,
+    ) -> Result<(), NotWritten> {
+        let _ = (session, agent, cause);
+        Ok(())
+    }
+
     /// Whether steer is on in this daemon, and the person did not turn it off. A writer that serves no hub
     /// steers nothing.
     fn steers(&self) -> bool {
@@ -1010,6 +1041,22 @@ where
         let is_kept = waiting.kept_now().is_kept();
         let says = says.lock().unwrap_or_else(PoisonError::into_inner);
         says.filter(|_| is_kept)
+    }
+
+    fn not_stopped(&self, told: NotStopped, still: Still) -> Result<(), NotWritten> {
+        let waiting = with_the_turn(&self.0, |_| false, |hub| hub.not_stopped(told, still))?;
+        with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)
+    }
+
+    fn stop_over(
+        &self,
+        session: SessionId,
+        agent: AgentId,
+        cause: EventId,
+    ) -> Result<(), NotWritten> {
+        let over = |hub: &mut Hub<S>| hub.stop_over((session, agent), cause);
+        let waiting = with_the_turn(&self.0, |_| false, over)?;
+        with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)
     }
 
     fn steers(&self) -> bool {

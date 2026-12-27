@@ -2043,6 +2043,17 @@ impl<S> Back<S> {
         events: &[Event],
     ) -> Result<bool, StoreError> {
         let keys = Self::named(&viewed.tree, events);
+        self.door_of(viewed, writer, view, &keys)
+    }
+
+    /// The door for a job that knows the keys that its events will name, and reads what stands of them first.
+    pub(super) fn door_of(
+        &self,
+        viewed: &mut Viewed,
+        writer: &mut S,
+        view: Viewing<S>,
+        keys: &[Key],
+    ) -> Result<bool, StoreError> {
         let (mut missed, mut found) = (false, false);
         for key in keys.iter().filter(|key| !viewed.tree.holds(key)) {
             missed = true;
@@ -2051,7 +2062,7 @@ impl<S> Back<S> {
         if !missed || (!found && !self.joined.is_gone()) {
             return Ok(false);
         }
-        self.bring(viewed, writer, view, &keys)?;
+        self.bring(viewed, writer, view, keys)?;
         Ok(true)
     }
 

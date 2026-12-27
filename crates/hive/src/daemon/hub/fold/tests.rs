@@ -1335,6 +1335,126 @@ fn a_restart_keeps_the_rows_that_hold() {
     );
 }
 
+/// What a part says of a stop that it could not carry out, of a session that folded since, brings the session back
+/// first: the job sees what the person was told of that stop and what became of it, so the log takes what a hub that
+/// never folded takes, and no item has the id of an earlier one.
+#[test]
+fn a_stop_of_a_folded_session_is_told_as_though_nothing_folded() {
+    use hive_core::event::session::{Ended, Launched};
+    use hive_core::event::{Data, EventFields, EventId};
+    use hive_core::spine::EndCause;
+
+    use crate::daemon::inbox::unstopped::{Harness, NotStopped};
+
+    let hooks = session_of_the_week();
+    let (first, _) = hooks[0];
+    let mut logs = Vec::new();
+    for folds in [false, true] {
+        let mut bench = Bench::new("fold-unstopped", first.at);
+        let mut hub = bench.hub(folds);
+        hub.door.steer = true;
+        for (stamp, input) in &hooks {
+            post(&bench, &mut hub, stamp, input);
+        }
+        let started: Value = (texts(&hub).iter())
+            .map(|text| serde_json::from_str::<Value>(text).expect("an event"))
+            .find(|event| event["kind"] == "session.started")
+            .expect("the hooks start a session");
+        let (run, agent, session) = (
+            serde_json::from_value(started["run"].clone()).expect("a run"),
+            serde_json::from_value(started["agent"].clone()).expect("an agent"),
+            serde_json::from_value(started["session"].clone()).expect("a session"),
+        );
+        let at = after(bench.clock.now(), 1_000);
+        bench.clock.set(at);
+        let stop = EventId::new(at, [2; 10]);
+        let events = [
+            (
+                EventId::new(at, [1; 10]),
+                Data::SessionLaunched(Launched {
+                    rotation: None,
+                    carry: None,
+                    continues: None,
+                }),
+            ),
+            (
+                stop,
+                Data::SessionEnded(Ended {
+                    cause: EndCause::Stopped {},
+                    harness_id: None,
+                }),
+            ),
+        ];
+        let events = events.map(|(id, data)| {
+            let event = Event::new(EventFields {
+                id,
+                at,
+                node: bench.ids.0,
+                source: Source::Hive,
+                run: Some(run),
+                agent: Some(agent),
+                session: Some(session),
+                turn: None,
+                actor: (id == stop).then_some(Actor::Person {
+                    person: bench.ids.1,
+                }),
+                data,
+            });
+            serde_json::to_string(&event.expect("an event")).expect("a text")
+        });
+        let waiting = hub
+            .write(Box::new(move |writing| {
+                writing.writer().append(events.to_vec()).map(drop)
+            }))
+            .expect("the job of the part is taken");
+        hub.written(waiting.kept_now()).expect("it is kept");
+        let told = |hub: &mut Hub<SqliteStore>| {
+            let told = NotStopped {
+                session,
+                run,
+                agent,
+                stop,
+                harness: Harness::Unknown(None),
+            };
+            let waiting = hub.not_stopped(told, Box::new(|| true));
+            let kept = waiting.expect("the writer takes the job").kept_now();
+            hub.written(kept).expect("the job is kept");
+        };
+        told(&mut hub);
+        let waiting = hub.stop_over((session, agent), stop);
+        let kept = waiting.expect("the writer takes the job").kept_now();
+        hub.written(kept).expect("the job is kept");
+        let ended_at = bench.clock.now();
+        for hours in [2, 24, 48] {
+            bench.clock.set(after(ended_at, hours * 3_600_000));
+            tick(&mut hub);
+        }
+        if folds {
+            assert!(folded(&hub) > 0, "the session folded");
+            assert!(sessions_of(tree_of(&hub.projections())).is_empty());
+        }
+        told(&mut hub);
+        told(&mut hub);
+        let said: Vec<(Value, Value)> = (texts(&hub).iter())
+            .map(|text| serde_json::from_str::<Value>(text).expect("an event"))
+            .filter(|event| {
+                let kind = event["kind"].as_str().expect("a kind");
+                kind.starts_with("needs_you.") || kind == "run.started"
+            })
+            .map(|event| (event["kind"].clone(), event["data"]["id"].clone()))
+            .collect();
+        logs.push(said);
+        bench.back(hub);
+    }
+    assert_eq!(logs[0], logs[1]);
+    let raised: Vec<&Value> = (logs[1].iter())
+        .filter(|(kind, _)| kind == "needs_you.raised")
+        .map(|(_, id)| id)
+        .collect();
+    assert_eq!(raised.len(), 2, "{raised:?}");
+    assert_ne!(raised[0], raised[1]);
+}
+
 /// A late event of a group that ended past the hold with parts brings the group back with its
 /// parts, so that its run answers its whole figures again: ep-7, whose run and last session are
 /// ended here, folds whole, and an event that names its run comes after the fold.

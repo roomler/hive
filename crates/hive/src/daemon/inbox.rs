@@ -1340,6 +1340,7 @@ fn event(
 pub mod send;
 pub mod sender;
 pub mod serve;
+pub mod unstopped;
 
 #[cfg(test)]
 pub(crate) mod tests;
