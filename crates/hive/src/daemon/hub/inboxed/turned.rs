@@ -2,14 +2,20 @@
 //! the system says of the connection.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU8;
 
+use hive_adapter::HarnessVersion;
 use hive_api::contract::door::Asked;
 use hive_api::contract::error::ErrorCode;
 use hive_api::contract::resource::Resource;
 use hive_api::server::{Answer, Asking};
-use hive_store::contract::{MemoryStore, Reader, Store as _};
+use hive_core::clock::Draw;
+use hive_core::event::session::{Ended, Resumed};
+use hive_core::spine::EndCause;
+use hive_store::contract::{MemoryStore, Reader, Store as _, StoreId};
+use hive_store::log::follow::Followers;
 use serde_json::json;
 
 use super::super::Waiting;
@@ -21,6 +27,7 @@ use crate::daemon::holder::{Untold, Whose};
 use crate::daemon::keep::{Busy, Keeper};
 use crate::daemon::parts::Serve;
 use crate::daemon::paths::{STEER, STEER_OFF, STEER_ON};
+use crate::daemon::ruled::Launches;
 use crate::daemon::served::{Command, Reply, Serving};
 
 /// The refusal of `POST path` from a sender that is `whose`.
@@ -179,8 +186,192 @@ fn a_turn_that_may_come_from_a_session_with_more_rights_is_refused() {
     }
 }
 
-/// How steer stands names the sessions that Hive launched and that have no end, and no other: while it is
-/// off nothing that is said through Hive reaches those.
+/// Launches that hold these sessions, or do not say which.
+struct Holds(Option<BTreeSet<SessionId>>);
+
+impl Launches for Holds {
+    fn version(&self, _: &str, _: &str) -> Option<HarnessVersion> {
+        None
+    }
+
+    fn held(&self) -> Option<BTreeSet<SessionId>> {
+        self.0.clone()
+    }
+}
+
+/// The sessions that the answer about steer names.
+fn named(hubbed: &mut Hubbed) -> Value {
+    let (status, said) = get(hubbed, STEER);
+    assert_eq!(status, 200, "{said}");
+    said["launched"].clone()
+}
+
+/// Has the hub know launches that hold `held`.
+fn holding(hubbed: &mut Hubbed, held: Option<&[&Value]>) {
+    let held = held.map(|held| {
+        (held.iter())
+            .map(|id| serde_json::from_value((*id).clone()).expect("a session"))
+            .collect()
+    });
+    hubbed.hub.launched_by(Arc::new(Holds(held)));
+}
+
+/// The text of an event of Hive that says `data` where `place`, another event, stands.
+fn said_of(place: &Value, at: Timestamp, seed: u8, data: Data) -> String {
+    let of = |id: &str| place[id].clone();
+    let event = Event::new(EventFields {
+        id: EventId::new(at, [seed; RANDOM_BYTES]),
+        at,
+        node: serde_json::from_value(of("node")).expect("a node"),
+        source: Source::Hive,
+        run: serde_json::from_value(of("run")).expect("a run"),
+        agent: serde_json::from_value(of("agent")).expect("an agent"),
+        session: serde_json::from_value(of("session")).expect("a session"),
+        turn: None,
+        actor: None,
+        data,
+    });
+    serde_json::to_string(&event.expect("an event")).expect("a text")
+}
+
+/// A session is named from the record of its launch on, though no harness said that it started: one that hangs as it
+/// starts never says so. An end takes it out, as the one of a launch that did not begin.
+#[test]
+fn how_steer_stands_names_a_launched_session_that_did_not_start_yet() {
+    let (mut hubbed, clock) = hubbed(false, None);
+    let home = Home::new("steer-starting").expect("a home");
+    hubbed.hub.home = Some(home.folder().to_path_buf());
+    post_of(
+        "s1",
+        &mut hubbed,
+        0,
+        1,
+        "SessionStart",
+        r#","source":"startup""#,
+        None,
+    );
+    let mut place = of_kind(&hubbed, "session.started").remove(0);
+    let starting = SessionId::new(clock.now(), [7; RANDOM_BYTES]);
+    place["session"] = json!(starting);
+    let launched = launch_of(&place, clock.now());
+    hubbed.hub.grow(vec![launched]).expect("the log grows");
+    let starting = json!(starting);
+    // Whether the daemon holds it already, does not hold it yet, or does not say.
+    for held in [Some(vec![&starting]), Some(Vec::new()), None] {
+        holding(&mut hubbed, held.as_deref());
+        assert_eq!(named(&mut hubbed), json!([starting]), "{held:?}");
+    }
+    let happens = |hubbed: &mut Hubbed, session: &Value, seed, data: Data| {
+        let mut place = place.clone();
+        place["session"] = session.clone();
+        hubbed
+            .hub
+            .grow(vec![said_of(&place, clock.now(), seed, data)])
+            .expect("the log grows");
+    };
+    // One of which the log holds no start either, and that Hive did not launch.
+    let resumed = Resumed {
+        rotation: None,
+        placement: None,
+    };
+    let another = json!(SessionId::new(clock.now(), [6; RANDOM_BYTES]));
+    happens(&mut hubbed, &another, 8, Data::SessionResumed(resumed));
+    assert_eq!(
+        named(&mut hubbed),
+        json!([starting]),
+        "the other is none of Hive's"
+    );
+    let lost = Ended {
+        cause: EndCause::Lost {},
+        harness_id: None,
+    };
+    happens(&mut hubbed, &starting, 10, Data::SessionEnded(lost));
+    for held in [Some(&[][..]), None] {
+        holding(&mut hubbed, held);
+        assert_eq!(named(&mut hubbed), json!([]), "it did not begin");
+    }
+}
+
+/// What the daemon holds is named, also with a stop that is recorded and not done yet. What it does not hold is named
+/// as long as the log holds no end of it, since nobody saw it end. One that ended and goes on again was taken up by
+/// hand, and is not named: no command reaches that one.
+#[test]
+fn how_steer_stands_names_what_the_daemon_holds() {
+    let (mut hubbed, clock) = hubbed(false, None);
+    let home = Home::new("steer-held").expect("a home");
+    hubbed.hub.home = Some(home.folder().to_path_buf());
+    let start = r#","source":"startup""#;
+    post_of("s1", &mut hubbed, 0, 1, "SessionStart", start, None);
+    let started = of_kind(&hubbed, "session.started").remove(0);
+    let launched = launch_of(&started, clock.now());
+    hubbed.hub.grow(vec![launched]).expect("the log grows");
+    let session = started["session"].clone();
+    let (none, all) = (json!([]), json!([session]));
+    let stands = |hubbed: &mut Hubbed, held: Option<&[&Value]>, names: &Value, what: &str| {
+        holding(hubbed, held);
+        assert_eq!(named(hubbed), *names, "{what}");
+    };
+    stands(&mut hubbed, Some(&[&session]), &all, "it runs");
+    stands(&mut hubbed, Some(&[]), &all, "nobody saw it end");
+    let end = r#","reason":"other""#;
+    post_of("s1", &mut hubbed, 40, 2, "SessionEnd", end, None);
+    stands(
+        &mut hubbed,
+        Some(&[&session]),
+        &all,
+        "its stop is under way",
+    );
+    stands(&mut hubbed, Some(&[]), &none, "it ended");
+    let again = r#","source":"resume""#;
+    post_of("s1", &mut hubbed, 50, 3, "SessionStart", again, None);
+    stands(&mut hubbed, Some(&[]), &none, "taken up by hand");
+    stands(&mut hubbed, None, &all, "nobody says what is held");
+}
+
+/// Launches that hold nothing, and that let the log go on to its end as they are asked, as it does where a session is
+/// stopped between the two looks: from then on it holds no session.
+struct GoesOn(Arc<Mutex<Followers>>);
+
+impl Launches for GoesOn {
+    fn version(&self, _: &str, _: &str) -> Option<HarnessVersion> {
+        None
+    }
+
+    fn held(&self) -> Option<BTreeSet<SessionId>> {
+        let mut followers = self.0.try_lock().expect("nobody holds the projections");
+        let at = Timestamp::from_unix_millis(i64::try_from(T0).expect("a time")).expect("a time");
+        let empty = MemoryStore::new(StoreId::new(Draw::given(at, [7; RANDOM_BYTES])));
+        (followers.rebuild(&empty.reader())).expect("an empty log reads");
+        Some(BTreeSet::new())
+    }
+}
+
+/// The log is read before the daemon is asked what it holds, so a launch that goes on between the two is in one of
+/// them, and the daemon is asked while nobody holds the projections, for which every other answer waits.
+#[test]
+fn the_log_is_read_before_the_daemon_is_asked_what_it_holds() {
+    let (mut hubbed, clock) = hubbed(false, None);
+    let home = Home::new("steer-order").expect("a home");
+    hubbed.hub.home = Some(home.folder().to_path_buf());
+    post_of(
+        "s1",
+        &mut hubbed,
+        0,
+        1,
+        "SessionStart",
+        r#","source":"startup""#,
+        None,
+    );
+    let started = of_kind(&hubbed, "session.started").remove(0);
+    let launched = launch_of(&started, clock.now());
+    hubbed.hub.grow(vec![launched]).expect("the log grows");
+    let followers = Arc::clone(&hubbed.hub.followers);
+    hubbed.hub.launched_by(Arc::new(GoesOn(followers)));
+    assert_eq!(named(&mut hubbed), json!([started["session"]]));
+}
+
+/// Where the daemon does not say what it holds, how steer stands names the sessions that Hive launched and that have
+/// no end, and no other: while it is off nothing that is said through Hive reaches those.
 #[test]
 fn how_steer_stands_names_the_launched_sessions_that_have_no_end() {
     let (mut hubbed, clock) = hubbed(false, None);
@@ -192,11 +383,6 @@ fn how_steer_stands_names_the_launched_sessions_that_have_no_end() {
     let started = of_kind(&hubbed, "session.started");
     let launched = launch_of(&started[1], clock.now());
     hubbed.hub.grow(vec![launched]).expect("the log grows");
-    let named = |hubbed: &mut Hubbed| {
-        let (status, said) = get(hubbed, STEER);
-        assert_eq!(status, 200, "{said}");
-        said["launched"].clone()
-    };
     assert_eq!(named(&mut hubbed), json!([started[1]["session"]]));
     let end = r#","reason":"other""#;
     post_of("s2", &mut hubbed, 40, 3, "SessionEnd", end, None);

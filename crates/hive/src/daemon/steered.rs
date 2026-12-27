@@ -45,8 +45,8 @@
 //!
 //! All three answer `200` with [`said`]: what this daemon holds, `holds`, and what its next start
 //! will hold, `next`, with `why` where that is off, `at`, the time of the last event, `by`, the person of
-//! it, `start_ms`, how long the start of this daemon took, and `launched`, the sessions that Hive launched and that have no
-//! end: with steer off nothing that is said through Hive reaches them.
+//! it, `start_ms`, how long the start of this daemon took, and `launched`, the sessions that Hive launched and that may run
+//! ([`ByTheLog::launched`]): with steer off nothing that is said through Hive reaches them.
 //!
 //! # The time of a turn
 //!
@@ -54,8 +54,9 @@
 //! the writer gives a turn a time after that of the last one that it finds, also where the clock was
 //! set back ([`turn`]).
 
+use std::collections::BTreeSet;
 use std::io;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 
 use hive_core::actor::Actor;
@@ -64,8 +65,15 @@ use hive_core::event::steer::{HomeMark, Switched};
 use hive_core::event::{Data, Event, EventFields, EventId, KindName, ReadEvent, Source};
 use hive_core::id::{NodeId, PersonId, SessionId};
 use hive_core::time::{Duration, Timestamp};
+use hive_orch::inbox::record::Inbox;
 use hive_store::contract::{ReadError, Reader, StoreError};
+use hive_store::log::follow::Followers;
+use hive_store::projections::tree::Tree;
+use hive_store::projections::tree::activity::{Activity, State};
 use serde_json::{Value, json};
+
+use super::hub::one_of;
+use super::unseen::Unended;
 
 /// What the daemon answers to a turn off that holds in it and that its log does not hold: its next start reads
 /// the turn before. The command knows a daemon that says it (`cli/steer/switch.rs`).
@@ -354,6 +362,61 @@ pub fn said(holds: bool, stands: &Stands, took: Option<Duration>, launched: &[Se
         "start_ms": took.map(Duration::as_millis),
         "launched": launched.iter().map(ToString::to_string).collect::<Vec<_>>(),
     })
+}
+
+/// The sessions that Hive launched and that the log gives no end that stands.
+pub struct ByTheLog {
+    /// Those that never ended: whose harness did not say yet that it started, or that started and go on since.
+    never_ended: Vec<SessionId>,
+    /// Those that ended and go on again.
+    went_on: Vec<SessionId>,
+}
+
+impl ByTheLog {
+    /// Those that `followers` hold.
+    pub fn of(followers: &Followers) -> Self {
+        let (inbox, activity) = (one_of::<Inbox>(followers), one_of::<Activity>(followers));
+        let tree = one_of::<Tree>(followers);
+        // The tree holds no session before its start, so its end, where the launch did not begin, is no end of
+        // the tree.
+        let is_over =
+            |session| (activity.moved(session)).is_some_and(|moved| moved.state == State::Ended);
+        let starting = (activity.unstarted().into_iter())
+            .filter(|session| inbox.launched(*session) && !is_over(*session));
+        let live = one_of::<Unended>(followers).between(None, NonZeroU64::MAX);
+        let (went_on, goes_on): (Vec<_>, Vec<_>) = (live.into_iter())
+            .filter(|session| inbox.launched(*session))
+            .partition(|session| {
+                let states = tree.states(*session, activity);
+                states.iter().any(|at| at.state == State::Ended)
+            });
+        Self {
+            never_ended: starting.chain(goes_on).collect(),
+            went_on,
+        }
+    }
+
+    /// The sessions that Hive launched and that may run, in the order of their ids, where the daemon holds `held`
+    /// ([`Launches::held`]):
+    ///
+    /// - each that it holds, whatever the log says: the record of a stop is the end of a session in the log, and
+    ///   what runs of it is ended after that;
+    /// - each that never ended by the log. The daemon holds a launch only once it looked at the program and the
+    ///   profile, and it lets go of no session that has no end: where it holds one of these no more, its folder was
+    ///   taken away, and it may run all the same;
+    /// - each that ended and goes on again, where the daemon does not say what it holds. Where it does, and does
+    ///   not hold this one, somebody took it up by hand, and nothing that is said through Hive reaches it, with
+    ///   steer on either.
+    ///
+    /// [`Launches::held`]: super::ruled::Launches::held
+    pub fn launched(self, held: Option<BTreeSet<SessionId>>) -> Vec<SessionId> {
+        let went_on = held.is_none().then_some(self.went_on);
+        let all: BTreeSet<SessionId> = (held.into_iter().flatten())
+            .chain(self.never_ended)
+            .chain(went_on.into_iter().flatten())
+            .collect();
+        all.into_iter().collect()
+    }
 }
 
 /// How a person reads the setting in a line of a command, from the body that [`said`] made.

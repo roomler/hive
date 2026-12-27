@@ -5280,12 +5280,11 @@ where
     fn answer_steer(&self, took: Result<steered::Stands, NotTurned>) -> Answer {
         match took {
             Ok(stands) => {
-                let followers = self.projections();
-                let live = one_of::<Unended>(&followers).between(None, NonZeroU64::MAX);
-                let inbox = one_of::<Inbox>(&followers);
-                let launched: Vec<SessionId> = (live.into_iter())
-                    .filter(|session| inbox.launched(*session))
-                    .collect();
+                // The log first, so that a launch that goes on meanwhile is in one of the two. The part is asked
+                // outside the lock of the projections.
+                let by_the_log = steered::ByTheLog::of(&self.projections());
+                let held = (self.launches.now()).and_then(|launches| launches.held());
+                let launched = by_the_log.launched(held);
                 let mut headers = headers(200, &[]);
                 headers.push(("Content-Type", "application/json".to_owned()));
                 Answer {
@@ -7791,7 +7790,7 @@ impl Made for Beside<'_> {
 
 /// The projection of the type `P` among the projections of the hub, which hold one of each type
 /// that [`followed`] adds.
-fn one_of<P: std::any::Any>(followers: &Followers) -> &P {
+pub(super) fn one_of<P: std::any::Any>(followers: &Followers) -> &P {
     followers.get::<P>().unwrap_or_else(|| {
         unreachable!(
             "the projections of the hub hold {}",
