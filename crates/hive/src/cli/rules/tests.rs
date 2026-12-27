@@ -91,7 +91,7 @@ No daemon has published a list: where none answers, every point lets everything 
     );
 }
 
-/// The level of the router stands beside its rule, with whose workers it is for, and beside no other. At
+/// The level of the router stands beside its rule, with the sessions that it is for, and beside no other. At
 /// shadow there is no such rule.
 #[test]
 fn the_level_of_the_router_is_said_beside_its_rule() {
@@ -106,7 +106,7 @@ fn the_level_of_the_router_is_said_beside_its_rule() {
         let (code, output, errors) = said(&home.0, &with_file(&home.0, &text));
         assert_eq!((code, errors.as_str()), (Code::Done, ""), "{level}");
         let ends = format!(
-            "  level {says}, for the workers of the sessions that Hive launched: the daemon launches none yet"
+            "  level {says}, for the sessions that Hive launches and for their workers, and for no other"
         );
         let of: Vec<&str> = output
             .lines()
