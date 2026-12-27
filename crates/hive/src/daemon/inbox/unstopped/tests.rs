@@ -46,6 +46,7 @@ fn an_end_that_stands_is_taken_back_after_its_time() {
     let ends = |stands, last: i64| Ends {
         launched: true,
         stops: vec![of(1).1],
+        interrupts: Vec::new(),
         stands,
         last: Timestamp::from_unix_millis(Timestamp::MIN.unix_millis() + last).ok(),
     };

@@ -159,6 +159,7 @@ use super::hub::{Hub, NotWritten, with_the_log_followed, with_the_turn};
 use super::inbox::send::HeldSessions;
 use super::inbox::sender::Sender;
 use super::inbox::serve::Shown;
+use super::inbox::uninterrupted::NotInterrupted;
 use super::inbox::unstopped::{NotStopped, Still};
 use super::live::OwnReader;
 use super::parts::Serve;
@@ -726,6 +727,33 @@ pub trait Write: Send + Sync {
         Ok(())
     }
 
+    /// Says that an interrupt of the person did not reach its session, or that nobody knows whether it did
+    /// (`inbox/uninterrupted.rs`), and the person has an item about it. A writer that serves no hub keeps nothing.
+    ///
+    /// # Errors
+    ///
+    /// Why what it wrote is not kept.
+    fn not_interrupted(&self, told: NotInterrupted) -> Result<(), NotWritten> {
+        let _ = told;
+        Ok(())
+    }
+
+    /// Takes away each item about an interrupt of `session`, a session of `agent`, that waits, once `cause` records a
+    /// later one that reached it. A writer that serves no hub keeps nothing.
+    ///
+    /// # Errors
+    ///
+    /// Why what it wrote is not kept.
+    fn interrupt_over(
+        &self,
+        session: SessionId,
+        agent: AgentId,
+        cause: EventId,
+    ) -> Result<(), NotWritten> {
+        let _ = (session, agent, cause);
+        Ok(())
+    }
+
     /// Whether steer is on in this daemon, and the person did not turn it off. A writer that serves no hub
     /// steers nothing.
     fn steers(&self) -> bool {
@@ -1055,6 +1083,23 @@ where
         cause: EventId,
     ) -> Result<(), NotWritten> {
         let over = |hub: &mut Hub<S>| hub.stop_over((session, agent), cause);
+        let waiting = with_the_turn(&self.0, |_| false, over)?;
+        with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)
+    }
+
+    fn not_interrupted(&self, told: NotInterrupted) -> Result<(), NotWritten> {
+        let tell = |hub: &mut Hub<S>| hub.not_interrupted(told);
+        let waiting = with_the_turn(&self.0, |_| false, tell)?;
+        with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)
+    }
+
+    fn interrupt_over(
+        &self,
+        session: SessionId,
+        agent: AgentId,
+        cause: EventId,
+    ) -> Result<(), NotWritten> {
+        let over = |hub: &mut Hub<S>| hub.interrupt_over((session, agent), cause);
         let waiting = with_the_turn(&self.0, |_| false, over)?;
         with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)
     }
