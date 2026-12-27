@@ -117,6 +117,9 @@ const TEXTS: [&str; 6] = [
     ".writerows(",
 ];
 
+/// What code calls, in small letters, with a string that holds a command and that it does not run.
+const NO_RUNS: [&str; 5] = ["append", "replace", "replaceall", "write", "write_text"];
+
 /// The most signs before the mode of a file in which the call that is given it is looked for.
 const CALLED_MOST: usize = 256;
 
@@ -734,8 +737,14 @@ fn begins_a_string(before: &str) -> bool {
     // Python writes `rb'a'` and `f'a'`.
     let head = before[..at].trim_end_matches(['b', 'f', 'r', 'u']);
     let head = head.trim_end();
+    // In the prose of a page an accent stands behind each of the signs below as well: `(` is one of a call right behind
+    // its name alone.
+    if before[at..].starts_with('`') {
+        let is_given = head.ends_with(['(', ',', '+']);
+        return is_given && matches!(given_to(head), Some(('(', name)) if !name.is_empty());
+    }
     if head.is_empty() {
-        return !before[at..].starts_with('`');
+        return true;
     }
     // Perl and Ruby call without a parenthesis: `unlink 'a'` and `File.write 'a', b`.
     let word = head.split_whitespace().next_back().unwrap_or(head);
@@ -919,22 +928,32 @@ fn opens_to_write(code: &str, from: usize) -> bool {
 /// Whether what stands behind `before` is given to a call that opens a file, by its name, or to one that is not known.
 /// The `x` of `text.replace(a, 'x')` and of a list is no mode.
 fn is_given_to_an_open(before: &str) -> bool {
+    match given_to(before) {
+        Some(('(', name)) => name.contains("open") || name.contains("file"),
+        Some(_) => false,
+        None => true,
+    }
+}
+
+/// The parenthesis or the bracket that is open at the end of `before`, with the name of the call right before it, which
+/// is empty where none is. `None` where none is open within [`CALLED_MOST`] signs.
+fn given_to(before: &str) -> Option<(char, &str)> {
     let mut depth = 0_usize;
     for (at, c) in before.char_indices().rev().take(CALLED_MOST) {
         match c {
             ')' | ']' | '}' => depth += 1,
             '(' | '[' | '{' if depth > 0 => depth -= 1,
-            '(' => {
-                let head = &before[..at];
-                let of_a_name = |c: char| goes_on(c) || c == '.';
-                let name = &head[head.trim_end_matches(of_a_name).len()..];
-                return name.contains("open") || name.contains("file");
-            }
-            '[' | '{' => return false,
+            '(' | '[' | '{' => return Some((c, name_at_the_end(&before[..at]))),
             _ => {}
         }
     }
-    true
+    None
+}
+
+/// The name with which `text` ends, with the points in it: `fs.rename`.
+fn name_at_the_end(text: &str) -> &str {
+    let of_a_name = |c: char| goes_on(c) || c == '.';
+    &text[text.trim_end_matches(of_a_name).len()..]
 }
 
 /// Whether code, in small letters, runs the program `rm`: in a string that is given to a call or has a name, or at the
@@ -958,7 +977,12 @@ fn runs_rm(code: &str) -> bool {
         let head = before[..open].trim_end_matches(['b', 'f', 'r', 'u']);
         let head = head.trim_end_matches([' ', '[']);
         let call = head.strip_suffix('(');
-        head.ends_with('=') || call.is_some_and(|call| call.ends_with(goes_on))
+        let runs = |call: &str| {
+            let name = name_at_the_end(call);
+            let name = name.rsplit('.').next().unwrap_or(name);
+            !name.is_empty() && !NO_RUNS.contains(&name)
+        };
+        head.ends_with('=') || call.is_some_and(runs)
     })
 }
 

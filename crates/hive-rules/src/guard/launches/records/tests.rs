@@ -839,6 +839,12 @@ fn a_command_that_writes_in_the_home_is_refused() {
             "python3 - <<'E'\nopen(\n    rf'/home/ada/.hive/rules.toml', 'w')\nE",
             "python3 -c \"open(rb'/home/ada/.hive/rules.toml', 'w')\"",
             "python3 - <<'E'\nopen(\n    '/home/ada/.hive/rules.toml', 'w')\nE",
+            "python3 -c \"zipfile.ZipFile('/home/ada/.hive/a.zip', 'w')\"",
+            "node -e 'fs.renameSync(a, `/home/ada/.hive/rules.toml`)'",
+            "node -e 'fs.writeFileSync(home + `/home/ada/.hive/rules.toml`, 1)'",
+            // A comma and a sign of a text within a string are none.
+            "python3 -c \"os.unlink({'a,b': '/home/ada/.hive/a.toml'}['a,b'])\"",
+            "python3 -c \"os.unlink({'.write(': '/home/ada/.hive/a.toml'}['.write('])\"",
             "echo x > ~/.hive/bin/hive",
             // The second place that the code names, one behind a `*`, and `rm` in each place where it runs.
             "python3 -c \"a = open('/home/ada/.hive/a.toml').read(); open('/home/ada/.hive/b.toml', 'w')\"",
@@ -945,8 +951,18 @@ fn a_script_that_names_a_file_of_the_home_in_a_text_goes_on() {
         python("t = '''\nRename `~/.hive/a.toml` to `~/.hive/b.toml`.\n'''"),
         python("t = '''\n`~/.hive/a.toml` overwrites what ships.\n'''"),
         python("t = '''\n| `~/.hive/a.toml` | written by the person |\n'''"),
+        python("t = '''\n- writes: `~/.hive/a.toml`\n'''"),
+        python("t = '''\nIt writes two files: `~/.hive/a.toml`, `~/.hive/b.toml`.\n'''"),
+        python("t = '''\nWhoever may write (`~/.hive/a.toml`) decides.\n'''"),
+        python("t = '''\nWhoever may write it (one file, `~/.hive/a.toml`) decides.\n'''"),
+        python("print('~/.hive/a.toml', 'who may write it')"),
         python("t = '''\nNever run rm -rf ~/.hive by hand.\n'''"),
         python("t = '''\nWhat `rm -rf ~/.hive` removes.\n'''"),
+        python("t = t.replace('rm -rf \"$HIVE_HOME\"', '')"),
+        python("f.write('rm -rf ~/.hive')"),
+        python("Path('a.sh').write_text('rm -rf ~/.hive')"),
+        python("lines.append('rm -rf ~/.hive')"),
+        node("t = t.replaceAll('rm -rf ~/.hive', '')"),
         // The cases of a test.
         python(
             "cases = [\n    (\"rm -rf ~/.hive\", True),\n    (\"touch '~/.hive/a.toml'\", True),\n]",
@@ -1006,6 +1022,7 @@ fn a_home_that_holds_the_person_is_kept_by_its_records_alone() {
         let refused = [
             format!("rm -rf {home}/sessions"),
             format!("echo x > {home}/sessions/one/tree.json"),
+            format!("cp -r /srv/one {home}/sessions/one"),
             format!("rm -rf {home}"),
             format!("python3 -c \"os.remove('{home}/sessions/a.json')\""),
             "python3 -c \"os.remove('$HIVE_HOME/sessions/a.json')\"".to_owned(),
