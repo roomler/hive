@@ -354,7 +354,7 @@ fn a_command_tells_how_steer_stands_once_the_person_turned_it() {
             at: None,
             by: None,
         };
-        serde_json::to_vec(&said(holds, &stands, None, &[])).expect("a body")
+        serde_json::to_vec(&said(holds, &stands, None, (&[], true))).expect("a body")
     };
     let advises = |holds, off| told(&body(holds, off)).map(|told| told.advice.is_some());
     assert_eq!(advises(false, Some(Why::Never)), None);
@@ -376,7 +376,7 @@ fn a_command_tells_how_steer_stands_once_the_person_turned_it() {
         at: Some(at(2)),
         by: Some(person()),
     };
-    let body = serde_json::to_vec(&said(true, &turned, None, &[])).expect("a body");
+    let body = serde_json::to_vec(&said(true, &turned, None, (&[], true))).expect("a body");
     let on = told(&body).expect("it is told");
     let whole = format!(
         "steer is on, turned on by the person {} at {}",

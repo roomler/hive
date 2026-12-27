@@ -5286,16 +5286,25 @@ where
                 // The log first, so that a launch that goes on meanwhile is in one of the two. The part is asked
                 // outside the lock of the projections.
                 let by_the_log = steered::ByTheLog::of(&self.projections());
-                let held = (self.launches.now()).and_then(|launches| launches.held());
+                let launches = self.launches.now();
+                let held = launches.as_ref().and_then(|launches| launches.held());
+                let are_kept = launches.is_some_and(|launches| launches.are_kept());
+                let is_known =
+                    held.is_some() && (are_kept || !steered::launched_one(&self.projections()));
                 let launched = by_the_log.launched(held);
                 let mut headers = headers(200, &[]);
                 headers.push(("Content-Type", "application/json".to_owned()));
                 Answer {
                     status: 200,
                     headers,
-                    body: steered::said(self.door.steer, &stands, self.start_took, &launched)
-                        .to_string()
-                        .into_bytes(),
+                    body: steered::said(
+                        self.door.steer,
+                        &stands,
+                        self.start_took,
+                        (&launched, is_known),
+                    )
+                    .to_string()
+                    .into_bytes(),
                 }
             }
             Err(NotTurned::NoPlace) => refused(

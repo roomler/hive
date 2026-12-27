@@ -186,8 +186,8 @@ fn a_turn_that_may_come_from_a_session_with_more_rights_is_refused() {
     }
 }
 
-/// Launches that hold these sessions, or do not say which.
-struct Holds(Option<BTreeSet<SessionId>>);
+/// Launches that hold these sessions, or do not say which, and whether the folder is there that keeps them.
+struct Holds(Option<BTreeSet<SessionId>>, bool);
 
 impl Launches for Holds {
     fn version(&self, _: &str, _: &str) -> Option<HarnessVersion> {
@@ -196,6 +196,10 @@ impl Launches for Holds {
 
     fn held(&self) -> Option<BTreeSet<SessionId>> {
         self.0.clone()
+    }
+
+    fn are_kept(&self) -> bool {
+        self.1
     }
 }
 
@@ -213,7 +217,14 @@ fn holding(hubbed: &mut Hubbed, held: Option<&[&Value]>) {
             .map(|id| serde_json::from_value((*id).clone()).expect("a session"))
             .collect()
     });
-    hubbed.hub.launched_by(Arc::new(Holds(held)));
+    hubbed.hub.launched_by(Arc::new(Holds(held, true)));
+}
+
+/// Has the hub know launches that hold nothing and whose folder is away, and gives whether it says that it knows them.
+fn known_without_a_folder(hubbed: &mut Hubbed) -> Value {
+    let none = Holds(Some(BTreeSet::new()), false);
+    hubbed.hub.launched_by(Arc::new(none));
+    get(hubbed, STEER).1["launched_known"].clone()
 }
 
 /// The text of an event of Hive that says `data` where `place`, another event, stands.
@@ -254,7 +265,19 @@ fn how_steer_stands_names_a_launched_session_that_did_not_start_yet() {
     let starting = SessionId::new(clock.now(), [7; RANDOM_BYTES]);
     place["session"] = json!(starting);
     let launched = launch_of(&place, clock.now());
+    let known = known_without_a_folder(&mut hubbed);
+    assert_eq!(
+        known,
+        json!(true),
+        "a home that launched nothing has no folder"
+    );
     hubbed.hub.grow(vec![launched]).expect("the log grows");
+    let known = known_without_a_folder(&mut hubbed);
+    assert_eq!(
+        known,
+        json!(true),
+        "the folder comes after the first launch"
+    );
     let starting = json!(starting);
     // Whether the daemon holds it already, does not hold it yet, or does not say.
     for held in [Some(vec![&starting]), Some(Vec::new()), None] {
@@ -310,6 +333,8 @@ fn how_steer_stands_names_what_the_daemon_holds() {
     let stands = |hubbed: &mut Hubbed, held: Option<&[&Value]>, names: &Value, what: &str| {
         holding(hubbed, held);
         assert_eq!(named(hubbed), *names, "{what}");
+        let (_, said) = get(hubbed, STEER);
+        assert_eq!(said["launched_known"], json!(held.is_some()), "{what}");
     };
     stands(&mut hubbed, Some(&[&session]), &all, "it runs");
     stands(&mut hubbed, Some(&[]), &all, "nobody saw it end");
@@ -322,6 +347,9 @@ fn how_steer_stands_names_what_the_daemon_holds() {
         "its stop is under way",
     );
     stands(&mut hubbed, Some(&[]), &none, "it ended");
+    // Whether its stop was carried out stood in the folder that is away.
+    let known = known_without_a_folder(&mut hubbed);
+    assert_eq!(known, json!(false), "one started, so there was a folder");
     let again = r#","source":"resume""#;
     post_of("s1", &mut hubbed, 50, 3, "SessionStart", again, None);
     stands(&mut hubbed, Some(&[]), &none, "taken up by hand");

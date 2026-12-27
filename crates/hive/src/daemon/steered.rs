@@ -46,7 +46,10 @@
 //! All three answer `200` with [`said`]: what this daemon holds, `holds`, and what its next start
 //! will hold, `next`, with `why` where that is off, `at`, the time of the last event, `by`, the person of
 //! it, `start_ms`, how long the start of this daemon took, and `launched`, the sessions that Hive launched and that may run
-//! ([`ByTheLog::launched`]): with steer off nothing that is said through Hive reaches them.
+//! ([`ByTheLog::launched`]): with steer off nothing that is said through Hive reaches them. `launched_known` is false
+//! where the daemon does not know what it holds, as while the part that launches does not run, or where the folder
+//! of the sessions is away though the log holds one that Hive launched and that started ([`launched_one`]). A session whose
+//! stop is recorded and was not carried out may run then and is not among them.
 //!
 //! # The time of a turn
 //!
@@ -351,8 +354,14 @@ pub fn turn(on: bool, stands: &Stands, turning: &Turning<'_>) -> Result<Option<E
 }
 
 /// The body of an answer: `holds`, what the daemon holds, and `next`, what its next start reads, with
-/// `why`, `at` and `by`, `start_ms`, how long the start of the daemon took, and `launched`.
-pub fn said(holds: bool, stands: &Stands, took: Option<Duration>, launched: &[SessionId]) -> Value {
+/// `why`, `at` and `by`, `start_ms`, how long the start of the daemon took, `launched` and
+/// `launched_known`, whether the daemon says what it holds.
+pub fn said(
+    holds: bool,
+    stands: &Stands,
+    took: Option<Duration>,
+    (launched, is_known): (&[SessionId], bool),
+) -> Value {
     json!({
         "holds": holds,
         "next": stands.on(),
@@ -361,7 +370,19 @@ pub fn said(holds: bool, stands: &Stands, took: Option<Duration>, launched: &[Se
         "by": stands.by.map(|by| by.to_string()),
         "start_ms": took.map(Duration::as_millis),
         "launched": launched.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "launched_known": is_known,
     })
+}
+
+/// Whether the log holds a session that Hive launched and that started, by `followers`. The folder of the sessions is
+/// there since then. A launch that did not start says nothing of it: the folder is made after its record. The tree
+/// holds no session before its start.
+pub fn launched_one(followers: &Followers) -> bool {
+    let tree = one_of::<Tree>(followers);
+    let runs = tree.runs().into_iter();
+    let agents = runs.flat_map(|run| tree.agents(run.id));
+    let mut sessions = agents.flat_map(|agent| tree.sessions(agent.agent.id));
+    sessions.any(|session| tree.launched(session.id))
 }
 
 /// The sessions that Hive launched and that the log gives no end that stands.
