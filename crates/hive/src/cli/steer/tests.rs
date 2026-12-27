@@ -195,7 +195,7 @@ fn a_stop_with_yes_sends_the_command_and_says_the_event_that_records_it() {
     assert_eq!(
         ran.output,
         format!(
-            "The stop of the session {SESSION} is recorded as the event {EVENT}, and the daemon now ends its processes. Where that fails, the daemon's log says so.\n"
+            "The stop of the session {SESSION} is recorded as the event {EVENT}, and the daemon now ends its processes. Where its harness runs on, or Hive cannot tell, hive inbox says so after about a minute, with what to do. Any other failure is in the daemon's log.\n"
         )
     );
     assert_eq!(ran.errors, "", "a stop with --yes asks nothing");

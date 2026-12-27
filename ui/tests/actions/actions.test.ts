@@ -161,6 +161,21 @@ test("a stop reads as done once the daemon says that the session ended, and not 
   }
 });
 
+test("after a stop the page says that the end is recorded and where to look, and after another command that the session ended", async () => {
+  for (const [action, said] of [
+    ["stop", /: The end of the session is recorded\. Where its harness runs on, or Hive cannot tell, Needs you says so after about a minute\.$/],
+    ["pause", /: The session ended\.$/],
+    ["interrupt", /: The session ended\.$/],
+  ] as const) {
+    const { commands, daemon, marked, moved } = page(TAKEN);
+    await commands.send(press(), { action, on: SESSION }, { who: WHO, panel: "needs" });
+    await moved(0);
+    daemon.view = { state: "ended", since: "t1" };
+    await marked();
+    assert.match(commands.news.value!.text, said);
+  }
+});
+
 test("a session that ended before the answer to its stop came reads as ended with no event after it", async () => {
   const { send, stand, daemon, moved } = page(TAKEN);
   daemon.view = { state: "ended", since: "t1" };
