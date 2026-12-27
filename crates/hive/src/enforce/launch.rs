@@ -15,8 +15,9 @@
 //! - **In shadow** it gets the tier that the rules give it, and nothing is held. No budget is asked there, of
 //!   no launch and of no worker, so a budget that holds the work would be without effect and nobody would say
 //!   so. Such a launch is refused, with what to write into the file of rules, and nothing is recorded of it.
-//!   The log takes its decision as it takes that of every session that Hive sees, once it has started
-//!   (`docs/concepts/router.md`, Shadow mode), so none is recorded here.
+//!   The words name `advise` and not `enforce`, which is not ready for a home with several projects yet
+//!   (`docs/concepts/router.md`). The log takes its decision as it takes that of every session that
+//!   Hive sees, once it has started (the same page, Shadow mode), so none is recorded here.
 //! - **A tier that the person names** stands above every route and every pin ([`Known::named`]): the route
 //!   that matches gives the harness alone. A budget lowers it as it lowers one of a route, and the decision
 //!   names both tiers.
@@ -418,7 +419,7 @@ impl Asks<'_> {
         files.sort_unstable();
         files.dedup();
         NoLaunch::saying(format!(
-            "Hive launches nothing here: {} {hold} this session, and nothing would keep it to {them}. The router of this home works in shadow, where no budget is asked, neither before a launch nor before a worker. You can write these two lines into the file {FILE} in the home of Hive, or change the level that it names, and launch this again:\n[router]\nlevel = \"enforce\"\nOr you take away what holds it.{}",
+            "Hive launches nothing here: {} {hold} this session, and nothing would keep it to {them}. The router of this home works in shadow, where no budget is asked, neither before a launch nor before a worker. You can write these two lines into the file {FILE} in the home of Hive, or change the level that it names, and launch this again:\n[router]\nlevel = \"advise\"\nAt that level a budget lowers the tier of a launch where a lower one fits, one that is reached refuses the start, and the session gets what is left as its cap. Or you take away what holds it.{}",
             budgets.join(" and "),
             stands("That stands in", &files),
         ))
