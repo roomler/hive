@@ -30,8 +30,9 @@
 //!   ([`Spawned::refused_by_its_shim`]). A `budget.refused` that the daemon wrote then stays in the log beside
 //!   the decision that says that the call went on.
 //! - **The result of the call** names the worker, and its decision is written in the batch of that
-//!   result ([`Spawned::results`]). A call that ended with no worker, and one that its turn left, gives
-//!   back what is held for it.
+//!   result ([`Spawned::results`]). A call that ended with no worker gives back what is held for it. What is
+//!   held for one that the end of its turn left open is laid aside until its hook or its result comes
+//!   (`placing/desk.rs`).
 //! - **A budget that is reached** raises an item of the inbox in the same job, be it that of a hook or of a launch,
 //!   where the installation's setting steer is on ([`Spawned::items`], `inbox.rs`). The log says once of a budget and
 //!   its day that it is reached, so whichever comes first raises the one item.
@@ -911,7 +912,7 @@ impl Spawned {
                 _ => None,
             };
             if let Some((session, ends)) = ended {
-                steps.extend(desk.ended(session, ends));
+                steps.extend(desk.ended(session, ends, event.at));
             }
         }
         Ok(events)
