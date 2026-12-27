@@ -22,6 +22,7 @@ use hive_testkit::runner::home::Home as TestHome;
 use super::*;
 use crate::daemon::defined::{ProjectFolder, Watching};
 use crate::daemon::ids::write_ids;
+use crate::daemon::launched::closed;
 use crate::daemon::placing::world::link_to_folder;
 use crate::daemon::served::Writing;
 use crate::daemon::through::Appends;
@@ -75,6 +76,7 @@ impl Placed {
             );
         }
         std::fs::create_dir_all(placed.person()).expect("the person's folder");
+        closed::above(&placed.home.folder().join("work"));
         placed
     }
 
@@ -208,6 +210,13 @@ fn placed(node: NodeId, workspace: WorkspaceId, account: Option<AccountRef>) -> 
     .expect("a placement")
 }
 
+/// The profile of a launch that `first` lets start, as the job asks for it after the look.
+fn starts(first: &First, placement: &Placement) -> io::Result<PathBuf> {
+    let looked = first.looks(placement.workspace(), None);
+    first.lets(Some(&looked), placement)?;
+    Profiles::profile(first, placement)
+}
+
 /// The words in which `refused` says what is missing.
 fn words<T>(refused: io::Result<T>) -> String {
     let error = refused.err().expect("a refusal");
@@ -310,7 +319,7 @@ fn a_folder_that_two_projects_name_is_launched_in_for_the_one_that_files_it() {
 fn a_launch_without_an_account_gets_the_default_profile_that_setup_did() {
     let here = Placed::new("first-profile");
     let workspace = places(&here.first())["shop"].workspace;
-    let asked = || Profiles::profile(&here.first(), &placed(node(0x11), workspace, None));
+    let asked = || starts(&here.first(), &placed(node(0x11), workspace, None));
     let default = here.person().join(".claude");
     let bare = words(asked());
     assert!(bare.contains("run hive setup claude first"), "{bare}");
@@ -359,21 +368,39 @@ fn a_launch_without_an_account_gets_the_default_profile_that_setup_did() {
     assert!(refused.contains("does not read, and it could"), "{refused}");
 }
 
-/// The seams of a launch read the policy from the key of the user that they are given.
+/// The seams of a launch read the policy from the key of the user that they are given, before the launch is
+/// recorded and once more before it starts.
 #[cfg(windows)]
 #[test]
 fn the_look_before_a_launch_reads_the_key_of_the_user() {
     let here = Placed::new("first-policy");
-    let workspace = places(&here.first())["shop"].workspace;
-    here.set_up(&here.person().join(".claude"));
+    let place = places(&here.first())["shop"].clone();
+    let of_shop = placed(node(0x11), place.workspace, None);
+    let default = here.person().join(".claude");
+    here.set_up(&default);
     let key = crate::setup::registry::Throwaway::new("first-policy");
-    let seams = seams_with(here.first().files, None, Vec::new(), key.key().to_owned());
+    let of_key = || key.key().to_owned();
+    let first = First::over(here.first().files, Vec::new(), of_key());
+    let seams = seams_with(here.first().files, None, Vec::new(), of_key());
     let profiles = seams.profile.expect("a seam of the profile");
-    let asked = || profiles.profile(&placed(node(0x11), workspace, None));
-    asked().expect("a key that is not there holds none");
+    let launch = Launch::new(
+        SessionId::new(start(), [6; RANDOM_BYTES]),
+        of_shop.clone(),
+        PathBuf::from(place.folder.as_str()),
+        default,
+        "Pick the apples.".to_owned(),
+    );
+    starts(&first, &of_shop).expect("a key that is not there holds none");
+    profiles
+        .still(&launch)
+        .expect("a key that is not there holds none");
     key.write("Settings", r#"{"disableAllHooks":true}"#);
-    let refused = words(asked());
-    assert!(refused.contains("the registry of the user"), "{refused}");
+    for refused in [
+        words(starts(&first, &of_shop)),
+        words(profiles.still(&launch)),
+    ] {
+        assert!(refused.contains("the registry of the user"), "{refused}");
+    }
 }
 
 /// An account of the person's list brings its profile on this node. One without a profile, one that is not
@@ -405,9 +432,8 @@ fn a_launch_on_an_account_gets_the_profile_that_the_accounts_file_names() {
     here.set_up(&studio);
     let first = here.first();
     let workspace = places(&first)["shop"].workspace;
-    let asked = |first: &First, account| {
-        Profiles::profile(first, &placed(node(0x11), workspace, Some(account)))
-    };
+    let asked =
+        |first: &First, account| starts(first, &placed(node(0x11), workspace, Some(account)));
     let given = asked(&first, account_of(BY_LOGIN)).expect("the profile of the account");
     assert_eq!(given, studio);
     for account in [None, Some(account_of(BY_LOGIN))] {
@@ -416,10 +442,10 @@ fn a_launch_on_an_account_gets_the_profile_that_the_accounts_file_names() {
         assert!(matches!(login, Login::Profile));
     }
     let by_key = words(Logins::stands(&first, Some(&account_of(BY_KEY))));
-    assert!(
-        by_key.contains("The account metered pays by an API key"),
-        "{by_key}"
-    );
+    let says = "The account metered pays by an API key";
+    assert!(by_key.contains(says), "{by_key}");
+    let by_key = words(asked(&first, account_of(BY_KEY)));
+    assert!(by_key.contains(says), "{by_key}");
     let print = serde_json::from_str(r#"{"kind":"fingerprint","fingerprint":"3f9a0c12b7e4d561"}"#);
     let not_listed = words(asked(&first, account_of(SHOP)));
     assert!(
@@ -503,6 +529,7 @@ fn a_program_that_hive_cannot_start_by_itself_is_none() {
 struct Says {
     became: launch::Became,
     asked: Vec<launch::ToPlace>,
+    looked: Option<Looked>,
 }
 
 impl Writing for Says {
@@ -527,6 +554,10 @@ impl Deciding for Says {
     fn places(&mut self, asked: &launch::ToPlace) -> Result<launch::Became, StoreError> {
         self.asked.push(asked.clone());
         Ok(self.became.clone())
+    }
+
+    fn looked(&self) -> Option<&Looked> {
+        self.looked.as_ref()
     }
 }
 
@@ -573,6 +604,13 @@ fn the_router_places_a_launch_and_says_what_the_budgets_leave_it() {
     .expect("an event");
     let folder = Folder::new("/work/shop").expect("a folder");
     let placement = placed(node(7), folder.workspace(node(7)), None);
+    let here = Placed::new("first-router");
+    let default = here.person().join(".claude");
+    let router = ByTheRouter(Arc::new(here.first()));
+    let looked = |on: &Path, why: Option<&str>| Looked {
+        workspace: placement.workspace(),
+        on: BTreeMap::from([(on.to_owned(), why.map(str::to_owned))]),
+    };
     let left = Left::Within(Money::from_micros(250_000).expect("an amount"));
     let mut says = Says {
         became: launch::Became {
@@ -583,9 +621,10 @@ fn the_router_places_a_launch_and_says_what_the_budgets_leave_it() {
             left: left.clone(),
         },
         asked: Vec::new(),
+        looked: Some(looked(&default, None)),
     };
 
-    let answer = ByTheRouter.place(&asked, &mut says).expect("it is placed");
+    let answer = router.place(&asked, &mut says).expect("it is placed");
     assert_eq!(answer.placement, placement);
     assert_eq!(answer.events, std::slice::from_ref(&event));
     assert_eq!(answer.left, left);
@@ -602,12 +641,29 @@ fn the_router_places_a_launch_and_says_what_the_budgets_leave_it() {
     );
     assert!(to_place.opens && to_place.role.is_none() && to_place.cap.is_none());
 
+    // The look before the job holds it on the profile and in the workspace of the placement alone.
+    let elsewhere = Looked {
+        workspace: folder.workspace(node(8)),
+        ..looked(&default, None)
+    };
+    for (found, words) in [
+        (Some(looked(&default, Some("No yes."))), "No yes."),
+        (Some(looked(&here.person(), None)), "did not look in time"),
+        (Some(elsewhere), "did not look in time"),
+        (None, "did not look in time"),
+    ] {
+        says.looked = found;
+        let refused = self::words(router.place(&asked, &mut says));
+        assert!(refused.contains(words), "{refused}");
+    }
+    says.looked = Some(looked(&default, None));
+
     // What the router refuses is said in its words, with its events for the log.
     says.became = launch::Became {
         events: vec![event.clone()],
         ..launch::Became::refused(NoLaunch::saying("The budget is spent.".to_owned()))
     };
-    let refused = ByTheRouter.place(&asked, &mut says).expect_err("a refusal");
+    let refused = router.place(&asked, &mut says).expect_err("a refusal");
     let not = refused.get_ref().and_then(|error| error.downcast_ref());
     let not: &NotLaunched = not.expect("words for the person");
     assert_eq!(not.to_string(), "The budget is spent.");
@@ -620,10 +676,215 @@ fn the_router_places_a_launch_and_says_what_the_budgets_leave_it() {
         actor: Some(Actor::Agent { agent: asked.agent }),
         ..asked.clone()
     };
-    let refused = words(ByTheRouter.place(&by_an_agent, &mut says));
+    let refused = words(router.place(&by_an_agent, &mut says));
     assert!(
         refused.contains("Only a person names the tier"),
         "{refused}"
     );
-    assert_eq!(says.asked.len(), 2, "the router was not asked for it");
+    assert_eq!(says.asked.len(), 6, "the router was not asked for it");
+}
+
+/// The text of a settings file with a hook that runs `command`.
+fn hook(command: &str) -> String {
+    serde_json::json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}})
+        .to_string()
+}
+
+/// Where the folder of the project `shop` keeps its settings, below the folder of the test.
+const SETTINGS: &str = "work/shop/.claude/settings.json";
+
+/// A folder or a profile that brings a hook of its own launches nothing before the person said yes to it, and
+/// nothing once it changed. The refusal says which of the two it is and gives the whole command that asks, with
+/// the home where it is not the one of a new terminal. A rule that allows a call needs no yes, and a file that
+/// does not read is named.
+#[test]
+fn a_launch_goes_on_where_the_person_said_yes_to_what_the_folder_brings() {
+    let here = Placed::new("first-brings");
+    let default = here.person().join(".claude");
+    here.set_up(&default);
+    let place = places(&here.first())["shop"].clone();
+    let shop = PathBuf::from(place.folder.as_str());
+    let of_shop = placed(node(0x11), place.workspace, None);
+    let asked = || starts(&here.first(), &of_shop);
+    let yes = || {
+        let managed = here.first().managed;
+        let brings =
+            said::look(&here.hive(), &default, &shop, &managed, Ok(None)).expect("they read");
+        said::keep(&here.hive(), &default, &shop, &brings).expect("the yes is kept");
+    };
+    here.write(SETTINGS, r#"{"permissions":{"allow":["Bash(ls:*)"]}}"#);
+    assert_eq!(asked().expect("a rule asks nothing"), default);
+
+    let command = format!(
+        "hive steer launch {} --brief \"...\" with HIVE_HOME set to {}. It lists them, asks you once and launches.",
+        quoted(&shop).expect("a form").word,
+        quoted(&here.hive()).expect("a form").word
+    );
+    let refused = |says: &str| {
+        let refused = words(asked());
+        assert!(refused.ends_with(&command), "{command}\n{refused}");
+        let says = format!(" brings hooks, servers or the like {NO_YES}{says}. On the machine");
+        assert!(refused.contains(&says), "{says}\n{refused}");
+    };
+    here.write(SETTINGS, &hook("one"));
+    refused("");
+    yes();
+    assert_eq!(asked().expect("the person said yes"), default);
+    here.write(SETTINGS, &hook("two"));
+    refused(": 1 of them came or changed since your last yes");
+    yes();
+    // The profile is held to it as the folder is.
+    let sower = "person/.claude/agents/sower.md";
+    here.write(sower, "---\nlater: 1\n---\n");
+    refused(": 1 of them came or changed since your last yes");
+    yes();
+    assert_eq!(asked().expect("the person said yes"), default);
+    here.write(sower, "---\nlater: 2\n---\n");
+    refused(
+        " as they stand now: a value or a file behind one of them changed since your last yes, or one is gone",
+    );
+
+    here.write("work/shop/.mcp.json", &" ".repeat(2 * 1024 * 1024));
+    let refused = words(asked());
+    let says = "this does not read: the workspace's .mcp.json: ";
+    assert!(refused.contains(says), "{refused}");
+}
+
+/// The command of the refusal runs nothing that stands in the name of a folder, and names the tier that the
+/// person chose. For the home of a new terminal it names none, and where a path has no form that a shell reads
+/// there is no command, but what to do in words.
+#[test]
+fn the_command_of_a_refusal_is_one_that_can_be_typed() {
+    let here = Placed::new("first-command");
+    let mut first = here.first();
+    let folder = here.home.folder().join("a$(touch ran)b");
+    let typed = first.to_type(&folder, Some(Tier::Deep));
+    let word = quoted(&folder).expect("a form").word;
+    assert!(word.starts_with('\''), "{word}");
+    let command =
+        format!(": hive steer launch {word} --tier deep --brief \"...\" with HIVE_HOME set to ");
+    assert!(typed.contains(&command), "{typed}");
+    assert_eq!(typed.contains("in PowerShell"), cfg!(windows), "{typed}");
+
+    let moves = here.home.folder().join("a\u{202e}b");
+    let typed = first.to_type(&moves, None);
+    assert!(
+        !typed.contains('"') && !typed.contains("a\u{202e}b"),
+        "{typed}"
+    );
+    assert!(
+        typed.contains("in that folder, for the home of this daemon"),
+        "{typed}"
+    );
+
+    let ids = here.ids();
+    let hive = here.person().join(".hive");
+    first.files = OfFiles::read(&hive, ids, &FilesOnDisk, Some(here.person()));
+    let typed = first.to_type(&folder, None);
+    assert!(
+        typed.ends_with(&format!("{word} --brief \"...\"")),
+        "{typed}"
+    );
+}
+
+/// The profile of an account is held to the yes as the default one is, each by a yes of its own.
+#[test]
+fn the_profile_of_an_account_is_held_to_the_yes() {
+    let here = Placed::new("first-account-yes");
+    here.write(
+        "hive/accounts.toml",
+        &format!("[[account]]\nid = \"{BY_LOGIN}\"\nname = \"studio\"\nprovider = \"anthropic\"\nkind = \"subscription\"\n\n  [[account.profile]]\n  harness = \"claude-code\"\n  config_dir = \"~/.claude-studio\"\n"),
+    );
+    let studio = here.person().join(".claude-studio");
+    let default = here.person().join(".claude");
+    here.set_up(&studio);
+    here.set_up(&default);
+    let place = places(&here.first())["shop"].clone();
+    let asked = |account| starts(&here.first(), &placed(node(0x11), place.workspace, account));
+    let on_studio = || asked(Some(account_of(BY_LOGIN)));
+    assert_eq!(on_studio().expect("nothing is brought"), studio);
+    here.write(
+        "person/.claude-studio/agents/sower.md",
+        "---\nlater: 1\n---\n",
+    );
+    assert!(words(on_studio()).contains(NO_YES));
+    assert_eq!(
+        asked(None).expect("the other profile brings nothing"),
+        default
+    );
+    let shop = Path::new(place.folder.as_str());
+    let brings = said::look(&here.hive(), &studio, shop, &[], Ok(None)).expect("they read");
+    said::keep(&here.hive(), &studio, shop, &brings).expect("the yes is kept");
+    assert_eq!(on_studio().expect("the person said yes"), studio);
+}
+
+/// What was let start is asked about once more right before it does.
+#[test]
+fn a_launch_is_looked_at_again_before_it_starts() {
+    let here = Placed::new("first-again");
+    let default = here.person().join(".claude");
+    here.set_up(&default);
+    let first = here.first();
+    let place = places(&first)["shop"].clone();
+    let session = SessionId::new(start(), [4; RANDOM_BYTES]);
+    let launch = Launch::new(
+        session,
+        placed(node(0x11), place.workspace, None),
+        PathBuf::from(place.folder.as_str()),
+        default,
+        "Pick the apples.".to_owned(),
+    );
+    first.still(&launch).expect("nothing is brought");
+    here.write(SETTINGS, &hook("one"));
+    assert!(words(first.still(&launch)).contains(NO_YES));
+    here.write(SETTINGS, r#"{"disableAllHooks":true}"#);
+    assert!(words(first.still(&launch)).contains("turns every hook off"));
+}
+
+/// The yes of the person opens no launch that managed settings refuse, whether the administrator wrote them, or
+/// they stand in the copy that the harness keeps of a server's, or in the policy of the user. It is refused
+/// before it is recorded and right before it starts, and goes on once they are gone.
+#[test]
+fn managed_settings_refuse_a_launch_that_the_person_said_yes_to() {
+    let here = Placed::new("first-managed");
+    let default = here.person().join(".claude");
+    here.set_up(&default);
+    here.write(SETTINGS, &hook("one"));
+    let first = here.first();
+    let place = places(&first)["shop"].clone();
+    let shop = PathBuf::from(place.folder.as_str());
+    let of_shop = placed(node(0x11), place.workspace, None);
+    let brings =
+        said::look(&here.hive(), &default, &shop, &first.managed, Ok(None)).expect("they read");
+    said::keep(&here.hive(), &default, &shop, &brings).expect("the yes is kept");
+    let launch = Launch::new(
+        SessionId::new(start(), [5; RANDOM_BYTES]),
+        of_shop.clone(),
+        shop,
+        default.clone(),
+        "Pick the apples.".to_owned(),
+    );
+    let goes_on = || {
+        assert_eq!(
+            starts(&first, &of_shop).expect("the person said yes"),
+            default
+        );
+        first.still(&launch).expect("the person said yes");
+    };
+    goes_on();
+    for file in [
+        "managed.json",
+        "person/.claude/remote-settings.json",
+        "policy.json",
+    ] {
+        here.write(file, r#"{"allowManagedHooksOnly": true}"#);
+        for refused in [words(starts(&first, &of_shop)), words(first.still(&launch))] {
+            assert!(
+                refused.contains("allowManagedHooksOnly"),
+                "{file}: {refused}"
+            );
+        }
+        here.write(file, "{}");
+        goes_on();
+    }
 }

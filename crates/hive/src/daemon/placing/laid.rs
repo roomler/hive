@@ -39,11 +39,15 @@
 //! Where it joins a run, a run above that one may have a cap that only a file in its own folder says. So the
 //! places of those of whose projects no file was read are read then too ([`Others::above`]).
 //!
+//! **What the folder and the profile of a launch bring** is asked in the same reading ([`Looks`]), of each profile
+//! on which the launch may be placed, since a look may go through thousands of files. The job takes the answer for
+//! the profile on which it placed the launch ([`Looked`]).
+//!
 //! **The places of the other runs keep no call from its judge.** Where they are not read in that time, or
 //! another reading is at them, the router judges the worker by what is known ([`SoFar`]), and the coordinator
 //! reads that the budgets may lack what was spent there.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -51,6 +55,7 @@ use std::time::Duration;
 
 use hive_core::id::{ExternalId, NodeId, ProjectId, RunId, WorkspaceId};
 use hive_core::place::Folder;
+use hive_core::placement::Tier;
 use hive_store::contract::Reader;
 use hive_store::projections::tree::places::Place;
 use serde::Deserialize;
@@ -147,6 +152,23 @@ impl Drop for UnderWay {
     }
 }
 
+/// What says before a launch is recorded whether a session may start in a folder (`launching/first.rs`).
+pub trait Looks: Send + Sync {
+    /// Whether one may on each profile on which a launch into `workspace` may be placed. `tier` is the one that the
+    /// person named. It reads the disk.
+    fn looks(&self, workspace: WorkspaceId, tier: Option<Tier>) -> Looked;
+}
+
+/// What a look before a launch found.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Looked {
+    /// The workspace in which it looked.
+    pub workspace: WorkspaceId,
+    /// Of each profile, by its folder, why no session may start on it there, in words for the person, or `None`
+    /// where one may.
+    pub on: BTreeMap<PathBuf, Option<String>>,
+}
+
 /// Where the work runs whose files are to be read.
 enum Of {
     /// A session, in this place.
@@ -185,6 +207,8 @@ pub struct Reading {
     of: Of,
     config: Option<PathBuf>,
     cwd: Option<Folder>,
+    /// What looks at the folder and the profiles of a launch, and the tier that the person named.
+    looks: Option<(Arc<dyn Looks>, Option<Tier>)>,
     under_way: Option<UnderWay>,
 }
 
@@ -206,6 +230,7 @@ impl Reading {
             of: Of::Session(place),
             config: call.config,
             cwd: call.cwd,
+            looks: None,
             under_way: None,
         }
     }
@@ -230,8 +255,15 @@ impl Reading {
             of: Of::Launch(project, here, named),
             config: None,
             cwd: None,
+            looks: None,
             under_way: None,
         }
+    }
+
+    /// The reading, which also asks `looks` about the folder of the launch, for which the person named `tier`.
+    pub(crate) fn looked_at_by(self, looks: Option<Arc<dyn Looks>>, tier: Option<Tier>) -> Self {
+        let looks = looks.map(|looks| (looks, tier));
+        Self { looks, ..self }
     }
 
     /// The reading as one of those that `count` counts from now until it ended, or `None` where
@@ -281,6 +313,9 @@ impl Reading {
             let why = NoFacts::Gone;
             return Laid::Unknown { place, why };
         }
+        let looks = self.looks.zip(place.as_ref());
+        let looked =
+            looks.map(|((looks, tier), place)| Arc::new(looks.looks(place.workspace, tier)));
         let others = self
             .learning
             .and_then(|learning| learning.but_for(place.as_ref(), &stands));
@@ -294,6 +329,7 @@ impl Reading {
             all: others.is_none() && !self.passes,
             late: others.is_some() || self.passes,
             above: self.above,
+            looked,
         };
         if let Some(others) = others {
             so_far.keeps(Laid::Read {
@@ -366,6 +402,8 @@ pub struct Said {
     pub late: bool,
     /// [`Others::above`]: the runs above a launch whose places were read for it, or are being read.
     pub above: BTreeSet<RunId>,
+    /// What was looked at for a launch, where anybody was given who looks.
+    pub looked: Option<Arc<Looked>>,
 }
 
 /// What was read for a call.

@@ -524,6 +524,8 @@ pub struct Hub<S: Store> {
     /// (those of [`launch::COMMANDS`] but [`launch::MESSAGE`]), once the part that holds those
     /// sessions gave it (`served.rs`, A part that controls sessions).
     steered: Option<Box<dyn Serve>>,
+    /// What looks at the folder and the profiles of a launch before its job, once the part runs that launches.
+    looks: Option<Arc<dyn laid::Looks>>,
     /// How long the start of the daemon took ([`Hub::started_in`]).
     start_took: Option<Duration>,
     /// Whether the person turned steer off in this daemon ([`Hub::steer`]). An answer of the person or of
@@ -1658,6 +1660,10 @@ impl<S: Store> Deciding for Decides<'_, S> {
         became.events.extend(raised.map_err(StoreError::new)?);
         Ok(became)
     }
+
+    fn looked(&self) -> Option<&laid::Looked> {
+        self.laid?.files().ok()?.looked.as_deref()
+    }
 }
 
 /// What a job of the writer is given for the inbox where the setting steer is on ([`Hub::inbox`]):
@@ -2329,6 +2335,7 @@ where
             opened: Used::default(),
             serves: parts::serves(),
             steered: None,
+            looks: None,
             start_took: None,
             withdrawn: Arc::default(),
             handed: Vec::new(),
@@ -3829,6 +3836,7 @@ where
             (launch.project, here),
             named,
         );
+        let reading = reading.looked_at_by(self.looks.clone(), launch.tier);
         Some(laid::Ahead {
             reading: reading.counted(&placing.under_way),
             within: laid::LAUNCH_WAITS,
@@ -4689,6 +4697,11 @@ where
             entropy: Arc::clone(&self.entropy),
             projections: self.projections_apart(),
         }
+    }
+
+    /// Takes what looks at the folder and the profiles of a launch before its job.
+    pub fn looked_at_by(&mut self, looks: Arc<dyn laid::Looks>) {
+        self.looks = Some(looks);
     }
 
     /// Takes what answers the commands of the sessions that Hive launched.

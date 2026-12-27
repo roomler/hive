@@ -160,6 +160,7 @@ use super::inbox::sender::Sender;
 use super::inbox::serve::Shown;
 use super::live::OwnReader;
 use super::parts::Serve;
+use super::placing::laid::{Looked, Looks};
 use super::placing::launch::{Became, ToPlace};
 use super::quiet::Look;
 use super::ruled::Launches;
@@ -345,6 +346,12 @@ pub trait Deciding: Writing {
     fn places(&mut self, _asked: &ToPlace) -> Result<Became, StoreError> {
         let words = "Hive launched nothing, since no router is here that could place it.";
         Ok(Became::refused(NoLaunch::saying(words.to_owned())))
+    }
+
+    /// What was found before the job in the folder and on the profiles of the launch (`placing/laid.rs`), or
+    /// `None` where nobody looked, or not in time.
+    fn looked(&self) -> Option<&Looked> {
+        None
     }
 }
 
@@ -662,6 +669,12 @@ pub trait Write: Send + Sync {
         let _ = commands;
     }
 
+    /// Gives the hub what looks at the folder and the profiles of a launch before its job (`placing/laid.rs`). A
+    /// writer that serves no hub drops it.
+    fn looked_at_by(&self, looks: Arc<dyn Looks>) {
+        let _ = looks;
+    }
+
     /// Tells the hub what the part knows of the sessions that this home launched (`ruled.rs`), in
     /// place of what it was told before. A writer that serves no hub drops it.
     fn launched_by(&self, launches: Arc<dyn Launches>) {
@@ -968,6 +981,13 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .steered_by(commands);
+    }
+
+    fn looked_at_by(&self, looks: Arc<dyn Looks>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .looked_at_by(looks);
     }
 
     fn launched_by(&self, launches: Arc<dyn Launches>) {
