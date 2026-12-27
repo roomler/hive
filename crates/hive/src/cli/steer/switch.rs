@@ -19,7 +19,8 @@
 //! terminal of its own: with steer off nothing reaches it, and a call of it that asks waits. So the
 //! command names those that have no end, and turns steer off beside them with `--yes` alone. Where the
 //! daemon does not say how steer stands, the command turns it off all the same, and names them after it: a
-//! right is taken away without a look first.
+//! right is taken away without a look first. Where the daemon does not know which of them run, the command says so
+//! ([`Said::unknown`]), and that holds up nothing.
 //!
 //! Where the daemon does not take a turn, as while it starts, or does not say that it did, the command says
 //! beside the daemon's words how steer stands then, on or off, and what to do. Where nobody says it, the person
@@ -96,7 +97,28 @@ pub struct Said {
     /// The sessions that Hive launched and that may run.
     #[serde(default)]
     pub launched: Vec<String>,
+    /// Whether the daemon knows what it holds. Where it does not, as while the part that launches does not run, one
+    /// may run that is not among those. `None` of a daemon of an older build, which may not know it either.
+    #[serde(default)]
+    pub launched_known: Option<bool>,
 }
+
+impl Said {
+    /// What the command says where the daemon does not know what it holds, and `None` where it does.
+    pub fn unknown(&self) -> Option<&'static str> {
+        match self.launched_known {
+            Some(true) => None,
+            Some(false) => Some(RUNS_UNKNOWN),
+            None => Some(OLDER_BUILD),
+        }
+    }
+}
+
+/// What the command says where the daemon does not know what it holds.
+pub const RUNS_UNKNOWN: &str = "Hive does not know which of its sessions run: the part of the daemon that holds them does not run, and the daemon's log says why, or the folder that keeps them is away. One whose stop was not carried out yet may run and be named nowhere.";
+
+/// What it says where the daemon does not say whether it knows.
+pub const OLDER_BUILD: &str = "Hive does not know which of its sessions run: the daemon is of an older build and does not say whether it knows. One whose stop was not carried out yet may run and be named nowhere. hive daemon restart starts the daemon of this build.";
 
 /// The daemon of the home, as the command asks it and starts it again.
 pub trait Switch {
@@ -227,6 +249,7 @@ fn off_unseen(call: &mut Call<'_, '_>, daemon: &dyn Switch) -> Code {
                     &format!("{left} Turn steer on again to reach them."),
                 );
             }
+            says_unknown(call, &stands);
             shows(call, false, "Steer is off.\n")
         }
     }
@@ -300,6 +323,9 @@ pub fn turn(call: &mut Call<'_, '_>, daemon: &dyn Switch, here: &Here<'_>, on: b
     };
     if stands.holds == on && stands.next == on && (on || turned_off(&stands)) {
         let word = if on { "on" } else { "off" };
+        if !on {
+            says_unknown(call, &stands);
+        }
         return shows(call, on, &format!("Steer is {word} already.\n"));
     }
     if stands.next != on || !(on || turned_off(&stands)) {
@@ -347,7 +373,18 @@ pub fn turn(call: &mut Call<'_, '_>, daemon: &dyn Switch, here: &Here<'_>, on: b
             }
         }
     }
+    if !on {
+        says_unknown(call, &stands);
+    }
     shows(call, on, &format!("Steer is {word}.\n"))
+}
+
+/// Says where the daemon does not know what it holds. That holds up no turn to off, which is to go through whatever
+/// else fails.
+fn says_unknown(call: &mut Call<'_, '_>, stands: &Said) {
+    if let Some(unknown) = stands.unknown() {
+        said(call, Code::Done, unknown);
+    }
 }
 
 /// Whether the last turn itself says off, or none was ever made: then there is nothing to write.
@@ -456,6 +493,7 @@ fn leaves(call: &mut Call<'_, '_>, stands: &Said) -> Result<(), Code> {
         return Ok(());
     }
     let left = left_behind(stands);
+    says_unknown(call, stands);
     Err(said(
         call,
         Code::Failed,

@@ -12,15 +12,18 @@
 //!    daemon did not take holds up no other.
 //! 5. It asks the daemon for the list again and again, as long as it waits for one of these:
 //!    - a session whose stop is recorded, until the daemon holds it no more, for [`ENDS_WITHIN`] looks: what runs of
-//!      it has ended then;
+//!      it has ended then. Where the daemon does not know what it holds ([`Said::unknown`]), nothing is said to
+//!      have ended;
 //!    - a session that the daemon named and does not know as it is told to stop it (`404`), as while a launch
 //!      looks at the program and the profile. Its stop is sent again, for [`STARTS_WITHIN`] looks. One that left the
 //!      list runs no more by Hive, and that is no failure.
 //! 6. A session that came since the first look was not in the question, so it is named and not stopped.
 //!
-//! The command ends with 0 where each session has ended or left the list and none came since, and else with 1. It reads
-//! no clock: it counts its pauses of [`PAUSE_MS`].
+//! The command ends with 0 where each session has ended or left the list and none came since, and else with 1, also
+//! where there is none to name and the daemon does not know what it holds. It reads no clock: it counts its pauses of
+//! [`PAUSE_MS`].
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::IsTerminal as _;
 use std::time::Duration;
@@ -89,21 +92,25 @@ pub fn stop(
     if let Some(newer) = look.newer() {
         say(call, &newer);
     }
-    let first = stands(&look).and_then(|said| Ok((said.holds, launched(&look, &said)?)));
-    let (is_on, sessions) = match first {
+    let first = stands(&look).and_then(|said| Ok((launched(&look, &said)?, said)));
+    let (sessions, first) = match first {
         Ok(first) => first,
         Err(fault) => return call.fault(&fault),
     };
     if sessions.is_empty() {
+        if let Some(unknown) = first.unknown() {
+            say(call, unknown);
+            return Code::Failed;
+        }
         return call.show(&serde_json::Value::Null, |_| NONE.to_owned());
     }
-    if !is_on {
-        let _ = write!(call.errors, "{}", lines(&look, &sessions));
+    if !first.holds {
+        lists(call, &look, &first, &sessions);
         say(call, STEER_IS_OFF);
         return Code::Failed;
     }
     if !call.parsed.flag("--yes") {
-        let _ = write!(call.errors, "{}", lines(&look, &sessions));
+        lists(call, &look, &first, &sessions);
         if !is_terminal {
             say(call, NOT_ASKED);
             return Code::Failed;
@@ -118,6 +125,7 @@ pub fn stop(
         is_newer: look.is_newer(),
         code: Code::Done,
         ending: Vec::new(),
+        looks: BTreeMap::new(),
         starting: Vec::new(),
     };
     for &session in &sessions {
@@ -125,8 +133,16 @@ pub fn stop(
     }
     let mut looks = 0;
     let now = loop {
-        let now = match stands(&look).and_then(|said| launched(&look, &said)) {
-            Ok(now) => now,
+        let now = match stands(&look).and_then(|said| Ok((launched(&look, &said)?, said))) {
+            Ok((now, said)) => match said.unknown() {
+                None => now,
+                // One that is not named may run all the same, so nothing is said to have ended.
+                Some(unknown) => {
+                    say(call, unknown);
+                    say(call, NOT_KNOWN);
+                    return Code::Failed;
+                }
+            },
             Err(fault) => {
                 call.fault(&fault);
                 say(call, NOT_KNOWN);
@@ -139,6 +155,7 @@ pub fn stop(
         }
         pause(Duration::from_millis(PAUSE_MS));
         looks += 1;
+        stops.waited();
         for session in std::mem::take(&mut stops.starting) {
             stops.send(call, session);
         }
@@ -167,6 +184,8 @@ struct Stops<'a> {
     code: Code,
     /// The sessions whose stop is recorded, and that the daemon held at the last look.
     ending: Vec<SessionId>,
+    /// How often the daemon was asked since the stop of each of these was recorded.
+    looks: BTreeMap<SessionId, usize>,
     /// Those that the daemon named, and did not know as it was told to stop them.
     starting: Vec<SessionId>,
 }
@@ -178,6 +197,7 @@ impl Stops<'_> {
         match judged(Action::Stop.route(), commanded, self.is_newer) {
             Ok(accepted) => {
                 self.ending.push(session);
+                self.looks.insert(session, 0);
                 let words = format!(
                     "The stop of the session {session} is recorded as the event {}.\n",
                     accepted.event
@@ -191,6 +211,11 @@ impl Stops<'_> {
                 self.code = Code::Failed;
             }
         }
+    }
+
+    /// Counts a pause after which the daemon is asked again.
+    fn waited(&mut self) {
+        self.looks.values_mut().for_each(|looks| *looks += 1);
     }
 
     /// Says each session that waits and that is not among `now`, the list of the daemon, and waits for it no more.
@@ -208,10 +233,11 @@ impl Stops<'_> {
         }
     }
 
-    /// Whether nothing is waited for any more after so many pauses.
+    /// Whether nothing is waited for any more after so many pauses: each session has its own half minute, from its
+    /// stop on.
     fn is_over(&self, looks: usize) -> bool {
-        (self.ending.is_empty() || looks >= ENDS_WITHIN)
-            && (self.starting.is_empty() || looks >= STARTS_WITHIN)
+        let is_late = |session| (self.looks.get(session)).is_none_or(|looks| *looks >= ENDS_WITHIN);
+        self.ending.iter().all(is_late) && (self.starting.is_empty() || looks >= STARTS_WITHIN)
     }
 
     /// Says what still waits, and gives the code of the command.
@@ -310,7 +336,15 @@ fn say(call: &mut Call<'_, '_>, words: &str) {
     let _ = writeln!(call.errors, "{command}: {words}");
 }
 
-/// A line for each of `sessions`: the end of its id, its state and its project. What the daemon does not say of
+/// Shows `sessions`, and says behind them where the daemon does not know whether these are all, by `said`.
+fn lists(call: &mut Call<'_, '_>, look: &Look<'_>, said: &Said, sessions: &[SessionId]) {
+    let _ = write!(call.errors, "{}", lines(look, sessions));
+    if let Some(unknown) = said.unknown() {
+        say(call, unknown);
+    }
+}
+
+/// A line for each of `sessions`: its id, as `hive sessions` shows it, its state and its project. What the daemon does not say of
 /// one is said to be unknown, since a list that lacks a name is to hold up no stop.
 fn lines(look: &Look<'_>, sessions: &[SessionId]) -> String {
     let projects = look.get::<ProjectPage>("projects.list", "/v1/projects", &[]);
@@ -326,7 +360,8 @@ fn lines(look: &Look<'_>, sessions: &[SessionId]) -> String {
         let _ = writeln!(
             words,
             "  {}  {}  {}",
-            named::shown(*session),
+            // The end of an id names no session that the views do not hold yet, so such a one has its whole id.
+            view.map_or_else(|| session.to_string(), |_| named::shown(*session)),
             view.map_or("starting, or in a state that is not known", state),
             project.map_or("in a project that is not known".into(), |one| printable(
                 &one.path
