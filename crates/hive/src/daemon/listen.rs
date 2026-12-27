@@ -15038,7 +15038,9 @@ mod tests {
             crate::daemon::placing::files::Stands {
                 snapshot: Arc::clone(&self.snapshot),
                 own: None,
+                roots: Vec::new(),
                 mains: Vec::new(),
+                listed: None,
                 alone: true,
                 is_nowhere: false,
             }

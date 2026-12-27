@@ -65,8 +65,8 @@ use super::worker::NoFacts;
 use crate::cli::hook::starts_workers;
 use crate::daemon::ruled::{NotReached, SAID_EVERY_MS, late};
 use crate::enforce::record::{ReachedBudget, Refusal};
-use crate::enforce::worker::Record;
-use crate::enforce::{NAME, NOTE, SCRIPT, SPAWNS};
+use crate::enforce::worker::{Outcome, Record};
+use crate::enforce::{Becomes, NAME, NOTE, SCRIPT, SPAWNS};
 use crate::rules::hook::{Decided as Asking, NotRecorded, decisions};
 use crate::rules::start::HELD;
 
@@ -563,19 +563,18 @@ pub fn why_none(why: &NoFacts) -> &'static str {
 pub struct Unplaced(BTreeMap<String, Timestamp>);
 
 impl Unplaced {
-    /// The line that says of a spawn at `now` why the router placed the worker nowhere, and what became of its
-    /// call. `None` where the router placed it, and where a line said the same less than a minute before.
-    pub fn of_record(
-        &mut self,
-        record: Option<&Record>,
-        went: Went,
-        now: Timestamp,
-    ) -> Option<String> {
-        let cause = match record? {
+    /// The line that says at `now` of a spawn that the router placed nowhere why, and what became of its
+    /// call. `None` where the router placed it, and where a line said the same less than a minute before. The
+    /// log has no kind for the refusal of such a worker, so the line says what its coordinator reads.
+    pub fn of_outcome(&mut self, outcome: &Outcome, went: Went, now: Timestamp) -> Option<String> {
+        let cause = match outcome.record.as_ref()? {
             Record::NotPlaced(why) => why.to_string(),
             Record::NoRoutes => "nobody knows the routes of its project".to_owned(),
             Record::Decided(_) | Record::Refused(_) => return None,
         };
+        if let Becomes::Refused(words) = &outcome.becomes {
+            return self.line(format!("hive daemon: a worker was refused: {words}"), now);
+        }
         self.nowhere(&cause, went, now)
     }
 
@@ -728,7 +727,7 @@ mod tests {
     use super::*;
     use crate::daemon::placing::spent::Holds;
     use crate::daemon::stamp::StampClock;
-    use crate::enforce::{NoSpawns, SpawnRule};
+    use crate::enforce::{NoSpawns, Spawn, SpawnRule};
 
     /// Where the rules are stated.
     const RULES: &str = "the module doc of crates/hive/src/daemon/placing/step.rs";
@@ -1180,20 +1179,39 @@ mod tests {
 
     #[test]
     fn a_cause_is_said_once_in_a_minute() {
+        let world = World::new("placing-said");
+        world.writes("projects/shop/router.toml", "this is no file of routes");
+        let of = |world: &World, level: Level| {
+            let facts = world.facts(at(10)).expect("the facts of a test");
+            let one = Spawn {
+                level,
+                ..spawn(at(10), Some("reviewer"), None)
+            };
+            let outcome = facts.outcome(&one, &Holds::default());
+            outcome.expect("something becomes of the spawn")
+        };
         let mut said = Unplaced::default();
-        let routes = Some(&Record::NoRoutes);
-        let line = said.of_record(routes, Went::On, at(10));
+        let starts = of(&world, Level::Advise);
+        let line = said.of_outcome(&starts, Went::On, at(10));
         let line = line.expect("the first is said");
         assert!(line.contains("nobody knows the routes"), "{line}");
         assert!(line.contains("so it started"), "{line}");
-        assert_eq!(said.of_record(routes, Went::On, at(10)), None, "{RULES}");
-        let refused = said.of_record(routes, Went::Refused, at(10));
+        assert_eq!(said.of_outcome(&starts, Went::On, at(10)), None, "{RULES}");
+        // Another rule refused the call.
+        let refused = said.of_outcome(&starts, Went::Refused, at(10));
         let refused = refused.expect("another call was refused");
         assert!(refused.contains("its call was refused"), "{refused}");
         let other = said.nowhere(why_none(&NoFacts::Unknown), Went::On, at(10));
         assert!(other.is_some(), "another cause: {RULES}");
-        assert_eq!(said.of_record(None, Went::On, at(11)), None, "{RULES}");
-        let again = said.of_record(routes, Went::On, at(11));
+        // One that waits did not start, and the line names the file.
+        let waits = said.of_outcome(&of(&world, Level::Enforce), Went::Refused, at(10));
+        let waits = waits.expect("another line");
+        assert!(waits.contains("router.toml never loaded"), "{waits}");
+        assert!(!waits.contains("so it started"), "{waits}");
+        world.writes("projects/shop/router.toml", "");
+        let placed = of(&world, Level::Enforce);
+        assert_eq!(said.of_outcome(&placed, Went::On, at(11)), None, "{RULES}");
+        let again = said.of_outcome(&starts, Went::On, at(11));
         assert!(again.is_some(), "{RULES}");
     }
 }

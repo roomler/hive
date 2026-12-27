@@ -10,7 +10,7 @@ use hive_registry::file::{Disk as FilesOnDisk, Item, Stamp};
 use hive_registry::version::SCAN_EVERY_MS;
 use hive_router::enforce::files::limited;
 use hive_router::rules::ways::Why;
-use hive_router::shadow::decide::Facts;
+use hive_router::shadow::decide::{Facts, request};
 use hive_router::shadow::writer::OfRoutes;
 use hive_store::contract::{
     Counts, Difference, MemoryStore, Page, Position, ReadError, Scope, Store as _, StoreError,
@@ -24,7 +24,10 @@ use serde_json::json;
 
 use super::*;
 use crate::daemon::diagnostics::Queue;
+use crate::daemon::placing::worker::routes_of;
 use crate::daemon::placing::world::{link_to_folder, unlink};
+
+mod alike;
 
 /// Where the rule is stated.
 const RULE: &str = "the module doc of crates/hive/src/daemon/defined/kept.rs";
@@ -1018,6 +1021,64 @@ fn place(folder: &Path) -> Place {
         checkout: found.checkout,
         repository: found.repository,
     }
+}
+
+/// A call of a worker is asked by the checkout of its session as a launch is, also once that lost its project file,
+/// after a restart as well. It knows since when the folder is a checkout, by the time that the home keeps.
+#[test]
+fn a_call_of_a_worker_knows_a_checkout_that_lost_its_file_and_since_when_it_is_one() {
+    let world = World::new("kept-lost-worker");
+    let shop = world.declare("shop", (SHOP, "shop"), None);
+    std::fs::create_dir(shop.join(".git")).expect("a folder of git");
+    let of = |watching: &Watching| {
+        let stands = watching.grounds(None).stands(Some(&place(&shop)));
+        let [near] = stands.roots.as_slice() else {
+            panic!("one checkout: {:?}: {RULE}", stands.roots);
+        };
+        let of = Origin::Root(Root::Repository(shop.clone()));
+        assert_eq!(near.root, of, "{RULE}");
+        (project::project_of(&stands.snapshot, &of), near.since)
+    };
+    let mut watching = world.start();
+    let came = world.clock.now();
+    assert_eq!(of(&watching), (Some(id(SHOP)), Some(came)), "{RULE}");
+    world.scan(&mut watching);
+    std::fs::remove_file(shop.join(".hive").join("project.toml")).expect("the file goes");
+    world.scan(&mut watching);
+    assert_eq!(of(&watching), (None, Some(came)), "{RULE}");
+    drop(watching);
+    let watching = world.start();
+    assert_eq!(of(&watching), (None, Some(came)), "{RULE}");
+}
+
+/// Two checkouts disagree about what stands above their project, so the tree has no place for it, and the first session
+/// in the second one is filed under none. Its checkout came with it, and is no folder whose file came later: a launch
+/// waits there, and so does a worker.
+#[test]
+fn the_first_session_in_a_checkout_that_disagrees_is_not_placed_by_the_installation_alone() {
+    let world = World::new("kept-disagrees");
+    let clients = "[default]\ntier = \"fast\"\n";
+    world.write("hive-home/projects/clients/router.toml", clients);
+    let project = format!("id = \"{}\"\n", id(CLIENTS));
+    world.write("hive-home/projects/clients/project.toml", &project);
+    let one = world.declare("one", (SHOP, "shop"), Some("clients"));
+    let two = world.declare("two", (SHOP, "shop"), None);
+    std::fs::create_dir(two.join(".git")).expect("a folder of git");
+    let mut watching = world.start();
+    let _ = watching.checkouts(None).below(&text(&one));
+    world.scan(&mut watching);
+
+    let began = world.clock.now();
+    let declared = watching.checkouts(None).below(&text(&two));
+    let folder = Spelling::of(Disk.system(), &text(&two));
+    let filed = declared.and_then(|declared| declared.declared(ids().node, &folder));
+    assert_ne!(filed, Some(id(SHOP)), "the tree has no place for it");
+    let first = session(ids().unfiled, began);
+    assert_eq!(given(&watching, &first, &two), unknown(&two), "{RULE}");
+    let stands = watching.grounds(None).stands(Some(&place(&two)));
+    let ways = routes_of(&stands, (first.project, ids().unfiled), Some(began));
+    let worker = ways.of(&request(&first), &|_| 0);
+    assert_eq!(OfRoutes::from(worker), unknown(&two), "{RULE}");
 }
 
 /// A session in a kept checkout whose drive is away calls a worker. The call is told that nobody knows what the

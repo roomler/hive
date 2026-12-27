@@ -18,8 +18,11 @@
 //!   whose file may cap it. The worker starts all the same, held to the rest, and the coordinator reads which
 //!   project it is;
 //! - **the policy** is the one of the project with the routes of the checkout that the session runs
-//!   in, as shadow mode decides by it (`router.rs`), and the kind of the work is the one that shadow
-//!   mode gives a worker of that type.
+//!   in, as a launch has it (`hive_router::rules::ways`). Where the files of the project give it more than one, it is
+//!   the way by which this worker is placed, with its pins. Where a launch there waits for these files, or since the
+//!   run is filed under none, no router is asked and the enforcement is told why
+//!   (`crate::enforce::worker::waits`, `routes_of`). The kind of the work is the one that shadow mode gives a worker
+//!   of that type.
 //!
 //! # The model that a worker starts on
 //!
@@ -67,9 +70,10 @@ use hive_router::budget::{Spent, Unpriced};
 use hive_router::contract::{For, Request, Router};
 use hive_router::enforce::accounts::Line;
 use hive_router::enforce::files::{Limited, OfFile, Unread, limited, of_days, of_run, steps};
-use hive_router::enforce::{Limits, Pin, account_of, pins};
+use hive_router::enforce::{Limits, account_of, pins};
 use hive_router::rules::Rules;
-use hive_router::rules::files::levels;
+use hive_router::rules::files::ways;
+use hive_router::rules::ways::{Answer, Ways};
 use hive_router::shadow::kind;
 use hive_router::tiers::UNPRICED;
 use hive_rules::contract::{SaidBy, StartsOn};
@@ -78,7 +82,7 @@ use hive_store::projections::cost::lines::listed;
 use hive_store::projections::tree::Tree;
 
 use super::budgets::Told;
-use super::files::Stands;
+use super::files::{Near, Stands};
 use super::item::Estimated;
 use super::kept::{Asked, Kept};
 use super::line::Lines;
@@ -87,7 +91,7 @@ use super::runs::Runs;
 use super::spent::{Holds, Spends, Weighed};
 use super::step::stands;
 use super::types::Types;
-use crate::enforce::worker::{Known, Outcome, outcome};
+use crate::enforce::worker::{Known, Outcome, outcome, waits};
 use crate::enforce::{Becomes, Spawn, WorkerType};
 
 /// The type of a worker whose call names none.
@@ -121,6 +125,8 @@ pub struct Around<'a> {
     /// The project tree of the daemon, with the project of the work that is filed nowhere. A tree of the
     /// files alone would name that one as a project that no file gives.
     pub projects: &'a [Project],
+    /// The project that the home keeps for the work of a folder which no project declares.
+    pub unfiled: ProjectId,
     /// Which projects hold the work of a run, which learned the tree and the files of `stands`.
     pub held: &'a Lines,
     /// Whether the place of each run was asked for them.
@@ -164,12 +170,10 @@ pub struct Facts {
     runs: Vec<RunId>,
     runs_whole: bool,
     projects: Vec<ProjectId>,
-    /// The router of the policy, or `None` where a file of routes in reach of the project never
-    /// read, or the checkout of the session is of another project.
-    rules: Option<Rules>,
+    /// What the files of routes give, by each way up from the project, or why its launches wait.
+    ways: Ways,
     /// The version of the harness, where it is one that Hive was tested with.
     tested: Option<Tested>,
-    pins: Vec<Pin>,
     files: Vec<Limited>,
     /// The problems of the files where the limits are not known.
     unread: Option<Vec<problem::Problem>>,
@@ -234,20 +238,12 @@ pub fn facts(session: SessionId, at: Timestamp, around: &Around<'_>) -> Result<F
     let (_, placement) = tree.placements(session).pop().ok_or(NoFacts::Unknown)?;
     let above = |run: RunId| known.above(run);
     let (runs, runs_whole) = line(run, &above);
-    let snapshot = &around.stands.snapshot;
-    let own = around.stands.own.as_ref();
-    let levels = levels(snapshot, project, own);
-    let prices = Prices {
-        table: around.prices,
-        at,
-    };
     let model = around
         .agent
         .and_then(|agent| of_agent(tree, session, agent, around.answered.clone()));
-    let price = |one: &DialSetting| prices.of(one, model.as_ref());
-    let rules = levels
-        .as_ref()
-        .map(|levels| Rules::new(levels.policy(&price)));
+    let sessions = tree.sessions(own_agent);
+    let began = (sessions.iter().find(|one| one.id == session)).map(|one| one.started_at);
+    let ways = routes_of(around.stands, (project, around.unfiled), began);
     let of = weighing((run, project), (&runs, runs_whole), at, around)?;
     let types = if of.budgets.is_empty() {
         Types::default()
@@ -264,9 +260,8 @@ pub fn facts(session: SessionId, at: Timestamp, around: &Around<'_>) -> Result<F
         runs,
         runs_whole,
         projects: of.projects,
-        rules,
+        ways,
         tested: around.tested.cloned(),
-        pins: levels.as_ref().map(pins).unwrap_or_default(),
         files: of.files,
         unread: of.unread,
         accounts: around.accounts.to_vec(),
@@ -443,6 +438,50 @@ pub fn weighing(
         unplaced,
         uncapped,
     })
+}
+
+/// What the routes give the work of a run that is filed under `project`, or why its launches wait. The home
+/// keeps the project `unfiled` for the work of a folder that no project declares, and the session `began` then.
+///
+/// - **The checkout of the work** is the nearest one there. Where that lost its project file, the work waits,
+///   whatever a checkout above it declares. One that declares another project now is passed over for one
+///   above it: its file came since the run was filed, or a session wrote it.
+/// - **A run is filed for good.** One that began while the files of its project disagreed or did not load is
+///   filed under none, and waits for good, as a launch of it does. What its checkout declares by now names no routes,
+///   nor does a main checkout of a worktree, since the session may have written either. A new session there is filed
+///   under what the files say then.
+/// - **A repository that the home lists for the project of the run** is the checkout of the work also without a project
+///   file of its own, as for a launch, whatever the checkouts above it say ([`Stands::listed`]). That holds where git
+///   names the repository and the registry holds no checkout in it. A listed folder of no repository, and a repository
+///   whose own file declares another project, still wait for one above that lost its file, where a launch goes on.
+/// - **A checkout that is one since the session began, or since later,** is none of a session that is filed under
+///   none, as for a launch: the next one above it is, and where there is none, the installation's own rules place its
+///   work as before. Where the file there does not load it stays the checkout of the session, which may have broken it.
+pub(in crate::daemon) fn routes_of(
+    stands: &Stands,
+    (project, unfiled): (ProjectId, ProjectId),
+    began: Option<Timestamp>,
+) -> Ways {
+    let snapshot = &stands.snapshot;
+    let declared = |one: &Origin| project_of(snapshot, one);
+    // A checkout that is gone and that the registry does not hold is still named.
+    let own = stands.own.as_ref().filter(|_| stands.roots.is_empty());
+    if project != unfiled {
+        if stands.listed == Some(project) {
+            return ways(snapshot, project, None);
+        }
+        let of_another = |near: &&Near| declared(&near.root).is_some_and(|one| one != project);
+        let near = stands.roots.iter().find(|near| !of_another(near));
+        let near = near.or(stands.roots.first());
+        return ways(snapshot, project, near.map(|near| &near.root).or(own));
+    }
+    let came_later =
+        |near: &Near| (near.since.zip(began)).is_some_and(|(since, began)| since >= began);
+    let mut roots = stands.roots.iter();
+    let Some(near) = roots.find(|near| !came_later(near) || declared(&near.root).is_none()) else {
+        return ways(snapshot, project, own);
+    };
+    ways(snapshot, project, Some(&near.root))
 }
 
 /// The limits of the projects `line` that hold a piece of work, the one of its run first, and the
@@ -778,8 +817,12 @@ impl Facts {
             spends: &self.spends,
             holds,
         };
+        let (router, pins, why) = match self.ways.of(&request, &price) {
+            Answer::By { levels, policy } => (Some(Rules::new(policy)), pins(levels), None),
+            Answer::Waits(why) => (None, Vec::new(), Some(why)),
+        };
         let limits = Limits {
-            pins: &self.pins,
+            pins: &pins,
             line,
             accounts: &self.accounts,
             budgets: &self.budgets,
@@ -794,12 +837,13 @@ impl Facts {
             accounts: &[],
             at: self.at,
         };
-        let mut outcome = outcome(&Known {
+        let asked = self.asked(spawn);
+        let known = Known {
             level: spawn.level,
             launched: self.launched,
             at: self.at,
             request: &request,
-            router: self.rules.as_ref(),
+            router: router.as_ref(),
             gives: &|name| self.gives(name),
             harnesses: &self.harnesses,
             work: &work,
@@ -810,9 +854,13 @@ impl Facts {
             of: &spawn.of,
             cloud: spawn.cloud,
             script: spawn.script,
-            asked: self.asked(spawn).as_ref(),
+            asked: asked.as_ref(),
             price_by: &|model| prices.by(model, self.model.as_ref()),
-        })?;
+        };
+        let mut outcome = match &why {
+            None => outcome(&known),
+            Some(why) => waits(&known, why),
+        }?;
         if let Some(more) = self.without_a_place() {
             match &mut outcome.becomes {
                 Becomes::Advised(words) => {
@@ -842,11 +890,12 @@ mod tests {
     use hive_claude::versions::worker::NAMES;
     use hive_core::cost::Money;
     use hive_core::event::budget::BudgetPlace;
+    use hive_core::event::placement::Level;
     use hive_core::placement::Tier;
 
     use super::super::world::{
-        World, account_id, agent_id, at, declares, id_of, model, project_id, project_of_tree,
-        run_id, spawn, tree_of_projects,
+        UNFILED, World, account_id, agent_id, at, declares, id_of, model, project_id,
+        project_of_tree, run_id, spawn, tree_of_projects,
     };
     use super::*;
     use crate::enforce::worker::Record;
@@ -858,6 +907,17 @@ mod tests {
     fn of_reviewer(world: &World) -> Outcome {
         let facts = world.facts(at(10)).expect("the facts of a test");
         let outcome = facts.outcome(&spawn(at(10), Some("reviewer"), None), &Holds::default());
+        outcome.expect("something becomes of the spawn")
+    }
+
+    /// The same where the router only advises.
+    fn advised(world: &World) -> Outcome {
+        let facts = world.facts(at(10)).expect("the facts of a test");
+        let spawn = Spawn {
+            level: Level::Advise,
+            ..spawn(at(10), Some("reviewer"), None)
+        };
+        let outcome = facts.outcome(&spawn, &Holds::default());
         outcome.expect("something becomes of the spawn")
     }
 
@@ -999,7 +1059,9 @@ mod tests {
         assert_eq!(unread(&world), None, "{RULES}");
         world.unloaded = true;
         assert_eq!(unread(&world), Some(2), "of either checkout: {RULES}");
-        let Becomes::Advised(words) = of_reviewer(&world).becomes else {
+        // Its launches wait then, and so does a worker, unless the router only advises.
+        assert_eq!(tier(&of_reviewer(&world)), None, "{RULES}");
+        let Becomes::Advised(words) = advised(&world).becomes else {
             panic!("no words for the coordinator: {RULES}");
         };
         assert!(
@@ -1190,12 +1252,183 @@ mod tests {
         world.writes("tree/site/app/.hive/project.toml", &declares(4, app));
         world.checkouts = vec!["tree/site/app", "main", "tree/site"];
         world.alone = true;
-        // The run is filed under the lower one, or under a project that no file names.
-        for project in [4, 9] {
+        // One that is filed under none waits for the files, and the cap is asked before that.
+        for (project, spent, wanted, is_by_the_cap) in [
+            (4, 100_000_000, false, true),
+            (4, 1_000_000, true, false),
+            (UNFILED, 100_000_000, false, true),
+            (UNFILED, 1_000_000, false, false),
+        ] {
             world.project = project;
-            for (spent, wanted) in [(100_000_000, false), (1_000_000, true)] {
-                world.spent = vec![(12, at(6), spent)];
-                assert_eq!(starts(&world), wanted, "{project}, {spent}: {RULES}");
+            world.spent = vec![(12, at(6), spent)];
+            let case = format!("{project}, {spent}: {RULES}");
+            assert_eq!(starts(&world), wanted, "{case}");
+            let refused = match of_reviewer(&world).becomes {
+                Becomes::Refused(words) => Some(words.contains("the budget of")),
+                _ => None,
+            };
+            assert_eq!(refused, (!wanted).then_some(is_by_the_cap), "{case}");
+        }
+    }
+
+    /// A run that is filed under no project waits in a checkout, whatever that one declares, since the session may have
+    /// written it. So does one that is filed under a project which nothing declares any more. In a folder that is no
+    /// checkout the rules of the installation place it.
+    #[test]
+    fn work_that_is_filed_nowhere_waits_in_a_checkout() {
+        let mut world = World::new("placing-routes-nowhere");
+        let site = declares(3, "name = \"site\"\nparent = \"shop\"\n");
+        world.writes("tree/.hive/project.toml", &site);
+        let here = "[[rule]]\nname = \"here\"\nmatch = { kind = \"reviewer\" }\ntier = \"fast\"\n";
+        world.writes("tree/.hive/router.toml", here);
+        world.checkouts = vec!["tree"];
+        world.alone = true;
+        for (project, wanted) in [(3, Some(Tier::Fast)), (UNFILED, None), (8, None)] {
+            world.project = project;
+            assert_eq!(tier(&of_reviewer(&world)), wanted, "{project}: {RULES}");
+        }
+        world.project = UNFILED;
+        world.writes("tree/.hive/project.toml", "no file of a project");
+        assert_eq!(tier(&of_reviewer(&world)), None, "{RULES}");
+        world.checkouts.clear();
+        assert_eq!(tier(&of_reviewer(&world)), Some(Tier::Deep), "{RULES}");
+    }
+
+    /// The run is filed under no project, and works in a worktree whose main checkout has a project file at that folder.
+    /// It waits whatever the two say: the session can write the file of the main checkout as well as its own.
+    #[test]
+    fn work_that_is_filed_nowhere_waits_in_a_worktree_whatever_its_main_checkout_says() {
+        let mut world = World::new("placing-routes-of-main");
+        let another = "name = \"another\"\n";
+        world.in_a_worktree(5, another);
+        let here = "[[rule]]\nname = \"here\"\nmatch = { kind = \"reviewer\" }\ntier = \"fast\"\n";
+        world.writes("projects/shop/router.toml", here);
+        assert_eq!(tier(&of_reviewer(&world)), Some(Tier::Fast), "{RULES}");
+        world.project = UNFILED;
+        let web = "name = \"web\"\nparent = \"shop\"\n";
+        for (project, says) in [(2, web), (5, another)] {
+            world.writes("main/.hive/project.toml", &declares(project, says));
+            assert_eq!(tier(&of_reviewer(&world)), None, "{says:?}: {RULES}");
+        }
+    }
+
+    /// The home lists the repository of the work for the project of its run, and the repository has no project file. A
+    /// checkout above it that lost its own says nothing of the work, but where the run is of another project.
+    #[test]
+    fn work_in_a_repository_that_the_home_lists_is_of_the_project_of_the_home() {
+        let mut world = World::new("placing-listed");
+        world.writes("above/repository/notes.md", "");
+        world.roots = vec![("above", None)];
+        for (listed, wanted) in [(None, None), (Some(2), Some(Tier::Deep)), (Some(1), None)] {
+            world.listed = listed;
+            assert_eq!(tier(&of_reviewer(&world)), wanted, "{listed:?}: {RULES}");
+        }
+    }
+
+    /// The project file of a checkout is gone, and not broken. Its work waits, whether the run is filed under the
+    /// project that it declared or under none, and the reason names that file, also where the checkout above it still
+    /// has its own. Work that is filed under the upper project is placed by that one.
+    #[test]
+    fn work_in_a_checkout_that_lost_its_project_file_waits() {
+        let mut world = World::new("placing-lost");
+        let of_main = declares(3, "name = \"site\"\nparent = \"shop\"\n");
+        world.writes("main/.hive/project.toml", &of_main);
+        world.writes("main/till/notes.md", "");
+        world.alone = true;
+        let of_till = "till/.hive/project.toml";
+        let refused = |world: &World| match of_reviewer(world).becomes {
+            Becomes::Refused(words) => words.as_str().replace('\\', "/"),
+            other => panic!("the worker does not wait: {other:?}: {RULES}"),
+        };
+        // One that is filed under the project above it waits as well: nobody knows the pins of the nearer one.
+        for project in [3, 4, UNFILED] {
+            world.project = project;
+            (world.checkouts, world.roots) = (Vec::new(), vec![("main/till", None)]);
+            assert!(refused(&world).contains(of_till), "{project}: {RULES}");
+            (world.checkouts, world.roots) =
+                (vec!["main"], vec![("main/till", None), ("main", None)]);
+            assert!(refused(&world).contains(of_till), "{project}: {RULES}");
+        }
+        world.project = 3;
+        world.roots = vec![("main", None)];
+        assert_eq!(tier(&of_reviewer(&world)), Some(Tier::Deep), "{RULES}");
+    }
+
+    /// The session began in a folder without a project file at five minutes. Where the folder is a checkout since
+    /// later, the session is placed as before, and waits where it was one before. A file that does not load makes it
+    /// wait whenever the folder became one. An earlier session of the agent does not say when this one began.
+    #[test]
+    fn a_checkout_that_came_after_the_session_is_none_of_work_that_is_filed_nowhere() {
+        let mut world = World::new("placing-came-later");
+        let site = declares(3, "name = \"site\"\nparent = \"shop\"\n");
+        let here = "[[rule]]\nname = \"here\"\nmatch = { kind = \"reviewer\" }\ntier = \"fast\"\n";
+        world.writes("tree/.hive/router.toml", here);
+        world.checkouts = vec!["tree"];
+        world.alone = true;
+        world.resumed = true;
+        for (since, wanted) in [
+            (None, None),
+            (Some(4), None),
+            (Some(5), Some(Tier::Deep)),
+            (Some(6), Some(Tier::Deep)),
+        ] {
+            world.roots = vec![("tree", since.map(at))];
+            world.writes("tree/.hive/project.toml", &site);
+            world.project = UNFILED;
+            assert_eq!(tier(&of_reviewer(&world)), wanted, "{since:?}: {RULES}");
+            // One that is filed under the project is of its checkout.
+            world.project = 3;
+            assert_eq!(tier(&of_reviewer(&world)), Some(Tier::Fast), "{RULES}");
+            world.project = UNFILED;
+            world.writes("tree/.hive/project.toml", "no file of a project");
+            assert_eq!(tier(&of_reviewer(&world)), None, "{since:?}: {RULES}");
+        }
+    }
+
+    /// Two files disagree about what stands above the project, so there are two ways up. The one of the lowest tier
+    /// holds, with its own pins: a budget that has no room for them refuses the worker, and lowers it where the pin
+    /// stands on the other way alone.
+    #[test]
+    fn a_worker_is_held_by_the_pins_of_the_way_that_places_it() {
+        let mut world = World::new("placing-pins-of-a-way");
+        world.writes("projects/play/project.toml", &declares(4, ""));
+        let kept = world.home.folder().join("projects/shop/web");
+        std::fs::remove_dir_all(kept).expect("a folder of a test goes");
+        world.writes(
+            "one/.hive/project.toml",
+            &declares(2, "name = \"web\"\nparent = \"shop\"\n"),
+        );
+        world.writes(
+            "two/.hive/project.toml",
+            &declares(2, "name = \"web\"\nparent = \"play\"\n"),
+        );
+        world.checkouts = vec!["one"];
+        world.other = Some("two");
+        world.alone = true;
+        let rule = |tier: &str, pin: bool| {
+            format!(
+                "[[rule]]\nname = \"held\"\npin = {pin}\nmatch = {{ kind = \"reviewer\" }}\ntier = \"{tier}\"\n"
+            )
+        };
+        // Room for a worker of the tier fast and for none of the tier standard.
+        let room = world.price("sonnet") - 1;
+        assert!(
+            world.price("haiku") <= room,
+            "the prices of the test: {RULES}"
+        );
+        world.set = vec![(BudgetPlace::Run {}, Some(run_id(12)), room)];
+        for lowest in ["shop", "play"] {
+            for (pins_lowest, wanted) in [(true, None), (false, Some(Tier::Fast))] {
+                let of = |project: &str| {
+                    let is_lowest = project == lowest;
+                    let tier = if is_lowest { "standard" } else { "deep" };
+                    rule(tier, is_lowest == pins_lowest)
+                };
+                for project in ["shop", "play"] {
+                    world.writes(&format!("projects/{project}/router.toml"), &of(project));
+                }
+                let placed = tier(&of_reviewer(&world));
+                assert_eq!(placed, wanted, "{lowest}, {pins_lowest}: {RULES}");
             }
         }
     }
@@ -1297,7 +1530,10 @@ mod tests {
         assert!(!said(&world).contains(&of_shop), "{RULES}");
         let shop = world.home.folder().join("projects/shop/project.toml");
         std::fs::remove_file(shop).expect("a file of a test goes");
-        let said = said(&world);
+        // No file declares the parent then, so a worker waits unless the router only advises.
+        let Becomes::Advised(said) = advised(&world).becomes else {
+            panic!("no words for the coordinator: {RULES}");
+        };
         assert!(said.contains(&of_shop), "{said}: {RULES}");
     }
 
@@ -1784,15 +2020,58 @@ mod tests {
         }
     }
 
+    /// A file of routes that never loaded makes the launches of its project wait, and so the workers at
+    /// `enforce`. At `advise` the worker starts, and at `enforce` a script that starts workers does. A
+    /// reached budget is said before the file, and holds each of them.
     #[test]
-    fn routes_that_never_read_give_no_tier_and_each_budget_holds_all_the_same() {
+    fn a_file_of_routes_that_never_loaded_holds_a_worker_and_a_reached_budget_is_said_before_it() {
         let mut world = World::new("placing-no-routes");
         world.writes("projects/shop/router.toml", "this is no file of routes");
-        let free = of_reviewer(&world);
-        assert_eq!(free.record, Some(Record::NoRoutes), "{RULES}");
+        let of = |world: &World, level: Level, script: bool| {
+            let facts = world.facts(at(10)).expect("the facts of a test");
+            let spawn = Spawn {
+                level,
+                script,
+                ..spawn(at(10), Some("reviewer"), None)
+            };
+            facts.outcome(&spawn, &Holds::default())
+        };
+        let waits = of(&world, Level::Enforce, false).expect("it waits");
+        assert_eq!(waits.record, Some(Record::NoRoutes), "{RULES}");
+        assert_eq!(waits.hold, None, "{RULES}");
+        let of_shop = |words: &str| words.contains("projects/shop/router.toml never loaded");
+        let file = |words: &str| of_shop(&words.replace('\\', "/"));
+        assert!(
+            matches!(&waits.becomes, Becomes::Refused(words) if file(words.as_str())),
+            "{RULES}: {waits:?}"
+        );
+        let advised = of(&world, Level::Advise, false).expect("it is advised");
+        assert!(
+            matches!(&advised.becomes, Becomes::Advised(words) if file(words.as_str())),
+            "{RULES}: {advised:?}"
+        );
+        assert_eq!(of(&world, Level::Enforce, true), None, "a script: {RULES}");
         world.limits("[limits]\nbudget_per_day_usd = 1\n");
         world.spent = vec![(12, at(6), 1_000_000)];
-        assert!(matches!(of_reviewer(&world).becomes, Becomes::Refused(_)));
+        for (level, script) in [
+            (Level::Advise, false),
+            (Level::Enforce, false),
+            (Level::Enforce, true),
+        ] {
+            let reached = of(&world, level, script).expect("the budget holds it");
+            assert!(
+                matches!(&reached.becomes, Becomes::Refused(words) if !file(words.as_str())),
+                "{level:?}, {script}: {RULES}: {reached:?}"
+            );
+        }
+        // The same call starts it once the file is mended.
+        world.limits("");
+        world.writes("projects/shop/router.toml", "");
+        let placed = of(&world, Level::Enforce, false).expect("the router places it");
+        assert!(
+            matches!(placed.record, Some(Record::Decided(_))),
+            "{placed:?}"
+        );
     }
 
     #[test]

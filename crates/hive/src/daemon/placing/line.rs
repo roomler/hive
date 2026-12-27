@@ -135,7 +135,9 @@ impl Lines {
         let stands = Stands {
             snapshot: Arc::default(),
             own: None,
+            roots: Vec::new(),
             mains: Vec::new(),
+            listed: None,
             alone: true,
             is_nowhere: false,
         };
@@ -243,7 +245,9 @@ mod tests {
         let stands = Stands {
             snapshot: Arc::default(),
             own: None,
+            roots: Vec::new(),
             mains: Vec::new(),
+            listed: None,
             alone: true,
             is_nowhere: false,
         };
@@ -283,7 +287,9 @@ mod tests {
         let stands = Stands {
             snapshot: world.registry().current(),
             own: None,
+            roots: Vec::new(),
             mains: Vec::new(),
+            listed: None,
             alone: true,
             is_nowhere: false,
         };
@@ -304,7 +310,9 @@ mod tests {
         let stands = Stands {
             snapshot: world.registry().current(),
             own: None,
+            roots: Vec::new(),
             mains: Vec::new(),
+            listed: None,
             alone: true,
             is_nowhere: false,
         };
@@ -329,7 +337,9 @@ mod tests {
             let stands = Stands {
                 snapshot: Arc::clone(&snapshot),
                 own: own.map(origin),
+                roots: Vec::new(),
                 mains: mains.iter().copied().map(origin).collect(),
+                listed: None,
                 alone,
                 is_nowhere: false,
             };

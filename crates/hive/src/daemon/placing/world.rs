@@ -38,7 +38,7 @@ use hive_store::projections::tree::places::Place;
 use hive_testkit::runner::home::Home;
 
 use super::budgets::Told;
-use super::files::Stands;
+use super::files::{Near, Stands};
 use super::kept::{Keeper, Kept};
 use super::line::Lines;
 use super::prices::Prices;
@@ -137,8 +137,15 @@ pub struct World {
     pub checkouts: Vec<&'static str>,
     /// Whether no main checkout has a project at the folder of the first of them.
     pub alone: bool,
+    /// The project for which the home lists the repository of the work ([`Stands::listed`]).
+    pub listed: Option<u8>,
+    /// Whether an earlier session of the agent, at three minutes, went before the one that asks.
+    pub resumed: bool,
     /// One more folder that is a checkout, of another session.
     pub other: Option<&'static str>,
+    /// The folders that are checkouts at the work and above it, the nearest first, each with the time since which it
+    /// is one, or `None` where it is one since ever. Where there are none, the first of `checkouts` is the only one.
+    pub roots: Vec<(&'static str, Option<Timestamp>)>,
     /// Whether the registry holds no file of a checkout.
     pub unloaded: bool,
     /// The project trees that the daemon had before the one of the files.
@@ -156,6 +163,9 @@ pub struct World {
     /// From when the lines of cost were asked for, each time that they were, or `None` for every one.
     pub asked: RefCell<Vec<Option<Timestamp>>>,
 }
+
+/// The project that the home keeps for the work of a folder which no project declares.
+pub const UNFILED: u8 = 9;
 
 impl World {
     /// A home whose routes give a worker of the type `reviewer` the tier `deep` and any other the
@@ -179,7 +189,10 @@ impl World {
             more: Vec::new(),
             checkouts: Vec::new(),
             alone: false,
+            listed: None,
+            resumed: false,
             other: None,
+            roots: Vec::new(),
             unloaded: false,
             trees: Vec::new(),
             folded: Vec::new(),
@@ -281,6 +294,7 @@ impl World {
         let mut registry = Registry::new(kinds::every(), self.home.folder());
         registry.load(&Disk, at(0));
         let checkouts = self.checkouts.iter().chain(&self.other);
+        let checkouts = checkouts.chain(self.roots.iter().map(|(one, _)| one));
         for one in checkouts.filter(|_| !self.unloaded) {
             registry.add_repository(&self.home.folder().join(one), &Disk);
         }
@@ -423,6 +437,23 @@ impl World {
                 )
             },
         ];
+        if self.resumed {
+            events.push(EventFields {
+                run: Some(run_id(12)),
+                agent: Some(agent_id(21)),
+                session: Some(session_id(30)),
+                at: at(3),
+                source: Source::Hook,
+                ..fields(
+                    107,
+                    Data::SessionStarted(session::Started {
+                        harness: "claude-code".parse().expect("a harness"),
+                        workspace: WorkspaceId::new(at(0), random(7)),
+                        harness_id: None,
+                    }),
+                )
+            });
+        }
         for (n, (place, run, cap)) in (110u8..).zip(&self.set) {
             events.push(EventFields {
                 run: *run,
@@ -486,11 +517,24 @@ impl World {
             .map(|one| Root::Repository(self.home.folder().join(one)))
             .collect();
         let named = |n: usize| checkouts.get(n).cloned().map(Origin::Root);
+        let alone = self.alone || named(1).is_none();
+        let own = self.checkouts.first().map(|own| (*own, None));
+        let roots: Vec<_> = if self.roots.is_empty() {
+            own.into_iter().collect()
+        } else {
+            self.roots.clone()
+        };
+        let roots = roots.into_iter().map(|(one, since)| Near {
+            root: Origin::Root(Root::Repository(self.home.folder().join(one))),
+            since,
+        });
         let stands = Stands {
             snapshot: self.registry().current(),
             own: named(0),
+            roots: roots.collect(),
             mains: named(1).into_iter().collect(),
-            alone: self.alone || named(1).is_none(),
+            listed: self.listed.map(project_id),
+            alone,
             is_nowhere: false,
         };
         let mut trees = self.trees.clone();
@@ -536,6 +580,7 @@ impl World {
                 gives: None,
                 stands: &stands,
                 projects: trees.last().expect("the tree of the files"),
+                unfiled: project_id(UNFILED),
                 held: &held,
                 all: self.all,
                 unnamed: &self.unnamed,
