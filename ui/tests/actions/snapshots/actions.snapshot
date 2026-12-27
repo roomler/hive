@@ -2,7 +2,7 @@ exports[`the buttons: a pause is recorded 1`] = `
 <div class="steer"><span class="id">session 00000000</span>
 <button type="button" aria-label="Stop &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Stop</button>
 <button type="button" aria-label="Pause &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Pause</button>
-<p class="became">The pause is recorded, and the daemon now interrupts the turn. Where that fails, the daemon&#39;s log says so.</p>
+<p class="became">The pause is recorded, and the daemon now interrupts the turn. Where that does not reach the session, or may not have, Needs you says so.</p>
 <button type="button" aria-label="Put away what became of the pause of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000">Put away</button></div>
 `;
 

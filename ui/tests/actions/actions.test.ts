@@ -127,7 +127,7 @@ test("an interrupt from the conversation is the command of a pause, and its word
   await commands.send(press(), { action: "interrupt", on: SESSION }, { who: WHO, panel: "conversation" });
   await moved(0);
   assert.deepEqual(sent, [`sessions.interrupt {"session":"${SESSION}"}`]);
-  assert.equal(commands.news.value!.text, `Interrupt of ${WHO}: The interrupt is recorded, and the daemon now interrupts the turn.`);
+  assert.equal(commands.news.value!.text, `Interrupt of ${WHO}: The interrupt is recorded, and the daemon now interrupts the turn. Where that does not reach the session, or may not have, Needs you says so.`);
   await marked();
   assert.deepEqual(stand(), { at: "taken" }, "the turn that it ends may still run");
   daemon.view = { state: "idle", since: "t1" };
