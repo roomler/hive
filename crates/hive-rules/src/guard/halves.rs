@@ -10,10 +10,26 @@ use std::borrow::Cow;
 /// The length of an escape by a number, `\ud83d`.
 const ESCAPE: usize = 6;
 
+/// Whether `json` holds the beginning of an escape of a half, `\ud` or `\uD`. Where it does not,
+/// there is no half. It looks at every byte in the same way, so its time does not depend on what
+/// they are.
+pub(super) fn may_hold_a_half(json: &str) -> bool {
+    let bytes = json.as_bytes();
+    let (Some(second), Some(third)) = (bytes.get(1..), bytes.get(2..)) else {
+        return false;
+    };
+    (bytes.iter().zip(second).zip(third)).fold(false, |found, ((first, second), third)| {
+        found | ((*first == b'\\') & (*second == b'u') & (*third | 0x20 == b'd'))
+    })
+}
+
 /// `json`, a value of JSON, with U+FFFD in place of each half of a surrogate pair that stands
 /// alone, as JavaScript writes a text that must be whole. Every other byte stays. It takes time
 /// linear in the text.
 pub fn made_whole(json: &str) -> Cow<'_, str> {
+    if !may_hold_a_half(json) {
+        return Cow::Borrowed(json);
+    }
     let mut whole = String::new();
     // Up to where `json` is in `whole`.
     let mut copied = 0;

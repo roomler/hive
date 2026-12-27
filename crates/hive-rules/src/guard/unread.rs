@@ -26,7 +26,7 @@ use std::borrow::Cow;
 
 use hive_core::name::RuleName;
 
-use super::halves::made_whole;
+use super::halves::{made_whole, may_hold_a_half};
 use crate::contract::{Action, Answered, Ask, Point, Rule, Runner, Subject, Unreachable, Verdict};
 
 /// The name of the rule in the list.
@@ -61,19 +61,6 @@ impl UnreadPart {
             .unwrap_or_else(|error| unreachable!("{NAME} is a name of a rule: {error:?}"));
         (!points.is_empty()).then_some(Self { name, points })
     }
-}
-
-/// Whether `json` holds the beginning of an escape of a half, `\ud` or `\uD`. Where it does not,
-/// there is no half. It looks at every byte in the same way, so its time does not depend on what
-/// they are.
-fn may_hold_a_half(json: &str) -> bool {
-    let bytes = json.as_bytes();
-    let (Some(second), Some(third)) = (bytes.get(1..), bytes.get(2..)) else {
-        return false;
-    };
-    (bytes.iter().zip(second).zip(third)).fold(false, |found, ((first, second), third)| {
-        found | ((*first == b'\\') & (*second == b'u') & (*third | 0x20 == b'd'))
-    })
 }
 
 /// Whether `json` holds a half that stands alone, by a scan of its escapes.
