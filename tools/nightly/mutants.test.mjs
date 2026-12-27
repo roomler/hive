@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { argsOf, baseOf, CARGO_MUTANTS, CONFIG, configProblemsOf, coreOf, coresOf, examineOf, mutantOf, RAN, reportOf, resultOf, runCrates, shardsIn } from "./mutants.mjs";
+import { argsOf, baseOf, CARGO_MUTANTS, CONFIG, configProblemsOf, coreOf, coresOf, examineOf, filesIn, moduleOf, moduleProblemsOf, mutantOf, RAN, reportOf, resultOf, runCrates, shardsIn } from "./mutants.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -34,9 +34,33 @@ test("the repository's pure cores are found, and mutants.json names only crates 
   assert.ok(listed.includes("crates/hive-store/src/projections/time/split.rs waiting"), listed.join("\n"));
   const crates = new Set(listed.map((line) => line.split("/")[1]));
   const config = JSON.parse(fs.readFileSync(path.join(ROOT, CONFIG), "utf8"));
-  assert.deepEqual(configProblemsOf(config, crates), []);
+  assert.deepEqual(configProblemsOf(config, crates, filesIn(ROOT)), []);
   const files = new Set(listed.map((line) => line.split(" ")[0]));
   for (const [crate, c] of Object.entries(config.crates)) for (const s of c.same) assert.ok(files.has(s.file), `${crate}: a mutant that changes nothing lies in a pure core: ${s.file}`);
+});
+
+test("where a crate names its modules, each core lies in one of them and each of them holds a test", () => {
+  assert.deepEqual(["crates/a/src/b.rs", "crates/a/src/b/mod.rs", "crates/a/src/b/c.rs", "crates/a/src/lib.rs"].map(moduleOf), ["b", "b", "b::c", ""]);
+  const core = "//! A pure core of the nightly mutation lane.\n";
+  const files = new Map([
+    ["crates/a/src/lib.rs", "mod cost;\nmod costs;\n"],
+    ["crates/a/src/cost/mod.rs", core],
+    ["crates/a/src/cost/day.rs", core],
+    ["crates/a/src/cost/tests.rs", "    #[test]\n    fn a_day() {}\n"],
+    ["crates/a/src/bare.rs", "fn f() {}\n"],
+    ["crates/b/src/other.rs", core],
+  ]);
+  assert.deepEqual(moduleProblemsOf("a", ["cost"], files), []);
+  assert.deepEqual(moduleProblemsOf("a", ["cost", "bare"], files), ["a: the module bare holds no test, so it judges nothing"]);
+  const lost = (/** @type {string} */ file, /** @type {string} */ module) => `a: no module of the crate here judges the core ${file}, so each of its mutants would survive: add "${module}" to its modules, or the module above it that holds its tests`;
+  // A core that is new outside the modules, also in one whose name goes on behind theirs.
+  files.set("crates/a/src/costs.rs", core);
+  assert.deepEqual(moduleProblemsOf("a", ["cost"], files), [lost("crates/a/src/costs.rs", "costs")]);
+  files.delete("crates/a/src/costs.rs");
+  // A module that the code names otherwise.
+  assert.deepEqual(moduleProblemsOf("a", ["cots"], files), [lost("crates/a/src/cost/day.rs", "cost::day"), lost("crates/a/src/cost/mod.rs", "cost"), "a: there is no module cots: name it as the code does, or take it out"]);
+  const named = { crates: { a: { tests: [], modules: ["cots"], timeout: 9, floor: 0, same: [] } } };
+  assert.equal(configProblemsOf(named, new Set(["a"]), files).length, 3, "and the lane asks before it runs");
 });
 
 test("the lane installs the version of cargo-mutants whose lists the judge reads", () => {
@@ -53,6 +77,12 @@ test("mutants.json states the tests, a floor and a reason for each mutant that c
     'a: a mutant that changes nothing names its file, its mutant and its reason: {"file":"x","mutant":"y","reason":" "}',
     "b: the crate holds no pure core",
   ]);
+  const modules = (/** @type {unknown} */ named, tests = /** @type {string[]} */ ([])) => configProblemsOf({ crates: { a: { tests, modules: named, timeout: 240, floor: 0, same: [] } } });
+  assert.deepEqual(modules(["projections::cost", "sanitizer"]), []);
+  for (const named of [[], "sanitizer", [1], ["a:b"], ["--skip"]]) assert.deepEqual(modules(named), ["a: modules is a list of modules of the crate, as a::b"], JSON.stringify(named));
+  assert.deepEqual(modules(["a"], ["accounts"]), ["a: modules stands where tests names no test target"], "a test target has modules of its own");
+  const timed = (/** @type {object} */ more) => configProblemsOf({ crates: { a: { tests: [], floor: 0, same: [], ...more } } });
+  for (const more of [{ modules: ["a"] }, { timeout: 240 }, { modules: ["a"], timeout: 0 }, { modules: ["a"], timeout: "240" }]) assert.deepEqual(timed(more), ["a: timeout is the least time of a mutant in whole seconds, and stands where modules does"], JSON.stringify(more));
   assert.deepEqual(configProblemsOf({}), ["mutants.json holds no object crates"]);
 });
 
@@ -73,6 +103,10 @@ test("cargo-mutants is given the cores of a crate, its shard, its tests and the 
   const night = argsOf("a", cores, {}, { shard: "0/1", out: "out/a", diff: "out/a/night.diff" });
   assert.deepEqual(night.slice(night.indexOf("--in-diff"), night.indexOf("--in-diff") + 2), ["--in-diff", "out/a/night.diff"]);
   assert.deepEqual(night.slice(night.indexOf("--")), ["--", "--lib"]);
+  const some = argsOf("a", cores, { tests: [], modules: ["b::c", "d"], timeout: 240 }, { shard: "0/1", out: "out/a" });
+  assert.deepEqual(some.slice(some.indexOf("--minimum-test-timeout"), some.indexOf("--")), ["--minimum-test-timeout", "240"], "a mutant has the time that all the unit tests gave it");
+  assert.ok(!week.includes("--minimum-test-timeout"));
+  assert.deepEqual(some.slice(some.indexOf("--")), ["--", "--lib", "--", "b::c::", "d::"], "the unit tests of the modules that the crate names, and no other");
 });
 
 test("a night mutates what changed since the last night on the schedule whose lane mutants passed", () => {
@@ -110,6 +144,9 @@ test("a night fails on a mutant that survives, unless it changes nothing", () =>
   assert.equal(failed.passed, false);
   assert.deepEqual(failed.failures, ["linux-x86_64: a mutant survives: a: crates/a/src/x.rs:9:1: replace h -> bool with true"]);
   assert.equal(failed.lane, "mutants");
+  // One of the same name in another file is another mutant.
+  const elsewhere = resultOf({ system: "linux-x86_64", night: "2026-12-18", week: false }, [shard("0/1", { caught, missed: ["crates/a/src/y.rs:30:1: replace g -> u8 with 0"] })], config, 1);
+  assert.deepEqual(elsewhere.failures, ["linux-x86_64: a mutant survives: a: crates/a/src/y.rs:30:1: replace g -> u8 with 0"]);
   // A night with nothing changed in the cores mutates nothing and passes.
   const none = resultOf({ system: "linux-x86_64", night: "2026-12-18", week: false }, [{ shard: "0/1", crates: { a: { code: 0, mutated: false, lists: {} } } }], config, 1);
   assert.equal(none.passed, true);

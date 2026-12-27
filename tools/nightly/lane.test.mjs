@@ -36,6 +36,9 @@ test("the measure lane runs the budgets each try and the soak once, at its scale
   assert.deepEqual(commands.map((c) => [c.ticket, c.argv.at(-1)]), [["budgets", LOAD], ["budgets", LOAD], ["soak", SOAK]]);
   assert.deepEqual(commands[0].env, { [SECONDS_VAR]: String(LOAD_SECONDS) });
   assert.deepEqual(commands.at(-1)?.env, { [SCALE_VAR]: "4" });
+  const elsewhere = commandsOf("measure", { scale: 4, tries: 2, temp: "d" }).map((c) => c.env.TEMP);
+  assert.deepEqual(elsewhere, [undefined, undefined, "d"], "the soak alone has a temporary folder of its own");
+  assert.deepEqual(commandsOf("measure", { scale: 4, tries: 2, temp: "" }), commands, "and none where it is named by nothing");
   for (const { argv } of commands) {
     assert.deepEqual(argv.slice(0, 3), ["cargo", "nextest", "run"]);
     for (const [flag, value] of [["--profile", "nightly"], ["--cargo-profile", "release"], ["--run-ignored", "all"], ["--test-threads", "1"]]) assert.equal(argv[argv.indexOf(flag) + 1], value, `${flag} ${value}`);

@@ -1,14 +1,32 @@
 {
-  "about": "The lane of mutation testing, crate by crate (tools/nightly/mutants.mjs). A crate with a pure core that is not listed here is mutated against its unit tests alone, with a floor of 0. tests: the test targets that run against each mutant beside the unit tests of the crate. floor: the share of the viable mutants that the tests catch, which the lane of the week holds; it is set at the first week that measures the crate, a little under what that week found, and it is only raised. same: the mutants that change nothing a test can see, each with its file, the mutant as cargo-mutants names it without its place, and its reason; the lane passes them and leaves them out of the share.",
+  "about": "The lane of mutation testing, crate by crate (tools/nightly/mutants.mjs). A crate with a pure core that is not listed here is mutated against its unit tests alone, with a floor of 0. tests: the test targets that run against each mutant beside the unit tests of the crate. modules: the modules of the crate whose unit tests run, where not all of them do: those that hold its cores and what judges them, and a test holds that each core lies in one of them. A block that marks a core in such a crate adds its module here. timeout: the least time of a mutant in seconds, where modules stands: five times what all the unit tests of the crate take, which is what cargo-mutants gives where they run. floor: the share of the viable mutants that the tests catch, which the lane of the week holds; it is set at the first week that measures the crate, a little under what that week found, and it is only raised. same: the mutants that change nothing a test can see, each with its file, the mutant as cargo-mutants names it without its place, and its reason; the lane passes them and leaves them out of the share.",
   "crates": {
     "hive-router": {
       "tests": ["accounts"],
-      "floor": 0,
-      "same": []
+      "floor": 0.97,
+      "same": [
+        {
+          "file": "crates/hive-router/src/accounts/mod.rs",
+          "mutant": "replace < with <= in Order<'_>::passes",
+          "reason": "It counts the account that the step leads to among those that it passes by. The one caller leaves that account out by itself."
+        },
+        {
+          "file": "crates/hive-router/src/accounts/mod.rs",
+          "mutant": "replace < with <= in Order<'_>::rooms",
+          "reason": "It asks the same of the account that the held step leads to. A step leads to no account that is used up, and what is asked here counts for a used up one alone."
+        },
+        {
+          "file": "crates/hive-router/src/accounts/mod.rs",
+          "mutant": "replace > with >= in Order<'_>::until",
+          "reason": "It takes in the present. Whoever asks for the next time has the answer of the present, which is the one that the work is held by, so the present is never a time of another answer."
+        }
+      ]
     },
     "hive-rules": {
       "tests": [],
-      "floor": 0,
+      "modules": ["sanitizer"],
+      "timeout": 240,
+      "floor": 0.97,
       "same": [
         {
           "file": "crates/hive-rules/src/sanitizer/mask.rs",
@@ -19,11 +37,33 @@
           "file": "crates/hive-rules/src/sanitizer/mask.rs",
           "mutant": "replace > with >= in Covers<'a>::beside_known",
           "reason": "It takes in a cover that ends where what is done ends. Such a cover begins before that place, so nothing is left before it, and what is done ends where it did."
+        },
+        {
+          "file": "crates/hive-rules/src/sanitizer/denied/mod.rs",
+          "mutant": "replace <impl Judge for First<'_>>::is_open_to -> bool with true",
+          "reason": "The words of a program are then asked for as texts, and First::text says no to each of them."
+        },
+        {
+          "file": "crates/hive-rules/src/sanitizer/patterns/mod.rs",
+          "mutant": "replace | with ^ in pair",
+          "reason": "The two bytes have no bit in common once the first is moved by eight."
+        },
+        {
+          "file": "crates/hive-rules/src/sanitizer/patterns/mod.rs",
+          "mutant": "replace & with | in Patterns::each_place",
+          "reason": "It is the one before the 1, and no place is passed over then. The list holds nothing for a place that would have been, so the same is found. It takes about twelve times as long, 41 ms in place of 3.4 for 1.16 MB of plain text. No test holds that time, so it survives or runs out of its time by the speed of the machine. The other one of the function is caught."
+        },
+        {
+          "file": "crates/hive-rules/src/sanitizer/patterns/mod.rs",
+          "mutant": "replace > with >= in <impl Finder for Patterns>::find",
+          "reason": "It compares the end and the beginning of two places in the text. They are alike only where the place is the same one, which then takes the place of itself."
         }
       ]
     },
     "hive-store": {
       "tests": [],
+      "modules": ["projections::cache", "projections::cost", "projections::limits", "projections::time"],
+      "timeout": 1900,
       "floor": 0.97,
       "same": [
         {
@@ -32,6 +72,11 @@
           "reason": "Zone::utc is Self::default(), so the mutant is the same function."
         }
       ]
+    },
+    "hive-vault": {
+      "tests": [],
+      "floor": 0.9,
+      "same": []
     }
   }
 }

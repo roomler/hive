@@ -48,19 +48,21 @@ export const WEEK_SCALE = 162;
 /**
  * The shards of the lane mutants on a night, and in the week, each a job of its own.
  *
- * What a hosted runner took in December 2026, with its two jobs of cargo-mutants: 19.5 s for a
- * mutant of hive-rules, about 25 s for one of hive-vault, and 5 to 6 minutes for one of hive-store,
- * whose unit tests take 385 s without optimisation. Each shard spends beside them 82 s before it
- * begins and a baseline of each crate, 71 s, 165 s and 486 s. A shard is stopped after 110 minutes
- * on a night and 170 in the week.
+ * What a hosted runner took on 27 December 2026, with its two jobs of cargo-mutants, where the unit
+ * tests of the modules of mutants.json judge a mutant: 13 s for a mutant of hive-router, about 30 s for
+ * one of hive-rules, 45 s for one of hive-store and 20 s for one of hive-vault. Each shard spends beside
+ * them a minute before it begins and one to three on the baseline of each crate. A shard is stopped
+ * after 110 minutes on a night and 170 in the week.
  *
- * On a night, the 360 mutants of hive-rules and 15 of hive-vault that were new on 24 December come
- * to about 128 minutes in one shard and 36 in each of four, which leaves room for some 48 mutants
- * of hive-store. In the week, 334 of hive-store, 360 and 55 come to about 126 to 148 minutes in each
- * of sixteen shards, and to four hours in each of eight. A shard that is stopped is the sign for more
- * shards, or for faster tests.
+ * In the week every core is mutated whole: the 1,300 mutants came to 86 to 127 minutes in each of
+ * eight shards, so sixteen leave room for about twice as many. On a night the mutants of every core
+ * that changed since the last night that passed wait for it, so a night has room for those of some
+ * days: 918 waited on 27 December, none of them of hive-store, and took 33 to 68 minutes in each of
+ * twelve shards, eight of them at once, with all the unit tests of hive-rules. Two of four shards
+ * were stopped on the night before. A shard that is stopped is the sign for more shards, or for
+ * faster tests.
  */
-export const NIGHT_SHARDS = 4;
+export const NIGHT_SHARDS = 12;
 export const WEEK_SHARDS = 16;
 /** The most shards that run at once, so that the week leaves the merge queue its machines. */
 export const SHARDS_AT_ONCE = 8;

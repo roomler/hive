@@ -46,6 +46,9 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: always
+  # As in ci.yml: enough for a backtrace with lines. With all of it, the build of the whole
+  # workspace and the installs of the setup tests filled the disk of a hosted runner of Linux.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   NODE: "24"
 
 jobs:
@@ -175,12 +178,17 @@ jobs:
         uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-nextest@0.9.152
+      # The soak plays its week into a home in the temporary folder. That of a hosted Windows runner lies on
+      # the disk of the system, where the week at the scale of a night took 55 to 111 minutes, and 14 in
+      # the folder of the runner, on the disk of the checkout. The budgets keep that of the system: other
+      # accounts may write in the folder of the runner, and the importer refuses such a one.
       - name: The budgets and the soak
         env:
+          SOAK_TEMP: ${{ runner.os == 'Windows' && runner.temp || '' }}
           SYSTEM: ${{ matrix.system }}
           NIGHT: ${{ needs.plan.outputs.night }}
           SCALE: ${{ needs.plan.outputs.scale }}
-        run: node tools/nightly/lane.mjs measure --system "$SYSTEM" --night "$NIGHT" --scale "$SCALE"
+        run: node tools/nightly/lane.mjs measure --system "$SYSTEM" --night "$NIGHT" --scale "$SCALE" --temp "$SOAK_TEMP"
       - name: Keep the results and the reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
