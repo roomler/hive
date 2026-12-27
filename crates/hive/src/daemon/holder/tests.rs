@@ -351,6 +351,45 @@ fn a_parent_made_after_its_child_is_a_later_process_and_the_connection_is_not_pl
     assert_eq!(tree.asked, [5, 4], "the climb goes no further");
 }
 
+/// Windows gives the id of a parent that ended to any later process, so also to one below the child of that
+/// parent: to the sender of a request, to its shell or to its terminal. The climb then comes by one id twice and
+/// meets no circle: the connection is not placed, as where any other process took the id, and it counts for what
+/// the environments on the climb say.
+#[test]
+fn a_parent_that_ended_is_gone_also_where_a_process_of_the_climb_took_its_id() {
+    let of_a_session = Whose::Session(session(1), 9);
+    for took in [5, 4, 3] {
+        for (around, told) in [
+            (
+                Around::Silent,
+                Whose::Unplaced(Untold::Gone, Around::Silent),
+            ),
+            (
+                Around::Unread,
+                Whose::Unplaced(Untold::Gone, Around::Unread),
+            ),
+            (Around::Bare, Whose::Untold(Untold::Bare)),
+            (Around::Names(9), of_a_session),
+        ] {
+            let mut tree = five();
+            let runs = |made, parent| Named::Runs {
+                made: Some(made),
+                parent,
+            };
+            // What started 2 ended. The harness 9 of the session runs, and none of the five stands below it.
+            tree.says(2, runs(20, Some(took))).says(9, runs(15, None));
+            for id in 2..=5 {
+                tree.says_around(id, around);
+            }
+            assert_eq!(
+                climbed(&held(&[5]), &[(session(1), under(9, 15))], &mut tree),
+                told,
+                "the process {took} took the id of what started 2, and each says {around:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_climb_that_breaks_off_above_the_holder_is_not_placed_and_at_the_holder_untold() {
     let not_placed = |why| Whose::Unplaced(why, Around::Silent);
@@ -554,27 +593,20 @@ fn holders_that_the_system_does_not_tell_are_untold() {
 
 #[test]
 fn answers_that_form_no_tree_place_nothing() {
-    let mut cycle = Drawn::default();
-    cycle
-        .says(
-            5,
-            Named::Runs {
-                made: Some(50),
-                parent: Some(4),
-            },
-        )
-        .says(
-            4,
-            Named::Runs {
-                made: Some(50),
-                parent: Some(5),
-            },
+    // Where the system says when it made neither, no time tells a later process from a circle.
+    for made in [Some(50), None] {
+        let runs = |parent| Named::Runs {
+            made,
+            parent: Some(parent),
+        };
+        let mut cycle = Drawn::default();
+        cycle.says(5, runs(4)).says(4, runs(5));
+        assert_eq!(
+            climbed(&held(&[5]), &[(session(1), under(3, 30))], &mut cycle),
+            Whose::Untold(Untold::Unanswered),
+            "a climb that meets a process twice, both made at {made:?}"
         );
-    assert_eq!(
-        climbed(&held(&[5]), &[(session(1), under(3, 30))], &mut cycle),
-        Whose::Untold(Untold::Unanswered),
-        "a climb that meets a process twice"
-    );
+    }
     let most = u32::try_from(CLIMB_MOST).expect("a count");
     // The shells of a session, one in the other, whose harness is the second of them.
     let shells = |many: u32| {
@@ -3386,6 +3418,30 @@ mod windows {
             }
         }
         assert!(unread > 0, "the environment of a service does not read");
+    }
+
+    /// The way up from every process that runs ends: at the root, at a parent that is gone, or at a later process
+    /// under the id of one. That later one stands on the way itself at times, and is no circle. Each time is known
+    /// here, so there is none, whatever runs beside the test.
+    #[test]
+    fn the_climb_from_any_process_of_windows_ends_at_the_root_or_at_a_parent_that_is_gone() {
+        let mut tree = OfTheSystem::default();
+        assert!(matches!(tree.named(4), Named::Runs { .. }));
+        let Asked(Some(Some(all))) = &tree.0 else {
+            panic!("the snapshot was taken");
+        };
+        let ids: Vec<u32> = all.keys().copied().filter(|id| *id != 0).collect();
+        // A harness made before every one of them, so that no climb ends short of the top.
+        let known = [(session(1), under(1, 1))];
+        for id in ids {
+            let holder = Holder { id, end_made: None };
+            let mut passed = Vec::new();
+            let told = climb(holder, &known, &mut tree, &mut passed);
+            assert!(
+                matches!(told, Whose::NoSession | Whose::Unplaced(Untold::Gone, _)),
+                "{told:?} from the process {id}, by {passed:?}"
+            );
+        }
     }
 
     /// The service of Windows below which the browser and the terminal of a person stand is one that
