@@ -3,7 +3,7 @@
 //!
 //! `hive steer launch` lists the hooks, the servers and the like that a folder and a profile bring into a
 //! session, asks the person once and keeps the yes in the home. The rule stands on the point where a tool is
-//! about to be called, and refuses three things:
+//! about to be called, and refuses four things:
 //!
 //! - a call of the class `execute` that runs `hive steer launch`, looked for as `hive answer` is
 //!   ([`commands`]);
@@ -11,7 +11,10 @@
 //!   before a launch names neither the person's own servers nor what an installed plugin holds;
 //! - a call that writes one of the files ([`FILES`]) which hold the yes and those servers: of the class
 //!   `write` or of a connector by the path that it names, and of the class `execute` by a redirection and by
-//!   what the programs write that write what they name ([`writes`]). Every other program may name them.
+//!   what the programs write that write what they name ([`writes`]). Every other program may name them;
+//! - a call that writes, moves or removes in the same ways a record of a session that Hive launched, or the folder
+//!   of these records or one above it ([`records`]). Whoever reads them is left alone. A call does not say in which
+//!   folder it runs, so one without a `cd` in its text is judged from no folder, and a relative path in it passes.
 //!
 //! It keeps an agent from giving the yes by mistake, or because a text that it read told it to. It is no
 //! wall: a program that writes a file can be named, and a path put together, in more ways than a rule can
@@ -22,6 +25,7 @@
 //! rules (`crates/hive/src/rules/order.rs`). A command of more than [`READ_MOST`](commands::READ_MOST) bytes
 //! is not read. Of a call that writes a file the path is read however long its text is.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use hive_core::event::tool::ToolClass;
@@ -33,11 +37,18 @@ use super::answers::commands::{self, Dialect, Judge, Looked, Simple};
 use super::answers::words;
 use crate::contract::{Action, Answered, Ask, Point, Rule, Runner, Subject, Unreachable, Verdict};
 
+pub mod records;
+
+use records::{Kept, Near, Records, Stands, Way};
+
 /// The name of the rule in the list.
 pub const NAME: &str = "launches-are-the-persons";
 
 /// The reason of its refusal, which the agent reads.
 pub const REASON: &str = "Hive asks the person alone what a session that it launches may take up from its folder and its profile. This call runs `hive steer launch`, has Claude Code take up a server or a plugin, or may write launch-yes.json, its lock or .claude.json. Say to the person which command you would run and why, so that they can type it themselves, and go on with work that does not need it, or end your turn. To read one of these files use the tool that reads files, or cat, grep or jq";
+
+/// The reason of its refusal of a call that writes the records of the sessions.
+pub const RECORDS_REASON: &str = "Hive keeps the records of the sessions that it launched in the folder sessions of its home, and ends the processes that they name. This call may write, move or remove one of them, or a folder that holds them. Leave them as they are. To end a session, say so to the person, who runs `hive steer stop`. To read a record use the tool that reads files, or cat, grep or jq";
 
 /// The files that hold the yes of the person with its lock, in the home, and the person's own servers of Claude
 /// Code, in small letters.
@@ -140,10 +151,32 @@ const SED: Interpreter = interpreter("sed", "ef", "i");
 const METHODS: [&str; 5] = ["append", "create", "delete", "openwrite", "write"];
 
 /// How the name of a tool of a connector begins that only reads.
-const READS: [&str; 4] = ["get", "list", "read", "search"];
+const READS: [&str; 10] = [
+    "directory",
+    "find",
+    "get",
+    "grep",
+    "list",
+    "read",
+    "search",
+    "stat",
+    "tree",
+    "view",
+];
+
+/// What the name of such a tool holds where it does more than read, as `directory_delete` and `find_and_replace`.
+const CHANGES: [&str; 9] = [
+    "create", "delete", "edit", "move", "rename", "replace", "unlink", "update", "write",
+];
+
+/// How the name of a tool of a connector begins that moves or removes what it names.
+const TAKES_AWAY: [&str; 6] = ["delete", "move", "remove", "rename", "rm", "unlink"];
+
+/// How the name of a field begins for the place to which a connector moves a file.
+const MOVES_TO: [&str; 3] = ["dest", "new", "target"];
 
 /// How the name of a field for the place of a file ends.
-const PLACES: [&str; 8] = [
+const PLACES: [&str; 9] = [
     "path",
     "paths",
     "file",
@@ -152,7 +185,11 @@ const PLACES: [&str; 8] = [
     "uri",
     "destination",
     "target",
+    SOURCE,
 ];
+
+/// How the name of a field ends for the file that a connector copies or moves.
+const SOURCE: &str = "source";
 
 /// How deep the lists and the tables of the input of a call are looked into for the place of a file.
 const DEEP_MOST: u8 = 4;
@@ -160,21 +197,42 @@ const DEEP_MOST: u8 = 4;
 /// The rule.
 pub struct LaunchesAreThePersons {
     name: RuleName,
+    records: Option<Records>,
 }
 
 impl LaunchesAreThePersons {
-    /// The rule, which has no settings.
-    pub fn new() -> Self {
+    /// The rule, which has no settings, over the `records` of the sessions. Without them it keeps the yes alone.
+    pub fn new(records: Option<Records>) -> Self {
         let name = NAME
             .parse()
             .unwrap_or_else(|error| unreachable!("{NAME} is a name of a rule: {error:?}"));
-        Self { name }
+        Self { name, records }
     }
-}
 
-impl Default for LaunchesAreThePersons {
-    fn default() -> Self {
-        Self::new()
+    /// Why `tool`, which writes files, is refused with this input: by a path that it names.
+    fn refused_by_a_path(&self, tool: &str, input: &RawValue) -> Option<&'static str> {
+        let name = tool
+            .rsplit("__")
+            .next()
+            .unwrap_or(tool)
+            .to_ascii_lowercase();
+        let takes_away = TAKES_AWAY.iter().any(|begins| name.starts_with(begins));
+        let near = Near::default();
+        names_a_place(input, None, 0, &|field, path| {
+            // What is copied stays as it is.
+            let is_read = field.ends_with(SOURCE);
+            if !is_read && names_a_file(path) {
+                return Some(REASON);
+            }
+            let stands = self.records.as_ref()?.stands(path, &near);
+            let is_left = takes_away && !MOVES_TO.iter().any(|to| field.starts_with(to));
+            let is_written = if is_left {
+                stands != Stands::Elsewhere
+            } else {
+                stands.is_within() && !is_read
+            };
+            is_written.then_some(RECORDS_REASON)
+        })
     }
 }
 
@@ -212,36 +270,102 @@ impl Rule for LaunchesAreThePersons {
         else {
             return None;
         };
-        let refused = match class {
+        let tool = tool.as_str();
+        let reason = match class {
             ToolClass::Execute => {
-                let dialect = Dialect::of_the_tool(tool.as_str());
-                commands::in_input(input, dialect, &Launches) == Looked::Found
+                let judge = Launches::over(self.records.as_ref(), input);
+                let looked = commands::in_input(input, Dialect::of_the_tool(tool), &judge);
+                (looked == Looked::Found).then(|| judge.reason())
             }
-            ToolClass::Write => names_a_place(input, false, 0),
-            ToolClass::Connector(_) => !only_reads(tool.as_str()) && names_a_place(input, false, 0),
-            ToolClass::Read | ToolClass::Network | ToolClass::Browser | ToolClass::Delegate => {
-                false
-            }
+            ToolClass::Connector(_) if only_reads(tool) => None,
+            ToolClass::Write | ToolClass::Connector(_) => self.refused_by_a_path(tool, input),
+            ToolClass::Read | ToolClass::Network | ToolClass::Browser | ToolClass::Delegate => None,
         };
-        refused.then(|| {
+        reason.map(|reason| {
             Verdict::Act(Action::Deny {
-                reason: REASON.to_owned(),
+                reason: reason.to_owned(),
             })
         })
     }
 }
 
 /// What is asked about the commands of a call.
-struct Launches;
+struct Launches<'a> {
+    records: Option<(&'a Records, Near)>,
+    /// The folders into which the text went, each with how many texts hold the one that went there.
+    folders: RefCell<Vec<(u8, Way)>>,
+    /// Whether one of the records was found to be written.
+    of_records: Cell<bool>,
+}
 
-impl Judge for Launches {
+impl<'a> Launches<'a> {
+    /// What is asked about the commands of a call with this input.
+    fn over(records: Option<&'a Records>, input: &RawValue) -> Self {
+        Self {
+            records: records.map(|records| (records, Near::of(input.get()))),
+            folders: RefCell::default(),
+            of_records: Cell::new(false),
+        }
+    }
+
+    /// The reason of the refusal of what was found.
+    fn reason(&self) -> &'static str {
+        if self.of_records.get() {
+            RECORDS_REASON
+        } else {
+            REASON
+        }
+    }
+
+    /// Whether `command` writes one of the records, from the folder into which the commands before it went. A
+    /// command that ends a parenthesis leaves the folder unknown, since a shell goes back there.
+    fn writes_a_record(&self, command: &Simple<'_>) -> bool {
+        let Some((records, near)) = &self.records else {
+            return false;
+        };
+        let Simple { program, words, .. } = *command;
+        let around = &command.around;
+        let mut folders = self.folders.borrow_mut();
+        while folders
+            .last()
+            .is_some_and(|(depth, _)| *depth > around.depth)
+        {
+            folders.pop();
+        }
+        let mut near = near.clone();
+        near.folder = folders.last().and_then(|(_, folder)| folder.clone());
+        let kept = Kept {
+            records,
+            near: &near,
+        };
+        let found = around.writes.iter().any(|word| kept.word(word))
+            || records.are_written(program, words, around.behind, &near);
+        self.of_records.set(found);
+        let ends = around
+            .behind
+            .trim_start_matches([' ', '\t', '\r', '\n', ';']);
+        let gone = if ends.starts_with(')') {
+            Some(None)
+        } else {
+            records::goes(records, program, words, &near)
+        };
+        if let Some(folder) = gone {
+            folders.retain(|(depth, _)| *depth < around.depth);
+            folders.push((around.depth, folder));
+        }
+        found
+    }
+}
+
+impl Judge for Launches<'_> {
     fn command(&self, command: &Simple<'_>) -> bool {
         let Simple { program, words, .. } = *command;
         words::runs_hive(program, words, &LAUNCH)
             || of_claude(program, words)
                 .is_some_and(|words| TAKES_UP.iter().any(|taken| words::runs(words, taken)))
             || names(command.around.writes)
-            || writes(program, words, command.around.behind)
+            || writes(program, words, command.around.behind, &ByName)
+            || self.writes_a_record(command)
     }
 
     /// The words of a command are judged with its program, by [`writes`].
@@ -257,6 +381,41 @@ impl Judge for Launches {
     }
 
     fn text(&self, text: &str) -> bool {
+        if names_a_file(text) {
+            return true;
+        }
+        let mut records = self.records.iter();
+        let found = records.any(|(records, near)| Kept { records, near }.code(text));
+        self.of_records.set(found);
+        found
+    }
+}
+
+/// The files that a program may write, as [`writes`] asks for them.
+trait Files {
+    /// Whether `word`, which names a file, names one of them.
+    fn word(&self, word: &str) -> bool;
+
+    /// Whether code that a program is given in its words may write one of them.
+    fn code(&self, text: &str) -> bool;
+
+    /// Whether `text`, the first that a method which writes a file is given, names one of them.
+    fn given(&self, text: &str) -> bool;
+}
+
+/// The files of [`FILES`], which are known by their names.
+struct ByName;
+
+impl Files for ByName {
+    fn word(&self, word: &str) -> bool {
+        names_a_file(word)
+    }
+
+    fn code(&self, text: &str) -> bool {
+        names_a_file(text)
+    }
+
+    fn given(&self, text: &str) -> bool {
         names_a_file(text)
     }
 }
@@ -282,16 +441,16 @@ fn of_claude<'w>(program: &str, words: &'w [&'w str]) -> Option<&'w [&'w str]> {
     })
 }
 
-/// Whether `program`, given these words and with the text `behind` them, writes or removes one of the files.
-fn writes(program: &str, words: &[&str], behind: &str) -> bool {
+/// Whether `program`, given these words and with the text `behind` them, writes or removes one of `of`.
+fn writes(program: &str, words: &[&str], behind: &str, of: &dyn Files) -> bool {
     if EACH.contains(&program) {
-        return names(words);
+        return words.iter().any(|word| of.word(word));
     }
     if TARGET.contains(&program) {
-        return target(words).is_some_and(names_a_file);
+        return target(words).is_some_and(|word| of.word(word));
     }
     if TEXT_INTO.contains(&program) {
-        return is_written_into(words);
+        return is_written_into(words, of);
     }
     if program == SED.name {
         let given = Given::of(words, &SED);
@@ -301,11 +460,12 @@ fn writes(program: &str, words: &[&str], behind: &str) -> bool {
         if given.code.is_empty() {
             files.next();
         }
-        return given.in_place && files.any(|file| names_a_file(file));
+        return given.in_place && files.any(|file| of.word(file));
     }
     if let Some(interpreter) = interpreter_of(program) {
         let given = Given::of(words, interpreter);
-        return names(&given.code) || given.in_place && names(&given.files);
+        return given.code.iter().any(|code| of.code(code))
+            || given.in_place && given.files.iter().any(|file| of.word(file));
     }
     let method = program.split_once("io.file]::");
     method.is_some_and(|(_, method)| {
@@ -313,7 +473,7 @@ fn writes(program: &str, words: &[&str], behind: &str) -> bool {
             && behind
                 .split([',', ';', '\n'])
                 .next()
-                .is_some_and(names_a_file)
+                .is_some_and(|text| of.given(text))
     })
 }
 
@@ -397,9 +557,9 @@ fn target<'w>(words: &[&'w str]) -> Option<&'w str> {
     last
 }
 
-/// Whether a command of PowerShell, given these words, writes a text into one of the files. The text itself may
+/// Whether a command of PowerShell, given these words, writes a text into one of `of`. The text itself may
 /// name them: it is the value of `-Value` or `-InputObject`, or stands behind the file.
-fn is_written_into(words: &[&str]) -> bool {
+fn is_written_into(words: &[&str], of: &dyn Files) -> bool {
     let is_text = |option: &str| option.starts_with("-va") || option.starts_with("-in");
     let mut option: Option<String> = None;
     let mut is_named = false;
@@ -407,13 +567,13 @@ fn is_written_into(words: &[&str]) -> bool {
         if word.starts_with('-') {
             let name = word.to_ascii_lowercase();
             is_named |= name.contains("path");
-            let found = !is_text(&name) && names_a_file(word);
+            let found = !is_text(&name) && of.word(word);
             option = Some(name);
             return found;
         }
         match option.take() {
-            Some(option) => !is_text(&option) && names_a_file(word),
-            None => !std::mem::replace(&mut is_named, true) && names_a_file(word),
+            Some(option) => !is_text(&option) && of.word(word),
+            None => !std::mem::replace(&mut is_named, true) && of.word(word),
         }
     })
 }
@@ -423,28 +583,38 @@ fn only_reads(tool: &str) -> bool {
     let name = tool.rsplit("__").next().unwrap_or(tool);
     let name = name.to_ascii_lowercase();
     READS.iter().any(|read| name.starts_with(read))
+        && !CHANGES.iter().any(|change| name.contains(change))
 }
 
-/// Whether a value in the input of a call that writes a file names one of the files as the place of a file:
-/// `is_place` says that it stands in a field for one, itself or in a list.
-fn names_a_place(input: &RawValue, is_place: bool, depth: u8) -> bool {
+/// What `said` says first of a place of a file in the input of a call that writes one, by the name of its field in
+/// small letters and by the path: `place` is the field in which the value stands, itself or in a list, where that is
+/// one for a place.
+fn names_a_place(
+    input: &RawValue,
+    place: Option<&str>,
+    depth: u8,
+    said: &dyn Fn(&str, &str) -> Option<&'static str>,
+) -> Option<&'static str> {
     let text = input.get();
     if depth > DEEP_MOST {
-        false
+        None
     } else if text.starts_with('{') {
         let fields: BTreeMap<String, &RawValue> = serde_json::from_str(text).unwrap_or_default();
-        fields.into_iter().any(|(field, value)| {
+        fields.into_iter().find_map(|(field, value)| {
             let field = field.to_ascii_lowercase();
             let is_place = PLACES.iter().any(|place| field.ends_with(place));
-            names_a_place(value, is_place, depth + 1)
+            names_a_place(value, is_place.then_some(&field), depth + 1, said)
         })
     } else if text.starts_with('[') {
         let values: Vec<&RawValue> = serde_json::from_str(text).unwrap_or_default();
         let mut values = values.into_iter();
-        values.any(|value| names_a_place(value, is_place, depth + 1))
+        values.find_map(|value| names_a_place(value, place, depth + 1, said))
     } else {
-        is_place
-            && matches!(commands::parsed(input), Some(Value::String(path)) if names_a_file(&path))
+        let place = place?;
+        match commands::parsed(input) {
+            Some(Value::String(path)) => said(place, &path),
+            _ => None,
+        }
     }
 }
 
@@ -453,11 +623,15 @@ fn names(words: &[&str]) -> bool {
     words.iter().any(|word| names_a_file(word))
 }
 
+/// Whether a name goes on with `c`.
+fn goes_on(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '_')
+}
+
 /// Whether `text` holds the name of one of the files, in any case and as a whole name: `launch-yes.json.md` is
 /// another file.
 fn names_a_file(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
-    let goes_on = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
     FILES.iter().any(|file| {
         text.match_indices(file).any(|(at, _)| {
             let behind = &text[at + file.len()..];

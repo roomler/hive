@@ -109,6 +109,8 @@ pub fn run(home: &Path, files: &dyn Files, output: &mut dyn Write, errors: &mut 
                 profiles: Arc::new(making::HomeProfiles(home.to_owned())),
                 takes_answers: published.as_ref().is_some_and(takes_answers),
                 spawns: Arc::new(NoSpawns),
+                // The list is shown, and asked nothing.
+                records: None,
             };
             let sanitizer = if published.as_ref().is_some_and(holds_the_sanitizer) {
                 SanitizerRules::asking(&(Arc::new(NoGuards) as Arc<dyn Guards>))

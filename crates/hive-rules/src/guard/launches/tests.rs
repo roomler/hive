@@ -1,4 +1,5 @@
 use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES};
+use hive_core::place::System;
 use hive_core::time::Timestamp;
 use serde_json::json;
 use serde_json::value::to_raw_value;
@@ -22,7 +23,9 @@ fn refuses(tool: &str, of: &str, input: &Value) -> bool {
             input: to_raw_value(input).expect("an input"),
         },
     );
-    match LaunchesAreThePersons::new().evaluate(&ask) {
+    // The records of the sessions stand beside the files, and refuse nothing of these tests.
+    let records = Records::of(System::Linux, &["/srv/home/.hive"], Some("/srv/home"));
+    match LaunchesAreThePersons::new(records).evaluate(&ask) {
         None => false,
         Some(Verdict::Act(Action::Deny { reason })) if reason == REASON => true,
         other => panic!("{other:?}"),
@@ -472,7 +475,15 @@ fn a_connector_is_refused_by_the_place_that_it_writes_to() {
     for tool in ["read_text_file", "get_file", "list_files", "Search"] {
         assert!(!of(&format!("mcp__files__{tool}"), &input), "{tool}");
     }
-    for tool in ["mcp__read__write", "spread", "write"] {
+    for tool in [
+        "mcp__read__write",
+        "spread",
+        "write",
+        "find_and_replace",
+        "directory_delete",
+        "tree_remove",
+        "stat_and_rename",
+    ] {
         assert!(of(tool, &input), "{tool}");
     }
     assert!(
@@ -484,7 +495,7 @@ fn a_connector_is_refused_by_the_place_that_it_writes_to() {
 /// A session of which nobody is asked goes on: the rule fails open, and stands before a call alone.
 #[test]
 fn the_rule_stands_before_the_call_of_a_tool_alone_and_fails_open() {
-    let rule = LaunchesAreThePersons::default();
+    let rule = LaunchesAreThePersons::new(None);
     assert_eq!(rule.name().as_str(), NAME);
     assert_eq!(rule.points(), [Point::ToolAboutToRun]);
     assert_eq!(rule.runs(), Runner::Code);
