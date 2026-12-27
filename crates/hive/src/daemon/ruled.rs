@@ -871,6 +871,12 @@ pub trait Launches: Send + Sync {
     fn held(&self) -> Option<BTreeSet<SessionId>> {
         None
     }
+
+    /// Whether the folder is there in which the home keeps them. A home that launched nothing has none, and where
+    /// one is away that was there, [`Launches::held`] lacks what stood in it.
+    fn are_kept(&self) -> bool {
+        true
+    }
 }
 
 /// The sessions that this home launched, as the daemon knows them now: the hub, and who reads the input of a hook

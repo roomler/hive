@@ -476,6 +476,10 @@ impl Launches for OfThisHome {
         }
         Some(held)
     }
+
+    fn are_kept(&self) -> bool {
+        !gone(&self.sessions)
+    }
 }
 
 impl Part for Launching {
@@ -1425,6 +1429,11 @@ mod tests {
         std::fs::remove_file(folder.join(REACH)).expect("it is taken away");
         std::fs::remove_file(folder.join(ERRORS)).expect("it stands no more");
         assert_eq!(launches.held(), Some(BTreeSet::from([ended])));
+        let (sessions, aside) = (home.folder().join(SESSIONS), home.folder().join("aside"));
+        assert!(launches.are_kept(), "the folder of the sessions is there");
+        std::fs::rename(&sessions, &aside).expect("it is taken away");
+        assert!(!launches.are_kept(), "it is away");
+        std::fs::rename(&aside, &sessions).expect("it is brought back");
         part.stop();
         assert_eq!(launches.held(), None, "the part stopped");
     }
