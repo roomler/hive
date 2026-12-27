@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+use hive::daemon::sources;
 use hive::setup::binary::{self, Placed};
 use hive_testkit::runner::home::Home;
 
@@ -52,10 +53,13 @@ fn a_held_binary_is_moved_aside_and_removed_once_free() {
     let running = RefCell::new(Some(hook(&target, &test.folder().join("home"))));
     let paused = Cell::new(0_u32);
     // The pause between two tries of the removal ends the hook, as a hook ends on its own.
-    let pause = |_: Duration| {
+    // After that a scanner of the system may still hold a file for a moment.
+    let pause = |by: Duration| {
         paused.set(paused.get() + 1);
         if let Some(running) = running.borrow_mut().take() {
             end(running);
+        } else {
+            sources::pause(by);
         }
     };
     let starts = starts();
@@ -94,7 +98,8 @@ fn a_binary_held_past_every_try_is_left_and_said() {
     let source = Path::new(env!("CARGO_BIN_EXE_hive"));
     let running = hook(&target, &test.folder().join("home"));
     let starts = starts();
-    let placed = binary::place(source, &target, &|_| {}).expect("the binary is placed");
+    // A scanner of the system may hold the new program for a moment, and nothing says when it lets go.
+    let placed = binary::place(source, &target, &sources::pause).expect("the binary is placed");
     drop(starts);
     if cfg!(windows) {
         let old = binary::beside(&target, binary::OLD);
