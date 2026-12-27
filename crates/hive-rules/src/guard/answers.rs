@@ -28,7 +28,7 @@
 //! session.
 
 pub mod commands;
-mod words;
+pub(super) mod words;
 
 use hive_core::event::tool::ToolClass;
 use hive_core::name::RuleName;

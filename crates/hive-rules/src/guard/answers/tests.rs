@@ -542,6 +542,9 @@ fn a_judge_is_asked_about_each_command_with_its_words_and_what_it_reads() {
         (posix, "A=$(<b)", vec!["||b", "text A=$()"]),
         (posix, "{ a; } <b", vec!["a||", "||b", "text }"]),
         (posix, "(a) <b", vec!["a||", "||b"]),
+        // And files that are written there.
+        (posix, "(a) >b", vec!["a||", "||"]),
+        (posix, "> b", vec!["||"]),
         // The command line of Windows reads a file so too, and PowerShell does not.
         (posix, "cmd /c \"a b <c\"", vec!["cmd|/c a b <c|", "a|b|c"]),
         (powershell, "a <b", vec!["a||"]),
@@ -580,8 +583,8 @@ impl Judge for Told {
         *program == "stop"
     }
 
-    fn is_open_to(&self, _: &str) -> bool {
-        false
+    fn is_open_to(&self, program: &str) -> bool {
+        program.is_empty()
     }
 
     fn text(&self, text: &str) -> bool {

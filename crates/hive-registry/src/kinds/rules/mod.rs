@@ -39,7 +39,8 @@
 //!
 //! - Every rule has a `name`, unique in its file: `duplicate_name` at the second. Where
 //!   `[cache_guard]` stands, the name of the guard, [`GUARD_NAME`], is taken too, and the name of
-//!   the rule that keeps the answers to the inbox with the person, [`ANSWERS_NAME`], and that of the
+//!   the rule that keeps the answers to the inbox with the person, [`ANSWERS_NAME`], that of the one
+//!   that keeps the yes to what a launch takes up with them, [`LAUNCHES_NAME`], and that of the
 //!   rule that holds a call of which a part could not be read, [`UNREAD_NAME`], are taken in every
 //!   file, and so are those of the rules of the sanitizer ([`OF_THE_SANITIZER`]), since the daemon
 //!   switches those rules on and no line of the file does: `duplicate_name` at the rule that has it.
@@ -109,6 +110,10 @@ pub const GUARD_NAME: &str = "cache-guard";
 /// person. A copy of the rules' `guard::answers::NAME`.
 pub const ANSWERS_NAME: &str = "answers-are-the-persons";
 
+/// The name of the rule built into Hive that keeps the yes to what a launch takes up with the person. A copy of
+/// the rules' `guard::launches::NAME`.
+pub const LAUNCHES_NAME: &str = "launches-are-the-persons";
+
 /// The name of the router's rule among the rules of the list. A copy of the one of `hive`,
 /// `enforce::NAME`.
 pub const ROUTER_NAME: &str = "router";
@@ -120,6 +125,22 @@ pub const NOTE_NAME: &str = "router-note";
 /// The name of the rule built into Hive that holds a call of which a part could not be read. A copy
 /// of the rules' `guard::unread::NAME`.
 pub const UNREAD_NAME: &str = "unread-part";
+
+/// The rules built into Hive that the daemon switches on and no line of the file does, each with what it does.
+const OF_THE_DAEMON: [(&str, &str); 3] = [
+    (
+        ANSWERS_NAME,
+        "keeps the answers to the inbox with the person",
+    ),
+    (
+        LAUNCHES_NAME,
+        "keeps the yes to what a launch takes up with the person",
+    ),
+    (
+        UNREAD_NAME,
+        "holds a call of which a part could not be read",
+    ),
+];
 
 /// The names of the rules of the sanitizer, which stand before every other in the list, in their order, and
 /// of the one that stands behind every other: the copy of those in the rules' `sanitizer::rules`.
@@ -223,20 +244,14 @@ impl Kind for RulesKind {
                         "each rule has a name of its own, and the cache guard, which `[cache_guard]` switches on, has `{GUARD_NAME}`"
                     ),
                 ));
-            } else if entry.name.as_str() == ANSWERS_NAME {
+            } else if let Some((name, does)) =
+                (OF_THE_DAEMON.iter()).find(|(name, _)| entry.name.as_str() == *name)
+            {
                 problems.push(file.problem(
                     &Places::key(&at, "name"),
                     Code::DuplicateName,
                     format!(
-                        "each rule has a name of its own, and the rule built into Hive that keeps the answers to the inbox with the person has `{ANSWERS_NAME}`"
-                    ),
-                ));
-            } else if entry.name.as_str() == UNREAD_NAME {
-                problems.push(file.problem(
-                    &Places::key(&at, "name"),
-                    Code::DuplicateName,
-                    format!(
-                        "each rule has a name of its own, and the rule built into Hive that holds a call of which a part could not be read has `{UNREAD_NAME}`"
+                        "each rule has a name of its own, and the rule built into Hive that {does} has `{name}`"
                     ),
                 ));
             } else if OF_THE_SANITIZER.contains(&entry.name.as_str()) {

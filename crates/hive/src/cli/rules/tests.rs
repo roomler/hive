@@ -262,15 +262,15 @@ No daemon has published a list: where none answers, every point lets everything 
     );
 }
 
-/// The rule that keeps the person's answers is switched on by the daemon and by no line of the
-/// file: the command prints it where the daemon's own list holds it, and that list is then the one
+/// The rules that keep the person's answers and their yes to a launch are switched on by the daemon and by no
+/// line of the file: the command prints each where the daemon's own list holds it, and that list is then the one
 /// of the files.
 #[test]
-fn the_rule_of_the_answers_is_printed_where_the_daemon_holds_it() {
+fn the_rules_of_what_is_the_persons_are_printed_where_the_daemon_holds_them() {
     let home = Home::new("answers");
     let files = with_file(&home.0, FILE);
     let definitions = file::read(&home.0, &files).unwrap_or_else(|unread| panic!("{unread}"));
-    let row = "   1. answers-are-the-persons  from built_in  at tool.before_call  runs code  fails open  answered on the home\n";
+    let rows = "   1. answers-are-the-persons  from built_in  at tool.before_call  runs code  fails open  answered on the home\n   2. launches-are-the-persons  from built_in  at tool.before_call  runs code  fails open  answered on the home\n";
     for takes_answers in [true, false] {
         let list = making::make(
             SanitizerRules::of_this_build(),
@@ -287,7 +287,7 @@ fn the_rule_of_the_answers_is_printed_where_the_daemon_holds_it() {
             .unwrap_or_else(|error| panic!("{error}"));
         let (code, output, errors) = said(&home.0, &files);
         assert_eq!((code, errors.as_str()), (Code::Done, ""));
-        assert_eq!(output.contains(row), takes_answers, "{output}");
+        assert_eq!(output.contains(rows), takes_answers, "{output}");
         assert!(
             output.ends_with("\nThe daemon holds this list.\n"),
             "{output}"

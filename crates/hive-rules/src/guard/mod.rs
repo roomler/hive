@@ -11,12 +11,14 @@
 //!
 //! It is on only where the installation's file of rules has the table `[cache_guard]`.
 //!
-//! Beside it, [`answers`] keeps the answers to the items of the inbox with the person. An input
+//! Beside it, [`answers`] keeps the answers to the items of the inbox with the person, and [`launches`] the
+//! yes to what a launch takes up. An input
 //! that holds half of a character is read for the rest of it ([`halves`]), and a call that no rule
 //! refused is then held for the person ([`unread`]).
 
 pub mod answers;
 pub mod halves;
+pub mod launches;
 pub mod unread;
 
 use std::sync::Arc;

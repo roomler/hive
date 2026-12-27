@@ -11,7 +11,7 @@ use hive_rules::contract::{
     Answered, Ask, Can, Go, ListError, Point, RuleList, Runner, Subject, Through, Typed,
     Unreachable, Verdict, Wait,
 };
-use hive_rules::guard::{self, CacheClocks, CacheNow, GuardSettings, answers, unread};
+use hive_rules::guard::{self, CacheClocks, CacheNow, GuardSettings, answers, launches, unread};
 use hive_rules::list::Origin;
 use hive_rules::list::asker::Asker;
 use hive_rules::list::defined::{Act, Definition, When};
@@ -190,7 +190,7 @@ fn the_built_in_rules_stand_before_the_rules_of_the_file() {
         (unread::NAME.to_owned(), Origin::BuiltIn),
     ];
     assert_eq!(names(&list), by_the_file);
-    // Where the daemon takes the person's answers, the rule that keeps them the person's stands
+    // Where the daemon takes the person's answers, the rules that keep them and the yes to a launch the person's stand
     // before every other, with no line in the file.
     let taking = make(
         SanitizerRules::of_this_build(),
@@ -198,7 +198,10 @@ fn the_built_in_rules_stand_before_the_rules_of_the_file() {
         &taking_answers(),
     )
     .unwrap_or_else(|error| panic!("the list is made: {error}"));
-    let mut expected = vec![(answers::NAME.to_owned(), Origin::BuiltIn)];
+    let mut expected = vec![
+        (answers::NAME.to_owned(), Origin::BuiltIn),
+        (launches::NAME.to_owned(), Origin::BuiltIn),
+    ];
     expected.extend(by_the_file);
     assert_eq!(names(&taking), expected);
     assert_eq!(

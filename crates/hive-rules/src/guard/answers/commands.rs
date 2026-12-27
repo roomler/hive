@@ -34,8 +34,9 @@ pub(super) const NESTED_MOST: u8 = 8;
 /// A simple command, as a judge is told of it.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Simple<'a> {
-    /// The program that it runs in the end. It is empty where files are read and no program is named:
-    /// `$(<file)`, which a shell puts the text of the file in place of, and a group, `{ cat; } <file`.
+    /// The program that it runs in the end. It is empty where files are read or written and no program is named:
+    /// `$(<file)`, which a shell puts the text of the file in place of, and a group, `{ cat; } <file` and
+    /// `{ date; } >file`.
     pub program: &'a str,
     /// The words that the program is given.
     pub words: &'a [&'a str],
@@ -102,8 +103,14 @@ pub trait Judge {
     fn command(&self, command: &Simple<'_>) -> bool;
 
     /// Whether what is asked about can stand among the words of `program` and in a text that it is
-    /// given, where it runs none of them.
+    /// given, where it runs none of them. It is empty where the words name none, as an assignment alone.
     fn is_open_to(&self, program: &str) -> bool;
+
+    /// Whether what is asked about can stand in a text that `program`, given `words`, reads from its standard
+    /// input, where it is no shell.
+    fn is_open_to_the_input_of(&self, program: &str, _words: &[&str]) -> bool {
+        self.is_open_to(program)
+    }
 
     /// Whether `text`, a word or a text that is given to a program and is no command, is what is asked
     /// about.
@@ -190,7 +197,7 @@ pub fn in_input(input: &RawValue, dialect: Dialect, judge: &dyn Judge) -> Looked
 }
 
 /// The input of a call as a value, or `None` where it is not read ([`Looked::NotRead`]).
-pub(super) fn parsed(input: &RawValue) -> Option<Value> {
+pub(in crate::guard) fn parsed(input: &RawValue) -> Option<Value> {
     let text = input.get();
     if text.len() > READ_MOST {
         return None;
