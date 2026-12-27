@@ -35,6 +35,15 @@
 //! (The proof) ends within its one deadline too, and a request whose time is gone before it
 //! connects is [`Silent`].
 //!
+//! A daemon whose start takes longer than a moment says so in a file of its home
+//! (`daemon/starting.rs`), and its front answers every request `503 busy` until it serves
+//! (`daemon/listen/front.rs`). So a look that gets that answer while the word of a start stands asks
+//! again, every [`STARTS_AGAIN`], until the daemon serves or the wait of the request is over: then it
+//! has the last answer, which says how far the start is. A daemon that opens its store writes no
+//! `api.json` yet, and a look waits for the file in the same way ([`Client::find_started`]). Both
+//! are one wait, of [`WAIT`] in all. No other request waits so: a hook goes to the spool instead, and
+//! a `503` with no such word is the answer of a daemon that serves and is busy.
+//!
 //! # The proof
 //!
 //! Each request carries a fresh nonce, and the client takes an answer only where it carries the
@@ -86,6 +95,7 @@ use hive_core::time::Timestamp;
 use crate::daemon::home::read_api_file;
 use crate::daemon::lock::HomeLock;
 use crate::daemon::sources::{SystemClock, SystemEntropy, nonce_bytes, pause};
+use crate::daemon::starting::{self, Step};
 
 /// The most bytes of an answer that a command reads.
 pub const ANSWER_MOST: u64 = 16 * 1024 * 1024;
@@ -98,6 +108,9 @@ pub const CONNECT_MOST: Duration = Duration::from_millis(100);
 /// where the system refused the last at once, as Linux and macOS refuse a connect to a port where
 /// nothing listens yet.
 pub const CONNECT_AGAIN: Duration = Duration::from_millis(50);
+
+/// The pause between two asks of a daemon that says that it starts.
+pub const STARTS_AGAIN: Duration = Duration::from_millis(200);
 
 mod kept;
 
@@ -116,6 +129,9 @@ pub struct Client {
     /// The home whose `api.json` named it, which the client reads again (the module doc, The wait
     /// and The proof).
     home: Option<PathBuf>,
+    /// The end of its wait for a daemon that starts, where it waited for the `api.json` of that
+    /// daemon already: a look waits [`WAIT`] for a start in all.
+    waits_until: Option<Timestamp>,
 }
 
 /// Where a request is asked once more, with `api.json` read again (the module doc, The proof).
@@ -316,6 +332,30 @@ impl NoPort {
     }
 }
 
+/// The error of a home whose daemon still starts and wrote no `api.json` within the wait of a look
+/// ([`Client::find_started`]), as one that moves a large store to a newer schema. Its kind is
+/// `NotFound`, as that of a home with no such file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Starts {
+    /// How far the start is.
+    pub step: Step,
+}
+
+impl core::fmt::Display for Starts {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the daemon of this home starts: {}", self.step)
+    }
+}
+
+impl std::error::Error for Starts {}
+
+impl Starts {
+    /// The one that `error` carries, where it is one.
+    pub fn of(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+}
+
 /// A wait of the binary as a sentence says it: `10 s` in whole seconds, else `1500 ms`. It is a
 /// bound that the binary sets, and no figure of an answer, so it has no word in the one home of
 /// the figures (`out/figure.rs`).
@@ -382,10 +422,18 @@ pub trait Api {
 impl Api for Client {
     /// Asks as [`Client::ask`] does, within [`WAIT`], and reads `api.json` again where the daemon
     /// refuses the token too, as where the answer carries no proof: a daemon that started again
-    /// since the file was read has a new token (the module doc, The proof).
+    /// since the file was read has a new token (the module doc, The proof). A daemon that says that
+    /// it starts is asked again within the same wait (the module doc, The wait).
     fn get(&self, target: &str) -> io::Result<Answered> {
-        self.ask_by(&SystemClock, Again::OrRefused, "GET", target, b"", WAIT)
+        self.get_by(&SystemClock, &pause, target)
     }
+}
+
+/// Whether an answer is `503 busy`, as the front of a daemon that starts gives it.
+fn is_busy(answered: &Answered) -> bool {
+    answered.status == 503
+        && serde_json::from_slice::<Problem>(&answered.body)
+            .is_ok_and(|problem| problem.error == ErrorCode::Busy)
 }
 
 /// Whether the body of an answer is the problem of a token that the daemon does not know.
@@ -405,7 +453,94 @@ impl Client {
         read_api_file(home).map(|file| Self {
             file,
             home: Some(home.to_owned()),
+            waits_until: None,
         })
+    }
+
+    /// [`Client::find`] for a look: where the home has no `api.json` and its daemon says that it
+    /// starts, it waits for the file, [`WAIT`] at the most (the module doc, The wait). Where none
+    /// came by then the error is [`Starts`].
+    pub fn find_started(home: &Path) -> io::Result<Self> {
+        Self::find_started_by(home, &SystemClock, &pause)
+    }
+
+    /// [`Client::find_started`], its wait read through `clock` and passed by `pause`.
+    fn find_started_by(
+        home: &Path,
+        clock: &dyn Clock,
+        pause: &dyn Fn(Duration),
+    ) -> io::Result<Self> {
+        let deadline = Deadline::after(clock, WAIT);
+        let mut waited = false;
+        loop {
+            // The word is read before the file: a start that ends between the two wrote the file.
+            let word = starting::word(home);
+            let error = match Self::find(home) {
+                Ok(mut client) => {
+                    client.waits_until = waited.then_some(deadline.end);
+                    return Ok(client);
+                }
+                Err(error) => error,
+            };
+            let Some(word) = word.filter(|_| error.kind() == io::ErrorKind::NotFound) else {
+                return Err(error);
+            };
+            let Some(left) = deadline.left() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    Starts { step: word.step },
+                ));
+            };
+            waited = true;
+            pause(left.min(STARTS_AGAIN));
+        }
+    }
+
+    /// [`Api::get`], its wait read through `clock`, and the pause between two asks of a daemon that
+    /// starts passed by `pause`.
+    fn get_by(
+        &self,
+        clock: &dyn Clock,
+        pause: &dyn Fn(Duration),
+        target: &str,
+    ) -> io::Result<Answered> {
+        let deadline = Deadline::after(clock, WAIT);
+        let waits = Deadline {
+            clock,
+            end: self
+                .waits_until
+                .map_or(deadline.end, |end| end.min(deadline.end)),
+        };
+        let starts = || {
+            self.home
+                .as_deref()
+                .is_some_and(|home| starting::word(home).is_some())
+        };
+        let mut said = None;
+        loop {
+            let before = starts();
+            let asked =
+                self.ask_within(&deadline, Again::OrRefused, "GET", target, b"", WAIT, None);
+            let answered = match (asked, said.take()) {
+                // The wait ended in an ask of a daemon that said that it starts.
+                (Err(error), Some(said)) if error.kind() == io::ErrorKind::TimedOut => {
+                    return Ok(said);
+                }
+                (asked, _) => asked?,
+            };
+            // The word may go between the answer and this look: the daemon serves then.
+            if !is_busy(&answered) || !(before || starts()) {
+                return Ok(answered);
+            }
+            let Some(left) = waits.left() else {
+                return Ok(answered);
+            };
+            pause(left.min(STARTS_AGAIN));
+            if waits.left().is_none() {
+                return Ok(answered);
+            }
+            said = Some(answered);
+        }
     }
 
     /// The port of `api.json`, for an address of the web UI (B17's `hive open`).
@@ -527,7 +662,7 @@ impl Client {
         let (answered, used) = match moved {
             Some(file) => Self {
                 file,
-                home: self.home.clone(),
+                ..self.clone()
             }
             .ask_once(deadline, wait, method, target, body, command)?,
             None => (answered, used),
@@ -950,6 +1085,7 @@ mod tests {
                 proof: ProofKey::from_bytes([8; 32]),
             },
             home: None,
+            waits_until: None,
         }
     }
 
@@ -1734,6 +1870,134 @@ mod tests {
             "the daemon of this home runs, and opened no port within 2 s"
         );
         drop(lock);
+    }
+
+    /// The body of the answer of a daemon that starts.
+    const IT_STARTS: &str = r#"{"error":"busy","message":"Hive starts: it has read 40 of its 1800 events. Ask again in a moment.","parameter":null,"cursor":null}"#;
+
+    /// Says in `home` that this process starts as its daemon.
+    fn says_that_it_starts(home: &Path) {
+        let process = crate::daemon::sources::process(std::process::id()).expect("this process");
+        let step = Step::Reads { read: 40, of: 1800 };
+        starting::write_word(home, &starting::Word { process, step }).expect("the word is written");
+    }
+
+    /// Takes the word of a start back.
+    fn serves_now(home: &Path) {
+        std::fs::remove_file(home.join(starting::STARTING_FILE)).expect("the word goes");
+    }
+
+    /// A clock that stands but for the pauses of a client.
+    fn standing() -> SimulatedClock {
+        SimulatedClock::new(Timestamp::from_unix_millis(1_893_456_000_000).expect("a time"))
+    }
+
+    /// Moves `clock` on by `by`.
+    fn moves(clock: &SimulatedClock, by: Duration) {
+        clock.advance(
+            hive_core::time::Duration::from_millis(whole_millis(by)).expect("a short time"),
+        );
+    }
+
+    #[test]
+    fn a_look_waits_for_a_daemon_that_says_that_it_starts() {
+        let home = Home::new("client").expect("a home of the test");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let port = listener.local_addr().expect("a bound port").port();
+        api_file(home.folder(), port, 7, 8);
+        says_that_it_starts(home.folder());
+        let _lock = running(home.folder());
+        let busy = || (503, IT_STARTS.to_owned());
+        let heard = serve(listener, 8, vec![busy(), busy(), (200, "{}".to_owned())]);
+        let clock = standing();
+        let pauses = std::cell::Cell::new(0);
+        let answered = Client::find(home.folder())
+            .expect("the client of api.json")
+            .get_by(
+                &clock,
+                &|by| {
+                    moves(&clock, by);
+                    pauses.set(pauses.get() + 1);
+                    if pauses.get() == 2 {
+                        serves_now(home.folder());
+                    }
+                },
+                "/v1/installation",
+            )
+            .expect("the daemon answers");
+        assert_eq!(
+            answered.status, 200,
+            "the look has the answer of the daemon"
+        );
+        assert_eq!((pauses.get(), heard.iter().count()), (2, 3));
+    }
+
+    #[test]
+    fn a_look_waits_for_a_start_no_longer_than_its_wait_and_has_the_last_answer() {
+        let home = Home::new("client").expect("a home of the test");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let port = listener.local_addr().expect("a bound port").port();
+        says_that_it_starts(home.folder());
+        let _lock = running(home.folder());
+        let clock = standing();
+        let start = clock.now();
+        // The file comes after eight of the ten seconds, and the start goes on.
+        let found = Client::find_started_by(home.folder(), &clock, &|by| {
+            assert!(by <= STARTS_AGAIN, "{by:?}");
+            moves(&clock, Duration::from_secs(8));
+            api_file(home.folder(), port, 7, 8);
+        })
+        .expect("the client of api.json");
+        // More answers than one wait asks for, so that a longer one shows and does not hang.
+        let _heard = serve(listener, 8, vec![(503, IT_STARTS.to_owned()); 20]);
+        let answered = found
+            .get_by(
+                &clock,
+                &|_| moves(&clock, Duration::from_secs(1)),
+                "/v1/installation",
+            )
+            .expect("the front answers");
+        assert!(is_busy(&answered), "the look has the last answer");
+        let waited = clock.now().since(start).map(u64::from);
+        assert_eq!(waited, Some(whole_millis(super::WAIT)), "one wait in all");
+    }
+
+    #[test]
+    fn a_look_at_a_home_whose_daemon_writes_no_api_json_says_how_far_the_start_is() {
+        let home = Home::new("client").expect("a home of the test");
+        let clock = standing();
+        let passes = |by| moves(&clock, by);
+        let start = clock.now();
+        let none = Client::find_started_by(home.folder(), &clock, &passes)
+            .expect_err("the home has no daemon");
+        assert_eq!((Starts::of(&none), clock.now()), (None, start), "{none:?}");
+        says_that_it_starts(home.folder());
+        let error = Client::find_started_by(home.folder(), &clock, &passes)
+            .expect_err("the daemon still starts");
+        let step = Step::Reads { read: 40, of: 1800 };
+        assert_eq!(Starts::of(&error), Some(Starts { step }), "{error:?}");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        let waited = clock.now().since(start).map(u64::from);
+        assert_eq!(waited, Some(whole_millis(super::WAIT)));
+    }
+
+    #[test]
+    fn a_busy_daemon_that_does_not_start_is_asked_once() {
+        let home = Home::new("client").expect("a home of the test");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let port = listener.local_addr().expect("a bound port").port();
+        api_file(home.folder(), port, 7, 8);
+        let _lock = running(home.folder());
+        let _heard = serve(listener, 8, vec![(503, IT_STARTS.to_owned())]);
+        let answered = Client::find(home.folder())
+            .expect("the client of api.json")
+            .get_by(
+                &standing(),
+                &|_| panic!("the look waits"),
+                "/v1/installation",
+            )
+            .expect("the daemon answers");
+        assert_eq!(answered.status, 503);
     }
 
     #[test]

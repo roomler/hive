@@ -5,8 +5,9 @@
 //! and gives it to the command in `Call::look`, so the steps below are the same for every look and
 //! a command writes only its own asks:
 //!
-//! 1. It finds the daemon of the home through `api.json` ([`super::client::Client::find`]). The
-//!    home is `HIVE_HOME` where it is set, as a command line of a live play of the test kit has it
+//! 1. It finds the daemon of the home through `api.json` ([`super::client::Client::find_started`]).
+//!    One that says that it starts is waited for, up to ten seconds, and the look then says how far
+//!    the start is (the module doc of [`super::client`], The wait). The home is `HIVE_HOME` where it is set, as a command line of a live play of the test kit has it
 //!    (B06's note), and the person's own home otherwise.
 //! 2. It asks `GET /v1/installation` first, whose type holds no closed list and no record of
 //!    `hive-core`, and holds `api.major` and `api.revision` against its own (B05's note):
@@ -55,7 +56,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hive_api::contract::error::Problem;
+use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::query::ProjectSet;
 use hive_api::contract::resource::Resource;
 use hive_api::contract::routes::route;
@@ -66,10 +67,15 @@ use hive_tui::narrow::{self, NotAProject};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::client::{Api, NoPort, NotTheDaemon, NothingListens, Silent, within};
+use super::client::{Api, NoPort, NotTheDaemon, NothingListens, Silent, Starts, within};
 use super::code::Code;
 use super::out::text::printable;
 use crate::daemon::home::NotOwn;
+use crate::daemon::starting::Step;
+
+/// The first words of the message of a daemon that starts (`daemon/listen/front.rs`). It is said as it
+/// is: the daemon refused nothing that would not pass in a moment.
+const STARTS: &str = "Hive starts";
 
 /// Why a look did not get its answer.
 #[derive(Debug)]
@@ -90,6 +96,12 @@ pub enum Fault {
     NoPort {
         /// The wait.
         wait: Duration,
+    },
+    /// The daemon of the home still starts, and wrote no `api.json` within the wait of a look
+    /// ([`Starts`]). Code 3: no daemon answers.
+    Starts {
+        /// How far the start is.
+        step: Step,
     },
     /// The `api.json` of the home is not the user's own. Code 1.
     NotOwn {
@@ -136,9 +148,10 @@ impl Fault {
     /// The code that the command ends with.
     pub fn code(&self) -> Code {
         match self {
-            Self::NoDaemon { .. } | Self::NotTheDaemon { .. } | Self::NoPort { .. } => {
-                Code::NoDaemon
-            }
+            Self::NoDaemon { .. }
+            | Self::NotTheDaemon { .. }
+            | Self::NoPort { .. }
+            | Self::Starts { .. } => Code::NoDaemon,
             Self::Refused { problem, .. } => Code::of(problem.error),
             Self::Version { .. } | Self::Unread { newer: true, .. } => Code::Version,
             Self::NotAProject(_) => Code::Words,
@@ -169,11 +182,18 @@ impl Fault {
                 "The daemon of this home runs, and opened no port within {}.",
                 within(*wait)
             ),
+            Self::Starts { step } => format!("{STARTS}: {step}. Ask again in a moment."),
             Self::NotOwn { home, why } => format!(
                 "The api.json of {} is not this user's own: {}.",
                 printable(&home.display().to_string()),
                 printable(why)
             ),
+            Self::Refused {
+                status: 503,
+                problem,
+            } if problem.error == ErrorCode::Busy && problem.message.starts_with(STARTS) => {
+                printable(&problem.message).into_owned()
+            }
             Self::Refused { status, problem } => format!(
                 "The daemon refused with {status} {}: {}",
                 problem.error,
@@ -444,6 +464,9 @@ pub fn found(home: &Path, error: &io::Error) -> Fault {
             why: why.to_string(),
         };
     }
+    if let Some(Starts { step }) = Starts::of(error) {
+        return Fault::Starts { step };
+    }
     if error.kind() == io::ErrorKind::NotFound {
         return Fault::NoDaemon {
             home: home.to_owned(),
@@ -605,6 +628,38 @@ mod tests {
             "{}",
             fault.sentence()
         );
+    }
+
+    #[test]
+    fn a_daemon_that_starts_is_said_to_start_and_not_to_refuse() {
+        let step = Step::Reads { read: 40, of: 1800 };
+        // As the front of a start words it (`daemon/listen/front.rs`).
+        let says = format!("Hive starts: {step}. Ask again in a moment.");
+        let busy = |message: &str| Answered {
+            status: 503,
+            body: json!({"error": "busy", "message": message, "parameter": null, "cursor": null})
+                .to_string()
+                .into_bytes(),
+        };
+        let fault = |answered| {
+            Look::open(&Daemon::new(vec![Ok(answered)]), None)
+                .err()
+                .expect("a busy daemon is no look")
+        };
+        let starts = fault(busy(&says));
+        assert_eq!(
+            (starts.sentence(), starts.code()),
+            (says.clone(), Code::Failed)
+        );
+        let refuses = fault(busy("Too many streams."));
+        assert_eq!(
+            refuses.sentence(),
+            "The daemon refused with 503 busy: Too many streams."
+        );
+        // No `api.json` came within the wait.
+        let error = io::Error::new(io::ErrorKind::NotFound, Starts { step });
+        let none = found(Path::new("home"), &error);
+        assert_eq!((none.sentence(), none.code()), (says, Code::NoDaemon));
     }
 
     #[test]
