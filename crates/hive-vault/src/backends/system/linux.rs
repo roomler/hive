@@ -15,7 +15,8 @@
 //!
 //! Each call blocks its thread until the answer came ([`calls`]) and runs on a runtime of `zbus`, so
 //! they are made on a thread that is no worker of another runtime. They are `OpenSession` with the
-//! algorithm `plain` and `Close`, `ReadAlias("default")`, `SearchItems` of the collection with the
+//! algorithm `plain` and `Close`, `ReadAlias("default")`, which is also the
+//! first call of a connection, `SearchItems` of the collection with the
 //! two attributes and no fewer, `CreateItem` with `replace`, `GetSecret`, `Delete`, `Unlock`, and
 //! `Prompt` where a person is there. Nothing lists the items of a collection.
 //!
@@ -231,7 +232,7 @@ impl SecretService {
         }
         .map_err(|error| unconnected(&error))?;
         let store = Self { bus, interaction };
-        match store.open_session() {
+        match store.first_call().and_then(|()| store.open_session()) {
             Ok(_) => Ok(store),
             Err(error) => Err(unopened(&error)),
         }
@@ -256,6 +257,17 @@ impl SecretService {
 
     fn session(&self) -> Result<Session<'static>, BackendError> {
         self.open_session().map_err(|error| failed(&error))
+    }
+
+    /// The first call of the connection to the service, which asks for the default collection and
+    /// leaves the answer. gnome-keyring enters a new connection in its list of clients beside the
+    /// first call, and under load it runs that call before. `OpenSession` then ends the daemon of
+    /// the person, and with it what it held unlocked. This call only reads, and is answered with
+    /// no collection at worst.
+    fn first_call(&self) -> zbus::Result<()> {
+        self.bus_proxy(SERVICE_PATH, SERVICE_INTERFACE)?
+            .call_method("ReadAlias", &("default",))
+            .map(drop)
     }
 
     /// A session of the service, with the error of the bus as it came.

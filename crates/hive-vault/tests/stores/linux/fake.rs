@@ -55,6 +55,7 @@ pub struct Asked {
 struct State {
     setting: Setting,
     asked: Asked,
+    first: Option<&'static str>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -90,6 +91,7 @@ impl Fake {
         let state = Arc::new(Mutex::new(State {
             setting,
             asked: Asked::default(),
+            first: None,
         }));
         // The builder takes the name once the objects are served and their calls are listened for. A
         // server that starts on a connection that is there says nothing of when it listens, and
@@ -147,6 +149,11 @@ impl Fake {
         lock(&self.state).asked.clone()
     }
 
+    /// The first call to the service itself, or none.
+    pub fn first(&self) -> Option<&'static str> {
+        lock(&self.state).first
+    }
+
     /// Sets how the person answers a prompt from now on.
     pub fn person_dismisses(&self, dismisses: bool) {
         lock(&self.state).setting.person_dismisses = dismisses;
@@ -164,7 +171,9 @@ impl Service {
         _algorithm: String,
         _input: OwnedValue,
     ) -> zbus::fdo::Result<(Value<'static>, OwnedObjectPath)> {
-        if lock(&self.state).setting.refuses_sessions {
+        let mut state = lock(&self.state);
+        state.first.get_or_insert("OpenSession");
+        if state.setting.refuses_sessions {
             return Err(zbus::fdo::Error::AccessDenied(
                 "the fake refuses every session".to_owned(),
             ));
@@ -173,6 +182,7 @@ impl Service {
     }
 
     fn read_alias(&self, _name: String) -> OwnedObjectPath {
+        lock(&self.state).first.get_or_insert("ReadAlias");
         path(COLLECTION)
     }
 
