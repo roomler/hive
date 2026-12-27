@@ -2,6 +2,7 @@
 //! and the person told where it runs, tries on for as long as it may run, and has the end stand again, once, whoever
 //! ended the harness and whenever the daemon was killed. All the while the session is held as a launched one.
 
+use hive::daemon::inbox::uninterrupted::{Became, NotInterrupted};
 use hive::daemon::inbox::unstopped::{Harness, NotStopped, Still};
 use hive_core::event::session::Resumed;
 use hive_testkit::fake::orphan::kill;
@@ -14,6 +15,9 @@ struct Told {
     memory: Arc<Memory>,
     of: Mutex<Vec<NotStopped>>,
     over: Mutex<Vec<EventId>>,
+    /// What the part said of the interrupts that did not arrive, and those that it said arrived.
+    interrupts: Mutex<Vec<(EventId, Became)>>,
+    arrived: Mutex<Vec<EventId>>,
     /// Whether what the part says is written only once the test runs [`Told::later`].
     waits: bool,
     later: Mutex<Vec<(NotStopped, Still)>>,
@@ -22,6 +26,8 @@ struct Told {
     refused: AtomicUsize,
     /// Whether a job of the thread that does the commands of a session waits, while the others go on.
     holds: AtomicBool,
+    /// Whether the writer takes no job of that thread.
+    loses: AtomicBool,
     /// How many milliseconds after now the resume stands, as where the clock was set back since.
     ahead: AtomicU64,
 }
@@ -32,11 +38,14 @@ impl Told {
             memory: Arc::clone(memory),
             of: Mutex::default(),
             over: Mutex::default(),
+            interrupts: Mutex::default(),
+            arrived: Mutex::default(),
             waits,
             later: Mutex::default(),
             refuses: AtomicBool::new(false),
             refused: AtomicUsize::new(0),
             holds: AtomicBool::new(false),
+            loses: AtomicBool::new(false),
             ahead: AtomicU64::new(0),
         })
     }
@@ -120,6 +129,9 @@ impl Write for Told {
         while by_session && self.holds.load(Ordering::SeqCst) {
             let _ = pause.recv_timeout(Duration::from_millis(10));
         }
+        if by_session && self.loses.load(Ordering::SeqCst) {
+            return Err(NotWritten::Lost);
+        }
         self.memory.write(job)
     }
 
@@ -145,6 +157,21 @@ impl Write for Told {
             return Err(NotWritten::Lost);
         }
         self.over.lock().expect("the list").push(cause);
+        Ok(())
+    }
+
+    fn not_interrupted(&self, told: NotInterrupted) -> Result<(), NotWritten> {
+        if self.refuses.load(Ordering::SeqCst) {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            return Err(NotWritten::Lost);
+        }
+        let mut interrupts = self.interrupts.lock().expect("the list");
+        interrupts.push((told.interrupt, told.became));
+        Ok(())
+    }
+
+    fn interrupt_over(&self, _: SessionId, _: AgentId, cause: EventId) -> Result<(), NotWritten> {
+        self.arrived.lock().expect("the list").push(cause);
         Ok(())
     }
 
@@ -1518,3 +1545,5 @@ fn a_launch_cut_before_its_keeper_started_ends_once_as_one_that_did_not_begin() 
     assert_eq!(ends(&daemon), ["lost"]);
     assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted]);
 }
+
+mod uninterrupted;

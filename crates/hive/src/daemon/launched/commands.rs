@@ -86,7 +86,8 @@ use hive_claude::steer::begins_anew;
 
 use super::keeper::{REACH, Reach};
 use super::part::{
-    Act, Kept, Launching, Pending, Shared, What, each_stored, keep_launching, keep_pending,
+    Act, Kept, Launching, Pending, Shared, What, each_stored, keep_interrupt, keep_launching,
+    keep_pending,
 };
 use super::spawn::left_behind;
 use crate::daemon::diagnostics::Diagnostics;
@@ -860,7 +861,12 @@ impl Recording {
                 },
             )),
             What::Stop(_) => Some(keep_pending(&folder, &Pending::Stop { event: id })),
-            What::Interrupt(_) | What::Answer(..) | What::NotBegun(_) => None,
+            // For the next start to tell of alone. One that the disk does not take is done all the same.
+            What::Interrupt(_) => {
+                let session = folder.parent().unwrap_or(&folder);
+                keep_interrupt(session, id).ok().map(Ok)
+            }
+            What::Answer(..) | What::NotBegun(_) => None,
         };
         let pending = match kept.transpose() {
             Ok(pending) => pending,
