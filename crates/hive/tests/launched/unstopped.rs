@@ -159,11 +159,11 @@ impl Write for Told {
 struct Case {
     daemon: Daemon,
     told: Arc<Told>,
-    /// What the parts of the case handed the intake.
-    taken: Arc<Taken>,
     session: SessionId,
     folder: PathBuf,
     record: Record,
+    /// What the parts of the case took of the streams.
+    taken: Arc<Taken>,
     /// The reach of the keeper, by which it answers again.
     own: Vec<u8>,
     kit: PathBuf,
@@ -198,10 +198,10 @@ impl Case {
         Self {
             daemon,
             told,
-            taken: Arc::new(Taken::default()),
             session,
             folder,
             record,
+            taken: Arc::new(Taken::default()),
             own,
             kit,
             _ends: ends,
@@ -265,10 +265,32 @@ impl Case {
         });
     }
 
+    /// Waits until the part said that the last end in the log takes away what the person was told, which it says last.
+    fn goes_with_its_end(&self) {
+        self.daemon
+            .within("what was told goes with the end that stands", || {
+                let end = of_kind(&self.daemon, "session.ended").pop();
+                let over = self.told.over.lock().expect("the list");
+                end.is_some_and(|end| over.last() == Some(&end.id))
+            });
+    }
+
+    /// The process of the keeper.
+    fn keeper(&self) -> u32 {
+        let reach: Reach = serde_json::from_slice(&self.own).expect("the reach reads");
+        reach.keeper
+    }
+
+    /// Has the daemon go by a clock that the test moves by hand.
+    fn by_hand(&mut self) -> Arc<SimulatedClock> {
+        let clock = Arc::new(SimulatedClock::new(at()));
+        self.daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+        clock
+    }
+
     /// Kills the keeper, and the harness where it outlived it.
     fn both_are_killed(&self) {
-        let reach: Reach = serde_json::from_slice(&self.own).expect("the reach reads");
-        for process in [reach.keeper, self.record.harness] {
+        for process in [self.keeper(), self.record.harness] {
             kill(process);
             assert!(gone_within(process), "a killed process runs on");
         }
@@ -309,6 +331,11 @@ impl Case {
             self.told.found() == [Harness::Runs(self.record.harness)]
         });
     }
+}
+
+/// Moves `clock` on by a second.
+fn passes(clock: &SimulatedClock) {
+    clock.advance(hive_core::time::Duration::from_millis(1_000).expect("a second"));
 }
 
 /// The harness of the case runs, and nobody ends it but the test: the keeper still holds it.
@@ -366,7 +393,10 @@ fn a_stop_that_no_keeper_takes_takes_no_end_of_a_harness_that_runs_and_is_tried_
         stops[2].actor, stops[0].actor,
         "the end is by who stopped it"
     );
-    assert_eq!(left_pending(&case.folder), 0);
+    // The take-up may have let the session go, and the stop then finds that at its next try.
+    case.daemon.within("the stop is kept no longer", || {
+        left_pending(&case.folder) == 0
+    });
     assert!(
         !case.told.over.lock().expect("the list").is_empty(),
         "what was told goes"
@@ -497,37 +527,187 @@ fn a_stop_whose_record_is_not_kept_is_told_to_nobody() {
         .within("the stop is done", || part.held().is_empty());
 }
 
-/// The harness is gone and its keeper answers nothing: the end stands at once, by the stop, and is no second one once the
-/// keeper answers again. The session is held until then, since a process of its tree may run on.
+/// The harness is gone and its keeper answers nothing: the end stands at once, by the stop. The session is held until the
+/// bound of the stop, since a process of its tree may run on. Then the keeper is ended, by its id and its start, and the
+/// session is let go. A keeper that recorded no start of itself is not ended by its id alone: the stop is left, the session
+/// is held, and the stop is done once the keeper answers.
 #[test]
-fn the_end_stands_once_the_harness_is_gone_though_its_keeper_answers_nothing() {
-    let case = Case::new("launched-part-keeper-hangs", false);
-    let mut harness = waiting();
+fn a_keeper_that_answers_nothing_once_its_harness_is_gone_is_ended_at_the_bound_of_the_stop() {
+    for named in [true, false] {
+        let case = Case::new("launched-part-keeper-hangs", false);
+        let mut harness = waiting();
+        let runs = Harness::Runs(case.holds(&harness).harness);
+        let record = harness.record(case.record);
+        let keeper_start = record.keeper_start.filter(|_| named);
+        tree_left(
+            &case.folder,
+            &Record {
+                keeper_start,
+                ..record
+            },
+        );
+        let part = case.starts();
+        case.stops(&part);
+        case.tells(&[runs]);
+        assert!(harness.runs());
+        drop(harness);
+        case.daemon.within("the end stands", || {
+            case.end() == Some(EndCause::Stopped {})
+        });
+        case.daemon.within("what was told goes", || {
+            !case.told.over.lock().expect("the list").is_empty()
+        });
+        if named {
+            case.lets_go(&part);
+            assert!(gone_within(case.keeper()), "the keeper runs on");
+            assert!(!case.folder.join(KEPT).exists());
+        } else {
+            case.daemon.within("the stop is given up at its bound", || {
+                case.daemon
+                    .diagnosed()
+                    .contains("is left to the next start")
+            });
+            let runs = hive_testkit::fake::orphan::runs(case.keeper());
+            assert!(
+                runs.expect("the system tells it"),
+                "a process is ended by its id alone"
+            );
+            assert!(case.is_held(&part));
+            drop(part);
+            case.answers();
+            let last = case.starts_within(ACT_MOST);
+            case.daemon
+                .within("the stop is done", || last.held().is_empty());
+        }
+        assert_eq!(recorded(&case.daemon, "session.ended"), 2);
+        assert_eq!(case.told.found(), [runs]);
+    }
+}
+
+/// A keeper is gone without a word while its harness runs on, and nobody stopped the session: no end of it is written for as
+/// long as the harness runs or may run, whether the keeper goes under the daemon or before its start. Once the harness is
+/// gone the session is lost, as any other.
+#[test]
+fn a_session_whose_keeper_went_is_lost_only_once_its_harness_is_gone() {
+    for before in [false, true] {
+        let mut case = Case::new("launched-part-keeper-went", false);
+        case.answers();
+        let mut harness = waiting();
+        // Nothing is ended by the id alone, so the harness outlives the start as well.
+        let record = harness.record(case.record);
+        tree_left(
+            &case.folder,
+            &Record {
+                start: None,
+                ..record
+            },
+        );
+        let clock = case.by_hand();
+        if before {
+            case.both_are_killed();
+        }
+        let part = case.starts();
+        if !before {
+            case.is_followed();
+            case.both_are_killed();
+        }
+        case.daemon
+            .within("the part says why it writes no end", || {
+                passes(&clock);
+                let said = case.daemon.diagnosed();
+                said.contains("so the session is kept and asked again")
+                    || (!before && said.contains("its harness runs or may run"))
+            });
+        for _ in 0..200 {
+            passes(&clock);
+        }
+        assert_eq!(recorded(&case.daemon, "session.ended"), 0, "{before}");
+        assert!(harness.runs() && case.is_held(&part));
+        // It goes on, so its loss is no earlier than that.
+        let on = clock.now();
+        let after = on.since(at()).expect("a later time").as_millis();
+        let prompt = r#","prompt":"Go on.""#;
+        let of = id_in(&case.folder);
+        let versions = part.versions();
+        hook_after(
+            &case.daemon,
+            versions,
+            after,
+            &of,
+            "UserPromptSubmit",
+            prompt,
+        );
+        drop(harness);
+        case.daemon.within("the end is written", || {
+            passes(&clock);
+            case.end() == Some(EndCause::Lost {})
+        });
+        case.goes_with_its_end();
+        let end = of_kind(&case.daemon, "session.ended").remove(0);
+        assert_eq!(end.at, on, "{before}: the loss is not at its last sign");
+    }
+}
+
+/// An end that nobody asked for takes away what the person was told as well, of an interrupt for one: that of a harness
+/// that ends while the part follows it, which the part writes, and the one that a hook of the harness told before.
+#[test]
+fn an_end_by_itself_takes_away_what_the_person_was_told() {
+    for hooked in [false, true] {
+        let case = Case::new("launched-part-own-over", false);
+        case.answers();
+        let part = case.starts_within(ACT_MOST);
+        case.is_followed();
+        if hooked {
+            let of = id_in(&case.folder);
+            hook(
+                &case.daemon,
+                &part,
+                &of,
+                "SessionEnd",
+                r#","reason":"other""#,
+            );
+        }
+        assert!(case.told.over.lock().expect("the list").is_empty());
+        kill(case.record.harness);
+        case.goes_with_its_end();
+        assert_eq!(recorded(&case.daemon, "session.ended"), 1, "{hooked}");
+    }
+}
+
+/// The keeper went while a stop was meant, and a prompt of the person took that stop back and reached nobody. Once the
+/// harness is gone the end of the session is written all the same.
+#[test]
+fn a_session_whose_stop_was_taken_back_is_lost_once_its_harness_is_gone() {
+    let mut case = Case::new("launched-part-taken-back", false);
+    case.answers();
+    let harness = waiting();
     let runs = Harness::Runs(case.holds(&harness).harness);
-    let part = case.starts();
+    let clock = case.by_hand();
+    let part = case.starts_within(ACT_MOST);
+    case.is_followed();
+    let _ = busy_keeper(&case.folder);
     case.stops(&part);
     case.tells(&[runs]);
-    assert!(harness.runs());
-    drop(harness);
-    case.daemon.within("the end stands", || {
-        case.end() == Some(EndCause::Stopped {})
-    });
-    case.daemon.within("what was told goes", || {
+    case.both_are_killed();
+    // No try of the stop comes while the clock stands.
+    case.asks(&part, "sessions.prompt", &text(COUNT));
+    case.daemon.within("the stop is taken back", || {
         !case.told.over.lock().expect("the list").is_empty()
     });
-    case.daemon.within("the stop is given up at its bound", || {
-        case.daemon
-            .diagnosed()
-            .contains("is left to the next start")
-    });
-    assert!(case.is_held(&part));
-    drop(part);
-    case.answers();
-    let last = case.starts_within(ACT_MOST);
     case.daemon
-        .within("the stop is done", || last.held().is_empty());
-    assert_eq!(recorded(&case.daemon, "session.ended"), 2);
-    assert_eq!(case.told.found(), [runs]);
+        .within("the part says why it writes no end", || {
+            // The follower asks a keeper that closed its ask again after a pause by this clock.
+            passes(&clock);
+            case.daemon
+                .diagnosed()
+                .contains("its harness runs or may run")
+        });
+    assert_eq!(case.end(), None);
+    drop(harness);
+    case.daemon.within("the end is written", || {
+        passes(&clock);
+        case.end() == Some(EndCause::Lost {})
+    });
 }
 
 /// A daemon that is killed between the stop and its end, and starts again while the keeper still takes no ask, holds the
@@ -635,9 +815,7 @@ fn a_session_that_went_on_after_a_stop_that_failed_is_lost_as_any_other() {
 #[test]
 fn what_was_not_written_of_a_harness_is_told_again() {
     let mut case = Case::new("launched-part-told-again", false);
-    let clock = Arc::new(SimulatedClock::new(at()));
-    case.daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
-    let passes = || clock.advance(hive_core::time::Duration::from_millis(1_000).expect("a second"));
+    let clock = case.by_hand();
     case.told.refuses.store(true, Ordering::SeqCst);
     let part = case.starts();
     case.stops(&part);
@@ -648,7 +826,7 @@ fn what_was_not_written_of_a_harness_is_told_again() {
     });
     assert_eq!(case.told.found(), []);
     case.daemon.within("it is told at each try", || {
-        passes();
+        passes(&clock);
         case.told.refused.load(Ordering::SeqCst) > 3
     });
     let said = case.daemon.diagnosed();
@@ -657,12 +835,12 @@ fn what_was_not_written_of_a_harness_is_told_again() {
     }
     case.told.refuses.store(false, Ordering::SeqCst);
     case.daemon.within("the part finds the harness alive", || {
-        passes();
+        passes(&clock);
         case.told.found() == [Harness::Runs(case.record.harness)]
     });
     case.answers();
     case.daemon.within("the stop is done", || {
-        passes();
+        passes(&clock);
         part.held().is_empty()
     });
 }
@@ -843,7 +1021,7 @@ fn a_record_that_another_hand_changed_has_nothing_ended_and_no_session_let_go() 
             passes();
             part.held().is_empty()
         });
-        assert!(!harness.runs(), "{how}: the harness runs on");
+        assert!(gone_within(harness.0.id()), "{how}: the harness runs on");
         assert!(other.runs(), "{how}: another process is ended");
         assert_eq!(case.end(), Some(EndCause::Stopped {}), "{how}");
     }
@@ -857,8 +1035,7 @@ fn a_stop_ends_a_harness_that_outlived_its_keeper() {
     case.answers();
     let mut harness = waiting();
     case.holds(&harness);
-    let clock = Arc::new(SimulatedClock::new(at()));
-    case.daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+    let clock = case.by_hand();
     let part = case.starts();
     case.is_followed();
     case.both_are_killed();
@@ -925,100 +1102,148 @@ fn the_bound_of_a_stop_counts_from_the_end_of_its_harness() {
     let mut case = Case::new("launched-part-counts", false);
     let harness = waiting();
     let runs = Harness::Runs(case.holds(&harness).harness);
-    let clock = Arc::new(SimulatedClock::new(at()));
-    case.daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
-    let passes = |millis| {
-        clock.advance(hive_core::time::Duration::from_millis(millis).expect("a duration"));
-    };
+    let clock = case.by_hand();
     let part = case.starts_within(MOST);
     case.stops(&part);
     case.tells(&[runs]);
-    let left = || {
-        case.daemon
-            .diagnosed()
-            .contains("is left to the next start")
+    let goes_on = || {
+        clock.advance(hive_core::time::Duration::from_millis(STEP).expect("a duration"));
     };
     let since = |then| {
         let passed = clock.now().since(then);
         passed.map_or(0, |passed| passed.as_millis())
     };
+    let bound = || case.daemon.diagnosed().contains("the keeper is ended");
     // Each try is told, so the tries until twice the bound is over are counted by a log that takes none.
     case.told.refuses.store(true, Ordering::SeqCst);
     let mut tries = 0;
     while since(at()) <= 2 * MOST {
         tries += 1;
         case.daemon.within("the stop is tried again", || {
-            passes(STEP);
+            goes_on();
             case.told.refused.load(Ordering::SeqCst) >= tries
         });
     }
     assert!(tries > 1, "the stop is tried once");
-    assert!(!left(), "a stop is given up while its harness runs");
+    assert!(!bound(), "a keeper is ended while its harness runs");
     case.told.refuses.store(false, Ordering::SeqCst);
     drop(harness);
     let gone = clock.now();
     case.daemon.within("the end stands", || {
-        passes(STEP);
+        goes_on();
         !case.told.over.lock().expect("the list").is_empty()
     });
-    case.daemon.within("the stop is given up at its bound", || {
-        passes(STEP);
-        left()
+    case.daemon.within("the bound of the stop comes", || {
+        goes_on();
+        bound()
     });
     let passed = since(gone);
-    assert!(passed >= MOST, "given up after {passed} ms");
-    drop(part);
-    case.answers();
+    assert!(passed >= MOST, "ended after {passed} ms");
+    case.daemon.within("the session is let go", || {
+        goes_on();
+        part.held().is_empty()
+    });
 }
 
-/// The whole folder of a session is removed while its harness runs. That is no end of it: the session stays held with its
-/// rules, the stop of the person is told as one that was not carried out, and once the harness ended the session is let
-/// go. The clock stands but for the tries.
+/// The whole folder of a session is removed while its harness runs, and the person stops the session. The part writes what
+/// it knows of the session there again, and the stop ends the harness. Where the record names no start of the harness,
+/// nothing is ended by its id alone: the session stays held with its rules, also over a start of the daemon, and the
+/// person is told, until the harness ended. So it is where the folder goes after the stop, which is then kept anew.
 #[test]
-fn a_session_whose_folder_is_gone_is_held_until_its_harness_ended() {
-    let mut case = Case::new("launched-part-no-folder", false);
+fn a_stop_ends_the_harness_of_a_session_whose_folder_is_gone() {
+    for (named, stopped_first) in [(true, false), (false, false), (false, true)] {
+        let of = format!("named: {named}, stopped first: {stopped_first}");
+        let mut case = Case::new("launched-part-no-folder", false);
+        case.answers();
+        let mut harness = waiting();
+        let record = harness.record(case.record);
+        let start = record.start.filter(|_| named);
+        tree_left(&case.folder, &Record { start, ..record });
+        let clock = case.by_hand();
+        let rules = id_in(&case.folder);
+        let part = case.starts();
+        case.is_followed();
+        case.both_are_killed();
+        let unknown = Harness::Unknown(Some(record.harness));
+        if stopped_first {
+            case.stops(&part);
+            case.tells(&[unknown]);
+        }
+        std::fs::remove_dir_all(&case.folder).expect("the folder of the session");
+        if !stopped_first {
+            case.stops(&part);
+        }
+        if named {
+            case.daemon.within("the session is let go", || {
+                passes(&clock);
+                part.held().is_empty()
+            });
+            assert!(gone_within(harness.0.id()), "the harness runs on");
+        } else {
+            case.daemon.within("the folder is written again", || {
+                passes(&clock);
+                let said = case.daemon.diagnosed();
+                case.told.found() == [unknown] && said.contains("is written there again")
+            });
+            assert_eq!(left_pending(&case.folder), 1, "{of}: the stop is kept");
+            drop(part);
+            let tries = || case.daemon.diagnosed().matches("is not done yet").count();
+            let before = tries();
+            let part = case.starts();
+            case.daemon.within("the next start tries the stop too", || {
+                passes(&clock);
+                tries() > before
+            });
+            for _ in 0..200 {
+                passes(&clock);
+            }
+            assert!(harness.runs(), "a process is ended by its id alone");
+            let versions = part.versions();
+            assert!(versions.of(HARNESS, rules.as_str()).is_some(), "its rules");
+            assert_eq!(part.held(), [case.session]);
+            assert!(case.told.over.lock().expect("the list").is_empty());
+            drop(harness);
+            case.daemon.within("the session is let go", || {
+                passes(&clock);
+                part.held().is_empty()
+            });
+        }
+        assert_eq!(case.end(), Some(EndCause::Stopped {}), "{of}");
+        assert!(!case.told.over.lock().expect("the list").is_empty());
+    }
+}
+
+/// The folder of a session and its harness are both gone as the person stops it: nothing runs that the part would have to
+/// know again, so it writes nothing there, and the session is let go.
+#[test]
+fn nothing_is_written_again_of_a_session_whose_harness_went_with_its_folder() {
+    let mut case = Case::new("launched-part-both-gone", false);
     case.answers();
-    let mut harness = waiting();
+    let harness = waiting();
     case.holds(&harness);
-    let clock = Arc::new(SimulatedClock::new(at()));
-    case.daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
-    let named = id_in(&case.folder);
+    let clock = case.by_hand();
     let part = case.starts();
     case.is_followed();
     case.both_are_killed();
     std::fs::remove_dir_all(&case.folder).expect("the folder of the session");
-    case.stops(&part);
-    let passes = || {
-        clock.advance(hive_core::time::Duration::from_millis(1_000).expect("a second"));
-    };
-    case.daemon
-        .within("the part says that it does not know", || {
-            passes();
-            case.told.found() == [Harness::Unknown(None)]
-        });
-    for _ in 0..200 {
-        passes();
-    }
-    assert!(harness.runs(), "a process is ended by a guess");
-    let versions = part.versions();
-    assert!(versions.of(HARNESS, named.as_str()).is_some(), "its rules");
-    assert_eq!(part.held(), [case.session]);
-    assert!(case.told.over.lock().expect("the list").is_empty());
     drop(harness);
+    case.stops(&part);
     case.daemon.within("the session is let go", || {
-        passes();
+        passes(&clock);
         part.held().is_empty()
     });
     assert_eq!(case.end(), Some(EndCause::Stopped {}));
-    assert!(!case.told.over.lock().expect("the list").is_empty());
+    let said = case.daemon.diagnosed();
+    assert!(!said.contains("is written there again"), "{said}");
+    assert!(!case.folder.join(KEPT).exists());
 }
 
 /// The part that launched a session knows its harness from the launch on, and needs no start for it: the whole folder is
-/// removed under the keeper and the harness that run, the stop finds no keeper, and the session stays held until the
-/// harness ended. Windows removes no folder whose files a process holds open.
+/// removed under the keeper and the harness that run, and the stop ends both all the same. Windows removes no folder whose
+/// files a process holds open.
 #[cfg(unix)]
 #[test]
-fn the_part_that_launched_a_session_holds_it_though_its_folder_is_gone() {
+fn the_part_that_launched_a_session_stops_it_though_its_folder_is_gone() {
     let home = Home::new("launched-part-launched").expect("a folder");
     let _ends = Ends(home.folder().to_owned());
     let kit = installed(home.folder());
@@ -1030,17 +1255,266 @@ fn the_part_that_launched_a_session_holds_it_though_its_folder_is_gone() {
     let nothing = serde_json::json!({});
     let asked = daemon.ask(&launched, "sessions.stop", Some(session), &nothing);
     asked.unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
-    daemon.within("the stop is not done", || {
-        daemon
-            .diagnosed()
-            .contains("is not done yet: its harness may still run")
-    });
-    let runs = hive_testkit::fake::orphan::runs(record.harness);
-    assert!(runs.expect("the system tells it"), "the harness ended");
-    assert_eq!(launched.held(), [session]);
-    for process in [reach.keeper, record.harness] {
-        kill(process);
-        assert!(gone_within(process), "a killed process runs on");
-    }
     daemon.within("the session is let go", || launched.held().is_empty());
+    for process in [record.harness, reach.keeper] {
+        assert!(gone_within(process), "a process of the session runs on");
+    }
+}
+
+/// A record that does not read, or that names its harness by no start while a process holds its id, is that of a harness
+/// that may run, until the system was started since it was written: then nothing of it runs, and a start of the daemon
+/// lets the session go, with its end.
+#[test]
+fn a_record_that_names_no_harness_holds_no_session_over_a_start_of_the_system() {
+    let mut other = waiting();
+    for reads in [true, false] {
+        let case = Case::new("launched-part-older", false);
+        case.answers();
+        case.both_are_killed();
+        let waits = if reads {
+            let record = other.record(case.record);
+            tree_left(
+                &case.folder,
+                &Record {
+                    start: None,
+                    ..record
+                },
+            );
+            "names by no start"
+        } else {
+            std::fs::write(case.folder.join(TREE), "").expect("the record");
+            "until that file is removed"
+        };
+        a_start_of_the_system_lets_it_go(&case, waits, other.0.id());
+    }
+    assert!(other.runs(), "a process is ended by its id alone");
+}
+
+/// The part of the case holds its session, which its log says with the words `waits`, until the record is older than the
+/// system's start. The system then gave the id of the keeper to the process `other`, which holds nothing up.
+fn a_start_of_the_system_lets_it_go(case: &Case, waits: &str, other: u32) {
+    let part = case.starts();
+    case.daemon
+        .within("the part says why it holds the session", || {
+            case.daemon.diagnosed().contains(waits)
+        });
+    assert!(case.is_held(&part) && case.end().is_none());
+    drop(part);
+    reach_left(&case.folder, other);
+    is_of_long_ago(&case.folder);
+    let part = case.starts();
+    case.lets_go(&part);
+    assert_eq!(case.end(), Some(EndCause::Lost {}));
+}
+
+/// Has what the keeper left in `folder` be written long before the system started.
+fn is_of_long_ago(folder: &Path) {
+    for path in [folder.join(TREE), folder.join(REACH)] {
+        let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) else {
+            continue;
+        };
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400);
+        file.set_modified(long_ago).expect("the time of the file");
+    }
+}
+
+/// What a record of the tree tells of the harness.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tells {
+    /// Its id and its start.
+    All,
+    /// Its id alone, as one of an earlier build.
+    NoStart,
+    /// Nothing: it does not read.
+    Nothing,
+}
+
+/// A clock that was put forward makes each record look older than the start of the system. The keeper is asked first all
+/// the same, whatever the record tells: one that answers has its session held and followed, and a stop ends it.
+#[test]
+fn a_keeper_that_answers_holds_its_session_whatever_the_age_of_the_record() {
+    for tells in [Tells::All, Tells::NoStart, Tells::Nothing] {
+        let mut case = Case::new("launched-part-answers-older", false);
+        case.answers();
+        match tells {
+            Tells::All => {}
+            Tells::NoStart => {
+                let record = Record {
+                    start: None,
+                    keeper_start: None,
+                    ..case.record
+                };
+                tree_left(&case.folder, &record);
+            }
+            Tells::Nothing => std::fs::write(case.folder.join(TREE), "").expect("the record"),
+        }
+        let years = hive_core::time::Duration::from_millis(100 * 365 * 86_400_000);
+        let ahead = SystemClock
+            .now()
+            .checked_add(years.expect("a duration"))
+            .expect("a time");
+        let clock = Arc::new(SimulatedClock::new(ahead));
+        case.daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+        let part = case.starts();
+        case.daemon.within("the session is taken up or let go", || {
+            case.taken.count(case.session) > 0 || part.held().is_empty()
+        });
+        assert!(
+            harness_runs(&case) && case.is_held(&part) && case.end().is_none(),
+            "{tells:?}: a session whose keeper answers is let go: look at end_left_tree in crates/hive/src/daemon/launched/part.rs"
+        );
+        case.stops(&part);
+        case.daemon.within("the session is let go", || {
+            passes(&clock);
+            part.held().is_empty()
+        });
+        assert!(!harness_runs(&case), "{tells:?}");
+        assert_eq!(case.end(), Some(EndCause::Stopped {}), "{tells:?}");
+    }
+}
+
+/// The age of a record that names its harness with its start says nothing, also once the keeper is gone: a start ends that
+/// harness as it ends that of a new record, and lets the session go only then.
+#[test]
+fn a_harness_that_its_record_names_is_ended_whatever_the_age_of_the_record() {
+    let case = Case::new("launched-part-named-older", false);
+    case.answers();
+    let harness = waiting();
+    case.holds(&harness);
+    case.both_are_killed();
+    is_of_long_ago(&case.folder);
+    let part = case.starts();
+    case.lets_go(&part);
+    assert!(
+        gone_within(harness.0.id()),
+        "a session whose harness runs is let go: look at end_left_tree in crates/hive/src/daemon/launched/part.rs"
+    );
+    assert_eq!(case.end(), Some(EndCause::Lost {}));
+}
+
+/// The keeper and the harness of a session went while no daemon ran, and another program listens on the port of the keeper
+/// since and says nothing that a keeper says. The next start lets the session go, and does not ask that program for good.
+#[test]
+fn a_keeper_that_is_gone_holds_no_session_though_another_program_has_its_port() {
+    let mut case = Case::new("launched-part-port-taken", false);
+    case.both_are_killed();
+    let clock = case.by_hand();
+    let part = case.starts();
+    case.daemon.within(
+        "the session is let go: look at Attacher::take_up in crates/hive/src/daemon/launched/part.rs",
+        || {
+            passes(&clock);
+            part.held().is_empty()
+        },
+    );
+    assert_eq!(case.end(), Some(EndCause::Lost {}));
+}
+
+/// The keeper of a session that the part follows is ended while it ends itself: it removed the record of the tree, whose
+/// harness is gone, and not its reach, and another program listens on its port since. The stop then lets the session go,
+/// by the keeper that is gone and not by that program.
+#[test]
+fn a_keeper_ended_before_it_removed_its_reach_holds_no_session() {
+    let mut case = Case::new("launched-part-half-ended", false);
+    case.answers();
+    let clock = case.by_hand();
+    let part = case.starts();
+    case.is_followed();
+    let _ = busy_keeper(&case.folder);
+    case.stops(&part);
+    case.runs_on();
+    case.both_are_killed();
+    std::fs::remove_file(case.folder.join(TREE)).expect("the record");
+    case.daemon.within(
+        "the session is let go: look at Worker::ends_left in crates/hive/src/daemon/launched/part.rs",
+        || {
+            passes(&clock);
+            part.held().is_empty()
+        },
+    );
+    assert_eq!(case.end(), Some(EndCause::Stopped {}));
+    assert!(!case.folder.join(REACH).exists(), "the reach stays");
+}
+
+/// A launch failed after its harness started, and left neither a reach nor a stream. The log refuses the end of the session
+/// until the daemon started once more, and has it then: what tells that a harness ran stays until the end is written, also
+/// where it names none and is older than the start of the system.
+#[test]
+fn the_end_of_a_launch_that_failed_is_written_once_the_log_takes_it() {
+    for names in [true, false] {
+        let mut case = Case::new("launched-part-end-late", false);
+        case.answers();
+        case.both_are_killed();
+        for left in [REACH, STREAM] {
+            std::fs::remove_file(case.folder.join(left)).expect("what the keeper left");
+        }
+        if !names {
+            std::fs::write(case.folder.join(TREE), "").expect("the record");
+            is_of_long_ago(&case.folder);
+        }
+        let takes = std::mem::replace(&mut case.daemon.writer, Arc::new(TakesNothing));
+        let part = case.starts();
+        case.daemon.within("the log refuses the end", || {
+            case.daemon.diagnosed().contains("is not recorded yet")
+        });
+        assert!(!part.held().is_empty() && case.end().is_none());
+        drop(part);
+        case.daemon.writer = takes;
+        let part = case.starts();
+        case.lets_go(&part);
+        assert_eq!(
+            case.end(),
+            Some(EndCause::Lost {}),
+            "no end is written: look at Attacher::forget in crates/hive/src/daemon/launched/part.rs"
+        );
+        for left in [KEPT, TREE] {
+            assert!(!case.folder.join(left).exists(), "{left} stays");
+        }
+    }
+}
+
+/// The daemon was killed after a launch kept its session and before its keeper started. The next start lets the session
+/// go, and the one end of it says that the launch did not begin: no other stands before that, however long it takes.
+#[test]
+fn a_launch_cut_before_its_keeper_started_ends_once_as_one_that_did_not_begin() {
+    let home = Home::new("launched-part-cut-early").expect("a folder");
+    let kit = installed(home.folder());
+    let mut daemon = Daemon::new(home.folder());
+    launch_cut(&daemon, &kit, &daemon.memory);
+    let entry = std::fs::read_dir(home.folder().join(LAUNCHING)).expect("the folder");
+    let entry = entry.flatten().next().expect("the launch is kept");
+    let bytes = std::fs::read(entry.path()).expect("the launch");
+    let launching: Launching = serde_json::from_slice(&bytes).expect("the launch reads");
+    let harness_id = launching.harness_id.expect("the id of its harness");
+    let folder = home.folder().join(SESSIONS).join(harness_id.as_str());
+    let reach = serde_json::json!({
+        "session": harness_id.as_str(),
+        "version": VERSION,
+        "process": folder.to_str().expect("a folder of UTF-8"),
+    });
+    let kept = hive::daemon::launched::part::Kept {
+        session: launching.session,
+        run: launching.run,
+        agent: launching.agent,
+        reach: reach.to_string(),
+    };
+    std::fs::create_dir_all(&folder).expect("the folder of the session");
+    let kept = serde_json::to_vec(&kept).expect("JSON");
+    std::fs::write(folder.join(KEPT), kept).expect("the record");
+    let told = Told::before(&daemon.memory, false);
+    daemon.writer = Arc::clone(&told) as Arc<dyn Write>;
+    told.holds.store(true, Ordering::SeqCst);
+    let mut next = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut next);
+    daemon.within("the session is let go", || {
+        let said = daemon.diagnosed();
+        said.contains("was cut before its keeper started") && next.held().is_empty()
+    });
+    assert_eq!(ends(&daemon), Vec::<String>::new());
+    told.holds.store(false, Ordering::SeqCst);
+    daemon.within("the launch is kept no longer", || {
+        left_launching(home.folder()) == 0
+    });
+    assert_eq!(ends(&daemon), ["lost"]);
+    assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted]);
 }

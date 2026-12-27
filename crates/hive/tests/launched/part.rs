@@ -23,7 +23,7 @@ use hive::daemon::launched::commands::{
     ToPlace, WithoutHub, Workspaces, sessions_in,
 };
 use hive::daemon::launched::keeper::{
-    ARRIVED, Ask, ERRORS, REACH, Reach, Record, STREAM, TREE, Tell, start_of,
+    ARRIVED, Ask, ERRORS, REACH, Reach, Record, STREAM, TREE, Tell, boot, start_of,
 };
 use hive::daemon::launched::part::{
     ACT_MOST, Answers, Given, Intake, KEPT, Keeper, LAUNCHING, LIMITS, Launched, Launching, Lets,
@@ -1515,11 +1515,12 @@ fn a_kept_session_whose_keeper_does_not_answer_is_kept_and_asked_again_and_forgo
     // A port that reads the first line of each connection and closes it unanswered, as a keeper
     // whose places are all taken does, until the test lets it go.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let keeper = waiting();
     let reach = Reach {
         port: listener.local_addr().expect("the port's address").port(),
         token: "c3".repeat(32),
         proof: ProofKey::from_bytes([0x5e; 32]),
-        keeper: 41,
+        keeper: keeper.0.id(),
         since: Timestamp::MIN,
     };
     std::fs::write(
@@ -1572,7 +1573,8 @@ fn a_kept_session_whose_keeper_does_not_answer_is_kept_and_asked_again_and_forgo
         folder.join(KEPT).exists(),
         "a session whose keeper did not answer is not kept for the next start"
     );
-    // The keeper goes: its port closes.
+    // The keeper goes: its process ends and its port closes.
+    drop(keeper);
     letting_go.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, reach.port));
     closer.join().expect("the port of the test closes");
@@ -3305,6 +3307,9 @@ fn a_launch_that_began_is_not_said_as_one_that_did_not() {
 /// name of that file.
 const CUT_ROLE: &str = "HIVE_LAUNCHED_CUT";
 
+/// The variable that gives [`cut_keeper`] what it writes there.
+const CUT_TEXT: &str = "HIVE_LAUNCHED_CUT_TEXT";
+
 /// The name of [`cut_keeper`] among the tests of the executable.
 const CUT: &str = "part::cut_keeper";
 
@@ -3322,86 +3327,133 @@ fn cut_keeper() {
     io::Read::read_to_end(&mut io::stdin().lock(), &mut text).expect("the spec of the session");
     let spec: serde_json::Value = serde_json::from_slice(&text).expect("a spec that reads");
     let folder = PathBuf::from(spec["folder"].as_str().expect("the session's folder"));
-    std::fs::write(folder.join(name), b"{}").expect("the file of the keeper");
+    let text = std::env::var(CUT_TEXT).expect("what it writes");
+    std::fs::write(folder.join(name), text).expect("the file of the keeper");
     std::process::exit(1);
+}
+
+/// A part whose launch failed once its keeper wrote `text` to the file `left` of the session's folder and ended before it
+/// told its reach, as a keeper cut there does: the daemon, the part, the session, which is held on, and its folder.
+fn launch_of_a_cut_keeper(
+    home: &Home,
+    kit: &Path,
+    left: &str,
+    text: &str,
+) -> (Daemon, Launched, SessionId, PathBuf) {
+    let daemon = Daemon::new(home.folder()).with_kit(kit, turns(1));
+    let mut launched = part_kept_by(
+        every_seam(home.folder()),
+        &Arc::new(Taken::default()),
+        Keeper {
+            program: std::env::current_exe().expect("the path of the test executable"),
+            words: vec![
+                CUT.into(),
+                "--exact".into(),
+                "--ignored".into(),
+                ONE_THREAD.into(),
+            ],
+            // The variables of the fake harness, whose version the launch asks for with them.
+            vars: vec![
+                (CUT_ROLE.into(), left.into()),
+                (CUT_TEXT.into(), text.into()),
+                (hive_testkit::fake::args::HOME.into(), kit.into()),
+                (hive_testkit::fake::args::DIALECT.into(), HARNESS.into()),
+            ],
+            again_most: AGAIN_MOST,
+            act_most: ACT_MOST,
+        },
+    );
+    daemon.start(&mut launched);
+    let brief = launch_body("Pick the apples.");
+    let session = daemon
+        .ask(&launched, "sessions.launch", None, &brief)
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+        .expect("a launch names its session");
+    // The part says that the launch failed once it kept or removed what the launch kept.
+    daemon.within("the part says that the launch failed", || {
+        daemon
+            .diagnosed()
+            .contains(&format!("the launch of the session {session} failed"))
+    });
+    let folder = kept_folders(home.folder()).remove(&session).unwrap_or_else(|| {
+        panic!(
+            "a launch that failed once its keeper wrote {left} is not kept for the next start: look at unkeep in crates/hive/src/daemon/launched/part.rs"
+        )
+    });
+    assert!(
+        folder.join(left).exists(),
+        "the file that the keeper wrote is gone"
+    );
+    daemon.within("the part says why it keeps the session", || {
+        daemon.diagnosed().contains("whose launch failed is kept")
+    });
+    assert_eq!(launched.held(), [session], "it is not held: {left}");
+    (daemon, launched, session, folder)
+}
+
+/// The record of `harness` as its keeper writes it.
+fn record_of(harness: &Waiting) -> Record {
+    harness.record(Record {
+        harness: 0,
+        start: None,
+        keeper_start: None,
+        boot: boot(),
+    })
 }
 
 /// A launch that fails once its keeper wrote its reach, or the record of its tree, keeps its
 /// session for the next start of the daemon: a keeper or a tree of it may be left, which the next
-/// start takes up or ends. The keeper is a program of the test that writes the one file and ends
-/// before it tells its reach, as a keeper cut there does, and the launch fails.
+/// start takes up or ends.
 #[test]
 fn a_launch_that_fails_once_its_keeper_wrote_its_reach_or_its_tree_keeps_its_session_for_the_next_start()
  {
-    for (left, word) in [
-        (REACH, "launched-part-cut-reach"),
-        (TREE, "launched-part-cut-tree"),
-    ] {
-        let home = Home::new(word).expect("a folder");
-        let kit = installed(home.folder());
-        let daemon = Daemon::new(home.folder()).with_kit(&kit, turns(1));
-        let taken = Arc::new(Taken::default());
-        let mut launched = part_kept_by(
-            every_seam(home.folder()),
-            &taken,
-            Keeper {
-                program: std::env::current_exe().expect("the path of the test executable"),
-                words: vec![
-                    CUT.into(),
-                    "--exact".into(),
-                    "--ignored".into(),
-                    ONE_THREAD.into(),
-                ],
-                // The variables of the fake harness, whose version the launch asks for with them.
-                vars: vec![
-                    (CUT_ROLE.into(), left.into()),
-                    (hive_testkit::fake::args::HOME.into(), kit.clone().into()),
-                    (hive_testkit::fake::args::DIALECT.into(), HARNESS.into()),
-                ],
-                again_most: AGAIN_MOST,
-                act_most: ACT_MOST,
-            },
-        );
-        daemon.start(&mut launched);
-        let session = daemon
-            .ask(
-                &launched,
-                "sessions.launch",
-                None,
-                &launch_body("Pick the apples."),
-            )
-            .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
-            .expect("a launch names its session");
-        // The part says that the launch failed once it kept or removed what the launch kept.
-        daemon.within("the part says that the launch failed", || {
-            daemon
-                .diagnosed()
-                .contains(&format!("the launch of the session {session} failed"))
-        });
-        let folder = kept_folders(home.folder())
-            .remove(&session)
-            .unwrap_or_else(|| {
-                panic!(
-                    "a launch that failed once its keeper wrote {left} is not kept for the next start: look at unkeep in crates/hive/src/daemon/launched/part.rs"
-                )
-            });
-        assert!(
-            folder.join(left).exists(),
-            "the file that the keeper wrote is gone"
-        );
-        daemon.within("the part says why it keeps the session", || {
-            daemon.diagnosed().contains("whose launch failed is kept")
-        });
-        assert_eq!(launched.held(), [session], "it is not held: {left}");
-        if left == TREE {
-            drop(launched);
-            let mut next = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
-            daemon.start(&mut next);
-            daemon.within("the next start records its end: look at take_up", || {
-                ends(&daemon) == ["lost"]
-            });
-        }
-    }
+    let home = Home::new("launched-part-cut-reach").expect("a folder");
+    let kit = installed(home.folder());
+    drop(launch_of_a_cut_keeper(&home, &kit, REACH, "{}"));
+
+    let home = Home::new("launched-part-cut-tree").expect("a folder");
+    let kit = installed(home.folder());
+    let mut harness = waiting();
+    let record = serde_json::to_string(&record_of(&harness)).expect("JSON");
+    let (daemon, launched, _, _) = launch_of_a_cut_keeper(&home, &kit, TREE, &record);
+    assert!(harness.runs());
+    assert!(ends(&daemon).is_empty(), "it runs");
+    drop(launched);
+    let mut next = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut next);
+    daemon.within("the next start records its end: look at take_up", || {
+        ends(&daemon) == ["lost"]
+    });
+    daemon.within("it ends what is left", || !harness.runs());
+    daemon.within("it lets the session go", || next.held().is_empty());
+}
+
+/// The part holds the record of the harness of a launch that failed from then on: a record that names another process
+/// later has nothing ended by a stop.
+#[test]
+fn a_record_changed_after_a_launch_that_failed_has_nothing_ended() {
+    let home = Home::new("launched-part-cut-changed").expect("a folder");
+    let kit = installed(home.folder());
+    let (harness, mut other) = (waiting(), waiting());
+    let record = serde_json::to_string(&record_of(&harness)).expect("JSON");
+    let (daemon, launched, session, folder) = launch_of_a_cut_keeper(&home, &kit, TREE, &record);
+    // The record is held once the launch is done, which the answer to a command after it shows.
+    daemon.within("the launch is done", || left_launching(home.folder()) == 0);
+    tree_left(&folder, &record_of(&other));
+    let nothing = serde_json::json!({});
+    daemon
+        .ask(&launched, "sessions.stop", Some(session), &nothing)
+        .unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
+    daemon.within("the part says that the record is another", || {
+        daemon
+            .diagnosed()
+            .contains("is not the one that its keeper wrote")
+    });
+    assert!(other.runs(), "a process is ended that another hand named");
+    assert_eq!(launched.held(), [session]);
+    drop(harness);
+    daemon.within("the session is let go", || launched.held().is_empty());
+    assert!(other.runs());
 }
 
 /// The variable that makes [`misled_keeper`] play its part.
@@ -4206,13 +4258,9 @@ fn a_session_that_has_spent_what_its_budget_left_it_takes_no_prompt_until_it_is_
     );
 }
 
-/// A port of the loopback address that refuses connections: one that the test bound and closed.
-fn closed_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .and_then(|listener| listener.local_addr())
-        .expect("a port")
-        .port()
-}
+/// A port of the loopback address that refuses connections. The system gives it to nobody who asks for a free one, so it
+/// is never that of another test, as one would be that a test bound and closed.
+const CLOSED_PORT: u16 = 1;
 
 /// Writes in `folder` the record of a session `session` that the part kept, whose reach names
 /// the folder, and one line of its stream.
@@ -4237,7 +4285,7 @@ fn kept_with_a_line(folder: &Path, session: SessionId) {
 /// Writes in `folder` the reach of a keeper of the id `keeper` whose port refuses connections, as
 /// a keeper that no longer runs leaves it.
 fn reach_left(folder: &Path, keeper: u32) {
-    reach_left_at(folder, keeper, closed_port());
+    reach_left_at(folder, keeper, CLOSED_PORT);
 }
 
 /// Writes in `folder` the reach of a keeper of the id `keeper` at `port`.
@@ -4350,11 +4398,11 @@ fn a_kept_session_whose_keepers_id_names_a_process_of_the_start_that_the_keeper_
     assert_eq!(
         launched.held(),
         [session],
-        "a session whose keeper runs by its start is not held: look at not_the_keeper in crates/hive/src/daemon/launched/part.rs"
+        "a session whose keeper runs by its start is not held: look at keeper_is_gone in crates/hive/src/daemon/launched/part.rs"
     );
     assert!(
         folder.join(KEPT).exists() && folder.join(REACH).exists() && folder.join(TREE).exists(),
-        "the session of a keeper that runs by its start is taken for gone: look at not_the_keeper in crates/hive/src/daemon/launched/part.rs"
+        "the session of a keeper that runs by its start is taken for gone: look at keeper_is_gone in crates/hive/src/daemon/launched/part.rs"
     );
     assert_eq!(
         taken.count(session),
@@ -5317,13 +5365,18 @@ fn busy_keeper(folder: &Path) -> Vec<u8> {
 }
 
 /// Has the record of the tree in `folder` name another start of the harness, as where the harness ended and the system
-/// gave its id again: a part that starts after it takes the harness for gone, and gives a stop that no keeper takes up at
-/// its bound.
+/// gave its id again, and no start of the keeper: a part that starts after it takes the harness for gone, and gives a stop
+/// that no keeper takes up at its bound, since it ends no keeper by an id alone.
 fn harness_seems_gone(folder: &Path) {
     let bytes = std::fs::read(folder.join(TREE)).expect("the record of its tree");
     let record: Record = serde_json::from_slice(&bytes).expect("the record reads");
     let start = record.start.map(|start| start.wrapping_add(1));
-    tree_left(folder, &Record { start, ..record });
+    let record = Record {
+        start,
+        keeper_start: None,
+        ..record
+    };
+    tree_left(folder, &record);
 }
 
 /// The daemon asks the keeper of a session what a command left behind in it, and where the keeper is not there or
