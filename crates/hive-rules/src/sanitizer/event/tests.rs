@@ -11,6 +11,7 @@ use hive_core::strategy::{event_of, generators, runner_of};
 use proptest::strategy::{Strategy as _, ValueTree as _};
 use serde_json::{Value, json};
 
+use super::super::Patterns;
 use super::super::mask::{Finder, Masked, Place, Rewritten, WORK, WORK_LEAST, mask};
 use super::super::tests::{Planted, handle, pattern};
 use super::layout::{Layout, ORDERED};
@@ -859,6 +860,17 @@ fn what_stays_across_two_strings_is_told_also_where_the_event_has_too_many_layer
     assert_eq!(now.text, came);
     let says: Vec<&str> = stays.iter().map(|stay| stay.says.as_str()).collect();
     assert_eq!(says, [format!("more than one field, of {HANDLE}")]);
+}
+
+/// What a pattern finds by chance in the data of an image does not stay there as a secret, however the text was read.
+#[test]
+fn the_data_of_an_image_holds_nothing_that_stays() {
+    let key = format!("AKIA{}", "A2B3C4D5".repeat(2));
+    let data = format!("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6/{key}/");
+    let of = |kind: &str| json!([few_and_few(), { "type": kind, "data": data }]).to_string();
+    let patterns = Patterns::new([]);
+    let stays = |kind| stays(of(kind).as_bytes(), &patterns).len();
+    assert_eq!((stays("image"), stays("another")), (0, 1));
 }
 
 /// The strings of an event share as much work as a text of 64 KB has, however short the event is. So each

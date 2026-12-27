@@ -2,7 +2,9 @@
 //! keys that it hands out.
 //!
 //! One line for each pattern. A form is found only where neither a letter nor a digit stands right
-//! before it, so that a row of base64 that happens to hold its beginning is none.
+//! before it, so that a row of base64 that happens to hold its beginning is none. In such a row one sign in 32 is
+//! neither, so a form whose beginning is short is still found by chance: what else speaks against it stands in
+//! [`BY_CHANCE`] and [`ENDS`].
 
 /// A pattern that ships with Hive and is written as forms.
 pub(super) struct Shipped {
@@ -152,6 +154,28 @@ pub(super) const SHIPPED: &[Shipped] = &[
     ),
     all("xai-key", &["xai-[A-Za-z0-9]{70,90}"]),
 ];
+
+/// The forms with so short a beginning, and with so few signs that base64 has not, that drawn base64 holds one of them
+/// in 512 MiB or more often. The id of a key of AWS is among them for the fonts, whose bytes are not drawn: 460 MiB of them
+/// held five. None is found in the midst of a long row of base64
+/// ([`in_a_row`](super::beside::in_a_row)). A test works out the chance of every form and holds it against this list.
+pub(super) const BY_CHANCE: [&str; 6] = [
+    "AIza[A-Za-z0-9_-]{35}",
+    "AKIA[A-Z2-7]{16}",
+    "ASIA[A-Z2-7]{16}",
+    "cio[A-Za-z0-9]{32}",
+    "hf_[A-Za-z0-9]{34,60}",
+    "sk-[A-Za-z0-9]{48}",
+];
+
+/// Those of them of which base64 in short rows holds one as well, as its lines of 76 signs and the hashes of a lock file
+/// are. A key of such a form is as long as the form, so none is found where a letter or a digit goes on right behind it
+/// and the row around it is one of base64.
+pub(super) const ENDS: [&str; 1] = ["cio[A-Za-z0-9]{32}"];
+
+/// The name of the pattern whose finds are the ids of keys, which stand in a signed link as well
+/// ([`in_a_link`](super::beside::in_a_link)).
+pub(super) const IDS: &str = "aws-access-key";
 
 /// The names of an AWS secret key, whose forty signs say nothing of themselves.
 pub(super) const AWS_SECRET_NAMES: [&str; 4] = [

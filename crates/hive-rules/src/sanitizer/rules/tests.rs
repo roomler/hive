@@ -13,6 +13,9 @@ use super::*;
 use crate::contract::{Can, Go, RuleList, SanitizerRules, Through, Typed};
 use crate::list::asker::{ASK_MOST, Asked, Asker};
 use crate::list::{Ordered, Unreachables};
+use crate::sanitizer::images::data_in;
+use crate::sanitizer::patterns::Added;
+use crate::sanitizer::tests::Planted;
 use crate::sanitizer::{Denied, Finder, Hit, Masked, Patterns, Together, mask};
 
 const VALUE: &str = "planted-0f3b7c61d2";
@@ -814,6 +817,176 @@ fn an_image_in_a_result_stays_an_image() {
             assert!(seen.is_without_an_image());
         }
     }
+}
+
+/// What a pattern finds by chance within the data of an image or a document is no secret, so the result goes on as it
+/// came: also beside a secret, and where the result is searched string by string. A value of the vault is found there all
+/// the same, and so is what a pattern finds in a text that only says that it is an image.
+#[test]
+fn an_image_that_holds_a_key_by_chance_goes_on_as_it_came() {
+    // Neither letters nor digits stand beside them, as beside one of 32 places in a row.
+    let key = format!("AKIA{}", "A2B3C4D5".repeat(2));
+    let of_a_person = "itkA2b3C4d5E6";
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6";
+    let pdf = "JVBERi0xLjcKJeLjz9MKMSAwIG9iago8PC9U";
+    let chance = |begins: &str| format!("{begins}/{key}+{of_a_person}/AAAA");
+    let forms: [fn(&str) -> serde_json::Value; 4] = [
+        |data| json!({"type": "image", "file": {"base64": data, "type": "image/png"}}),
+        |data| json!([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}]),
+        |data| json!({"content": [{"type": "image", "data": data, "mimeType": "image/png"}]}),
+        |data| json!({"stdout": format!("data:image/png;base64,{data}"), "isImage": true}),
+    ];
+    let document = |data: &str| {
+        let source = json!({"type": "base64", "media_type": "application/pdf", "data": data});
+        json!([{"type": "document", "source": source}])
+    };
+    let finder = || {
+        let added = Added {
+            name: "of-a-person".parse().expect("a name"),
+            project: None,
+            form: "itk[A-Za-z0-9]{10}".parse().expect("a form"),
+        };
+        Both(Patterns::new([added]))
+    };
+    let seen_in = |result: &serde_json::Value| seen(&gave(result).subject, &finder());
+    let goes_on = |result: &serde_json::Value| -> Option<serde_json::Value> {
+        let seen = seen_in(result);
+        let with = seen.masked()?;
+        Some(serde_json::from_str(with.get()).expect("JSON"))
+    };
+    let words = |text: &str| json!({"type": "text", "text": text});
+    let token = token();
+    let is_masked = words("a [masked: looks like github-token] b");
+    // Longer than a search reads, so that each string is searched by itself.
+    let long = "a pear, ".repeat(SEARCHED_MOST / 8 + 1);
+    let mut results: Vec<_> = forms.iter().map(|form| form(&chance(png))).collect();
+    results.push(document(&chance(pdf)));
+    for result in results {
+        assert!(seen_in(&result).is_clean(), "{result}");
+        // Beside a secret, and beside a text that is not searched.
+        for (beside, now) in [
+            (format!("a {token} b"), Some(&is_masked)),
+            (long.clone(), None),
+        ] {
+            let both = json!([words(&beside), result]);
+            let goes_on = goes_on(&both).expect("another goes on");
+            assert_eq!(goes_on[1], result);
+            assert!(now.is_none_or(|now| goes_on[0] == *now), "{result}");
+        }
+        // Beside strings whose escapes stand in too many orders together, so that each is searched by itself alone.
+        let (one, other) = (
+            format!("\\{}", "x5c".repeat(12)),
+            format!("%{}", "25".repeat(12)),
+        );
+        let layers = json!([one, other, result]);
+        assert_eq!(seen_in(&layers).unsearched(), Some(Unsearched::Layers));
+        assert_eq!(goes_on(&layers), Some(layers));
+    }
+    // What stands in it as a value, or beside a value in the same data, makes the image give way.
+    for data in [format!("{png}A{VALUE}"), format!("{}A{VALUE}", chance(png))] {
+        for form in forms {
+            let result = form(&data);
+            let seen = seen_in(&result);
+            assert!(seen.is_without_an_image(), "{result}");
+            assert!(seen.secrets().contains(&handle("shop/db")), "{result}");
+        }
+    }
+    // What says that it is an image and is none, and the same signs in a text.
+    for form in forms {
+        for data in [
+            chance(""),
+            chance("iVBORw0KGgo"),
+            chance(pdf),
+            format!("{} ", chance(png)),
+        ] {
+            assert_eq!(seen_in(&form(&data)).secrets().len(), 2, "{data}");
+        }
+    }
+    assert_eq!(seen_in(&words(&chance(png))).secrets().len(), 2);
+}
+
+/// A value with a handle whose signs are all of base64 leaves the data that of an image, and is found in it all the same,
+/// as it is, in hex and in base64: beside what a pattern finds there by chance, and where each string is searched by itself.
+/// That holds for a value of the vault and for a key of Hive itself.
+#[test]
+fn a_value_of_letters_is_found_in_the_data_of_an_image() {
+    let value = "Planted0f3b7c61d2Value";
+    let hex: String = value.bytes().map(|byte| format!("{byte:02x}")).collect();
+    let writings = [
+        value,
+        &hex,
+        // In base64, with nothing, one byte and two bytes before it.
+        "UGxhbnRlZDBmM2I3YzYxZDJWYWx1ZQ",
+        "LlBsYW50ZWQwZjNiN2M2MWQyVmFsdWU",
+        "Li5QbGFudGVkMGYzYjdjNjFkMlZhbHVl",
+    ];
+    let key = format!("AKIA{}", "A2B3C4D5".repeat(2));
+    let long = "a pear, ".repeat(SEARCHED_MOST / 8 + 1);
+    let patterns = Patterns::new([]);
+    for name in ["shop/db", "hive/api-token"] {
+        let known = Planted::new(&[(value, &format!("vault:{name}"))]);
+        let both = Together {
+            known: &known,
+            patterns: &patterns,
+        };
+        for (nth, writing) in writings.iter().enumerate() {
+            let is_found = |chance: &str, long: &str| {
+                let data =
+                    format!("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6/{chance}/{writing}/AAAA");
+                let image = json!({"type": "image", "data": data, "mimeType": "image/png"});
+                let result = json!([image, long]);
+                // With the value in it the data is that of an image still.
+                assert_eq!(data_in(result.to_string().as_bytes()).len(), 1);
+                let seen = seen(&gave(&result).subject, &both);
+                // Once the value gave way the data is that of no image, and the chance find can be told beside it.
+                assert!(seen.secrets().contains(&handle(name)), "{nth} {name}");
+                assert!(seen.is_without_an_image());
+                let goes_on = seen.masked().expect("another goes on").get();
+                assert!(!goes_on.contains(writing) && !goes_on.contains(&key));
+            };
+            is_found("", "");
+            is_found(&key, "");
+            is_found(&key, &long);
+        }
+    }
+}
+
+/// A pattern of a person can reach out of the data of an image into what stands behind it, and is found then.
+#[test]
+fn what_reaches_out_of_the_data_of_an_image_is_found() {
+    let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6QUJD";
+    let result = json!([{"type": "image", "data": data, "name": "a-pear-of-the-shop"}]);
+    for (form, is_found) in [("QUJD[\",:a-z]{10}", true), ("BCAA[A-Z0-9]{8}", false)] {
+        let added = Added {
+            name: "of-a-person".parse().expect("a name"),
+            project: None,
+            form: form.parse().expect("a form"),
+        };
+        let seen = seen(&gave(&result).subject, &Both(Patterns::new([added])));
+        assert_eq!(seen.is_clean(), !is_found, "{form}");
+    }
+}
+
+/// A link that was signed for an upload holds the id of the key that signed it. The call that uses it runs, and the
+/// result that brings it goes on as it came.
+#[test]
+fn a_signed_link_is_no_secret() {
+    let id = format!("ASIA{}", "A2B3C4D5".repeat(2));
+    let link = format!(
+        "https://pears.s3.example/a.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={id}%2F20260102%2Feu-west-1%2Fs3%2Faws4_request&X-Amz-Signature=0a1b2c"
+    );
+    let command = json!({"command": format!("curl -T a.zip '{link}'")});
+    assert_eq!(answer(&runs(&command), true), None);
+    let result = json!({"stdout": json!({"url": link}).to_string(), "stderr": ""});
+    assert_eq!(answer(&gave(&result), true), None);
+    assert_eq!(answer(&typed(&format!("Send it to {link}")), true), None);
+    // The id by itself is found as before.
+    let command = json!({"command": format!("aws configure set aws_access_key_id {id}")});
+    let reason = stopped(&runs(&command), CALL);
+    assert!(
+        reason.contains("what looks like `aws-access-key`"),
+        "{reason}"
+    );
 }
 
 /// The model is told of an image that gave way, since one of a single point says nothing of what it stands for: of one

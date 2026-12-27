@@ -21,7 +21,7 @@ use hive_core::event::ReadEvent;
 use hive_core::handle::SecretRef;
 
 use super::mask::{Finder, Hit, Masked, Place, Rewritten, Share, WORK, WORK_LEAST, Why};
-use super::mask::{mask, mask_within, search, words_of};
+use super::mask::{finds, mask, mask_within, search, words_of};
 use super::strings::{by_strings, whole};
 use layout::{Layout, List, ORDERED};
 
@@ -565,7 +565,7 @@ fn stays(text: &[u8], finder: &dyn Finder) -> Vec<Stay> {
     }
     // Each string was read to its end by itself. What is left is a value that takes the marks of JSON
     // between two of them.
-    if stays.is_empty() && (held.why() != Why::Layers || !finder.find(text).is_empty()) {
+    if stays.is_empty() && (held.why() != Why::Layers || finds(text, finder)) {
         stays.push(stay(0..text.len(), held.found()));
     }
     stays

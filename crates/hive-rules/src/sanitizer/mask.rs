@@ -49,8 +49,9 @@
 //! # What it does not find
 //!
 //! What its finder does not find in any layer: a value cut in two, one in another encoding, or one
-//! that a program wrote with escapes of its own beside bare backslashes. The page of the sanitizer
-//! names these.
+//! that a program wrote with escapes of its own beside bare backslashes. And what a pattern finds in
+//! the data of an image or a document ([`super::images`]), where a value is masked all the same. The
+//! page of the sanitizer names these.
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
@@ -59,6 +60,7 @@ use std::ops::Range;
 use hive_core::handle::SecretRef;
 
 use super::ends::handle_between;
+use super::images::data_in;
 use super::margin::tightened;
 use super::places::{Token, tokens};
 use super::views::{Escapes, LONGEST, View, around};
@@ -312,6 +314,7 @@ pub(super) fn search(
         key: RandomState::new(),
     };
     let read = layers.read(text, hits);
+    without_those_of_data(text, hits);
     let took = (most - layers.left).saturating_sub(text.len());
     *share.left = share.left.saturating_sub(took);
     read?;
@@ -319,6 +322,47 @@ pub(super) fn search(
         (hit.start, hit.end) = whole_characters(text, hit.start, hit.end);
     }
     Ok(())
+}
+
+/// Takes out of `hits` what a pattern found within the data of an image or a document in `text`, which is no writing of
+/// a secret ([`super::images`]). What has a handle stays, and so does what reaches out of the data. The data is looked for
+/// only where a pattern found something.
+fn without_those_of_data(text: &[u8], hits: &mut Vec<Hit>) {
+    if hits.iter().all(|hit| known(&hit.secret)) {
+        return;
+    }
+    let data = data_in(text);
+    hits.retain(|hit| {
+        let after = data.partition_point(|data| data.start <= hit.start);
+        let within = after.checked_sub(1).map(|last| &data[last]);
+        known(&hit.secret) || within.is_none_or(|data| hit.end > data.end)
+    });
+}
+
+/// Whether `finder` finds something in `text` as it is written, without its layers.
+pub(super) fn finds(text: &[u8], finder: &dyn Finder) -> bool {
+    let mut hits = finder.find(text);
+    without_those_of_data(text, &mut hits);
+    !hits.is_empty()
+}
+
+/// What another finder finds that has a handle, for a text that is the data of an image or a document.
+pub(super) struct KnownAlone<'a>(pub(super) &'a dyn Finder);
+
+impl Finder for KnownAlone<'_> {
+    fn find(&self, text: &[u8]) -> Vec<Hit> {
+        let mut hits = self.0.find(text);
+        hits.retain(|hit| known(&hit.secret));
+        hits
+    }
+
+    fn longest(&self) -> usize {
+        self.0.longest()
+    }
+
+    fn known(&self) -> Option<&dyn Finder> {
+        self.0.known()
+    }
 }
 
 /// The reading of a text in layers.

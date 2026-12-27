@@ -15,7 +15,8 @@
 //! **What stands in the place of a secret and is none passes**: a handle, also where its name begins as a
 //! key does, a variable, a name of a program, a word such as `password`, a password that is the name of its
 //! user or has fewer than six signs, a row of few signs, and the keys of the documentation of AWS, which
-//! hold the word EXAMPLE. A held prompt or a refused call for one of these
+//! hold the word EXAMPLE. So does what base64 holds by chance, and the id of a key in a signed link, which says who
+//! signed it and opens nothing ([`beside`]). A held prompt or a refused call for one of these
 //! would teach whoever reads it to pass over the next one. So does what the person allowed ([`allowed`]), and what
 //! reaches out of such a text is none of it.
 //!
@@ -33,6 +34,7 @@ use super::mask::{Finder, Hit};
 use super::steps;
 
 pub mod allowed;
+mod beside;
 pub mod form;
 mod shipped;
 mod spoken;
@@ -42,6 +44,9 @@ mod tests;
 
 pub use allowed::{Allows, TextPrint};
 pub use form::{Form, FormError, NoForm};
+pub(super) use spoken::plain;
+
+use beside::Beside;
 
 use form::{Row, apart};
 
@@ -102,6 +107,7 @@ enum How {
     Shipped {
         form: Form,
         keeps: usize,
+        beside: Beside,
     },
     /// By a form that the person adds.
     Added(Form),
@@ -119,12 +125,17 @@ impl Patterns {
         let mut sought = Vec::new();
         for shipped in shipped::SHIPPED {
             for form in shipped.forms {
+                let beside = Beside::of(shipped.name, form);
                 let form: Form = form
                     .parse()
                     .unwrap_or_else(|why| unreachable!("{form} is a form: {why:?}"));
                 let keeps = shipped.keeps;
                 let begins = form.begins().to_vec();
-                let how = How::Shipped { form, keeps };
+                let how = How::Shipped {
+                    form,
+                    keeps,
+                    beside,
+                };
                 sought.push(Sought::new(begins, of_hive(shipped.name), how));
             }
         }
@@ -238,8 +249,13 @@ impl Sought {
             How::Basic | How::Token | How::Shipped { .. } if is_within(text, at) => None,
             How::Basic => spoken::basic(text, end),
             How::Token => return spoken::signed_token(text, at),
-            How::Shipped { form, keeps } => form.at(&text[at..]).and_then(|length| {
-                if spoken::in_a_handle(text, &(at..at + length)) {
+            How::Shipped {
+                form,
+                keeps,
+                beside,
+            } => form.at(&text[at..]).and_then(|length| {
+                let found = at..at + length;
+                if spoken::in_a_handle(text, &found) || beside.says_it_is_none(text, &found) {
                     return None;
                 }
                 let secret = &text[at + form.begins().len()..at + length];
@@ -292,7 +308,8 @@ impl Sought {
     /// The most bytes from the first that it reads to the last.
     fn longest(&self) -> usize {
         match &self.how {
-            How::Added(form) | How::Shipped { form, .. } => form.longest() + 1,
+            How::Added(form) => form.longest() + 1,
+            How::Shipped { form, .. } => form.longest() + beside::REACH,
             How::Key => spoken::KEY,
             How::Basic => self.begins.len() + spoken::BASIC_SIGNS,
             How::Token => 3 * spoken::TOKEN + 3,

@@ -1,14 +1,22 @@
-//! What goes on in the place of an image whose data was written over.
+//! The data of the images and documents in a text of JSON: where no pattern is looked for, and what goes on in the
+//! place of one that was written over.
 //!
-//! A tool can give the data of an image or a document in base64, and a harness hands it to the provider. With words
-//! or a handle in it the data is that of no image any more. A provider refuses such a request, and as the result
-//! stays in the session, it would refuse each one after it. So an image gives way to one of a single point, of the
-//! type that the result names, and its shape stays. A document whose source is plain text stays as it is, since words
-//! in a text leave it one. What has another type, or none, gives way to a text in the form
+//! **The data of a file is no writing of a secret.** Its signs are drawn as those of a key are, so a long one holds
+//! what a pattern looks for by chance. A pattern reads these signs and never the bytes that they say, so nothing that
+//! it finds among them is a secret of the file. So what the patterns find within the data is dropped ([`data_in`]),
+//! where the data is base64 to its last sign and begins as a file of a type that a provider takes. What only says that
+//! it is an image is searched as any text, and the values that have a handle are looked for in all of it.
+//!
+//! **Data that was written over is that of no image any more.** A tool can give the data of an image or a document in
+//! base64, and a harness hands it to the provider. A provider refuses a request with words or a handle in such data,
+//! and as the result stays in the session, it would refuse each one after it. So an image gives way to one of a single
+//! point, of the type that the result names, and its shape stays. A document whose source is plain text stays as it is,
+//! since words in a text leave it one. What has another type, or none, gives way to a text in the form
 //! that stands in its place: a block of the kind `text`, or the text of a file as a tool that reads gives it.
 
 use std::ops::Range;
 
+use super::patterns::plain;
 use super::places::tokens;
 use super::strings::whole;
 
@@ -46,7 +54,7 @@ const WORDS: &str =
 /// a text can be nested as deep as it is long.
 const DEEP: usize = 64;
 
-/// The data of an image or a document that was written over.
+/// The data of an image or a document that is looked for: such as was written over, or such as says a file.
 #[derive(Clone)]
 struct Data<'t> {
     /// Where its string stands.
@@ -68,32 +76,58 @@ struct Open<'t> {
     kind: Option<&'t [u8]>,
     /// The type of its data.
     media: Option<&'t [u8]>,
-    /// The string of its data, where that was written over.
-    broken: Option<Range<usize>>,
-    /// What was written over in the last object in it that holds data.
+    /// The string of its data, where that is looked for.
+    string: Option<Range<usize>>,
+    /// The data that is looked for of the last object in it that holds such.
     within: Option<Data<'t>>,
 }
 
 impl<'t> Open<'t> {
-    /// Its own data, where that was written over.
+    /// Its own data, where that is looked for.
     fn data(&self) -> Option<Data<'t>> {
         if self.kind == Some(b"text") {
             return None;
         }
         Some(Data {
-            at: self.broken.clone()?,
+            at: self.string.clone()?,
             media: self.media,
             is_of_a_file: self.name == Some(b"file"),
         })
     }
+
+    /// The data that is looked for, of an object in it or its own, where it is a block of [`KINDS`].
+    fn of_a_kind(&self) -> Option<Data<'t>> {
+        let kind = std::str::from_utf8(self.kind?).ok()?;
+        if !KINDS.iter().any(|mark| mark.trim_matches('"') == kind) {
+            return None;
+        }
+        self.within.clone().or_else(|| self.data())
+    }
+
+    /// The file that a block of [`KINDS`] says it is.
+    fn file(&self) -> File {
+        if self.kind == Some(b"image") {
+            File::Image
+        } else {
+            File::Document
+        }
+    }
+}
+
+/// Whether `text` can hold an image or a document at all.
+fn has_one(text: &[u8]) -> bool {
+    std::str::from_utf8(text)
+        .is_ok_and(|text| KINDS.iter().any(|mark| text.contains(mark)) || text.contains(ADDRESS))
 }
 
 /// `text`, the result of a tool in which values and all that was not searched were written over, with what a
 /// provider reads in the place of each image and document of which the data was. With it goes whether one gave way.
 pub(super) fn mended(text: Vec<u8>) -> (Vec<u8>, bool) {
-    let has_one = std::str::from_utf8(&text)
-        .is_ok_and(|text| text.contains(ADDRESS) || KINDS.iter().any(|mark| text.contains(mark)));
-    let edits = if has_one { edits(&text) } else { Vec::new() };
+    let edits = if has_one(&text) {
+        edits(&text)
+    } else {
+        Vec::new()
+    };
     if edits.is_empty() {
         return (text, false);
     }
@@ -108,9 +142,168 @@ pub(super) fn mended(text: Vec<u8>) -> (Vec<u8>, bool) {
     (mended, true)
 }
 
+/// The data of each image and each document in `text`, in the order of the text: what stands between the quotation
+/// marks of a string, or behind the comma of an address, and is [all of a file](is_all_of) of a type that a provider takes.
+/// There is none in a text that is no JSON.
+pub(super) fn data_in(text: &[u8]) -> Vec<Range<usize>> {
+    let mut data = Vec::new();
+    if !has_one(text) {
+        return data;
+    }
+    walk(
+        text,
+        |is| begins_as(is).is_some(),
+        |stands| match stands {
+            Stands::Address { data: of, .. } => {
+                let is_one = is_all_of(File::Image, &text[of.clone()]);
+                if is_one {
+                    data.push(of);
+                }
+                is_one
+            }
+            Stands::Closed(closed, _) => {
+                let Some(Data { at, .. }) = closed.of_a_kind() else {
+                    return false;
+                };
+                // It is closed, or the object around it were not.
+                let of = at.start + 1..at.end - 1;
+                let is_one = is_all_of(closed.file(), &text[of.clone()]);
+                if is_one {
+                    data.push(of);
+                }
+                is_one
+            }
+        },
+    );
+    data.sort_unstable_by_key(|data| data.start);
+    data
+}
+
+/// A kind of a file that a provider reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum File {
+    Image,
+    Document,
+}
+
+/// Whether `data`, the inside of a string of JSON, is base64 to its end and says a `file` by its beginning.
+fn is_all_of(file: File, data: &[u8]) -> bool {
+    begins_as(data) == Some(file) && is_base64(data)
+}
+
+/// The file whose bytes `data` says, the inside of a string of JSON, by the first of them, or `None` where they are not
+/// those of one.
+fn begins_as(data: &[u8]) -> Option<File> {
+    /// The signs from which each type is told: they say 18 bytes.
+    const FIRST: usize = 24;
+    let mut first = Vec::with_capacity(FIRST);
+    let mut at = 0;
+    while first.len() < FIRST
+        && let Some(&sign) = data.get(at)
+    {
+        let escaped = data.get(at + 1).filter(|_| sign == b'\\');
+        at += 1 + usize::from(escaped.is_some());
+        match escaped {
+            Some(b'n' | b'r') => {}
+            Some(&escaped) => first.push(escaped),
+            None => first.push(sign),
+        }
+    }
+    let first = plain(&first);
+    if first.starts_with(b"%PDF-") {
+        return Some(File::Document);
+    }
+    let is_image = first.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+        || first.starts_with(b"\xff\xd8\xff")
+        || first.starts_with(b"GIF87a")
+        || first.starts_with(b"GIF89a")
+        || first.starts_with(b"RIFF") && first.get(8..12) == Some(b"WEBP");
+    is_image.then_some(File::Image)
+}
+
+/// Whether `data`, the inside of a string of JSON, is base64 to its last sign. It may be broken into lines, with the
+/// escapes of a line end, a slash may be written as an escape, and what fills the last group stands at the end alone.
+fn is_base64(data: &[u8]) -> bool {
+    /// How many signs are looked at in one go.
+    const AT_ONCE: usize = 64;
+    let is_sign = |sign: u8| sign.is_ascii_alphanumeric() | (sign == b'+') | (sign == b'/');
+    let (mut at, mut fills) = (0, 0);
+    while at < data.len() {
+        if fills == 0 {
+            let (many, _) = data[at..].as_chunks::<AT_ONCE>();
+            let whole = |signs: &&[u8; AT_ONCE]| {
+                let signs = signs.iter();
+                signs.fold(true, |all, sign| all & is_sign(*sign))
+            };
+            at += many.iter().take_while(whole).count() * AT_ONCE;
+        }
+        for _ in 0..AT_ONCE {
+            match (data.get(at), data.get(at + 1)) {
+                (None, _) => return true,
+                (Some(b'\\'), Some(b'n' | b'r')) => at += 2,
+                (Some(b'\\'), Some(b'/')) if fills == 0 => at += 2,
+                (Some(b'='), _) if fills < 2 => {
+                    fills += 1;
+                    at += 1;
+                }
+                (Some(&sign), _) if fills == 0 && is_sign(sign) => at += 1,
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// What a walk through a text of JSON comes to.
+enum Stands<'o, 't> {
+    /// A string that is the address of an image, with its quotation marks.
+    Address {
+        at: Range<usize>,
+        /// Where its data stands.
+        data: Range<usize>,
+        /// Whether it is a member of the name of data itself.
+        is_data: bool,
+    },
+    /// An object or a list that is closed, and the byte behind it.
+    Closed(&'o Open<'t>, usize),
+}
+
 /// What is put into `text`, each at its place, in the order of the text.
 fn edits(text: &[u8]) -> Vec<(Range<usize>, String)> {
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    walk(text, is_broken, |stands| match stands {
+        Stands::Address { at, data, is_data } => {
+            let is_one = !is_data && is_written_over(&text[data]);
+            if is_one {
+                edits.push((at, format!("\"{WORDS}\"")));
+            }
+            is_one
+        }
+        Stands::Closed(closed, end) => {
+            let Some((at, put)) = put(closed, end) else {
+                return false;
+            };
+            // What was put within it goes with it. That stands last, since the edits are in the order of the text.
+            while edits.last().is_some_and(|(last, _)| last.start >= at.start) {
+                #[cfg(test)]
+                super::steps::count(1);
+                edits.pop();
+            }
+            edits.push((at, put));
+            true
+        }
+    });
+    edits
+}
+
+/// Goes through `text` and gives `takes` each address of an image, and each object and list once it is closed, with its
+/// data where `is_meant` says that it is looked for. What `takes` takes is not looked at again: neither the address as
+/// data, nor the data as that of an object around it.
+fn walk<'t>(
+    text: &'t [u8],
+    is_meant: fn(&[u8]) -> bool,
+    mut takes: impl FnMut(Stands<'_, 't>) -> bool,
+) {
     let mut open: Vec<Open<'_>> = Vec::new();
     // How many more are open within the last of them.
     let mut deeper = 0_usize;
@@ -134,16 +327,8 @@ fn edits(text: &[u8]) -> Vec<(Range<usize>, String)> {
                 }),
                 b'}' | b']' => {
                     let Some(closed) = open.pop() else { continue };
-                    if let Some((at, put)) = put(&closed, mark + 1) {
-                        // What was put within it goes with it. That stands last, since the edits are in the order
-                        // of the text.
-                        while edits.last().is_some_and(|(last, _)| last.start >= at.start) {
-                            #[cfg(test)]
-                            super::steps::count(1);
-                            edits.pop();
-                        }
-                        edits.push((at, put));
-                    } else if let Some(above) = open.last_mut()
+                    if !takes(Stands::Closed(&closed, mark + 1))
+                        && let Some(above) = open.last_mut()
                         && let Some(data) = closed.data()
                     {
                         above.within = Some(data);
@@ -165,12 +350,12 @@ fn edits(text: &[u8]) -> Vec<(Range<usize>, String)> {
         }
         let name = name.take();
         let is_data = matches!(name, Some(b"data" | b"base64"));
-        if !is_data
-            && let Some(data) = is.strip_prefix(b"data:image/").and_then(of_an_address)
-            && is_written_over(data)
-        {
-            edits.push((at, format!("\"{WORDS}\"")));
-            continue;
+        if let Some(data) = is.strip_prefix(b"data:image/").and_then(of_an_address) {
+            let at = at.clone();
+            let data = token.at.end - data.len()..token.at.end;
+            if takes(Stands::Address { at, data, is_data }) {
+                continue;
+            }
         }
         let Some(object) = open.last_mut().filter(|_| deeper == 0) else {
             continue;
@@ -179,11 +364,10 @@ fn edits(text: &[u8]) -> Vec<(Range<usize>, String)> {
             Some(b"type") if is.contains(&b'/') => object.media = Some(is),
             Some(b"type") => object.kind = Some(is),
             Some(b"media_type" | b"mimeType") => object.media = Some(is),
-            _ if is_data && is_broken(is) => object.broken = Some(at),
+            _ if is_data && is_meant(is) => object.string = Some(at),
             _ => {}
         }
     }
-    edits
 }
 
 /// The data of an address behind its type, which holds no comma.
@@ -220,14 +404,10 @@ fn is_broken(data: &[u8]) -> bool {
 /// What is put in the place of `closed`, an object that ends at `end`, or of its data: nothing where it is no block of
 /// [`KINDS`], and where its data stands.
 fn put(closed: &Open<'_>, end: usize) -> Option<(Range<usize>, String)> {
-    let kind = std::str::from_utf8(closed.kind?).ok()?;
-    if !KINDS.iter().any(|mark| mark.trim_matches('"') == kind) {
-        return None;
-    }
-    let data = closed.within.clone().or_else(|| closed.data())?;
+    let data = closed.of_a_kind()?;
     let point = POINTS
         .iter()
-        .find(|(media, _)| kind == "image" && data.media == Some(media.as_bytes()));
+        .find(|(media, _)| closed.file() == File::Image && data.media == Some(media.as_bytes()));
     if let Some((_, point)) = point {
         return Some((data.at, format!("\"{point}\"")));
     }
@@ -291,6 +471,128 @@ mod tests {
                     assert_eq!(of(&form(media, data)), form(media, point), "{data}");
                 }
             }
+        }
+    }
+
+    /// The beginning of a document, in base64.
+    const PDF: &str = "JVBERi0xLjcKJeLjz9MKMSAwIG9iago8PC9U";
+
+    /// What [`data_in`] says of `text`, each as it stands there.
+    fn said(text: &str) -> Vec<&str> {
+        let data = data_in(text.as_bytes());
+        data.into_iter().map(|at| &text[at]).collect()
+    }
+
+    /// The data of a file is found in each form in which a harness has one, and it is all of the string.
+    #[test]
+    fn the_data_of_a_file_is_known_in_every_form() {
+        let forms: [fn(&str, &str, &str) -> Value; 4] = [
+            |kind, media, data| json!({ "type": kind, "file": { "base64": data, "type": media } }),
+            |kind, media, data| json!([{ "type": "text", "text": "a [b]" }, { "type": kind, "source": { "type": "base64", "media_type": media, "data": data } }]),
+            |kind, media, data| json!({ "content": [{ "type": kind, "data": data, "mimeType": media }], "n": [1, 2] }),
+            |kind, media, data| json!([[{ "source": { "data": data, "media_type": media }, "type": kind }], {}]),
+        ];
+        let images = POINTS.map(|(media, point)| ("image", media, point));
+        let documents = ["document", "pdf"].map(|kind| (kind, "application/pdf", PDF));
+        for (kind, media, data) in images.into_iter().chain(documents) {
+            let data = data.trim_end_matches('=');
+            for data in [
+                data.to_owned(),
+                format!("{data}+/aZ09=="),
+                format!("{data}\r\nAAAA\n=\n"),
+            ] {
+                let written = json!(data).to_string();
+                let written = written.trim_matches('"');
+                for form in forms {
+                    let text = form(kind, media, &data).to_string();
+                    assert_eq!(said(&text), [written], "{text}");
+                    // The slash as some programs write one.
+                    let slashes = written.replace('/', "\\/");
+                    let text = text.replace(written, &slashes);
+                    assert_eq!(said(&text), [slashes], "{text}");
+                }
+                if kind == "image" {
+                    let text =
+                        json!({ "stdout": format!("data:{media};base64,{data}"), "isImage": true });
+                    assert_eq!(said(&text.to_string()), [written]);
+                }
+            }
+        }
+        // Each of several, in the order of the text.
+        let one = |data: &str| json!({ "type": "image", "data": data });
+        let [(_, gif), .., (_, webp)] = POINTS;
+        let mut around = one(gif);
+        around["of"] =
+            json!([{ "a": one(webp) }, format!("data:image/png;base64,{}", point("image/png"))]);
+        assert_eq!(said(&around.to_string()), [gif, webp, point("image/png")]);
+    }
+
+    /// What only says that it is an image or a document is none, and neither is a file elsewhere: all of it is searched as
+    /// any other text.
+    #[test]
+    fn what_only_says_that_it_is_a_file_is_none() {
+        let png = point("image/png");
+        let one = |kind: &str, data: &str| json!({ "type": kind, "source": { "data": data, "media_type": "image/png" } });
+        for data in [
+            "",
+            "AKIAIOSFODNN7",
+            // The first eight bytes of an image alone, and a text in base64: words, a page, and an image that is a text.
+            "iVBORw0KGgo=",
+            "iVBORw0KGgpiYXNlNjQgb2YgYSB0ZXh0IGFuZCBtb3Jl",
+            "cGFzc3dvcmQ9YSBwZWFyLCBhbmQgYW4gYXBwbGU=",
+            "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjwvc3ZnPg==",
+            // Another file: an archive.
+            "UEsDBBQAAAAIAAAAIQAAAAAAAAAAAAAAAAAJAAAA",
+            // An image with a sign in it, or behind it, that is none of base64.
+            &format!("{} ", png),
+            &format!("{}ghp_AAAA", png.trim_end_matches('=')),
+            &format!("{}-AAA", png.trim_end_matches('=')),
+            &format!("{png}AAAA"),
+            &format!("{png}="),
+            &format!("{}\\AAAA", png.trim_end_matches('=')),
+            &format!(" {png}"),
+            &format!(
+                "data:image/svg+xml;base64,{}",
+                "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcv"
+            ),
+            &format!("data:image/png,{png}"),
+            &format!("data:text/plain;base64,{png}"),
+            &format!("see data:image/png;base64,{png}"),
+        ] {
+            for kind in KINDS {
+                assert_eq!(
+                    said(&one(kind.trim_matches('"'), data).to_string()),
+                    [""; 0],
+                    "{data}"
+                );
+            }
+            assert_eq!(
+                said(&json!({ "stdout": data }).to_string()),
+                [""; 0],
+                "{data}"
+            );
+        }
+        for text in [
+            // The one in the place of the other, and an image without a kind, under another name or in a text.
+            one("image", PDF),
+            one("document", png),
+            json!({ "stdout": format!("data:image/png;base64,{PDF}") }),
+            one("text", png),
+            json!({ "data": png, "media_type": "image/png" }),
+            json!({ "type": "image", "text": png, "title": png }),
+            json!({ "type": "document", "source": { "type": "text", "data": PDF } }),
+            json!({ "type": "text", "text": one("image", png).to_string() }),
+            json!([{ "type": "image" }, { "data": png }]),
+        ] {
+            assert_eq!(said(&text.to_string()), [""; 0], "{text}");
+        }
+        // No JSON, and one that was cut within the data.
+        let text = one("image", png).to_string();
+        assert_eq!(said(&format!("an image: {text}")), [""; 0]);
+        for cut in 0..text.len() {
+            let is_whole = text[..cut].contains(&format!("{png}\""));
+            let said = said(&text[..cut]);
+            assert!(said.is_empty() || is_whole, "{cut}");
         }
     }
 
