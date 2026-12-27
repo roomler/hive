@@ -769,7 +769,8 @@ mod tests {
             told: Arc::clone(&told),
             looks: Arc::clone(&looks),
         };
-        let sanitizer = HomeSanitizer::waiting(Box::new(counted), Arc::new(clock), WITHIN);
+        let sanitizer =
+            HomeSanitizer::waiting(Box::new(counted), Vec::new(), Arc::new(clock), WITHIN);
         sanitizer.ready();
         let home = Arc::new(HomeGuards::new(sanitizer.clone()));
         let guards = Arc::clone(&home) as Arc<dyn Guards>;

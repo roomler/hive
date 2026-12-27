@@ -343,8 +343,8 @@ impl Lifts {
 }
 
 impl Adds {
-    /// What `of` adds, where what it allows passes by `lifts`.
-    fn of(of: InForce, lifts: Lifts) -> Self {
+    /// What `of` adds, where what it allows passes by `lifts`, in the home of Hive that is known by `homes`.
+    fn of(of: InForce, lifts: Lifts, homes: &[String]) -> Self {
         let allowed = lifts.of(&of).map(|all| Arc::new(all) as Arc<dyn Allows>);
         let patterns = of.adds.patterns.iter().map(|(name, form)| patterns::Added {
             name: name.clone(),
@@ -352,10 +352,11 @@ impl Adds {
             form: form.clone(),
         });
         let (paths, commands) = (of.adds.read.clone(), of.adds.execute.clone());
+        let homes: Vec<&str> = homes.iter().map(String::as_str).collect();
         Self {
             changes: 0,
             patterns: Arc::new(Patterns::new(patterns).allowing(allowed)),
-            denied: Arc::new(Denied::new(paths, commands)),
+            denied: Arc::new(Denied::new(paths, commands).in_homes(&homes)),
             lifts,
             of,
         }
@@ -502,6 +503,8 @@ struct Of {
     making: Mutex<Making>,
     /// Told where a making ended.
     made: Condvar,
+    /// The whole paths by which the home is known, none where the vault is no home's.
+    homes: Vec<String>,
     /// Held only to read or to write what it holds, and taken after `making` where one holds both.
     held: Mutex<Option<Held>>,
     /// The values that the last look gave ([`Of::joined`]). Taken after `held`.
@@ -546,9 +549,15 @@ impl Making {
 }
 
 impl HomeSanitizer {
-    /// The sanitizer over the vault of `home`. Nothing is read until the first text.
+    /// The sanitizer over the vault of `home`, whose keys no call reads. Nothing is read until the first text, but
+    /// where the links of the home lead.
     pub fn of(home: &Path, clock: Arc<dyn Clock>) -> Self {
-        Self::over(Box::new(VaultOf(home.to_owned())), clock)
+        let named = std::path::absolute(home).ok();
+        let led = std::fs::canonicalize(home).ok();
+        let homes = [named, led].into_iter().flatten();
+        let homes = homes.filter_map(|home| home.to_str().map(str::to_owned));
+        let guarded = Box::new(VaultOf(home.to_owned()));
+        Self::waiting(guarded, homes.collect(), clock, WITHIN)
     }
 
     /// The sanitizer of `home` for a command, which runs once: with what the file `sanitizer.toml` adds as it
@@ -562,11 +571,16 @@ impl HomeSanitizer {
 
     /// The sanitizer over what `guarded` gives.
     pub fn over(guarded: Box<dyn Guarded>, clock: Arc<dyn Clock>) -> Self {
-        Self::waiting(guarded, clock, WITHIN)
+        Self::waiting(guarded, Vec::new(), clock, WITHIN)
     }
 
-    /// The same, for which one waits as long as `within`.
-    fn waiting(guarded: Box<dyn Guarded>, clock: Arc<dyn Clock>, within: Duration) -> Self {
+    /// The same, for which one waits as long as `within`, in the home that is known by `homes`.
+    fn waiting(
+        guarded: Box<dyn Guarded>,
+        homes: Vec<String>,
+        clock: Arc<dyn Clock>,
+        within: Duration,
+    ) -> Self {
         Self(Arc::new(Of {
             guarded,
             added: Mutex::new(Adds::of(
@@ -575,7 +589,9 @@ impl HomeSanitizer {
                     entries: Entries::Those(Vec::new()),
                     key: None,
                 },
+                &homes,
             )),
+            homes,
             yeses: Mutex::default(),
             empty: OfVault(Arc::new(Matcher::empty())),
             clock,
@@ -849,7 +865,7 @@ impl HomeSanitizer {
         };
         if !is_held {
             // It is made before the lock is taken, since whoever searches a text takes it.
-            let now = Adds::of(file, lifts);
+            let now = Adds::of(file, lifts, &self.0.homes);
             let mut added = lock(&self.0.added);
             let changes = added.changes + 1;
             *added = Adds { changes, ..now };

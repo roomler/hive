@@ -162,7 +162,12 @@ pub(crate) fn guarding() -> (HomeSanitizer, Arc<Told>, SimulatedClock) {
 
 /// A sanitizer over `told`, for which one waits as long as `limit`.
 fn over(told: &Arc<Told>, clock: &SimulatedClock, limit: std::time::Duration) -> HomeSanitizer {
-    HomeSanitizer::waiting(Box::new(Arc::clone(told)), Arc::new(clock.clone()), limit)
+    HomeSanitizer::waiting(
+        Box::new(Arc::clone(told)),
+        Vec::new(),
+        Arc::new(clock.clone()),
+        limit,
+    )
 }
 
 /// The sanitizer of a home, which counts the bytes of the bodies that it searches.
@@ -1037,6 +1042,52 @@ fn the_lines_of_what_does_not_hold_are_named() {
         said(9),
         words("lines 2, 5, 8, 11, 14, 17, 20, 23 and others")
     );
+}
+
+/// The keys of the home are denied by the path at which it stands, which is no `.hive` here, and by the one to which
+/// its links lead, before the file of the person was given and after it.
+#[test]
+fn the_keys_of_the_home_are_denied_wherever_it_stands() {
+    let folder = Home::new("of-another-name").expect("a folder");
+    std::fs::create_dir_all(folder.folder()).expect("the folder stands");
+    let (home, given) = (folder.folder().join("home"), folder.folder().join("given"));
+    std::fs::create_dir(&home).expect("a home");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&home, &given).expect("a link to the home");
+    #[cfg(not(unix))]
+    std::fs::create_dir(&given).expect("a home beside it");
+    let sanitizer = HomeSanitizer::of(&given, Arc::new(SimulatedClock::new(at(0))));
+    let by_both = [true, cfg!(unix)];
+    let is_denied = |file: &str| {
+        let denied = sanitizer.denied_in(None);
+        [&given, &home].map(|home| {
+            let path = home.join(file);
+            denied.path(path.to_str().expect("a text")).is_some()
+        })
+    };
+    for added in [false, true] {
+        if added {
+            sanitizer.adds(file_of("one"));
+        }
+        for file in [
+            hive_api::contract::door::API_FILE,
+            crate::daemon::hook_key::FILE,
+        ] {
+            assert_eq!(is_denied(file), by_both, "{file}, with a file: {added}");
+        }
+        let keeper = Path::new(crate::daemon::launched::part::SESSIONS)
+            .join("one")
+            .join(crate::daemon::launched::keeper::REACH);
+        let keeper = keeper.to_str().expect("a text");
+        assert_eq!(is_denied(keeper), by_both, "with a file: {added}");
+        assert_eq!(is_denied("vault/key.txt"), by_both, "with a file: {added}");
+        assert_eq!(
+            is_denied("vault/key.json"),
+            [false; 2],
+            "with a file: {added}"
+        );
+        assert_eq!(is_denied("rules.toml"), [false; 2], "with a file: {added}");
+    }
 }
 
 /// The vault says that it keeps a value which is too short to be found, and a home without a vault keeps none.

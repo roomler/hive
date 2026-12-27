@@ -52,7 +52,7 @@ mod tests;
 pub use commands::{DeniedCommand, NoCommand};
 use goes::{into_a_file, is_put_away};
 pub use paths::{DeniedPath, NoPath};
-use paths::{Written, written};
+use paths::{HiveHomes, Written, written};
 use programs::shown;
 use variables::{is_of_a_secret, prints_a_secret, prints_its_words};
 
@@ -97,6 +97,9 @@ pub const PATHS: &[&str] = &[
     "**/credentials.json",
     "**/.credentials.json",
     "**/.hive/api.json",
+    "**/.hive/hook-key.json",
+    "**/.hive/sessions/*/keeper.json",
+    "**/.hive/vault/key.txt",
     "~/.npmrc",
     "/etc/shadow",
     "/proc/*/environ",
@@ -144,6 +147,8 @@ pub struct Denied {
     added: Vec<DeniedPath>,
     /// The commands that they add, by their first words.
     commands: Vec<Vec<String>>,
+    /// The homes of Hive, in which its own keys lie.
+    homes: HiveHomes,
 }
 
 /// Why a call does not run as it is. Its words are those of the rule, and none of the call.
@@ -209,6 +214,18 @@ impl Denied {
             shipped: shipped.collect(),
             added: paths.into_iter().collect(),
             commands: commands.into_iter().map(|command| command.0).collect(),
+            homes: HiveHomes::default(),
+        }
+    }
+
+    /// The same, with the files of the home of Hive that hold a token or a key, wherever that home stands and
+    /// whatever its name is: `homes` are the whole paths by which it is known. What ships names those of a home
+    /// `.hive` alone.
+    #[must_use]
+    pub fn in_homes(self, homes: &[&str]) -> Self {
+        Self {
+            homes: HiveHomes::at(homes),
+            ..self
         }
     }
 
@@ -292,7 +309,8 @@ impl Denied {
                 let shipped = shipped.find(|denied| denied.names(&path));
                 shipped.filter(|_| !holds_no_secret(&path))
             });
-            Some(Refused::Reads(denied?.clone()))
+            let denied = denied.cloned().or_else(|| self.homes.denied(&path));
+            denied.map(Refused::Reads)
         })
     }
 

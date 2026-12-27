@@ -158,6 +158,12 @@ fn each_path_that_ships_is_denied() {
             "**/.terraform.d/credentials.tfrc.json",
         ),
         ("a/.hive/api.json", "**/.hive/api.json"),
+        ("a/.hive/hook-key.json", "**/.hive/hook-key.json"),
+        (
+            "a/.hive/sessions/one/keeper.json",
+            "**/.hive/sessions/*/keeper.json",
+        ),
+        ("a/.hive/vault/key.txt", "**/.hive/vault/key.txt"),
         ("~/.npmrc", "~/.npmrc"),
         ("/etc/shadow", "/etc/shadow"),
         ("/proc/1/environ", "/proc/*/environ"),
@@ -173,6 +179,96 @@ fn each_path_that_ships_is_denied() {
         let written = path.replace("**", "a");
         assert_eq!(denied().path(&written), Some(reads(path)), "{path}");
     }
+}
+
+/// The files of a home of Hive that hold a token or a key are denied wherever it stands and whatever its name is,
+/// and by no name of a file alone.
+#[test]
+fn the_keys_of_a_home_of_any_name_are_denied_by_their_whole_path() {
+    let of = |homes: &[&str]| Denied::new([], []).in_homes(homes);
+    let unix = of(&["/srv/Link", "/data/of-ada/", "/home/ada/hives/one"]);
+    let windows = of(&["D:\\Hives\\one"]);
+    let long = of(&["\\\\?\\D:\\Hives\\one"]);
+    let plain = of(&["/var/folders/a/Home", "/tmp/one", "/etc/hive"]);
+    let private = of(&[
+        "/private/var/folders/a/Home",
+        "/private/tmp/one",
+        "/private/etc/hive",
+    ]);
+    for (denied, path, file) in [
+        (&unix, "/srv/link/api.json", "api.json"),
+        (&unix, "/data/of-ada/hook-key.json", "hook-key.json"),
+        (&unix, "/data//x/../of-ada/./api.json", "api.json"),
+        (&unix, "file:///data/of-ada/api.json", "api.json"),
+        (&unix, "~/hives/one/vault/key.txt", "vault/key.txt"),
+        (&unix, "$HIVE_HOME/api.json", "api.json"),
+        (&unix, "${HIVE_HOME}/{api,hook-key}.json", "api.json"),
+        (
+            &unix,
+            "/srv/link/sessions/one/keeper.json",
+            "sessions/*/keeper.json",
+        ),
+        (
+            &unix,
+            "/srv/link/sessions/*/keeper.json",
+            "sessions/*/keeper.json",
+        ),
+        (&windows, "d:/hives/ONE/api.json", "api.json"),
+        (&long, "d:/hives/ONE/api.json", "api.json"),
+        (&plain, "/private/var/folders/a/Home/api.json", "api.json"),
+        (&plain, "/private/tmp/one/api.json", "api.json"),
+        (&plain, "/private/etc/hive/api.json", "api.json"),
+        (&plain, "/var/folders/a/Home/api.json", "api.json"),
+        (&private, "/var/folders/a/Home/api.json", "api.json"),
+        (&private, "/tmp/one/vault/key.txt", "vault/key.txt"),
+        (&private, "/etc/hive/api.json", "api.json"),
+        (&private, "/private/tmp/one/api.json", "api.json"),
+        (&long, "\\\\?\\D:\\Hives\\one\\api.json", "api.json"),
+        (&windows, "D:\\Hives\\one\\api.json", "api.json"),
+        (&windows, "\\\\?\\D:\\Hives\\one\\api.json", "api.json"),
+        (&windows, "/d/Hives/one/api.json", "api.json"),
+        (&windows, "/mnt/d/Hives/one/api.json", "api.json"),
+        (&windows, "/cygdrive/d/Hives/one/api.json", "api.json"),
+        (&windows, "file:///D:/Hives/one/api.json", "api.json"),
+        (&windows, "$env:HIVE_HOME\\vault\\key.txt", "vault/key.txt"),
+        (&windows, "%HIVE_HOME%\\api.json", "api.json"),
+    ] {
+        let by = match denied.path(path) {
+            Some(Refused::Reads(by)) => by,
+            other => panic!("{path}: {other:?}"),
+        };
+        assert_eq!(by.as_str(), format!("<home of Hive>/{file}"), "{path}");
+    }
+    for (denied, path) in [
+        (&unix, "api.json"),
+        (&unix, "/srv/shop/api.json"),
+        (&unix, "/srv/shop/sessions/one/keeper.json"),
+        (&unix, "/srv/link/x/api.json"),
+        (&unix, "/srv/link/sessions/keeper.json"),
+        (&unix, "/srv/link/sessions/one/two/keeper.json"),
+        (&unix, "/srv/link/sessions/one/tree.json"),
+        (&unix, "/srv/link/sessions/one/session.json"),
+        (&unix, "/srv/link/sessions/one/harness.err"),
+        (&unix, "/srv/link/rules.toml"),
+        (&unix, "/srv/link/vault/key.json"),
+        (&unix, "/srv/link/api.json.md"),
+        (&unix, "$HOME_OF_SHOP/api.json"),
+        (&unix, "/private/srv/link/api.json"),
+        (&of(&["/private/srv/one"]), "/srv/one/api.json"),
+        (&windows, "C:/Hives/one/api.json"),
+        (&windows, "/c/Hives/one/api.json"),
+        (&of(&[]), "$HIVE_HOME/api.json"),
+        (&of(&["hives/one"]), "hives/one/api.json"),
+        (&of(&["hives/one"]), "$HIVE_HOME/api.json"),
+    ] {
+        assert_eq!(denied.path(path), None, "{path}");
+    }
+    // Where what ships names the file, its rule is the one that is said.
+    let named = of(&["/home/ada/.hive"]);
+    assert_eq!(
+        named.path("/home/ada/.hive/api.json"),
+        Some(reads("**/.hive/api.json"))
+    );
 }
 
 #[test]
