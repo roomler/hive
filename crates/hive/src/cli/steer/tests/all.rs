@@ -12,6 +12,7 @@ use super::super::all::{
     self, ENDS_WITHIN, KEPT, NONE, NOT_ASKED, NOT_KNOWN, STARTS_WITHIN, STEER_IS_OFF, question,
 };
 use super::super::session::{Action, Daemon, act, starting};
+use super::super::switch::RUNS_UNKNOWN;
 use super::{EVENT, Ran, Stub, Then};
 use crate::cli::client::{Answered, Api, Commanded};
 use crate::cli::code::Code;
@@ -29,6 +30,10 @@ struct Of {
     looks: Cell<usize>,
     /// From which look on the list does not read any more.
     unread_from: usize,
+    /// From which look on the daemon does not know what it holds.
+    unknown_from: usize,
+    /// What stands in the list beside the sessions.
+    odd: Option<&'static str>,
     refuses: Option<SessionId>,
     /// A session that the daemon does not know, for so many stops.
     unknown: Option<(SessionId, Cell<usize>)>,
@@ -43,9 +48,11 @@ impl Api for Of {
         }
         let look = self.looks.replace(self.looks.get() + 1);
         let list = &self.lists[look.min(self.lists.len() - 1)];
-        let list: Vec<String> = list.iter().map(ToString::to_string).collect();
+        let mut list: Vec<String> = list.iter().map(ToString::to_string).collect();
+        list.extend(self.odd.map(str::to_owned));
         let said = json!({
             "holds": self.is_on, "next": self.is_on, "why": null, "start_ms": 1, "launched": list,
+            "launched_known": look < self.unknown_from,
         });
         let body = serde_json::to_vec(&said).expect("the setting writes");
         Ok(Answered {
@@ -106,6 +113,8 @@ fn of(lists: &[&[u16]]) -> Of {
         lists: lists.iter().map(ids).collect(),
         looks: Cell::new(0),
         unread_from: usize::MAX,
+        unknown_from: usize::MAX,
+        odd: None,
         refuses: None,
         unknown: None,
         asked: RefCell::new(Vec::new()),
@@ -264,6 +273,14 @@ fn what_has_no_name_is_stopped_all_the_same() {
     let ran = ran(&daemon, &["--all"], b"yes\n", true);
     assert_eq!(ran.code, Code::Done, "{}", ran.errors);
     assert_eq!(ran.errors.matches("not known").count(), 4, "{}", ran.errors);
+    // What the views do not hold is named whole, since the end of its id names no session.
+    for n in [1, 2] {
+        assert!(
+            ran.errors.contains(&format!("  {}  starting", session(n))),
+            "{}",
+            ran.errors
+        );
+    }
     assert_eq!(*daemon.asked.borrow(), stops(&[1, 2]));
 }
 
@@ -332,6 +349,80 @@ fn the_stop_of_one_that_is_just_being_launched_is_sent_again() {
     assert_eq!(daemon.pauses.get(), STARTS_WITHIN);
     let last = never.errors.lines().last().unwrap_or_default();
     assert!(last.ends_with(&all::not_known(session(2))), "{last}");
+}
+
+/// Each session has its half minute from its own stop on, also where the daemon took that only after a while.
+#[test]
+fn the_half_minute_of_a_session_begins_with_its_stop() {
+    let late = 50;
+    let mut daemon = of(&[&[2]]);
+    daemon.unknown = Some((session(2), Cell::new(late)));
+    let ran = ran(&daemon, &["--all", "--yes"], b"", false);
+    assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+    assert_eq!(daemon.asked.borrow().len(), late + 1);
+    assert_eq!(daemon.pauses.get(), late + ENDS_WITHIN);
+    let last = ran.errors.lines().last().unwrap_or_default();
+    assert!(last.ends_with(&all::still_ending(&[session(2)])), "{last}");
+}
+
+/// A daemon that does not know what it holds may run one that it does not name: nothing is said to have ended, and
+/// that there is nothing to stop is not said either.
+#[test]
+fn a_daemon_that_does_not_know_what_it_holds_is_no_empty_list() {
+    for (lists, from, stopped) in [
+        (&[&[][..]][..], 0, &[][..]),
+        (&[&[1][..], &[]], 1, &[1]),
+        (&[&[1][..], &[]], 0, &[1]),
+    ] {
+        let mut daemon = of(lists);
+        daemon.unknown_from = from;
+        let ran = ran(&daemon, &["--all", "--yes"], b"", false);
+        assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+        assert!(ran.errors.contains(RUNS_UNKNOWN), "{}", ran.errors);
+        let recorded: String = stopped.iter().map(|n| recorded(*n)).collect();
+        assert_eq!(ran.output, recorded);
+        assert_eq!(*daemon.asked.borrow(), stops(stopped));
+    }
+}
+
+/// The list is not shown as if it were whole: not where steer is off, not before the question, and not without a
+/// terminal.
+#[test]
+fn a_list_that_may_lack_one_says_so() {
+    for (is_on, is_terminal, words) in [
+        (false, true, all::STEER_IS_OFF),
+        (true, true, all::KEPT),
+        (true, false, all::NOT_ASKED),
+    ] {
+        for is_known in [true, false] {
+            let mut daemon = of(&[&[1]]);
+            daemon.is_on = is_on;
+            daemon.unknown_from = if is_known { usize::MAX } else { 0 };
+            let ran = ran(&daemon, &["--all"], b"no\n", is_terminal);
+            assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+            assert!(ran.errors.contains(words), "{}", ran.errors);
+            assert_eq!(
+                ran.errors.contains(RUNS_UNKNOWN),
+                !is_known,
+                "{}",
+                ran.errors
+            );
+            assert!(daemon.asked.borrow().is_empty());
+        }
+    }
+}
+
+/// An id of the list that does not read is a fault: a session that left the list in silence would be one that runs
+/// and that nobody hears of. Nothing is stopped before the list reads.
+#[test]
+fn an_id_that_does_not_read_is_a_fault() {
+    let mut daemon = of(&[&[1]]);
+    daemon.odd = Some("no id");
+    let ran = ran(&daemon, &["--all", "--yes"], b"", false);
+    assert_ne!(ran.code, Code::Done, "{}", ran.output);
+    assert!(!ran.errors.is_empty());
+    assert_eq!(ran.output, "");
+    assert!(daemon.asked.borrow().is_empty());
 }
 
 /// One that the daemon did not know and names no more is not run by Hive, which is no failure.

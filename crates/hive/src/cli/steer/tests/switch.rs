@@ -18,7 +18,9 @@ use crate::cli::client::Answered;
 use crate::cli::code::Code;
 use crate::cli::out::{Out, Style};
 use crate::cli::steer::rules::ask::{LEAST, question};
-use crate::cli::steer::switch::{Here, NO_DAEMON, NO_TERMINAL, SHOWN, Switch, off, on, turn};
+use crate::cli::steer::switch::{
+    Here, NO_DAEMON, NO_TERMINAL, OLDER_BUILD, RUNS_UNKNOWN, SHOWN, Said, Switch, off, on, turn,
+};
 use crate::cli::words::{Asked, Call, engine};
 use crate::daemon::steered::OFF_NOT_WRITTEN;
 
@@ -29,6 +31,8 @@ struct Stub {
     next: Cell<bool>,
     why: RefCell<Option<&'static str>>,
     launched: Vec<&'static str>,
+    /// Whether it knows what it holds.
+    known: bool,
     /// Whether it refuses a turn, as one of a session.
     refuses: bool,
     /// Whether its next start comes.
@@ -45,6 +49,7 @@ impl Stub {
             next: Cell::new(next),
             why: RefCell::new(why),
             launched: Vec::new(),
+            known: true,
             refuses: false,
             comes: true,
             reads: true,
@@ -93,6 +98,7 @@ impl Switch for Stub {
             "at": null,
             "start_ms": 12_345,
             "launched": self.launched,
+            "launched_known": self.known,
         });
         Ok(Answered {
             status: 200,
@@ -536,6 +542,7 @@ fn off_goes_out_where_the_daemon_does_not_say_how_steer_stands() {
     struct Silent {
         asked: RefCell<Vec<String>>,
         launched: Vec<&'static str>,
+        known: bool,
     }
     impl Switch for Silent {
         fn ask(&self, method: &str, path: &str) -> io::Result<Answered> {
@@ -546,6 +553,7 @@ fn off_goes_out_where_the_daemon_does_not_say_how_steer_stands() {
             }
             let said = json!({
                 "holds": false, "next": false, "why": "off", "launched": self.launched,
+                "launched_known": self.known,
             });
             let body = said.to_string().into_bytes();
             Ok(Answered { status: 200, body })
@@ -555,16 +563,18 @@ fn off_goes_out_where_the_daemon_does_not_say_how_steer_stands() {
             panic!("it is not started again")
         }
     }
-    for launched in [vec![], vec![SESSION]] {
+    for (launched, known) in [(vec![], true), (vec![SESSION], true), (vec![], false)] {
         let daemon = Silent {
             asked: RefCell::default(),
             launched: launched.clone(),
+            known,
         };
         let (code, output, errors) = at(&Desk::new(&[]), &daemon, &["off"], true);
         assert_eq!((code, output.as_str()), (Code::Done, "Steer is off.\n"));
         assert_eq!(*daemon.asked.borrow(), [READS, TURNS_OFF]);
         assert_eq!(errors.contains(SESSION), !launched.is_empty(), "{errors}");
-        assert_eq!(errors.is_empty(), launched.is_empty(), "{errors}");
+        assert_eq!(errors.contains(RUNS_UNKNOWN), !known, "{errors}");
+        assert_eq!(errors.is_empty(), launched.is_empty() && known, "{errors}");
     }
 }
 
@@ -603,6 +613,50 @@ fn off_names_the_sessions_that_it_would_leave_behind() {
     let (code, _, errors) = at(&Desk::new(&[]), &all_the_same, &["off", "--yes"], true);
     assert_eq!(code, Code::Done, "{errors}");
     assert_eq!(all_the_same.asked(), [READS, TURNS_OFF]);
+}
+
+/// Where the daemon does not know what it holds, off goes through and says so: one may run that no list names.
+#[test]
+fn off_says_where_the_daemon_does_not_know_what_runs() {
+    for (launched, words) in [(vec![], &["off"][..]), (vec![SESSION], &["off", "--yes"])] {
+        let daemon = Stub {
+            launched,
+            known: false,
+            ..Stub::on()
+        };
+        let (code, output, errors) = at(&Desk::new(&[]), &daemon, words, true);
+        assert_eq!((code, output.as_str()), (Code::Done, "Steer is off.\n"));
+        assert!(errors.contains(RUNS_UNKNOWN), "{errors}");
+        assert_eq!(daemon.asked(), [READS, TURNS_OFF]);
+    }
+    // With steer on each of them is reached, so on does not say it.
+    let turned_on = Stub {
+        known: false,
+        ..Stub::never()
+    };
+    let (code, _, errors) = at(&Desk::new(&[FIRST]), &turned_on, &["on"], true);
+    assert_eq!(code, Code::Done, "{errors}");
+    assert!(!errors.contains(RUNS_UNKNOWN), "{errors}");
+    // A daemon of an older build does not say whether it knows, and is not taken for one that does.
+    let older = json!({ "holds": true, "next": true, "launched": [] });
+    let older: Said = serde_json::from_value(older).expect("an older answer reads");
+    assert_eq!(older.unknown(), Some(OLDER_BUILD));
+    assert!(OLDER_BUILD.contains("hive daemon restart"));
+    // Off is off already, and off that waits for --yes, whose list is not whole.
+    for (launched, holds, stands) in [
+        (vec![], Stub::never(), Code::Done),
+        (vec![SESSION], Stub::on(), Code::Failed),
+    ] {
+        let daemon = Stub {
+            launched,
+            known: false,
+            ..holds
+        };
+        let (code, _, errors) = at(&Desk::new(&[]), &daemon, &["off"], true);
+        assert_eq!(code, stands, "{errors}");
+        assert!(errors.contains(RUNS_UNKNOWN), "{errors}");
+        assert_eq!(daemon.asked(), [READS]);
+    }
 }
 
 /// Off is recorded where steer reads as off for another reason, since the home may go back to where it
