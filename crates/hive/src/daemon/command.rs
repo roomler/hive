@@ -2618,8 +2618,12 @@ mod tests {
         let home = Home::new("ask-gone").expect("a home of the test");
         assert!(matches!(asked(home.folder()), Asked::No), "no api.json");
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
-        write_api_file(home.folder(), &api_file(&listener)).expect("api.json is written");
-        drop(listener);
+        // The system gives port 1 to nobody, while a port that was let go can be another program's by now.
+        let gone = ApiFile {
+            port: 1,
+            ..api_file(&listener)
+        };
+        write_api_file(home.folder(), &gone).expect("api.json is written");
         let gone = asked(home.folder());
         assert!(matches!(gone, Asked::No), "{gone:?}");
     }
