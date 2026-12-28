@@ -744,14 +744,12 @@ fn stop_waits_for_the_lock_of_the_home_and_is_done_where_none_runs() {
     let ended = foreground.ended();
     assert_eq!(ended.code(), Some(0), "the stopped daemon ended well");
     // An api.json that a killed daemon left, at a port where nothing listens.
-    let free = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
-    let port = free.local_addr().expect("an address").port();
-    drop(free);
+    // The system gives port 1 to nobody, while a port that was let go can be another program's by now.
     write_api_file(
         &home.folder,
         &ApiFile {
             api: MAJOR,
-            port,
+            port: 1,
             token: Token::from_bytes([7; 32]),
             proof: ProofKey::from_bytes([9; 32]),
         },
