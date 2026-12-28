@@ -174,9 +174,8 @@ const resized = (): void => void settle();
 
 /** Something on the page changed. What stands outside the list may have made the page lower, and may make it high
  * again before anything tells of its size, so the page is looked at now. That is for a page that follows its end
- * alone: a person who scrolled up a little has the end in sight while the page is lower, and a look then would take
- * that for the end being reached. Changes within the list are passed over for the cost alone: its rows are measured
- * in the turn in which they are drawn. */
+ * alone: elsewhere no end is lost by it. Changes within the list are passed over for the cost alone: its rows are
+ * measured in the turn in which they are drawn. */
 function touched(changes: MutationRecord[]): void {
   const root = list.value;
   if (!reading.follows || root === null || changes.every(({ target }) => root.contains(target))) return;
