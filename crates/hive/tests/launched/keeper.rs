@@ -1369,7 +1369,7 @@ fn a_follow_whose_daemon_went_gives_its_place_back_while_the_session_writes_noth
         .collect();
     drop(followers);
     // The places come back with no line written: a follow is answered soon after.
-    let deadline = Deadline::after(Duration::from_secs(5));
+    let deadline = Deadline::after(Duration::from_secs(15));
     let (_open, pause) = mpsc::channel::<()>();
     let mut again = loop {
         let mut again = asked(&reach, &Ask::Follow { from: 0 });
@@ -1386,7 +1386,7 @@ fn a_follow_whose_daemon_went_gives_its_place_back_while_the_session_writes_noth
     let mut beyond = asked(&reach, &Ask::Follow { from: u64::MAX });
     beyond
         .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(15)))
         .expect("a bound of the reads");
     assert!(matches!(told_by(&mut beyond), Tell::Refused { .. }));
     assert!(

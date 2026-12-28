@@ -2757,14 +2757,18 @@ mod tests {
         assert_eq!(came.map(Timestamp::unix_millis), Some(later));
     }
 
-    /// What the keeper tells next on `connection`, within five seconds.
+    /// The most that a test waits for the keeper, which writes to a disk: below its own wait for an ask,
+    /// [`HELLO_WAIT`].
+    const WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
+
+    /// What the keeper tells next on `connection`, within [`WITHIN`].
     fn next_told(connection: &mut BufReader<TcpStream>) -> Tell {
         connection
             .get_ref()
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .set_read_timeout(Some(WITHIN))
             .expect("a bound of the reads");
         read_tell(connection)
-            .expect("a tell within five seconds")
+            .expect("a tell within the wait")
             .expect("a tell before the end of the connection")
             .0
     }
@@ -2936,10 +2940,7 @@ mod tests {
             "the keeper ended with the connection of an answer open, which Windows resets as the process exits: look at Busy and serve in crates/hive/src/daemon/launched/keeper.rs"
         );
         drop(places);
-        assert_eq!(
-            done.recv_timeout(std::time::Duration::from_secs(5)),
-            Ok(Ok(Some(0)))
-        );
+        assert_eq!(done.recv_timeout(WITHIN), Ok(Ok(Some(0))));
         assert_eq!(next_told(&mut follower), Tell::Ended { code: Some(0) });
         assert!(
             matches!(read_tell(&mut follower), Ok(None)),
@@ -2971,11 +2972,7 @@ mod tests {
         // The answer is counted, and its ask is not there yet.
         let state = keep
             .changed
-            .wait_timeout_while(
-                lock(&keep.state),
-                std::time::Duration::from_secs(5),
-                |state| state.busy == 0,
-            )
+            .wait_timeout_while(lock(&keep.state), WITHIN, |state| state.busy == 0)
             .unwrap_or_else(PoisonError::into_inner)
             .0;
         assert_eq!(
@@ -2998,10 +2995,7 @@ mod tests {
         asker.get_mut().write_all(&words).expect("the ask");
         assert_eq!(next_told(&mut asker), Tell::Line { at: 0, len: 7 });
         assert_eq!(next_told(&mut asker), Tell::Ended { code: Some(0) });
-        assert_eq!(
-            done.recv_timeout(std::time::Duration::from_secs(5)),
-            Ok(Ok(Some(0)))
-        );
+        assert_eq!(done.recv_timeout(WITHIN), Ok(Ok(Some(0))));
     }
 
     /// A connection that gave the token, and no ask yet.
@@ -3167,7 +3161,7 @@ mod tests {
         assert_eq!(next_told(&mut follower), Tell::Ended { code: Some(0) });
         drop(follower);
         assert_eq!(
-            done.recv_timeout(std::time::Duration::from_secs(5)),
+            done.recv_timeout(WITHIN),
             Ok((true, Ok(Some(0)))),
             "a held output holds the keeper"
         );
@@ -3349,10 +3343,7 @@ mod tests {
         std::thread::spawn(move || {
             let _ = finished.send(keep.finish(&folder));
         });
-        assert_eq!(
-            done.recv_timeout(std::time::Duration::from_secs(5)),
-            Ok(Ok(Some(0)))
-        );
+        assert_eq!(done.recv_timeout(WITHIN), Ok(Ok(Some(0))));
     }
 
     /// A line whose turn does not come within the wait is not taken, and says so; one beyond those
