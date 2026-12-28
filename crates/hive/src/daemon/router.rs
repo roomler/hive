@@ -48,7 +48,8 @@
 //! checkout a root of the registry again, are each decided by the files of that checkout and never by a
 //! part of the files. The log names the folder, and a transcript may have named it before, so the
 //! writer reads the way to it anew, and asks for no folder on another machine: beside itself where the
-//! folder resolved when it was recorded, and on this node alone where it did not ([`Asks`]). The
+//! folder resolved when it was recorded, and on this node alone where it did not ([`Asks`]). It asks for
+//! none behind a link of a repository either, which a pull may have put there since. The
 //! policies and the writer's memory are kept under one lock ([`Writing`]), so a new snapshot, which
 //! makes the writer forget its refusals and the sessions that waited (D16 of B19), cannot come between
 //! the policies by which a job decides and what it keeps. The log leaves a value of the vault out of a
@@ -244,10 +245,16 @@ impl Asks<'_> {
     /// Asks for the checkout that holds the folder of `place`, which becomes a root of the registry
     /// where one does. The log names the folder, so it is asked for through the links on its way as they
     /// are now: beside itself where it resolved when it was recorded, and otherwise on this node alone,
-    /// since it was gone then, or a transcript named it.
-    fn ask(&self, place: &Place) {
+    /// since it was gone then, or a transcript named it. A link of a repository that took its place since is not
+    /// followed, and what is behind it is no root for the word of the log (`Moves::reaches`).
+    pub(in crate::daemon) fn ask(&self, place: &Place) {
         let here = Folder::new(".").expect("a folder");
         let beside = if place.resolved { &place.folder } else { &here };
+        let system = self.places.system();
+        let moves = self.checkouts.moves();
+        if moves.is_some_and(|moves| !moves.reaches(system, &place.folder, beside)) {
+            return;
+        }
         let said = self.places.resolve_named(&place.folder, beside);
         if let Some(folder) = said.resolved {
             self.checkouts.below(&folder);

@@ -83,8 +83,9 @@ use hive_api::contract::routes::Route;
 use hive_api::server::{Answer, Asking, json, problem};
 use hive_core::clock::Clock;
 use hive_core::id::ProjectId;
+use hive_core::place::{Folder, Spelling, System};
 use hive_core::time::Timestamp;
-use hive_registry::file::{Files, Root, Whose};
+use hive_registry::file::{self, Files, Root, Whose};
 use hive_registry::kinds::project::{self, ProjectKind, ProjectPath, project_of};
 use hive_registry::kinds::router::Rule;
 use hive_registry::registry::{Changed, Origin, Registry, Snapshot};
@@ -108,6 +109,9 @@ pub(super) struct Places {
     pub(super) stood: BTreeMap<ProjectId, Stood>,
     /// The project that each checkout declared.
     pub(super) declared: BTreeMap<PathBuf, ProjectId>,
+    /// Where a link of the person leads that is in the place of a checkout or on the way there, by the last answer of the
+    /// file system ([`Moves::notes`]).
+    pub(super) led: BTreeMap<PathBuf, PathBuf>,
     /// The checkouts without a project file whose project the person let go. The registry forgets no root, so
     /// they are left out here, and the file of the checkouts names them no more.
     let_go: BTreeSet<PathBuf>,
@@ -545,6 +549,41 @@ impl Moves {
         let mut places = Places::clone(&held.places);
         places.declared.insert(to.to_owned(), declared);
         held.places = Arc::new(places);
+    }
+
+    /// Notes where the way to `checkout` ends now ([`kept::reached`]), by which the work of a project goes that ran there.
+    /// Where nobody knows it, it leads where it led. A link to another machine is one that nobody follows.
+    pub(super) fn notes(&self, checkout: &Path, reached: &file::Reached) {
+        let leads = match reached {
+            file::Reached::At(to) => Some(to).filter(|to| *to != checkout),
+            file::Reached::Unknown(error) if error.kind() != kept::NOT_ASKED => return,
+            _ => None,
+        };
+        let mut held = self.held();
+        if held.places.led.get(checkout) == leads {
+            return;
+        }
+        let mut places = Places::clone(&held.places);
+        match leads {
+            Some(to) => places.led.insert(checkout.to_owned(), to.clone()),
+            None => places.led.remove(checkout),
+        };
+        held.places = Arc::new(places);
+    }
+
+    /// Whether the way to `folder`, which the log or a confirmation of the person named before, ends somewhere now, with no
+    /// link of a repository on it ([`kept::reached`]). Whoever asks for the checkout there asks this first. It is asked
+    /// beside the folder `beside` alone.
+    pub(in crate::daemon) fn reaches(
+        &self,
+        system: System,
+        folder: &Folder,
+        beside: &Folder,
+    ) -> bool {
+        let path = Spelling::of(system, folder);
+        let (files, path) = (self.files.as_ref(), Path::new(path.text()));
+        let reached = kept::reached(files, self, (system, beside), path);
+        matches!(reached, file::Reached::At(_))
     }
 
     fn current(&self) -> Arc<Snapshot> {

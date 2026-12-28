@@ -18,7 +18,7 @@ pub(super) struct Followed {
     asked: Mutex<Vec<PathBuf>>,
     /// Those that are asked for as they are, so that a link there is not followed.
     named: Mutex<Vec<PathBuf>>,
-    refuses: AtomicBool,
+    pub(super) refuses: AtomicBool,
     /// A folder on another machine or in a distribution of WSL, and the one of the disk that plays it.
     played: (PathBuf, PathBuf),
     /// A path at which a link with this text stands, or of which the system says nothing now.
@@ -45,7 +45,7 @@ fn is_below_wsl(path: &Path) -> bool {
 
 impl Followed {
     /// The disk whose folder `real` is seen at `seen`.
-    fn seen(seen: &str, real: &Path) -> Self {
+    pub(super) fn seen(seen: &str, real: &Path) -> Self {
         let real = FilesOnDisk.canonical(real).expect("a folder");
         Self {
             played: (PathBuf::from(seen), bare(&real)),
@@ -83,7 +83,7 @@ impl Followed {
         *self.says.lock().unwrap_or_else(PoisonError::into_inner) = says;
     }
 
-    fn asked(&self) -> MutexGuard<'_, Vec<PathBuf>> {
+    pub(super) fn asked(&self) -> MutexGuard<'_, Vec<PathBuf>> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -98,7 +98,7 @@ impl Followed {
         self.note(path.parent().unwrap_or(path));
     }
 
-    fn forgets(&self) {
+    pub(super) fn forgets(&self) {
         self.asked().clear();
         let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
         named.clear();
@@ -209,7 +209,7 @@ impl Resolve for Followed {
 }
 
 /// The two checkouts of the shop in one repository, as folders of it.
-fn in_a_repository(name: &str) -> Shop {
+pub(super) fn in_a_repository(name: &str) -> Shop {
     let mut shop = Shop::new(name);
     let git = shop.world.home.folder().join(".git");
     std::fs::create_dir(git).expect("the folder of a repository");
@@ -513,7 +513,7 @@ impl Shop {
         self.starts_by(person, Arc::new(FilesOnDisk), places);
     }
 
-    fn starts_by(
+    pub(super) fn starts_by(
         &mut self,
         person: Option<PathBuf>,
         files: Arc<dyn Files>,
@@ -719,6 +719,28 @@ fn a_checkout_on_another_machine_is_gone_behind_a_link_of_a_repository() {
     assert!(went(&watching.since, &away.web).is_some(), "{RULE}");
     let there = away.asked.behind(Path::new(SHARE), Path::new(SHARE));
     assert!(there.is_empty(), "{there:?}: {RULE}");
+}
+
+/// The same, and the word of the person has the files read between the link and the next scan, so the checkout is a root no
+/// more before the daemon looks. It is said and known to be gone all the same, and a start says of no drive that it is away.
+#[test]
+fn a_checkout_on_another_machine_is_gone_behind_a_link_where_the_files_were_read_between() {
+    let away = Away::new("kept-pulled-between", SHARE, true);
+    let mut watching = away.starts().0;
+    let _ = watching.checkouts(None).below(&text(&away.web));
+    away.world.scan(&mut watching);
+    away.links();
+    assert!(watching.moves.reads_again(), "the files are read");
+    assert!(!away.is_a_root(&watching), "the premise");
+    for is_first in [true, false] {
+        let said = of_the_link(away.world.scan(&mut watching));
+        assert_eq!(said.is_some(), is_first, "{said:?}: {RULE}");
+        assert!(went(&watching.since, &away.web).is_some(), "{RULE}");
+    }
+    let behind = away.asked.behind(&away.web, &away.other);
+    assert!(behind.is_empty(), "{behind:?}: {RULE}");
+    drop(watching);
+    assert_eq!(away.starts().1.taken(), "", "{RULE}");
 }
 
 /// Below a distribution of WSL Windows says of a link neither what it is nor where it leads. Of one of a repository

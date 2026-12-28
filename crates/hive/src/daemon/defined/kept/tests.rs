@@ -34,6 +34,7 @@ use crate::daemon::placing::world::{held, link_to_folder, unlink};
 mod a_link_in_its_place;
 mod a_link_of_a_repository;
 mod alike;
+mod asked_by_the_way;
 mod gone_with_its_folder;
 
 /// Where the rule is stated.
