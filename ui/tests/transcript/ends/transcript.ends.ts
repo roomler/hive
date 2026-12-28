@@ -127,9 +127,11 @@ const headed = async (tab: Tab): Promise<void> => {
 };
 
 /** Scrolls by `by` pixels as a turn of the wheel does, whose frame is drawn before the next one, and waits
- * until rows are drawn from the top of the window to its foot. */
+ * until rows are drawn from the top of the window to its foot. The page is told of the move in the same turn. The
+ * event of a move that a script makes comes with the next frame, and a change outside the list before it, as of a
+ * time in the foot, has the page take a short move for the browser's and undo it. */
 async function scrollBy(tab: Tab, by: number): Promise<void> {
-  await tab.run(`new Promise((done) => { window.scrollBy(0, ${by}); requestAnimationFrame(() => requestAnimationFrame(() => done(null))); })`);
+  await tab.run(`new Promise((done) => { window.scrollBy(0, ${by}); window.dispatchEvent(new Event("scroll")); requestAnimationFrame(() => requestAnimationFrame(() => done(null))); })`);
   await covered(tab);
 }
 const covered = (tab: Tab): Promise<void> =>
@@ -246,25 +248,33 @@ test("a conversation at its end stays there where the page is lower for a moment
     await tell(running, "append 1");
     await tab.waitFor(() => document.querySelector(".conversation .below [role=status]")?.textContent === "1 new item below.", null);
     // A person who is up by less than the page gets lower has the end in sight for that moment, and is not taken there.
-    for (const up of [3, 9, 20]) {
-      await scrollBy(tab, 1_000_000);
-      await atEnd(tab, await lastOf(running));
-      await tab.waitFor(() => document.querySelector(".conversation .below [role=status]")?.textContent === "", null);
-      await scrollBy(tab, -up);
-      await tab.run(`(async () => {
-        const foot = document.querySelector(".conversation .foot");
-        foot.style.marginBottom = "-24px";
-        void document.documentElement.scrollHeight;
-        await new Promise((done) => { const { port1, port2 } = new MessageChannel(); port1.onmessage = done; port2.postMessage(null); });
-        foot.style.marginBottom = "";
-        await new Promise((drawn) => requestAnimationFrame(() => requestAnimationFrame(drawn)));
-      })()`);
-      const { below, scrolled } = await seen(tab);
-      assert.ok(below >= up - 1 && below <= 25, `${up} up before the page was lower, and ${below} after`);
-      await tell(running, "append 3");
-      await tab.waitFor(() => /^\d+ new items? below\.$/.test(document.querySelector(".conversation .below [role=status]")!.textContent!), null);
-      const after = (await seen(tab)).scrolled;
-      assert.ok(Math.abs(after - scrolled) <= 1, `${up} up: the page went from ${scrolled} to ${after}`);
+    // Between two turns the browser may draw the lower page or not, so the flow has it drawn as well: the page finds
+    // its end in sight then, and brings the person back to where they were.
+    const task = "new Promise((done) => { const { port1, port2 } = new MessageChannel(); port1.onmessage = done; port2.postMessage(null); })";
+    for (const [name, between] of [
+      ["two turns", `await ${task};`],
+      ["a frame that is drawn", `await new Promise((drawn) => requestAnimationFrame(drawn)); await ${task};`],
+    ] as const) {
+      for (const up of [3, 9, 20]) {
+        await scrollBy(tab, 1_000_000);
+        await atEnd(tab, await lastOf(running));
+        await tab.waitFor(() => document.querySelector(".conversation .below [role=status]")?.textContent === "", null);
+        await scrollBy(tab, -up);
+        await tab.run(`(async () => {
+          const foot = document.querySelector(".conversation .foot");
+          foot.style.marginBottom = "-24px";
+          void document.documentElement.scrollHeight;
+          ${between}
+          foot.style.marginBottom = "";
+          await new Promise((drawn) => requestAnimationFrame(() => requestAnimationFrame(drawn)));
+        })()`);
+        const { below, scrolled } = await seen(tab);
+        assert.ok(below >= up - 1 && below <= 25, `${name}: ${up} up before the page was lower, and ${below} after`);
+        await tell(running, "append 3");
+        await tab.waitFor(() => /^\d+ new items? below\.$/.test(document.querySelector(".conversation .below [role=status]")!.textContent!), null);
+        const after = (await seen(tab)).scrolled;
+        assert.ok(Math.abs(after - scrolled) <= 1, `${name}, ${up} up: the page went from ${scrolled} to ${after}`);
+      }
     }
   });
 });

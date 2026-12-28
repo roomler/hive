@@ -325,7 +325,7 @@ test("a page that was lower for a moment and is as high as before follows its en
   }
 });
 
-test("a person who scrolled up a little stays there where the page is lower for a moment, since it is looked at only where it follows", () => {
+test("a person who scrolled up a little stays there where the page is lower for a moment, whether or not it is looked at meanwhile", () => {
   for (const by of [3, 9, 20]) {
     const page = new Page(3_000);
     page.scroll(-by);
@@ -337,11 +337,53 @@ test("a person who scrolled up a little stays there where the page is lower for 
     const looked = new Page(3_000);
     looked.scroll(-by);
     looked.dipsInTurns(24, () => true);
-    assert.equal(looked.reading.follows, true, "a look at the lower page takes the end for reached");
+    assert.deepEqual([looked.reading.follows, looked.below()], [false, by], "the end came to the person, who is back at their place");
+    looked.comes(0, 3);
+    assert.deepEqual([looked.reading.follows, looked.reading.below], [false, 3], `${by} up, and looked at`);
   }
   const page = new Page(3_000);
   page.dipsInTurns(24, () => page.reading.follows);
   assert.deepEqual([page.reading.follows, page.below()], [true, 0], "a page at its end follows it on");
+});
+
+test("an end that came up to the person is followed again once a line comes or they go to it, and a text that is folded there shows it as before", () => {
+  // The size of the page tells of it alone (`draw`), or the event of the browser's move comes first (`scroll`).
+  // The last two are up by as much as the page gets lower, or by a pixel more, so that nothing moves them.
+  for (const [by, told] of [[3, false], [3, true], [24, false], [25, false]] as const) {
+    const lowered = (): Page => {
+      const page = new Page(3_000);
+      page.scroll(-by);
+      page.reshapes(0, -24);
+      if (told) page.scroll(0);
+      page.draw();
+      page.draw();
+      assert.deepEqual([page.reading.follows, page.below() <= 2], [false, true], `${by} up, and the page 24 lower`);
+      return page;
+    };
+    const line = lowered();
+    line.comes(0, 2);
+    assert.deepEqual([line.reading.follows, line.below(), line.reading.below], [true, 0, 0], "a line comes while the end is in sight");
+    const key = lowered();
+    key.reading.jump(key, "end");
+    key.reshapes(0, 24);
+    key.draw();
+    assert.deepEqual([key.reading.follows, key.below()], [true, 0], "the key End");
+    const away = lowered();
+    away.scroll(-40, true);
+    const y = away.y;
+    away.reshapes(0, 24);
+    away.draw();
+    assert.deepEqual([away.reading.follows, away.y], [false, y], "the person goes on from where the page stands");
+  }
+  const page = new Page(100);
+  const row = page.end - 1;
+  page.changed.set(row, 500);
+  page.reading.stay(page);
+  page.draw();
+  assert.equal(page.reading.follows, false);
+  page.changed.set(row, 60);
+  page.draw();
+  assert.deepEqual([page.reading.follows, page.below()], [true, 0], "the rows got lower, and not what stands outside them");
 });
 
 test("a jump holds against a glide that began before it, and the next move of the person ends the hold", () => {

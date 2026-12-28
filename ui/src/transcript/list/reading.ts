@@ -6,7 +6,9 @@
 //
 // - **At the end it follows.** While the end of the page is in sight, a line that comes moves the page on to
 //   the new end. The first move up that leaves it stops that, and a move that reaches it begins it again. So no
-//   line ever pulls a person down who has begun to scroll up.
+//   line ever pulls a person down who has begun to scroll up. Where the page gets lower and its end comes up to
+//   the person, they reached nothing: they are back at their place once the page is as high as before, and the
+//   end is followed again only where a line comes while it is still in sight (`Reading.#lowered`).
 // - **Elsewhere it stands still.** The row at the top of the window, and how far into it the window
 //   starts, is the place of the person. Whatever comes above or below it, and whatever turns out higher
 //   than it was taken to be, the page is moved so that this row stays where it was.
@@ -70,8 +72,11 @@ export class Reading {
   /** Where the page stood when it was looked at last. */
   #last = 0;
   /** Where the list started then and how far down the page went, both from the top of the page, the height of the
-   * window, and how much of the page stood outside the list. */
+   * window, and how much of the page stood outside the list. The rest of the page is the list. */
   #shape = { start: 0, end: 0, height: 0, outside: 0 };
+  /** Whether the end is in sight because the page got lower outside the list, and not because the person went there.
+   * Their place is kept meanwhile. */
+  #lowered = false;
   /** Where the person jumped to, while a glide that began before may still run. */
   #held: "start" | "end" | null = null;
 
@@ -82,8 +87,7 @@ export class Reading {
   /** Begins at the end of `count` rows from the number `first`. */
   begin(first: number, count: number): void {
     this.heights.begin(first, count);
-    this.follows = true;
-    this.below = 0;
+    this.toEnd();
   }
 
   /** Takes the rows that came: those before the first and those after the last. Rows before `first` are held no
@@ -93,6 +97,7 @@ export class Reading {
     this.heights.prepend(this.heights.first - first);
     const more = end - this.heights.end;
     this.heights.append(more);
+    if (more > 0 && this.#lowered) this.toEnd();
     if (!this.follows) this.below += more;
   }
 
@@ -123,10 +128,10 @@ export class Reading {
     }
     this.#last = y;
     if (moved) {
-      if (port.below() <= NEAR) this.follows = true;
-      else if (y < last) this.follows = false;
+      if (port.below() > NEAR) this.follows &&= y >= last;
+      else if (!this.#lowered) this.follows = true;
       if (this.follows) this.below = 0;
-      this.#keep(port);
+      if (!this.#lowered) this.#keep(port);
     }
     this.look(port);
     return moved;
@@ -149,18 +154,19 @@ export class Reading {
     const atStart = this.#held === "start" || this.#atTop(port);
     const wanted = this.follows ? port.scrolled() + port.below() : atStart ? 0 : port.scrolled() + port.start() + this.#place();
     if (Math.abs(wanted - port.scrolled()) >= 1) port.to(wanted);
-    this.#last = port.scrolled();
     this.#looks(port);
+    this.#last = port.scrolled();
     if (atStart) this.#keep(port);
     // A page whose end is in sight has nothing below it to be pulled to. Whether it is in sight is known only
     // once the rows down to the end were measured: before that they may be taken to be lower than they are.
-    if (port.below() <= NEAR && this.drawn.to === this.heights.end) this.toEnd();
+    if (port.below() <= NEAR && !this.#lowered && this.drawn.to === this.heights.end) this.toEnd();
     this.look(port);
   }
 
   /** Goes to the start of the page or to its end, and stays there until the person moves again. */
   jump(port: Port, place: "start" | "end"): void {
     this.#held = place;
+    this.#lowered = false;
     port.to(place === "start" ? 0 : port.scrolled() + port.below());
     this.#last = port.scrolled();
     this.follows = place === "end" || port.below() <= NEAR;
@@ -177,12 +183,14 @@ export class Reading {
   /** Goes to the end, and follows it. */
   toEnd(): void {
     this.follows = true;
+    this.#lowered = false;
     this.below = 0;
   }
 
   /** Stays where the window stands now, as for a text at the end that the person opens to read. */
   stay(port: Port): void {
     this.follows = false;
+    this.#lowered = false;
     this.#keep(port);
   }
 
@@ -202,15 +210,19 @@ export class Reading {
     return this.heights.top(row) + (into < 0 ? into : Math.min(into, Math.max(0, this.heights.height(row) - 1)));
   }
 
-  /** Takes the shape of the page. Gives how far the browser may have moved the page up by itself since it was
-   * looked at last. It does so only where the end of the page came nearer than the page stands: not at all where
-   * the shape is the same and nothing `changed` since, and else by no more than what stood outside the list, all of which may have gone, and
-   * what the window grew by. The rows of the list are no part of it: they are measured in the turn in which they
-   * are drawn, and the place that the browser gives the page then is taken there (`settle`). */
+  /** Takes the shape of the page, and whether its end came up to a person who stands above it. Gives how far the
+   * browser may have moved the page up by itself since it was looked at last. It does so only where the end of the
+   * page came nearer than the page stands: not at all where the shape is the same and nothing `changed` since, and
+   * else by no more than what stood outside the list, all of which may have gone, and what the window grew by. The
+   * rows of the list are no part of it: they are measured in the turn in which they are drawn, and the place that
+   * the browser gives the page then is taken there (`settle`). */
   #looks(port: Port, changed = false): number {
     const [before, height] = [this.#shape, port.height()];
     const [start, end] = [port.scrolled() + port.start(), port.scrolled() + port.below()];
-    this.#shape = { start, end, height, outside: end + height - this.heights.top(this.heights.end) };
+    const rows = this.heights.top(this.heights.end);
+    if (port.below() > NEAR || port.scrolled() > this.#last) this.#lowered = false;
+    else if (!this.follows && end <= before.end - 1 && Math.abs(before.end + before.height - before.outside - rows) < 1) this.#lowered = true;
+    this.#shape = { start, end, height, outside: end + height - rows };
     const same = !changed && Math.abs(start - before.start) < 1 && Math.abs(end - before.end) < 1;
     return same ? 0 : before.outside + Math.max(0, height - before.height);
   }
