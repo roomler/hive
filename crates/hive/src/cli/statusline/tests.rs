@@ -11,7 +11,7 @@ use hive_claude::setup::{Made, Record};
 use hive_testkit::runner::home::Home;
 
 use super::*;
-use crate::cli::hook::tests::{Daemon, GO_ON, answer};
+use crate::cli::hook::tests::{Daemon, ENDS_WITHIN, GO_ON, answer};
 use crate::daemon::sources::process;
 use crate::daemon::stamp::SEED_BYTES;
 use crate::setup::claude::record::write;
@@ -158,10 +158,12 @@ fn a_down_daemon_leaves_the_status_line_as_before() {
     std::thread::spawn(move || {
         let _ = said.send(show_in(Some(&home), &held, &bound));
     });
-    // Five seconds, a channel timeout: far past the bound of the post on a loaded machine, and far
-    // below the hold of the daemon.
-    let shown = came.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| {
-        panic!("the status line still waits for a daemon that holds its post: it waits {POST_MOST:?}")
+    // A channel timeout: far past the bound of the post on a loaded machine, and below the hold of the
+    // daemon.
+    let shown = came.recv_timeout(ENDS_WITHIN).unwrap_or_else(|_| {
+        panic!(
+            "the status line still waits for a daemon that holds its post: it waits {POST_MOST:?}"
+        )
     });
     assert_eq!(
         shown,
