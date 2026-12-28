@@ -2,13 +2,16 @@
 //! that began in it and are filed under no project: over a start, in whichever order that asks for what the file names,
 //! and once the link went.
 
+use hive_api::contract::project_moves::SaidOfMove;
+
+use super::a_link_of_a_repository::{Followed, SHARE};
 use super::alike::{Silent, sides};
 use super::gone_with_its_folder::{Goes, Shop, in_folders};
 use super::*;
 
 /// What the link leads to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum To {
+pub(super) enum To {
     /// Another checkout of the project that the home keeps.
     Clone,
     /// One of another project, which the home keeps as well.
@@ -25,7 +28,7 @@ enum To {
 
 /// How a start comes to the checkouts that the file names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Comes {
+pub(super) enum Comes {
     /// As a daemon does, a few side by side.
     SideBySide,
     /// One after the other, by their names, or against them.
@@ -34,7 +37,7 @@ enum Comes {
     AllRead { turned: bool },
 }
 
-const ALL: [Comes; 5] = [
+pub(super) const ALL: [Comes; 5] = [
     Comes::SideBySide,
     Comes::InTurn { turned: false },
     Comes::InTurn { turned: true },
@@ -45,7 +48,7 @@ const ALL: [Comes; 5] = [
 impl Shop {
     /// Puts a link in the place of the shop, which is gone, and gives the canonical folder to which that leads, where
     /// one is there.
-    fn links(&self, to: To) -> Option<PathBuf> {
+    pub(super) fn links(&self, to: To) -> Option<PathBuf> {
         let home = self.world.home.folder();
         let to = match to {
             To::Clone => self.clone.clone(),
@@ -68,8 +71,14 @@ impl Shop {
         folder
     }
 
+    /// How many projects wait for the word of the person.
+    fn asked(&mut self) -> usize {
+        let now = self.world.clock.now();
+        self.watching().moves.page(now).items.len()
+    }
+
     /// The daemon stops, and another one starts, which comes to the checkouts in this way.
-    fn starts_as(&mut self, comes: Comes) {
+    pub(super) fn starts_as(&mut self, comes: Comes) {
         let (turned, all) = match comes {
             Comes::SideBySide => {
                 self.starts_again();
@@ -157,7 +166,7 @@ fn a_link_to_another_checkout_ends_no_wait_for_the_one_that_is_gone() {
 
 /// The first session of the shop waits, now and after a scan, by all three sides, and the file names its checkout. One of
 /// the project does not, which another checkout declares.
-fn assert_waits(shop: &mut Shop, of: &str) {
+pub(super) fn assert_waits(shop: &mut Shop, of: &str) {
     for when in ["at once", "a scan later"] {
         assert!(shop.first_waits(), "{of}, {when}: {RULE}");
         assert!(!shop.waits(id(SHOP), shop.began), "{of}, {when}: {RULE}");
@@ -261,7 +270,7 @@ fn a_checkout_that_answers_late_with_a_link_in_its_place_is_said_to_be_gone() {
     shop.watching = None;
     let silent = Arc::new(Silent::of(&shop.shop));
     let places = Arc::clone(&silent) as Arc<dyn Resolve>;
-    let (watching, _) = shop.world.start_on(Arc::new(FilesOnDisk), places);
+    let (watching, _) = shop.world.start_by(places);
     shop.watching = Some(watching);
     assert_eq!(away(&shop.watching().remembered).len(), 1, "{RULE}");
     shop.goes(Goes::Deleted);
@@ -414,6 +423,104 @@ fn the_words_of_a_wait_name_the_checkout_that_is_gone_whatever_stands_in_its_pla
     }
 }
 
+/// Two that are gone stand one in the other, and a link leads to a plain folder from the place of each. The words name
+/// the one in which the session runs.
+#[test]
+fn the_words_of_a_wait_name_the_nearest_of_two_checkouts_that_are_gone() {
+    let mut shop = Shop::new("kept-link-nested");
+    let inner = shop.world.declare("shop/inner", (CLIENTS, "clients"), None);
+    let _ = shop.watching().checkouts(None).below(&text(&inner));
+    shop.scan();
+    let began = shop.world.clock.now();
+    shop.goes(Goes::Deleted);
+    shop.scan();
+    shop.made("clone/inner");
+    shop.links(To::Clone);
+    shop.starts_again();
+    shop.scan();
+    for one in [&shop.shop.clone(), &inner] {
+        assert!(!shop.watching().registry().repositories().contains(one));
+        let stands = shop.watching().grounds(None).stands(Some(&place(one)));
+        let (ways, _) = stands.ways_and_way_out(ids().unfiled, Some(began));
+        let waits = ways.waits.clone().map(OfRoutes::Waits);
+        assert_eq!(waits, Some(unknown(one)), "{RULE}");
+    }
+}
+
+/// The project file of a checkout names another project, so its work waits for the word of the person. The checkout moves
+/// and leaves a link. A start asks on, in whichever way it comes to the checkouts, until the person gave their word.
+#[test]
+fn the_word_of_the_person_is_asked_on_where_a_link_leads_to_the_checkout() {
+    for (is_seen, comes_back) in [(false, false), (true, false), (true, true)] {
+        for comes in ALL {
+            let mut shop = Shop::new("kept-link-word");
+            shop.world.declare("shop", (CLIENTS, "clients"), None);
+            shop.scan();
+            assert_eq!(shop.asked(), 1, "{RULE}");
+            shop.goes(Goes::Linked);
+            if is_seen {
+                shop.scan();
+            }
+            let left = FilesOnDisk.canonical(&shop.world.home.folder().join("left"));
+            let left = place(&left.expect("the new place"));
+            for start in ["the first start", "the second"] {
+                shop.starts_as(comes);
+                shop.scan();
+                let of = format!("seen before: {is_seen}, {comes:?}, {start}");
+                assert_eq!(shop.asked(), 1, "{of}: {RULE}");
+                let new = session(id(CLIENTS), shop.world.clock.now());
+                let given = sides(shop.watching(), &new, &left);
+                let waits = given.map(|one| matches!(one, OfRoutes::Waits(_)));
+                assert_eq!(waits, [true; 3], "{of}: {RULE}");
+            }
+            // The old name is held to that project as well, once the checkout is back there.
+            if comes_back {
+                unlink(&shop.shop);
+                let left = shop.world.home.folder().join("left");
+                std::fs::rename(left, &shop.shop).expect("it comes back");
+                for start in [false, true] {
+                    if start {
+                        shop.starts_as(comes);
+                    }
+                    shop.scan();
+                    let of = format!("seen before: {is_seen}, {comes:?}, {start}");
+                    assert_eq!(shop.asked(), 1, "{of}: {RULE}");
+                    let new = shop.world.clock.now();
+                    assert!(shop.waits(id(CLIENTS), new), "{of}: {RULE}");
+                }
+            }
+            shop.says(SaidOfMove::Moved);
+            for start in [false, true] {
+                if start {
+                    shop.starts_as(comes);
+                }
+                shop.scan();
+                assert_eq!(shop.asked(), 0, "{is_seen}, {comes:?}, {start}: {RULE}");
+            }
+        }
+    }
+}
+
+/// A link leads to a checkout that declared another project itself. That one is held to its own, and nothing is asked.
+#[test]
+fn a_checkout_to_which_a_link_leads_is_held_to_the_project_that_it_declared() {
+    for comes in ALL {
+        let mut shop = Shop::new("kept-link-own");
+        let zoo = shop.world.declare("zoo", (CLIENTS, "clients"), None);
+        let _ = shop.watching().checkouts(None).below(&text(&zoo));
+        shop.scan();
+        shop.goes(Goes::Deleted);
+        shop.links(To::Zoo);
+        shop.starts_as(comes);
+        shop.scan();
+        assert_eq!(shop.asked(), 0, "{comes:?}: {RULE}");
+        let new = session(id(CLIENTS), shop.world.clock.now());
+        let given = sides(shop.watching(), &new, &place(&zoo));
+        let waits = given.map(|one| matches!(one, OfRoutes::Waits(_)));
+        assert_eq!(waits, [false; 3], "{comes:?}: {RULE}");
+    }
+}
+
 /// A link to another machine stands in the place of a checkout that is gone. Nothing there is asked for because of it, by
 /// the start or by a scan, and the checkout holds what it held.
 #[test]
@@ -430,7 +537,9 @@ fn a_link_to_another_machine_in_the_place_of_a_checkout_is_not_followed() {
     assert!(gone.is_some(), "{RULE}");
     drop(watching);
 
-    let (mut watching, said) = world.start_on(Arc::new(NoneLed), Arc::new(LedAway));
+    let asked = Arc::new(Followed::default());
+    asked.says(&led, Some(SHARE));
+    let (mut watching, said) = world.start_on(Arc::clone(&asked) as _, Arc::new(LedAway));
     for _ in 0..2 {
         let policies = watching.checkouts(None).policies();
         assert_eq!(policies.policy(&first, Some(&text(&led))), unknown(&led));
@@ -438,6 +547,8 @@ fn a_link_to_another_machine_in_the_place_of_a_checkout_is_not_followed() {
         world.scan(&mut watching);
         assert_eq!(world.kept(), std::slice::from_ref(&led), "{RULE}");
     }
+    let behind = asked.behind(&led, Path::new(SHARE));
+    assert!(behind.is_empty(), "{behind:?}: {RULE}");
     assert_eq!(said.taken(), "", "it is on no drive that is away: {RULE}");
     // Which sessions it holds is asked as of any that is gone.
     let first = in_folders(&[&led], first.started_at, None);

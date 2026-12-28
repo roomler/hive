@@ -892,7 +892,7 @@ fn a_worker_is_the_first_to_ask_in_a_kept_checkout_that_no_start_has_read() {
             answers: AtomicBool::new(false),
         });
         let places = Arc::clone(&silent) as Arc<dyn Resolve>;
-        let (watching, _) = world.start_on(Arc::new(FilesOnDisk), places);
+        let (watching, _) = world.start_by(places);
         assert_eq!(away(&watching.remembered).len(), 1, "{RULE}");
         silent.answers.store(true, Ordering::SeqCst);
         let stands = watching.grounds(None).stands(Some(&place));
@@ -923,7 +923,7 @@ fn a_checkout_whose_folder_gives_no_answer_is_not_one_that_is_gone() {
         answers: AtomicBool::new(true),
     });
     let places = Arc::clone(&silent) as Arc<dyn Resolve>;
-    let (mut watching, _) = world.start_on(Arc::new(FilesOnDisk), places);
+    let (mut watching, _) = world.start_by(places);
     let first = world.starts(&watching, "tree");
     world.scan(&mut watching);
     world.says(&[("tree", Gone)]);
@@ -933,13 +933,17 @@ fn a_checkout_whose_folder_gives_no_answer_is_not_one_that_is_gone() {
     std::fs::rename(&tree, world.home.folder().join("left")).expect("the folder goes");
     let given = |watching: &Watching| sides(watching, &first, &place).each_ref().map(is);
     for _ in 0..2 {
-        assert_eq!(world.scan(&mut watching), None, "nothing is known: {RULE}");
-        assert_eq!(given(&watching), [Waits; 3], "{RULE}");
+        // The registry says once that it does not read.
+        world.scan(&mut watching);
+        assert_eq!(given(&watching), [Waits; 3], "nothing is known: {RULE}");
     }
     silent.answers.store(true, Ordering::SeqCst);
+    assert!(world.scan(&mut watching).is_some(), "{RULE}");
+    assert_eq!(given(&watching), [Pinned; 3], "{RULE}");
+    // A plain folder comes, of which the registry has nothing to say.
+    std::fs::create_dir(&tree).expect("a plain folder");
     let said = world.scan(&mut watching).expect("it is said");
     assert!(said.contains("went or came"), "{said}: {RULE}");
-    assert_eq!(given(&watching), [Pinned; 3], "{RULE}");
 }
 
 /// A checkout lost its project file, and its folder goes while the daemon runs. Where the drive goes on which it lies, it
@@ -1085,7 +1089,7 @@ fn the_words_before_a_launch_know_a_checkout_that_answers_while_they_are_made() 
         folder: text(&main),
         answers: AtomicBool::new(false),
     };
-    let (watching, _) = world.start_on(Arc::new(FilesOnDisk), Arc::new(silent));
+    let (watching, _) = world.start_by(Arc::new(silent));
     let files = watching.files();
     let before = files.snapshot();
     Registry::add_repository_shared(&watching.registry, &main, &FilesOnDisk);
@@ -1166,7 +1170,7 @@ fn a_kept_worktree_that_no_start_has_read_comes_behind_its_main_checkout() {
     };
     let silent = Arc::new(silent);
     let places = Arc::clone(&silent) as Arc<dyn Resolve>;
-    let (watching, _) = world.start_on(Arc::new(FilesOnDisk), places);
+    let (watching, _) = world.start_by(places);
     assert_eq!(watching.registry().repositories().len(), 0, "{RULE}");
     silent.answers.store(true, Ordering::SeqCst);
     let stands = watching.grounds(None).stands(Some(&place(&tree)));
@@ -1189,7 +1193,7 @@ fn a_session_in_a_kept_worktree_that_lost_its_file_brings_the_main_checkout() {
         answers: AtomicBool::new(false),
     });
     let places = Arc::clone(&silent) as Arc<dyn Resolve>;
-    let (watching, _) = world.start_on(Arc::new(FilesOnDisk), places);
+    let (watching, _) = world.start_by(places);
     assert_eq!(watching.registry().repositories().len(), 0, "{RULE}");
     silent.answers.store(true, Ordering::SeqCst);
     let _ = watching.checkouts(None).below(&text(&tree));

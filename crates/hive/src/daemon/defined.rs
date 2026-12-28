@@ -146,7 +146,7 @@ use hive_core::place::Folder;
 use hive_core::place::{Spelling, System, links};
 use hive_core::placement::DialSetting;
 use hive_core::time::Timestamp;
-use hive_registry::file::{Disk as FilesOnDisk, Files, Root, Standing, repository_of};
+use hive_registry::file::{Disk as FilesOnDisk, Files, Reached, Root, Standing, repository_of};
 use hive_registry::kinds::sanitizer::{self, InForce};
 use hive_registry::kinds::{self, accounts, prices, project, role, router};
 use hive_registry::problem::printable;
@@ -359,10 +359,17 @@ impl Policied {
         places: Arc<moves::Places>,
     ) -> Self {
         self.since = Arc::clone(&moves.since);
-        // One in whose place a link stands to another root: the files there hold the work of a project.
+        // One in whose place a link stands to another root: the files there hold the work of a project. A link of a
+        // repository is not followed, and that checkout is gone.
+        let files = hive_registry::file::Ways::new(moves.files.as_ref());
         let away = kept::away(&moves.remembered);
         for (key, checkout, _) in self.displaced(&away) {
             let at = folder_of(&checkout).zip(folder_of(&moves.home));
+            let is_followed = |(_, home): &(Folder, Folder)| {
+                let reached = kept::reached(&files, moves, (by.system(), home), &checkout);
+                matches!(reached, Reached::At(_))
+            };
+            let at = at.filter(is_followed);
             let leads = at.and_then(|(at, home)| by.resolve_named(&at, &home).resolved);
             let root = leads.and_then(|to| self.checkouts.get(&self.key(&to)));
             if let Some(root) = root.cloned() {
@@ -1253,6 +1260,8 @@ pub struct Watching {
     policied: Arc<Mutex<Option<Of<Policied>>>>,
     /// How many scans in a row found nothing since the folders that the home lists were asked for.
     quiet: u8,
+    /// The checkouts that a link of a repository is on the way to, as they were said last.
+    linked: kept::Linked,
 }
 
 /// At which scan of those that find nothing the folders are asked for that the home lists. On Windows 300 of them take
@@ -1271,7 +1280,8 @@ impl Watching {
         places: Arc<dyn Resolve>,
         person: Option<PathBuf>,
     ) -> Self {
-        let mut registry = Registry::new(kinds::every(), home);
+        let registry = Registry::new(kinds::every(), home);
+        let mut registry = registry.of_the_person(person.clone());
         registry.load(files.as_ref(), clock.now());
         let registry = Arc::new(Mutex::new(registry));
         Self::over(registry, (home, ids), clock, files, places, person)
@@ -1286,6 +1296,7 @@ impl Watching {
         places: Arc<dyn Resolve>,
         person: Option<PathBuf>,
     ) -> Self {
+        let whose = (registry.lock().unwrap_or_else(PoisonError::into_inner)).whose();
         let unread = Arc::new(AtomicBool::new(false));
         let remembered = kept::Remembered::default();
         let since = kept::Since::default();
@@ -1294,6 +1305,8 @@ impl Watching {
             files: Arc::clone(&files),
             clock: Arc::clone(&clock),
             home: home.to_owned(),
+            person: person.clone(),
+            whose,
             unfiled: ids.unfiled,
             unread: Arc::clone(&unread),
             held: Arc::default(),
@@ -1326,6 +1339,7 @@ impl Watching {
             moves,
             policied: Arc::default(),
             quiet: 0,
+            linked: kept::Linked::default(),
         }
     }
 
@@ -1497,9 +1511,13 @@ impl Watching {
         let filled = self.fill();
         // The places of what stands are kept before a file is read again.
         self.moves.see(&self.current());
-        self.note_the_gone();
-        let filled = [filled, self.gone()].into_iter().flatten();
-        let (changed, _) = self.moves.scan();
+        let files = Arc::clone(&self.moves.files);
+        // Each way is walked once in a scan, for the daemon and for the registry.
+        let ways = hive_registry::file::Ways::new(files.as_ref());
+        let linked = self.note_the_gone(&ways);
+        let filled = [filled, self.gone(), self.behind_links(linked)];
+        let filled = filled.into_iter().flatten();
+        let (changed, _) = self.moves.scan(&ways);
         self.moves.see(&self.current());
         self.keep();
         let looks = self.ask_for_the_kept();
@@ -1618,7 +1636,8 @@ impl OfFiles {
     /// `person`: a command line asks the same files as the daemon, by the same code. It reads no clock, since
     /// the time of a load counts for the scans after it alone.
     pub fn read(home: &Path, ids: Home, files: &dyn Files, person: Option<PathBuf>) -> Self {
-        let mut registry = Registry::new(kinds::every(), home);
+        let registry = Registry::new(kinds::every(), home);
+        let mut registry = registry.of_the_person(person.clone());
         registry.load(files, Timestamp::MIN);
         Self::watched(Arc::new(Mutex::new(registry)), (home, ids), person).files()
     }

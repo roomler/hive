@@ -74,11 +74,14 @@
 //! does not depend on being a root: what is noted of it ([`Since`]) is written to the file, and asked by the door by the
 //! checkout's own name, whether the registry has it or not ([`displaced`]).
 //!
-//! A start makes no checkout a root by the name of a link. It reads what the link leads to by its own name, where that has
-//! a project file, so the roots are the same in whichever order the threads come to them. That one is a checkout since the
-//! earlier time of the two. Where the link leads to no checkout, the one in whose place it stands is gone since then, as
-//! where nothing stands there. A scan looks at each such place again, and makes the checkout a root once no link is there
-//! any more. Of a link to another machine nothing is asked.
+//! A start makes no checkout a root by the name of a link. It reads what the link leads to by its own name, where that
+//! has a project file, so the roots are the same in whichever order the threads come to them. That one is a checkout
+//! since the earlier time of the two. Where the link leads to no checkout, the one in whose place it stands is gone
+//! since then, as where nothing stands there. A scan looks at each such place again, and makes the checkout a root
+//! once no link is there any more. Of a link to another machine nothing is asked, and nothing of one that a repository
+//! holds, as where a pull put it there: `hive_registry::file::Whose` says which those are. The checkout is gone while
+//! such a link is there, and the first scan that sees it says so, with the link and the repository
+//! ([`Watching::behind_links`]). That holds of a root on another machine as well, which the registry reads there.
 //!
 //! # Since when
 //!
@@ -149,11 +152,11 @@ use hive_api::contract::project_moves::{ConfirmMove, MoveAccepted};
 use hive_core::clock::Clock;
 use hive_core::event::{Data, Kind as _, KindName, ReadEvent, workspace};
 use hive_core::id::{NodeId, ProjectId, WorkspaceId};
-use hive_core::place::links::{Stands, Way};
-use hive_core::place::{Folder, Spelling};
+use hive_core::place::{Folder, Spelling, System};
 use hive_core::time::{Duration as Span, Timestamp};
-use hive_registry::file::{Files, Root, Standing, repository_of};
+use hive_registry::file::{Files, Item, LinkOf, Reached, Root, Stamp, Standing, repository_of};
 use hive_registry::kinds::project::{self, ProjectPath};
+use hive_registry::problem::printable;
 use hive_registry::registry::{CheckoutRead, Origin, ReadCheckout, Registry, Snapshot};
 use hive_router::rules::stood::Stood;
 use hive_store::contract::{Entry, Reader};
@@ -161,7 +164,7 @@ use hive_store::ingest::places::Resolve;
 use serde::{Deserialize, Serialize};
 
 use super::Watching;
-use super::moves::{self, Answered, Places};
+use super::moves::{self, Answered, Moves, Places};
 use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::home::{NotOwn, held_by_none, read_own, write_in_its_home};
 use crate::daemon::placing::files::Worktrees;
@@ -687,6 +690,64 @@ pub(super) fn is_silent(files: &dyn Files, since: &Since, checkout: &Path) -> bo
     !matches!(files.standing(checkout), Ok(Standing::Folder)) && !is_known()
 }
 
+/// The checkouts that a link of a repository is on the way to, each with that link.
+pub(super) type Linked = BTreeMap<PathBuf, LinkOf>;
+
+/// The files, of which nothing is asked that may lie on another machine than the home in the folder `beside`, by the
+/// text of each path before it is asked (`Spelling::may_be_asked`). The folder of the person is theirs wherever it lies.
+struct Near<'a> {
+    files: &'a dyn Files,
+    person: Option<&'a Path>,
+    beside: Spelling,
+}
+
+impl Near<'_> {
+    fn asked(&self, path: &Path) -> io::Result<&dyn Files> {
+        let spelled = folder(path).map(|path| Spelling::of(self.beside.system(), &path));
+        let may = spelled.is_some_and(|path| path.may_be_asked(&self.beside));
+        may.then_some(self.files)
+            .ok_or_else(|| io::ErrorKind::Unsupported.into())
+    }
+}
+
+impl Files for Near<'_> {
+    fn items(&self, folder: &Path) -> io::Result<Vec<Item>> {
+        self.asked(folder)?.items(folder)
+    }
+    fn stamp(&self, file: &Path) -> io::Result<Option<Stamp>> {
+        self.asked(file)?.stamp(file)
+    }
+    fn read(&self, file: &Path) -> io::Result<Vec<u8>> {
+        self.asked(file)?.read(file)
+    }
+    fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
+        if self.person == Some(path) {
+            return self.files.canonical(path);
+        }
+        self.asked(path)?.canonical(path)
+    }
+    fn standing(&self, path: &Path) -> io::Result<Standing> {
+        self.asked(path)?.standing(path)
+    }
+}
+
+/// Where the way to a checkout that the home keeps ends, as the registry says it of its own
+/// (`hive_registry::file::Whose`). Nothing is asked for on another machine than that of the home, in the folder
+/// `beside` (the module doc, What the file may name), and nobody knows what is there.
+pub(super) fn reached(
+    files: &dyn Files,
+    moves: &Moves,
+    (system, beside): (System, &Folder),
+    checkout: &Path,
+) -> Reached {
+    let near = Near {
+        files,
+        person: moves.person.as_deref(),
+        beside: Spelling::of(system, beside),
+    };
+    moves.whose.checkout_at(&near, checkout)
+}
+
 /// What stands in the place of a checkout.
 enum InPlace {
     /// Its folder, or another one that is no link.
@@ -695,7 +756,8 @@ enum InPlace {
     Nothing,
     /// The folder with this canonical path, to which a link leads that stands there or above it.
     Another(PathBuf),
-    /// Something of which nothing more is asked, as a file or a link to another machine, and it is known to have gone.
+    /// Something of which nothing more is asked, and it is known to have gone: a file, a link to another machine, or a
+    /// link of a repository (`hive_registry::file::Whose`).
     Something,
     /// Nobody can say it, as where its drive is away, or it may not be asked for (the module doc, What the file may
     /// name).
@@ -753,10 +815,14 @@ struct Looking {
     added: Arc<AtomicU64>,
     gone: Arc<AtomicU64>,
     known: Arc<Worktrees>,
+    /// Where the projects stood, and which one each checkout declared.
+    moves: Moves,
     /// The checkouts that were read and are to be added.
     read: Arc<Mutex<Vec<ToAdd>>>,
     /// Held by the thread that adds them.
     adding: Arc<Mutex<()>>,
+    /// The checkouts that were looked at and that a link of a repository is on the way to.
+    linked: Arc<Mutex<Linked>>,
 }
 
 /// What became of a kept checkout that was asked for.
@@ -912,37 +978,54 @@ impl Looking {
         (&self.home, self.person.as_deref())
     }
 
-    /// What stands in the place of a checkout. Nothing on another machine is asked for (the module doc, What the file may
-    /// name). What is known to have gone is on no drive that is away, whatever stands above it by now.
-    fn in_place(&self, checkout: &Path) -> InPlace {
-        let system = self.places.system();
-        let Some(named) = folder(checkout) else {
-            return InPlace::Unknown;
-        };
-        let own = Spelling::of(system, &named);
-        let way = own.way(&Spelling::of(system, &self.beside), &|path| {
-            self.places.stands(path)
-        });
-        let files = self.files.as_ref();
-        let has_gone = || went(&self.since, checkout).is_some();
-        match way {
-            Way::To(to, Stands::Folder) if to.key() == own.key() => InPlace::Itself,
-            Way::To(to, Stands::Folder) => {
-                let to = files.canonical(Path::new(to.text()));
-                to.map_or(InPlace::Unknown, InPlace::Another)
-            }
-            Way::Nothing if has_gone() || is_gone(files, checkout) => InPlace::Nothing,
-            Way::To(..) | Way::Elsewhere if has_gone() => InPlace::Something,
-            Way::To(..) | Way::Nothing | Way::Elsewhere => InPlace::Unknown,
+    fn linked(&self) -> MutexGuard<'_, Linked> {
+        self.linked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What stands in the place of a checkout ([`reached`]). What is known to have gone is on no drive that is away,
+    /// whatever stands above it by now.
+    fn in_place(&self, files: &dyn Files, checkout: &Path) -> InPlace {
+        let by = (self.places.system(), &self.beside);
+        let has_gone = went(&self.since, checkout).is_some();
+        // Below a distribution of WSL nobody says what a link of the person is, which the system follows.
+        let is_file = |at: &Path| matches!(files.standing(at), Ok(Standing::File(_)));
+        match reached(files, &self.moves, by, checkout) {
+            Reached::At(at) if !is_file(&at) => match self.is_one(&at, checkout) {
+                true => InPlace::Itself,
+                false => InPlace::Another(at),
+            },
+            Reached::Linked(link) => self.behind(checkout, link),
+            Reached::Nothing if has_gone || is_gone(files, checkout) => InPlace::Nothing,
+            _ if has_gone => InPlace::Something,
+            _ => InPlace::Unknown,
         }
+    }
+
+    /// Whether two paths name one folder by the rules of the system.
+    fn is_one(&self, one: &Path, other: &Path) -> bool {
+        let key = |path: &Path| {
+            let spelled = Spelling::of(self.places.system(), &folder(path)?);
+            Some(spelled.key().to_owned())
+        };
+        key(one).is_some_and(|one| key(other) == Some(one))
+    }
+
+    /// Notes the link of a repository behind which `checkout` is.
+    fn behind(&self, checkout: &Path, link: LinkOf) -> InPlace {
+        self.linked().insert(checkout.to_owned(), link);
+        InPlace::Something
     }
 
     /// Asks for one kept checkout, notes whether it is gone, and reads it where its folder is there. One that is surely
     /// gone is read as well, and has no file (the module doc, A checkout whose folder is gone). Where a link stands in its
     /// place, what that leads to is read by its own name, and never by that of the link (A link in its place).
     fn look(&self, checkout: &Path) -> Looked {
-        let place = self.in_place(checkout);
-        let at = match &place {
+        self.look_at(checkout, &self.in_place(self.files.as_ref(), checkout))
+    }
+
+    /// The same for a checkout of which it is known what stands in its place.
+    fn look_at(&self, checkout: &Path, place: &InPlace) -> Looked {
+        let at = match place {
             InPlace::Itself => Some(checkout),
             InPlace::Another(to) => Some(to.as_path()),
             InPlace::Nothing | InPlace::Something => None,
@@ -954,8 +1037,11 @@ impl Looking {
         } else if !matches!(place, InPlace::Itself) {
             is_gone_since(&self.since, checkout, self.clock.now());
         }
-        let read = match &place {
-            InPlace::Another(to) if has_file => self.read(to, Some(checkout)),
+        let read = match place {
+            InPlace::Another(to) if has_file => {
+                self.moves.hands_over(checkout, to);
+                self.read(to, Some(checkout))
+            }
             InPlace::Itself | InPlace::Nothing => self.read(checkout, None),
             _ => None,
         };
@@ -1226,8 +1312,10 @@ impl Watching {
             added: Arc::clone(&self.added),
             gone: Arc::clone(&self.gone),
             known: Arc::clone(&self.known),
+            moves: self.moves.clone(),
             read: Arc::default(),
             adding: Arc::default(),
+            linked: Arc::default(),
         })
     }
 
@@ -1240,26 +1328,43 @@ impl Watching {
         })
     }
 
-    /// Notes which checkouts are gone with their folder, and which of those are checkouts again. Both ways on which the
-    /// daemon asks the disk have to say that nothing stands there. A scan does so before it reads the files: one that comes
-    /// in between is read by it, or else noted by the next. A root that has its project file is asked for that alone. One
-    /// that is no root becomes one here once no link stands in its place.
-    pub(super) fn note_the_gone(&mut self) {
+    /// Notes which checkouts are gone with their folder, and which of those are checkouts again. Both ways on which
+    /// the daemon asks the disk have to say that nothing stands there. A scan does so before it reads the files: one
+    /// that comes in between is read by it, or else noted by the next. A root that has its project file is asked for
+    /// that alone. One that is no root becomes one here once no link stands in its place. Those behind a link of a
+    /// repository are returned.
+    ///
+    /// The registry reads a root wherever that lies, so what it says of the way there counts on another machine too:
+    /// that a link of a repository is on it, or that the folder stands.
+    pub(super) fn note_the_gone(&mut self, files: &dyn Files) -> Linked {
         let Some(looking) = self.looking() else {
-            return;
-        };
-        let files = self.files.as_ref();
-        let has_its_file = |root: &Path| {
-            let stands = files.standing(&project_file(root));
-            matches!(stands, Ok(Standing::File(_) | Standing::Link(_)))
+            return Linked::new();
         };
         let roots = self.registry().repositories();
         let displaced = self.displaced(&roots);
-        let asked = roots.into_iter();
-        let asked = asked.filter(|root| went(&self.since, root).is_some() || !has_its_file(root));
-        for checkout in asked.chain(displaced.into_keys()) {
+        let of_a_root = |root: PathBuf| {
+            let reached = self.moves.whose.checkout_at(files, &root);
+            let stands = |at: &Path| files.standing(&project_file(at));
+            let has_its_file = matches!(&reached, Reached::At(at)
+                if matches!(stands(at), Ok(Standing::File(_) | Standing::Link(_))));
+            if has_its_file && went(&self.since, &root).is_none() {
+                return None;
+            }
+            let place = match reached {
+                Reached::Linked(link) => looking.behind(&root, link),
+                Reached::At(at) if looking.is_one(&at, &root) => InPlace::Itself,
+                _ => looking.in_place(files, &root),
+            };
+            Some((root, place))
+        };
+        let asked = roots.into_iter().filter_map(of_a_root);
+        let displaced = displaced.into_keys().map(|one| {
+            let place = looking.in_place(files, &one);
+            (one, place)
+        });
+        for (checkout, place) in asked.chain(displaced) {
             let was_there = went(&self.since, &checkout).is_none();
-            if let Looked::Read(read) = looking.look(&checkout) {
+            if let Looked::Read(read) = looking.look_at(&checkout, &place) {
                 looking.those_read().extend(read);
                 looking.add_those_read();
             }
@@ -1269,6 +1374,23 @@ impl Watching {
                 keeping.told.remove(&checkout);
             }
         }
+        std::mem::take(&mut *looking.linked())
+    }
+
+    /// The line for the checkouts behind a link of a repository, `linked`, once for each such link of each: the person
+    /// learns why the files of a checkout count for nothing any more.
+    pub(super) fn behind_links(&mut self, linked: Linked) -> Option<String> {
+        let told = std::mem::replace(&mut self.linked, linked);
+        let mut new = (self.linked.iter()).filter(|(one, link)| told.get(*one) != Some(*link));
+        let (checkout, LinkOf { link, repository }) = new.next()?;
+        let printed = |path: &Path| printable(&path.display().to_string());
+        Some(format!(
+            "hive daemon: {} checkouts are not read while a link of a repository is on the way to them, since Hive follows no such link. The first of them is {}, behind the link {} in the repository {}",
+            1 + new.count(),
+            printed(checkout),
+            printed(link),
+            printed(repository)
+        ))
     }
 
     /// The checkouts that are noted and are none of `roots` ([`displaced`]), but for one that is a root by another
