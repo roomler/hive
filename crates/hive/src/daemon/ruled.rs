@@ -179,6 +179,7 @@ use hive_store::log::follow::Followers;
 use hive_store::projections::cost::Cost;
 use serde::Deserialize;
 
+use super::launched::part::Begins;
 use super::sources::Deadline;
 use super::spool::Note;
 use super::stamp::{Stamp, StampClock};
@@ -870,6 +871,13 @@ pub trait Launches: Send + Sync {
     /// known, and the log alone says which have no end.
     fn held(&self) -> Option<BTreeSet<SessionId>> {
         None
+    }
+
+    /// The sessions of this home whose launch is under way, each with how far it is: until its keeper wrote which
+    /// process its harness is, or the log holds that it did not begin (`Launched::beginning`). None where that is not
+    /// known.
+    fn beginning(&self) -> BTreeMap<SessionId, Begins> {
+        BTreeMap::new()
     }
 
     /// Whether the folder is there in which the home keeps them. A home that launched nothing has none, and where

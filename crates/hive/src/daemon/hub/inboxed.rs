@@ -5,11 +5,11 @@
 //! setting off raises nothing, lets nothing fall due and takes nothing. Without a sanitizer, no
 //! byte of the words of an item reaches the store.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use hive_adapter::{Adapter, Asked, Cx, Input, Observed, Tree};
+use hive_adapter::{Adapter, Asked, Cx, HarnessVersion, Input, Observed, Tree};
 use hive_claude::adapter::ClaudeCode;
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
@@ -37,12 +37,13 @@ use crate::daemon::holder::Whose;
 use crate::daemon::inbox::held::Holds;
 use crate::daemon::inbox::refused::Settled;
 use crate::daemon::inbox::{InForce, Raised, WITHHELD, asked, given, reports};
-use crate::daemon::ruled::Since;
+use crate::daemon::launched::part::Begins;
+use crate::daemon::ruled::{Launches, Since};
 use crate::daemon::served::Handing;
 use crate::daemon::sources::{Process, Seen, Shown};
 use crate::daemon::spool::Note;
 use crate::daemon::stamp::STAMP;
-use crate::daemon::watch::{HARNESS_PROCESS, Processes};
+use crate::daemon::watch::{HARNESS_PROCESS, Held, Processes};
 use hive_orch::inbox::item::State;
 use hive_orch::inbox::record::Inbox;
 use hive_orch::inbox::rules::{Consequence, Form, Scope, StandingRule};
@@ -1910,6 +1911,88 @@ fn a_session_that_begins_after_the_question_holds_up_no_launch() {
         let refused = hubbed.hub.not_the_persons(&asked, b"", whose);
         assert_eq!(refused.is_none(), goes, "{whose:?}");
     }
+}
+
+/// The launches under way, as the test says them.
+#[derive(Default)]
+struct Beginning(Mutex<BTreeMap<SessionId, Begins>>);
+
+impl Launches for Beginning {
+    fn version(&self, _: &str, _: &str) -> Option<HarnessVersion> {
+        None
+    }
+
+    fn beginning(&self) -> BTreeMap<SessionId, Begins> {
+        self.0.lock().expect("the launches of the test").clone()
+    }
+}
+
+/// The person launches a second session while the launch of the first is under way. Before a keeper was handed what it
+/// starts the first cannot have sent it. From then on the system is asked against that keeper too, so the launch of the
+/// person goes and one from below the keeper is refused. Where the keeper is gone, and where the launch is over and
+/// nothing named the harness, the first stands in the way as before.
+#[test]
+fn a_launch_under_way_holds_up_no_other_launch_and_sends_none() {
+    use crate::daemon::holder::Whose;
+    use hive_api::contract::door::Asked;
+
+    let (mut hubbed, _) = hubbed(true, None);
+    let harness = Arc::new(Harness(AtomicBool::new(false)));
+    hubbed
+        .hub
+        .watch_with(Arc::clone(&harness) as Arc<dyn Processes>);
+    let launches = Arc::new(Beginning::default());
+    hubbed
+        .hub
+        .launched_by(Arc::clone(&launches) as Arc<dyn Launches>);
+    post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
+    let session = of_kind(&hubbed, "session.started")[0]["session"].clone();
+    let session: SessionId = serde_json::from_value(session).expect("the session");
+    let host = format!("127.0.0.1:{PORT}");
+    let token = hubbed.token.clone();
+    let headers = [("Host", host.as_str()), ("Authorization", token.as_str())];
+    let asked = Asked {
+        method: "POST",
+        path: "/v1/sessions",
+        headers: &headers,
+    };
+    let begins = |begins: Option<Begins>| {
+        let begins = begins.map(|begins| (session, begins));
+        *launches.0.lock().expect("the launches of the test") = begins.into_iter().collect();
+    };
+    let is_refused = |whose| hubbed.hub.not_the_persons(&asked, b"", whose).is_some();
+    let against = hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
+    assert!(
+        against.is_empty() && is_refused(Whose::NoSession),
+        "the premise"
+    );
+    begins(Some(Begins::NotYet));
+    assert!(
+        !hubbed.hub.named_since(&asked, &against),
+        "nothing runs of it"
+    );
+    assert!(!is_refused(Whose::NoSession), "before its keeper");
+    begins(Some(Begins::Under { id: 77, start: 1 }));
+    assert!(
+        hubbed.hub.named_since(&asked, &against),
+        "its keeper is new"
+    );
+    let against = hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
+    let keeper = Held::Under(Process { id: 77, made: 1 });
+    assert_eq!(against, [(session, keeper)]);
+    assert!(!hubbed.hub.named_since(&asked, &against));
+    assert!(!is_refused(Whose::NoSession), "under its keeper");
+    assert!(
+        is_refused(Whose::Session(session, 77)),
+        "from below its keeper"
+    );
+    harness.0.store(true, Ordering::SeqCst);
+    assert!(!hubbed.hub.named_since(&asked, &against));
+    assert!(is_refused(Whose::NoSession), "its keeper is gone");
+    harness.0.store(false, Ordering::SeqCst);
+    begins(None);
+    assert!(!hubbed.hub.named_since(&asked, &against));
+    assert!(is_refused(Whose::NoSession), "its launch is over");
 }
 
 /// What the refusal of a launch says to do lets the launch through, in each case in which a session stands in its

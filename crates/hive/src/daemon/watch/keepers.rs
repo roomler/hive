@@ -26,12 +26,32 @@
 //! a one acts and names no process, the record makes the session known no more (`watch.rs`, An act that names no
 //! harness).
 //!
+//! # A launch under way
+//!
+//! A session counts as one that runs from its first hook on, and its keeper writes the record of the harness only once
+//! that runs. Where the machine is slow the hook comes seconds before the record, and in between a second launch of the
+//! person would be refused, since the first session may have sent it. So the part of the launches says of each that
+//! is under way how far it is (`Launched::beginning`), and the watch takes that at each question of whose a connection
+//! is ([`Watched::are_beginning`]):
+//!
+//! - no keeper was handed what it starts: no program of the session ran, so the session sent nothing that came;
+//! - a keeper was: it starts the harness itself, so whatever the harness starts stands below the keeper, and the
+//!   keeper counts as the process of the session until the harness is recorded. A keeper that the system does not
+//!   say to run counts for nothing, and the session is not known then.
+//!
+//! A daemon that starts again in the middle of a launch has nothing of it, and does not know the session until the
+//! record is written. Where the record comes before the first hook, the session counts as none that runs in between,
+//! so nobody asks for its process and what it sends then is taken for the person's.
+//!
+//! # What it is worth
+//!
 //! The record is a file of the home, which any process of the person's user can write. One that
 //! names another process than the harness makes the session known while its own process is not, so
 //! a session that rewrote it could prompt itself. That is one of the ways past a check that is a
 //! guard and no wall, and the page of the design names it (`docs/concepts/needs-you.md`, Whose an
 //! answer is). What a hook or the file of the watch named counts beside it still.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -41,7 +61,7 @@ use hive_core::time::Timestamp;
 use super::kept::in_this_boot;
 use super::{Process, Role, Seen, Watched};
 use crate::daemon::launched::keeper::{self, Record, TREE};
-use crate::daemon::launched::part::{KEPT, Kept, SESSIONS};
+use crate::daemon::launched::part::{Begins, KEPT, Kept, SESSIONS};
 
 /// The process of each session that Hive launched from `home`, as its keeper recorded it in this
 /// boot of the system, in no order.
@@ -66,6 +86,26 @@ fn recorded(home: &Path) -> Vec<(SessionId, Process)> {
 }
 
 impl Watched {
+    /// Takes how far each launch under way is, as the part of the launches says it now, in place of what it said
+    /// before (the module doc, A launch under way).
+    pub fn are_beginning(&mut self, launches: BTreeMap<SessionId, Begins>) {
+        let processes = &self.processes;
+        let known = launches.into_iter().filter_map(|(session, begins)| {
+            let keeper = match begins {
+                Begins::NotYet => None,
+                Begins::Under { id, start } => {
+                    let keeper = Process { id, made: start };
+                    if processes.process(id) != Seen::Runs(keeper) {
+                        return None;
+                    }
+                    Some(keeper)
+                }
+            };
+            Some((session, keeper))
+        });
+        self.beginning = known.collect();
+    }
+
     /// Takes from the records of the keepers of `home` which processes run the sessions that Hive
     /// launched (the module doc), where the process of `session` is one that no hook and no record
     /// of the harness named. After it [`Watched::knows`] says whether it is known by either.

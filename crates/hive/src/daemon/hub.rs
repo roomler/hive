@@ -4914,13 +4914,17 @@ where
     }
 
     /// The processes that count as those of the sessions. Where nothing told of the process of a live session,
-    /// the records of the keepers are read first.
+    /// the records of the keepers are read first. Before them comes how far each launch is: one that is over since
+    /// has its record by then.
     fn harnesses(&self) -> Vec<(SessionId, Held)> {
+        let launches = self.launches.now();
+        let beginning = launches.map(|launches| launches.beginning());
         // Any live session may have sent a request, whatever it is about, and the record of a keeper may name
         // the process of each that Hive launched. So they are asked of every live session, also of one that
         // counts as ended with the system: what comes from there is then found by the climb all the same.
         let live = self.live();
         let mut watch = lock(&self.watch);
+        watch.are_beginning(beginning.unwrap_or_default());
         // One look at the records of the keepers tells of every session that Hive launched.
         let untold = live.into_iter().find(|session| !watch.told_of(*session));
         if let (Some(session), Some(home)) = (untold, &self.home) {

@@ -607,6 +607,10 @@ pub struct Watched {
     /// The sessions whose keepers' records named a process that ran, at the last question that asked
     /// them (`watch/keepers.rs`).
     by_a_keeper: BTreeSet<SessionId>,
+    /// The sessions whose launch was under way at the last question of whose a connection is and of which no process
+    /// can have made that connection unseen, each with its keeper, where one was handed what it starts
+    /// (`watch/keepers.rs`, A launch under way).
+    beginning: BTreeMap<SessionId, Option<Process>>,
     /// Where the home keeps it (`watch/kept.rs`), or `None` for a watch in memory alone.
     keeping: Option<kept::Keeping>,
     /// To which it says what it has to say.
@@ -714,6 +718,7 @@ impl Watched {
             reported: BTreeMap::new(),
             misnamed: BTreeSet::new(),
             by_a_keeper: BTreeSet::new(),
+            beginning: BTreeMap::new(),
             keeping: None,
             said: None,
         }
@@ -1496,7 +1501,8 @@ impl Watched {
     }
 
     /// Whether it knows a process that runs `session` now, by a hook, by a record of the harness or by
-    /// the record of its keeper, as last asked ([`Watched::ask_the_keepers`]): then the processes of
+    /// the record of its keeper, as last asked ([`Watched::ask_the_keepers`]), or knows of its launch under way that
+    /// none does or below which keeper all of them stand ([`Watched::are_beginning`]): then the processes of
     /// that session are told from the person's (`inbox/sender.rs`). A session that it holds by the
     /// file of the home alone is not known ([`Watched::by_the_file_alone`]), nor is one that it holds
     /// as gone or as unanswered, whose last word named a process that did not run or of which the
@@ -1509,7 +1515,7 @@ impl Watched {
         let is_later = |at: &Timestamp| self.begun.get(&session).is_none_or(|begun| begun < at);
         let acted = self.unjudged_acts.get(&session).is_some_and(is_later);
         self.told_of(session)
-            || (self.by_a_keeper.contains(&session)
+            || ((self.by_a_keeper.contains(&session) || self.beginning.contains_key(&session))
                 && !acted
                 && !self.unnamed.get(&session).is_some_and(is_unnamed))
     }
@@ -1550,7 +1556,8 @@ impl Watched {
     /// The harness of each session that it watches, in the order of the sessions, and after them
     /// every other process that was named as the harness of a session and that still runs: what a
     /// climb of `holder.rs` looks for, to tell whether a connection is a session's (the module doc,
-    /// Every process that was named).
+    /// Every process that was named). At the end stands the keeper of each launch under way, below which its harness
+    /// is (`watch/keepers.rs`).
     pub fn harnesses(&self) -> Vec<(SessionId, Held)> {
         let watched = self
             .sessions
@@ -1565,7 +1572,9 @@ impl Watched {
                     .get(session)
                     .is_none_or(|hold| hold.held != *held)
             });
-        watched.chain(named).collect()
+        let keepers = (self.beginning.iter())
+            .filter_map(|(session, keeper)| Some((*session, Held::Under((*keeper)?))));
+        watched.chain(named).chain(keepers).collect()
     }
 
     /// The sessions that the process `id` runs now, by the word of a hook or of a record of the harness since the

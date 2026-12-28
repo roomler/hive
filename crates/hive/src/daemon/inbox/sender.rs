@@ -22,7 +22,9 @@
 //!   named ended: no climb would find that session, so nothing tells its processes from the person's.
 //!   Of a session that Hive launched, its keeper wrote which process that is, and the watch asks that
 //!   record first (`watch/keepers.rs`), so that a restart refuses no prompt of the person, but where a hook
-//!   said that another harness, which names no process, acts in the session. A launch
+//!   said that another harness, which names no process, acts in the session. While the launch of a session is under
+//!   way that record is not there yet, and the watch knows of it that nothing of it runs, or below which keeper it
+//!   starts, so that one launch of the person does not hold up the next. A launch
 //!   is about no session that runs: any live one may have sent it, so it is refused while the watch
 //!   knows no process of any one of them. A rotation and the return to a session that ended start one
 //!   as well and can give it a prompt, so they are judged as a launch is. Two kinds do not count for that. The one is a session that
