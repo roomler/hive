@@ -2,20 +2,23 @@
 //! with them, without the daemon and without the database.
 //!
 //! `hive check [--json] [<folder>...]` loads the home and, for each folder named, the repository
-//! that holds it. A folder named that is none, or that no repository holds, is said on the
-//! standard error, and the command ends with 2 and checks nothing. Where no folder is named, it
-//! loads the home, and the repository that holds the current folder where there is one. The
-//! command is given the person's folder, in which it names the default home, and that folder is no
-//! repository's checkout, whatever home the command uses: the search for the checkout passes over
-//! it (`repository_of`). Nor is the folder whose `.hive` is the home, since the home is no
-//! project. The report goes to the standard output, as text or, with `--json`, as one line of JSON
-//! (`hive_registry::check`). No line that the command prints holds a control character, a format
-//! character or a separator of lines: each is written as its escape (`hive_registry::problem`). A
-//! file is shown relative to the current folder where it lies below it. A project file without an
-//! id, and an account of the accounts file without one, is given a fresh id to write, drawn from
-//! the clock and the entropy of the system. The code is 0 where the check holds, 1 where it does
-//! not, and 2 where the words are wrong or a folder named is wrong. Block B15 brings the parser of the command line, and this module reads its
-//! words itself until then.
+//! that holds it. A folder named that is none, or that no repository holds, is said on the standard
+//! error, and the command ends with 2 and checks nothing. A folder named through a link that a
+//! repository holds is checked where the system leads, and the link is said there too: the daemon
+//! does not follow it to a checkout that it knows (`hive_registry::file::Whose`). Where no folder
+//! is named, it loads the home, and the repository that holds the current folder where there is
+//! one. The command is given the person's folder, in which it names the default home, and that
+//! folder is no repository's checkout, whatever home the command uses: the search for the checkout
+//! passes over it (`repository_of`). Nor is the folder whose `.hive` is the home, since the home is
+//! no project. The report goes to the standard output, as text or, with `--json`, as one line of
+//! JSON (`hive_registry::check`). No line that the command prints holds a control character, a
+//! format character or a separator of lines: each is written as its escape
+//! (`hive_registry::problem`). A file is shown relative to the current folder where it lies below
+//! it. A project file without an id, and an account of the accounts file without one, is given a
+//! fresh id to write, drawn from the clock and the entropy of the system. The code is 0 where the
+//! check holds, 1 where it does not, and 2 where the words are wrong or a folder named is wrong.
+//! Block B15 brings the parser of the command line, and this module reads its words itself until
+//! then.
 //!
 //! The command reads files and writes none: the registry's `Files` has no write, and the command
 //! opens neither the database nor the daemon's files.
@@ -27,7 +30,7 @@ use std::process::ExitCode;
 use hive_core::clock::draw;
 use hive_core::id::ProjectId;
 use hive_registry::check::Report;
-use hive_registry::file::{Disk, Files, Root, Standing, repository_of};
+use hive_registry::file::{Disk, Files, LinkOf, Reached, Root, Standing, Whose, repository_of};
 use hive_registry::problem::printable;
 use hive_registry::registry::load;
 
@@ -100,9 +103,13 @@ fn check(
         return ExitCode::from(2);
     };
     let mut roots = vec![Root::Home(home.to_owned())];
+    let whose = Whose::at_home(home, person.map(Path::to_owned));
     if asked.folders.is_empty() {
         // The current folder adds its repository where there is one, and nothing where not.
-        if let Some(checkout) = here.and_then(|here| checkout_of(files, here, home, person).ok()) {
+        if let Some(here) = here
+            && let Ok(checkout) = checkout_of(files, here, home, person)
+        {
+            say_of_a_link(&whose, files, &checkout, errors);
             roots.push(Root::Repository(checkout));
         }
     } else {
@@ -114,6 +121,7 @@ fn check(
             };
             let said = match checkout_of(files, &folder, home, person) {
                 Ok(checkout) => {
+                    say_of_a_link(&whose, files, &checkout, errors);
                     roots.push(Root::Repository(checkout));
                     continue;
                 }
@@ -154,6 +162,20 @@ fn check(
     }
 }
 
+/// Says of the checkout that was found, as it is spelt by the words, whether a link of a repository
+/// is on the way to it.
+fn say_of_a_link(whose: &Whose, files: &dyn Files, folder: &Path, errors: &mut dyn Write) {
+    let Reached::Linked(LinkOf { link, repository }) = whose.checkout_at(files, folder) else {
+        return;
+    };
+    let _ = writeln!(
+        errors,
+        "hive check: {} is a link that the repository {} holds. A checkout that the daemon knows by a path through it is read no more while the link is there",
+        printable(&link.display().to_string()),
+        printable(&repository.display().to_string())
+    );
+}
+
 /// Why a folder named gives no checkout.
 #[derive(Debug, PartialEq, Eq)]
 enum Missing {
@@ -167,7 +189,7 @@ enum Missing {
 /// goes up from the canonical folder, so that a `..` or a link in the words leads where the
 /// system leads, and the checkout it finds is spelt as the nearest folder of the words above the
 /// folder named whose canonical path it is, or by its canonical path where none is. Two folders
-/// of one checkout give one root, which the load keeps once (`Root::is`). The folder is asked what
+/// of one checkout give one root, which the load keeps once. The folder is asked what
 /// stands there and nothing is listed, and the search follows no link of a repository
 /// (`repository_of`), so nothing is asked of a place that a link in a checkout names. The search
 /// is given the home, `home`, and the person's folder, `person`, so that neither the person's
@@ -507,6 +529,59 @@ mod tests {
             checked(&home, &["linked"], Some(&place)),
             (code, by_name.replace("repo", "linked"), errors)
         );
+    }
+
+    /// The daemon does not follow a link of a repository to a checkout that it knows. The check
+    /// reads the folder all the same, and says so with the link and the repository. Of a link of
+    /// the person it says nothing.
+    #[test]
+    fn a_link_of_a_repository_on_the_way_to_a_folder_named_is_said() {
+        let (_made, place) = place("check-pulled-link");
+        let (home, repo, work) = (place.join(".hive"), place.join("repo"), place.join("work"));
+        for one in [&home, &work.join(".git")] {
+            folder(one);
+        }
+        write(&repo.join(".hive").join("project.toml"), PROJECT);
+        for at in [&place, &work] {
+            link_folder(&repo, &at.join("linked"));
+        }
+        let pulled = work.join("linked");
+        let line = format!(
+            "hive check: {} is a link that the repository {} holds. A checkout that the daemon knows by a path through it is read no more while the link is there\n",
+            pulled.display(),
+            work.display()
+        );
+        for (words, here, says) in [
+            (&["work/linked"][..], &place, true),
+            (&["linked"], &place, false),
+            (&[], &pulled, true),
+            (&[], &place.join("linked"), false),
+        ] {
+            let (code, _, errors) = checked(&home, words, Some(here));
+            assert_eq!(code, ExitCode::SUCCESS, "{words:?}: {errors}");
+            assert_eq!(errors, if says { line.as_str() } else { "" }, "{words:?}");
+        }
+        // The link lies in the checkout, and the way to that holds none.
+        write(
+            &work.join(".hive").join("project.toml"),
+            &PROJECT.replace("outer", "work"),
+        );
+        folder(&work.join("packages").join("one"));
+        link_folder(&work.join("packages").join("one"), &work.join("one"));
+        for (words, here) in [(&["work/one"][..], &place), (&[], &work.join("one"))] {
+            let (_, _, errors) = checked(&home, words, Some(here));
+            assert_eq!(errors, "", "{words:?}");
+        }
+        // The person keeps their own folder as a repository.
+        folder(&place.join(".git"));
+        for (person, says) in [
+            (None, false),
+            (Some(place.as_path()), false),
+            (Some(work.as_path()), true),
+        ] {
+            let (_, _, errors) = checked_for(&home, person, &["linked"], Some(&place));
+            assert_eq!(errors.contains("is a link"), says, "{person:?}: {errors}");
+        }
     }
 
     #[test]

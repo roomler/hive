@@ -28,7 +28,7 @@ use std::path::Path;
 
 use hive_core::place::{Folder, Spelling, System};
 
-use super::{Files, Standing, text_of};
+use super::{Checkout, Files, Standing, text_of};
 
 /// The name of the file or the folder by which git knows a checkout.
 const GIT: &str = ".git";
@@ -51,12 +51,15 @@ pub(crate) struct Lies {
 }
 
 impl Lies {
-    /// Where the checkout lies that a spelling names, or `None` where its path is no text.
-    pub(crate) fn of(files: &dyn Files, named: &Path) -> Option<Self> {
-        let canonical = files.canonical(named);
-        let canonical = canonical.unwrap_or_else(|_| named.to_owned());
+    /// Where the checkout lies, or `None` where its path is no text, and where it is not known to
+    /// be there, so that nothing is asked of it.
+    pub(crate) fn of(files: &dyn Files, checkout: &Checkout) -> Option<Self> {
+        if checkout.is_there() != Some(true) {
+            return None;
+        }
+        let canonical = checkout.canonical();
         let mut lies = Self {
-            at: spelt(&canonical)?,
+            at: spelt(canonical)?,
             top: None,
             mains: Vec::new(),
         };
@@ -416,7 +419,7 @@ mod tests {
         ] {
             let files = memory(&[("/work/wt/.git", text)]);
             let files = Told::new(files, ("/no", "/no"), says);
-            let lies = Lies::of(&files, Path::new("/work/wt"));
+            let lies = Lies::of(&files, &Checkout::named(&files, Path::new("/work/wt")));
             let lies = lies.unwrap_or_else(|| panic!("a checkout"));
             assert_eq!(lies.mains.len(), mains, "{} bytes", text.len());
             assert_eq!(files.counted(), counted, "{} bytes", text.len());
@@ -437,7 +440,7 @@ mod tests {
         ] {
             let text = format!("gitdir: {named}/.git/worktrees/wt\n");
             let files = Told::new(memory(&[("/work/wt/.git", &text)]), ("/no", "/no"), None);
-            assert!(Lies::of(&files, Path::new("/work/wt")).is_some());
+            assert!(Lies::of(&files, &Checkout::named(&files, Path::new("/work/wt"))).is_some());
             let paths = files.paths.lock();
             let paths = paths.unwrap_or_else(PoisonError::into_inner);
             let of_the_checkout = ["/work/wt", "/work/wt/.git", "/work/.git", "/.git"];
@@ -458,13 +461,13 @@ mod tests {
         let main = lies(&files(), "/work/shop");
         // Named through a link, it is the worktree to which the link leads.
         let linked = Told::new(files(), ("/link", "/work"), None);
-        let named = Lies::of(&linked, Path::new("/link/wt"));
+        let named = Lies::of(&linked, &Checkout::named(&linked, Path::new("/link/wt")));
         let named = named.unwrap_or_else(|| panic!("a checkout"));
         assert_eq!(named.key(), lies(&files(), "/work/wt").key());
         assert!(named.gives_way_to(&main));
         // A link in the place of the file is not followed. It is a `.git` all the same.
         let linked = Told::new(files(), ("/work/x/.git", "/other/text"), None);
-        let named = Lies::of(&linked, Path::new("/work/x"));
+        let named = Lies::of(&linked, &Checkout::named(&linked, Path::new("/work/x")));
         let named = named.unwrap_or_else(|| panic!("a checkout"));
         assert!(!named.gives_way_to(&main));
         assert_eq!(named.top(), Some(named.key()));
@@ -495,7 +498,8 @@ mod tests {
 
     /// Where a checkout of a memory lies.
     fn lies(files: &Memory, folder: &str) -> Lies {
-        Lies::of(files, Path::new(folder)).unwrap_or_else(|| panic!("{folder} is a text"))
+        Lies::of(files, &Checkout::named(files, Path::new(folder)))
+            .unwrap_or_else(|| panic!("{folder} is a text"))
     }
 
     #[test]
@@ -597,7 +601,8 @@ mod tests {
             .replace(r"\\?\", "")
             .replace('\\', "/");
         let of = |checkout: &Path| {
-            Lies::of(&Disk, checkout).unwrap_or_else(|| panic!("{} is a text", checkout.display()))
+            Lies::of(&Disk, &Checkout::named(&Disk, checkout))
+                .unwrap_or_else(|| panic!("{} is a text", checkout.display()))
         };
         // The place that the file names is not there, and nothing is asked of it.
         std::fs::write(
