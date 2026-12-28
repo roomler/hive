@@ -24,6 +24,10 @@
 //!   ([`Unlearned::not_asked`]). A place at which nothing stood as it was asked, as on a drive that is away, gave no
 //!   file either ([`Stands::is_nowhere`]). It is asked no more, and the budget of its own run says so, and that of each
 //!   run below it, until something stands there as its files are read for a worker of that run ([`Unlearned::found`]).
+//!   So a place at which nothing stood is looked at once more in the same reading, and so is one whose own checkout is
+//!   no root, as where the main checkout alone stands: one look that failed, as at a mark beside a link of the person
+//!   (`super::near`), leaves nothing. A place that lies on another machine by its text is looked at once, since each look
+//!   at one that is away may wait for that machine. The text does not tell a share that the person mounted.
 //! - **The runs above a launch** are asked once more at each launch into a run below them, where no file of their
 //!   project was read ([`Unlearned::again`]): their folder may be there again by now, or have its file. It says
 //!   whether one of them has a cap, and nobody else reads it, since a folder without a file is no root of the
@@ -39,7 +43,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use hive_core::id::{NodeId, ProjectId, RunId, SessionId, WorkspaceId};
-use hive_core::place::Folder;
+use hive_core::place::{Folder, Spelling, System};
+use hive_registry::registry::Origin;
 use hive_store::projections::tree::Tree;
 use hive_store::projections::tree::places::Place;
 
@@ -290,7 +295,13 @@ impl Learning {
             let projects = runs.iter().map(|(_, project)| *project).collect();
             *lock(&self.at) = Some((place.folder.clone(), projects));
             match self.through.stood(place, None) {
-                Some(stood) => self.asked(place, runs, &self.grounds.stands(Some(&stood))),
+                Some(stood) => {
+                    let mut stands = self.grounds.stands(Some(&stood));
+                    if is_looked_at_again(&stood, &stands) {
+                        stands = self.grounds.stands(Some(&stood));
+                    }
+                    self.asked(place, runs, &stands);
+                }
                 None => {
                     lock(&self.unlearned).unnamed.insert(place.workspace);
                     all = false;
@@ -322,6 +333,27 @@ impl Learning {
     }
 }
 
+/// Whether `place` is looked at once more where the first look says `stands` (the module doc).
+fn is_looked_at_again(place: &Place, stands: &Stands) -> bool {
+    let is_root = |own: &Origin| match own {
+        Origin::Root(own) => stands.snapshot.roots().contains(own),
+        _ => true,
+    };
+    let is_missed = stands.is_nowhere || !stands.own.as_ref().is_none_or(is_root);
+    let system = System::here();
+    let here = Folder::new(".").map(|here| Spelling::of(system, &here));
+    let is_here = |one: &Folder| {
+        let one = Spelling::of(system, one);
+        here.as_ref().is_ok_and(|here| !one.is_elsewhere(here))
+    };
+    let folders = [
+        Some(&place.folder),
+        place.checkout.as_ref(),
+        place.repository.as_ref(),
+    ];
+    is_missed && folders.into_iter().flatten().all(is_here)
+}
+
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -332,6 +364,10 @@ mod tests {
     use hive_core::id::RANDOM_BYTES;
     use hive_core::spine::Hosting;
 
+    use hive_registry::file::Root;
+    use hive_registry::registry::Snapshot;
+
+    use super::super::door::testing::by_the_files;
     use super::super::world::{World, agent_id, at, node, run_id, session_id};
     use super::*;
 
@@ -411,6 +447,56 @@ mod tests {
 
     /// Of two runs that were not asked the one is named whose folder nobody knows, by the log or as the last reading was
     /// at it, and not the one that only waits. The run of the budget goes before both.
+    /// Each look at a place on a machine that is away may wait for it, so such a place is looked at once.
+    #[test]
+    fn a_place_is_looked_at_again_on_this_node_alone() {
+        let (here, away) = if cfg!(windows) {
+            (r"C:\work\shop", r"\\cedar\work\shop")
+        } else {
+            ("/work/shop", "/net/cedar/shop")
+        };
+        let of = |folder: &str| Folder::new(folder.to_owned()).expect("a folder");
+        let snapshot = Arc::<Snapshot>::default();
+        let no_root = Origin::Root(Root::Repository(here.into()));
+        for (own, is_nowhere, is_missed) in [
+            (None, false, false),
+            (None, true, true),
+            (Some(no_root), false, true),
+        ] {
+            let stands = Stands {
+                door: by_the_files(&snapshot),
+                snapshot: Arc::clone(&snapshot),
+                own,
+                roots: Vec::new(),
+                mains: Vec::new(),
+                alone: false,
+                is_nowhere,
+            };
+            for (folder, checkout, repository, is_here) in [
+                (here, here, here, true),
+                (away, here, here, false),
+                (here, away, here, false),
+                (here, here, away, false),
+            ] {
+                let place = Place {
+                    node: node(),
+                    key: folder.to_owned(),
+                    workspace: workspace(1),
+                    folder: of(folder),
+                    resolved: true,
+                    checkout: Some(of(checkout)),
+                    repository: Some(of(repository)),
+                };
+                let looks = is_looked_at_again(&place, &stands);
+                assert_eq!(
+                    looks,
+                    is_missed && is_here,
+                    "{place:?}, {is_nowhere}: {RULES}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_run_whose_folder_nobody_knows_is_named_before_one_that_waits() {
         for (silent, waits) in [((12, 7), (13, 8)), ((13, 8), (12, 7))] {

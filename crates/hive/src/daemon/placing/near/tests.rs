@@ -10,44 +10,56 @@ use super::*;
 /// Where the rules are stated.
 const RULES: &str = "the module doc of crates/hive/src/daemon/placing/near.rs";
 
-/// Files that note each path that they are asked for, and in which nothing stands.
+/// Files that note each path that they are asked for, and in which nothing is read. What stands at a path is a folder,
+/// but for the links of [`NODE`]. Each note says whether the question follows a link at the path itself.
 #[derive(Default)]
-struct Asked(Mutex<Vec<PathBuf>>);
+struct Asked(Mutex<Vec<(PathBuf, bool)>>);
 
 impl Asked {
-    fn note(&self, at: &Path) -> Memory {
-        self.0.lock().expect("the notes").push(at.to_owned());
+    fn note(&self, at: &Path, follows: bool) -> Memory {
+        self.0
+            .lock()
+            .expect("the notes")
+            .push((at.to_owned(), follows));
         Memory::new()
     }
 }
 
 impl Files for Asked {
     fn items(&self, folder: &Path) -> io::Result<Vec<Item>> {
-        self.note(folder).items(folder)
+        self.note(folder, true).items(folder)
     }
 
     fn stamp(&self, file: &Path) -> io::Result<Option<Stamp>> {
-        self.note(file).stamp(file)
+        self.note(file, true).stamp(file)
     }
 
     fn read(&self, file: &Path) -> io::Result<Vec<u8>> {
-        self.note(file).read(file)
+        self.note(file, true).read(file)
     }
 
     fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
-        self.note(path).canonical(path)
+        self.note(path, true).canonical(path)
     }
 
     fn entries(&self, folder: &Path) -> io::Result<Vec<Item>> {
-        self.note(folder).entries(folder)
+        self.note(folder, true).entries(folder)
     }
 
     fn standing(&self, path: &Path) -> io::Result<Standing> {
-        self.note(path).standing(path)
+        self.note(path, false);
+        if path
+            .file_name()
+            .is_some_and(|name| MARKS.iter().any(|mark| name == *mark))
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let link = NODE.links.iter().find(|(at, _)| Path::new(at) == path);
+        Ok(link.map_or(Standing::Folder, |(_, text)| Standing::Link(text.into())))
     }
 
     fn read_here(&self, file: &Path) -> io::Result<Vec<u8>> {
-        self.note(file).read_here(file)
+        self.note(file, false).read_here(file)
     }
 }
 
@@ -98,8 +110,8 @@ const NODE: Node = if cfg!(windows) {
     }
 };
 
-/// One way in which files are asked for a path.
-type Asks = fn(&dyn Files, &Path) -> Option<io::Error>;
+/// One way in which files are asked for a path, and whether it follows a link there.
+type Asks = (bool, fn(&dyn Files, &Path) -> Option<io::Error>);
 
 /// A path that is asked for: what it is, the place and the folder of the person beside which it is, the
 /// path, the ways to ask, and whether the files are asked.
@@ -114,15 +126,15 @@ type Case<'a> = (
 
 /// The ways that follow a link at the path itself, and those that read the link.
 const FOLLOWS: [Asks; 5] = [
-    |files, at| files.canonical(at).err(),
-    |files, at| files.items(at).err(),
-    |files, at| files.entries(at).err(),
-    |files, at| files.stamp(at).err(),
-    |files, at| files.read(at).err(),
+    (true, |files, at| files.canonical(at).err()),
+    (true, |files, at| files.items(at).err()),
+    (true, |files, at| files.entries(at).err()),
+    (true, |files, at| files.stamp(at).err()),
+    (true, |files, at| files.read(at).err()),
 ];
 const READS: [Asks; 2] = [
-    |files, at| files.standing(at).err(),
-    |files, at| files.read_here(at).err(),
+    (false, |files, at| files.standing(at).err()),
+    (false, |files, at| files.read_here(at).err()),
 ];
 
 /// A link that a session puts in the way leads the daemon to no other machine, and what is not asked for is
@@ -230,11 +242,12 @@ fn a_path_that_leads_to_another_machine_is_not_asked_for() {
         ),
     ];
     for (case, place, own, at, ways, wanted) in cases {
-        for (n, asks) in ways.iter().enumerate() {
+        for (n, (follows, asks)) in ways.iter().enumerate() {
             let files = Asked::default();
-            let near = Near::new(&files, &places, place, own);
+            let near = Near::new((&files, &places), place, (Whose::default(), own), []);
             let error = asks(&near, &at);
-            let asked = files.0.lock().expect("the notes").contains(&at);
+            let asked = (at.clone(), *follows);
+            let asked = files.0.lock().expect("the notes").contains(&asked);
             assert_eq!(asked, wanted, "{case}, {n}: {RULES}");
             let kind = error.map(|error| error.kind());
             assert!(

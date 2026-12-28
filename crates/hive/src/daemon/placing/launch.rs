@@ -679,8 +679,8 @@ pub fn unjudged(why: &NoFacts) -> NoLaunch {
             "Where that goes on, hive doctor looks at the store.",
         ),
         NoFacts::Gone => (
-            "its folder is gone",
-            "Once the folder is there again you can launch this again.",
+            "its folder is gone, or is behind a link that Hive does not follow",
+            "Once the folder is there again, and no such link leads to it, you can launch this again.",
         ),
         // The others are of a worker, and of no launch.
         NoFacts::Late | NoFacts::Moved | NoFacts::NoPlace | NoFacts::Masked | NoFacts::NoCaller => {

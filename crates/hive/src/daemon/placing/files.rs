@@ -35,8 +35,8 @@
 //!
 //! **What may be asked for.** The log names the folder, or says which one a hook named where the name holds a
 //! value of the vault ([`super::came`]), and a session can put a link in its place, so the
-//! daemon reads by the files of [`super::near`]: a path that leads to another machine is not asked for, and
-//! is held by the main checkout, like a folder that is gone.
+//! daemon reads by the files of [`super::near`]: a path that leads to another machine or through a link of a
+//! repository is not asked for, and is held by the main checkout, like a folder that is gone.
 //!
 //! **What stays open.** A session that gives a folder below the top of its worktree another name and
 //! another id works in a place that the main checkout does not have, and nothing says which folder it
@@ -610,7 +610,7 @@ impl Worktrees {
 pub mod tests {
     use hive_core::id::{NodeId, RANDOM_BYTES};
     use hive_core::place::{Folder, System, links};
-    use hive_registry::file::{Disk, Item, Stamp};
+    use hive_registry::file::{Disk, Item, Stamp, Whose};
     use hive_registry::kinds;
     use hive_registry::kinds::project::project_of;
     use hive_store::ingest::places::{self, Resolution, Resolve};
@@ -834,7 +834,13 @@ pub mod tests {
             places.map(|place| {
                 let disk = Counted::default();
                 let home = loaded.home.folder().join("hive-home");
-                let near = Near::new(&disk, &disk, Some(&place), [home.as_path()]);
+                let whose = Whose::at_home(&home, None);
+                let near = Near::new(
+                    (&disk, &disk),
+                    Some(&place),
+                    (whose, None),
+                    [home.as_path()],
+                );
                 let (stands, added) = loaded.stands_by(&near, Some(&place));
                 assert_eq!((added, stands.own.is_some()), (0, true), "{RULES}");
                 let asked = disk.0.lock().expect("the counts of a test");
@@ -1425,7 +1431,8 @@ pub mod tests {
         std::fs::create_dir_all(&deep).expect("a folder of a test");
         let place = place(&deep);
         let (before, _) = loaded.stands(Some(&place));
-        let near = Near::new(&NoneLed, &LedAway, Some(&place), []);
+        let by_all = (Whose::default(), None);
+        let near = Near::new((&NoneLed, &LedAway), Some(&place), by_all, []);
 
         let (stands, added) = loaded.stands_by(&near, Some(&place));
         assert_eq!((added, &stands.own), (0, &before.own), "{RULES}");

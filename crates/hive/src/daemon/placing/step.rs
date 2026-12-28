@@ -549,7 +549,7 @@ pub fn why_none(why: &NoFacts) -> &'static str {
             "the id of the agent that makes the call cannot be read, so nobody knows which agent of its session it is"
         }
         NoFacts::Gone => {
-            "the folder that its session works in is gone, and nothing says which files held it"
+            "the folder that its session works in is gone, or is behind a link that Hive does not follow, and nothing says which files held it"
         }
     }
 }
