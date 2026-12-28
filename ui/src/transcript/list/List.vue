@@ -109,6 +109,7 @@ function reaches(): void {
 /** Moves as the rows are measured, which changes the room of those that are not drawn. */
 const measured = ref(0);
 let observer: ResizeObserver | null = null;
+let changes: MutationObserver | null = null;
 /** The rows that are drawn, by their elements, as they were measured last. */
 let seen = new Map<Element, number>();
 
@@ -170,6 +171,18 @@ function scrolled(): void {
 
 /** The size of a row, of the page or of the window changed. */
 const resized = (): void => void settle();
+
+/** Something on the page changed. What stands outside the list may have made the page lower, and may make it high
+ * again before anything tells of its size, so the page is looked at now. That is for a page that follows its end
+ * alone: a person who scrolled up a little has the end in sight while the page is lower, and a look then would take
+ * that for the end being reached. Changes within the list are passed over for the cost alone: its rows are measured
+ * in the turn in which they are drawn. */
+function touched(changes: MutationRecord[]): void {
+  const root = list.value;
+  if (!reading.follows || root === null || changes.every(({ target }) => root.contains(target))) return;
+  if (!settling && epoch === held.epoch) reading.scrolled(port, byHand(), true);
+  void settle();
+}
 
 watch(
   () => props.of.changes.value,
@@ -251,6 +264,8 @@ onMounted(() => {
   observer = new ResizeObserver(resized);
   // What stands above and below the list grows as well: whose conversation it is comes after its items.
   observer.observe(document.body);
+  changes = new MutationObserver(touched);
+  changes.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
   window.addEventListener("scroll", scrolled, { passive: true });
   window.addEventListener("resize", resized);
   window.addEventListener("keydown", pressed);
@@ -265,6 +280,7 @@ onBeforeUnmount(() => {
   for (const move of MOVES) window.removeEventListener(move, uses, { capture: true });
   freed();
   observer?.disconnect();
+  changes?.disconnect();
 });
 </script>
 

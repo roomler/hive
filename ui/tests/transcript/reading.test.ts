@@ -75,6 +75,24 @@ class Page implements Port {
     this.under += Math.max(under, 0);
   }
 
+  /** What stands below the list is lower by `by` for a moment, which moves a page at its end up. */
+  dips(by: number): void {
+    this.reshapes(0, -by);
+    this.under += by;
+  }
+
+  /** The page is lower by `by` for a moment and high again, and is looked at after each of the two where `looks`
+   * says so, as the list does after a change outside it. The event of the browser's own move comes last. */
+  dipsInTurns(by: number, looks: () => boolean): void {
+    for (const under of [-by, by]) {
+      this.reshapes(0, under);
+      if (!looks()) continue;
+      this.reading.scrolled(this, false, true);
+      this.draw();
+    }
+    this.scroll(0);
+  }
+
   /** Lines come: `older` at the start and `newer` at the end. */
   comes(older: number, newer: number): void {
     this.first -= older;
@@ -285,6 +303,45 @@ test("a page that the browser moved, as a line went under the list and one came 
     page.comes(0, 2);
     assert.equal(page.reading.below, 2);
   }
+});
+
+test("a page that was lower for a moment and is as high as before follows its end on, where the look knows of a change", () => {
+  for (const by of [9, UNDER]) {
+    const page = new Page(3_000);
+    page.dips(by);
+    assert.equal(page.below(), by, "the browser moved the page up, and its shape is the same again");
+    assert.equal(page.reading.scrolled(page, false, true), false);
+    assert.deepEqual([page.below(), page.reading.follows], [0, true], `${by} below`);
+    page.comes(0, 2);
+    assert.deepEqual([page.below(), page.reading.below], [0, 0]);
+    page.scroll(-by);
+    assert.equal(page.reading.follows, false, "the next move without a change is the person's, as short as it is");
+  }
+  for (const [by, hand] of [[-9, true], [-ABOVE - UNDER - 1, false]] as const) {
+    const page = new Page(3_000);
+    page.to(page.y + by);
+    assert.equal(page.reading.scrolled(page, hand, true), true);
+    assert.equal(page.reading.follows, false, "with the hand, or further than the browser can have moved it");
+  }
+});
+
+test("a person who scrolled up a little stays there where the page is lower for a moment, since it is looked at only where it follows", () => {
+  for (const by of [3, 9, 20]) {
+    const page = new Page(3_000);
+    page.scroll(-by);
+    page.dipsInTurns(24, () => page.reading.follows);
+    const y = page.y;
+    assert.deepEqual([page.reading.follows, page.below()], [false, 24], `${by} up: the browser alone moved the page, and up`);
+    page.comes(0, 3);
+    assert.deepEqual([page.y, page.reading.below], [y, 3], `${by} up`);
+    const looked = new Page(3_000);
+    looked.scroll(-by);
+    looked.dipsInTurns(24, () => true);
+    assert.equal(looked.reading.follows, true, "a look at the lower page takes the end for reached");
+  }
+  const page = new Page(3_000);
+  page.dipsInTurns(24, () => page.reading.follows);
+  assert.deepEqual([page.reading.follows, page.below()], [true, 0], "a page at its end follows it on");
 });
 
 test("a jump holds against a glide that began before it, and the next move of the person ends the hold", () => {

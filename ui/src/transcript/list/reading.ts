@@ -25,6 +25,13 @@
 // out of sight and the move looks like the person's. It is the page's own where the page has another shape
 // than when it was looked at last, the person touched nothing, and the move is no longer than one of the
 // browser can be (`Reading.scrolled`). The end is followed on then.
+//
+// A page may be lower for a moment and as high as before at the next look, which then finds the same shape on a
+// page that the browser moved. A browser may lay the page out between two frames, and tells nobody of that shape.
+// So the page is looked at after each change of what stands outside the list, before the browser may lay it out
+// again, and that look knows that something changed. At any other look the same shape says that nothing did.
+// What changes the layout and not the document brings no such look: a style of the head or of the root, the height
+// of a text field by its content, the window alone. None is known to make the page lower and high again in a frame.
 
 import { Heights } from "./heights.ts";
 
@@ -97,8 +104,11 @@ export class Reading {
 
   /** The page was scrolled, or its window changed. Gives whether the person moved it. `hand`: whether they
    * used a moment ago what a page is moved with. A browser may say nothing of a drag of the bar, so a move
-   * without it is theirs as well where the page kept its shape. */
-  scrolled(port: Port, hand: boolean): boolean {
+   * without it is theirs as well where the page kept its shape. `changed`: whether something outside the list
+   * changed since the page was looked at last, so that it may have had another shape between. A move of the person
+   * without a hand is taken back then, each time that such a change comes before the event of the move, where it is
+   * no longer than one of the browser can be. */
+  scrolled(port: Port, hand: boolean, changed = false): boolean {
     // The last step of a glide may be a part of a pixel, and it is taken back as well.
     if (this.#held !== null && port.scrolled() !== this.#last) {
       this.jump(port, this.#held);
@@ -106,7 +116,7 @@ export class Reading {
     }
     const y = port.scrolled();
     const [last, moved] = [this.#last, Math.abs(y - this.#last) >= 1];
-    const itself = this.#looks(port);
+    const itself = this.#looks(port, changed);
     if (this.follows && !hand && y < last && last - y <= itself && port.below() > NEAR) {
       this.settle(port);
       return false;
@@ -194,14 +204,14 @@ export class Reading {
 
   /** Takes the shape of the page. Gives how far the browser may have moved the page up by itself since it was
    * looked at last. It does so only where the end of the page came nearer than the page stands: not at all where
-   * the shape is the same, and else by no more than what stood outside the list, all of which may have gone, and
+   * the shape is the same and nothing `changed` since, and else by no more than what stood outside the list, all of which may have gone, and
    * what the window grew by. The rows of the list are no part of it: they are measured in the turn in which they
    * are drawn, and the place that the browser gives the page then is taken there (`settle`). */
-  #looks(port: Port): number {
+  #looks(port: Port, changed = false): number {
     const [before, height] = [this.#shape, port.height()];
     const [start, end] = [port.scrolled() + port.start(), port.scrolled() + port.below()];
     this.#shape = { start, end, height, outside: end + height - this.heights.top(this.heights.end) };
-    const same = Math.abs(start - before.start) < 1 && Math.abs(end - before.end) < 1;
+    const same = !changed && Math.abs(start - before.start) < 1 && Math.abs(end - before.end) < 1;
     return same ? 0 : before.outside + Math.max(0, height - before.height);
   }
 
