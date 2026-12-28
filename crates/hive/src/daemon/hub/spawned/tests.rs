@@ -131,6 +131,8 @@ struct Checkouts {
     registry: Mutex<Registry>,
     home: std::path::PathBuf,
     known: Worktrees,
+    /// Since when each checkout is one, or `None` for since ever.
+    since: Option<Timestamp>,
 }
 
 impl Checkouts {
@@ -140,6 +142,7 @@ impl Checkouts {
             registry: Mutex::new(home.registry()),
             home: home.home.folder().to_owned(),
             known: Worktrees::default(),
+            since: None,
         }
     }
 }
@@ -161,6 +164,9 @@ impl Grounds for Checkouts {
                 .ends_with("/work/shop")
         };
         stands.is_nowhere &= !place.is_some_and(is_of_s1);
+        for near in &mut stands.roots {
+            near.since = self.since;
+        }
         stands
     }
 
@@ -174,15 +180,15 @@ impl Grounds for Checkouts {
 }
 
 /// The folder `/work/shop`, as the system of the node spells it, declares the project 2 of the home,
-/// which stands below the project 1, each folder of the name `till` the project 3, and each of the name
-/// `api` the project 4.
+/// which stands below the project 1, each folder of the name `till` the project 3, each of the name `api` the
+/// project 4, and each of the name `site` the project 5.
 struct Shop;
 
 impl Declarations for Shop {
     fn declared(&self, _: NodeId, folder: &Spelling) -> Option<ProjectId> {
         let shop = Folder::new("/work/shop".to_owned()).expect("a folder");
         let shop = Spelling::of(folder.system(), &shop);
-        let named = [("till", 3), ("api", 4)].into_iter();
+        let named = [("till", 3), ("api", 4), ("site", 5)].into_iter();
         let mut named = named.filter(|(name, _)| folder.key().ends_with(name));
         let is_shop = folder.key() == shop.key();
         let of_name = named.next().map(|(_, n)| project_id(n));
@@ -2177,15 +2183,18 @@ fn a_call_of_an_agent_that_nobody_knows_is_not_judged_and_holds_what_it_may_spen
 /// Two checkouts of the project 3 disagree about what stands above it, so the tree has no place for it and
 /// the sessions there run in no project of a file. The one that says that nothing does takes no cap off, nor
 /// does one that the home lists for another project and that says that this one does: the work in each of the
-/// two is held by the day of the project 1, and the coordinator reads which file it is.
+/// two is held by the day of the project 1, and the coordinator reads which file it is. At `enforce` a worker there
+/// waits for the files, as a launch does, and a day that is spent is said before that.
 #[test]
 fn work_in_checkouts_that_disagree_is_held_by_what_each_of_them_says() {
     let both = [("one", "two"), ("two", "one")].into_iter();
     let both = both.flat_map(|of| [(of, false), (of, true)]);
-    for ((asks, other), starts_again, of_two) in
-        both.flat_map(|(of, again)| ["", "parent = \"play\"\n"].map(|of_two| (of, again, of_two)))
+    let both =
+        both.flat_map(|(of, again)| ["", "parent = \"play\"\n"].map(|of_two| (of, again, of_two)));
+    for (((asks, other), starts_again, of_two), level) in
+        both.flat_map(|of| [Level::Advise, Level::Enforce].map(|level| (of, level)))
     {
-        let case = format!("{asks}, {starts_again}, {of_two:?}: {RULES}");
+        let case = format!("{asks}, {starts_again}, {of_two:?}, {level:?}: {RULES}");
         let home = for_one("hub-disagree");
         home.defines("reviewer", "model: opus\n");
         let listed = home.home.folder().join("two");
@@ -2195,7 +2204,7 @@ fn work_in_checkouts_that_disagree_is_held_by_what_each_of_them_says() {
             let text = world::declares(3, &format!("name = \"till\"\n{above}"));
             home.writes(&format!("{checkout}/.hive/project.toml"), &text);
         }
-        let mut played = played(home, Some(Level::Enforce));
+        let mut played = played(home, Some(level));
         let begins = |played: &mut Played| {
             let checkouts = Checkouts::of(&played.home);
             let desk = Arc::clone(&played.desk);
@@ -2216,17 +2225,191 @@ fn work_in_checkouts_that_disagree_is_held_by_what_each_of_them_says() {
         if starts_again {
             begins(&mut played);
         }
+        // A worker of the session spends the day, which each project file that reads caps.
+        let spends = |played: &mut Played, session: &'static str, call: &str| {
+            played.session = session;
+            let told = played.spawns(call);
+            assert_ne!(told["permissionDecision"], "deny", "{case}: {told}");
+            played.requested("a1");
+            played.posts(result(call, "a1", model("opus").as_str()));
+            told
+        };
+        let refused = |played: &mut Played, call: &str| {
+            played.session = "s3";
+            let told = played.spawns(call);
+            assert_eq!(told["permissionDecision"], "deny", "{case}: {told}");
+            let why = told["permissionDecisionReason"].as_str();
+            why.unwrap_or_default().replace('\\', "/")
+        };
+        const OF_THE_FILES: &str = "so nobody knows which rule holds this work";
+        if level == Level::Advise {
+            let told = spends(&mut played, "s3", "toolu_1");
+            let says = told["additionalContext"].as_str().unwrap_or_default();
+            let is_left_out = says.contains("project.toml is left out of the tree of the projects");
+            assert!(is_left_out, "{case}: {told}");
+        } else {
+            let why = refused(&mut played, "toolu_1");
+            let is_of_its_file = why.contains(&format!("{asks}/.hive/project.toml"));
+            assert!(
+                is_of_its_file && why.contains(OF_THE_FILES),
+                "{case}: {why}"
+            );
+            spends(&mut played, "s1", "toolu_2");
+        }
+        let why = refused(&mut played, "toolu_3");
+        let is_of_the_day = why.contains("the budget of the day of the project of")
+            && why.contains("projects/shop/project.toml");
+        assert!(
+            is_of_the_day && !why.contains(OF_THE_FILES),
+            "{case}: {why}"
+        );
+    }
+}
+
+/// A pin of the project above gives a reviewer the tier fast. The session takes the only project file of its checkout
+/// away, in place of breaking it, so nobody knows that pin any more. At `enforce` the worker waits, and at `advise` the
+/// coordinator reads why it would. The worker of a run that is filed under no project waits before that as well.
+#[test]
+fn a_worker_waits_where_its_session_took_the_project_file_of_its_checkout_away() {
+    for (folder, level) in [
+        ("till", Level::Enforce),
+        ("elsewhere", Level::Enforce),
+        ("till", Level::Advise),
+    ] {
+        let home = Homely::new("hub-lost");
+        let cheap = "[[rule]]\nname = \"cheap\"\npin = true\nmatch = { kind = \"reviewer\" }\ntier = \"fast\"\n";
+        home.writes("projects/shop/router.toml", cheap);
+        home.writes(&format!("{folder}/.git/HEAD"), "ref: refs/heads/main\n");
+        let of_shop = world::declares(3, "name = \"till\"\nparent = \"shop\"\n");
+        home.writes(&format!("{folder}/.hive/project.toml"), &of_shop);
+        home.defines("reviewer", "model: opus\n");
+        let mut played = played(home, Some(level));
+        let checkouts = Arc::new(Checkouts::of(&played.home));
+        let desk = Arc::clone(&played.desk);
+        let hub = &mut played.hubbed.hub;
+        hub.place_workers(desk, Arc::clone(&checkouts) as Arc<dyn Grounds>);
+        hub.launched_by(Launched::with("s3", VERSION));
+        played.session = "s3";
+        played.posts(json!({
+            "hook_event_name": "SessionStart",
+            "cwd": played.home.home.folder().join(folder),
+            "source": "startup",
+            "model": model("opus").as_str(),
+        }));
+        let case = format!("{folder}, {level:?}: {RULES}");
         let told = played.spawns("toolu_1");
-        assert_ne!(told["permissionDecision"], "deny", "{case}: {told}");
-        let says = told["additionalContext"].as_str().unwrap_or_default();
-        let is_left_out = says.contains("project.toml is left out of the tree of the projects");
-        assert!(is_left_out, "{case}: {told}");
+        match (folder, level) {
+            ("till", Level::Enforce) => {
+                assert_eq!(told["updatedInput"]["model"], "haiku", "{case}: {told}");
+            }
+            (_, Level::Enforce) => assert_eq!(told["permissionDecision"], "deny", "{case}: {told}"),
+            _ => assert_ne!(told["permissionDecision"], "deny", "{case}: {told}"),
+        }
+        let file = played
+            .home
+            .home
+            .folder()
+            .join(folder)
+            .join(".hive/project.toml");
+        std::fs::remove_file(file).expect("the file goes");
+        let scanned = checkouts
+            .registry
+            .lock()
+            .expect("the registry of a test")
+            .scan(&Disk, world::at(20));
+        assert!(scanned.is_some(), "the scan finds that it is gone: {case}");
         let told = played.spawns("toolu_2");
-        assert_eq!(told["permissionDecision"], "deny", "{case}: {told}");
-        let why = told["permissionDecisionReason"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(why.contains("project"), "{case}: {why}");
+        let is_refused = told["permissionDecision"] == "deny";
+        assert_eq!(is_refused, level == Level::Enforce, "{case}: {told}");
+        let says = if is_refused {
+            "permissionDecisionReason"
+        } else {
+            "additionalContext"
+        };
+        let words = told[says].as_str().unwrap_or_default().replace('\\', "/");
+        let file = format!("{folder}/.hive/project.toml");
+        assert!(words.contains(&file), "{case}: {told}");
+    }
+}
+
+/// The home of a daemon whose pin gives a reviewer below the shop the tier fast, and a session `s3` that starts in the
+/// folder `at` of it, which `files` wrote. No folder of these names is one that the declarations of the test know.
+fn started_below_a_pin(
+    name: &str,
+    files: &[(&str, &str)],
+    since: Option<Timestamp>,
+) -> (Played, Arc<Checkouts>) {
+    let home = Homely::new(name);
+    let cheap = "[[rule]]\nname = \"cheap\"\npin = true\nmatch = { kind = \"reviewer\" }\ntier = \"fast\"\n";
+    home.writes("projects/shop/router.toml", cheap);
+    let admin = home.home.folder().join("store/.git/worktrees/branch");
+    home.writes("store/.git/worktrees/branch/commondir", "../..\n");
+    let of_git = format!("gitdir: {}\n", admin.display());
+    home.writes("branch/.git", &of_git);
+    for (file, text) in files {
+        home.writes(file, text);
+    }
+    home.defines("reviewer", "model: opus\n");
+    let mut played = played(home, Some(Level::Enforce));
+    let mut checkouts = Checkouts::of(&played.home);
+    checkouts.since = since;
+    let checkouts = Arc::new(checkouts);
+    let desk = Arc::clone(&played.desk);
+    let hub = &mut played.hubbed.hub;
+    hub.place_workers(desk, Arc::clone(&checkouts) as Arc<dyn Grounds>);
+    hub.launched_by(Launched::with("s3", VERSION));
+    played.session = "s3";
+    played.posts(json!({
+        "hook_event_name": "SessionStart",
+        "cwd": played.home.home.folder().join("branch"),
+        "source": "startup",
+        "model": model("opus").as_str(),
+    }));
+    (played, checkouts)
+}
+
+/// The project file of a worktree was broken as its session began, so the run is filed under no project. The session
+/// writes another project into it, and then into the file of the main checkout as well: its worker waits for good.
+#[test]
+fn a_session_that_writes_the_file_of_the_main_checkout_gets_no_worker_past_the_pin() {
+    const OWN: &str = "branch/.hive/project.toml";
+    const MAIN: &str = "store/.hive/project.toml";
+    let of_shop = world::declares(3, "name = \"till\"\nparent = \"shop\"\n");
+    let files = [(MAIN, &*of_shop), (OWN, "id = ")];
+    let (mut played, checkouts) = started_below_a_pin("hub-main-written", &files, None);
+    let another = world::declares(6, "name = \"another\"\n");
+    for (minute, written) in (20..).zip([None, Some(OWN), Some(MAIN)]) {
+        if let Some(file) = written {
+            played.home.writes(file, &another);
+            let scanned = (checkouts.registry.lock())
+                .expect("the registry of a test")
+                .scan(&Disk, world::at(minute));
+            assert!(scanned.is_some(), "the scan finds {file}: {RULES}");
+        }
+        let told = played.spawns(&format!("toolu_{minute}"));
+        assert_eq!(
+            told["permissionDecision"], "deny",
+            "{written:?}: {RULES}: {told}"
+        );
+    }
+}
+
+/// The run of a session is filed under no project, and its folder is a checkout. The hub knows such a run as one: its
+/// worker waits where the folder was a checkout before the session, and goes on by the installation's rules where it
+/// became one later.
+#[test]
+fn a_run_that_is_filed_nowhere_is_known_as_one_at_the_hub() {
+    let of_shop = world::declares(3, "name = \"till\"\nparent = \"shop\"\n");
+    let files = [("branch/.hive/project.toml", &*of_shop)];
+    for (since, waits) in [(None, true), (Some(Timestamp::MAX), false)] {
+        let (mut played, _) = started_below_a_pin("hub-filed-nowhere", &files, since);
+        let told = played.spawns("toolu_1");
+        let is_refused = told["permissionDecision"] == "deny";
+        assert_eq!(is_refused, waits, "{since:?}: {RULES}: {told}");
+        assert_ne!(
+            told["updatedInput"]["model"], "haiku",
+            "{since:?}: {RULES}: {told}"
+        );
     }
 }
 
@@ -2266,8 +2449,8 @@ fn work_in_a_folder_of_a_checkout_is_held_by_the_project_of_the_checkout_above_i
     assert!(why.contains("project"), "{RULES}: {why}");
 }
 
-/// A branch brings a project below the one of the main checkout. The first session in its worktree is filed
-/// nowhere, and the cap of that project holds it.
+/// A branch brings a project below the one of the main checkout. The first session in its worktree is filed under
+/// it, and the cap of that project holds it.
 #[test]
 fn work_in_a_project_that_a_worktree_alone_has_is_held_by_its_cap() {
     let home = Homely::new("hub-of-a-branch");

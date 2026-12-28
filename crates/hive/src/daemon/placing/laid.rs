@@ -565,7 +565,9 @@ mod tests {
                 stands: Stands {
                     snapshot: world.registry().current(),
                     own: None,
+                    roots: Vec::new(),
                     mains: Vec::new(),
+                    listed: None,
                     alone: true,
                     is_nowhere,
                 },

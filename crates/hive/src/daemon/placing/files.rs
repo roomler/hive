@@ -44,6 +44,12 @@
 //! both for one, is not known for the same: nothing can resolve it any more. In a folder of no repository
 //! the nearest project alone holds the work, since nothing says where its folders end.
 //!
+//! **A checkout that lost its project file** is still a root of the registry, until its folder is gone, and a
+//! session can take the file away as it can break it. Nobody knows then which project holds the work there, nor the
+//! pins above it. So each root at the folder of the work and above it is named beside the own checkout, the nearest
+//! first and with a project file or without one ([`Stands::roots`]), and the routes of the work are asked by these
+//! (`super::worker`).
+//!
 //! The own checkout is named as the registry spells its root ([`Stands::own`]), since the limits know
 //! a root by its spelling. Where the folder that the work runs in is gone, its checkout is the nearest one
 //! above it that the registry holds, as it held it before the folder went, or that stands there still,
@@ -53,13 +59,16 @@
 //! work ([`Stands::is_nowhere`]), which is not the same as a place without any. Paths are compared by one form alone, the one that the
 //! system resolves them to ([`resolved`]), however the person, git or a session spelled them.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_core::id::{NodeId, ProjectId, WorkspaceId};
 use hive_core::place::Folder;
+use hive_core::time::Timestamp;
 use hive_registry::file::{Files, Root, Standing, repository_of};
+use hive_registry::kinds::project::ProjectKind;
 use hive_registry::registry::{Origin, Registry, Snapshot};
 use hive_router::rules::stood::Stood;
 use hive_store::contract::Reader;
@@ -75,15 +84,29 @@ pub struct Stands {
     /// The checkout that the work runs in, as the registry spells its root, or `None` where no
     /// checkout with definition files holds the place.
     pub own: Option<Origin>,
+    /// Each checkout that the registry holds at the place or above it, the nearest first.
+    pub roots: Vec<Near>,
     /// Where the place is in a worktree, each main checkout of it, spelled as `own` is, at the folder with
     /// a project file that lies nearest to the place.
     pub mains: Vec<Origin>,
+    /// The project for which the person lists in the home the checkout that git names for the place, where the registry
+    /// holds no checkout in it. A checkout above it says nothing of the work then.
+    pub listed: Option<ProjectId>,
     /// Whether no main checkout has a project file at the folder of `own`. The project that `own` declares
     /// holds the work then, also where the run is filed under another one.
     pub alone: bool,
     /// Whether nothing says which files hold the work: its folder does not stand, no root of the registry holds
     /// it, and neither its checkout nor a main checkout of it stands.
     pub is_nowhere: bool,
+}
+
+/// A checkout at a place or above it, with a project file or without one.
+#[derive(Clone, Debug)]
+pub struct Near {
+    /// The checkout, as the registry spells its root.
+    pub root: Origin,
+    /// Since when the folder is a checkout, or `None` where it is one since ever.
+    pub since: Option<Timestamp>,
 }
 
 /// The files that a session is placed by, for the place that it runs in, as the daemon of a home reads
@@ -163,7 +186,9 @@ pub fn stands(
         return Stands {
             snapshot: current(),
             own: None,
+            roots: Vec::new(),
             mains: Vec::new(),
+            listed: None,
             alone: true,
             is_nowhere: false,
         };
@@ -240,11 +265,26 @@ pub fn stands(
         Origin::Root(held.unwrap_or(Root::Repository(checkout)))
     };
     let own = own.map(&spelled);
+    let near = |root: PathBuf| Near {
+        root: Origin::Root(Root::Repository(root)),
+        since: None,
+    };
+    // Where the folder is gone, nothing outside the checkout of git counts.
+    let within = top.as_deref().filter(|_| folder.is_none());
+    let roots = nears((files, known), &snapshot, &at, within);
+    let holds = |top: &&PathBuf| {
+        (roots.first()).is_some_and(|one| known.stood(files, one).starts_with(top))
+    };
+    let bare = top.as_ref().filter(|top| !roots.is_empty() && !holds(top));
+    let listed = bare.and_then(|top| listed_for(files, &snapshot, top));
+    let roots = roots.into_iter().map(near).collect();
     let mains: Vec<Origin> = mains.into_iter().map(spelled).collect();
     Stands {
         snapshot,
         own,
+        roots,
         mains,
+        listed,
         alone,
         is_nowhere,
     }
@@ -268,6 +308,21 @@ fn root(
     let is_one =
         |root: &&Root| matches!(root, Root::Repository(of) if known.stood(files, of) == at);
     roots.iter().find(is_one).cloned()
+}
+
+/// The project for which a project file of the home lists the folder `at` on the node of the home.
+fn listed_for(files: &dyn Files, snapshot: &Snapshot, at: &Path) -> Option<ProjectId> {
+    let projects = snapshot.all::<ProjectKind>();
+    let of_home = projects
+        .iter()
+        .filter(|one| matches!(one.origin, Origin::Root(Root::Kept { .. })));
+    for one in of_home {
+        let mut here = (one.definition.workspaces.iter()).filter(|listed| listed.node.is_none());
+        if here.any(|listed| resolved(files, Path::new(listed.path.as_str())) == at) {
+            return Some(one.definition.id);
+        }
+    }
+    None
 }
 
 /// A folder by its canonical path, or `None` where it does not stand.
@@ -334,14 +389,24 @@ fn depth(path: &Path) -> usize {
     path.components().count()
 }
 
-/// The nearest checkout of a snapshot at `at` or above it, and within `top` where that is known, as the
-/// registry spells it.
+/// The nearest one of [`nears`].
 fn nearest(
-    (files, known): (&dyn Files, &Worktrees),
+    by: (&dyn Files, &Worktrees),
     snapshot: &Snapshot,
     at: &Path,
     top: Option<&Path>,
 ) -> Option<PathBuf> {
+    nears(by, snapshot, at, top).into_iter().next()
+}
+
+/// The checkouts of a snapshot at `at` and above it, and within `top` where that is known, as the registry
+/// spells them, the nearest first.
+fn nears(
+    (files, known): (&dyn Files, &Worktrees),
+    snapshot: &Snapshot,
+    at: &Path,
+    top: Option<&Path>,
+) -> Vec<PathBuf> {
     let is_near = |one: &PathBuf| at.starts_with(one) && top.is_none_or(|top| one.starts_with(top));
     let checkouts = snapshot.roots().iter().filter_map(|root| match root {
         Root::Repository(checkout) => {
@@ -350,8 +415,11 @@ fn nearest(
         }
         _ => None,
     });
-    let nearest = checkouts.max_by_key(|(depth, _)| *depth);
-    nearest.map(|(_, checkout)| checkout.clone())
+    let mut nears: Vec<(usize, &PathBuf)> = checkouts.collect();
+    nears.sort_by_key(|(depth, _)| Reverse(*depth));
+    (nears.into_iter())
+        .map(|(_, checkout)| checkout.clone())
+        .collect()
 }
 
 /// The folders with a project file in the main checkout `main`, at `below` its top and above that, the
@@ -507,7 +575,6 @@ impl Worktrees {
 mod tests {
     use hive_core::id::{NodeId, RANDOM_BYTES};
     use hive_core::place::{Folder, System, links};
-    use hive_core::time::Timestamp;
     use hive_registry::file::{Disk, Item, Stamp};
     use hive_registry::kinds;
     use hive_registry::kinds::project::project_of;
@@ -633,9 +700,13 @@ mod tests {
     }
 
     fn own_of(stands: &Stands) -> Option<PathBuf> {
-        match &stands.own {
+        checkout_of(stands.own.as_ref())
+    }
+
+    fn checkout_of(origin: Option<&Origin>) -> Option<PathBuf> {
+        match origin {
             Some(Origin::Root(Root::Repository(own))) => Some(own.clone()),
-            Some(other) => panic!("the own checkout is a repository, and not {other:?}"),
+            Some(other) => panic!("the checkout is a repository, and not {other:?}"),
             None => None,
         }
     }
@@ -926,6 +997,89 @@ mod tests {
         assert!(loaded.repositories().is_empty(), "{RULES}");
     }
 
+    /// The registry holds the root of a checkout whose project file went, so it is named for the work in it, also in a
+    /// repository of its own below it, and as the nearest one. The own checkout is one that has a file.
+    #[test]
+    fn a_checkout_that_lost_its_project_file_is_named_for_the_work_in_it() {
+        let loaded = Loaded::new("placing-lost-file");
+        let main = loaded.folder("main");
+        std::fs::create_dir_all(main.join(".git")).expect("a folder of git");
+        declares(&main, 1);
+        declares(&main.join("shop"), 2);
+        std::fs::create_dir_all(main.join("shop/trees/one/.git")).expect("a folder of git");
+        let [main, shop] = [main.clone(), main.join("shop")].map(|one| canonical(&one));
+        let within = ["shop", "shop/src", "shop/trees/one"]
+            .map(|one| place(&loaded.folder(&format!("main/{one}"))));
+        let _ = loaded.stands(Some(&within[0]));
+        let both = vec![shop.clone(), main.clone()];
+        let named = |place: &Place| {
+            let (stands, added) = loaded.stands(Some(place));
+            assert_eq!(added, 0, "{RULES}");
+            let roots = stands
+                .roots
+                .iter()
+                .map(|near| checkout_of(Some(&near.root)));
+            (own_of(&stands), roots.flatten().collect::<Vec<_>>())
+        };
+        let goes = |of: &Path| {
+            std::fs::remove_file(of.join(".hive/project.toml")).expect("a file of a test goes");
+        };
+        for one in &within {
+            assert_eq!(named(one), (Some(shop.clone()), both.clone()), "{RULES}");
+        }
+        goes(&shop);
+        for one in &within {
+            let case = one.folder.as_str();
+            let own = (Some(main.clone()), both.clone());
+            assert_eq!(named(one), own, "{case}: {RULES}");
+        }
+        let of_main = place(&main);
+        let alone = (Some(main.clone()), vec![main.clone()]);
+        assert_eq!(named(&of_main), alone, "{RULES}");
+        goes(&main);
+        for one in &within {
+            assert_eq!(named(one), (None, both.clone()), "{RULES}");
+        }
+        assert_eq!(named(&of_main), (None, vec![main]), "{RULES}");
+    }
+
+    /// A session can write the project file of a checkout, so only the home says which project a repository without one
+    /// belongs to, and only by an entry of this node.
+    #[test]
+    fn a_repository_is_listed_by_the_home_alone_and_for_this_node() {
+        for (by, node, is_listed) in [
+            ("hive-home/projects/desk", "", true),
+            ("hive-home/projects/desk", "node = \"laptop\"\n", false),
+            ("clone/.hive", "", false),
+        ] {
+            let case = format!("by {by}, {node:?}: {RULES}");
+            let loaded = Loaded::new("placing-listed");
+            let [plain, clone, desk] =
+                ["plain", "clone", "plain/desk"].map(|one| canonical(&loaded.folder(one)));
+            for one in [&clone, &desk] {
+                std::fs::create_dir_all(one.join(".git")).expect("a folder of git");
+            }
+            declares(&plain, 1);
+            let id = ID.replace('N', "2");
+            let entry = format!("[[workspace]]\n{node}path = '{}'\n", desk.display());
+            let text = format!("id = \"{id}\"\nname = \"desk\"\n\n{entry}");
+            write(&loaded.folder(by), "project.toml", &text);
+            let now = Timestamp::from_unix_millis(1_893_456_060_000).expect("a time");
+            let load = |mut registry: std::sync::MutexGuard<'_, Registry>| {
+                registry.load(&Disk, now);
+            };
+            load(loaded.registry.lock().expect("the registry of a test"));
+            for one in [&plain, &clone] {
+                let _ = loaded.stands(Some(&place(one)));
+            }
+            let (stands, _) = loaded.stands(Some(&place(&desk)));
+            let declared = stands.snapshot.all::<ProjectKind>();
+            assert_eq!(declared.len(), 2, "both files are read: {case}");
+            let listed = stands.listed.map(|project| project.to_string());
+            assert_eq!(listed, is_listed.then_some(id), "{case}");
+        }
+    }
+
     /// Nothing says of a project file that stands that it does not read.
     #[test]
     fn work_whose_folder_is_gone_is_of_the_nearest_checkout_that_the_registry_held() {
@@ -967,8 +1121,18 @@ mod tests {
         let (stands, added) = loaded.stands(Some(&of_deep));
         let shop = canonical(&main.join("shop"));
         // The project above it in the checkout is loaded as well, and none above the checkout.
-        assert_eq!((added, own_of(&stands)), (2, Some(shop)), "{RULES}");
+        assert_eq!((added, own_of(&stands)), (2, Some(shop.clone())), "{RULES}");
         assert_eq!(loaded.repositories().len(), 2, "{RULES}");
+        // Nor does one above it count that another session brought.
+        let _ = loaded.stands(Some(&place(&loaded.folder("outer"))));
+        assert_eq!(loaded.repositories().len(), 3, "{RULES}");
+        let (stands, _) = loaded.stands(Some(&of_deep));
+        let roots = stands
+            .roots
+            .iter()
+            .map(|near| checkout_of(Some(&near.root)));
+        let within = [Some(shop), Some(canonical(&main))];
+        assert!(roots.eq(within), "{RULES}: {:?}", stands.roots);
         let own = stands.own.expect("an own checkout");
         let project = project_of(&stands.snapshot, &own).expect("its project");
         assert_eq!(project.to_string(), ID.replace('N', "2"), "{RULES}");

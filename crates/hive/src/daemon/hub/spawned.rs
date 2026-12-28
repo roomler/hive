@@ -257,6 +257,8 @@ pub(super) struct Taken {
     pub(super) adapters: Vec<Arc<dyn Adapter>>,
     /// The node of the home.
     pub(super) here: NodeId,
+    /// The project that the home keeps for the work of a folder which no project declares.
+    pub(super) unfiled: ProjectId,
     /// The rows of what folded, with their mark, where the hub reads any.
     pub(super) rows: Option<(Arc<dyn FoldedRead + Send + Sync>, Mark)>,
     /// A reader of the log apart of the hub.
@@ -546,6 +548,7 @@ impl Spawned {
             gives: None,
             stands,
             projects,
+            unfiled: taken.unfiled,
             held: &held,
             all,
             unnamed: &unnamed,
@@ -782,7 +785,7 @@ impl Spawned {
         let lines = {
             let mut unplaced = lock(&self.placing.unplaced);
             [
-                unplaced.of_record(outcome.record.as_ref(), went, now),
+                unplaced.of_outcome(&outcome, went, now),
                 weighed.and_then(|(model, by)| unplaced.weighed(&model, &by, now)),
                 unplaced.unread(unread, now),
             ]

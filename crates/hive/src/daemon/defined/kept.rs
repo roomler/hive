@@ -41,7 +41,9 @@
 //! placed as before once a file comes ([`super::Policied`]). One that started in a checkout whose file did not
 //! load at that moment is filed there too, but the pins above its project are lost, so it waits. The time since
 //! which a folder is a checkout tells the two apart ([`before`]). A checkout whose file did not load when it
-//! came is one since ever: a session may have broken it before.
+//! came is one since ever: a session may have broken it before. So is one whose project had no place in the tree then,
+//! as where its file disagrees with another one: the session that brought it is filed as unfiled work as well, and the
+//! pins above its project would be lost.
 //!
 //! # The start
 //!
@@ -183,20 +185,31 @@ fn is_due(from: Timestamp, now: Timestamp) -> bool {
     from <= now || from > after_a_while(now)
 }
 
+/// Since when `checkout` is one, or `None` where nobody noted it.
+pub(super) fn noted(since: &Since, checkout: &Path) -> Option<Timestamp> {
+    let since = since.lock().unwrap_or_else(PoisonError::into_inner);
+    since.get(checkout).copied()
+}
+
 /// Whether `checkout` was one before `started`.
 pub(super) fn before(since: &Since, checkout: &Path, started: Timestamp) -> bool {
-    let since = since.lock().unwrap_or_else(PoisonError::into_inner);
-    since.get(checkout).is_some_and(|since| *since < started)
+    noted(since, checkout).is_some_and(|since| since < started)
 }
 
 /// Notes that `checkout` is one since `now`, where it is not known since before, or since ever where its
-/// file did not load in `snapshot`, the one with which it came.
+/// file did not load in `snapshot`, the one with which it came, or the tree of that one leaves its project out.
 pub(super) fn came(since: &Since, checkout: &Path, now: Timestamp, snapshot: &Snapshot) {
     let origin = Origin::Root(Root::Repository(checkout.to_owned()));
-    let loads = project::project_of(snapshot, &origin).is_some();
+    // The tree is made of every file, so it is made only for a checkout that nobody noted yet.
+    let has_a_place = || {
+        project::project_of(snapshot, &origin).is_some_and(|project| {
+            let tree = project::tree(snapshot);
+            tree.projects.iter().any(|one| one.id == project)
+        })
+    };
     (since.lock().unwrap_or_else(PoisonError::into_inner))
         .entry(checkout.to_owned())
-        .or_insert_with(|| if loads { now } else { ever() });
+        .or_insert_with(|| if has_a_place() { now } else { ever() });
 }
 
 /// Notes the checkouts of `snapshot` that nobody noted yet, for whoever added some and does not know which. A call of

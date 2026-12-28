@@ -261,7 +261,7 @@ impl Defined {
 /// placed as before. Where its file does not load, the checkout stays the session's own: a session may
 /// have broken it, and then the session waits. So does one that started once the folder was a checkout
 /// ([`kept`], Since when), also when its file loads again: it is filed there since the file did not load
-/// at that moment.
+/// at that moment, or since the tree had no place for its project.
 ///
 /// While the file that keeps the checkouts cannot be read, work whose project no file declares waits as well:
 /// that file may name a checkout whose project file is lost. Work waits for a checkout that is kept and gave no
@@ -1365,12 +1365,26 @@ impl Grounds for OfPlaces {
                 (self.known).learn(&self.near(Some(&heard), None), by_git.0, by_git.1);
             }
         }
+        let near = self.near(place, None);
+        // A kept checkout that the registry was not given yet is one of the place, as for a session (`Below::below`),
+        // also where it lost its project file.
+        let at = place.and_then(|place| near.canonical(Path::new(place.folder.as_str())).ok());
+        if let Some(kept) = at.and_then(|at| kept::nearest(&self.remembered, &at))
+            && Registry::add_repository_shared(&self.registry, &kept, &near).new
+        {
+            added();
+        }
         let of = (place, self.known.as_ref());
-        let stands =
-            place_files::stands(&self.registry, &self.near(place, None), not, of, &mut added);
+        let mut stands = place_files::stands(&self.registry, &near, not, of, &mut added);
+        let (since, now) = (&self.since, self.clock.now());
         if is_new {
-            let (since, now) = (&self.since, self.clock.now());
             kept::came_unnamed(since, &self.remembered, now, &stands.snapshot);
+        }
+        for near in &mut stands.roots {
+            if let Origin::Root(Root::Repository(root)) = &near.root {
+                // One that nobody noted yet came in this moment.
+                near.since = Some(kept::noted(since, root).unwrap_or(now));
+            }
         }
         stands
     }

@@ -518,7 +518,9 @@ mod tests {
         let stands = Stands {
             snapshot: Arc::default(),
             own: None,
+            roots: Vec::new(),
             mains: Vec::new(),
+            listed: None,
             alone: true,
             is_nowhere: false,
         };
