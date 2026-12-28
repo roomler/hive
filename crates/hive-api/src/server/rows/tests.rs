@@ -868,13 +868,14 @@ impl FoldedRead for Ahead<'_> {
     }
 }
 
-/// The answer of a list whose rows are read before it, and in how many rounds they were read.
+/// The answer of a list whose rows are read before it, in how many rounds they were read, and what was
+/// asked for.
 fn read_ahead(
     followers: &Followers,
     world: &World,
     folds: &MemoryFolds,
     (route, query): (&str, &str),
-) -> (Value, usize) {
+) -> (Value, usize, BTreeSet<String>) {
     let store = store();
     let reader = store.reader();
     let named = Named::default();
@@ -893,7 +894,7 @@ fn read_ahead(
         let said = tried(&over(followers, world, Some(rows)), route, query);
         let asked = ahead.asked.take();
         if asked.is_empty() {
-            return (said.expect("the list answers"), rounds);
+            return (said.expect("the list answers"), rounds, ahead.read);
         }
         ahead.read.extend(asked);
     }
@@ -919,11 +920,57 @@ fn the_rows_of_a_list_with_empty_runs_are_read_in_few_rounds() {
     }
     for (route, _) in LISTS {
         for (query, most) in [("limit=1000", 2), ("empty=true", 2), ("empty=false", 2)] {
-            let (said, rounds) = read_ahead(&followers, &world, &folds, (route, query));
+            let (said, rounds, _) = read_ahead(&followers, &world, &folds, (route, query));
             assert_eq!(said, got(&memory, route, query), "{route} {query}");
             assert!(rounds <= most, "{route} {query}: {rounds} rounds");
         }
     }
+}
+
+/// A page of a list with the empty runs asks for the trees of the empty runs that are on it, and of
+/// no other: the answer of each is read out of the whole tree of its run, so a tree of an empty run
+/// behind the page is read and parsed for an answer that the page does not give.
+#[test]
+fn a_page_reads_the_trees_of_its_own_empty_runs_alone() {
+    let store = store();
+    let world = World::default();
+    let unfolded = followed(&store);
+    let memory = over(&unfolded, &world, None);
+    let mut followers = followed(&store);
+    let at = *followers.at().expect("the projections took the log");
+    let groups = groups(memory.tree, |_| true);
+    let mut folds = MemoryFolds::default();
+    (folds.fold(&folded(&memory, at, &groups))).expect("the rows are written");
+    for group in &groups {
+        followers.forget_group(group);
+    }
+    let folded: BTreeSet<String> = (groups.iter())
+        .flat_map(|group| group.runs.iter().map(RunId::to_string))
+        .collect();
+    let (mut without, mut with) = (0, 0);
+    for (route, newest) in LISTS {
+        let empty: BTreeSet<String> = (stated(route, newest).into_iter())
+            .filter_map(|(id, empty)| empty.then_some(id))
+            .collect();
+        for limit in 1..RUNS_OF_LOG.len() {
+            let query = format!("limit={limit}");
+            let (said, _, asked) = read_ahead(&followers, &world, &folds, (route, &query));
+            let runs = runs_of(&[said]);
+            let on_it = runs.iter().filter(|id| empty.contains(*id)).count();
+            let stood = runs.iter().filter(|id| !folded.contains(*id)).count();
+            let trees = (asked.iter())
+                .filter(|ask| ask.starts_with(&format!("row {TREES} ")))
+                .count();
+            // The rows are read for a page that memory has no part in, and one more, by which the page
+            // knows whether more follow.
+            assert!(
+                (on_it..=on_it + stood + 1).contains(&trees),
+                "{route} {query}: {trees} trees for {on_it} empty runs"
+            );
+            *(if trees == 0 { &mut without } else { &mut with }) += 1;
+        }
+    }
+    assert!(without > 0 && with > 0, "pages with empty runs and without");
 }
 
 /// The reads of a count grow, so that a list which leaves out thousands of empty runs reads its
@@ -950,7 +997,7 @@ fn a_count_of_thousands_takes_few_reads() {
     let mut folds = MemoryFolds::default();
     folds.fold(&[written]).expect("the rows are written");
     let list = ("runs.list", "empty=false");
-    let (said, rounds) = read_ahead(&followers, &world, &folds, list);
+    let (said, rounds, _) = read_ahead(&followers, &world, &folds, list);
     let memory = got(&over(&followers, &world, None), list.0, list.1);
     let left_out = memory["left_out"].as_u64().expect("a count");
     assert_eq!(said["left_out"], json!(left_out + MANY));

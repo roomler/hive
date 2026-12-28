@@ -709,8 +709,8 @@ impl Rows<'_> {
     /// of the family `families.0`, of the rows of empty runs `families.1`, or of both in the one
     /// order, as `empty` wants them. A row that `keep` does not keep is left out, and `pick` finds
     /// the answer of an empty row in the tree of its run. Both families are asked for before one that
-    /// fails ends the list, and so is the tree of each row, so that a daemon that reads what an
-    /// answer asked for before it answers reads them at once and not one after the other.
+    /// fails ends the list, and so is the tree of each empty row on the page, so that a daemon that
+    /// reads what an answer asked for before it answers reads them at once and not one after the other.
     #[expect(clippy::too_many_arguments, reason = "the parts of one read of a list")]
     fn sifted<T: DeserializeOwned>(
         &self,
@@ -737,20 +737,20 @@ impl Rows<'_> {
             }
             Ok(empties.len() < most)
         });
-        let mut kept = plain?;
+        let plain = plain?.into_iter().map(|one| (one.0, one)).collect();
         read?;
-        let picked: Vec<_> = (empties.iter())
-            .map(|row| Ok((place_of(row), self.picked(row, &pick)?)))
+        // The place of a row says whether it is on the page, so the trees of those that are on it are
+        // read and no other: each is the whole tree of a run, read for one answer in it.
+        let empties = empties.into_iter().map(|row| (place_of(&row), row));
+        let (items, _) = merged(plain, empties.collect(), order, most);
+        let picked: Vec<_> = items
+            .into_iter()
+            .map(|item| match item {
+                Item::Memory(one) => Ok(one),
+                Item::Row(row) => Ok((place_of(&row), self.picked(&row, &pick)?)),
+            })
             .collect();
-        for one in picked {
-            kept.push(one?);
-        }
-        kept.sort_by_key(|(place, _)| place.key());
-        if order == Order::NewestFirst {
-            kept.reverse();
-        }
-        kept.truncate(most);
-        Ok(kept)
+        picked.into_iter().collect()
     }
 
     /// The answer of a row of an empty run, which `pick` finds in the tree of the run.
