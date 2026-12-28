@@ -1820,7 +1820,7 @@ fn a_worker_whose_routes_nobody_knows_waits_at_enforce_and_reads_the_file() {
     unknown.waits = Some(Why::Unknown { file });
     assert_eq!(
         words(&unknown.some()),
-        "Hive starts no worker here yet: Hive reads no declaration of the project of this work in tree/.hive/project.toml, so nobody knows which rule holds this work. Tell the person, who mends it: the same call starts the worker then. Where that file reads and declares another project now, a new session there is placed by it."
+        "Hive starts no worker here yet: Hive reads no declaration of the project of this work in tree/.hive/project.toml, so nobody knows which rule holds this work. Tell the person, who mends it: the same call starts the worker then. Where that file reads and declares another project now, a new session there is placed by it. Where the person took it away for good, the person takes the entry of its checkout out of checkouts.json in the home while the daemon is stopped, and starts a new session there."
     );
     // Two clones disagree. The words name both files and what the one says otherwise than the other, once.
     const OTHER: &str =
