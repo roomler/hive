@@ -46,6 +46,8 @@ fn define(played: &mut Played, projects: Vec<Project>) {
 struct Moves {
     registry: Arc<Mutex<Registry>>,
     home: std::path::PathBuf,
+    /// The project files of the checkouts that did not answer since the start.
+    away: Arc<Mutex<Vec<(ProjectId, String)>>>,
 }
 
 impl Grounds for Moves {
@@ -56,6 +58,10 @@ impl Grounds for Moves {
         };
         let none = (None, &Worktrees::default());
         files::stands(&self.registry, &Disk, not, none, &mut || {}, &by_the_files)
+    }
+
+    fn unread(&self) -> Vec<(ProjectId, String)> {
+        lock(&self.away).clone()
     }
 
     fn types(&self, place: Option<&Place>, config: Option<&Path>) -> Types {
@@ -113,6 +119,7 @@ fn a_budget_is_about_a_session_as_soon_as_a_file_puts_its_project_below() {
     let grounds = Moves {
         registry: Arc::clone(&registry),
         home: home.home.folder().to_owned(),
+        away: Arc::default(),
     };
     let tree = hive_registry::kinds::project::tree(&home.registry().current()).projects;
     let mut played = played(home, Some(Level::Enforce));
@@ -186,6 +193,11 @@ fn last_run(played: &Played) -> Value {
     let is_start = |event: &&Event| matches!(event.data, Data::RunStarted(_));
     let last = events.iter().rfind(is_start).expect("a run");
     json!({ "kind": "run", "run": last.run })
+}
+
+/// What an answer says where the folder of `run` was not asked.
+fn folder_of(run: &Value) -> Value {
+    json!([{ "kind": "run_folder", "run": run["run"] }])
 }
 
 /// How many events set a budget.
@@ -292,6 +304,84 @@ fn one_item_waits(is_asked: bool) {
     assert_eq!(count(&played), [2, 2, 1], "{SETTING}");
 }
 
+/// Nothing stands at the folder of a session, as on a drive that is away. The place counts as asked, and what its files
+/// say is not known, so the answer for its run names it. The one for a project does not: the folder may be gone for good.
+#[test]
+fn a_run_at_whose_folder_nothing_stands_is_named_for_its_own_budget() {
+    let home = Homely::new("capped-nowhere");
+    let mut played = played(home, Some(Level::Enforce));
+    let grounds = Checkouts::of(&played);
+    let desk = Arc::clone(&played.desk);
+    played.hubbed.hub.place_workers(desk, Arc::new(grounds));
+    // The run of a session in a folder that declares none is of the project for unfiled work.
+    let mut projects = vec![super::super::super::unfiled(
+        played.hubbed.hub.ingest.home().unfiled,
+    )];
+    projects.extend(world::tree_of_projects());
+    define(&mut played, projects);
+    let there = last_run(&played);
+    played.session = "s2";
+    played.posts(json!({
+        "hook_event_name": "SessionStart",
+        "cwd": "/work/gone",
+        "source": "startup",
+        "model": model("opus").as_str(),
+    }));
+    let gone = last_run(&played);
+    assert_ne!(gone, there, "{SETTING}");
+    for (n, place, unweighed) in [
+        (1, &gone, folder_of(&gone)),
+        (2, &there, json!([])),
+        (3, &of_project(1), json!([])),
+    ] {
+        let (status, answer) = played.sets(n, place, Some(1));
+        assert_eq!(status, 202, "{answer}: {SETTING}");
+        assert_eq!(answer["unweighed"], unweighed, "{n}: {SETTING}");
+    }
+}
+
+/// The cap that a project file gave is reached, and the file gives it no more. While a checkout that declared the project
+/// is away since the start, its file may give that cap, so the answer names the file and the item stays. Once the
+/// checkout was read, the next command takes the item away.
+#[test]
+fn an_item_stays_while_a_checkout_of_the_project_is_away() {
+    let home = for_one("capped-away");
+    let registry = Arc::new(Mutex::new(home.registry()));
+    let away = Arc::new(Mutex::new(vec![(project_id(1), "far".to_owned())]));
+    let grounds = Moves {
+        registry: Arc::clone(&registry),
+        home: home.home.folder().to_owned(),
+        away: Arc::clone(&away),
+    };
+    let mut played = played_in(VERSION, home, Some(Level::Enforce), true);
+    let desk = Arc::clone(&played.desk);
+    played.hubbed.hub.place_workers(desk, Arc::new(grounds));
+    played.spawns("toolu_1");
+    played.requested("a1");
+    played.posts(result("toolu_1", "a1", model("opus").as_str()));
+    played.spawns("toolu_2");
+    let waiting = |played: &Played| {
+        let events = played.events();
+        let of = |is: fn(&Data) -> bool| events.iter().filter(|one| is(&one.data)).count();
+        let raised = of(|data| matches!(data, Data::NeedsYouRaised(_)));
+        raised - of(|data| matches!(data, Data::NeedsYouWithdrawn(_)))
+    };
+    assert_eq!(waiting(&played), 1, "{SETTING}");
+    played.home.limits("");
+    *lock(&registry) = played.home.registry();
+    for (n, unweighed, waits) in [
+        (1, json!([{ "kind": "project_file", "file": "far" }]), 1),
+        (2, json!([]), 0),
+    ] {
+        let (status, answer) = played.sets(n, &of_project(1), Some(1_000_000_000));
+        assert_eq!(status, 202, "{answer}: {SETTING}");
+        let said = (&answer["binds"], &answer["unweighed"]);
+        assert_eq!(said, (&json!([]), &unweighed), "{n}: {SETTING}");
+        assert_eq!(waiting(&played), waits, "{n}: {SETTING}");
+        lock(&away).clear();
+    }
+}
+
 /// The caps of the file in the main checkout hold a run in a worktree. Before the daemon read that file a budget is
 /// set all the same, and its answer says that something was not asked. The next one after that names the caps.
 #[test]
@@ -300,19 +390,33 @@ fn a_budget_is_set_before_each_place_was_asked_and_its_answer_says_so() {
     home.limits("[limits]\nbudget_per_day_usd = 60\nbudget_per_run_usd = 6\n");
     let mut played = in_a_worktree(home, Some(Level::Enforce));
     let run = last_run(&played);
-    for (n, place) in [(1, &run), (2, &of_project(3))] {
+    // A second run in the same worktree. The answer for a run names that one, and for a project one of the two.
+    played.session = "s3";
+    played.posts(json!({
+        "hook_event_name": "SessionStart",
+        "cwd": OTHER,
+        "source": "startup",
+        "model": model("opus").as_str(),
+    }));
+    let later = last_run(&played);
+    assert_ne!(later, run, "{SETTING}");
+    for (n, place, one_of) in [
+        (1, &run, [&run, &run]),
+        (2, &later, [&later, &later]),
+        (3, &of_project(3), [&run, &later]),
+    ] {
         let (status, answer) = played.sets_at_once(n, place, Some(1));
-        let said = (status, &answer["binds"], &answer["unweighed"]);
-        let other = json!([{ "kind": "other" }]);
-        assert_eq!(said, (202, &json!([]), &other), "{SETTING}");
+        assert_eq!((status, &answer["binds"]), (202, &json!([])), "{SETTING}");
+        let said = one_of.map(folder_of).contains(&answer["unweighed"]);
+        assert!(said, "{n}: {answer}: {SETTING}");
     }
-    assert_eq!(were_set(&played), 2, "{SETTING}");
+    assert_eq!(were_set(&played), 3, "{SETTING}");
     // No file in a checkout holds an account.
     let listed = json!({ "kind": "account", "account": world::account_id(1) });
-    let (status, answer) = played.sets_at_once(3, &listed, Some(1));
+    let (status, answer) = played.sets_at_once(4, &listed, Some(1));
     let said = (status, &answer["binds"], &answer["unweighed"]);
     assert_eq!(said, (202, &json!([]), &json!([])), "{SETTING}");
-    let (status, answer) = played.sets(4, &run, Some(1));
+    let (status, answer) = played.sets(5, &run, Some(1));
     assert_eq!(status, 202, "{answer}: {SETTING}");
     let binds = answer["binds"].as_array().expect("the caps");
     let caps: Vec<_> = binds.iter().map(|one| (&one["per"], &one["cap"])).collect();
@@ -330,13 +434,10 @@ fn a_budget_is_set_before_each_place_was_asked_and_its_answer_says_so() {
 fn the_answer_says_that_a_place_is_asked_by_nobody() {
     let mut played = in_a_worktree(Homely::new("capped-never-asked"), None);
     let run = last_run(&played);
-    for (n, place) in [(1, run), (2, of_project(3))] {
-        let (status, answer) = played.sets(n, &place, Some(1));
-        assert_eq!(status, 202, "{answer}: {SETTING}");
-        assert_eq!(answer["binds"], json!([]), "{SETTING}");
-        let unweighed = json!([{ "kind": "other" }]);
-        assert_eq!(answer["unweighed"], unweighed, "{SETTING}");
-    }
+    let (status, answer) = played.sets(1, &run, Some(1));
+    assert_eq!(status, 202, "{answer}: {SETTING}");
+    assert_eq!(answer["binds"], json!([]), "{SETTING}");
+    assert_eq!(answer["unweighed"], folder_of(&run), "{SETTING}");
 }
 
 /// Of a project that the log alone names nobody knows what stands above it, and the answer says so, for the project
@@ -354,9 +455,10 @@ fn the_answer_says_that_nobody_knows_what_stands_above_a_project_of_the_log_alon
         ..first_world()
     });
     let run = last_run(&played);
+    let unknown = json!([{ "kind": "project_unknown", "project": project_id(2) }]);
     for (n, place, unweighed) in [
-        (1, of_project(2), json!([{ "kind": "other" }])),
-        (2, run, json!([{ "kind": "other" }])),
+        (1, of_project(2), unknown.clone()),
+        (2, run, unknown),
         (3, of_project(1), json!([])),
     ] {
         let (status, answer) = played.sets(n, &place, Some(9));
@@ -382,7 +484,7 @@ fn a_command_that_the_store_did_not_take_goes_through_when_it_comes_again() {
 }
 
 /// The folder of a session never answers, and one more session starts each second. Each of ten budgets in a row is set
-/// at once all the same, and each answer says that something was not asked.
+/// at once all the same, and each answer names the run whose folder that is.
 #[test]
 fn a_budget_is_set_at_once_while_a_folder_never_answers_and_sessions_keep_starting() {
     let mut played = in_a_worktree(Homely::new("capped-no-answer"), Some(Level::Enforce));
@@ -417,8 +519,8 @@ fn a_budget_is_set_at_once_while_a_folder_never_answers_and_sessions_keep_starti
         };
         let (status, answer) = played.sets_at_once(n, &place, Some(1));
         assert_eq!(status, 202, "{n}: {answer}: {SETTING}");
-        let other = json!([{ "kind": "other" }]);
-        assert_eq!(answer["unweighed"], other, "{n}: {SETTING}");
+        // The folder that never answers, and not one that waits behind it.
+        assert_eq!(answer["unweighed"], folder_of(&run), "{n}: {SETTING}");
         assert_eq!(were_set(&played), usize::from(n), "{n}: {SETTING}");
         played.clock.advance(second);
     }

@@ -1903,6 +1903,11 @@ impl Grounds for OfPlaces {
         stands
     }
 
+    fn unread(&self) -> Vec<(ProjectId, String)> {
+        let away = kept::away(&self.holds.remembered);
+        kept::unread(&away, &self.holds.moves.places().declared)
+    }
+
     fn types(&self, place: Option<&Place>, config: Option<&Path>) -> Types {
         types::of(&self.near(place, config), place, config, &self.managed)
     }

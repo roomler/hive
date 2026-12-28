@@ -45,6 +45,15 @@ fn of_project(n: u8) -> BudgetOf {
 /// What the daemon of `world` holds beside a budget of `place`: each cap in one word, with the end of the
 /// path of its file, and what could not be asked in the same way.
 fn beside(world: &World, place: BudgetOf) -> (Vec<String>, Vec<String>) {
+    beside_away(world, place, &[])
+}
+
+/// [`beside`], where the checkouts of `away` did not answer since the daemon started.
+fn beside_away(
+    world: &World,
+    place: BudgetOf,
+    away: &[(ProjectId, String)],
+) -> (Vec<String>, Vec<String>) {
     let (tree, told) = (world.tree(), world.told());
     let snapshot = world.registry().current();
     let runs = Runs {
@@ -52,7 +61,8 @@ fn beside(world: &World, place: BudgetOf) -> (Vec<String>, Vec<String>) {
         told: &told,
     };
     let held = held(world);
-    let (binds, unweighed) = holds_beside(place, runs, &held, &snapshot, &World::accounts());
+    let (binds, unweighed) =
+        holds_beside(place, runs, &held, (&snapshot, away), &World::accounts());
     let end = |file: &str| {
         let file = file.replace('\\', "/");
         let mut parts: Vec<&str> = file.rsplit('/').take(3).collect();
@@ -85,7 +95,13 @@ fn beside(world: &World, place: BudgetOf) -> (Vec<String>, Vec<String>) {
         Unasked::ProjectFile { file } => format!("never read: {}", end(file)),
         Unasked::ProjectAbove { file } => format!("nobody knows above: {}", end(file)),
         Unasked::RunAbove {} => "a run above".to_owned(),
-        Unasked::Other => "no name".to_owned(),
+        Unasked::ProjectUnknown { project } => {
+            let named = (0..40).find(|n| project_id(*n) == *project);
+            format!(
+                "nobody gives project {}",
+                named.expect("a project of the test")
+            )
+        }
         other => panic!("{other:?} is not said here"),
     });
     (binds.collect(), unweighed.collect())
@@ -185,7 +201,7 @@ fn what_could_not_be_asked_is_said_by_its_file() {
     assert_eq!(binds, expected, "{RULES}");
     // No file gives the project of the run.
     let expected = [
-        "no name",
+        "nobody gives project 2",
         "never read: shop/web/project.toml",
         "a run above",
     ];
@@ -197,7 +213,7 @@ fn what_could_not_be_asked_is_said_by_its_file() {
     std::fs::remove_file(of_shop).expect("a file of a test goes");
     let (_, unweighed) = beside(&world, of_run(12));
     let above = "nobody knows above: shop/web/project.toml";
-    assert_eq!(unweighed, [above, "no name"], "{RULES}");
+    assert_eq!(unweighed, [above, "nobody gives project 1"], "{RULES}");
 
     let mut world = capped("setting-above");
     let kept = world.home.folder().join("projects/shop/web");
@@ -208,6 +224,40 @@ fn what_could_not_be_asked_is_said_by_its_file() {
     let (_, unweighed) = beside(&world, of_project(2));
     let expected = ["nobody knows above: main/.hive/project.toml"];
     assert_eq!(unweighed, expected, "{RULES}");
+}
+
+/// A checkout that did not answer since the daemon started may set a cap on the project that it declared last. It is
+/// said by its file for that project, for one below it and for a run of either, and what is known is named beside it.
+#[test]
+fn the_file_of_a_checkout_that_is_away_is_said_for_what_it_may_hold() {
+    let world = capped("setting-away");
+    let away = [(project_id(1), "far/.hive/project.toml".to_owned())];
+    let of_listed = BudgetOf::Account {
+        account: account_id(1),
+    };
+    for (place, is_said) in [
+        (of_project(1), true),
+        (of_project(2), true),
+        (of_run(12), true),
+        (of_project(3), false),
+        (of_listed, false),
+    ] {
+        let (binds, unweighed) = beside_away(&world, place, &away);
+        let (as_before, others) = beside(&world, place);
+        assert_eq!(binds, as_before, "{place:?}: {RULES}");
+        let said = "never read: far/.hive/project.toml".to_owned();
+        let said = is_said.then_some(said).into_iter().chain(others);
+        assert_eq!(unweighed, said.collect::<Vec<_>>(), "{place:?}: {RULES}");
+    }
+
+    // The run above is of that project, and the run itself of another one that does not stand below it.
+    let mut world = capped("setting-away-above");
+    world.project = 3;
+    let said = "never read: far/.hive/project.toml".to_owned();
+    for (place, is_said) in [(of_run(12), true), (of_project(3), false)] {
+        let (_, unweighed) = beside_away(&world, place, &away);
+        assert_eq!(unweighed.contains(&said), is_said, "{place:?}: {RULES}");
+    }
 }
 
 /// A session whose run, whose account or whose project nobody can place may be held by any budget.
