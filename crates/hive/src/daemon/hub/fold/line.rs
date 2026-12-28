@@ -308,6 +308,9 @@ impl<S> Look<S> {
 /// What a thread of the line does.
 type Serves = Box<dyn FnOnce() + Send>;
 
+/// What starts a thread for it, and gives whether the system started one.
+type Starts = Arc<dyn Fn(Serves) -> bool + Send + Sync>;
+
 /// The hooks of a hub that wait, in the order in which they came to the writer (the module doc). Its lock is the
 /// last that anybody takes, and nothing is asked for under it.
 pub(super) struct Line<S>(Mutex<Held<S>>);
@@ -322,7 +325,7 @@ struct Held<S> {
     /// The most hooks that wait before the door refuses one ([`WAIT_MOST`]).
     most: usize,
     /// Starts the thread, and gives whether the system started one.
-    starts: fn(Serves) -> bool,
+    starts: Starts,
 }
 
 /// A hook that waits: whose it is, what it is asked, and its job with what ends it.
@@ -363,10 +366,10 @@ impl<S> Default for Line<S> {
             is_served: false,
             stops: false,
             most: WAIT_MOST,
-            starts: |serves| {
+            starts: Arc::new(|serves| {
                 let thread = thread::Builder::new().name(THREAD.to_owned());
                 thread.spawn(serves).is_ok()
-            },
+            }),
         }))
     }
 }
@@ -386,7 +389,7 @@ impl<S: 'static> Line<S> {
             if core::mem::replace(&mut held.is_served, true) {
                 return None;
             }
-            held.starts
+            Arc::clone(&held.starts)
         };
         let (line, by) = (Arc::clone(self), Arc::clone(keeper));
         if starts(Box::new(move || line.serve(&by, wanted))) {
@@ -480,7 +483,17 @@ impl<S> Line<S> {
     /// Has the system start no thread for the line.
     #[cfg(test)]
     pub(super) fn starts_no_thread(&self) {
-        lock(&self.0).starts = |_| false;
+        self.starts_no_thread_after(|| {});
+    }
+
+    /// Has the system start no thread for the line, and say so once `asked` returns, which runs in the job of
+    /// the look that asks for the thread.
+    #[cfg(test)]
+    pub(super) fn starts_no_thread_after(&self, asked: impl Fn() + Send + Sync + 'static) {
+        lock(&self.0).starts = Arc::new(move |_| {
+            asked();
+            false
+        });
     }
 
     /// How many wait.
