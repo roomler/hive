@@ -78,7 +78,6 @@ use hive_router::shadow::kind;
 use hive_store::projections::cost::day::Zone;
 use hive_store::projections::tree::places::Place as Folder;
 
-use super::budgets::Told;
 use super::came::is_masked;
 use super::item::Estimated;
 use super::laid::Said;
@@ -737,7 +736,7 @@ pub fn events(
     asked: &ToPlace,
     at: Timestamp,
     placed: Result<&Launch, &NoLaunch>,
-    around: (&Told, &Zone, &[Account]),
+    around: (Runs<'_>, &Zone, &[Account]),
     made: (&dyn Clock, &dyn Entropy),
 ) -> Result<Vec<Event>, NotRecorded> {
     let stood = |of: Option<(RunId, Option<(AgentId, SessionId)>)>| step::Stood {

@@ -20,6 +20,8 @@
 //!   ([`Unlearned::reads`]), so that whoever is refused again and again hears of which project it is. Where the
 //!   disk has to say first where a folder leads that a hook named (`super::came`), it is asked for that in the same
 //!   turn, each folder once. So a share that is away holds up one reading, and no lock of the daemon.
+//! - **A command that sets a budget** waits for no place, and its answer says that one was not asked
+//!   ([`Unlearned::every`]).
 //! - **The runs above a launch** are asked once more at each launch into a run below them, where no file of their
 //!   project was read ([`Unlearned::again`]): their folder may be there again by now, or have its file. It says
 //!   whether one of them has a cap, and nobody else reads it, since a folder without a file is no root of the
@@ -89,6 +91,49 @@ impl Unlearned {
         if let Some(sessions) = &mut self.sessions {
             sessions.extend(runs.iter().flat_map(|run| sessions_of(tree, *run)));
         }
+    }
+
+    /// Whether each place of `run` that is on the node `here` was asked, so that the lines know every project that
+    /// holds its work. One of which the tree does not know the place yet was not.
+    pub fn is_asked(&self, run: RunId, tree: &Tree, here: NodeId) -> bool {
+        let mut each = sessions_of(tree, run).flat_map(|one| self.of_session(run, one, tree, here));
+        each.all(|is_asked| is_asked)
+    }
+
+    /// Whether each place on the node `here` was asked in which the tree holds a run. Any other one may lie beside a
+    /// file of any project.
+    pub fn every(&self, tree: &Tree, here: NodeId) -> bool {
+        let each = |run, session| {
+            let mut each = self.of_session(run, session, tree, here);
+            each.all(|is_asked| is_asked)
+        };
+        match &self.sessions {
+            Some(sessions) => sessions.iter().all(|session| {
+                let run = tree.run_and_agent(*session);
+                run.is_none_or(|(run, _)| each(run, *session))
+            }),
+            None => {
+                let mut runs = tree.runs().into_iter();
+                runs.all(|run| sessions_of(tree, run.id).all(|session| each(run.id, session)))
+            }
+        }
+    }
+
+    /// Whether each place of `session`, one of `run`, was asked.
+    fn of_session(
+        &self,
+        run: RunId,
+        session: SessionId,
+        tree: &Tree,
+        here: NodeId,
+    ) -> impl Iterator<Item = bool> {
+        let placements = tree.placements(session).into_iter();
+        placements.map(move |(_, placement)| {
+            let place = tree.place(placement.workspace());
+            place.is_some_and(|place| {
+                place.node != here || self.asked.contains(&(run, place.workspace))
+            })
+        })
     }
 
     /// The places that are to be asked, with the runs in each, by the tree. A session whose run or
@@ -239,4 +284,67 @@ impl Learning {
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use hive_core::event::EventId;
+    use hive_core::id::RANDOM_BYTES;
+
+    use super::super::world::{World, at, node};
+    use super::*;
+
+    /// Where the rules are stated.
+    const RULES: &str = "the module doc of crates/hive/src/daemon/placing/learning.rs";
+
+    /// A place was not asked before a reading asked it, also where nobody knows its folder or what it is.
+    #[test]
+    fn each_place_was_asked_once_a_reading_asked_it() {
+        let mut world = World::new("learning-every");
+        let here = node();
+        let mut unlearned = Unlearned::default();
+        // The log does not say yet what the place is.
+        assert!(!unlearned.every(&world.tree(), here), "{RULES}");
+        let recorded = serde_json::json!({
+            "id": EventId::new(at(1), [78; RANDOM_BYTES]),
+            "at": at(1),
+            "node": here,
+            "source": "hive",
+            "run": null,
+            "agent": null,
+            "session": null,
+            "turn": null,
+            "actor": null,
+            "kind": "workspace.recorded",
+            "version": 1,
+            "data": {
+                "workspace": WorkspaceId::new(at(0), [7; RANDOM_BYTES]),
+                "system": "linux",
+                "folder": "/work/shop",
+                "resolved": null,
+                "source": null,
+                "checkout": null,
+                "repository": null,
+            },
+        });
+        world.more.push(recorded.to_string());
+        let tree = world.tree();
+        assert!(!unlearned.every(&tree, here), "{RULES}");
+        let elsewhere = NodeId::new(at(0), [77; RANDOM_BYTES]);
+        assert!(unlearned.every(&tree, elsewhere), "{RULES}");
+        let places = unlearned.places(&tree, here);
+        assert!(!places.is_empty(), "a session runs somewhere");
+        // The sessions that are left are known from here on, and say the same.
+        assert!(!unlearned.every(&tree, here), "{RULES}");
+        let folders = places.iter().map(|(place, _)| place.workspace);
+        unlearned.unnamed = folders.collect();
+        assert!(!unlearned.every(&tree, here), "{RULES}");
+        for (place, runs) in &places {
+            let runs = runs.iter().map(|(run, _)| (*run, place.workspace));
+            unlearned.asked.extend(runs);
+        }
+        assert!(unlearned.every(&tree, here), "{RULES}");
+        assert!(unlearned.places(&tree, here).is_empty(), "{RULES}");
+        assert!(unlearned.every(&tree, here), "{RULES}");
+    }
 }

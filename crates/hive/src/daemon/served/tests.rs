@@ -29,8 +29,8 @@ use hive_testkit::mock_api::golden::GoldenLog;
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    Command, Decided, Flight, Found, Ledger, OverStore, Own, Reading, Reply, Sent, Serving,
-    Through, Write, Writing, step,
+    Command, Decided, Flight, Found, Ledger, Members, OverStore, Own, Reading, Reply, Sent,
+    Serving, Through, Write, Writing, step,
 };
 use crate::daemon::hub::testing::{Cutting, DROPPED, Hubbed, NOT_COMMITTED, Noted, hub_with};
 use crate::daemon::hub::{Hub, Request, Served};
@@ -484,18 +484,20 @@ fn an_id_is_kept_for_24_hours_and_a_write_not_kept_is_forgotten() {
     let (a, b) = (Sent::of("/v1/x", b"a"), Sent::of("/v1/x", b"b"));
     let mut ledger = Ledger::default();
     assert_eq!(ledger.find(id, a, at), Found::New);
-    ledger.keep(id, a, decided.clone(), at);
+    let mut says = Members::new();
+    says.insert("binds".to_owned(), serde_json::json!([]));
+    ledger.keep(id, a, (decided.clone(), says.clone()), at);
     let day = 24 * 3_600_000;
     assert_eq!(
         ledger.find(id, a, later(day - 1)),
-        Found::Again(decided.clone())
+        Found::Again(decided.clone(), says.clone())
     );
     assert_eq!(ledger.find(id, b, later(day - 1)), Found::Conflict);
     assert_eq!(ledger.find(id, a, later(day)), Found::New);
-    ledger.keep(id, a, decided.clone(), later(day));
+    ledger.keep(id, a, (decided.clone(), says.clone()), later(day));
     // A write that was not kept forgets the id that it kept, and no later one.
     ledger.forget(id, at);
-    assert_eq!(ledger.find(id, a, later(day)), Found::Again(decided));
+    assert_eq!(ledger.find(id, a, later(day)), Found::Again(decided, says));
     ledger.forget(id, later(day));
     assert_eq!(ledger.find(id, a, later(day)), Found::New);
 }

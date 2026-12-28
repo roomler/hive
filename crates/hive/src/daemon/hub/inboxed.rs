@@ -1449,7 +1449,7 @@ fn refused_in_a_terminal(hubbed: &mut Hubbed) -> Option<String> {
         .hub
         .asks_whose(&asked, b"")
         .expect("it is the person's");
-    let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession);
+    let refused = hubbed.hub.not_the_persons(&asked, b"", Whose::NoSession);
     refused.map(|answer| String::from_utf8_lossy(&answer.body).into_owned())
 }
 
@@ -1641,7 +1641,7 @@ fn a_sender_that_does_not_read_is_refused_while_a_session_with_more_rights_runs(
             if !runs && status == 422 {
                 continue;
             }
-            let Some(answer) = hubbed.hub.not_the_persons(&asked, whose) else {
+            let Some(answer) = hubbed.hub.not_the_persons(&asked, b"", whose) else {
                 assert!(!refused, "{case}");
                 continue;
             };
@@ -1697,7 +1697,7 @@ fn a_launch_an_interrupt_and_a_stop_of_a_process_of_a_session_are_refused() {
                 headers: &headers,
             };
             let harnesses = hubbed.hub.asks_whose(&asked, b"")?;
-            let answer = hubbed.hub.not_the_persons(&asked, whose);
+            let answer = hubbed.hub.not_the_persons(&asked, b"", whose);
             Some((
                 harnesses.len(),
                 answer.map(|answer| {
@@ -1845,7 +1845,7 @@ fn a_launch_names_every_session_in_its_way_and_a_harness_named_since_the_questio
         headers: &headers,
     };
     let against = hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
-    let refused = (hubbed.hub.not_the_persons(&asked, Whose::NoSession)).expect("a refusal");
+    let refused = (hubbed.hub.not_the_persons(&asked, b"", Whose::NoSession)).expect("a refusal");
     let words = String::from_utf8_lossy(&refused.body).into_owned();
     for (session, stands) in started.iter().zip([true, false, true, true]) {
         assert_eq!(words.contains(session), stands, "{session}: {words}");
@@ -1893,7 +1893,7 @@ fn a_session_that_begins_after_the_question_holds_up_no_launch() {
         !hubbed.hub.named_since(&asked, &against),
         "nothing names its process yet"
     );
-    let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession);
+    let refused = hubbed.hub.not_the_persons(&asked, b"", Whose::NoSession);
     assert!(refused.is_some(), "a session that is not known");
     let session = of_kind(&hubbed, "session.started")[0]["session"].clone();
     let session = serde_json::from_value(session).expect("the session");
@@ -1905,7 +1905,7 @@ fn a_session_that_begins_after_the_question_holds_up_no_launch() {
         (Whose::NoSession, true),
         (Whose::Session(session, 41), false),
     ] {
-        let refused = hubbed.hub.not_the_persons(&asked, whose);
+        let refused = hubbed.hub.not_the_persons(&asked, b"", whose);
         assert_eq!(refused.is_none(), goes, "{whose:?}");
     }
 }
@@ -1954,7 +1954,7 @@ fn what_a_refused_launch_says_to_do_lets_it_through() {
         };
         for (n, (point, more, process, stands)) in (1_u8..).zip(hooks) {
             post_by(&mut hubbed, u64::from(n) * 10, n, point, more, *process);
-            let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession);
+            let refused = hubbed.hub.not_the_persons(&asked, b"", Whose::NoSession);
             assert_eq!(refused.is_some(), *stands, "case {case}, the hook {n}");
         }
     }
@@ -1983,7 +1983,7 @@ fn a_refused_launch_says_whether_the_daemon_still_learns_which_sessions_run() {
                 path: "/v1/sessions",
                 headers: &headers,
             };
-            let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession);
+            let refused = hubbed.hub.not_the_persons(&asked, b"", Whose::NoSession);
             let words = String::from_utf8_lossy(&refused.expect("a refusal").body).into_owned();
             let (soon, by_use) = (
                 words.contains("it knows within two minutes"),
@@ -2048,7 +2048,7 @@ fn a_confirmation_is_refused_while_the_process_of_any_live_session_is_not_known(
                 path,
                 headers: &headers,
             };
-            let answer = hubbed.hub.not_the_persons(&asked, Whose::NoSession)?;
+            let answer = hubbed.hub.not_the_persons(&asked, b"", Whose::NoSession)?;
             Some((
                 answer.status,
                 String::from_utf8_lossy(&answer.body).into_owned(),
@@ -2159,10 +2159,12 @@ fn starts_again(
 }
 
 /// Whether a launch by a program that belongs to no session is refused now, and a prompt into the
-/// one session. A rotation and the return to a session start one as well, and are judged as a launch is.
+/// one session. A rotation and the return to a session start one as well, and are judged as a launch is, and so
+/// is a budget of the run of that session.
 fn refused_to_nobody(hubbed: &Hubbed) -> (bool, bool) {
     use crate::daemon::holder::Whose;
     use crate::daemon::inbox::sender::{Commanded, Persons};
+    use hive_api::contract::budgets::BudgetOf;
     use hive_api::contract::door::Asked;
     use hive_core::id::AgentId;
 
@@ -2178,20 +2180,28 @@ fn refused_to_nobody(hubbed: &Hubbed) -> (bool, bool) {
         };
         // As the socket does, which has the records of the keepers read.
         hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
-        let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession);
+        let refused = hubbed.hub.not_the_persons(&asked, b"", Whose::NoSession);
         refused.is_some()
     };
     let launch = refused("/v1/sessions");
     let one = session.parse().expect("an id");
     let agent = AgentId::new(Timestamp::MIN, [8; RANDOM_BYTES]);
+    let holds_up = |persons| {
+        let unheld = hubbed.hub.unheld(persons);
+        unheld.is_some_and(|unheld| !unheld.is_empty())
+    };
     for command in [
         Commanded::Launch,
         Commanded::Rotate(agent),
         Commanded::Continue(one),
     ] {
-        let unheld = hubbed.hub.unheld(Persons::Command(command));
-        assert_eq!(!unheld.is_empty(), launch, "{command:?}");
+        assert_eq!(holds_up(Persons::Command(command)), launch, "{command:?}");
     }
+    let run = started[0]["run"].as_str().expect("the run").parse();
+    let place = BudgetOf::Run {
+        run: run.expect("an id"),
+    };
+    assert_eq!(holds_up(Persons::Budget(Some(place))), launch, "a budget");
     (launch, refused(&format!("/v1/sessions/{session}/prompt")))
 }
 
@@ -2371,6 +2381,7 @@ fn every_question_of_whose_a_request_is_asks_the_records_of_the_keepers() {
         ("GET", format!("/v1/transcripts/{another}")),
         ("POST", "/v1/inbox/rules/confirm".to_owned()),
         ("POST", "/v1/sessions".to_owned()),
+        ("POST", "/v1/budgets".to_owned()),
         ("POST", format!("/v1/sessions/{another}/interrupt")),
         ("POST", format!("/v1/sessions/{another}/stop")),
         ("POST", format!("/v1/sessions/{another}/prompt")),
@@ -2382,6 +2393,7 @@ fn every_question_of_whose_a_request_is_asks_the_records_of_the_keepers() {
         hubbed.hub.home = Some(home.folder().to_path_buf());
         asks_by(&mut hubbed, None);
         let session = of_kind(&hubbed, "session.started")[0]["session"].clone();
+        let run = of_kind(&hubbed, "session.started")[0]["run"].clone();
         let session = serde_json::from_value(session).expect("the session");
         crate::daemon::watch::write_record(home.folder(), session, &record);
         let token = hubbed.token.clone();
@@ -2390,6 +2402,11 @@ fn every_question_of_whose_a_request_is_asks_the_records_of_the_keepers() {
             assert_eq!(made.status, 201, "a code of the person");
             let made: Value = serde_json::from_slice(&made.body).expect("the code");
             serde_json::json!({ "code": made["code"] })
+                .to_string()
+                .into_bytes()
+        } else if path == "/v1/budgets" {
+            let place = serde_json::json!({ "kind": "run", "run": run });
+            serde_json::json!({ "place": place, "cap": 1, "unit": "money" })
                 .to_string()
                 .into_bytes()
         } else {
@@ -2461,7 +2478,7 @@ fn a_confirmation_waits_for_the_sessions_that_hold_up_no_launch_too() {
         };
         // As the socket does, which has the records of the keepers read.
         hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
-        let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession)?;
+        let refused = hubbed.hub.not_the_persons(&asked, b"", Whose::NoSession)?;
         Some(String::from_utf8(refused.body).expect("a problem is text"))
     };
     let (launch, confirms) = ("/v1/sessions", "/v1/inbox/rules/confirm");
@@ -2537,7 +2554,7 @@ fn a_session_with_more_rights_launches_nothing_while_the_system_did_not_answer_o
             headers: &headers,
         };
         let whose = Whose::Unplaced(Untold::Gone, Around::Unread);
-        let refused = hubbed.hub.not_the_persons(&asked, whose);
+        let refused = hubbed.hub.not_the_persons(&asked, b"", whose);
         refused.map(|answer| String::from_utf8(answer.body).expect("a problem is text"))
     };
     let not_known = |words: &str| words.contains("does not know which process runs the session");
@@ -2600,7 +2617,7 @@ fn a_session_confirms_no_rules_of_its_own_with_the_credential_of_a_page() {
         };
         let against = hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
         assert_eq!(against.len(), 1, "the one harness that is known");
-        let refused = hubbed.hub.not_the_persons(&asked, whose)?;
+        let refused = hubbed.hub.not_the_persons(&asked, b"", whose)?;
         assert_eq!(refused.status, 422);
         Some(String::from_utf8_lossy(&refused.body).into_owned())
     };
@@ -2760,7 +2777,7 @@ fn a_session_taken_up_again_by_a_process_that_no_hook_knows_answers_nothing_as_t
                     path,
                     headers: &headers,
                 };
-                let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession);
+                let refused = hubbed.hub.not_the_persons(&asked, b"", Whose::NoSession);
                 let words =
                     refused.map(|answer| String::from_utf8_lossy(&answer.body).into_owned());
                 let named = format!("does not know which process runs the session {session}");
@@ -2816,7 +2833,7 @@ fn a_session_taken_up_again_by_a_process_that_no_hook_knows_answers_nothing_as_t
                 path,
                 headers: &headers,
             };
-            let refused = hubbed.hub.not_the_persons(&asked, Whose::NoSession);
+            let refused = hubbed.hub.not_the_persons(&asked, b"", Whose::NoSession);
             assert!(refused.is_none(), "{path}, {case}: the person is asked");
         }
     }
@@ -2871,7 +2888,7 @@ fn a_command_of_a_sender_that_was_not_placed_is_taken_and_said() {
         (Whose::NoSession, None, ""),
         (Whose::Untold(Untold::Gone), Some(422), ""),
     ] {
-        let refused = hubbed.hub.not_the_persons(&asked, whose);
+        let refused = hubbed.hub.not_the_persons(&asked, b"", whose);
         assert_eq!(refused.map(|answer| answer.status), status, "{whose:?}");
         let said = said.taken();
         assert!(said.contains(line), "{whose:?}: {said}");
@@ -2893,7 +2910,7 @@ fn a_command_of_a_sender_that_was_not_placed_is_taken_and_said() {
         (Whose::NoSession, None, ""),
         (Whose::Untold(Untold::Gone), Some(422), ""),
     ] {
-        let refused = hubbed.hub.not_the_persons(&by_a_page, whose);
+        let refused = hubbed.hub.not_the_persons(&by_a_page, b"", whose);
         assert_eq!(refused.map(|answer| answer.status), status, "{whose:?}");
         let said = said.taken();
         assert!(said.contains(line), "by a page, {whose:?}: {said}");
@@ -2909,13 +2926,14 @@ fn a_command_of_a_sender_that_was_not_placed_is_taken_and_said() {
     let more = Arc::new(WithMoreRights(Harness(AtomicBool::new(false))));
     *hubbed.hub.watched() = crate::daemon::watch::Watched::new(more);
     (hubbed.hub.watched()).watch(&[asker], 41, Timestamp::MIN);
-    let refused = (hubbed.hub).not_the_persons(&by_a_page, Whose::Untold(Untold::AnotherUsers));
+    let refused =
+        (hubbed.hub).not_the_persons(&by_a_page, b"", Whose::Untold(Untold::AnotherUsers));
     assert_eq!(refused.map(|answer| answer.status), Some(422));
     assert_eq!(said.taken(), "", "a refused one of a page");
     // A command that is refused for another reason was not taken, and the line would say that it was.
     hubbed.hub.watched().let_go(asker);
     let refused =
-        (hubbed.hub).not_the_persons(&asked, Whose::Unplaced(Untold::Gone, Around::Silent));
+        (hubbed.hub).not_the_persons(&asked, b"", Whose::Unplaced(Untold::Gone, Around::Silent));
     assert_eq!(refused.map(|answer| answer.status), Some(422));
     assert_eq!(
         said.taken(),

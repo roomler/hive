@@ -2,8 +2,8 @@
 //! processes of a session, and so are the confirmation of the standing rules, which answer for the
 //! person from then on, the turn of the setting steer, a prompt into a session, which answers "done,
 //! awaiting you" by another door, the other commands on a session that Hive launches, which are its
-//! launch, its interrupt, its stop, the rotation of its agent and the return to it, and the way to a
-//! page, which answers for the person (`docs/concepts/needs-you.md`).
+//! launch, its interrupt, its stop, the rotation of its agent and the return to it, the command that sets a
+//! budget, and the way to a page, which answers for the person (`docs/concepts/needs-you.md`).
 //!
 //! An agent runs as the person's user, so it can read the token of `api.json` and send an answer to
 //! its own request as the person. So the socket asks the system, for each command of the inbox and
@@ -52,13 +52,14 @@
 //!
 //! Only the person's browser holds the credential of a page. But a session can make itself a page while
 //! the watch knows no process of it (A session that is not known, below), and it is known later: so an
-//! answer, a confirmation of the standing rules, a prompt and the other commands are asked about with
+//! answer, a confirmation of the standing rules, a prompt, the other commands and a budget are asked about with
 //! that credential too
 //! ([`Persons::asked_of_a_page`]), and one function judges them ([`not_the_persons_by_a_page`]). The person
 //! is behind such a request where the system names a process that is no session's, also where the watch
 //! does not know the session that it is about, since the page is the way that the refusals name. A command
 //! that starts a session is judged as with the token, also where a page sends it: any live session may be behind
-//! it, so one that the watch does not know is in its way, and nothing starts for a sender that nobody names.
+//! it, so one that the watch does not know is in its way, and nothing starts for a sender that nobody names. So is
+//! a command that sets a budget (A budget, below).
 //!
 //! Where the system names no process, or one that ended, a program of a session may have sent the request
 //! and ended at once. So the socket asks a second time where that may help (`Whose::asks_again`), and the request is
@@ -207,6 +208,27 @@
 //! no list of paths beside it. So a route that the hub names is asked about over the socket, and no
 //! other is.
 //!
+//! # A budget
+//!
+//! The command that sets a budget is the person's as well, with the setting steer and without it: an agent
+//! never raises the cap that holds it. It is judged as an answer is. No session asks for a budget, so in the
+//! place of the one that asked stands each live session that the budget holds or may hold
+//! (`placing/setting.rs`), of which the watch has to know the process. No page sets a budget yet, so a
+//! refusal names a way in a terminal alone.
+//!
+//! Whose work it holds is told by the live sessions, so it comes after every hook that the spool holds, as a launch
+//! does, and the two kinds of session that do not count for a launch do not count for it: one that the file of the
+//! home holds under a process that runs, and one that ended with the system ([`Persons::judged_as_a_start`]).
+//!
+//! The credential of a page is no way around the question, since a budget holds the agents in the first
+//! place, and a session of which the watch knows no process can have made itself a page. So the command is
+//! judged as with the token: it is refused as well where the system names no process that sent it, and while
+//! the watch knows no process of a session that the budget holds or may hold. The refusal names each of
+//! those sessions ([`budget_unheld`]). The contract says so of every such command
+//! (`hive_api::contract::budgets`). A place that nothing in the log or in the files names holds no work, so
+//! its budget is about no session, and the look at whose it is says itself that there is no such place, so that
+//! nothing goes on for which nobody was looked for (`Hub::not_the_persons`).
+//!
 //! # The person is not locked out
 //!
 //! A process whose climb broke off and whose environment leads to no session (`Whose::Unplaced`) is
@@ -231,6 +253,7 @@
 //! processes of one user. The page of the design names the ways past it (`docs/concepts/needs-you.md`,
 //! Whose an answer is).
 
+use hive_api::contract::budgets::BudgetOf;
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_core::id::{AgentId, SessionId};
 use hive_core::needs::NeedsYouId;
@@ -260,6 +283,8 @@ pub enum Persons {
     Page,
     /// The reading of the conversation of a session.
     Conversation,
+    /// The command that sets a budget, with its place, or `None` where its body does not read.
+    Budget(Option<BudgetOf>),
 }
 
 impl Persons {
@@ -272,6 +297,7 @@ impl Persons {
             | Self::Rules
             | Self::Prompt(_)
             | Self::Command(_)
+            | Self::Budget(_)
             | Self::Code
             | Self::Page => true,
             // The turn of steer takes no such credential at all.
@@ -279,9 +305,21 @@ impl Persons {
         }
     }
 
-    /// Whether it is a command that starts a session, which any live session may have sent.
-    pub fn starts_a_session(self) -> bool {
-        matches!(self, Self::Command(command) if command.starts())
+    /// Whether it is a command that starts a session, which any live session may have sent, or one that sets a
+    /// budget, which any of them may have sent whose work that budget holds. Both come after every hook that the
+    /// spool holds, and the two kinds of session that hold up no launch (the module doc) hold up neither.
+    pub fn judged_as_a_start(self) -> bool {
+        match self {
+            Self::Command(command) => command.starts(),
+            Self::Budget(_) => true,
+            Self::Item(_)
+            | Self::Rules
+            | Self::Steer { .. }
+            | Self::Prompt(_)
+            | Self::Code
+            | Self::Page
+            | Self::Conversation => false,
+        }
     }
 }
 
@@ -425,6 +463,16 @@ pub enum NotThePersons {
     /// It is this command on a session, and may come from the processes of a session whose harness
     /// runs as the process of this id with more rights than the daemon.
     CommandMayBeOfASession(Commanded, SessionId, u32),
+    /// It sets a budget, and comes from the processes of this session, as an answer does.
+    BudgetOfASession(SessionId, u32),
+    /// It sets a budget, and the system names no process that sent it.
+    BudgetUntold,
+    /// It sets a budget, and the watch knows no process of this live session, whose work that budget
+    /// holds or may hold.
+    HeldUnheld(SessionId),
+    /// It sets a budget, and may come from the processes of a session whose harness runs as the process
+    /// of this id with more rights than the daemon.
+    BudgetMayBeOfASession(SessionId, u32),
     /// It is this and carries the credential of a page, and the system names no process that sent it, for this
     /// reason.
     UntoldByAPage(Persons, Untold),
@@ -438,6 +486,7 @@ fn sent(asked: Persons) -> &'static str {
         Persons::Steer { .. } => "turn of steer",
         Persons::Prompt(_) => "prompt",
         Persons::Command(command) => command.name(),
+        Persons::Budget(_) => "command that sets a budget",
         Persons::Code | Persons::Page | Persons::Conversation => "request",
     }
 }
@@ -452,6 +501,7 @@ fn where_the_terminal_is_refused(asked: Persons) -> &'static str {
         }
         Persons::Steer { .. }
         | Persons::Command(_)
+        | Persons::Budget(_)
         | Persons::Code
         | Persons::Page
         | Persons::Conversation => "",
@@ -516,6 +566,12 @@ fn bare(asked: Persons) -> Problem {
             command.name(),
             format!("Send it {terminal}, or in the web UI, {OPENS} there"),
         ),
+        // The command hive sets none yet.
+        Persons::Budget(_) => (
+            "command that sets a budget",
+            "Send it in a terminal that no session started, with a program that is none of these, as curl"
+                .to_owned(),
+        ),
         Persons::Code | Persons::Page => (
             "request for a page",
             "Run hive open in a terminal that no session started".to_owned(),
@@ -525,9 +581,9 @@ fn bare(asked: Persons) -> Problem {
             format!("Read it {terminal}, or in the web UI, {OPENS} there"),
         ),
     };
-    // No page turns steer, so a browser sends no such command.
+    // No page turns steer or sets a budget, so a browser sends no such command.
     let tunnel = match asked {
-        Persons::Steer { .. } => "",
+        Persons::Steer { .. } | Persons::Budget(_) => "",
         _ => {
             " For a browser at the other end of a tunnel, open the tunnel with the ssh of Windows and not with that of Git Bash."
         }
@@ -537,7 +593,8 @@ fn bare(asked: Persons) -> Problem {
         | Persons::Rules
         | Persons::Steer { .. }
         | Persons::Prompt(_)
-        | Persons::Command(_) => ErrorCode::CommandRefused,
+        | Persons::Command(_)
+        | Persons::Budget(_) => ErrorCode::CommandRefused,
         Persons::Code | Persons::Page | Persons::Conversation => ErrorCode::OriginRefused,
     };
     Problem::new(
@@ -731,6 +788,23 @@ impl NotThePersons {
                     command.name()
                 ),
             ),
+            Self::BudgetOfASession(session, process) => (
+                ErrorCode::CommandRefused,
+                format!(
+                    "The command that sets a budget comes from a process of a session, and only the person sets one: it belongs to the process {process}, which runs the session {session}. Send it in a terminal that no session started, or end that session."
+                ),
+            ),
+            Self::BudgetUntold => (
+                ErrorCode::CommandRefused,
+                "The system names no process that sent the command that sets a budget, so it may be a session's: send it in a terminal that no session started, on the node of the daemon, and where that is refused too, in one that ssh opens there.".to_owned(),
+            ),
+            Self::HeldUnheld(session) => return budget_unheld(&[session], Learns::ByUse),
+            Self::BudgetMayBeOfASession(session, process) => (
+                ErrorCode::CommandRefused,
+                format!(
+                    "The system does not say what started the program that sent the command that sets a budget. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type the same command by itself in a terminal that no session started and that was not opened as administrator, with no other program around it, or end that session."
+                ),
+            ),
         };
         Problem::new(code, says)
     }
@@ -800,6 +874,18 @@ fn unheld_in_the_way(
     )
 }
 
+/// The refusal of a command that sets a budget, while the watch knows no process of any of `sessions`, whose work
+/// that budget holds or may hold, and which come to be known as `learns` says.
+pub fn budget_unheld(sessions: &[SessionId], learns: Learns) -> Problem {
+    let (which, shown, helps) = unheld(sessions, learns, "send it again");
+    Problem::new(
+        ErrorCode::CommandRefused,
+        format!(
+            "The daemon does not know which process runs {which}, whose work that budget holds or may hold, so the command may come from there. hive sessions shows {shown} by the last characters of its id. {helps}"
+        ),
+    )
+}
+
 /// The refusal of a turn on of steer while the watch knows no process of any of `sessions`, the live
 /// sessions that are in the way and come to be known as `learns` says. One whose process is gone stands among
 /// them until the ticks end it, since it may go on in a process that no hook named yet (`Watched::knows`).
@@ -827,8 +913,8 @@ pub fn allowed_unheld(sessions: &[SessionId], learns: Learns) -> Problem {
 
 /// Why a request for `asked`, which only the person does, is not taken as the person's, or `None`
 /// where it is: `whose` its connection is, the live session that asked the item that it is about, or
-/// into which it is a prompt, or any one where it starts a session or confirms the standing rules, where
-/// the watch knows no process of that session, `unheld`, and a session whose harness runs with more
+/// into which it is a prompt, or any one where it starts a session or confirms the standing rules, or any whose
+/// work the budget holds or may hold that it sets, where the watch knows no process of that session, `unheld`, and a session whose harness runs with more
 /// rights than the daemon, with the id of its process, where there is one, `closed`.
 pub fn not_the_persons(
     whose: Whose,
@@ -901,6 +987,15 @@ pub fn not_the_persons(
         .or_else(|| {
             closed.map(|(session, process)| NotThePersons::PromptMayBeOfASession(session, process))
         }),
+        (Persons::Budget(_), Whose::Session(session, process)) => {
+            Some(NotThePersons::BudgetOfASession(session, process))
+        }
+        (Persons::Budget(_), Whose::Untold(_)) => Some(NotThePersons::BudgetUntold),
+        (Persons::Budget(_), Whose::NoSession | Whose::Unplaced(..)) => (unheld
+            .map(NotThePersons::HeldUnheld))
+        .or_else(|| {
+            closed.map(|(session, process)| NotThePersons::BudgetMayBeOfASession(session, process))
+        }),
         (Persons::Command(command), Whose::Session(session, process)) => {
             Some(NotThePersons::CommandOfASession(command, session, process))
         }
@@ -932,6 +1027,8 @@ pub fn not_the_persons_by_a_page(
         (Persons::Command(command), _) if command.starts() => {
             not_the_persons(whose, asked, unheld, closed)
         }
+        // No page of the web UI sets one, and a session can have made itself this page.
+        (Persons::Budget(_), _) => not_the_persons(whose, asked, unheld, closed),
         // A program that does not say what started it ran here, and is no browser on another machine.
         (Persons::Code | Persons::Page, _) | (_, Whose::Untold(Untold::Bare)) => {
             not_the_persons(whose, asked, unheld, closed)
@@ -1152,6 +1249,7 @@ fn named(asked: Persons) -> Option<String> {
         Persons::Command(Commanded::Continue(session)) => {
             format!("the return to the session {session}")
         }
+        Persons::Budget(_) => "a command that sets a budget".to_owned(),
         Persons::Code | Persons::Page | Persons::Conversation => return None,
     })
 }
@@ -1393,6 +1491,15 @@ mod tests {
                 Some("web UI"),
             ),
             (
+                NotThePersons::Bare(Persons::Budget(None)),
+                ErrorCode::CommandRefused,
+                &[
+                    "sent the command that sets a budget",
+                    "Send it in a terminal that no session started, with a program that is none of these, as curl.",
+                ],
+                Some("web UI"),
+            ),
+            (
                 NotThePersons::Bare(Persons::Steer { on: false }),
                 ErrorCode::CommandRefused,
                 &["sent the turn of steer"],
@@ -1563,6 +1670,47 @@ mod tests {
                 None,
             ),
             (
+                NotThePersons::BudgetOfASession(session(1), 41),
+                ErrorCode::CommandRefused,
+                &[
+                    "sets a budget",
+                    "a terminal that no session started",
+                    "or end that session",
+                    "the process 41, which runs the session ",
+                    session(1).to_string().as_str(),
+                ],
+                Some("web UI"),
+            ),
+            (
+                NotThePersons::BudgetUntold,
+                ErrorCode::CommandRefused,
+                &["sets a budget", "a terminal that no session started"],
+                Some("web UI"),
+            ),
+            (
+                NotThePersons::HeldUnheld(session(1)),
+                ErrorCode::CommandRefused,
+                &[
+                    "that budget holds or may hold",
+                    "use it once, and then send it again",
+                    "End one that is still named after that",
+                    session(1).to_string().as_str(),
+                ],
+                Some("web UI"),
+            ),
+            (
+                NotThePersons::BudgetMayBeOfASession(session(1), 41),
+                ErrorCode::CommandRefused,
+                &[
+                    "Type the same command by itself in a terminal that no session started",
+                    "was not opened as administrator",
+                    "or end that session",
+                    "the process 41 with more rights than the daemon",
+                    session(1).to_string().as_str(),
+                ],
+                Some("web UI"),
+            ),
+            (
                 NotThePersons::PromptUntold,
                 ErrorCode::CommandRefused,
                 &["the prompt", "in the web UI, which hive open opens"],
@@ -1710,6 +1858,32 @@ mod tests {
         }
     }
 
+    /// A session of which the watch knows no process can have made itself a page, and no page of the web UI sets a
+    /// budget, so the credential of one says no more of the sender than the token does.
+    #[test]
+    fn a_budget_with_the_credential_of_a_page_is_judged_as_one_with_the_token() {
+        let asked = Persons::Budget(None);
+        let mut senders = vec![Whose::Session(session(1), 41), Whose::NoSession];
+        for why in WHYS {
+            let arounds = [Around::Silent, Around::Names(7), Around::Unread];
+            senders.extend(arounds.map(|around| Whose::Unplaced(why, around)));
+            senders.push(Whose::Untold(why));
+        }
+        for closed in [None, Some((session(3), 43))] {
+            for unheld in [None, Some(session(2))] {
+                let by_a_page = |whose| not_the_persons_by_a_page(whose, asked, unheld, closed);
+                for whose in &senders {
+                    let as_typed = not_the_persons(*whose, asked, unheld, closed);
+                    assert_eq!(by_a_page(*whose), as_typed, "{whose:?}, {unheld:?}");
+                }
+                let untold = by_a_page(Whose::Untold(Untold::Gone));
+                assert_eq!(untold, Some(NotThePersons::BudgetUntold));
+                let not_held = unheld.map(NotThePersons::HeldUnheld);
+                assert_eq!(by_a_page(Whose::NoSession), not_held);
+            }
+        }
+    }
+
     #[test]
     fn a_command_is_refused_to_a_session_to_nobody_and_on_the_item_of_one_that_is_not_held() {
         for (asked, of_a_session, untold, not_held) in [
@@ -1736,6 +1910,12 @@ mod tests {
                 NotThePersons::PromptOfASession(session(1), 41),
                 NotThePersons::PromptUntold,
                 NotThePersons::PromptedUnheld(session(2)),
+            ),
+            (
+                Persons::Budget(None),
+                NotThePersons::BudgetOfASession(session(1), 41),
+                NotThePersons::BudgetUntold,
+                NotThePersons::HeldUnheld(session(2)),
             ),
         ] {
             let judged = |whose, unheld| not_the_persons(whose, asked, unheld, None);
@@ -2000,6 +2180,10 @@ mod tests {
                 NotThePersons::CommandMayBeOfASession(Commanded::Stop(session(2)), session(1), 41),
             ),
             (
+                Persons::Budget(None),
+                NotThePersons::BudgetMayBeOfASession(session(1), 41),
+            ),
+            (
                 Persons::Code,
                 NotThePersons::PageMayBeOfASession(session(1), 41),
             ),
@@ -2040,6 +2224,7 @@ mod tests {
                 Persons::Prompt(session(2)),
                 NotThePersons::PromptedUnheld(session(2)),
             ),
+            (Persons::Budget(None), NotThePersons::HeldUnheld(session(2))),
         ] {
             assert_eq!(
                 not_the_persons(unplaced, asked, unheld, closed),
@@ -2073,6 +2258,7 @@ mod tests {
                 NotThePersons::CommandUntold(Commanded::Launch),
             ),
             (Persons::Command(stop), NotThePersons::CommandUntold(stop)),
+            (Persons::Budget(None), NotThePersons::BudgetUntold),
             (Persons::Code, NotThePersons::PageUntold(Untold::Ended)),
             (Persons::Page, NotThePersons::PageUntold(Untold::Ended)),
             (
@@ -2086,6 +2272,7 @@ mod tests {
             ] {
                 let sent_by_a_page = match asked {
                     Persons::Steer { .. }
+                    | Persons::Budget(_)
                     | Persons::Code
                     | Persons::Page
                     | Persons::Conversation => false,

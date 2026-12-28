@@ -58,9 +58,9 @@ use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::day::Zone;
 use serde_json::value::RawValue;
 
-use super::budgets::Told;
 use super::desk::{Desk, Went, stopped, unheld};
 use super::launch::ToPlace;
+use super::runs::Runs;
 use super::worker::NoFacts;
 use crate::cli::hook::starts_workers;
 use crate::daemon::ruled::{NotReached, SAID_EVERY_MS, late};
@@ -274,7 +274,7 @@ pub fn event(
 }
 
 /// The events of a worker that a budget refused, where the ask `stood`: `budget.reached` where the
-/// budget is reached and `told` holds none that stands, and `budget.refused` that names it.
+/// budget is reached and the log of `runs` holds none that stands, and `budget.refused` that names it.
 ///
 /// # Errors
 ///
@@ -282,10 +282,10 @@ pub fn event(
 pub fn of_refusal(
     refusal: &Refusal,
     stood: Stood,
-    (told, zone, accounts): (&Told, &Zone, &[Account]),
+    (runs, zone, accounts): (Runs<'_>, &Zone, &[Account]),
     made: (&dyn Clock, &dyn Entropy),
 ) -> Result<Vec<Event>, NotRecorded> {
-    let around = (told, zone, accounts);
+    let around = (runs, zone, accounts);
     let (reached, first) = match &refusal.reached {
         Some(reached) => said((reached, refusal.run), stood.node, around, made)?,
         None => (None, None),
@@ -304,7 +304,7 @@ pub fn of_refusal(
 pub fn of_reached(
     alone: &ReachedBudget,
     node: NodeId,
-    around: (&Told, &Zone, &[Account]),
+    around: (Runs<'_>, &Zone, &[Account]),
     made: (&dyn Clock, &dyn Entropy),
 ) -> Result<Option<Event>, NotRecorded> {
     Ok(said((&alone.reached, alone.run), node, around, made)?.1)
@@ -315,14 +315,14 @@ pub fn of_reached(
 fn said(
     (reached, run): (&Reached, Option<RunId>),
     node: NodeId,
-    (told, zone, accounts): (&Told, &Zone, &[Account]),
+    (runs, zone, accounts): (Runs<'_>, &Zone, &[Account]),
     made: (&dyn Clock, &dyn Entropy),
 ) -> Result<(Option<EventId>, Option<Event>), NotRecorded> {
     let Some(budget) = stands(reached, run) else {
         return Ok((None, None));
     };
     let day = reached.day.map(|day| zone.day(day.from));
-    if let Some(said) = told.reached(&budget, day, zone, accounts) {
+    if let Some(said) = runs.reached(&budget, day, (zone, accounts)) {
         return Ok((Some(said), None));
     }
     let stood = Stood {
@@ -332,12 +332,8 @@ fn said(
         session: None,
         turn: None,
     };
-    let event = event(
-        stood,
-        made.0.now(),
-        Data::BudgetReached(reached.clone()),
-        made,
-    )?;
+    let at = runs.after(made.0.now(), budget.place, accounts);
+    let event = event(stood, at, Data::BudgetReached(reached.clone()), made)?;
     Ok((Some(event.id), Some(event)))
 }
 
@@ -720,9 +716,11 @@ mod tests {
         Answer, Answered, Point, Rule, Runner, SanitizerRules, Through, Unreachable, Verdict,
     };
     use hive_store::contract::{MemoryStore, Store, StoreId, Writer, rebuild};
+    use hive_store::projections::tree::Tree;
 
     use serde_json::value::RawValue;
 
+    use super::super::budgets::Told;
     use super::super::world::{World, agent_id, at, project_id, run_id, session_id, spawn};
     use super::*;
     use crate::daemon::placing::spent::Holds;
@@ -842,8 +840,10 @@ mod tests {
         let (_world, refusal) = refused("step-day", project, None, 1_000_000);
         let (clock, ids) = (StampClock(at(10)), Counts::default());
         let (zone, accounts) = (Zone::utc(), World::accounts());
+        let tree = Tree::default();
         let write = |told: &Told| {
-            let around = (told, &zone, accounts.as_slice());
+            let runs = Runs { tree: &tree, told };
+            let around = (runs, &zone, accounts.as_slice());
             of_refusal(&refusal, stood(), around, (&clock, &ids)).expect("events of a test")
         };
         let first = write(&Told::default());
@@ -878,8 +878,10 @@ mod tests {
         };
         let (clock, ids) = (StampClock(at(10)), Counts::default());
         let (zone, accounts) = (Zone::utc(), World::accounts());
+        let tree = Tree::default();
         let write = |told: &Told| {
-            let around = (told, &zone, accounts.as_slice());
+            let runs = Runs { tree: &tree, told };
+            let around = (runs, &zone, accounts.as_slice());
             let node = super::super::world::node();
             of_reached(&alone, node, around, (&clock, &ids)).expect("an event of a test")
         };
@@ -889,7 +891,11 @@ mod tests {
         let told = told(std::slice::from_ref(&first));
         assert_eq!(write(&told), None, "one of the day stands: {RULES}");
         // A refusal beside it names that one.
-        let around = (&told, &zone, accounts.as_slice());
+        let runs = Runs {
+            tree: &tree,
+            told: &told,
+        };
+        let around = (runs, &zone, accounts.as_slice());
         let next = of_refusal(&refusal, stood(), around, (&clock, &ids));
         let next = next.expect("events of a test");
         let names: Vec<_> = (next.iter())
@@ -907,7 +913,11 @@ mod tests {
         let (_world, refusal) = refused("step-run", BudgetPlace::Run {}, above, 1_000_000);
         let (clock, ids) = (StampClock(at(10)), Counts::default());
         let (none, zone) = (Told::default(), Zone::utc());
-        let events = of_refusal(&refusal, stood(), (&none, &zone, &[]), (&clock, &ids));
+        let runs = Runs {
+            tree: &Tree::default(),
+            told: &none,
+        };
+        let events = of_refusal(&refusal, stood(), (runs, &zone, &[]), (&clock, &ids));
         let runs: Vec<_> = events
             .expect("events of a test")
             .iter()

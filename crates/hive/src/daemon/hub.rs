@@ -202,6 +202,7 @@ use hive_adapter::{
     Adapter, Cx, Declaration, EndedTurn, HarnessVersion, Input, Known, ObserveError, Observed,
     OpenCall, Skipped, Standing, Tested, Tree as SessionTree,
 };
+use hive_api::contract::budgets::{BudgetBody, BudgetOf};
 use hive_api::contract::command::{Accepted, COMMAND, command_id};
 use hive_api::contract::cursor::{AnyUuid, Cursor};
 use hive_api::contract::door::{
@@ -304,13 +305,14 @@ use super::opened::Used;
 use super::parts::{Serve, Stands};
 use super::paths::{Own, installation_only};
 use super::placing::desk::{Desk, Went};
-use super::placing::files::Grounds;
+use super::placing::files::{self, Grounds};
 use super::placing::item::Met;
 use super::placing::kept::Moved;
 use super::placing::laid::{self, Laid};
 use super::placing::launch::{Became, ToPlace};
 use super::placing::learning::Learning;
-use super::placing::{budgets, step};
+use super::placing::runs::Runs;
+use super::placing::{budgets, setting, step};
 use super::quiet::{Due, Look, Quiet, Spent};
 use super::router::{Asks, NoPolicies, Policies, Routed, Routing, Writing, decisions};
 use super::ruled::late::Late;
@@ -318,8 +320,8 @@ use super::ruled::{
     self, Answers, AskedBefore, ByTheShim, Launches, LaunchesNow, NotReached, Ruled, Since, Unasked,
 };
 use super::served::{
-    self, Aside, Command, Decided, Deciding, Flight, Found, Handing, Ledger, On, PartJob, Reading,
-    Reply, Sent, Serving, Viewing,
+    self, Aside, Command, Decided, Deciding, Flight, Found, Handing, Ledger, Members, On, PartJob,
+    Reading, Reply, Sent, Serving, Viewing,
 };
 use super::skips;
 #[cfg(test)]
@@ -1190,9 +1192,13 @@ enum Took {
     /// How the setting steer stands, after its turn where the request was one, or why it was not turned
     /// (`steered.rs`).
     Steer(Result<steered::Stands, NotTurned>),
-    /// A command by its id, and what its job decided, or what the ledger kept of it
+    /// A command by its id, what its job decided and what its answer says beside that, or what the ledger kept of it
     /// (`served.rs`).
-    Command { id: AnyUuid, decided: Decided },
+    Command {
+        id: AnyUuid,
+        decided: Decided,
+        says: Members,
+    },
     /// A step of a read that needs bodies ([`Hub::read_on`]), which wrote nothing: the read, and
     /// whether it may need another one.
     Read(Box<dyn Reading>, bool),
@@ -1629,6 +1635,16 @@ impl<S: Store> Deciding for Decides<'_, S> {
         let mut viewed = lock(self.viewed);
         viewed.catch_up(&*self.on.writer, self.on.view)?;
         read(&viewed.inbox);
+        Ok(())
+    }
+
+    fn runs(&mut self, read: &mut dyn FnMut(Runs<'_>)) -> Result<(), StoreError> {
+        let mut viewed = lock(self.viewed);
+        viewed.catch_up(&*self.on.writer, self.on.view)?;
+        read(Runs {
+            tree: &viewed.tree,
+            told: &viewed.told,
+        });
         Ok(())
     }
 
@@ -3950,7 +3966,7 @@ where
             return self.needs_projections(asked);
         }
         let passed = admit(&self.door, asked).ok();
-        let persons = passed.and_then(|passed| self.persons(&passed));
+        let persons = passed.and_then(|passed| self.persons(&passed, None));
         matches!(persons, Some(Persons::Item(_)))
     }
 
@@ -4056,6 +4072,9 @@ where
                 &beside,
             )
         };
+        let (world, projects) = (&self.world, &self.projects);
+        let lines = (self.placing.as_ref())
+            .map(|placing| move |stands: &files::Stands| placing.lines(world, projects, stands));
         let views: &dyn Views = match &self.stand_in {
             Some(stand_in) => stand_in.as_ref(),
             None => &projected,
@@ -4111,6 +4130,16 @@ where
                         sanitizer: &self.sanitizer,
                         entropy: &self.entropy,
                         sends: self.sends.as_ref(),
+                    },
+                    budgets: setting::Shown {
+                        told: one_of(&followers),
+                        placed: self.placing.as_ref().zip(lines.as_ref()).map(
+                            |(placing, lines)| setting::Placed {
+                                grounds: placing.grounds.as_ref(),
+                                lines,
+                                unlearned: placing.unlearned.as_ref(),
+                            },
+                        ),
                     },
                 },
             );
@@ -4225,12 +4254,7 @@ where
         origin: Origin<'_>,
         by_steer: bool,
     ) -> Served {
-        let Some(id) = request
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(COMMAND))
-            .and_then(|(_, value)| command_id(value))
-        else {
+        let Some(id) = commanded(request.headers) else {
             return Served::Whole(refused(
                 ErrorCode::BadParameter,
                 "A command carries the header Hive-Command: a UUID of version 7 that its client made for it.",
@@ -4244,6 +4268,7 @@ where
             job,
             conflict,
             refused: refused_at_once,
+            mut says,
         } = command;
         let (ledger, settled) = (Arc::clone(&self.commands), Arc::clone(&self.commands));
         let wrote = Arc::new(AtomicBool::new(false));
@@ -4265,7 +4290,10 @@ where
             let withdrawn = withdrawn.as_deref().map(lock);
             let found = lock(&ledger).find(id, sent, at);
             let decided = match found {
-                Found::Again(decided) => decided,
+                Found::Again(decided, said) => {
+                    says = said;
+                    decided
+                }
                 Found::Conflict => Decided::Refused(conflict),
                 Found::New if withdrawn.as_deref() == Some(&true) => Decided::Refused(refused(
                     ErrorCode::CommandRefused,
@@ -4304,7 +4332,7 @@ where
                             }
                         };
                         if let Some(decided) = before {
-                            return Ok(Took::Command { id, decided });
+                            return Ok(Took::Command { id, decided, says });
                         }
                         let written = if refused_at_once {
                             Ok(())
@@ -4325,7 +4353,7 @@ where
                             }
                             let decided =
                                 Decided::Refused(refused(ErrorCode::CommandRefused, &words));
-                            return Ok(Took::Command { id, decided });
+                            return Ok(Took::Command { id, decided, says });
                         }
                         if !refused_at_once {
                             *lock(&begins) = Some(None);
@@ -4355,13 +4383,13 @@ where
                         *began = Some(*event);
                     }
                     if !refused_at_once {
-                        lock(&ledger).keep(id, sent, decided.clone(), at);
+                        lock(&ledger).keep(id, sent, (decided.clone(), says.clone()), at);
                         kept_by_this.store(true, Ordering::Release);
                     }
                     decided
                 }
             };
-            Ok(Took::Command { id, decided })
+            Ok(Took::Command { id, decided, says })
         };
         // A write that is not kept leaves no answer under its id. What is held for a launch stays, as the log may
         // have it all the same (`hub/spawned.rs`).
@@ -4830,7 +4858,7 @@ where
     /// and hands what it said to [`Hub::not_the_persons`] and to [`Hub::sender`].
     pub fn asks_whose(&self, asked: &Asked<'_>, body: &[u8]) -> Option<Vec<(SessionId, Held)>> {
         let passed = admit(&self.door, asked).ok()?;
-        let persons = self.persons(&passed);
+        let persons = self.persons(&passed, Some(body));
         let asks_sender = self.asks_sender(&passed.reach());
         if !asks_sender && !persons?.asked_of_a_page() {
             self.token_of_api_json(asked.headers).ok()?;
@@ -4864,15 +4892,19 @@ where
     /// The refusal of a request for what only the person does that is not the person's, given
     /// `whose` the system said that its connection is, or `None` where it is the person's, which its
     /// route then answers. Whose it is comes first, so a session is refused on an item that the view
-    /// does not hold as well.
-    pub fn not_the_persons(&self, asked: &Asked<'_>, whose: Whose) -> Option<Answer> {
-        let persons = self.persons(&admit(&self.door, asked).ok()?)?;
+    /// does not hold as well. A command for the budget of a place that nothing names is about nobody, so it is
+    /// answered here, and no route is asked after it: the place may come back before that, and nobody was looked
+    /// for of whom its budget is. One that names no id goes on, since its route refuses it whatever it asks.
+    pub fn not_the_persons(&self, asked: &Asked<'_>, body: &[u8], whose: Whose) -> Option<Answer> {
+        let persons = self.persons(&admit(&self.door, asked).ok()?, Some(body))?;
         let by_a_page = self.token_of_api_json(asked.headers).is_err();
         if by_a_page && !persons.asked_of_a_page() {
             // It is the person's by its credential, and was asked about for its sender alone.
             return None;
         }
         let unheld = self.unheld(persons);
+        let is_nowhere = unheld.is_none();
+        let unheld = unheld.unwrap_or_default();
         let closed = lock(&self.watch).closed();
         let first = unheld.first().copied();
         let not = if by_a_page {
@@ -4880,6 +4912,12 @@ where
         } else {
             sender::not_the_persons(whose, persons, first, closed)
         };
+        if not.is_none() && is_nowhere {
+            let id = commanded(asked.headers)?;
+            let sent = Sent::of(asked.path, body);
+            let found = lock(&self.commands).find(id, sent, self.clock.now());
+            return Some(setting::not_there(found));
+        }
         let line = if by_a_page {
             sender::not_named(whose, persons)
         } else {
@@ -4899,6 +4937,7 @@ where
                 NotThePersons::AskerUnheld(_) if self.is_about_any_session(&persons) => {
                     sender::allowed_unheld(&unheld, self.learns())
                 }
+                NotThePersons::HeldUnheld(_) => sender::budget_unheld(&unheld, self.learns()),
                 not => not.refuses(),
             };
             server::problem(&refusal, &[])
@@ -4928,16 +4967,17 @@ where
         is_asked && (self.harnesses().iter()).any(|named| !against.contains(named))
     }
 
-    /// The live sessions that `persons` is about and of which the watch knows no process. For a command
-    /// that starts a session, one that the file of the home holds under a process that runs is none of
-    /// them: what comes from there is found by the climb.
-    fn unheld(&self, persons: Persons) -> Vec<SessionId> {
-        let about = self.about(persons);
+    /// The live sessions that `persons` is about and of which the watch knows no process, or `None` where
+    /// [`Hub::about`] gives none. For a command that starts a session, and for a budget, one that the file
+    /// of the home holds under a process that runs is none of them: what comes from there is found by the
+    /// climb.
+    fn unheld(&self, persons: Persons) -> Option<Vec<SessionId>> {
+        let about = self.about(persons)?;
         let watch = lock(&self.watch);
         let held = |about| {
-            watch.knows(about) || (persons.starts_a_session() && watch.runs_by_the_file(about))
+            watch.knows(about) || (persons.judged_as_a_start() && watch.runs_by_the_file(about))
         };
-        about.into_iter().filter(|about| !held(*about)).collect()
+        Some(about.into_iter().filter(|about| !held(*about)).collect())
     }
 
     /// Who sent a request that passed the door to a route that asks it ([`Hub::asks_sender`]), given
@@ -4948,6 +4988,7 @@ where
             return UNASKED.clone();
         }
         let unheld = self.unheld(Persons::Command(Commanded::Launch));
+        let unheld = unheld.unwrap_or_default();
         let closed = lock(&self.watch).closed();
         let known = Sessions {
             runs: match told.whose {
@@ -4993,15 +5034,21 @@ where
 
     /// The live sessions that `persons` is about: the one that asked the item, where the view holds
     /// the item and one asked it, the one that a prompt goes to, for a command that starts a session every
-    /// one that may have sent it ([`Hub::may_have_started_one`]), and for a confirmation of the standing
-    /// rules every live one, since any of them may have written the file that declares them. So it is for a
-    /// turn of the setting steer that turns it on, which any of them may have sent.
-    fn about(&self, persons: Persons) -> Vec<SessionId> {
-        if persons.starts_a_session() {
-            return self.may_have_started_one();
+    /// one that may have sent it ([`Hub::may_have_sent_it`]), for a budget each of those whose work it
+    /// holds or may hold ([`Hub::held_by`]), and for a confirmation of the standing rules every live one,
+    /// since any of them may have written the file that declares them. So it is for a turn of the setting
+    /// steer that turns it on, which any of them may have sent. `None` where it is for the budget of a place
+    /// that nothing in the log or in the files names (`placing/setting.rs`).
+    fn about(&self, persons: Persons) -> Option<Vec<SessionId>> {
+        if let Persons::Budget(place) = persons {
+            // The route refuses a body that does not read, whoever sent it.
+            return place.map_or(Some(Vec::new()), |place| self.held_by(place));
+        }
+        if persons.judged_as_a_start() {
+            return Some(self.may_have_sent_it());
         }
         if self.is_about_any_session(&persons) {
-            return self.live();
+            return Some(self.live());
         }
         let followers = self.projections();
         let session = match persons {
@@ -5013,12 +5060,13 @@ where
             Persons::Rules
             | Persons::Steer { .. }
             | Persons::Command(_)
+            | Persons::Budget(_)
             | Persons::Code
             | Persons::Page
             | Persons::Conversation => None,
         };
         let live = session.filter(|session| !done(tree_of(&followers), *session));
-        live.into_iter().collect()
+        Some(live.into_iter().collect())
     }
 
     /// Every live session.
@@ -5030,7 +5078,7 @@ where
     /// and which no hook named since ([`Watched::heard_since_the_start`]). Nothing of them runs. Where the system was
     /// paused or its clock set forward before the daemon started, a session that runs counts as one of
     /// those until its next hook ([`Watched::system_started`]).
-    fn may_have_started_one(&self) -> Vec<SessionId> {
+    fn may_have_sent_it(&self) -> Vec<SessionId> {
         let live = self.live();
         let last: Vec<Option<Timestamp>> = {
             let followers = self.projections();
@@ -5049,15 +5097,45 @@ where
             .collect()
     }
 
-    /// Whether `passed` is a command that starts a session, a confirmation of the standing rules, the turn of the
-    /// setting steer on, the answer to a question about an allowed text, or a route that asks who sent it, which come
+    /// Those of [`Hub::may_have_sent_it`] whose work the budget of `place` holds or may hold, or `None`
+    /// where nothing in the log or in the files names that place (`placing/setting.rs`).
+    fn held_by(&self, place: BudgetOf) -> Option<Vec<SessionId>> {
+        let accounts = &self.world.accounts;
+        let projects = standing_tree(&self.world, &self.projects);
+        // Before the sessions are listed, so that one that starts in between counts.
+        if !setting::stands(place, runs_of(&self.projections()), projects, accounts) {
+            return None;
+        }
+        let mut sessions = self.may_have_sent_it();
+        let placing = self.placing.as_ref();
+        let stands = placing.map(|placing| placing.grounds.stands(None));
+        let followers = self.projections();
+        let runs = runs_of(&followers);
+        // By the files and the trees of now, and not by those that the last worker was weighed by.
+        let held = placing.zip(stands.as_ref()).map(|(placing, stands)| {
+            let held = placing.lines(&self.world, &self.projects, stands);
+            (held, lock(&placing.unlearned))
+        });
+        let is_asked = |run| {
+            let asked = held.as_ref().map(|(_, unlearned)| unlearned);
+            asked.is_some_and(|one| one.is_asked(run, runs.tree, self.installation.node))
+        };
+        let held = held.as_ref().map(|(held, _)| (&**held, &is_asked as _));
+        sessions.retain(|session| {
+            !done(runs.tree, *session) && setting::may_hold(place, *session, runs, held, accounts)
+        });
+        Some(sessions)
+    }
+
+    /// Whether `passed` is a command that starts a session or sets a budget, a confirmation of the standing rules, the turn
+    /// of the setting steer on, the answer to a question about an allowed text, or a route that asks who sent it, which come
     /// after every hook that the spool holds (`listen.rs`, The serving): the question whose it is looks at the live
     /// sessions, and one whose start waits there is none of them. It takes the projections where
     /// [`Hub::door_needs_projections`] says so.
     pub fn comes_after_the_spool(&self, passed: &Passed<'_>) -> bool {
         self.asks_sender(&passed.clone().reach())
-            || self.persons(passed).is_some_and(|persons| {
-                self.is_about_any_session(&persons) || persons.starts_a_session()
+            || self.persons(passed, None).is_some_and(|persons| {
+                self.is_about_any_session(&persons) || persons.judged_as_a_start()
             })
     }
 
@@ -5078,7 +5156,7 @@ where
     /// only the person does or reads. The socket asks this at the door of each request and keeps no list of
     /// its own, so what is named in [`Hub::persons`] is asked about, and nothing else.
     pub fn for_the_person(&self, passed: &Passed<'_>) -> bool {
-        self.persons(passed).is_some()
+        self.persons(passed, None).is_some()
     }
 
     /// Whether `reached` is a route whose answer depends on who sent the request, by the word of the
@@ -5093,14 +5171,16 @@ where
 
     /// What of that which only the person does or reads `passed` asks for, or `None` for any other request.
     /// While the setting steer is off, an answer, a confirmation of the standing rules, a prompt and the
-    /// other commands on a session do nothing, and nobody is asked about them. The way to a page and the
-    /// reading of a conversation stand without it, and so does the question. So does the turn of the setting
-    /// itself, which is no command of the contract but a path of the daemon.
+    /// other commands on a session do nothing, and nobody is asked about them. The way to a page, the
+    /// reading of a conversation and the command that sets a budget stand without it, and so does the
+    /// question. So does the turn of the setting itself, which is no command of the contract but a path of the
+    /// daemon. The place of the budget stands in the `body` of the request, and nobody is told of it before that
+    /// was read.
     ///
     /// A command that it does not name is let through as the person's. So a test reads the commands of the
     /// contract and is red for one that stands neither here nor in its list of those that nobody is asked about
     /// (`listen/tests/aside.rs`).
-    fn persons(&self, passed: &Passed<'_>) -> Option<Persons> {
+    fn persons(&self, passed: &Passed<'_>, body: Option<&[u8]>) -> Option<Persons> {
         if let Some(Own::Steer { turn: Some(on) }) = Own::of(passed.path()) {
             return Some(Persons::Steer { on });
         }
@@ -5127,6 +5207,10 @@ where
                 "sessions.stop" if steer => (path_value(params, "session").ok())
                     .map(|session| Persons::Command(Commanded::Stop(session))),
                 "inbox.rules.confirm" if steer => Some(Persons::Rules),
+                "budgets.set" => {
+                    let body = body.and_then(|body| read_body::<BudgetBody>(body).ok());
+                    Some(Persons::Budget(body.map(|body| body.place)))
+                }
                 "codes.make" => Some(Persons::Code),
                 _ => None,
             },
@@ -5965,8 +6049,11 @@ where
             // passes, and a result only says what ran.
             if let Some(spawned) = &spawned {
                 let made = (taking.sources().0, ids);
-                let of_call =
-                    spawned.close((decided.as_ref(), not_reached.as_ref()), &viewed.told, made);
+                let runs = Runs {
+                    tree: &viewed.tree,
+                    told: &viewed.told,
+                };
+                let of_call = spawned.close((decided.as_ref(), not_reached.as_ref()), runs, made);
                 let of_call = of_call.map_err(StoreError::new)?;
                 if !held {
                     decisions.extend(of_call);
@@ -7410,17 +7497,15 @@ where
                 ErrorCode::Internal,
                 "A pass of shadow mode answers no request.",
             ),
-            Took::Command { id, decided } => match decided {
+            Took::Command { id, decided, says } => match decided {
                 Decided::Recorded { event, at } => {
                     self.take_the_yeses();
-                    server::json(
-                        202,
-                        &Accepted {
-                            command: id,
-                            event,
-                            cursor: self.cursor_at(Some(&at)),
-                        },
-                    )
+                    let accepted = Accepted {
+                        command: id,
+                        event,
+                        cursor: self.cursor_at(Some(&at)),
+                    };
+                    server::json(202, &Saying { accepted, says })
                 }
                 Decided::Refused(answer) => answer,
             },
@@ -7871,10 +7956,23 @@ fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
     followers
 }
 
+/// The id of the command that `headers` name, or `None` where they name none.
+fn commanded(headers: &[(&str, &str)]) -> Option<AnyUuid> {
+    let mut headers = headers.iter();
+    let (_, id) = headers.find(|(name, _)| name.eq_ignore_ascii_case(COMMAND))?;
+    command_id(id)
+}
+
+/// The project tree that stands: the newest tree of the world where the registry gives one, and `projects`,
+/// the hub's own, where it gives none.
+fn standing_tree<'a>(world: &'a World, projects: &'a [Project]) -> &'a [Project] {
+    let newest = world.projects.last();
+    newest.map_or(projects, |(_, tree)| tree.as_slice())
+}
+
 /// The daemon's views over its projections and its world at `at`, with `here` the node of the home,
 /// which counts as online for as long as it answers (`Projected::here`), and `made` the lists that
-/// it makes beside them. The project tree is the newest tree of the world where the registry gives
-/// one, and `projects`, the hub's own, where it gives none.
+/// it makes beside them, over the project tree that stands ([`standing_tree`]).
 fn projected<'a>(
     followers: &'a Followers,
     projects: &'a [Project],
@@ -7883,10 +7981,7 @@ fn projected<'a>(
     at: Timestamp,
     made: &'a dyn Made,
 ) -> Projected<'a> {
-    let projects = world
-        .projects
-        .last()
-        .map_or(projects, |(_, tree)| tree.as_slice());
+    let projects = standing_tree(world, projects);
     Projected {
         tree: tree_of(followers),
         activity: one_of(followers),
@@ -8007,6 +8102,16 @@ pub(super) fn one_of<P: std::any::Any>(followers: &Followers) -> &P {
     })
 }
 
+/// The answer to a command whose route says more than the command, its event and the cursor
+/// ([`Command::saying`]).
+#[derive(serde::Serialize)]
+struct Saying {
+    #[serde(flatten)]
+    accepted: Accepted,
+    #[serde(flatten)]
+    says: serde_json::Map<String, serde_json::Value>,
+}
+
 /// Whether the watch of the harnesses lets go of a session: the tree holds no start of it, which
 /// no end of the ingest could end, or an end of it that stands.
 fn done(tree: &Tree, session: SessionId) -> bool {
@@ -8074,6 +8179,14 @@ fn tree_of(followers: &Followers) -> &Tree {
     followers
         .get::<Tree>()
         .unwrap_or_else(|| unreachable!("the projections of the hub hold the tree"))
+}
+
+/// The runs of `followers`, with what the log tells of the budgets.
+fn runs_of(followers: &Followers) -> Runs<'_> {
+    Runs {
+        tree: tree_of(followers),
+        told: one_of(followers),
+    }
 }
 
 /// The tree of a hub, read under the lock of its projections.

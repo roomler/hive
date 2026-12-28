@@ -356,7 +356,7 @@ pub fn weighing(
         // Which account the work runs on is weighed once the router named it.
         Place::Account(_) => true,
     };
-    let mut budgets = around.told.budgets(around.accounts, holds);
+    let mut budgets = known.budgets(around.accounts, holds);
     budgets.extend(around.gives);
     budgets.extend(of_days(&files));
     for one in runs {
@@ -490,7 +490,7 @@ pub(in crate::daemon) fn routes_of(
 ///
 /// A project that no file names any more as one above holds the work by its caps, and by its lists
 /// unless a project before it is sealed, since a list crosses no seal.
-fn limits(
+pub(super) fn limits(
     snapshot: &Snapshot,
     line: &[ProjectId],
     (own, mains): (Option<&Origin>, &[Origin]),
