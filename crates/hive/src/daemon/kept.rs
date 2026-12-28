@@ -99,10 +99,22 @@ impl Took {
 /// up to [`DRAWS`] ports drawn from [`DRAWN`] with `entropy`, then a port that the system picks.
 /// Never any address but the loopback. No step waits.
 pub fn bind(wanted: &[Option<u16>], entropy: &dyn Entropy) -> io::Result<(TcpListener, Took)> {
-    let on = |port: u16| listen_on(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    choose(wanted, entropy, |port| {
+        let listener = listen_on(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
+        let port = listener.local_addr()?.port();
+        Ok((listener, port))
+    })
+}
+
+/// The choice of [`bind`]. `on` listens on a port, or for 0 on one that it picks, and gives which.
+fn choose<L>(
+    wanted: &[Option<u16>],
+    entropy: &dyn Entropy,
+    on: impl Fn(u16) -> io::Result<(L, u16)>,
+) -> io::Result<(L, Took)> {
     // A port of 0 is no port that a start wants: the system would pick one for it.
     for port in wanted.iter().flatten().filter(|port| **port != 0) {
-        if let Ok(listener) = on(*port) {
+        if let Ok((listener, _)) = on(*port) {
             return Ok((listener, Took::Kept(*port)));
         }
     }
@@ -112,12 +124,11 @@ pub fn bind(wanted: &[Option<u16>], entropy: &dyn Entropy) -> io::Result<(TcpLis
             break;
         };
         let port = drawn(bytes[0], bytes[1]);
-        if let Ok(listener) = on(port) {
+        if let Ok((listener, _)) = on(port) {
             return Ok((listener, Took::Drawn(port)));
         }
     }
-    let listener = on(0)?;
-    let port = listener.local_addr()?.port();
+    let (listener, port) = on(0)?;
     Ok((listener, Took::Picked(port)))
 }
 
@@ -341,6 +352,23 @@ mod tests {
             .expect("a port of the drawn range is free")
     }
 
+    /// The port that the system of [`beside`] picks.
+    const PICKED: u16 = 40_000;
+
+    /// The choice of a start on a system of the test, where other programs hold the ports of `held` and no
+    /// other: the port that it listens on, and what it says of it. The ports of the machine are no matter of
+    /// the test: one that it lets go is any program's, and each copy of a test draws the same from its seed.
+    fn beside(held: &[u16], wanted: &[Option<u16>], entropy: &dyn Entropy) -> Took {
+        let (listens, took) = choose(wanted, entropy, |port| match port {
+            0 => Ok((PICKED, PICKED)),
+            port if held.contains(&port) => Err(io::ErrorKind::AddrInUse.into()),
+            port => Ok((port, port)),
+        })
+        .expect("a start binds");
+        assert_eq!(listens, took.port(), "it says the port that it listens on");
+        took
+    }
+
     #[test]
     fn a_start_binds_the_port_of_the_start_before_it() {
         let home = Home::new("kept-port").expect("a home of the test");
@@ -348,7 +376,7 @@ mod tests {
             read_kept(home.folder()).expect("a home without the file reads"),
             None
         );
-        let (first, took) = bind(&[], &SeededEntropy::new(3)).expect("the first start binds");
+        let took = beside(&[], &[], &SeededEntropy::new(3));
         assert!(
             matches!(took, Took::Drawn(port) if DRAWN.contains(&port)),
             "a start without a kept port draws one of the drawn range: {took:?}"
@@ -360,13 +388,11 @@ mod tests {
         };
         write_kept(home.folder(), &kept).expect("the file is written");
         assert_eq!(read_kept(home.folder()).expect("it reads"), Some(kept));
-        drop(first);
         let port = read_kept(home.folder())
             .expect("it reads")
             .map(|kept| kept.port);
-        let (_second, took) = bind(&[port], &SeededEntropy::new(4)).expect("the next start binds");
         assert_eq!(
-            took,
+            beside(&[], &[port], &SeededEntropy::new(4)),
             Took::Kept(kept.port),
             "the next start binds the kept port"
         );
@@ -390,21 +416,16 @@ mod tests {
     /// start binds the second, and a drawn port only where both are held.
     #[test]
     fn a_start_binds_the_ports_that_it_wants_in_turn() {
-        let (_holding, held_port) = held();
-        let (free, _) = bind(&[], &SeededEntropy::new(9)).expect("a drawn bind");
-        let free_port = free.local_addr().expect("an address").port();
-        drop(free);
-        let (_second, took) = bind(&[Some(held_port), Some(free_port)], &SeededEntropy::new(10))
-            .expect("a start binds");
+        let (first, second) = (DRAWN.start, DRAWN.start + 1);
+        let wanted = [Some(first), Some(second)];
         assert_eq!(
-            took,
-            Took::Kept(free_port),
+            beside(&[first], &wanted, &SeededEntropy::new(10)),
+            Took::Kept(second),
             "a start binds the second port it wants where the first is held"
         );
-        let (_drawn, took) = bind(&[Some(held_port), Some(free_port)], &SeededEntropy::new(10))
-            .expect("a start binds");
+        let took = beside(&[first, second], &wanted, &SeededEntropy::new(10));
         assert!(
-            matches!(took, Took::Drawn(drawn) if drawn != held_port && drawn != free_port),
+            matches!(took, Took::Drawn(drawn) if !wanted.contains(&Some(drawn))),
             "a start draws a port where both that it wants are held: {took:?}"
         );
     }
@@ -412,14 +433,10 @@ mod tests {
     #[test]
     fn a_kept_port_that_is_taken_gives_a_drawn_port_without_a_wait() {
         let (_holding, port) = held();
-        let (listener, took) = bind(&[Some(port)], &SeededEntropy::new(5)).expect("a start binds");
+        let took = beside(&[port], &[Some(port)], &SeededEntropy::new(5));
         assert!(
             matches!(took, Took::Drawn(drawn) if drawn != port && DRAWN.contains(&drawn)),
             "a kept port that is taken gives a drawn one: {took:?}"
-        );
-        assert_eq!(
-            listener.local_addr().expect("an address").port(),
-            took.port()
         );
         let (_listener, took) = bind(&[Some(port)], &Always(port)).expect("a start binds");
         assert!(
@@ -436,12 +453,16 @@ mod tests {
     #[test]
     fn every_bind_is_on_the_loopback_address() {
         let (_holding, port) = held();
-        let (kept, _) = bind(&[], &SeededEntropy::new(6)).expect("a drawn bind");
-        let kept_port = kept.local_addr().expect("an address").port();
-        drop(kept);
+        // The first port that nobody holds as the start itself binds it.
+        let on_a_free_one = |binds: &dyn Fn(u16) -> io::Result<(TcpListener, Took)>| {
+            DRAWN
+                .clone()
+                .find_map(|free| binds(free).ok().filter(|(_, took)| took.port() == free))
+                .expect("a port of the drawn range is free")
+        };
         let binds = [
-            bind(&[Some(kept_port)], &SeededEntropy::new(7)).expect("a kept bind"),
-            bind(&[], &SeededEntropy::new(8)).expect("a drawn bind"),
+            on_a_free_one(&|free| bind(&[Some(free)], &Always(port))),
+            on_a_free_one(&|free| bind(&[], &Always(free))),
             bind(&[Some(port)], &Always(port)).expect("a picked bind"),
         ];
         let kinds: Vec<&str> = binds

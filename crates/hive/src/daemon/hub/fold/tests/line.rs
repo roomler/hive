@@ -600,24 +600,25 @@ fn the_line_goes_on_where_a_read_fails_or_panics() {
 fn a_hook_goes_on_where_the_system_starts_no_thread() {
     let (returning, (_, running)) =
         Returning::of("fold-line-no-thread", 1, kept_by_a_queue_of_one, |_| {});
-    returning.line().starts_no_thread();
-    let viewed = Arc::clone(&lock(&returning.hub).viewed);
-    let held = lock(&viewed);
-    let first = answer(&returning.hub, returning.hands(0, 0));
-    // The writer took it and waits for its view, so the queue has room for one more, and then for none.
-    let (stamp, input) = late(&returning.bench, &returning.sessions[0], 1);
-    let mut second = None;
-    until("the second is queued", || {
-        second = second
-            .take()
-            .or_else(|| at_the_door(&returning.hub, &stamp, &input).ok());
-        second.is_some()
+    // The writer is in the look of the first: it gathers no job, so the queue holds what is handed now.
+    let (gate, (tells, asked)) = (Arc::<Gate>::default(), mpsc::channel());
+    let held = Arc::clone(&gate);
+    returning.line().starts_no_thread_after(move || {
+        let _ = tells.send(());
+        held.wait();
     });
-    let second = answer(&returning.hub, second.expect("the hook waits"));
-    let (stamp, input) = late(&returning.bench, &returning.sessions[0], 2);
-    let third = at_the_door(&returning.hub, &stamp, &input).map(|_| ());
+    let first = answer(&returning.hub, returning.hands(0, 0));
+    asked
+        .recv_timeout(WAIT)
+        .expect("the look asks for a thread");
+    let [second, third] = [1, 2].map(|n| {
+        let (stamp, input) = late(&returning.bench, &returning.sessions[0], n);
+        at_the_door(&returning.hub, &stamp, &input)
+    });
+    gate.open();
+    let second = answer(&returning.hub, second.expect("the queue has room for one"));
+    let third = third.map(|_| ());
     assert_eq!(third.expect_err("the queue is full").status, 503);
-    drop(held);
     for answer in [first, second] {
         assert_eq!(
             answer.recv_timeout(WAIT),
