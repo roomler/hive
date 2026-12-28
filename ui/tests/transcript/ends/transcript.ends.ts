@@ -279,6 +279,162 @@ test("a conversation at its end stays there where the page is lower for a moment
   });
 });
 
+/** Waits until the page says that something is below the window, or that nothing is. */
+const told = (tab: Tab, some: boolean): Promise<void> =>
+  tab.waitFor((some) => (document.querySelector(".conversation .below [role=status]")!.textContent !== "") === some, some);
+
+/** Makes what stands under the list higher by `by` pixels than it is by itself, or lower, and waits for two frames, so
+ * that the page has looked at itself. */
+const foot = (tab: Tab, by: number): Promise<void> =>
+  tab.run(`new Promise((done) => { document.querySelector(".conversation .foot").style.marginBottom = "${by}px"; requestAnimationFrame(() => requestAnimationFrame(() => done(null))); })`);
+
+/** Waits until the end of the page is `below` pixels under the window, to within one: it may lie at a part of a pixel. */
+const standsUp = (tab: Tab, below: number): Promise<void> =>
+  tab.waitFor((below) => Math.abs(document.documentElement.scrollHeight - innerHeight - scrollY - below) <= 1, below);
+
+test("no browser moves the page with a row that it shows, and a person a little above the end stays there while the window is dragged", async () => {
+  await within(400, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    await live(tab);
+    await headed(tab);
+    await scrollBy(tab, -9);
+    // A browser would do it as it lays the page out, which it is asked for here before the list looks at the page.
+    const moves = await tab.run<number[]>(`(() => {
+      const rows = [...document.querySelectorAll(".conversation [data-item]")];
+      const lays = () => document.documentElement.scrollHeight && scrollY;
+      return [rows.find((row) => row.getBoundingClientRect().bottom > innerHeight / 4), rows.at(-1)].map((row) => {
+        const before = lays();
+        row.style.paddingBottom = "80px";
+        const after = lays();
+        row.style.paddingBottom = "";
+        lays();
+        return after - before;
+      });
+    })()`);
+    assert.deepEqual(moves, [0, 0], "a row in sight and the last one get higher");
+    // In a dialog over the page the browser keeps the line that is read. WebKit obeys the root there too, and does not.
+    const moved = await tab.run<number>(`new Promise((done) => {
+      const dialog = document.body.appendChild(document.createElement("dialog"));
+      const box = dialog.appendChild(document.createElement("div"));
+      box.style.cssText = "height: 200px; overflow-y: auto";
+      box.innerHTML = "<p>A line.</p>".repeat(60);
+      dialog.showModal();
+      box.scrollTop = 600;
+      const read = [...box.children].find((line) => line.getBoundingClientRect().top >= box.getBoundingClientRect().top);
+      const drawn = (then) => requestAnimationFrame(() => requestAnimationFrame(() => then(read.getBoundingClientRect().top)));
+      drawn((before) => {
+        box.firstChild.style.paddingBottom = "80px";
+        drawn((after) => { dialog.remove(); done(after - before); });
+      });
+    })`);
+    if (ENGINE !== "webkit") assert.ok(Math.abs(moved) <= 1, `the line read in a dialog moved by ${moved}`);
+    for (const up of [3, 9, 20]) {
+      await scrollBy(tab, 1_000_000);
+      await atEnd(tab, await lastOf(running));
+      await scrollBy(tab, -up);
+      const { scrolled } = await seen(tab);
+      for (let step = 2; step <= 56; step += 2) {
+        await tab.size(1280, 800 + Math.min(step, 56 - step));
+        await foot(tab, 0);
+      }
+      const after = (await seen(tab)).scrolled;
+      assert.ok(Math.abs(after - scrolled) <= 1, `${up} up: the page went from ${scrolled} to ${after}`);
+      await tell(running, "append 3");
+      await told(tab, true);
+    }
+  });
+});
+
+test("a glide of a few pixels to the end is followed again, also where the page grows in its last frame, and one away from it is left alone", async () => {
+  await within(400, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    await live(tab);
+    await headed(tab);
+    // Firefox glides here in steps of less than a pixel. The page is told of a wheel first, as a glide of a person's
+    // has one before it, so no change of the foot meanwhile makes the move look like one of the browser.
+    const glides = `const glides = (by) => { document.body.dispatchEvent(new Event("wheel", { bubbles: true })); scrollBy({ top: by, behavior: "smooth" }); };`;
+    for (const by of [3, 9, 14]) {
+      const goal = await tab.run<number>(`(() => { ${glides} const from = scrollY; glides(${-by}); return from - ${by}; })()`);
+      await tab.waitFor((goal) => Math.abs(scrollY - goal) < 0.5, goal);
+      await tell(running, "append 1");
+      await told(tab, true);
+      const { scrolled } = await seen(tab);
+      assert.ok(Math.abs(scrolled - goal) < 1, `${by} up: the page went from ${goal} to ${scrolled}`);
+      for (const grows of [false, true]) {
+        await scrollBy(tab, 1_000_000);
+        await told(tab, false);
+        await atEnd(tab, await lastOf(running));
+        await scrollBy(tab, -by);
+        // A browser that glides yet may take the page along as it grows, and put it back in the next frame.
+        await tab.run(`new Promise((done) => {
+          ${glides}
+          const ends = () => {
+            if (document.documentElement.scrollHeight - innerHeight - scrollY >= 1) return void requestAnimationFrame(ends);
+            if (${grows}) document.querySelector(".conversation .foot").before(Object.assign(document.createElement("div"), { className: "grown", style: "height: 94.4px" }));
+            done(null);
+          };
+          glides(${by + 10});
+          requestAnimationFrame(ends);
+        })`);
+        await tell(running, "append 1");
+        await atEnd(tab, await lastOf(running));
+        await told(tab, false);
+        await tab.run(`document.querySelector(".grown")?.remove()`);
+        await atEnd(tab, await lastOf(running));
+      }
+    }
+  });
+});
+
+test("a turn of the wheel or of a finger goes to an end that came up to the person where it leads down, and nowhere else, and one of a pixel leaves no end", async () => {
+  await within(400, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    await live(tab);
+    await headed(tab);
+    const wheel = (by: number, zooms = false): string => `document.body.dispatchEvent(new WheelEvent("wheel", { deltaY: ${by}, ctrlKey: ${zooms}, bubbles: true }));`;
+    // Not every engine makes the event of a touch for a script, so one is made of what the page reads of it.
+    const finger = (from: number, to: number | null): string =>
+      `for (const [type, clientY] of ${JSON.stringify([["touchstart", from], ...(to === null ? [] : [["touchmove", to]])])}) document.body.dispatchEvent(Object.assign(new Event(type, { bubbles: true }), { touches: [{ clientY }] }));`;
+    for (const [name, turn, down] of [
+      ["the wheel up", wheel(-30), false],
+      ["the wheel down", wheel(30), true],
+      ["the wheel down with Ctrl, which zooms", wheel(30, true), false],
+      ["a finger down, which leads up", finger(300, 340), false],
+      ["a finger up, which leads down", finger(300, 260), true],
+      ["a finger that is put down higher than the last one was", finger(200, null), false],
+    ] as const) {
+      await scrollBy(tab, 1_000_000);
+      await atEnd(tab, await lastOf(running));
+      await scrollBy(tab, -9);
+      await foot(tab, -24);
+      await atEnd(tab, await lastOf(running));
+      // The page cannot move, so no scroll tells of the turn.
+      await tab.run(`(() => { ${turn} })()`);
+      await foot(tab, 0);
+      await standsUp(tab, down ? 0 : 9).catch((error: unknown) => assert.fail(`${name}: ${String(error)}`));
+      await tell(running, "append 1");
+      await told(tab, !down);
+    }
+    await scrollBy(tab, 1_000_000);
+    await told(tab, false);
+    await atEnd(tab, await lastOf(running));
+    // The page grows just after a wheel or a key, where the person is at the end or as near as counts as it.
+    for (const [lower, script] of [[0, `scrollBy(0, -1); ${wheel(-1)} dispatchEvent(new Event("scroll"));`], [-1.5, wheel(0)]] as const) {
+      await foot(tab, lower);
+      await tab.run(`(() => { ${script} })()`);
+      await foot(tab, 20);
+      await standsUp(tab, 0);
+      await foot(tab, 0);
+      await tell(running, "append 1");
+      await atEnd(tab, await lastOf(running));
+      await told(tab, false);
+    }
+  });
+});
+
 test("a person who scrolled up is not pulled down, is told of what came, and goes to the end with one key", async () => {
   await within(400, async (running, tab) => {
     await open(running, tab);
@@ -480,6 +636,9 @@ test("a long text shows its start and its length, and opens and folds by a key w
   await within(400, async (running, tab) => {
     await open(running, tab);
     await atEnd(tab, await lastOf(running));
+    // A page that grows and goes to its end just then keeps WebKit from bringing into sight what holds the focus.
+    await live(tab);
+    await headed(tab);
     const button = ".conversation [data-item] .by button";
     for (let step = 0; (await tab.texts(button)).length === 0; step += 1) {
       assert.ok(step < 20, "a long result is near the end");
