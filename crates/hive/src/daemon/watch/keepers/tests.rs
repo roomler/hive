@@ -169,6 +169,34 @@ fn a_record_that_names_no_harness_counts_for_nothing() {
     }
 }
 
+/// The keeper records the harness before that runs its program. While the launch is under way nothing is said of a
+/// process that runs none yet, and what stays so is said once the launch is done.
+#[test]
+fn a_harness_that_runs_no_program_yet_is_not_said_while_its_launch_is_under_way() {
+    for begins in [Begins::NotYet, Begins::Under { id: 40, start: 7 }] {
+        let (home, told) = (home(), Arc::new(Told::default()));
+        let [session, other] = [1, 2].map(draw_session);
+        for (id, session) in [(41, session), (42, other)] {
+            told.runs(id, 7);
+            told.plays(id, Role::Other);
+            write_record(home.folder(), session, &record_of(id, Some(7)));
+        }
+        told.runs(40, 7);
+        let (diagnostics, lines) = Diagnostics::new();
+        let mut watched = Watched::new(Arc::clone(&told) as _).saying(&diagnostics);
+        watched.are_beginning([(session, begins)].into());
+        watched.ask_the_keepers(home.folder());
+        let said = lines.taken();
+        assert!(!said.contains(&session.to_string()), "{begins:?}: {said}");
+        assert!(said.contains(&other.to_string()), "{begins:?}: {said}");
+        watched.are_beginning(BTreeMap::new());
+        watched.ask_the_keepers(home.folder());
+        let said = lines.taken();
+        assert!(said.contains(&session.to_string()), "{begins:?}: {said}");
+        assert_eq!(said.lines().count(), 1, "{begins:?}: {said}");
+    }
+}
+
 /// A harness that runs with more rights than the daemon is told as such by the record of its keeper
 /// alone, and the system is asked for it once, also where the record is read at each question.
 #[test]

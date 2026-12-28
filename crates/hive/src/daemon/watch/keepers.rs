@@ -50,19 +50,24 @@
 //!
 //! # A launch under way
 //!
-//! A session counts as one that runs from its first hook on, and its keeper writes the record of the harness only once
-//! that runs. Where the machine is slow the hook comes seconds before the record, and in between a second launch of the
-//! person would be refused, since the first session may have sent it. So the part of the launches says of each that
+//! A session counts as one that runs from its first hook on, and its keeper writes the record of the harness before
+//! that runs its program, so the record is there when the first hook comes. Where the machine is slow it comes seconds
+//! after the launch, and until then it names no process of the session. So the part of the launches says of each that
 //! is under way how far it is (`Launched::beginning`), and the watch takes that at each question of whose a connection
 //! is ([`Watched::are_beginning`]):
 //!
-//! - no keeper was handed what it starts: no program of the session ran, so the session sent nothing that came;
+//! - no keeper was handed what it starts, or the one that was is gone with all that it started: no program of the
+//!   session runs, so the session sends nothing;
 //! - a keeper was: it starts the harness itself, so whatever the harness starts stands below the keeper, and the
-//!   keeper counts as the process of the session until the harness is recorded. A keeper that the system does not
+//!   keeper counts as the process of the session until the launch is done. A keeper that the system does not
 //!   say to run counts for nothing, and the session is not known then.
 //!
 //! A daemon that starts again in the middle of a launch has nothing of it, and does not know the session until the
-//! record is written. Where the record comes before the first hook, it counts from then on (Whatever the log says).
+//! record is written. It counts from then on (Whatever the log says).
+//!
+//! On macOS and Linux the process of the harness runs the program of Hive between its record and its own program. So of
+//! a session whose launch is under way nobody says that the process of its record is no harness. Where it is none once
+//! the launch is done, the next question says it.
 //!
 //! # What it is worth
 //!
@@ -234,6 +239,8 @@ impl Watched {
                     }
                     self.by_a_keeper.insert(session);
                 }
+                // Its record comes before its program (the module doc, A launch under way).
+                Role::Other if self.beginning.contains_key(&session) => {}
                 Role::Other => self.is_misnamed(session, process),
                 Role::Untold => {}
             }
