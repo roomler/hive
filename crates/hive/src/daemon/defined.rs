@@ -146,7 +146,7 @@ use hive_core::place::Folder;
 use hive_core::place::{Spelling, System, links};
 use hive_core::placement::DialSetting;
 use hive_core::time::Timestamp;
-use hive_registry::file::{Disk as FilesOnDisk, Files, Reached, Root, Standing, repository_of};
+use hive_registry::file::{Disk as FilesOnDisk, Files, Root, Standing, repository_of};
 use hive_registry::kinds::sanitizer::{self, InForce};
 use hive_registry::kinds::{self, accounts, prices, project, role, router};
 use hive_registry::problem::printable;
@@ -352,26 +352,14 @@ impl Policied {
     /// The same policies, by which a session waits that started in a checkout of `since` and was filed as
     /// unfiled work, and any of a project that has not the place that `moves` kept, and all while the file
     /// of the checkouts cannot be read.
-    fn over_the_kept(
-        mut self,
-        by: &dyn Resolve,
-        moves: &moves::Moves,
-        places: Arc<moves::Places>,
-    ) -> Self {
+    fn over_the_kept(mut self, moves: &moves::Moves, places: Arc<moves::Places>) -> Self {
         self.since = Arc::clone(&moves.since);
-        // One in whose place a link stands to another root: the files there hold the work of a project. A link of a
-        // repository is not followed, and that checkout is gone.
-        let files = hive_registry::file::Ways::new(moves.files.as_ref());
+        // One in whose place a link of the person stands to another root: the files there hold the work of a project. Each
+        // look at a kept checkout notes that, so the disk is not asked here, where it may give no answer.
         let away = kept::away(&moves.remembered);
         for (key, checkout, _) in self.displaced(&away) {
-            let at = folder_of(&checkout).zip(folder_of(&moves.home));
-            let is_followed = |(_, home): &(Folder, Folder)| {
-                let reached = kept::reached(&files, moves, (by.system(), home), &checkout);
-                matches!(reached, Reached::At(_))
-            };
-            let at = at.filter(is_followed);
-            let leads = at.and_then(|(at, home)| by.resolve_named(&at, &home).resolved);
-            let root = leads.and_then(|to| self.checkouts.get(&self.key(&to)));
+            let to = places.led.get(&checkout).and_then(|to| self.key_at(to));
+            let root = to.and_then(|to| self.checkouts.get(&to));
             if let Some(root) = root.cloned() {
                 self.checkouts.entry(key).or_insert(root);
             }
@@ -783,7 +771,7 @@ impl Holds {
         let of = (Arc::clone(snapshot), Some(Arc::clone(&stood)));
         let policied = Of::made(&self.policied, of, places, |snapshot| {
             let policied = Policied::of(snapshot, self.unfiled, places);
-            Arc::new(policied.over_the_kept(places, &self.moves, stood))
+            Arc::new(policied.over_the_kept(&self.moves, stood))
         });
         Held {
             policied,
@@ -852,6 +840,10 @@ fn resolved_in(
 /// The folders of this node that the project files kept in the home list, each with the project of the first that does,
 /// by the keys of their spellings on `places`. A session can write the file of its own checkout, so what that lists says
 /// nothing here.
+///
+/// Whose a link on the way is does not count here (`hive_registry::file::Whose`). The person names the folder in a file of
+/// their own, perhaps by a link that a repository holds, and the runs there are filed by the same question ([`Declared`]):
+/// two answers would file work under a project and place it by the files of another. No checkout becomes a root by it.
 fn listed_in(snapshot: &Snapshot, places: &dyn Resolve) -> BTreeMap<String, ProjectId> {
     let mut listed = BTreeMap::new();
     for file in snapshot.all::<project::ProjectKind>() {
@@ -1238,6 +1230,8 @@ pub struct Watching {
     added: Arc<AtomicU64>,
     /// How many of them the last scan gave the hub.
     given: u64,
+    /// Where the links in the place of kept checkouts led at the last scan ([`moves::Places::led`]).
+    led: BTreeMap<PathBuf, PathBuf>,
     /// What the files declare of the standing rules, as the hub was given it last.
     standing: Mutex<Arc<Declares>>,
     /// The keeping of the checkouts over a restart ([`kept`]), where the daemon keeps them.
@@ -1328,6 +1322,7 @@ impl Watching {
             known: Arc::default(),
             added: Arc::default(),
             given: 0,
+            led: BTreeMap::new(),
             standing: Mutex::default(),
             keeping: None,
             remembered,
@@ -1384,10 +1379,16 @@ impl Watching {
     ///
     /// A session can put a link to another machine in the place of a folder that was confirmed. So the way
     /// to it is walked first, one name at a time (`inbox/place.rs`), and the files are asked for the folder
-    /// to which that leads, never for the path itself.
+    /// to which that leads, never for the path itself. A pull can put a link of the repository there, and one that
+    /// does not load is asked for again at each scan, so nobody asks behind such a link
+    /// ([`moves::Moves::reaches`]).
     pub fn read_folders(&self, folders: &[PathBuf]) {
         let checkouts = self.checkouts(self.person.clone());
-        for folder in folders {
+        let system = self.places.system();
+        let is_followed = |folder: &&PathBuf| {
+            folder_of(folder).is_some_and(|folder| self.moves.reaches(system, &folder, &folder))
+        };
+        for folder in folders.iter().filter(is_followed) {
             let real = place::real(self.places.as_ref(), folder);
             if let Some(real) = real.and_then(|real| Folder::new(real.to_str()?).ok()) {
                 checkouts.below(&real);
@@ -1521,14 +1522,17 @@ impl Watching {
         self.moves.see(&self.current());
         self.keep();
         let looks = self.ask_for_the_kept();
-        let turned = changed.is_none().then(|| self.turned()).flatten();
+        let leads_elsewhere = self.leads_elsewhere();
+        let turned = (changed.is_none()).then(|| self.turned(leads_elsewhere));
+        let turned = turned.flatten();
         let news = filled.chain(self.moves.news()).chain(turned).collect();
         (self.changed(changed, news), looks)
     }
 
     /// What is said where a folder that says which files hold work is another than it was, though no file changed: one
-    /// that the home lists for a project leads elsewhere, or that of a checkout without its project file went or came.
-    fn turned(&mut self) -> Option<String> {
+    /// that the home lists for a project leads elsewhere, that of a checkout without its project file went or came, or a
+    /// link in the place of a checkout `leads_elsewhere`.
+    fn turned(&mut self, leads_elsewhere: bool) -> Option<String> {
         self.quiet += 1;
         let is_due = self.quiet >= LISTED_EVERY;
         if is_due {
@@ -1541,9 +1545,18 @@ impl Watching {
             Some("hive daemon: a folder that a project file of the home lists leads elsewhere now, and the work there goes by that".to_owned())
         } else if gone_in(&snapshot, now) != gone_in(&snapshot, before) {
             Some("hive daemon: the folder of a checkout without its project file went or came, and the work there goes by that".to_owned())
+        } else if leads_elsewhere {
+            Some("hive daemon: a link in the place of a checkout leads elsewhere now, and the work of a project there goes by that".to_owned())
         } else {
             None
         }
+    }
+
+    /// Whether a link of the person in the place of a kept checkout leads elsewhere than at the scan before, or than the
+    /// home kept it before the first.
+    fn leads_elsewhere(&mut self) -> bool {
+        let led = self.moves.places().led.clone();
+        std::mem::replace(&mut self.led, led.clone()) != led
     }
 
     /// What the hub is given after a scan that found `changed`, with `news` of what came besides, or `None`
@@ -3383,9 +3396,12 @@ mod tests {
         *origin == DefinitionOrigin::Shipped {}
     }
 
-    /// The files of the disk, which write down each path that the system resolves for them.
-    #[derive(Default)]
-    struct Resolves(Mutex<Vec<PathBuf>>);
+    /// The files of the disk on which a link to another machine stands where the places say so. They write down each path
+    /// that the system resolves for them.
+    struct Resolves(
+        Mutex<Vec<PathBuf>>,
+        Arc<crate::daemon::inbox::place::tests::Watched>,
+    );
 
     impl Files for Resolves {
         fn items(&self, folder: &Path) -> std::io::Result<Vec<hive_registry::file::Item>> {
@@ -3411,7 +3427,10 @@ mod tests {
         }
 
         fn standing(&self, path: &Path) -> std::io::Result<Standing> {
-            FilesOnDisk.standing(path)
+            match self.1.stands(path.to_str().expect("a text")) {
+                links::Stands::Link(text) => Ok(Standing::Link(text.into())),
+                _ => FilesOnDisk.standing(path),
+            }
         }
 
         fn read_here(&self, file: &Path) -> std::io::Result<Vec<u8>> {
@@ -3432,8 +3451,8 @@ mod tests {
             write(folder, ".hive/project.toml", &text);
         }
         let clock = Arc::new(SimulatedClock::new(start()));
-        let files = Arc::new(Resolves::default());
         let watched = Arc::new(Watched::with_links_away(std::slice::from_ref(&away)));
+        let files = Arc::new(Resolves(Mutex::default(), Arc::clone(&watched)));
         let watching = Watching::load(
             &at.join("hive-home"),
             ids(),

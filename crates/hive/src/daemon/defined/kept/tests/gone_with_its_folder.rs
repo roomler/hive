@@ -293,6 +293,10 @@ fn a_checkout_whose_folder_got_another_case_is_the_same_one() {
     let (ways, way_out) = stands.ways_and_way_out(ids().unfiled, Some(at(1)));
     let waits = ways.waits.clone().map(OfRoutes::Waits);
     assert_eq!((waits, way_out), (Some(unknown(&shop)), None), "{RULE}");
+    // So it does where it lost its project file: no link stands there, and work in it waits for that.
+    std::fs::remove_file(project_file(&shop)).expect("the file goes");
+    let _ = looking.look(&shouted);
+    assert_eq!(went(&watching.since, &shouted), None, "{RULE}");
 }
 
 /// The person deletes a worktree, and later the emptied folder of the worktrees as well. The worktree is known to have

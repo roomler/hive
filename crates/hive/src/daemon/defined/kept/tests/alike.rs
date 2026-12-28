@@ -932,9 +932,10 @@ fn a_checkout_whose_folder_gives_no_answer_is_not_one_that_is_gone() {
     silent.answers.store(false, Ordering::SeqCst);
     std::fs::rename(&tree, world.home.folder().join("left")).expect("the folder goes");
     let given = |watching: &Watching| sides(watching, &first, &place).each_ref().map(is);
-    for _ in 0..2 {
+    for is_first in [true, false] {
         // The registry says once that it does not read.
-        world.scan(&mut watching);
+        let said = world.scan(&mut watching);
+        assert!(is_first || said.is_none(), "{said:?}: {RULE}");
         assert_eq!(given(&watching), [Waits; 3], "nothing is known: {RULE}");
     }
     silent.answers.store(true, Ordering::SeqCst);
@@ -1017,7 +1018,7 @@ fn a_session_that_moves_its_checkout_and_leaves_a_link_waits_as_before() {
 
 /// As before, and the work runs in the copy itself. A worker is asked by the checkout at the link at once. So are the
 /// decisions of shadow mode once a session started in the copy whose file does not load. Else they know where the link
-/// leads from the next change of a file on, and after a restart.
+/// leads from the next scan on, though no file changed, and after a restart.
 #[test]
 fn work_in_the_copy_to_which_a_link_in_the_old_place_leads_waits() {
     for starts_again in [false, true] {
@@ -1033,18 +1034,18 @@ fn work_in_the_copy_to_which_a_link_in_the_old_place_leads_waits() {
         let copy = world.home.folder().join("copy");
         std::fs::rename(&main, &copy).expect("the checkout moves");
         link_to_folder(&copy, &main);
-        world.scan(&mut watching);
         let place = place(&world.at("copy"));
         let given = |watching: &Watching| sides(watching, &first, &place).each_ref().map(is);
+        let asks = |watching: &Watching| {
+            let policies = watching.checkouts(None).policies();
+            is(&policies.policy(&first, Some(&place.folder)))
+        };
+        assert_eq!(asks(&watching), Unpinned, "no scan saw the link: {RULE}");
+        world.scan(&mut watching);
+        assert_eq!(asks(&watching), Waits, "no session started there: {RULE}");
         if starts_again {
             drop(watching);
             watching = world.start_on_disk().0;
-        } else {
-            let asks = || (watching.checkouts(None).policies()).policy(&first, Some(&place.folder));
-            assert_eq!(is(&asks()), Unpinned, "no session started there: {RULE}");
-            assert_eq!(given(&watching), [Waits; 3], "{RULE}");
-            let another = format!("id = \"{}\"\n", id(ANOTHER));
-            world.write("hive-home/projects/another/project.toml", &another);
         }
         world.scan(&mut watching);
         assert_eq!(given(&watching), [Waits; 3], "{starts_again}: {RULE}");

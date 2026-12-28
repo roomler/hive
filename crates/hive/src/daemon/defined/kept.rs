@@ -83,6 +83,12 @@
 //! such a link is there, and the first scan that sees it says so, with the link and the repository
 //! ([`Watching::behind_links`]). That holds of a root on another machine as well, which the registry reads there.
 //!
+//! Work of a project in the place of a checkout that is no root goes by the one to which a link of the person there
+//! leads (`super::Policied`). Where that is, each look at a checkout notes ([`Moves::notes`]), at a start and in a scan,
+//! and the file keeps it. The policies go by the note and ask nothing themselves. Where nobody knows it for a moment, as
+//! where a mark of a repository gives no answer, it leads where it led, over a start as well: so no work that waits for a
+//! file there is let go. Each scan asks again, and what it finds is news.
+//!
 //! # Since when
 //!
 //! A session that started in a folder without a project file stays in the project for unfiled work, and is
@@ -130,8 +136,8 @@
 //! # What the file may name
 //!
 //! The file names folders, and the daemon asks for none on another machine because of it: each is asked for
-//! beside the home alone, through the links on its way (`hive_core::place::links`), and so is a folder that the
-//! log records. A checkout on a share stays in the file, and is a root again with its next session, whose
+//! beside the home alone, by the way on which no link of a repository is followed ([`reached`]), and so is a folder
+//! that the log records. A checkout on a share stays in the file, and is a root again with its next session, whose
 //! program works there already. Until then a project whose parent it declares waits.
 //!
 //! A checkout that did not answer, or of which nobody can say whether it is there, is asked for again a minute
@@ -154,7 +160,9 @@ use hive_core::event::{Data, Kind as _, KindName, ReadEvent, workspace};
 use hive_core::id::{NodeId, ProjectId, WorkspaceId};
 use hive_core::place::{Folder, Spelling, System};
 use hive_core::time::{Duration as Span, Timestamp};
-use hive_registry::file::{Files, Item, LinkOf, Reached, Root, Stamp, Standing, repository_of};
+use hive_registry::file::{
+    Files, Item, LinkOf, MARKS, Reached, Root, Stamp, Standing, repository_of,
+};
 use hive_registry::kinds::project::{self, ProjectPath};
 use hive_registry::problem::printable;
 use hive_registry::registry::{CheckoutRead, Origin, ReadCheckout, Registry, Snapshot};
@@ -232,6 +240,9 @@ struct KeptCheckout {
     /// Until when the file names it then ([`Went::until`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     until: Option<Timestamp>,
+    /// Where a link of the person in its place leads ([`Places::led`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    leads: Option<Folder>,
 }
 
 /// The place that a project had: its path and the projects above it, nearest first.
@@ -288,6 +299,7 @@ impl Contents {
                         project: self.places.declared.get(one).copied(),
                         gone: times.went.map(|went| went.at),
                         until: times.went.and_then(|went| went.until),
+                        leads: self.places.led.get(one).and_then(|to| folder(to)),
                     })
                 })
                 .collect(),
@@ -316,6 +328,9 @@ impl Contents {
             let checkout = PathBuf::from(one.folder.as_str());
             if let Some(project) = one.project {
                 places.declared.insert(checkout.clone(), project);
+            }
+            if let Some(leads) = one.leads {
+                (places.led).insert(checkout.clone(), PathBuf::from(leads.as_str()));
             }
             let until = one.until;
             let times = Times {
@@ -629,8 +644,8 @@ pub(super) struct Keeping {
 /// The folders of the log whose checkouts are asked for, where the home kept none.
 #[derive(Default)]
 pub(super) struct Recorded {
-    /// Those that no thread took yet.
-    left: VecDeque<Folder>,
+    /// Those that no thread took yet, each with what the system made of it then.
+    left: VecDeque<(Folder, Folder)>,
     /// How many were taken and gave no answer yet.
     silent: usize,
     /// The checkouts that hold those that were taken.
@@ -693,6 +708,9 @@ pub(super) fn is_silent(files: &dyn Files, since: &Since, checkout: &Path) -> bo
 /// The checkouts that a link of a repository is on the way to, each with that link.
 pub(super) type Linked = BTreeMap<PathBuf, LinkOf>;
 
+/// The error for what [`Near`] asks nobody.
+pub(super) const NOT_ASKED: io::ErrorKind = io::ErrorKind::Unsupported;
+
 /// The files, of which nothing is asked that may lie on another machine than the home in the folder `beside`, by the
 /// text of each path before it is asked (`Spelling::may_be_asked`). The folder of the person is theirs wherever it lies.
 struct Near<'a> {
@@ -705,8 +723,7 @@ impl Near<'_> {
     fn asked(&self, path: &Path) -> io::Result<&dyn Files> {
         let spelled = folder(path).map(|path| Spelling::of(self.beside.system(), &path));
         let may = spelled.is_some_and(|path| path.may_be_asked(&self.beside));
-        may.then_some(self.files)
-            .ok_or_else(|| io::ErrorKind::Unsupported.into())
+        may.then_some(self.files).ok_or_else(|| NOT_ASKED.into())
     }
 }
 
@@ -726,8 +743,24 @@ impl Files for Near<'_> {
         }
         self.asked(path)?.canonical(path)
     }
+    fn entries(&self, folder: &Path) -> io::Result<Vec<Item>> {
+        self.asked(folder)?.entries(folder)
+    }
     fn standing(&self, path: &Path) -> io::Result<Standing> {
-        self.asked(path)?.standing(path)
+        // The folder `/net` holds machines alone, so a mark of a repository there would be one by that name, and is none.
+        let is_none = || {
+            let is_mark = |name| MARKS.iter().any(|mark| name == *mark);
+            path.file_name().is_some_and(is_mark)
+                && path.parent().is_some_and(|at| self.asked(at).is_ok())
+        };
+        match self.asked(path) {
+            Ok(files) => files.standing(path),
+            Err(_) if is_none() => Err(io::ErrorKind::NotFound.into()),
+            Err(error) => Err(error),
+        }
+    }
+    fn read_here(&self, file: &Path) -> io::Result<Vec<u8>> {
+        self.asked(file)?.read_here(file)
     }
 }
 
@@ -854,8 +887,8 @@ impl Looking {
                 Looked::Later => self.again(&checkout, after_a_while(self.clock.now())),
             }
         }
-        while let Some(folder) = self.next_recorded() {
-            self.look_above(&folder);
+        while let Some((folder, was)) = self.next_recorded() {
+            self.look_above([&folder, &was]);
             asked_of(&self.recorded).silent -= 1;
         }
     }
@@ -879,17 +912,21 @@ impl Looking {
         }
     }
 
-    fn next_recorded(&self) -> Option<Folder> {
+    fn next_recorded(&self) -> Option<(Folder, Folder)> {
         let mut recorded = asked_of(&self.recorded);
         let folder = recorded.left.pop_front()?;
         recorded.silent += 1;
         Some(folder)
     }
 
-    /// Asks for the checkout that holds a folder of the log, and reads it.
-    fn look_above(&self, folder: &Folder) {
-        let files = self.files.as_ref();
+    /// Asks for the checkout that holds a folder of the log, and reads it. That one is asked for by its first name in
+    /// `named` on whose way no link of a repository is: as the session named it, and as the system resolved it then. A
+    /// session may have come there by a link that the repository always had.
+    fn look_above(&self, named: [&Folder; 2]) {
+        let (files, system) = (self.files.as_ref(), self.places.system());
         let above = || {
+            let mut named = named.into_iter();
+            let folder = named.find(|one| self.moves.reaches(system, one, &self.beside))?;
             let there = self.places.resolve_named(folder, &self.beside).resolved?;
             let canonical = files.canonical(Path::new(there.as_str())).ok()?;
             matches!(files.standing(&canonical), Ok(Standing::Folder)).then_some(())?;
@@ -985,11 +1022,10 @@ impl Looking {
     /// What stands in the place of a checkout ([`reached`]). What is known to have gone is on no drive that is away,
     /// whatever stands above it by now.
     fn in_place(&self, files: &dyn Files, checkout: &Path) -> InPlace {
-        let by = (self.places.system(), &self.beside);
         let has_gone = went(&self.since, checkout).is_some();
         // Below a distribution of WSL nobody says what a link of the person is, which the system follows.
         let is_file = |at: &Path| matches!(files.standing(at), Ok(Standing::File(_)));
-        match reached(files, &self.moves, by, checkout) {
+        match self.reached(files, checkout) {
             Reached::At(at) if !is_file(&at) => match self.is_one(&at, checkout) {
                 true => InPlace::Itself,
                 false => InPlace::Another(at),
@@ -999,6 +1035,34 @@ impl Looking {
             _ if has_gone => InPlace::Something,
             _ => InPlace::Unknown,
         }
+    }
+
+    /// Where the way to a checkout ends ([`reached`]), which is noted ([`Moves::notes`]).
+    fn reached(&self, files: &dyn Files, checkout: &Path) -> Reached {
+        let by = (self.places.system(), &self.beside);
+        let reached = reached(files, &self.moves, by, checkout);
+        self.moves.notes(checkout, &reached);
+        reached
+    }
+
+    /// Where the way to a root ends, on another machine as well. A link of the person is noted as it is followed for work,
+    /// which none to another machine is.
+    fn reached_as_a_root(&self, files: &dyn Files, root: &Path) -> Reached {
+        let reached = self.moves.whose.checkout_at(files, root);
+        match &reached {
+            Reached::At(at) if at != root => drop(self.reached(files, root)),
+            _ => self.moves.notes(root, &reached),
+        }
+        reached
+    }
+
+    /// Whether a checkout lies on another machine than the home, so that nothing is asked for there because the file names
+    /// it.
+    fn is_elsewhere(&self, checkout: &Path) -> bool {
+        let system = self.places.system();
+        let beside = Spelling::of(system, &self.beside);
+        let spelled = folder(checkout).map(|one| Spelling::of(system, &one));
+        spelled.is_some_and(|one| !one.may_be_asked(&beside))
     }
 
     /// Whether two paths name one folder by the rules of the system.
@@ -1068,6 +1132,10 @@ fn beside(files: &dyn Files, home: &Path) -> Option<Folder> {
 ///
 /// So a folder that moved, with a link left at its old place, is not reached by its old spelling, also for a session
 /// that started through that link: the log keeps the first record of each spelling alone.
+///
+/// Whose a link on the way is does not count here ([`reached`]). The person names the folder in this moment, and a session
+/// may have started there by a link that its repository always had. One that took the place of the folder is refused as
+/// any other is, once the system said where it leads.
 ///
 /// A log that does not read is one without the record, so a launch there is refused.
 pub(super) fn led(
@@ -1260,6 +1328,7 @@ impl Watching {
             keeping.written = Some(contents.clone());
         }
         (self.moves).take(Places::clone(&contents.places), contents.answers);
+        self.led = self.moves.places().led.clone();
     }
 
     /// The home as the system resolves it, beside which what its file names is asked for.
@@ -1328,14 +1397,15 @@ impl Watching {
         })
     }
 
-    /// Notes which checkouts are gone with their folder, and which of those are checkouts again. Both ways on which
-    /// the daemon asks the disk have to say that nothing stands there. A scan does so before it reads the files: one
-    /// that comes in between is read by it, or else noted by the next. A root that has its project file is asked for
-    /// that alone. One that is no root becomes one here once no link stands in its place. Those behind a link of a
-    /// repository are returned.
+    /// Notes which checkouts are gone with their folder, and which of those are checkouts again. A scan does so before it
+    /// reads the files: one that comes in between is read by it, or else noted by the next. A root is asked for the way to
+    /// it and for its project file, and where it has that, for no more. One that is no root becomes one here once no link
+    /// stands in its place. Those behind a link of a repository are returned.
     ///
     /// The registry reads a root wherever that lies, so what it says of the way there counts on another machine too:
-    /// that a link of a repository is on it, or that the folder stands.
+    /// that a link of a repository is on it, or that the folder stands. So it does of one there that is a root no more,
+    /// since the word of the person had the files read between two scans ([`Moves::reads_again`]): no start asks for
+    /// such a one, so where nobody knows that it is gone, it was a root of this daemon.
     pub(super) fn note_the_gone(&mut self, files: &dyn Files) -> Linked {
         let Some(looking) = self.looking() else {
             return Linked::new();
@@ -1343,7 +1413,7 @@ impl Watching {
         let roots = self.registry().repositories();
         let displaced = self.displaced(&roots);
         let of_a_root = |root: PathBuf| {
-            let reached = self.moves.whose.checkout_at(files, &root);
+            let reached = looking.reached_as_a_root(files, &root);
             let stands = |at: &Path| files.standing(&project_file(at));
             let has_its_file = matches!(&reached, Reached::At(at)
                 if matches!(stands(at), Ok(Standing::File(_) | Standing::Link(_))));
@@ -1357,8 +1427,11 @@ impl Watching {
             };
             Some((root, place))
         };
-        let asked = roots.into_iter().filter_map(of_a_root);
-        let displaced = displaced.into_keys().map(|one| {
+        let was_a_root =
+            |one: &PathBuf| went(&self.since, one).is_none() && looking.is_elsewhere(one);
+        let (dropped, displaced): (Vec<_>, Vec<_>) = displaced.into_keys().partition(was_a_root);
+        let asked = roots.into_iter().chain(dropped).filter_map(of_a_root);
+        let displaced = displaced.into_iter().map(|one| {
             let place = looking.in_place(files, &one);
             (one, place)
         });
@@ -1535,7 +1608,7 @@ impl Watching {
                 }
                 // A home whose folder is no text names no folder beside it, and its checkouts come by sessions.
                 if self.beside().is_some() {
-                    asked_of(&self.recorded).left.extend(folders.into_keys());
+                    asked_of(&self.recorded).left.extend(folders);
                     self.wait_for(&self.ask_for_the_kept());
                 }
             }
