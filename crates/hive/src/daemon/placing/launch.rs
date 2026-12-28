@@ -20,10 +20,9 @@
 //!   of each project that holds it (`super::line`). A run that the launch opens has spent nothing, and the
 //!   cap for each run of its project's files holds it from the start. So does the cap that the launch itself
 //!   gives that run ([`ToPlace::cap`]).
-//! - **The routes** are those of the project with the files of the folder
-//!   (`hive_router::rules::files::ways_from`). Where these make a launch wait, it is refused until they are
-//!   mended. So it is where they do not give the project the place that the home keeps of it
-//!   (`super::files::Grounds::stood`). No route is guessed.
+//! - **The routes** are those of the project with the files of the folder ([`super::door`]). Where these make a
+//!   launch wait, it is refused until they are mended. So it is where they do not give the project the place that
+//!   the home keeps of it, until the person says that it moved. No route is guessed.
 //! - **In shadow** nothing that was spent is read, since no budget is asked there: whether one holds the launch
 //!   is all that it needs.
 //! - **The accounts** are those of the person's order that have a profile ([`Listed`]). While nobody lists
@@ -49,6 +48,7 @@
 //!   ([`Uncapped`]), since it is the answer to a command.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use hive_adapter::Declaration;
 use hive_api::contract::cost::CostLine;
@@ -71,8 +71,6 @@ use hive_router::enforce::accounts::{Line, through};
 use hive_router::enforce::files::steps;
 use hive_router::enforce::{Limits, pins};
 use hive_router::rules::Rules;
-use hive_router::rules::files::ways_from;
-use hive_router::rules::stood::Stood;
 use hive_router::rules::ways::{Answer, Ways};
 use hive_router::shadow::kind;
 use hive_store::projections::cost::day::Zone;
@@ -225,7 +223,9 @@ pub struct Facts {
     /// The budget that the launch gives its run.
     gives: Option<Budget>,
     of: Weighing,
-    ways: Ways,
+    ways: Arc<Ways>,
+    /// What the person can do where the ways wait ([`super::door::Door::way_out`]).
+    way_out: Option<String>,
     accounts: Vec<Account>,
     zone: Zone,
     prices: Option<PriceTable>,
@@ -242,8 +242,8 @@ pub struct Facts {
     reads: Option<String>,
 }
 
-/// The facts of the launch `asked` in the folder `folder`, whose files `around` holds. `had` is the place that its
-/// project had, where the home keeps one. `at` is the time of the daemon, and `level` the one of the router.
+/// The facts of the launch `asked` in the folder `folder`, whose files `around` holds. `at` is the time of the
+/// daemon, and `level` the one of the router.
 ///
 /// # Errors
 ///
@@ -251,7 +251,7 @@ pub struct Facts {
 /// spent does not read.
 pub fn facts(
     asked: &ToPlace,
-    (folder, had): (&Folder, Option<&Stood>),
+    folder: &Folder,
     (at, level): (Timestamp, Level),
     around: &Around<'_>,
 ) -> Result<Facts, NoFacts> {
@@ -296,11 +296,11 @@ pub fn facts(
         looked_for(*project, places, (asked.node, around.unnamed))
     };
     let uncapped = of.uncapped.iter().map(looked).collect();
+    let (ways, way_out) = (around.stands).ways_and_way_out(asked.project, Some(at));
     let above = (runs.iter().skip(1))
         .flat_map(|run| places_of(around.tree, *run))
         .map(|place| place.folder)
         .collect();
-    let stands = around.stands;
     Ok(Facts {
         asked: asked.clone(),
         at,
@@ -309,7 +309,8 @@ pub fn facts(
         runs_whole,
         gives,
         of,
-        ways: ways_from(&stands.snapshot, asked.project, stands.own.as_ref(), had),
+        ways,
+        way_out,
         accounts: around.accounts.to_vec(),
         zone: around.zone.clone(),
         prices: around.prices.cloned(),
@@ -545,6 +546,13 @@ impl Facts {
             uncapped,
             own: &|account| listed.is_own(account),
             price_by: &|model| prices.by(model, None),
+        })
+        .map_err(|no| match (&router, &self.way_out) {
+            (Err(_), Some(way_out)) => NoLaunch {
+                words: format!("{} {way_out}", no.words),
+                ..no
+            },
+            _ => no,
         })?;
         let lacks = self.reads.clone().into_iter().chain(self.without_a_place());
         let said: Vec<String> = lacks.chain(launch.unasked).collect();

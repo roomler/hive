@@ -3495,7 +3495,6 @@ where
             projects: self.projects.clone(),
             adapters: self.adapters.clone(),
             here: self.installation.node,
-            unfiled: self.ingest.home().unfiled,
             rows: (self.rows.as_ref()).map(|rows| (Arc::clone(&rows.folds), rows.mark)),
             log: Arc::clone(&self.apart) as _,
             clock: Arc::clone(&self.clock),

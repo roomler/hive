@@ -16,15 +16,16 @@ use hive_core::placement::{Tier, TierSource};
 use hive_core::spine::{EndCause, Hosting, Shape, Trigger};
 use hive_registry::kinds::project::ProjectPath;
 use hive_router::rules::stood::Stood;
-use hive_store::contract::StoreError;
+use hive_store::contract::{Store as _, StoreError, StoreId};
 use hive_store::ingest::places::{Disk as OnDisk, Resolve as _};
 
 use super::*;
 use crate::daemon::once::{self, Acted, Once};
 use crate::daemon::parts::Serve;
+use crate::daemon::placing::door::testing::by_the_places;
 use crate::daemon::placing::laid::{LAUNCHES, Looked, Looks, Said};
 use crate::daemon::placing::world::{
-    account_id, agent_id, at, declares, link_to_folder, run_id, session_id, unlink,
+    UNFILED, account_id, agent_id, at, declares, held, link_to_folder, run_id, session_id, unlink,
 };
 use crate::daemon::served::{Command, Decided as Done, Deciding, Reply, Sent, Serving};
 use crate::enforce::launch::Left;
@@ -551,7 +552,17 @@ struct Elsewhere {
 
 impl Grounds for Elsewhere {
     fn stands(&self, place: Option<&Place>) -> Stands {
-        self.of.stands(place)
+        let stands = self.of.stands(place);
+        if !self.moved {
+            return stands;
+        }
+        let stood = Stood {
+            path: ProjectPath::new("shop/web").expect("a path"),
+            above: vec![project_id(9)],
+        };
+        let stood = [2, 3].map(|n| (project_id(n), stood.clone())).into();
+        let door = by_the_places(&stands.snapshot, project_id(UNFILED), stood);
+        Stands { door, ..stands }
     }
 
     fn types(&self, place: Option<&Place>, config: Option<&Path>) -> Types {
@@ -567,13 +578,6 @@ impl Grounds for Elsewhere {
             ..of.clone()
         };
         self.folders.iter().map(one).collect()
-    }
-
-    fn stood(&self, _: ProjectId) -> Option<Stood> {
-        self.moved.then(|| Stood {
-            path: ProjectPath::new("shop/web").expect("a path"),
-            above: vec![project_id(9)],
-        })
     }
 }
 
@@ -782,7 +786,7 @@ impl Hive {
 
     /// The daemon starts over the checkouts of the home, of which it has read none.
     fn starts_over_checkouts(&mut self) {
-        let checkouts = Checkouts::of(&self.played.home);
+        let checkouts = Checkouts::of(&self.played);
         let desk = Arc::clone(&self.played.desk);
         let hub = &mut self.played.hubbed.hub;
         hub.place_workers(desk, Arc::new(checkouts));
@@ -804,6 +808,31 @@ impl Hive {
             Arc::new(OnDisk),
             None,
         );
+        let desk = Arc::clone(&self.played.desk);
+        let hub = &mut self.played.hubbed.hub;
+        hub.place_workers(desk, watching.grounds(None));
+    }
+
+    /// The daemon starts over the files of the home and what the home keeps of a start before.
+    fn starts_again(&mut self) {
+        let facts = &self.played.hubbed.hub.installation;
+        let ids = hive_store::ingest::Home {
+            node: facts.node,
+            person: facts.person,
+            unfiled: project_id(UNFILED),
+        };
+        let watching = crate::daemon::defined::Watching::load(
+            self.played.home.home.folder(),
+            ids,
+            Arc::clone(&self.played.clock) as _,
+            Arc::new(Disk),
+            Arc::new(OnDisk),
+            None,
+        );
+        let (said, _) = crate::daemon::diagnostics::Diagnostics::new();
+        let log = MemoryStore::new(StoreId::from_uuid(uuid::Uuid::nil()));
+        let mut watching = watching.keeping(&said, || Box::new(log.reader()));
+        watching.known();
         let desk = Arc::clone(&self.played.desk);
         let hub = &mut self.played.hubbed.hub;
         hub.place_workers(desk, watching.grounds(None));
@@ -977,7 +1006,7 @@ impl Hive {
         let (began, begins) = mpsc::channel();
         let (go, goes) = mpsc::channel();
         let slow = Slow {
-            of: Checkouts::of(&self.played.home),
+            of: Checkouts::of(&self.played),
             at,
             began: Mutex::new(began),
             goes: Mutex::new(goes),
@@ -1717,6 +1746,55 @@ fn a_launch_waits_where_its_project_has_not_the_place_that_the_home_keeps_of_it(
         "{RULES}: {status} {text}"
     );
     assert_eq!((hive.held(), hive.launched()), (0, Vec::new()), "{RULES}");
+}
+
+/// The daemon starts again, and the home keeps that the project stood below another one than its file says now. Its
+/// launches wait for the person, and so does a worker of its session. While the file that keeps the places cannot be
+/// read nobody knows where the project stood, and both wait as well.
+#[test]
+fn a_launch_and_a_worker_wait_for_the_place_that_the_home_keeps_over_a_restart() {
+    let mut hive = Hive::over(Homely::new("launch-kept"), Some(Level::Enforce));
+    let till = hive.played.home.home.folder().join("till");
+    std::fs::create_dir(&till).expect("a folder of the test");
+    let listed = format!("[[workspace]]\npath = '{}'\n", till.display());
+    let file = "projects/shop/till/project.toml";
+    hive.played.home.writes(file, &declares(3, &listed));
+    hive.starts_again();
+    hive.meets("s2", &till);
+    hive.played
+        .hubbed
+        .hub
+        .launched_by(Launched::with("s2", VERSION));
+    hive.names = json!({ "project": project_id(3) });
+    let kept = crate::daemon::defined::CHECKOUTS_FILE;
+    let asks = |hive: &mut Hive, call: &str, says: Option<&str>| {
+        hive.starts_again();
+        let (status, text) = hive.launches(None);
+        let given = (status == 422, says.is_none_or(|says| text.contains(says)));
+        assert_eq!(given, (says.is_some(), true), "{RULES}: {status} {text}");
+        hive.played.session = "s2";
+        let worker = hive.played.spawns(call);
+        hive.played.session = "s1";
+        let refused = worker["permissionDecision"] == json!("deny");
+        let text = worker.to_string();
+        let given = (refused, says.is_none_or(|says| text.contains(says)));
+        assert_eq!(given, (says.is_some(), true), "{RULES}: {text}");
+    };
+    let moved = "has other projects above it than it had";
+    for (call, above, says) in [("t1", vec![1], None), ("t2", vec![2, 1], Some(moved))] {
+        let above: Vec<_> = above.into_iter().map(project_id).collect();
+        let stood = json!({ "project": project_id(3), "path": "shop/till", "above": above });
+        let text = json!({ "version": 1, "checkouts": [], "projects": [stood] });
+        hive.played.home.writes(kept, &text.to_string());
+        asks(&mut hive, call, says);
+    }
+    let holds = held(&hive.played.home.home.folder().join(kept));
+    asks(
+        &mut hive,
+        "t3",
+        Some("which keeps where the projects stood"),
+    );
+    drop(holds);
 }
 
 #[test]

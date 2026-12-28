@@ -23,12 +23,12 @@ use hive_store::projections::tree::places::Place;
 use hive_testkit::runner::home::Home as TestHome;
 use serde_json::json;
 
+use super::super::OfFiles;
 use super::*;
 use crate::daemon::diagnostics::Queue;
 use crate::daemon::hub::Checkouts;
 use crate::daemon::placing::files::tests::{LedAway, NoneLed};
-use crate::daemon::placing::worker::routes_of;
-use crate::daemon::placing::world::{link_to_folder, unlink};
+use crate::daemon::placing::world::{held, link_to_folder, unlink};
 
 mod alike;
 
@@ -748,40 +748,6 @@ fn a_file_that_another_program_has_open_is_written_later() {
     assert_eq!(world.kept(), [shop], "{RULE}");
 }
 
-/// Makes the file one that cannot be read until what it gives is dropped.
-#[cfg(windows)]
-fn held(file: &Path) -> impl Drop + use<> {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    struct Held(#[expect(dead_code, reason = "the handle is what holds")] std::fs::File);
-    impl Drop for Held {
-        fn drop(&mut self) {}
-    }
-    let mut options = std::fs::OpenOptions::new();
-    Held(
-        options
-            .read(true)
-            .share_mode(0)
-            .open(file)
-            .expect("the file"),
-    )
-}
-
-/// Makes the file one that cannot be read until what it gives is dropped.
-#[cfg(unix)]
-fn held(file: &Path) -> impl Drop + use<> {
-    use std::os::unix::fs::PermissionsExt as _;
-    struct Held(PathBuf);
-    impl Drop for Held {
-        fn drop(&mut self) {
-            let readable = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(&self.0, readable).expect("the file");
-        }
-    }
-    let none = std::fs::Permissions::from_mode(0o000);
-    std::fs::set_permissions(file, none).expect("the file");
-    Held(file.to_owned())
-}
-
 /// A file that another program holds at the start may name a checkout that lost its project file. Nothing is
 /// written over it, and the first scan that reads it brings the wait back.
 #[test]
@@ -801,7 +767,7 @@ fn a_file_that_cannot_be_read_for_a_moment_is_not_written_over() {
     }
     // Nobody knows whether the file of the checkout is lost, nor whether a project that a file declares has the
     // place that it had.
-    let nobody_knows = OfRoutes::Waits(Why::Unknown {
+    let nobody_knows = OfRoutes::Waits(Why::Forgotten {
         file: world.file().display().to_string(),
     });
     let nowhere = world.home.folder().to_owned();
@@ -809,6 +775,8 @@ fn a_file_that_cannot_be_read_for_a_moment_is_not_written_over() {
         for folder in [&shop, &other, &nowhere] {
             let given = given(&watching, &session(project, at(1)), folder);
             assert_eq!(given, nobody_knows, "{RULE}");
+            let waits = placed(&watching, project, folder);
+            assert_eq!(waits.as_ref(), Some(&nobody_knows), "{RULE}");
         }
     }
     let said = lines.taken();
@@ -1011,6 +979,8 @@ fn work_waits_for_a_kept_checkout_whose_drive_is_away() {
         let unfiled = session(ids().unfiled, at(9));
         for (facts, folder) in [(&of_shop, &far), (&of_shop, &nowhere), (&unfiled, &far)] {
             assert_eq!(given(&watching, facts, folder), unknown(&far), "{RULE}");
+            let waits = placed(&watching, facts.project, folder);
+            assert_eq!(waits, Some(unknown(&far)), "{RULE}");
         }
         for project in [ids().unfiled, id(CLIENTS)] {
             let given = given(&watching, &session(project, at(9)), &nowhere);
@@ -1070,7 +1040,7 @@ fn a_kept_checkout_that_went_without_a_daemon_leaves_the_file() {
 }
 
 /// The place of a session in `folder`, as the tree has it from what the disk says.
-fn place(folder: &Path) -> Place {
+pub(in crate::daemon::defined) fn place(folder: &Path) -> Place {
     let folder = text(folder);
     let found = Disk.resolve(&folder);
     Place {
@@ -1082,6 +1052,18 @@ fn place(folder: &Path) -> Place {
         checkout: found.checkout,
         repository: found.repository,
     }
+}
+
+/// Why a worker and a launch of `project` wait in `folder` now, or `None` where the router places them.
+pub(in crate::daemon::defined) fn placed(
+    watching: &Watching,
+    project: ProjectId,
+    folder: &Path,
+) -> Option<OfRoutes> {
+    let stands = watching.grounds(None).stands(Some(&place(folder)));
+    let now = watching.clock.now();
+    let ways = stands.ways(project, Some(now));
+    ways.waits.clone().map(OfRoutes::Waits)
 }
 
 /// A call of a worker is asked by the checkout of its session as a launch is, also once that lost its project file,
@@ -1114,10 +1096,10 @@ fn a_call_of_a_worker_knows_a_checkout_that_lost_its_file_and_since_when_it_is_o
 
 /// Nobody was in the main checkout yet, and its worktree names no parent for the shop. By each way on which the
 /// registry gets the worktree it gets the main checkout as well, to whose file the other one gives way. So the first
-/// place that is kept is the one below the clients.
+/// place that is kept is the one below the clients, and the words before a launch go by it too.
 #[test]
 fn a_worktree_comes_with_its_main_checkout_which_nobody_met() {
-    for by in ["a session", "a worker", "the file", "the log"] {
+    for by in ["a session", "a worker", "the file", "the log", "the words"] {
         let mut world = World::new("kept-unmet");
         let pin = "[default]\ntier = \"fast\"\n";
         world.write("hive-home/projects/clients/router.toml", pin);
@@ -1126,6 +1108,14 @@ fn a_worktree_comes_with_its_main_checkout_which_nobody_met() {
         let main = world.declare("main", (SHOP, "shop"), Some("clients"));
         let tree = world.worktree_of(&main, "tree", (SHOP, "shop"), None);
         let of_shop = session(id(SHOP), at(1));
+        if by == "the words" {
+            let files = OfFiles::read(&world.hive(), ids(), &FilesOnDisk, None);
+            let files = files.with_the_checkout_of(&text(&tree), &FilesOnDisk);
+            let of = (files.snapshot(), request(&of_shop));
+            let words = files.policy(&of.0, &of.1, &text(&tree));
+            assert_eq!(tier(words), Tier::Fast, "{by}: {RULE}");
+            continue;
+        }
         match by {
             "the file" => world.keep(&[&tree]),
             "the log" => world.recorded(1, &tree),
@@ -1134,7 +1124,7 @@ fn a_worktree_comes_with_its_main_checkout_which_nobody_met() {
         let (mut watching, _) = world.start_on_disk();
         match by {
             "a session" => assert_eq!(tier(given(&watching, &of_shop, &tree)), Tier::Fast),
-            "a worker" => drop(watching.grounds(None).stands(Some(&place(&tree)))),
+            "a worker" => assert_eq!(placed(&watching, id(SHOP), &tree), None, "{by}: {RULE}"),
             _ => {}
         }
         world.scan(&mut watching);
@@ -1198,6 +1188,125 @@ fn the_first_session_in_a_worktree_is_filed_as_its_main_checkout_says() {
     assert_eq!(filed, Some(id(SHOP)), "{RULE}");
 }
 
+/// A question may come after a checkout was read and before anybody noted it. It is one that came later than each
+/// session, and none of theirs.
+#[test]
+fn a_checkout_that_nobody_noted_yet_is_none_of_a_session() {
+    let world = World::new("kept-not-noted");
+    let shop = world.declare("shop", (SHOP, "shop"), None);
+    let mut watching = world.start();
+    let _ = watching.checkouts(None).below(&text(&shop));
+    world.scan(&mut watching);
+    let later = session(ids().unfiled, at(99));
+    assert_eq!(given(&watching, &later, &shop), unknown(&shop), "{RULE}");
+    watching.since.lock().expect("the times").clear();
+    let given = given(&watching, &later, &shop);
+    assert!(matches!(given, OfRoutes::By(_)), "{given:?}: {RULE}");
+}
+
+/// Work waits for a checkout that is away, and all work while the file of the checkouts cannot be read. A launch and a
+/// worker are told which it is and what helps, each by its path.
+#[test]
+fn a_wait_for_what_the_home_keeps_names_the_way_out_of_it() {
+    let world = World::new("kept-way-out");
+    let far = world.declare("drive/far", (SHOP, "shop"), None);
+    let mut watching = world.start();
+    let _ = watching.checkouts(None).below(&text(&far));
+    world.scan(&mut watching);
+    let place = place(&far);
+    let asks = |watching: &Watching| {
+        let stands = watching.grounds(None).stands(Some(&place));
+        let (ways, way_out) = stands.ways_and_way_out(id(SHOP), Some(at(1)));
+        (ways.waits.clone(), way_out)
+    };
+    assert_eq!(asks(&watching), (None, None), "{RULE}");
+    std::fs::remove_file(project_file(&far)).expect("the file goes");
+    world.scan(&mut watching);
+    let (waits, way_out) = asks(&watching);
+    assert!(waits.is_some(), "{RULE}");
+    assert_eq!(way_out, None, "its words name the file to bring back");
+    world.declare("drive/far", (SHOP, "shop"), None);
+    world.scan(&mut watching);
+    drop(watching);
+
+    let unread = held(&world.file());
+    let (watching, _) = world.start_on_disk();
+    let file = world.file().display().to_string();
+    let (waits, way_out) = asks(&watching);
+    assert_eq!(waits, Some(Why::Forgotten { file: file.clone() }), "{RULE}");
+    let way_out = way_out.expect("a way out");
+    assert!(way_out.contains(&file), "{way_out}");
+    assert!(way_out.contains("the right to read"), "{way_out}");
+    drop((unread, watching));
+
+    let drive = world.home.folder().join("drive");
+    std::fs::rename(&drive, world.home.folder().join("away")).expect("the drive goes");
+    let (watching, _) = world.start_on_disk();
+    let (waits, way_out) = asks(&watching);
+    assert_eq!(waits.map(OfRoutes::Waits), Some(unknown(&far)), "{RULE}");
+    let way_out = way_out.expect("a way out");
+    let names = format!("The checkout {} has given", far.display());
+    assert!(way_out.starts_with(&names), "{way_out}");
+    assert!(way_out.contains("once its drive is back"), "{way_out}");
+    assert!(way_out.ends_with(&format!("out of {file}.")), "{way_out}");
+}
+
+/// A session is filed under no project, since the file of its checkout did not load, and the checkout goes with its
+/// folder. No file that is mended helps it then, so a worker of it is told what does.
+#[test]
+fn a_wait_in_a_checkout_that_is_gone_names_what_ends_it() {
+    let world = World::new("kept-gone-way-out");
+    let [shop, clone] = ["shop", "clone"].map(|one| world.declare(one, (SHOP, "shop"), None));
+    let mut watching = world.start();
+    for one in [&shop, &clone] {
+        let _ = watching.checkouts(None).below(&text(one));
+    }
+    std::fs::write(project_file(&shop), "id = ").expect("the file breaks");
+    world.scan(&mut watching);
+    let (here, elsewhere) = (place(&shop), place(&clone));
+    let began = world.clock.now();
+    let asks = |watching: &Watching, place: &Place, project: ProjectId| {
+        let stands = watching.grounds(None).stands(Some(place));
+        let (ways, way_out) = stands.ways_and_way_out(project, Some(began));
+        (ways.waits.clone().map(OfRoutes::Waits), way_out)
+    };
+    let of_none = |watching: &Watching| asks(watching, &here, ids().unfiled);
+    assert_eq!(of_none(&watching), (Some(unknown(&shop)), None), "{RULE}");
+
+    std::fs::remove_dir_all(&shop).expect("the folder goes");
+    world.scan(&mut watching);
+    let (waits, way_out) = of_none(&watching);
+    assert_eq!(waits, Some(unknown(&shop)), "{RULE}");
+    let way_out = way_out.expect("a way out");
+    let names = format!("The checkout {} is gone with its folder.", shop.display());
+    assert!(way_out.starts_with(&names), "{way_out}");
+    let new = asks(&watching, &elsewhere, id(SHOP));
+    assert!(
+        way_out.contains("A new session in another folder"),
+        "{way_out}"
+    );
+    assert_eq!(new, (None, None), "a new session there: {RULE}");
+
+    world.declare("shop", (SHOP, "shop"), None);
+    world.scan(&mut watching);
+    assert!(
+        way_out.contains("also where the folder comes back"),
+        "{way_out}"
+    );
+    assert_eq!(
+        of_none(&watching).0,
+        Some(unknown(&shop)),
+        "it is back: {RULE}"
+    );
+
+    std::fs::remove_dir_all(&shop).expect("the folder goes");
+    world.scan(&mut watching);
+    drop(watching);
+    let (watching, _) = world.start_on_disk();
+    assert!(way_out.contains("started the daemon again"), "{way_out}");
+    assert_eq!(of_none(&watching), (None, None), "after a restart: {RULE}");
+}
+
 /// Two checkouts disagree about what stands above their project, so the tree has no place for it, and the first session
 /// in the second one is filed under none. Its checkout came with it, and is no folder whose file came later: a launch
 /// waits there, and so does a worker.
@@ -1223,7 +1332,7 @@ fn the_first_session_in_a_checkout_that_disagrees_is_not_placed_by_the_installat
     let first = session(ids().unfiled, began);
     assert_eq!(given(&watching, &first, &two), unknown(&two), "{RULE}");
     let stands = watching.grounds(None).stands(Some(&place(&two)));
-    let ways = routes_of(&stands, (first.project, ids().unfiled), Some(began));
+    let ways = stands.ways(first.project, Some(began));
     let worker = ways.of(&request(&first), &|_| 0);
     assert_eq!(OfRoutes::from(worker), unknown(&two), "{RULE}");
 }
@@ -1700,6 +1809,84 @@ impl Files for Counted {
     fn read_here(&self, file: &Path) -> io::Result<Vec<u8>> {
         FilesOnDisk.read_here(file)
     }
+}
+
+/// The disk, and how often a folder is asked for on it.
+struct Resolved(AtomicU64);
+
+impl Resolve for Resolved {
+    fn system(&self) -> System {
+        Disk.system()
+    }
+
+    fn resolve(&self, folder: &Folder) -> Resolution {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Disk.resolve(folder)
+    }
+
+    fn stands(&self, path: &str) -> Stands {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Disk.stands(path)
+    }
+}
+
+/// The hook of a call of a worker waits while its files are read. What that asks of the disk grows neither with the
+/// folders that the home lists nor with the checkouts that the start read, also in a repository below a checkout, and
+/// from the first call after a start or a scan on: both ask for the folders on their own thread.
+#[test]
+fn a_call_of_a_worker_asks_for_no_other_checkout_and_no_folder_that_the_home_lists() {
+    let asked = |count: usize| {
+        let world = World::new("kept-listed");
+        let plain = world.declare("plain", (CLIENTS, "clients"), None);
+        let desk = plain.join("desk");
+        std::fs::create_dir_all(desk.join(".git")).expect("a repository");
+        let mut listed = format!("id = \"{}\"\n", id(SHOP));
+        let mut kept = vec![plain];
+        for number in 0..count {
+            let folder = world.home.folder().join(format!("beside-{number}"));
+            listed += &format!("\n[[workspace]]\npath = '{}'\n", folder.display());
+            let many = format!("many-{number}");
+            let file =
+                format!("id = \"019af463-8f9b-7009-8203-{number:012}\"\nname = \"{many}\"\n");
+            world.write(&format!("{many}/.hive/project.toml"), &file);
+            let many = world.home.folder().join(many);
+            kept.push(FilesOnDisk.canonical(&many).expect("a folder"));
+        }
+        let of_the_home = "hive-home/projects/shop/project.toml";
+        world.write(of_the_home, &listed);
+        world.keep(&kept.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+        let files = Arc::new(Counted(AtomicU64::new(0)));
+        let places = Arc::new(Resolved(AtomicU64::new(0)));
+        let (mut watching, _) = world.start_on(
+            Arc::clone(&files) as Arc<dyn Files>,
+            Arc::clone(&places) as Arc<dyn Resolve>,
+        );
+        looked(&watching);
+        watching.defined();
+        assert_eq!(watching.registry().repositories().len(), count + 1);
+        let made = |watching: &Watching| {
+            let (snapshot, made) = (watching.current(), watching.policied.lock());
+            let made = made.expect("the policies");
+            made.as_ref()
+                .is_some_and(|made| Arc::ptr_eq(&made.snapshot, &snapshot))
+        };
+        assert!(made(&watching), "the start makes the policies: {RULE}");
+        let (grounds, place) = (watching.grounds(None), place(&desk));
+        let asked = || [&files.0, &places.0].map(|asked| asked.load(Ordering::SeqCst));
+        let call = || {
+            let before = asked();
+            let ways = grounds.stands(Some(&place)).ways(id(SHOP), Some(at(1)));
+            assert_eq!(ways.waits, None, "{RULE}");
+            let after = asked();
+            [after[0] - before[0], after[1] - before[1]]
+        };
+        let of_the_start = [call(), call()];
+        world.write(of_the_home, &format!("{listed}\n"));
+        world.scan(&mut watching);
+        assert!(made(&watching), "the scan makes the policies: {RULE}");
+        [of_the_start, [call(), call()]]
+    };
+    assert_eq!(asked(2), asked(40), "{RULE}");
 }
 
 /// What a start asks grows with the checkouts, and not with their square.

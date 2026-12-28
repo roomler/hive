@@ -6,11 +6,12 @@
 //! stands above a project. A session can write in its own checkout, and what it writes there never takes
 //! a limit off. So the widest reading holds. A project stands below
 //!
-//! - its parent in each project tree that the daemon had since it started, and
+//! - its parent in each project tree that the daemon had since it started,
 //! - each project whose path one of its files names as the one above it, also where the files of the
 //!   project disagree and the tree leaves it out, and where one named it before and does so no more. Where
 //!   no file declares that path the nearest above it counts, as it does for the limits
-//!   (`hive_router::enforce::files`).
+//!   (`hive_router::enforce::files`), and
+//! - each project above it in the place that the home keeps of it (`hive_router::rules::stood`).
 //!
 //! **The work of a run** is held as well by the project that the main checkout of its repository
 //! declares nearest to its place ([`super::files`]), where that is another than the one of the run: its
@@ -29,9 +30,11 @@
 //! place yet, so nobody knows which budget its work counts in. The facts of a worker name each whose work
 //! of the day may be missing in one (`super::worker`).
 //!
-//! **What is learned is in memory.** After a restart a project stands where the files and the tree of
-//! then say. So a project that the person moved is held by the one that it left until the daemon starts
-//! again, and the daemon says so where that holds a worker ([`Lines::left`]).
+//! **What is learned is in memory**, but for the kept places. After a restart a project stands where the files,
+//! the tree and the kept place of then say. A project that a file moved keeps its kept place until the person
+//! says that it moved, so the one that it left holds it over a restart too. Once the person said so, that one
+//! holds it until the daemon starts again. The daemon says so where that holds a worker or a launch
+//! ([`Lines::left`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -40,6 +43,7 @@ use hive_core::id::{ProjectId, RunId};
 use hive_core::spine::Project;
 use hive_registry::kinds::project::{ProjectKind, project_of};
 use hive_registry::registry::Snapshot;
+use hive_router::rules::stood::Stood;
 
 use super::files::Stands;
 
@@ -56,6 +60,8 @@ pub struct Lines {
     given: BTreeSet<ProjectId>,
     /// The files that were read last.
     snapshot: Option<Arc<Snapshot>>,
+    /// The places that the home kept, as they were read last.
+    stood: BTreeMap<ProjectId, Stood>,
     /// How many trees were read.
     trees: usize,
 }
@@ -68,8 +74,10 @@ impl Lines {
         trees: impl ExactSizeIterator<Item = &'a [Project]>,
         stands: &Stands,
     ) {
+        let stood = stands.door.stood();
         let same = |known: &Arc<Snapshot>| Arc::ptr_eq(known, &stands.snapshot);
-        if self.trees == trees.len() && self.snapshot.as_ref().is_some_and(same) {
+        let same = self.snapshot.as_ref().is_some_and(same) && self.stood == *stood;
+        if self.trees == trees.len() && same {
             return;
         }
         self.trees = trees.len();
@@ -86,6 +94,12 @@ impl Lines {
         for (project, above) in &self.now {
             let known = self.above.entry(*project).or_default();
             known.extend(above);
+        }
+        if self.stood != *stood {
+            self.stood.clone_from(stood);
+        }
+        for (below, over) in right_above(stood) {
+            self.above.entry(below).or_default().insert(over);
         }
         let files = stands.snapshot.all::<ProjectKind>();
         self.given.extend(files.iter().map(|one| one.definition.id));
@@ -137,9 +151,9 @@ impl Lines {
             own: None,
             roots: Vec::new(),
             mains: Vec::new(),
-            listed: None,
             alone: true,
             is_nowhere: false,
+            door: super::door::testing::by_the_files(&Arc::default()),
         };
         self.learn(trees.iter().map(Vec::as_slice), &stands);
     }
@@ -149,8 +163,8 @@ impl Lines {
         self.beside.keys().copied()
     }
 
-    /// Of [`Self::of`], each that no file and no tree of now gives, so that the work would not be held
-    /// by it after a restart of the daemon.
+    /// Of [`Self::of`], each that no file and no tree of now gives, so that the work is held by it for the place
+    /// that its project had alone.
     pub fn left(&self, run: RunId, project: ProjectId, tree: &[Project]) -> Vec<ProjectId> {
         let mut now = self.now.clone();
         for one in tree {
@@ -182,6 +196,23 @@ fn walk(
     line
 }
 
+/// Each project that stood below another, with that one, by the kept places `stood`. One above a project may have
+/// moved since with the word of the person: then its own place says what stands above it.
+fn right_above(stood: &BTreeMap<ProjectId, Stood>) -> Vec<(ProjectId, ProjectId)> {
+    let mut right_above = Vec::new();
+    for (project, place) in stood {
+        let mut below = *project;
+        for over in &place.above {
+            right_above.push((below, *over));
+            if stood.contains_key(over) {
+                break;
+            }
+            below = *over;
+        }
+    }
+    right_above
+}
+
 /// Each project that a file of a project names right above it: those declared at the path above, or at the
 /// nearest path above that one that a file declares.
 fn by_the_files(snapshot: &Snapshot) -> BTreeMap<ProjectId, BTreeSet<ProjectId>> {
@@ -210,7 +241,9 @@ mod tests {
     use hive_core::id::RANDOM_BYTES;
     use hive_core::spine::ProjectFields;
     use hive_core::time::Timestamp;
+    use hive_registry::kinds::project::ProjectPath;
 
+    use super::super::door::testing::{by_the_files, by_the_places};
     use super::super::world::{World, declares, project_id};
     use super::*;
 
@@ -247,9 +280,9 @@ mod tests {
             own: None,
             roots: Vec::new(),
             mains: Vec::new(),
-            listed: None,
             alone: true,
             is_nowhere: false,
+            door: by_the_files(&Arc::default()),
         };
         lines.learn(trees.iter().map(Vec::as_slice), &stands);
         lines
@@ -278,6 +311,40 @@ mod tests {
         assert_eq!(held.of(run(), id(1)), [id(1)], "{RULES}");
     }
 
+    /// The home keeps that the project 3 stood below the project 2 and that one below the project 1. No tree and no
+    /// file says it, as after a restart.
+    #[test]
+    fn a_project_is_held_by_those_above_it_in_the_place_that_is_kept() {
+        let stood = |n: u8, above: &[u8]| {
+            let place = Stood {
+                path: ProjectPath::new(&format!("project-{n}")).expect("a path"),
+                above: above.iter().copied().map(id).collect(),
+            };
+            (id(n), place)
+        };
+        let (mut held, snapshot) = (lines(&[]), Arc::default());
+        let mut learns = |places: Vec<(ProjectId, Stood)>| {
+            let stands = Stands {
+                door: by_the_places(&snapshot, id(9), places.into_iter().collect()),
+                snapshot: Arc::clone(&snapshot),
+                own: None,
+                roots: Vec::new(),
+                mains: Vec::new(),
+                alone: true,
+                is_nowhere: false,
+            };
+            held.learn(core::iter::empty(), &stands);
+            (held.of(run(), id(3)), held.left(run(), id(3), &[]))
+        };
+        let (own, all) = ([id(3)], [id(3), id(2), id(1)]);
+        assert_eq!(learns(Vec::new()), (own.to_vec(), Vec::new()), "{RULES}");
+        // The project 2 moved to the top with the word of the person.
+        let both = learns(vec![stood(3, &[2, 1]), stood(2, &[])]);
+        assert_eq!(both, (all[..2].to_vec(), vec![id(2)]), "{RULES}");
+        let alone = learns(vec![stood(3, &[2, 1])]);
+        assert_eq!(alone, (all.to_vec(), all[1..].to_vec()), "{RULES}");
+    }
+
     /// The daemon has no tree yet.
     #[test]
     fn a_file_alone_gives_a_project_a_place() {
@@ -289,9 +356,9 @@ mod tests {
             own: None,
             roots: Vec::new(),
             mains: Vec::new(),
-            listed: None,
             alone: true,
             is_nowhere: false,
+            door: by_the_files(&world.registry().current()),
         };
         held.learn([].into_iter(), &stands);
         assert!(held.gives(project_id(2)), "{RULES}");
@@ -312,9 +379,9 @@ mod tests {
             own: None,
             roots: Vec::new(),
             mains: Vec::new(),
-            listed: None,
             alone: true,
             is_nowhere: false,
+            door: by_the_files(&world.registry().current()),
         };
         held.learn(core::iter::empty(), &stands);
         assert_eq!(held.of(run(), web), [web, shop], "{RULES}");
@@ -339,9 +406,9 @@ mod tests {
                 own: own.map(origin),
                 roots: Vec::new(),
                 mains: mains.iter().copied().map(origin).collect(),
-                listed: None,
                 alone,
                 is_nowhere: false,
+                door: by_the_files(&snapshot),
             };
             held.learn_run(run(), id(8), &stands);
             held.of(run(), id(8))

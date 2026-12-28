@@ -3,9 +3,9 @@
 //! spent and what is held of it ([`spent`]), the sums of that from one ask to the next ([`kept`]), the
 //! prices that it is weighed by ([`prices`]), the definition files that stand for a piece of work
 //! ([`files`]), by its folder as it came and not as the log shows it ([`came`]), the runs and the projects
-//! that hold it ([`runs`], [`line`]), and the types of workers that a session can call ([`types`]). The files
-//! are read before the hub takes a hook ([`laid`]). The words of the item that a reached budget raises stand in
-//! [`item`], and the command that sets a budget in [`setting`].
+//! that hold it ([`runs`], [`line`]), the one way to its routes ([`door`]), and the types of workers that a
+//! session can call ([`types`]). The files are read before the hub takes a hook ([`laid`]). The words of the
+//! item that a reached budget raises stand in [`item`], and the command that sets a budget in [`setting`].
 //! A worker ([`worker`]) and a launch ([`launch`]) are asked about with all of that.
 //!
 //! Nothing here decides: the router does, and `crate::enforce` says what becomes of each.
@@ -13,6 +13,7 @@
 pub mod budgets;
 pub mod came;
 pub mod desk;
+pub mod door;
 pub mod files;
 pub mod item;
 pub mod kept;

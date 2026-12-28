@@ -16,6 +16,7 @@ use hive_store::contract::{
 use hive_store::projections::cost::day::Zone;
 use serde_json::json;
 
+use super::super::door::testing::by_the_files;
 use super::super::files::{self, Not, Worktrees};
 use super::super::world::{
     World, account_id, agent_id, at, declares, node, project_id, run_id, session_id,
@@ -98,7 +99,7 @@ fn held(world: &World) -> Lines {
     };
     let registry = Mutex::new(world.registry());
     let nowhere = (None, &Worktrees::default());
-    let stands = files::stands(&registry, &Disk, not, nowhere, &mut || {});
+    let stands = files::stands(&registry, &Disk, not, nowhere, &mut || {}, &by_the_files);
     let trees = [hive_registry::kinds::project::tree(&stands.snapshot).projects];
     let mut held = Lines::default();
     held.learn(trees.iter().map(Vec::as_slice), &stands);

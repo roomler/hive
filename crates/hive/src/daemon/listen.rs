@@ -15058,9 +15058,9 @@ mod tests {
                 own: None,
                 roots: Vec::new(),
                 mains: Vec::new(),
-                listed: None,
                 alone: true,
                 is_nowhere: false,
+                door: crate::daemon::placing::door::testing::by_the_files(&self.snapshot),
             }
         }
 

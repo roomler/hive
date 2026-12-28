@@ -8,10 +8,13 @@ use hive_registry::file::{Disk, Files};
 use hive_registry::kinds::project::{self, ProjectPath};
 use hive_router::budget::{Budget, Spending};
 use hive_router::enforce::account_of;
+use hive_router::rules::stood::Stood;
+use hive_router::rules::ways::Why;
 use hive_store::projections::tree::Tree;
 
 use super::super::budgets::Told;
 use super::super::desk::{Back, Desk, Went};
+use super::super::door::testing::WAY_OUT;
 use super::super::world::{
     World, agent_id, at, declares, node, project_id, run_id, session_id, spawn,
 };
@@ -58,7 +61,7 @@ fn joining(n: u8) -> ToPlace {
 
 /// The facts of a launch in the world at `enforce`, which both sums say alike.
 fn known(world: &World, asked: &ToPlace, minutes: i64) -> Facts {
-    let (facts, by_the_sums) = known_at(world, asked, (minutes, Level::Enforce), None);
+    let (facts, by_the_sums) = known_at(world, asked, (minutes, Level::Enforce));
     let spent = |facts: &Facts| {
         let holds = Holds::default();
         let weighed = Weighed {
@@ -82,15 +85,14 @@ fn known(world: &World, asked: &ToPlace, minutes: i64) -> Facts {
     facts
 }
 
-/// The facts of a launch at `level` into a project that had the place `had`, by each of the two sums.
+/// The facts of a launch at `level`, by each of the two sums.
 fn known_at(
     world: &World,
     asked: &ToPlace,
     (minutes, level): (i64, Level),
-    had: Option<&Stood>,
 ) -> (Result<Facts, NoFacts>, Option<Result<Facts, NoFacts>>) {
     let at = (at(minutes), level);
-    world.asks(|around| facts(asked, (&world.place(), had), at, around))
+    world.asks(|around| facts(asked, &world.place(), at, around))
 }
 
 /// What becomes of the launch on the desk, where nothing that is held is done, and what takes it back.
@@ -264,7 +266,7 @@ fn a_launch_into_a_run_is_held_by_the_budgets_of_the_runs_above_it() {
         run: run_id(77),
         ..joining(1)
     };
-    let why = |asked| known_at(&world, asked, (10, Level::Enforce), None).0.err();
+    let why = |asked| known_at(&world, asked, (10, Level::Enforce)).0.err();
     assert_eq!(why(&lost), Some(NoFacts::Unknown), "{RULES}");
     // Nor does a launch into another project join it.
     let other = ToPlace {
@@ -364,7 +366,7 @@ fn a_run_above_a_launch_of_whose_project_no_file_was_read_refuses_it_at_enforce_
     ] {
         let world = of(folder, unnamed);
         let at_level = |level| {
-            let (facts, _) = known_at(&world, &below, (10, level), None);
+            let (facts, _) = known_at(&world, &below, (10, level));
             let facts = facts.expect("the facts of a test");
             facts.outcome(level, &NoneListed, &Holds::default())
         };
@@ -550,7 +552,7 @@ fn in_shadow_nothing_that_was_spent_is_read() {
     let mut world = at_the_last("launch-shadow-spend");
     world.no_spend = true;
     let refusal = |level| {
-        let (facts, _) = known_at(&world, &launch(1), (10, level), None);
+        let (facts, _) = known_at(&world, &launch(1), (10, level));
         let facts = facts.map_err(|why| unjudged(&why))?;
         facts.outcome(level, &NoneListed, &Holds::default())
     };
@@ -564,22 +566,40 @@ fn in_shadow_nothing_that_was_spent_is_read() {
 /// The files name other projects above this one than it had, so its pins may be gone.
 #[test]
 fn a_launch_into_a_project_that_moved_waits_for_the_person() {
-    let world = World::new("launch-stood");
-    let had = |above: Vec<ProjectId>| Stood {
-        path: ProjectPath::new("shop/web").expect("a path"),
-        above,
-    };
-    let of = |had: &Stood, level| {
-        let (facts, _) = known_at(&world, &launch(1), (10, level), Some(had));
+    let mut world = World::new("launch-stood");
+    let mut of = |above: &[u8], level| {
+        let stood = Stood {
+            path: ProjectPath::new("shop/web").expect("a path"),
+            above: above.iter().copied().map(project_id).collect(),
+        };
+        world.stood = [(project_id(2), stood)].into();
+        let (facts, _) = known_at(&world, &launch(1), (10, level));
         let facts = facts.expect("the facts of a test");
         facts.outcome(level, &NoneListed, &Holds::default())
     };
     for level in [Level::Shadow, Level::Advise, Level::Enforce] {
-        assert!(of(&had(vec![project_id(1)]), level).is_ok(), "{RULES}");
-        let no = of(&had(vec![project_id(1), project_id(9)]), level).expect_err("it moved");
+        assert!(of(&[1], level).is_ok(), "{RULES}");
+        let no = of(&[1, 9], level).expect_err("it moved");
         let says = "the project shop/web has other projects above it than it had";
         assert!(no.words.contains(says), "{}: {RULES}", no.words);
         assert_eq!(no.record, None, "{RULES}");
+    }
+}
+
+/// Nobody can judge a launch into a checkout that is away, or while the file of the checkouts cannot be read. It is
+/// refused at every level, and its words name the file and what helps.
+#[test]
+fn a_launch_that_waits_for_what_the_home_keeps_is_refused_with_the_way_out() {
+    let mut world = World::new("launch-way-out");
+    let file = "/far/file".to_owned();
+    for why in [Why::Unknown { file: file.clone() }, Why::Forgotten { file }] {
+        world.waits = Some(why.clone());
+        for level in [Level::Shadow, Level::Advise, Level::Enforce] {
+            let no = outcome_of(&world, &launch(1), level).expect_err("nobody can judge it");
+            assert!(no.words.contains(&why.to_string()), "{}: {RULES}", no.words);
+            assert!(no.words.ends_with(WAY_OUT), "{}: {RULES}", no.words);
+            assert_eq!(no.record, None, "{RULES}");
+        }
     }
 }
 

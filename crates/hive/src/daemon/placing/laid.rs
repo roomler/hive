@@ -466,6 +466,7 @@ mod tests {
     use hive_testkit::runner::home::Home as TestHome;
     use serde_json::{Value, json};
 
+    use super::super::door::testing::by_the_files;
     use super::super::world::{self, World};
     use super::*;
     use crate::daemon::diagnostics::Diagnostics;
@@ -570,9 +571,9 @@ mod tests {
                     own: None,
                     roots: Vec::new(),
                     mains: Vec::new(),
-                    listed: None,
                     alone: true,
                     is_nowhere,
+                    door: by_the_files(&world.registry().current()),
                 },
                 places: Mutex::default(),
             });

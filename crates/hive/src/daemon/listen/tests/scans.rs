@@ -84,7 +84,10 @@ fn nothing_is_taken_of_a_scan_in_which_the_home_went() {
 #[test]
 fn no_confirmed_folder_is_read_or_looked_at_for_a_home_that_went() {
     let test = TestHome::new("folders-of-another").expect("a home of the test");
-    let [home, shop, work] = ["home", "shop", "work"].map(|name| test.folder().join(name));
+    // By no link, as the folder for temporary files is one on macOS: a listed folder that comes behind a link leads
+    // elsewhere than it did, and that is said.
+    let folder = fs::canonicalize(test.folder()).expect("the folder of the test");
+    let [home, shop, work] = ["home", "shop", "work"].map(|name| folder.join(name));
     fs::create_dir_all(shop.join(".git")).expect("a repository");
     let named = format!("{}name = \"shop\"\n", id(2));
     declare(&shop, ".hive/project.toml", &named);

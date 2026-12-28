@@ -19,9 +19,9 @@
 //! `.hive/` was read.
 //!
 //! The scan writes it, on its own thread, where the checkouts are others than the file says. While it does, and
-//! while a confirmation of the person is written, the lock of the places ([`super::moves`]) is held and no other,
-//! so whoever asks for a policy meanwhile waits for that write. It is written whole beside its place and then moved
-//! onto it. So a checkout is kept from the scan after its first session on, and a write that failed is tried again
+//! while a confirmation of the person is written, a lock of the writes alone is held (`moves::Moves::writing`): each
+//! worker and each launch asks for the places, and none waits for the disk. It is written whole beside its place and
+//! then moved onto it. So a checkout is kept from the scan after its first session on, and a write that failed is tried again
 //! by each scan and said once. A daemon that ends before that scan keeps the checkout by its next session, and does
 //! not know that its file had not loaded. A file that goes while the daemon runs is written again by the next scan. Where
 //! the home itself went, or another stands at its path, nothing is written: the daemon stops then
@@ -35,14 +35,15 @@
 //! daemon says.
 //!
 //! What waited for the files of a checkout that is gone is asked again without it: after a restart its project is
-//! one that no file declares.
+//! one that no file declares. A checkout whose folder goes while the daemon runs is a root until that ends, and holds
+//! no work from the next scan on either (`super::gone_in`), as after a restart.
 //!
 //! # Since when
 //!
 //! A session that started in a folder without a project file stays in the project for unfiled work, and is
 //! placed as before once a file comes ([`super::Policied`]). One that started in a checkout whose file did not
 //! load at that moment is filed there too, but the pins above its project are lost, so it waits. The time since
-//! which a folder is a checkout tells the two apart ([`before`]). A checkout whose file did not load when it
+//! which a folder is a checkout tells the two apart ([`noted`]). A checkout whose file did not load when it
 //! came is one since ever: a session may have broken it before. So is one whose project had no place in the tree then,
 //! as where its file disagrees with another one: the session that brought it is filed as unfiled work as well, and the
 //! pins above its project would be lost.
@@ -121,6 +122,7 @@ use super::Watching;
 use super::moves::{self, Answered, Places};
 use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::home::{NotOwn, held_by_none, read_own, write_in_its_home};
+use crate::daemon::placing::files::Worktrees;
 
 /// The name of the file of the home that keeps the checkouts.
 pub const CHECKOUTS_FILE: &str = "checkouts.json";
@@ -136,7 +138,7 @@ const VERSION: u32 = 1;
 const FILE_MOST: usize = 1024 * 1024;
 
 /// How long a start waits for the kept checkouts.
-const WITHIN: Duration = Duration::from_secs(2);
+pub(super) const WITHIN: Duration = Duration::from_secs(2);
 
 /// How many kept checkouts a start or a scan asks for at a time. Each scan asks for as many again, so that
 /// those that do not answer hold up the others for a scan each time.
@@ -278,7 +280,7 @@ impl Contents {
 pub(super) type Since = Arc<Mutex<BTreeMap<PathBuf, Timestamp>>>;
 
 /// The time of a checkout that is one since ever.
-fn ever() -> Timestamp {
+pub(super) fn ever() -> Timestamp {
     Timestamp::from_unix_millis(0).expect("the first time")
 }
 
@@ -299,11 +301,6 @@ fn is_due(from: Timestamp, now: Timestamp) -> bool {
 pub(super) fn noted(since: &Since, checkout: &Path) -> Option<Timestamp> {
     let since = since.lock().unwrap_or_else(PoisonError::into_inner);
     since.get(checkout).copied()
-}
-
-/// Whether `checkout` was one before `started`.
-pub(super) fn before(since: &Since, checkout: &Path, started: Timestamp) -> bool {
-    noted(since, checkout).is_some_and(|since| since < started)
 }
 
 /// Notes that `checkout` is one since `now`, where it is not known since before, or since ever where its
@@ -361,24 +358,25 @@ pub(super) struct Away {
     key: String,
 }
 
-/// Whether a checkout with the key `key` is one of `away`.
-pub(super) fn is_away(away: &BTreeMap<PathBuf, Away>, key: &str) -> bool {
-    away.values().any(|one| one.key == key)
+/// The checkout of `away` with the key `key`.
+pub(super) fn away_at<'a>(away: &'a BTreeMap<PathBuf, Away>, key: &str) -> Option<&'a Path> {
+    let (checkout, _) = away.iter().find(|(_, one)| one.key == key)?;
+    Some(checkout)
 }
 
-/// The project file for which work waits: that of the checkout of `away` in which it runs, by the spelling `own`, or
-/// of the one that `declared` gives `project`, which no file declares now.
+/// The project file for which work waits: that of the checkout `own` of `away` in which it runs, or of the one that
+/// `declared` gives `project`, which no file declares now.
 pub(super) fn awaited(
     away: &BTreeMap<PathBuf, Away>,
     declared: &BTreeMap<PathBuf, ProjectId>,
-    own: Option<&str>,
+    own: Option<&Path>,
     project: Option<ProjectId>,
 ) -> Option<String> {
-    let named = (own.is_some()).then(|| away.iter().find(|(_, one)| Some(one.key.as_str()) == own));
-    let declares = |checkout| project.is_some() && declared.get(checkout).copied() == project;
-    let declared = || away.iter().find(|(checkout, _)| declares(*checkout));
-    let (checkout, _) = named.flatten().or_else(declared)?;
-    let folder = Root::Repository(checkout.clone()).folder();
+    let declares =
+        |checkout: &&Path| project.is_some() && declared.get(*checkout).copied() == project;
+    let declared = || away.keys().map(PathBuf::as_path).find(declares);
+    let checkout = own.or_else(declared)?;
+    let folder = Root::Repository(checkout.to_owned()).folder();
     Some(folder.join("project.toml").display().to_string())
 }
 
@@ -503,6 +501,7 @@ struct Looking {
     person: Option<PathBuf>,
     added: Arc<AtomicU64>,
     gone: Arc<AtomicU64>,
+    known: Arc<Worktrees>,
     /// The checkouts that were read and are to be added.
     read: Arc<Mutex<Vec<(PathBuf, CheckoutRead)>>>,
     /// Held by the thread that adds them.
@@ -630,6 +629,8 @@ impl Looking {
                 }
                 came(&self.since, checkout, now, &added.snapshot);
                 remembered_no_more(&self.remembered, checkout);
+                // The first call of a worker then asks for none of them.
+                self.known.meets(self.files.as_ref(), checkout);
             }
         }
     }
@@ -760,6 +761,20 @@ impl Watching {
             keeping.asked = Mutex::new(Some(asked));
         }
         self
+    }
+
+    /// Takes what the home keeps, for a command line, which writes nothing there, and waits `within` at the most until
+    /// each kept checkout gave an answer. While the file cannot be read all work waits, as in the daemon. Where there
+    /// is none of its form, nothing is taken from the log.
+    pub(super) fn recall(&mut self, within: Duration) {
+        match read(&self.home) {
+            Found::Kept(kept) => {
+                self.remember(kept);
+                let _ = self.ask_for_the_kept().recv_timeout(within);
+            }
+            Found::Unread(_) => self.unread.store(true, Ordering::SeqCst),
+            Found::Nothing | Found::Broken(_) => {}
+        }
     }
 
     /// Waits [`WITHIN`] at the most until each kept checkout gave an answer that the start asked for. What the
@@ -896,6 +911,7 @@ impl Watching {
             person: self.person.clone(),
             added: Arc::clone(&self.added),
             gone: Arc::clone(&self.gone),
+            known: Arc::clone(&self.known),
             read: Arc::default(),
             adding: Arc::default(),
         })
@@ -1021,10 +1037,15 @@ impl Watching {
         };
         let place = self.home.join(CHECKOUTS_FILE);
         let missing = matches!(std::fs::symlink_metadata(place), Err(error) if error.kind() == io::ErrorKind::NotFound);
-        // A confirmation writes the file as well.
-        let mut shared = (self.moves.held.lock()).unwrap_or_else(PoisonError::into_inner);
-        let held = Contents::of(held, Arc::clone(&shared.places), shared.answers.clone());
-        shared.checkouts = Some(held.checkouts.clone());
+        // A confirmation writes the file as well. The places are held for the copy alone, since each worker and each
+        // launch asks for them.
+        let _alone = (self.moves.writing.lock()).unwrap_or_else(PoisonError::into_inner);
+        let held = {
+            let mut shared = (self.moves.held.lock()).unwrap_or_else(PoisonError::into_inner);
+            let held = Contents::of(held, Arc::clone(&shared.places), shared.answers.clone());
+            shared.checkouts = Some(held.checkouts.clone());
+            held
+        };
         if keeping.written.as_ref() == Some(&held) && !missing {
             return;
         }

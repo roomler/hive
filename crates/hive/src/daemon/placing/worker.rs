@@ -18,11 +18,11 @@
 //!   whose file may cap it. The worker starts all the same, held to the rest, and the coordinator reads which
 //!   project it is;
 //! - **the policy** is the one of the project with the routes of the checkout that the session runs
-//!   in, as a launch has it (`hive_router::rules::ways`). Where the files of the project give it more than one, it is
-//!   the way by which this worker is placed, with its pins. Where a launch there waits for these files, or since the
-//!   run is filed under none, no router is asked and the enforcement is told why
-//!   (`crate::enforce::worker::waits`, `routes_of`). The kind of the work is the one that shadow mode gives a worker
-//!   of that type.
+//!   in, as a launch has it ([`super::door`]). Where the files of the project give it more than one, it is
+//!   the way by which this worker is placed, with its pins. Where a launch there waits, as for these files, for the
+//!   word of the person on a project that moved, or since the run is filed under none, no router is asked and the
+//!   enforcement is told why (`crate::enforce::worker::waits`). The kind of the work is the one that shadow mode
+//!   gives a worker of that type.
 //!
 //! # The model that a worker starts on
 //!
@@ -48,6 +48,7 @@
 //! agent that Hive knows.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use hive_adapter::{Declaration, Tested};
 use hive_api::contract::cost::CostLine;
@@ -72,7 +73,6 @@ use hive_router::enforce::accounts::Line;
 use hive_router::enforce::files::{Limited, OfFile, Unread, limited, of_days, of_run, steps};
 use hive_router::enforce::{Limits, account_of, pins};
 use hive_router::rules::Rules;
-use hive_router::rules::files::ways;
 use hive_router::rules::ways::{Answer, Ways};
 use hive_router::shadow::kind;
 use hive_router::tiers::UNPRICED;
@@ -82,7 +82,7 @@ use hive_store::projections::cost::lines::listed;
 use hive_store::projections::tree::Tree;
 
 use super::budgets::Told;
-use super::files::{Near, Stands};
+use super::files::Stands;
 use super::item::Estimated;
 use super::kept::{Asked, Kept};
 use super::line::Lines;
@@ -91,7 +91,7 @@ use super::runs::Runs;
 use super::spent::{Holds, Spends, Weighed};
 use super::step::stands;
 use super::types::Types;
-use crate::enforce::worker::{Known, Outcome, outcome, waits};
+use crate::enforce::worker::{Known, Outcome, Record, outcome, waits};
 use crate::enforce::{Becomes, Spawn, WorkerType};
 
 /// The type of a worker whose call names none.
@@ -125,8 +125,6 @@ pub struct Around<'a> {
     /// The project tree of the daemon, with the project of the work that is filed nowhere. A tree of the
     /// files alone would name that one as a project that no file gives.
     pub projects: &'a [Project],
-    /// The project that the home keeps for the work of a folder which no project declares.
-    pub unfiled: ProjectId,
     /// Which projects hold the work of a run, which learned the tree and the files of `stands`.
     pub held: &'a Lines,
     /// Whether the place of each run was asked for them.
@@ -171,7 +169,9 @@ pub struct Facts {
     runs_whole: bool,
     projects: Vec<ProjectId>,
     /// What the files of routes give, by each way up from the project, or why its launches wait.
-    ways: Ways,
+    ways: Arc<Ways>,
+    /// What the person can do where they wait ([`super::door::Door::way_out`]).
+    way_out: Option<String>,
     /// The version of the harness, where it is one that Hive was tested with.
     tested: Option<Tested>,
     files: Vec<Limited>,
@@ -243,7 +243,7 @@ pub fn facts(session: SessionId, at: Timestamp, around: &Around<'_>) -> Result<F
         .and_then(|agent| of_agent(tree, session, agent, around.answered.clone()));
     let sessions = tree.sessions(own_agent);
     let began = (sessions.iter().find(|one| one.id == session)).map(|one| one.started_at);
-    let ways = routes_of(around.stands, (project, around.unfiled), began);
+    let (ways, way_out) = around.stands.ways_and_way_out(project, began);
     let of = weighing((run, project), (&runs, runs_whole), at, around)?;
     let types = if of.budgets.is_empty() {
         Types::default()
@@ -261,6 +261,7 @@ pub fn facts(session: SessionId, at: Timestamp, around: &Around<'_>) -> Result<F
         runs_whole,
         projects: of.projects,
         ways,
+        way_out,
         tested: around.tested.cloned(),
         files: of.files,
         unread: of.unread,
@@ -438,50 +439,6 @@ pub fn weighing(
         unplaced,
         uncapped,
     })
-}
-
-/// What the routes give the work of a run that is filed under `project`, or why its launches wait. The home
-/// keeps the project `unfiled` for the work of a folder that no project declares, and the session `began` then.
-///
-/// - **The checkout of the work** is the nearest one there. Where that lost its project file, the work waits,
-///   whatever a checkout above it declares. One that declares another project now is passed over for one
-///   above it: its file came since the run was filed, or a session wrote it.
-/// - **A run is filed for good.** One that began while the files of its project disagreed or did not load is
-///   filed under none, and waits for good, as a launch of it does. What its checkout declares by now names no routes,
-///   nor does a main checkout of a worktree, since the session may have written either. A new session there is filed
-///   under what the files say then.
-/// - **A repository that the home lists for the project of the run** is the checkout of the work also without a project
-///   file of its own, as for a launch, whatever the checkouts above it say ([`Stands::listed`]). That holds where git
-///   names the repository and the registry holds no checkout in it. A listed folder of no repository, and a repository
-///   whose own file declares another project, still wait for one above that lost its file, where a launch goes on.
-/// - **A checkout that is one since the session began, or since later,** is none of a session that is filed under
-///   none, as for a launch: the next one above it is, and where there is none, the installation's own rules place its
-///   work as before. Where the file there does not load it stays the checkout of the session, which may have broken it.
-pub(in crate::daemon) fn routes_of(
-    stands: &Stands,
-    (project, unfiled): (ProjectId, ProjectId),
-    began: Option<Timestamp>,
-) -> Ways {
-    let snapshot = &stands.snapshot;
-    let declared = |one: &Origin| project_of(snapshot, one);
-    // A checkout that is gone and that the registry does not hold is still named.
-    let own = stands.own.as_ref().filter(|_| stands.roots.is_empty());
-    if project != unfiled {
-        if stands.listed == Some(project) {
-            return ways(snapshot, project, None);
-        }
-        let of_another = |near: &&Near| declared(&near.root).is_some_and(|one| one != project);
-        let near = stands.roots.iter().find(|near| !of_another(near));
-        let near = near.or(stands.roots.first());
-        return ways(snapshot, project, near.map(|near| &near.root).or(own));
-    }
-    let came_later =
-        |near: &Near| (near.since.zip(began)).is_some_and(|(since, began)| since >= began);
-    let mut roots = stands.roots.iter();
-    let Some(near) = roots.find(|near| !came_later(near) || declared(&near.root).is_none()) else {
-        return ways(snapshot, project, own);
-    };
-    ways(snapshot, project, Some(&near.root))
 }
 
 /// The limits of the projects `line` that hold a piece of work, the one of its run first, and the
@@ -861,6 +818,12 @@ impl Facts {
             None => outcome(&known),
             Some(why) => waits(&known, why),
         }?;
+        if let (Some(Record::NoRoutes), Some(way_out)) = (&outcome.record, &self.way_out)
+            && let Becomes::Refused(words) | Becomes::Advised(words) = &mut outcome.becomes
+        {
+            words.push(' ');
+            words.push_str(way_out);
+        }
         if let Some(more) = self.without_a_place() {
             match &mut outcome.becomes {
                 Becomes::Advised(words) => {
@@ -887,18 +850,21 @@ impl Facts {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use hive_claude::versions::worker::NAMES;
     use hive_core::cost::Money;
     use hive_core::event::budget::BudgetPlace;
     use hive_core::event::placement::Level;
     use hive_core::placement::Tier;
+    use hive_registry::kinds::project::ProjectPath;
+    use hive_router::rules::stood::Stood;
 
     use super::super::world::{
         UNFILED, World, account_id, agent_id, at, declares, id_of, model, project_id,
         project_of_tree, run_id, spawn, tree_of_projects,
     };
     use super::*;
-    use crate::enforce::worker::Record;
 
     /// Where the rules are stated.
     const RULES: &str = "the module doc of crates/hive/src/daemon/placing/worker.rs";
@@ -1312,19 +1278,6 @@ mod tests {
         }
     }
 
-    /// The home lists the repository of the work for the project of its run, and the repository has no project file. A
-    /// checkout above it that lost its own says nothing of the work, but where the run is of another project.
-    #[test]
-    fn work_in_a_repository_that_the_home_lists_is_of_the_project_of_the_home() {
-        let mut world = World::new("placing-listed");
-        world.writes("above/repository/notes.md", "");
-        world.roots = vec![("above", None)];
-        for (listed, wanted) in [(None, None), (Some(2), Some(Tier::Deep)), (Some(1), None)] {
-            world.listed = listed;
-            assert_eq!(tier(&of_reviewer(&world)), wanted, "{listed:?}: {RULES}");
-        }
-    }
-
     /// The project file of a checkout is gone, and not broken. Its work waits, whether the run is filed under the
     /// project that it declared or under none, and the reason names that file, also where the checkout above it still
     /// has its own. Work that is filed under the upper project is placed by that one.
@@ -1383,6 +1336,53 @@ mod tests {
             world.writes("tree/.hive/project.toml", "no file of a project");
             assert_eq!(tier(&of_reviewer(&world)), None, "{since:?}: {RULES}");
         }
+    }
+
+    /// The home keeps that the project 2 stood at `path` below the projects `above`.
+    fn kept(path: &str, above: &[u8]) -> BTreeMap<ProjectId, Stood> {
+        let stood = Stood {
+            path: ProjectPath::new(path).expect("a path"),
+            above: above.iter().copied().map(project_id).collect(),
+        };
+        [(project_id(2), stood)].into()
+    }
+
+    /// The files name other projects above this one than it had, so its pins may be gone.
+    #[test]
+    fn a_worker_of_a_project_that_moved_waits_for_the_person() {
+        let mut world = World::new("placing-moved");
+        world.stood = kept("shop/web", &[1]);
+        assert_eq!(tier(&of_reviewer(&world)), Some(Tier::Deep), "{RULES}");
+        world.stood = kept("shop/web", &[1, 9]);
+        let says = "the project shop/web has other projects above it than it had";
+        let waits = of_reviewer(&world);
+        assert_eq!(waits.record, Some(Record::NoRoutes), "{RULES}");
+        assert!(
+            matches!(&waits.becomes, Becomes::Refused(words) if words.as_str().contains(says)),
+            "{RULES}: {waits:?}"
+        );
+        let advised = advised(&world);
+        assert!(
+            matches!(&advised.becomes, Becomes::Advised(words) if words.as_str().contains(says)),
+            "{RULES}: {advised:?}"
+        );
+    }
+
+    /// The daemon starts, so it has no tree of before, and the files name the project 1 above the project 2. The
+    /// home keeps that it stood below the project 3, whose budget holds its work still.
+    #[test]
+    fn the_budget_of_the_project_that_a_file_left_holds_a_worker_after_a_restart() {
+        let mut world = World::new("placing-left-kept");
+        let capped = declares(3, "[limits]\nbudget_per_day_usd = 5\n");
+        world.writes("projects/site/project.toml", &capped);
+        let held = |world: &World| {
+            let facts = world.facts(at(10)).expect("the facts of a test");
+            let is_held = facts.projects.contains(&project_id(3));
+            (is_held, facts.left().to_vec())
+        };
+        assert_eq!(held(&world), (false, Vec::new()), "{RULES}");
+        world.stood = kept("site/web", &[3]);
+        assert_eq!(held(&world), (true, vec![project_id(3)]), "{RULES}");
     }
 
     /// Two files disagree about what stands above the project, so there are two ways up. The one of the lowest tier
@@ -1606,6 +1606,35 @@ mod tests {
             let of_above = facts.files.iter().find(|one| one.project == project_id(1));
             let lists = of_above.map(|one| one.lists);
             assert_eq!(lists, Some(wanted), "{of_main}: {RULES}");
+        }
+    }
+
+    /// Whoever reads it tells the person, so its words end with what helps, as those of a launch do.
+    #[test]
+    fn a_worker_that_waits_for_what_the_home_keeps_is_told_the_way_out() {
+        use hive_router::rules::ways::Why;
+
+        use super::super::door::testing::WAY_OUT;
+
+        let mut world = World::new("worker-way-out");
+        let file = "/far/file".to_owned();
+        for why in [Why::Unknown { file: file.clone() }, Why::Forgotten { file }] {
+            world.waits = Some(why.clone());
+            for level in [Level::Advise, Level::Enforce] {
+                let facts = world.facts(at(10)).expect("the facts of a test");
+                let asked = Spawn {
+                    level,
+                    ..spawn(at(10), None, None)
+                };
+                let of = facts.outcome(&asked, &Holds::default());
+                let words = match (level, of.expect("an outcome").becomes) {
+                    (Level::Enforce, Becomes::Refused(words))
+                    | (Level::Advise, Becomes::Advised(words)) => words,
+                    (_, becomes) => panic!("{level:?}: {becomes:?}: {RULES}"),
+                };
+                assert!(words.contains(&why.to_string()), "{words}: {RULES}");
+                assert!(words.ends_with(WAY_OUT), "{words}: {RULES}");
+            }
         }
     }
 
