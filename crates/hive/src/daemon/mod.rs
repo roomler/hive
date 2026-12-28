@@ -14,6 +14,8 @@
 //!   and scanned on the clock of the daemon.
 //! - [`paths`]: the paths of the daemon's own beside the routes of the API: the hooks, telemetry,
 //!   the stop, the key of the hooks and the pages of the web UI.
+//! - [`picture`]: what was read last of each folder that the daemon goes by, so that nobody who has other work waits
+//!   for a disk that hangs.
 //! - [`holder`]: which processes hold a connection to the daemon, and whether they are a
 //!   session's: a request from a session's process, or from a child of one, is never the
 //!   person's.
@@ -120,6 +122,7 @@ pub mod open;
 pub mod opened;
 pub mod parts;
 pub mod paths;
+pub mod picture;
 pub mod placing;
 pub mod quiet;
 pub mod readings;
