@@ -136,9 +136,18 @@ impl PrivateService {
         }
     }
 
-    /// A connection of the test to the bus, for the calls that the store never makes.
+    /// A connection of the test to the bus, for the calls that the store never makes. Its first call
+    /// to the service is made, as the store makes its own: a keyring daemon under load can take it
+    /// for the call of nobody, and answer that there is no default collection.
     fn connection(&self) -> Connection {
-        connect(&self.address)
+        let bus = connect(&self.address);
+        let service = Object::new(
+            &bus,
+            "/org/freedesktop/secrets",
+            "org.freedesktop.Secret.Service",
+        );
+        let _: OwnedObjectPath = service.call("ReadAlias", &("default",)).unwrap();
+        bus
     }
 
     fn place(&self) -> SystemPlace {
@@ -307,6 +316,14 @@ fn over_a_fake(
     let fake = Fake::serve(&service.address, setting);
     let store = system::open(&service.place(), interaction).unwrap();
     (service, fake, store)
+}
+
+/// gnome-keyring can end at a first call that opens a session, and with it what the person unlocked.
+#[test]
+fn the_first_call_to_the_service_only_reads() {
+    let (_service, fake, _store) =
+        over_a_fake("first-call", Setting::default(), Interaction::Refused);
+    assert_eq!(fake.first(), Some("ReadAlias"));
 }
 
 #[test]
