@@ -15,6 +15,7 @@ import { benchAt, benchIn, data, FOLDERS, KEY_VARIABLE, holdsValue } from "./ben
 import { shellWord } from "./record.mjs";
 import { COMPARISON, federationOf } from "./smoke.mjs";
 import { SAID } from "./report.mjs";
+import { killIfRunning } from "./fixtures/kill.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -702,7 +703,7 @@ test("the step stops Hive's daemon and waits for its end, by force where it does
   /** @type {number | undefined} */
   let pid;
   t.after(async () => {
-    if (pid !== undefined && (await endedAll([pid], 0)).length > 0) process.kill(pid, "SIGKILL");
+    if (pid !== undefined && (await endedAll([pid], 0)).length > 0) killIfRunning(pid);
     fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
   const home = path.join(temporary, "hive");
@@ -763,7 +764,7 @@ test("a daemon that does not end even when ended by force is let go: nothing of 
       assert.ok(holdsValue(fs.readFileSync(said, "latin1"), KEY), "the daemon wrote the key whole after the step ended");
     }
   } finally {
-    if (pid !== undefined && alive(pid)) process.kill(pid, "SIGKILL");
+    if (pid !== undefined && alive(pid)) killIfRunning(pid);
   }
   if (pid !== undefined) assert.deepEqual(await endedAll([pid]), [], "the daemon that the step let go ends once the test ends it");
 });
@@ -821,7 +822,7 @@ test("a harness whose pseudo-terminal does not end even when ended by force is l
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(bench.out, "scrub.json"), "utf8")), { passed: false, why: "no searched recording" });
   } finally {
     if (code === undefined) step.kill("SIGKILL");
-    for (const pid of pids.filter(alive)) process.kill(pid, "SIGKILL");
+    for (const pid of pids.filter(alive)) killIfRunning(pid);
   }
   assert.deepEqual(await endedAll(pids), [], "what the step let go ends, by its screen gone or by the test");
 });
@@ -854,7 +855,7 @@ test("a command of Hive's that outlives its bound is ended by force at the bound
     assert.match(String(ran.stdout), /did not run: spawnSync .+ ETIMEDOUT\n$/, "and the step says that it did not run");
     assert.equal(alive(/** @type {number} */ (pid)), false, "nothing of it runs on");
   } finally {
-    if (pid !== undefined && alive(pid)) process.kill(pid, "SIGKILL");
+    if (pid !== undefined && alive(pid)) killIfRunning(pid);
   }
 });
 

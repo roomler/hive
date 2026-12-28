@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { flags, widening, prompts, guard, capOfEach, screenOf, answerOf, waitingCall, shows, statusLineCost, run, expectedKinds, NIGHT_CAP, SESSION_CAP, MARGIN, WIDENING, SCREENS, BOUNDS, COMMAND, STILL, UNSEEN_ENDS } from "./session.mjs";
 import { benchAt, environment, FOLDERS, READ_FILE, COUNTED_FILE } from "./bench.mjs";
 import { wrapped, shellWord, transcriptOf, sessionOf } from "./record.mjs";
+import { killIfRunning } from "./fixtures/kill.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const node = process.execPath;
@@ -463,6 +464,18 @@ test("every wait of a session ends at its bound, and the failure names the step 
   assert.deepEqual(await ended([/** @type {number} */ (harness)]), [], "the harness under it ends once its screen is gone");
 });
 
+test("a process that ended after a test saw it running is taken as ended when the test ends it by force, and no other error is", (t) => {
+  // The system's answer is a stand-in, so that no signal goes to a process that was given the id anew.
+  let code = "ESRCH";
+  const kill = t.mock.method(process, "kill", () => {
+    throw Object.assign(new Error(`kill ${code}`), { code, syscall: "kill" });
+  });
+  assert.doesNotThrow(() => killIfRunning(4_242), "the process has ended");
+  assert.deepEqual(kill.mock.calls.map((call) => call.arguments), [[4_242, "SIGKILL"]], "it was sent SIGKILL, once");
+  code = "EPERM";
+  assert.throws(() => killIfRunning(4_242), { code: "EPERM" }, "a process that may not be ended is no process that has ended");
+});
+
 test("a pseudo-terminal that ends only when ended by force leaves the recording loose, since the harness and its hooks under it are not seen to end, and the session throws", async (t) => {
   const never = [{ name: "read", keys: "Read it.\r", until: "NeverAPoint", points: [] }];
   /** @type {Set<string>} */
@@ -485,7 +498,7 @@ test("a pseudo-terminal that ends only when ended by force leaves the recording 
       assert.ok(running.includes(pids[1]), "the process that the harness started runs on once the session has thrown");
     }
   } finally {
-    for (const pid of pids) if (pid !== undefined && alive(pid)) process.kill(pid, "SIGKILL");
+    for (const pid of pids) if (pid !== undefined && alive(pid)) killIfRunning(pid);
   }
   assert.deepEqual(await ended(/** @type {number[]} */ (pids)), [], "what runs on ends once the test ends it");
 });
@@ -528,7 +541,7 @@ test("a pseudo-terminal that a signal ends which the canary did not send leaves 
       assert.ok(running.includes(sleeper), "the process that the harness started runs on once the session has thrown");
     }
   } finally {
-    for (const pid of pids) if (alive(pid)) process.kill(pid, "SIGKILL");
+    for (const pid of pids) if (alive(pid)) killIfRunning(pid);
   }
   assert.deepEqual(await ended(pids), [], "what runs on ends once the test ends it");
 });
@@ -565,7 +578,7 @@ test("a pseudo-terminal that ends with a code of hive-pty which says that what i
           // The group has ended.
         }
       }
-      for (const pid of pids) if (pid !== undefined && alive(pid)) process.kill(pid, "SIGKILL");
+      for (const pid of pids) if (pid !== undefined && alive(pid)) killIfRunning(pid);
     }
     assert.deepEqual(await ended(/** @type {number[]} */ (pids)), [], `${code}: what runs on ends once the test ends it`);
   }
