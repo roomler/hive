@@ -3,10 +3,16 @@
 
 mod calls;
 mod fake;
+/// The calls of the store, which it shows to nobody, for the one test that asks what they hold.
+#[path = "../../src/backends/system/linux/calls.rs"]
+#[allow(dead_code, reason = "the test needs one of them")]
+mod of_the_store;
 
 use std::collections::HashMap;
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -19,7 +25,8 @@ use hive_vault::backends::{
     Backend, BackendError, BackendKind, Backends, Interaction, Secret, contract,
 };
 use hive_vault::folder::Folder;
-use zbus::Connection;
+use hive_vault::handles::EntryName;
+use zbus::{Connection, block_on};
 
 use self::calls::{Object, OwnedObjectPath, OwnedValue, Value, connect};
 use self::fake::{Asked, Fake, Setting};
@@ -490,18 +497,249 @@ fn a_dismissal_that_only_the_answer_of_the_prompt_says_is_a_refusal() {
     );
 }
 
+/// A store over a fake whose write goes on past the bound: the store has said that no answer came,
+/// and the fake may still do the write.
+fn after_a_late_write(
+    test: &str,
+    then: impl FnOnce(&PrivateService, &Fake, &SecretService, &EntryName),
+) {
+    // Where the machine is so slow that the bound ends another call, the next is longer.
+    for tenths in [2, 20, 200] {
+        let (service, fake, _store) = over_a_fake(
+            &format!("{test}-{tenths}"),
+            Setting::default(),
+            Interaction::Refused,
+        );
+        fake.holds_writes();
+        let bound = Duration::from_millis(100 * tenths);
+        let Ok(store) = SecretService::open_within(&service.place(), Interaction::Refused, bound)
+        else {
+            continue;
+        };
+        let kept = entry(&fresh_vault(), "vault:stores/late");
+        let written = store.put(&kept, &Secret::new(b"invented".to_vec()));
+        assert!(
+            matches!(written, Err(BackendError::Failed(_))),
+            "{written:?}"
+        );
+        if fake.write_came() {
+            return then(&service, &fake, &store, &kept);
+        }
+    }
+    panic!("no write came to the fake");
+}
+
+#[test]
+fn a_write_that_is_done_after_the_bound_is_taken_back() {
+    after_a_late_write("late-write", |_, fake, store, kept| {
+        fake.does_the_write();
+        assert_eq!(store.remove(kept), Ok(()));
+        assert!(!fake.keeps_the_write(), "the value stays in the keyring");
+        assert_eq!(store.remove(kept), Ok(()), "nothing is left to look for");
+    });
+}
+
+#[test]
+fn a_write_that_is_refused_after_the_bound_left_nothing() {
+    after_a_late_write("late-refusal", |_, fake, store, kept| {
+        fake.refuses_the_write();
+        assert_eq!(store.remove(kept), Ok(()));
+    });
+}
+
+/// The message holds one end of a pair of sockets, and the other reads its end once nobody holds the
+/// message any more: not the thread that waits, not the bus, and not the program that is asked.
+#[test]
+fn a_call_that_is_not_answered_does_not_keep_its_message() {
+    let service = PrivateService::start("kept-message", Starts::Nothing);
+    let silent = connect(&service.address);
+    block_on(silent.request_name("org.example.Silent")).unwrap();
+    // Long, so that a message that is kept fails the test and does not hang it.
+    let enough = Duration::from_secs(20);
+    let store = of_the_store::Connection::at(&service.address, enough).unwrap();
+
+    let (mut witness, held) = UnixStream::pair().unwrap();
+    #[allow(deprecated, reason = "version 6 has it under another name as well")]
+    let body = zbus::zvariant::OwnedFd::from(OwnedFd::from(held));
+    let path = OwnedObjectPath::try_from("/invented").unwrap();
+    let answer = store
+        .begin(
+            "org.example.Silent",
+            &path,
+            "org.example.Silent",
+            "Keep",
+            &body,
+        )
+        .unwrap();
+    drop(body);
+
+    witness.set_read_timeout(Some(enough)).unwrap();
+    let read = witness.read(&mut [0]);
+    assert_eq!(read.ok(), Some(0), "the message is still held");
+    assert!(
+        answer.within(Duration::ZERO).is_none(),
+        "the call still waits"
+    );
+}
+
+/// Whether `removed` says that a write may have been done, whose item is not there.
+fn may_have_been_done(removed: &Result<(), BackendError>) -> bool {
+    matches!(removed, Err(BackendError::Failed(why)) if why.contains("may have been done"))
+}
+
+#[test]
+fn a_write_that_another_service_took_with_it_is_not_said_to_be_removed() {
+    for (test, answered) in [("answered-and-left", true), ("left-and-done", false)] {
+        after_a_late_write(test, |service, fake, store, kept| {
+            if answered {
+                fake.does_the_write();
+            }
+            fake.leaves();
+            let next = Fake::serve(&service.address, Setting::default());
+            next.holds_writes();
+            // Asked again, the store says it again: it learns no more.
+            for _ in 0..3 {
+                let removed = store.remove(kept);
+                assert!(may_have_been_done(&removed), "{test}: {removed:?}");
+            }
+            fake.does_the_write();
+            assert!(fake.keeps_the_write());
+        });
+    }
+}
+
+#[test]
+fn a_write_that_nobody_knows_the_end_of_is_not_said_to_be_removed() {
+    after_a_late_write("unknown-write", |_, fake, store, kept| {
+        let removed = store.remove(kept);
+        // Which of the two would be done last is not known either.
+        let again = store.put(kept, &Secret::new(b"other".to_vec()));
+        assert_eq!(again, removed);
+        fake.does_the_write();
+        assert!(fake.keeps_the_write());
+        assert!(
+            matches!(removed, Err(BackendError::Failed(ref why)) if why.contains("may still")),
+            "{removed:?}"
+        );
+        // Asked again, the store knows.
+        assert_eq!(store.remove(kept), Ok(()));
+        assert!(!fake.keeps_the_write(), "the value stays in the keyring");
+    });
+}
+
+#[test]
+fn a_write_ends_where_the_service_leaves_the_bus() {
+    let setting = Setting {
+        leaves_at_write: true,
+        ..Setting::default()
+    };
+    let (service, _fake, store) = over_a_fake("leaves-write", setting, Interaction::Refused);
+    let kept = entry(&fresh_vault(), "vault:stores/leaves-write");
+    let written = store.put(&kept, &Secret::new(b"invented".to_vec()));
+    assert!(
+        matches!(written, Err(BackendError::Failed(ref why)) if why.contains("failed connection")),
+        "{written:?}"
+    );
+    let next = Fake::serve(&service.address, Setting::default());
+    next.holds_writes();
+    let removed = store.remove(&kept);
+    assert!(may_have_been_done(&removed), "{removed:?}");
+}
+
+#[test]
+fn a_removal_that_is_not_answered_says_that_the_entry_may_be_gone() {
+    for tenths in [2, 20, 200] {
+        let setting = Setting {
+            leaves_removals: true,
+            ..Setting::default()
+        };
+        let (service, fake, _store) = over_a_fake(
+            &format!("late-removal-{tenths}"),
+            setting,
+            Interaction::Refused,
+        );
+        let bound = Duration::from_millis(100 * tenths);
+        let removed = SecretService::open_within(&service.place(), Interaction::Refused, bound)
+            .and_then(|store| store.remove(&entry(&fresh_vault(), "vault:stores/late-removal")));
+        if fake.asked().unanswered > 0 {
+            assert!(
+                matches!(removed, Err(BackendError::Failed(ref why)) if why.contains("may be gone")),
+                "{removed:?}"
+            );
+            return;
+        }
+    }
+    panic!("no removal came to the fake");
+}
+
+/// The signal of a prompt is what counts, and the error that answers the call right behind it is
+/// not: which of the two the store sees first is a matter of chance, so it is asked many times.
+#[test]
+fn what_the_person_said_counts_before_an_error_that_comes_behind_it() {
+    let setting = Setting {
+        item_locked: true,
+        prompts: true,
+        errs_after_prompt: true,
+        ..Setting::default()
+    };
+    let (_service, _fake, store) = over_a_fake("error-behind", setting, Interaction::Allowed);
+    let kept = entry(&fresh_vault(), "vault:stores/error-behind");
+    for round in 0..200 {
+        let read = store.get(&kept).map(|value| value.expose(<[u8]>::to_vec));
+        assert_eq!(read, Ok(fake::VALUE.to_vec()), "round {round}");
+    }
+}
+
+#[test]
+fn an_error_that_answers_another_call_leaves_the_prompt() {
+    let setting = Setting {
+        item_locked: true,
+        prompts: true,
+        ..Setting::default()
+    };
+    let (_service, fake, store) = over_a_fake("another-call", setting, Interaction::Allowed);
+    let kept = entry(&fresh_vault(), "vault:stores/another-call");
+    let (tells, told) = std::sync::mpsc::channel();
+    fake.holds_prompts(tells);
+    let read = std::thread::scope(|scope| {
+        let read = scope.spawn(|| store.get(&kept).map(|value| value.expose(<[u8]>::to_vec)));
+        told.recv().unwrap();
+        fake.refuses_sessions(true);
+        let other = store.put(&kept, &Secret::new(b"invented".to_vec()));
+        assert!(
+            matches!(other, Err(BackendError::Failed(ref why)) if why.contains("AccessDenied")),
+            "{other:?}"
+        );
+        fake.refuses_sessions(false);
+        fake.person_answers(false);
+        read.join().unwrap()
+    });
+    assert_eq!(read, Ok(fake::VALUE.to_vec()));
+}
+
+#[test]
+fn each_session_is_closed() {
+    let (_service, fake, store) = over_a_fake("sessions", Setting::default(), Interaction::Refused);
+    let kept = entry(&fresh_vault(), "vault:stores/sessions");
+    store.get(&kept).unwrap();
+    store
+        .put(&kept, &Secret::new(b"invented".to_vec()))
+        .unwrap();
+    // One at the opening, and one for each of the two.
+    let sessions = fake.sessions();
+    assert_eq!((sessions.opened, sessions.closed), (3, 3));
+}
+
 #[test]
 fn a_service_that_takes_a_call_and_never_answers_is_a_refusal() {
-    let service = PrivateService::start("says-nothing", Starts::Nothing);
-    let fake = Fake::serve(
-        &service.address,
-        Setting {
-            says_nothing: true,
-            ..Setting::default()
-        },
-    );
     // Where the machine is so slow that the bound ends the connecting, the next is longer.
     for tenths in [2, 20, 200] {
+        let setting = Setting {
+            says_nothing: true,
+            ..Setting::default()
+        };
+        let service = PrivateService::start(&format!("says-nothing-{tenths}"), Starts::Nothing);
+        let fake = Fake::serve(&service.address, setting);
         let bound = Duration::from_millis(100 * tenths);
         let answer =
             SecretService::open_within(&service.place(), Interaction::Refused, bound).map(drop);
@@ -510,6 +748,7 @@ fn a_service_that_takes_a_call_and_never_answers_is_a_refusal() {
         };
         if fake.asked().unanswered > 0 {
             assert_eq!(why, "the secret service did not answer in time");
+            assert_eq!(fake.asked().unanswered, 1, "no second call after the first");
             return;
         }
     }

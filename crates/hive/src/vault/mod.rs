@@ -327,12 +327,12 @@ pub fn said(error: &VaultError) -> String {
             removal,
         } => format!(
             "{}; the store did not remove the entry {entry} ({removal}): no handle names it, and \
-             it holds the value until it is removed with the store's own tool",
+             it may hold the value until it is removed with the store's own tool",
             said(error)
         ),
         VaultError::Stays { entry, removal } => format!(
             "the store did not remove the entry {entry} ({removal}): no handle names it, and it \
-             holds the value until it is removed with the store's own tool"
+             may hold the value until it is removed with the store's own tool"
         ),
         VaultError::Value(why) => (*why).to_owned(),
         VaultError::TooShort => "the value is too short to be guarded, so it is delivered \
