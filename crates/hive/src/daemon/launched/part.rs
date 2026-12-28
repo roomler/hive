@@ -265,11 +265,9 @@ use hive_store::contract::{Entry, Projection as _, Scope, StoreError, Stored};
 use super::commands::{Commands, LaunchSeams, Recorded, text_of};
 #[cfg(target_os = "linux")]
 use super::keeper::boot;
-#[cfg(unix)]
-use super::keeper::start_of;
-use super::keeper::{REACH, Record, STREAM, TREE, arrived, once, the_prompt};
+use super::keeper::{REACH, Record, STREAM, TREE, arrived, once, start_of, the_prompt};
 use super::seeking::{HandedOver, Seeker};
-use super::spawn::{AGAIN_MOST, AGAIN_PACE, Ends, Given as Gave, KeeperSpawn};
+use super::spawn::{AGAIN_MOST, AGAIN_PACE, Ends, Given as Gave, KeeperSpawn, Keeps};
 use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::inbox::uninterrupted::{Became, NotInterrupted};
 use crate::daemon::inbox::unstopped::{Harness, NotStopped};
@@ -582,9 +580,18 @@ pub(super) struct Shared {
     /// Who says what may go into a session still ([`Launched::asks`]). Where nobody was named, everything
     /// may.
     lets: OnceLock<Arc<dyn Lets>>,
+    /// How far each launch under way is ([`Launched::beginning`]).
+    beginning: Mutex<BTreeMap<SessionId, Begins>>,
 }
 
 impl Shared {
+    /// How far each launch under way is.
+    pub(super) fn beginning(&self) -> std::sync::MutexGuard<'_, BTreeMap<SessionId, Begins>> {
+        self.beginning
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The interrupts that an earlier daemon left.
     fn cut(&self) -> std::sync::MutexGuard<'_, LeftInterrupts> {
         self.cut.lock().unwrap_or_else(PoisonError::into_inner)
@@ -721,6 +728,23 @@ impl Holding {
     pub(super) fn has_spent(&self) -> bool {
         !absent(&self.folder.join(SPENT))
     }
+}
+
+/// How far the launch of a session is whose record `session.launched` stands in the log and of which the part does
+/// not know the harness yet ([`Launched::beginning`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Begins {
+    /// No keeper was handed what it starts, or the one that was ended before it started the harness: no program of
+    /// the session ran.
+    NotYet,
+    /// This keeper starts the harness, or started it and did not record it yet. What the harness starts stands below
+    /// the keeper.
+    Under {
+        /// The id of its process.
+        id: u32,
+        /// The start of its process, as [`Record::start`] states that of the harness.
+        start: u64,
+    },
 }
 
 /// What a command asks of a session, done once its record is kept.
@@ -1056,6 +1080,28 @@ impl Launched {
         })
     }
 
+    /// Keeps which keeper starts the session of a launch, told before it is handed what it starts.
+    fn keeps_keepers(&self) -> Keeps {
+        let shared = Arc::clone(&self.shared);
+        Arc::new(move |folder, id| {
+            let session = {
+                let running = shared.running.lock();
+                let running = running.unwrap_or_else(PoisonError::into_inner);
+                let mut held = running.iter().flat_map(|running| running.held.iter());
+                held.find(|(_, holding)| holding.folder == folder)
+                    .map(|(session, _)| *session)
+            };
+            let Some(session) = session else { return };
+            // Where the system does not say its start, nobody knows from here on what runs of the session.
+            match start_of(id) {
+                Some(start) => shared
+                    .beginning()
+                    .insert(session, Begins::Under { id, start }),
+                None => shared.beginning().remove(&session),
+            };
+        })
+    }
+
     /// The part, given this.
     pub fn new(given: Given) -> Self {
         Self {
@@ -1072,6 +1118,7 @@ impl Launched {
                 readings: Mutex::default(),
                 cut: Mutex::default(),
                 lets: OnceLock::new(),
+                beginning: Mutex::default(),
             }),
         }
     }
@@ -1111,6 +1158,22 @@ impl Launched {
             .as_ref()
             .map(|running| running.held.keys().copied().collect())
             .unwrap_or_default()
+    }
+
+    /// The sessions whose launch is under way, each with how far it is: from before its record is written until the
+    /// record of its tree ([`TREE`]) names its harness, or until the log holds that it did not begin. The hub counts
+    /// a session as one that runs from its `session.started` on, which its first hook brings and not the record of its
+    /// launch. That may come before the record of its tree, and until then nothing else tells which process the
+    /// session is. One whose launch failed and that the part holds on, since something of it may run, is not among
+    /// them, and neither is one whose keeper the system did not name.
+    pub fn beginning(&self) -> BTreeMap<SessionId, Begins> {
+        self.shared.beginning().clone()
+    }
+
+    /// Has the part say of the session `session` that its launch is as far as `begins`, for a test of who asks it.
+    #[cfg(test)]
+    pub fn begins(&self, session: SessionId, begins: Begins) {
+        self.shared.beginning().insert(session, begins);
     }
 
     /// The sessions whose keeper took what the vault and `sanitizer.toml` held at the last look
@@ -1693,7 +1756,8 @@ impl Part for Launched {
         )
         .with_sanitizer(sanitizer.clone())
         .with_again_most(given.keeper.again_most)
-        .with_ends(self.tells_ends(ends_told.clone(), Arc::clone(with.clock)));
+        .with_ends(self.tells_ends(ends_told.clone(), Arc::clone(with.clock)))
+        .with_keeps(self.keeps_keepers());
         for (name, value) in &given.keeper.vars {
             spawn = spawn.with_var(name.clone(), value.clone());
         }
@@ -3783,8 +3847,12 @@ impl Worker {
         said.insert(words.to_owned())
     }
 
-    /// Removes the file in which `act` was kept, where it was.
+    /// Removes the file in which `act` was kept, where it was. A launch is under way no more then: its harness is
+    /// recorded, or the log holds that it did not begin.
     fn unkept(&self, act: &Act) {
+        if let What::Launch(..) | What::NotBegun(_) = act.what {
+            self.shared.beginning().remove(&act.what.session());
+        }
         if let Some(pending) = &act.pending
             && let Err(error) = fs::remove_file(pending)
             && error.kind() != io::ErrorKind::NotFound
@@ -3909,6 +3977,8 @@ impl Worker {
                 // that Hive launched, and a stop has to reach it.
                 let let_go = self.unkeep(session, &holding.folder);
                 if let_go {
+                    // Its keeper is gone before it started the harness, where there was one.
+                    self.shared.beginning().insert(session, Begins::NotYet);
                     self.hold(session, None);
                 } else {
                     knows_harness(&self.shared, session);

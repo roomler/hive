@@ -86,8 +86,8 @@ use hive_claude::steer::begins_anew;
 
 use super::keeper::{REACH, Reach};
 use super::part::{
-    Act, Kept, Launching, Pending, Shared, What, each_stored, keep_interrupt, keep_launching,
-    keep_pending,
+    Act, Begins, Kept, Launching, Pending, Shared, What, each_stored, keep_interrupt,
+    keep_launching, keep_pending,
 };
 use super::spawn::left_behind;
 use crate::daemon::diagnostics::Diagnostics;
@@ -885,6 +885,14 @@ impl Recording {
                 return Ok(Decided::Refused(not_taken_by_the_disk(&what, &folder)));
             }
         };
+        // Before the record, so that the log holds no launch that is not known to be under way.
+        let launches = match &what {
+            What::Launch(_, kept) => Some(kept.session),
+            _ => None,
+        };
+        if let Some(session) = launches {
+            shared.beginning().insert(session, Begins::NotYet);
+        }
         // The starts of a launch and its record in one append, so that none stands without the others.
         let appended = writing.writer().append(texts);
         let at = match appended.as_deref() {
@@ -898,6 +906,9 @@ impl Recording {
                 // A command whose record is not written does nothing, at the next start too.
                 if let Some(pending) = &pending {
                     let _ = std::fs::remove_file(pending);
+                }
+                if let Some(session) = launches {
+                    shared.beginning().remove(&session);
                 }
                 appended?;
                 return Err(StoreError::new("the store kept the record out"));
