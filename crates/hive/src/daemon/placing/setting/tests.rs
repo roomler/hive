@@ -85,7 +85,7 @@ fn beside(world: &World, place: BudgetOf) -> (Vec<String>, Vec<String>) {
         Unasked::ProjectAbove { file } => format!("nobody knows above: {}", end(file)),
         Unasked::RunAbove {} => "a run above".to_owned(),
         Unasked::Other => "no name".to_owned(),
-        other @ Unasked::AccountsFile { .. } => panic!("{other:?} is not said here"),
+        other => panic!("{other:?} is not said here"),
     });
     (binds.collect(), unweighed.collect())
 }
