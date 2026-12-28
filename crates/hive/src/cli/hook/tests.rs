@@ -19,6 +19,7 @@ use hive_rules::sanitizer::rules::{PROMPT, RESULT};
 use hive_testkit::runner::home::Home;
 
 use super::*;
+use crate::cli::client::testing::quiet;
 use crate::daemon::home::write_api_file;
 use crate::daemon::kept::write_kept;
 use crate::daemon::stamp::SEED_BYTES;
@@ -59,9 +60,8 @@ pub(crate) const GO_ON: &str = "{\"continue\":true}";
 /// The most that a test waits for its daemon to hear, a channel timeout: far past what it takes.
 pub(crate) const HEARD_WITHIN: Duration = Duration::from_secs(30);
 
-/// How long a test waits for the shim to give up on a port where nothing listens, a channel
-/// timeout: a second, which is half the tries of Windows on such a port, and far past
-/// [`CONNECT_MOST`] and [`ANSWER_WAIT`].
+/// How long a test waits for the shim to give up on a daemon that holds its request, a channel
+/// timeout: a second, far past [`ANSWER_WAIT`].
 const GIVES_UP_WITHIN: Duration = Duration::from_secs(1);
 
 /// The stamp of the input of a test.
@@ -564,25 +564,36 @@ fn a_daemon_that_is_down_costs_one_bounded_connect_and_spools() {
         (Delivered::Spooled(spooled(nobody.folder(), 1)), Vec::new()),
         "a home without api.json"
     );
-    let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
-    let port = gone.local_addr().expect("a bound port").port();
-    drop(gone);
+    const {
+        assert!(CONNECT_MOST.as_millis() * 10 < GIVES_UP_WITHIN.as_millis());
+    }
+    // The port is held for the whole test, so no other program takes it and the connection to it.
+    let (_held, port) = quiet();
     api_file(nobody.folder(), port);
-    // The bound of time holds the ask alone, with a wait for the answer far past it, and not the
-    // keep in the spool that follows, whose syncs a loaded disk may stall for longer.
+    // How the connect ended says whether it had its bound, and no time is measured. Linux refuses it at
+    // once. Windows refuses one without a bound after its tries, and macOS says nothing for longer than
+    // the test waits.
     let home = nobody.folder().to_owned();
     let (said, came) = mpsc::channel();
     thread::spawn(move || {
         let body: Arc<[u8]> = INPUT.into();
         let target = format!("{HOOKS}{CLAUDE_CODE}");
-        let _ = said.send(post(&home, &target, &[], &body, HEARD_WITHIN).map(|_| ()));
+        // Its wait for an answer is past the wait of the test, so that it is not what ends the ask.
+        let _ = said.send(post(&home, &target, &[], &body, HEARD_WITHIN * 2).map(|_| ()));
     });
-    let asked = came.recv_timeout(GIVES_UP_WITHIN).unwrap_or_else(|_| {
-        panic!(
-            "the shim still waits {GIVES_UP_WITHIN:?} after it asked a port where nothing listens: the connect has a bound of {CONNECT_MOST:?}"
-        )
-    });
-    assert!(asked.is_err(), "no daemon answers: {asked:?}");
+    let asked = came
+        .recv_timeout(HEARD_WITHIN)
+        .expect("the ask of a port where nothing listens ends");
+    let ends = if cfg!(target_os = "linux") {
+        io::ErrorKind::ConnectionRefused
+    } else {
+        io::ErrorKind::TimedOut
+    };
+    assert_eq!(
+        asked.map_err(|error| error.kind()),
+        Err(ends),
+        "the connect to a port where nothing listens has a bound of {CONNECT_MOST:?}"
+    );
     assert_eq!(
         shim_of(nobody.folder(), INPUT, &around(2)),
         (Delivered::Spooled(spooled(nobody.folder(), 2)), Vec::new()),
