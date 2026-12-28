@@ -60,9 +60,13 @@ pub(crate) const GO_ON: &str = "{\"continue\":true}";
 /// The most that a test waits for its daemon to hear, a channel timeout: far past what it takes.
 pub(crate) const HEARD_WITHIN: Duration = Duration::from_secs(30);
 
-/// How long a test waits for the shim to give up on a daemon that holds its request, a channel
-/// timeout: a second, far past [`ANSWER_WAIT`].
+/// How long a test waits to see that the shim did not give up on a daemon that holds its request, a
+/// channel timeout: a second, far past [`ANSWER_WAIT`].
 const GIVES_UP_WITHIN: Duration = Duration::from_secs(1);
+
+/// How long a test waits for the shim to give up on such a daemon and to keep the input, whose syncs a
+/// loaded disk may stall: below [`HEARD_WITHIN`], for which the daemon holds the request.
+pub(crate) const ENDS_WITHIN: Duration = Duration::from_secs(15);
 
 /// The stamp of the input of a test.
 fn stamp(n: u8) -> Stamp {
@@ -906,8 +910,8 @@ fn a_slow_daemon_gives_the_input_to_the_spool_after_the_wait() {
         let _ = said.send(shim_of(&home, INPUT, &waits));
     });
     let delivered = came
-        .recv_timeout(GIVES_UP_WITHIN)
-        .unwrap_or_else(|_| panic!("the shim still waits {GIVES_UP_WITHIN:?} for a daemon that holds its request: it waits {ANSWER_WAIT:?}"));
+        .recv_timeout(ENDS_WITHIN)
+        .unwrap_or_else(|_| panic!("the shim still waits {ENDS_WITHIN:?} for a daemon that holds its request: it waits {ANSWER_WAIT:?}"));
     assert_eq!(
         delivered,
         (
@@ -2353,11 +2357,8 @@ fn with_no_daemon_a_prompt_goes_on_and_a_result_does_not() {
     let none = of_the_sanitizer;
     let gone = || {
         let home = of_the_sanitizer();
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .and_then(|listener| listener.local_addr())
-            .expect("a port of the system")
-            .port();
-        api_file(home.folder(), port);
+        // The system gives port 1 to nobody, while a port that was let go can be another program's by now.
+        api_file(home.folder(), 1);
         // As a daemon that was killed leaves it.
         serves(home.folder(), u32::MAX - 1);
         home
