@@ -12,13 +12,14 @@ use hive_core::id::{AgentId, NodeId, ProjectId, RANDOM_BYTES, WorkspaceId};
 use hive_core::name::{HarnessName, RuleName};
 use hive_core::placement::AccountRef;
 use hive_core::placement::{Placement, PlacementFields};
-use hive_registry::kinds::project::AccountSelector;
+use hive_registry::kinds::project::{AccountSelector, ProjectPath};
 use hive_registry::problem::{Code, Problem};
 use hive_router::budget::{Budget, Held, OfAccount, OfRuns, Spending, Spent, Unpriced};
 use hive_router::contract::{Dial, Policy, Retry, Route, Router};
 use hive_router::enforce::Pin;
 use hive_router::enforce::accounts::Line;
 use hive_router::enforce::files::{OfFile, of_days, steps};
+use hive_router::rules::stood::Now;
 use hive_store::projections::cost::day::Day;
 use hive_store::projections::cost::day::Zone;
 
@@ -1820,7 +1821,7 @@ fn a_worker_whose_routes_nobody_knows_waits_at_enforce_and_reads_the_file() {
     unknown.waits = Some(Why::Unknown { file });
     assert_eq!(
         words(&unknown.some()),
-        "Hive starts no worker here yet: Hive reads no declaration of the project of this work in tree/.hive/project.toml, so nobody knows which rule holds this work. Tell the person, who mends it: the same call starts the worker then. Where that file reads and declares another project now, a new session there is placed by it. Where the person took it away for good, the person takes the entry of its checkout out of checkouts.json in the home while the daemon is stopped, and starts a new session there."
+        "Hive starts no worker here yet: Hive reads no declaration of the project of this work in tree/.hive/project.toml, so nobody knows which rule holds this work. Tell the person, who mends it. The same call starts the worker then where this session is filed under the project of its folder. One that began while the files stood so may not be, and a new session there is needed for it. Where that file reads and declares another project now, a new session there is placed by it. Where the person took it away for good, the person takes the entry of its checkout out of checkouts.json in the home while the daemon is stopped, and starts a new session there."
     );
     // Two clones disagree. The words name both files and what the one says otherwise than the other, once.
     const OTHER: &str =
@@ -1830,7 +1831,7 @@ fn a_worker_whose_routes_nobody_knows_waits_at_enforce_and_reads_the_file() {
         ("two/.hive/project.toml", Code::DuplicateId, OTHER),
     ];
     let says = format!(
-        "Hive starts no worker here yet: Hive reads no declaration of the project of this work in tree/.hive/project.toml, so nobody knows which rule holds this work. The project file two/.hive/project.toml is left out of the tree of the projects: {OTHER}. Tell the person, who mends it: the same call starts the worker then. Where this session began while the files stood so, a new session there is needed."
+        "Hive starts no worker here yet: Hive reads no declaration of the project of this work in tree/.hive/project.toml, so nobody knows which rule holds this work. The project file two/.hive/project.toml is left out of the tree of the projects: {OTHER}. Tell the person, who mends it. The same call starts the worker then where this session is filed under the project of its folder. One that began while the files stood so may not be, and a new session there is needed for it."
     );
     assert_eq!(words(&unknown.some()), says);
     assert_eq!(refused.record, Some(Record::NoRoutes));
@@ -1870,6 +1871,51 @@ fn a_worker_whose_routes_nobody_knows_waits_at_enforce_and_reads_the_file() {
     let mut by_hand = desk(Level::Enforce, 0);
     by_hand.launched = false;
     assert_eq!(by_hand.outcome(), None);
+}
+
+/// A session that began while the files left its project open is filed under none, or under another one, and waits on
+/// once they are mended. So the words promise that the same call starts the worker for no more than is so.
+#[test]
+fn the_same_call_is_promised_for_a_router_file_alone_and_else_by_the_project_of_the_session() {
+    const TREE: &str = "tree/.hive/project.toml";
+    const ALWAYS: &str = " Tell the person, who mends it: the same call starts the worker then.";
+    const WHERE: &str = " Tell the person, who mends it. The same call starts the worker then where this session is filed under the project of its folder. One that began while the files stood so may not be, and a new session there is needed for it.";
+    let path = |text: &str| ProjectPath::new(text).expect("a path");
+    let file = || TREE.to_owned();
+    let moved = |now: Now| Why::Moved {
+        project: path("shop"),
+        now,
+    };
+    let rows = [
+        (Why::NeverLoaded { file: file() }, ALWAYS),
+        (Why::Unknown { file: file() }, WHERE),
+        (
+            Why::Undeclared {
+                parent: path("acme"),
+            },
+            WHERE,
+        ),
+        (Why::Disagree, WHERE),
+        (moved(Now::At(path("till"))), WHERE),
+        (moved(Now::Gone), WHERE),
+        (moved(Now::Open), WHERE),
+        (Why::Forgotten { file: file() }, WHERE),
+    ];
+    for (why, says) in rows {
+        let mut desk = Desk::new(Level::Enforce);
+        desk.waits = Some(why.clone());
+        let words = words(&desk.some()).to_owned();
+        assert_eq!(
+            words.matches("the same call").count(),
+            usize::from(says == ALWAYS),
+            "{words}"
+        );
+        assert!(words.contains(says), "{why:?}: {words}");
+        // Beside files that disagree a session may be filed under none, whatever the reason is.
+        desk.left_out = &[(TREE, Code::DuplicateId, "it disagrees")];
+        let words = self::words(&desk.some()).to_owned();
+        assert!(words.ends_with(WHERE), "{why:?}: {words}");
+    }
 }
 
 /// A session gave the file of its worktree another name: the file reads, and says another thing than the
