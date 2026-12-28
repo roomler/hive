@@ -40,5 +40,6 @@ mod manifest;
 mod registry;
 mod restart;
 mod telemetry;
+mod unheard;
 mod unjudged;
 mod unsaid;

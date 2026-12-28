@@ -4913,12 +4913,14 @@ where
         Some(self.harnesses())
     }
 
-    /// The processes that count as those of the sessions. Where nothing told of the process of a live session,
-    /// the records of the keepers are read first. Before them comes how far each launch is: one that is over since
-    /// has its record by then.
+    /// The processes that count as those of the sessions. Where nothing told of the process of a session, the
+    /// records of the keepers are read first: of each that Hive launched and of which something may run, whatever
+    /// the log says of it, as one that sent no hook yet or that counts as ended while it runs. Before them comes how
+    /// far each launch is: one that is over since has its record by then.
     fn harnesses(&self) -> Vec<(SessionId, Held)> {
         let launches = self.launches.now();
-        let beginning = launches.map(|launches| launches.beginning());
+        let beginning = launches.as_ref().map(|launches| launches.beginning());
+        let launched = launches.and_then(|launches| launches.held());
         // Any live session may have sent a request, whatever it is about, and the record of a keeper may name
         // the process of each that Hive launched. So they are asked of every live session, also of one that
         // counts as ended with the system: what comes from there is then found by the climb all the same.
@@ -4926,11 +4928,16 @@ where
         let mut watch = lock(&self.watch);
         watch.are_beginning(beginning.unwrap_or_default());
         // One look at the records of the keepers tells of every session that Hive launched.
-        let untold = live.into_iter().find(|session| !watch.told_of(*session));
-        if let (Some(session), Some(home)) = (untold, &self.home) {
-            watch.ask_the_keepers(session, home);
+        if let Some(home) = &self.home
+            && watch.needs_the_keepers(&live, launched.as_ref())
+        {
+            watch.ask_the_keepers(home);
         }
-        watch.harnesses()
+        let harnesses = watch.harnesses();
+        if let Some(launched) = &launched {
+            watch.says_the_unplaced(launched, &harnesses);
+        }
+        harnesses
     }
 
     /// The refusal of a request for what only the person does that is not the person's, given

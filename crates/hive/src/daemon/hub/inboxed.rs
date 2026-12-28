@@ -3893,6 +3893,7 @@ fn spool(hubbed: &mut Hubbed, ms: u64, seed: u8, point: &str, more: &str, note: 
 
 mod confirmed;
 mod folders;
+mod launched;
 mod sent;
 mod served;
 mod streamed;
