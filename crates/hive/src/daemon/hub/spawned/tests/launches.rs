@@ -938,6 +938,24 @@ fn below_till(name: &str, level: Level) -> (Hive, Event, std::path::PathBuf) {
     (hive, above, till)
 }
 
+/// A cap of a run holds the runs below it as well. So where nothing stood at the folder of a run, the budget of one below
+/// it says so.
+#[test]
+fn the_budget_of_a_run_names_the_one_above_it_whose_folder_is_away() {
+    let mut hive = Hive::over(Homely::new("hub-above-away"), Some(Level::Enforce));
+    hive.starts_over_checkouts();
+    let away = hive.played.home.home.folder().join("away");
+    let above = hive.meets("s2", &away);
+    let below = hive.starts_below(50, &above);
+    let place = json!({ "kind": "run", "run": below });
+    let (status, answer) = hive.played.sets(1, &place, Some(1));
+    assert_eq!(status, 202, "{answer}: {RULES}");
+    let named = json!({ "kind": "run_folder", "run": above.run });
+    let unweighed = answer["unweighed"].as_array();
+    let is_named = unweighed.is_some_and(|each| each.contains(&named));
+    assert!(is_named, "{answer}: {RULES}");
+}
+
 /// Writes the file of the project 3 into the folder `till` of `hive`, with this cap for each of its runs.
 fn caps_till(hive: &Hive, cap: &str) {
     let text = format!("name = \"till\"\n[limits]\nbudget_per_run_usd = {cap}\n");

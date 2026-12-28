@@ -340,6 +340,63 @@ fn a_run_at_whose_folder_nothing_stands_is_named_for_its_own_budget() {
     }
 }
 
+/// The drive of two sessions was away as their place was asked, and is back with a file that caps each run. The run of
+/// which a worker is called there is named no more, since its answer names that cap from then on. The other run is named
+/// until its place is asked once more.
+#[test]
+fn a_run_is_named_no_more_once_something_stands_at_its_folder() {
+    let mut played = played(for_one("capped-back"), Some(Level::Enforce));
+    let grounds = Checkouts::of(&played);
+    let desk = Arc::clone(&played.desk);
+    played.hubbed.hub.place_workers(desk, Arc::new(grounds));
+    // The run of a session in a folder that declares none is of the project for unfiled work.
+    let mut projects = vec![super::super::super::unfiled(
+        played.hubbed.hub.ingest.home().unfiled,
+    )];
+    projects.extend(world::tree_of_projects());
+    projects.push(world::project_of_tree(3, "till", None));
+    define(&mut played, projects);
+    let folder = played.home.home.folder().join("drive/work");
+    let [first, second] = ["s2", "s3"].map(|session| {
+        played.session = session;
+        played.posts(json!({
+            "hook_event_name": "SessionStart",
+            "cwd": folder.display().to_string(),
+            "source": "startup",
+            "model": model("opus").as_str(),
+        }));
+        last_run(&played)
+    });
+    assert_ne!(first, second, "{SETTING}");
+    let says = |played: &mut Played, n, run: &Value| {
+        let (status, answer) = played.sets(n, run, Some(9_000_000));
+        assert_eq!(status, 202, "{answer}: {SETTING}");
+        let binds = answer["binds"].as_array().map(Vec::len);
+        (binds, answer["unweighed"].clone())
+    };
+    let away = |run| (Some(0), folder_of(run));
+    let back = || (Some(1), json!([]));
+    assert_eq!(says(&mut played, 1, &first), away(&first), "{SETTING}");
+    // A worker that is called while the drive is away finds nothing there.
+    played.hubbed.hub.launched_by(Launched::with("s2", VERSION));
+    played.session = "s2";
+    played.spawns("toolu_1");
+    let text = "name = \"till\"\n[limits]\nbudget_per_run_usd = 6\n";
+    let file = "drive/work/.hive/project.toml";
+    (played.home).writes(file, &world::declares(3, text));
+    assert_eq!(says(&mut played, 2, &first), away(&first), "{SETTING}");
+    played.spawns("toolu_2");
+    assert_eq!(says(&mut played, 3, &first), back(), "{SETTING}");
+    assert_eq!(says(&mut played, 4, &second), away(&second), "{SETTING}");
+    let again = serde_json::from_value(second["run"].clone()).expect("a run");
+    {
+        let projections = played.hubbed.hub.projections();
+        let placing = played.hubbed.hub.placing.as_ref().expect("a desk");
+        lock(&placing.unlearned).again(&BTreeSet::from([again]), one_of(&projections));
+    }
+    assert_eq!(says(&mut played, 5, &second), back(), "{SETTING}");
+}
+
 /// The cap that a project file gave is reached, and the file gives it no more. While a checkout that declared the project
 /// is away since the start, its file may give that cap, so the answer names the file and the item stays. Once the
 /// checkout was read, the next command takes the item away.
