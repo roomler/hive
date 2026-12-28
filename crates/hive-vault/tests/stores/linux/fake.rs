@@ -5,7 +5,9 @@
 //! search finds its one item, which holds an invented value.
 
 use std::collections::HashMap;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Poll, Waker};
 
 use zbus::connection::Builder;
 use zbus::object_server::SignalEmitter;
@@ -28,6 +30,10 @@ const NOTHING: &str = "/";
 pub struct Setting {
     /// `OpenSession` is refused with `AccessDenied`.
     pub refuses_sessions: bool,
+    /// No call to the service itself is answered.
+    pub says_nothing: bool,
+    /// The service leaves its name on the bus once a prompt is shown, and the prompt unanswered.
+    pub leaves_at_prompt: bool,
     /// The item is locked; the collection never is.
     pub item_locked: bool,
     /// `CreateItem`, `Delete` and `Unlock` hand back a prompt.
@@ -39,6 +45,8 @@ pub struct Setting {
 /// What the store asked the fake.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct Asked {
+    /// Calls that were left without an answer.
+    pub unanswered: usize,
     /// Calls of `Unlock`.
     pub unlocks: usize,
     /// Calls of `Prompt`, each a prompt shown to the person.
@@ -56,6 +64,16 @@ struct State {
     setting: Setting,
     asked: Asked,
     first: Option<&'static str>,
+    held: Option<Held>,
+}
+
+/// A prompt whose call is answered only once the person has answered.
+struct Held {
+    /// Told once the prompt is shown.
+    shown: Sender<()>,
+    /// Whether the person dismissed it, once they answered.
+    dismissed: Option<bool>,
+    waits: Option<Waker>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -92,6 +110,7 @@ impl Fake {
             setting,
             asked: Asked::default(),
             first: None,
+            held: None,
         }));
         // The builder takes the name once the objects are served and their calls are listened for. A
         // server that starts on a connection that is there says nothing of when it listens, and
@@ -154,9 +173,41 @@ impl Fake {
         lock(&self.state).first
     }
 
+    /// From now on the call of a prompt is answered only once the person has answered
+    /// ([`person_answers`](Self::person_answers)), and says a dismissal by an error with no signal.
+    /// `shown` is told of each prompt.
+    pub fn holds_prompts(&self, shown: Sender<()>) {
+        lock(&self.state).held = Some(Held {
+            shown,
+            dismissed: None,
+            waits: None,
+        });
+    }
+
+    /// The person answers the prompt that is held, or dismisses it.
+    pub fn person_answers(&self, dismissed: bool) {
+        let waits = {
+            let mut state = lock(&self.state);
+            let held = state.held.as_mut().expect("prompts are held");
+            held.dismissed = Some(dismissed);
+            held.waits.take()
+        };
+        if let Some(waits) = waits {
+            waits.wake();
+        }
+    }
+
     /// Sets how the person answers a prompt from now on.
     pub fn person_dismisses(&self, dismisses: bool) {
         lock(&self.state).setting.person_dismisses = dismisses;
+    }
+}
+
+/// Never ends where the service says nothing.
+async fn unanswered(state: &Shared) {
+    if lock(state).setting.says_nothing {
+        lock(state).asked.unanswered += 1;
+        std::future::pending::<()>().await;
     }
 }
 
@@ -166,14 +217,14 @@ struct Service {
 
 #[zbus::interface(name = "org.freedesktop.Secret.Service")]
 impl Service {
-    fn open_session(
+    async fn open_session(
         &self,
         _algorithm: String,
         _input: OwnedValue,
     ) -> zbus::fdo::Result<(Value<'static>, OwnedObjectPath)> {
-        let mut state = lock(&self.state);
-        state.first.get_or_insert("OpenSession");
-        if state.setting.refuses_sessions {
+        lock(&self.state).first.get_or_insert("OpenSession");
+        unanswered(&self.state).await;
+        if lock(&self.state).setting.refuses_sessions {
             return Err(zbus::fdo::Error::AccessDenied(
                 "the fake refuses every session".to_owned(),
             ));
@@ -181,8 +232,9 @@ impl Service {
         Ok((Value::from(""), path(SESSION)))
     }
 
-    fn read_alias(&self, _name: String) -> OwnedObjectPath {
+    async fn read_alias(&self, _name: String) -> OwnedObjectPath {
         lock(&self.state).first.get_or_insert("ReadAlias");
+        unanswered(&self.state).await;
         path(COLLECTION)
     }
 
@@ -247,6 +299,23 @@ impl Item {
     }
 }
 
+/// What the person answers to a prompt that is held, once they do, or none where prompts are not.
+async fn held(state: &Shared) -> Option<bool> {
+    let _ = lock(state).held.as_ref()?.shown.send(());
+    std::future::poll_fn(|cx| {
+        let mut state = lock(state);
+        let Some(held) = state.held.as_mut() else {
+            return Poll::Ready(None);
+        };
+        if held.dismissed.is_none() {
+            held.waits = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        Poll::Ready(held.dismissed)
+    })
+    .await
+}
+
 struct Prompt {
     state: Shared,
 }
@@ -257,11 +326,28 @@ impl Prompt {
         &self,
         _window_id: String,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        #[zbus(connection)] connection: &Connection,
     ) -> zbus::fdo::Result<()> {
-        let dismissed = {
+        let (leaves, dismissed) = {
             let mut state = lock(&self.state);
             state.asked.prompts += 1;
-            state.setting.person_dismisses
+            (
+                state.setting.leaves_at_prompt,
+                state.setting.person_dismisses,
+            )
+        };
+        if leaves {
+            connection.release_name("org.freedesktop.secrets").await?;
+            return Ok(());
+        }
+        let dismissed = match held(&self.state).await {
+            Some(true) => {
+                return Err(zbus::fdo::Error::Failed(
+                    "the person dismissed it".to_owned(),
+                ));
+            }
+            Some(false) => false,
+            None => dismissed,
         };
         Self::completed(&emitter, dismissed, Value::from("")).await?;
         Ok(())

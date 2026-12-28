@@ -20,6 +20,11 @@
 //! two attributes and no fewer, `CreateItem` with `replace`, `GetSecret`, `Delete`, `Unlock`, and
 //! `Prompt` where a person is there. Nothing lists the items of a collection.
 //!
+//! A call that is not answered within [`ANSWERS_WITHIN`] is a refusal, and so is a bus that does not
+//! answer the connection. `Prompt` alone has no bound, since a service can answer it only once the
+//! person has: the wait ends with the signal `Completed`, with an error that answers the call, which
+//! is how a service can say that the person dismissed it, or where the service leaves the bus.
+//!
 //! The session bus is the user's own, so the value goes over it as it is (`plain`). The messages
 //! of the bus that carry it, to the service on a `put` and back on a `get`, are freed by `zbus`
 //! without being wiped: each call leaves a copy of the value in freed memory, as age does.
@@ -28,6 +33,7 @@
 //! into its answer is never shown, since nothing says what it holds.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use super::SystemPlace;
 use crate::backends::{Backend, BackendError, BackendKind, Interaction, Secret};
@@ -112,6 +118,11 @@ const ERRORS: [&str; 28] = [
     "org.freedesktop.Secret.Error.NoSuchObject",
 ];
 
+/// How long the bus and the service have for the answer to one call. `Prompt` alone has no
+/// bound: a service can answer it only once the person has. The libraries of D-Bus wait as
+/// long.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(25);
+
 /// What `error` is, in words of Hive's own: an error of [`ERRORS`] by its name, the failure of a
 /// connection by its kind, and any other by what it is not. The text of an answer, and a name that
 /// is none of these, are the service's to choose, so neither is shown.
@@ -132,8 +143,16 @@ fn words_of(error: &zbus::Error) -> String {
     }
 }
 
+/// Whether `error` says that the answer did not come within the bound.
+fn too_late(error: &zbus::Error) -> bool {
+    matches!(error, zbus::Error::InputOutput(io) if io.kind() == std::io::ErrorKind::TimedOut)
+}
+
 /// A call of the bus that failed.
 fn failed(error: &zbus::Error) -> BackendError {
+    if too_late(error) {
+        return BackendError::Failed("the secret service did not answer in time".to_owned());
+    }
     BackendError::Failed(format!(
         "the secret service answered with {}",
         words_of(error)
@@ -142,6 +161,9 @@ fn failed(error: &zbus::Error) -> BackendError {
 
 /// The session bus that gave no connection, by `error`: none is there, or it refuses.
 fn unconnected(error: &zbus::Error) -> BackendError {
+    if too_late(error) {
+        return BackendError::Failed("the session bus did not answer in time".to_owned());
+    }
     let words = words_of(error);
     if no_bus(error) {
         BackendError::Unavailable(format!("no session bus answers: {words}"))
@@ -220,9 +242,19 @@ impl SecretService {
     /// file, which is a place of macOS: the vault names a store that this system has not, and never
     /// takes the encrypted file in its place.
     pub fn open(place: &SystemPlace, interaction: Interaction) -> Result<Self, BackendError> {
+        Self::open_within(place, interaction, ANSWERS_WITHIN)
+    }
+
+    /// The same, with a bound of the caller's in the place of [`ANSWERS_WITHIN`], so that a test
+    /// need not wait for that.
+    pub fn open_within(
+        place: &SystemPlace,
+        interaction: Interaction,
+        bound: Duration,
+    ) -> Result<Self, BackendError> {
         let bus = match place {
-            SystemPlace::Own => Connection::session(),
-            SystemPlace::Bus(address) => Connection::at(address),
+            SystemPlace::Own => Connection::session(bound),
+            SystemPlace::Bus(address) => Connection::at(address, bound),
             SystemPlace::Keychain(path) => {
                 return Err(BackendError::Failed(format!(
                     "the vault names a keychain file, a place of macOS, and this node runs Linux: {}",
@@ -332,15 +364,14 @@ impl SecretService {
             let _ = proxy.call_method("Dismiss", &());
             return Err(BackendError::Asks);
         }
-        let mut completed = proxy
-            .receive_signal("Completed")
-            .map_err(|error| failed(&error))?;
-        proxy
-            .call_method("Prompt", &("",))
-            .map_err(|error| failed(&error))?;
-        let message = completed.next().ok_or_else(|| {
-            BackendError::Failed("the secret service closed before the person answered".to_owned())
-        })?;
+        let message = proxy
+            .ask("Prompt", &("",), "Completed")
+            .map_err(|error| failed(&error))?
+            .ok_or_else(|| {
+                BackendError::Failed(
+                    "the secret service closed before the person answered".to_owned(),
+                )
+            })?;
         let (dismissed, _): (bool, OwnedValue) = message
             .body()
             .deserialize()
