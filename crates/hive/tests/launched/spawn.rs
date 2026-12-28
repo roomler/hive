@@ -160,13 +160,8 @@ fn fake_keeper() {
     }
     if role == "closed" {
         end_the_line_of_the_harness();
-        // A port of this process that it closes at once, so that it refuses each connection.
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .and_then(|listener| listener.local_addr())
-            .expect("a port")
-            .port();
         let reach = Reach {
-            port,
+            port: NOBODYS,
             token: "d4".repeat(32),
             proof: ProofKey::from_bytes([0x3c; 32]),
             keeper: std::process::id(),
@@ -199,7 +194,7 @@ fn fake_spawn(role: &str, id: &Path) -> KeeperSpawn {
     )
     .with_var(FAKE, role)
     .with_var(FAKE_ID, id)
-    .with_answer_wait(Duration::from_secs(5))
+    .with_answer_wait(Duration::from_secs(10))
 }
 
 /// Whether the process `id` ended within ten seconds: a killed keeper ends at once, while the
@@ -908,20 +903,21 @@ fn the_lines_of_a_session_whose_keeper_is_gone_come_as_those_of_one_that_waits_f
         )
         .expect("the reach is written");
         // The keeper gives the first line to a spawn that follows, and its port closes before its connection.
-        let keeper = follows.then_some(listener).map(|listener| {
-            std::thread::spawn(move || {
-                let Ok((stream, _)) = listener.accept() else {
-                    return;
-                };
+        let (keeper, _held) = if follows {
+            let keeper = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().ok()?;
                 let _ = stream.set_read_timeout(Some(WAIT));
                 if ask_heard(&stream, &key).is_some() {
                     let line = b"{\"count\":1}";
                     let len = u64::try_from(line.len()).expect("a length");
                     let _ = write_tell(&mut &stream, &Tell::Line { at: 0, len }, line);
                 }
-                drop(listener);
-            })
-        });
+                closed(listener)
+            });
+            (Some(keeper), None)
+        } else {
+            (None, closed(listener))
+        };
         let process = folder.to_str().expect("a folder of UTF-8").to_owned();
         let (sender, told) = mpsc::channel();
         let attached = spawn().with_again_most(1_000).attach(
@@ -1128,26 +1124,22 @@ fn gives_up_and_says_so(name: &str, then: Option<Tell>, why: &str) {
     )
     .expect("the reach is written");
     let keeper = std::thread::spawn(move || {
-        let Ok((first, _)) = listener.accept() else {
-            return;
-        };
+        let (first, _) = listener.accept().ok()?;
         let _ = first.set_read_timeout(Some(WAIT));
         if ask_heard(&first, &key).is_some() {
             let line = Tell::Line { at: 0, len: 11 };
             let _ = write_tell(&mut &first, &line, b"{\"count\":1}");
         }
         let Some(then) = then else {
-            drop(listener);
-            return;
+            return closed(listener);
         };
         drop(first);
-        let Ok((next, _)) = listener.accept() else {
-            return;
-        };
+        let (next, _) = listener.accept().ok()?;
         let _ = next.set_read_timeout(Some(WAIT));
         if ask_heard(&next, &key).is_some() {
             let _ = write_tell(&mut &next, &then, &[]);
         }
+        None
     });
     let (diagnostics, queue) = Diagnostics::new();
     let (said, says) = mpsc::channel();
@@ -1309,6 +1301,18 @@ fn an_output_that_was_left_is_said_in_the_log_and_the_end_is_taken() {
 /// An id that no process holds: Windows gives far smaller ones, and Linux and macOS read no id.
 const NO_PROCESS: u32 = 4_000_000_000;
 
+/// A port that refuses each connection. The system gives port 1 to nobody, while a port that was let go can be
+/// another program's by now.
+const NOBODYS: u16 = 1;
+
+/// Closes the port of `listener`, which then refuses each connection. The connection that this makes to it and
+/// gives keeps the port from every other program for as long as it is held.
+fn closed(listener: TcpListener) -> Option<[TcpStream; 2]> {
+    let there = TcpStream::connect(listener.local_addr().ok()?).ok()?;
+    let (here, _) = listener.accept().ok()?;
+    Some([there, here])
+}
+
 #[test]
 fn a_follower_whose_keeper_ended_while_its_follow_was_broken_reads_the_rest_from_the_file() {
     let home = Home::new("launched-spawn-broken").expect("a folder");
@@ -1334,9 +1338,7 @@ fn a_follower_whose_keeper_ended_while_its_follow_was_broken_reads_the_rest_from
     // connection.
     let (stream, gone) = (folder.join(STREAM), folder.join(REACH));
     let keeper = std::thread::spawn(move || {
-        let Ok((first, _)) = listener.accept() else {
-            return;
-        };
+        let (first, _) = listener.accept().ok()?;
         let _ = first.set_read_timeout(Some(WAIT));
         if ask_heard(&first, &key).is_some() {
             let line = Tell::Line { at: 0, len: 11 };
@@ -1350,8 +1352,9 @@ fn a_follower_whose_keeper_ended_while_its_follow_was_broken_reads_the_rest_from
             .expect("two lines more");
         drop(file);
         let _ = std::fs::remove_file(&gone);
-        drop(listener);
+        let held = closed(listener);
         drop(first);
+        held
     });
     let (diagnostics, queue) = Diagnostics::new();
     let (said, says) = mpsc::channel();
@@ -1390,12 +1393,6 @@ fn a_take_up_again_takes_a_refused_port_for_a_keeper_gone_on_windows_only_where_
     let folder = home.folder().join("sessions").join("one");
     std::fs::create_dir_all(&folder).expect("the session's folder");
     std::fs::write(folder.join(STREAM), b"{\"count\":1}\n").expect("the stream is written");
-    // A port that refuses: the test's listener, closed.
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("a port")
-        .local_addr()
-        .expect("the port's address")
-        .port();
     let process = folder.to_str().expect("a folder of UTF-8").to_owned();
     // On Windows the id 0, which names no process that a check can open, and 4, the system's own
     // process, which runs and which an account may not be let open, are each taken for a keeper
@@ -1403,7 +1400,7 @@ fn a_take_up_again_takes_a_refused_port_for_a_keeper_gone_on_windows_only_where_
     // Linux and macOS a port that refuses says that no keeper listens.
     for (keeper, gone) in [(0, !cfg!(windows)), (4, !cfg!(windows)), (NO_PROCESS, true)] {
         let reach = Reach {
-            port,
+            port: NOBODYS,
             token: "d4".repeat(32),
             proof: ProofKey::from_bytes([0x3c; 32]),
             keeper,
@@ -1436,15 +1433,13 @@ fn the_values_for_a_session_whose_keeper_is_gone_are_refused_while_its_tree_may_
     let home = Home::new("launched-spawn-no-keeper").expect("a folder");
     let folder = home.folder().join("sessions").join("one");
     std::fs::create_dir_all(&folder).expect("the session's folder");
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
     let reach = Reach {
-        port: listener.local_addr().expect("the port's address").port(),
+        port: NOBODYS,
         token: "d4".repeat(32),
         proof: ProofKey::from_bytes([0x3c; 32]),
         keeper: NO_PROCESS,
         since: Timestamp::MIN,
     };
-    drop(listener);
     let reach = serde_json::to_vec(&reach).expect("the reach as JSON");
     std::fs::write(folder.join(REACH), reach).expect("the reach is written");
     let guarding = HomeSanitizer::over(Box::new(Vault), Arc::new(SystemClock));

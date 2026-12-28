@@ -3498,10 +3498,8 @@ fn misled_keeper() {
         .map_while(Result::ok)
         .find_map(|line| serde_json::from_str::<Reach>(&line).ok())
         .expect("the keeper tells its reach");
-    // A port of the loopback address that was free a moment ago.
-    let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
-    reach.port = free.local_addr().expect("its address").port();
-    drop(free);
+    // The system gives port 1 to nobody, while a port that was let go can be another program's by now.
+    reach.port = 1;
     let told = serde_json::to_string(&reach).expect("JSON");
     let mut said = io::stdout().lock();
     io::Write::write_all(&mut said, format!("\n{told}\n").as_bytes()).expect("the reach is told");
