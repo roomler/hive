@@ -96,6 +96,18 @@
 //! as a session can write that file. A registry that starts anew remembers nothing of this, so a
 //! worktree whose `.git` went before is none to it.
 //!
+//! # A checkout behind a link
+//!
+//! Another repository may hold the folder of a checkout, and a pull of it may put a link there, or
+//! in the place of a folder above. Each scan walks the way to each checkout first, and asks nothing
+//! of where such a link leads ([`Whose::checkout_at`], which says whose a link is). The checkout is
+//! no root while the link is there, as one that was deleted is no longer read: its files go, and
+//! [`Snapshot::roots`] and [`Registry::repositories`] leave it out. The registry goes on asking for
+//! the way to it, so it is a root again with the first scan that finds a folder there, or where it
+//! is added again before. What was known of where it lies in git (A worktree) stays meanwhile.
+//! Where nobody knows what stands on the way, as on a drive that is away, the checkout stays a root
+//! and its files keep what they gave last, and one that was behind such a link stays none.
+//!
 //! # A scan in two phases
 //!
 //! The daemon keeps its registry behind a lock, which a run takes to read the snapshot that stands
@@ -164,7 +176,7 @@ pub use self::near::Near;
 pub use self::spent::{CHECKOUT_BYTES, CHECKOUT_ENTRIES, CHECKOUT_FILES};
 use crate::version::{Digest, SCAN_EVERY_MS, VERIFY_EVERY};
 
-use crate::file::{FilePath, Files, Lies, Root, Stamp};
+use crate::file::{Asks, Checkout, FilePath, Files, Lies, Root, Stamp, Whose};
 use crate::kind::{Kind, Kinds, Loaded};
 use crate::place::{Place, Places};
 use crate::problem::{Code, Problem};
@@ -375,7 +387,8 @@ pub struct Added {
     /// The snapshot that stands once the checkout is a root.
     pub snapshot: Arc<Snapshot>,
     /// Whether this call made the checkout a root: `false` where it was one already, as where
-    /// another call made it one first.
+    /// another call made it one first, and where it is none, since a link of a repository stands on
+    /// its way (the module doc, A checkout behind a link).
     pub new: bool,
     /// The root that the checkout is: under the spelling that it was first given, by which the snapshot
     /// names it.
@@ -395,7 +408,8 @@ pub enum ReadCheckout {
 #[derive(Debug)]
 pub struct CheckoutRead {
     new: Listed,
-    alone: scan::Alone,
+    /// Its files, or `None` where a link of a repository stands on its way.
+    alone: Option<scan::Alone>,
     /// How many roots it was held against.
     checked: usize,
 }
@@ -411,22 +425,27 @@ pub struct Registry {
     next: Timestamp,
     /// The files that the kinds ship, read once: they change only with the binary.
     shipped: Arc<scan::Shipped>,
+    /// Whose the links on the way to a checkout are.
+    whose: Whose,
 }
 
 /// A root of a registry, with the canonical path of the folder that names it.
 #[derive(Clone, Debug)]
 struct Listed {
     root: Root,
-    /// The path as it was asked last (the module doc, A checkout added in two phases), or the folder as
-    /// it is spelt where it had none.
-    place: PathBuf,
+    /// The path as it was asked last (the module doc, A checkout added in two phases), or the
+    /// folder as it is spelt where it had none. `None` for a checkout that is no root while a link
+    /// of a repository stands on its way (A checkout behind a link). A root of the snapshot that
+    /// stands has a path, and no other checkout has one.
+    place: Option<PathBuf>,
 }
 
 impl Listed {
-    /// The root, with its path asked for now.
-    fn asked(root: Root, files: &dyn Files) -> Self {
-        let place = root.place(files);
-        Self { root, place }
+    /// The repository `checkout`, with its path asked for now, and the checkout where it stands.
+    fn asked(checkout: &Path, files: &dyn Files, asks: &Asks) -> (Self, Option<Checkout>) {
+        let root = Root::Repository(checkout.to_owned());
+        let (place, checkout) = root.stands(files, asks).unzip();
+        (Self { root, place }, checkout.flatten())
     }
 
     /// Whether the two may be one: repositories of one spelling, or whose paths were one as they were asked
@@ -438,8 +457,8 @@ impl Listed {
     }
 
     /// The first of `like` that is this root: by its spelling, or by its path, which is asked for now.
-    fn first_of(&self, like: Vec<Root>, files: &dyn Files) -> Option<Root> {
-        let is_it = |root: &Root| *root == self.root || root.place(files) == self.place;
+    fn first_of(&self, like: Vec<Root>, files: &dyn Files, asks: &Asks) -> Option<Root> {
+        let is_it = |root: &Root| *root == self.root || root.place(files, asks) == self.place;
         like.into_iter().find(is_it)
     }
 }
@@ -453,13 +472,37 @@ impl Registry {
             // The load asks for its path.
             roots: vec![Listed {
                 root: Root::Home(home.to_owned()),
-                place: home.to_owned(),
+                place: Some(home.to_owned()),
             }],
             current: Arc::new(Snapshot::default()),
             scans: 0,
             next: Timestamp::MIN,
             shipped,
+            // The default home lies in the person's folder.
+            whose: Whose::at_home(home, None),
         }
+    }
+
+    /// The registry for the person whose folder is `person`, where it is known. Without this, it is
+    /// the folder above the home where that is named as the default one is. A link in that folder
+    /// is the person's own, also where they keep it as a repository ([`Whose`]).
+    #[must_use]
+    pub fn of_the_person(mut self, person: Option<PathBuf>) -> Self {
+        if person.is_some() {
+            self.whose = Whose::of(person);
+        }
+        self
+    }
+
+    /// Whose the links on the way to a checkout of this registry are. Whoever asks for one by its
+    /// path asks by this, without the lock of the registry, so that one checkout is judged by one
+    /// rule.
+    pub fn whose(&self) -> Whose {
+        self.whose.clone()
+    }
+
+    fn asks(&self) -> Asks {
+        Asks::ByItsWay(self.whose.clone())
     }
 
     /// Loads every root, and sets the first scan [`crate::version::SCAN_EVERY_MS`] after `at`.
@@ -469,7 +512,7 @@ impl Registry {
             &self.asked_for(),
             &self.shipped,
             &Snapshot::default(),
-            files,
+            (files, &self.asks()),
             true,
         );
         self.current = Arc::new(snapshot);
@@ -480,12 +523,15 @@ impl Registry {
     }
 
     /// The roots, in the order in which they were added.
-    fn asked_for(&self) -> Vec<Root> {
-        self.roots.iter().map(|known| known.root.clone()).collect()
+    fn asked_for(&self) -> Vec<load::Known> {
+        let known = self.roots.iter();
+        known
+            .map(|known| (known.root.clone(), known.place.is_some()))
+            .collect()
     }
 
     /// Keeps the canonical paths of the first roots, in their order, as a scan asked for them.
-    fn keep(&mut self, places: Vec<PathBuf>) {
+    fn keep(&mut self, places: Vec<Option<PathBuf>>) {
         for (known, place) in self.roots.iter_mut().zip(places) {
             known.place = place;
         }
@@ -505,22 +551,29 @@ impl Registry {
     /// given. The registry is loaded first ([`Registry::load`]): on a registry never loaded, the snapshot holds the checkout alone,
     /// and neither the home nor the shipped files until the next scan.
     pub fn add_repository(&mut self, checkout: &Path, files: &dyn Files) -> Arc<Snapshot> {
-        let new = Listed::asked(Root::Repository(checkout.to_owned()), files);
-        if new.first_of(self.like(0, &new), files).is_some() {
+        let asks = self.asks();
+        let (new, within) = Listed::asked(checkout, files, &asks);
+        if (new.first_of(self.like(0, &new), files, &asks)).is_some() {
             return self.current();
         }
-        let alone = scan::alone(&self.kinds, &new.root, files);
+        let alone = within.map(|within| scan::alone(&self.kinds, &new.root, &within, files));
         self.end_add([(new, alone)].into_iter());
         self.current()
     }
 
-    /// The roots past the first `checked` that have the spelling of the checkout `new`, or had its path when
-    /// they were asked last, in the order of the roots. Nothing here works on the file system.
+    /// The roots past the first `checked` that have the spelling of the checkout `new`, or had its
+    /// path when they were asked last, in the order of the roots. One of its spelling among the
+    /// first `checked` is there only where it was no root as they were checked. Nothing here works
+    /// on the file system.
     fn like(&self, checked: usize, new: &Listed) -> Vec<Root> {
-        let since = self.roots.get(checked..).unwrap_or_default();
-        (since.iter())
-            .filter(|known| known.may_be(new))
-            .map(|known| known.root.clone())
+        let known = self.roots.iter().enumerate();
+        let known = known.filter(|(_, known)| known.place.is_some());
+        known
+            .filter(|(at, known)| match *at < checked {
+                true => known.root == new.root,
+                false => known.may_be(new),
+            })
+            .map(|(_, known)| known.root.clone())
             .collect()
     }
 
@@ -547,19 +600,20 @@ impl Registry {
         checkout: &Path,
         files: &dyn Files,
     ) -> ReadCheckout {
-        let new = Listed::asked(Root::Repository(checkout.to_owned()), files);
+        let asks = locked(registry).asks();
+        let (new, within) = Listed::asked(checkout, files, &asks);
         let (like, checked, kinds) = {
             let held = locked(registry);
             (held.like(0, &new), held.roots.len(), held.kinds.clone())
         };
-        if let Some(root) = new.first_of(like, files) {
+        if let Some(root) = new.first_of(like, files, &asks) {
             return ReadCheckout::Root(Added {
                 snapshot: locked(registry).current(),
                 new: false,
                 root,
             });
         }
-        let alone = scan::alone(&kinds, &new.root, files);
+        let alone = within.map(|within| scan::alone(&kinds, &new.root, &within, files));
         ReadCheckout::New(Box::new(CheckoutRead {
             new,
             alone,
@@ -576,6 +630,7 @@ impl Registry {
         files: &dyn Files,
     ) -> Vec<Added> {
         let mut added: BTreeMap<usize, Added> = BTreeMap::new();
+        let asks = locked(registry).asks();
         let mut left: Vec<(usize, CheckoutRead)> = read.into_iter().enumerate().collect();
         while !left.is_empty() {
             let (mut new, mut like) = (Vec::new(), Vec::new());
@@ -594,8 +649,8 @@ impl Registry {
                     like.push((at, one, since));
                 }
             }
-            let named: Vec<(usize, Root)> = (new.iter())
-                .map(|(at, one)| (*at, one.new.root.clone()))
+            let named: Vec<(usize, Root, bool)> = (new.iter())
+                .map(|(at, one)| (*at, one.new.root.clone(), one.alone.is_some()))
                 .collect();
             held.end_add(new.into_iter().map(|(_, one)| (one.new, one.alone)));
             let snapshot = held.current();
@@ -605,9 +660,10 @@ impl Registry {
                 new,
                 root,
             };
-            added.extend(named.into_iter().map(|(at, root)| (at, is(root, true))));
+            let named = named.into_iter();
+            added.extend(named.map(|(at, root, stands)| (at, is(root, stands))));
             for (at, one, since) in like {
-                if let Some(root) = one.new.first_of(since, files) {
+                if let Some(root) = one.new.first_of(since, files, &asks) {
                     added.insert(at, is(root, false));
                 } else {
                     left.push((at, one));
@@ -617,10 +673,12 @@ impl Registry {
         added.into_values().collect()
     }
 
-    /// The repositories that are roots.
+    /// The repositories that are roots. One in whose place a link of a repository stands is none
+    /// (the module doc, A checkout behind a link).
     pub fn repositories(&self) -> Vec<PathBuf> {
         self.roots
             .iter()
+            .filter(|known| known.place.is_some())
             .filter_map(|known| match &known.root {
                 Root::Repository(checkout) => Some(checkout.clone()),
                 _ => None,
@@ -670,6 +728,7 @@ impl Registry {
         Scan {
             kinds: self.kinds.clone(),
             roots: self.asked_for(),
+            asks: self.asks(),
             shipped: Arc::clone(&self.shipped),
             before: self.current(),
             counted: self.scans,
@@ -692,11 +751,17 @@ impl Registry {
         if self.scans != counted {
             return None;
         }
-        // A checkout that was added since changes nothing of where the roots before it lie.
-        self.keep(places);
         if !Arc::ptr_eq(&before, &self.current) {
+            // A checkout that was added since changes nothing of where the roots before it lie.
+            // Which of them are roots goes by the snapshot that stands.
+            for (known, place) in self.roots.iter_mut().zip(places) {
+                if known.place.is_some() && place.is_some() {
+                    known.place = place;
+                }
+            }
             return None;
         }
+        self.keep(places);
         self.scans = self.scans.saturating_add(1);
         match found {
             Found::Nothing => None,
@@ -714,17 +779,25 @@ impl Registry {
         }
     }
 
-    /// Makes checkouts whose files were read, and which are none of the roots, roots, and swaps in the
-    /// snapshot that stands with their files (the module doc, A checkout added in two phases).
-    fn end_add(&mut self, new: impl Iterator<Item = (Listed, scan::Alone)>) {
-        let (listed, alone): (Vec<Listed>, Vec<scan::Alone>) = new.unzip();
-        if listed.is_empty() {
-            return;
+    /// Makes checkouts whose files were read, and which are none of the roots, roots, and swaps in
+    /// the snapshot that stands with their files (the module doc, A checkout added in two phases).
+    /// One without files stands behind a link of a repository: it is known from now on, and no root
+    /// until that is gone.
+    fn end_add(&mut self, new: impl Iterator<Item = (Listed, Option<scan::Alone>)>) {
+        let mut roots = Vec::new();
+        for (listed, alone) in new {
+            roots.extend(alone.map(|alone| (listed.root.clone(), alone)));
+            // One that was known and no root keeps its place in the order.
+            let mut behind = (self.roots.iter_mut()).filter(|known| known.place.is_none());
+            match behind.find(|known| known.root == listed.root) {
+                Some(known) => *known = listed,
+                None => self.roots.push(listed),
+            }
         }
-        let roots = listed.iter().map(|new| new.root.clone()).zip(alone);
-        let snapshot = scan::with_roots(&self.kinds, &self.current, roots);
-        self.roots.extend(listed);
-        self.current = Arc::new(snapshot);
+        if !roots.is_empty() {
+            let snapshot = scan::with_roots(&self.kinds, &self.current, roots.into_iter());
+            self.current = Arc::new(snapshot);
+        }
     }
 }
 
@@ -738,7 +811,8 @@ fn locked(registry: &Mutex<Registry>) -> MutexGuard<'_, Registry> {
 /// registry, of which it borrows nothing, so that its files are read outside the lock.
 struct Scan {
     kinds: Kinds,
-    roots: Vec<Root>,
+    roots: Vec<load::Known>,
+    asks: Asks,
     shipped: Arc<scan::Shipped>,
     /// The snapshot that stood when the scan began.
     before: Arc<Snapshot>,
@@ -755,7 +829,7 @@ struct Scanned {
     before: Arc<Snapshot>,
     counted: u64,
     after: Snapshot,
-    places: Vec<PathBuf>,
+    places: Vec<Option<PathBuf>>,
     found: Found,
 }
 
@@ -780,7 +854,7 @@ impl Scan {
             &self.roots,
             &self.shipped,
             &self.before,
-            files,
+            (files, &self.asks),
             self.every,
         );
         let changed = scan::changes(&self.before, &after);

@@ -13,8 +13,8 @@ use std::sync::atomic::AtomicBool;
 use super::spent::{Spent, Weight};
 use super::{FileState, Origin, Snapshot, near};
 use crate::file::{
-    self, Checkout, FilePath, Files, Lies, MOST_BYTES, MOST_DEPTH, MOST_FILES, MOST_LINKS,
-    MOST_STEPS, Root, Stamp, Stop, Unheld,
+    self, Asks, Checkout, FilePath, Files, Lies, MOST_BYTES, MOST_DEPTH, MOST_FILES, MOST_LINKS,
+    MOST_STEPS, Root, Stamp, Stop, Unheld, Ways,
 };
 use crate::kind::{Erased, Kinds, Shipped, Source};
 use crate::place::{Place, Places};
@@ -28,37 +28,39 @@ const KEPT_FILE: &str = "project.toml";
 /// them. The other files there, as the daemon's own, are passed over.
 const DEFINITION_ENDINGS: [&str; 4] = ["toml", "yaml", "yml", "md"];
 
-/// Loads roots once (the module doc of `crate::registry`).
+/// Loads roots once (the module doc of `crate::registry`), each as it is named.
 pub(super) fn load(kinds: &Kinds, roots: &[Root], files: &dyn Files) -> Snapshot {
-    let (roots, _, mut said) = roots_of(kinds, roots, &[], files);
+    let known: Vec<Known> = roots.iter().map(|root| (root.clone(), true)).collect();
+    let Asked {
+        roots,
+        mut said,
+        checkouts,
+        ..
+    } = roots_of(kinds, &known, &[], files, &Asks::AsNamed);
     let (mut read_files, refused) = shipped(kinds);
     said.extend(refused);
     for root in &roots {
-        let (of_root, said_of_root) = read_root(kinds, root, files);
+        let (of_root, said_of_root) = read_root(kinds, root, checkouts.get(root), files);
         said.extend(said_of_root);
         read_files.extend(of_root);
     }
-    let lying = roots.iter().filter_map(|root| lies(root, files));
-    let checkouts = lying.collect();
-    assemble(kinds, roots, checkouts, read_files, said, None)
-}
-
-/// Where the checkout of a repository lies in git, by its root. The other roots lie in none.
-pub(crate) fn lies(root: &Root, files: &dyn Files) -> Option<(Root, Lies)> {
-    match root {
-        Root::Repository(checkout) => Some((root.clone(), Lies::of(files, checkout)?)),
-        Root::Home(_) | Root::Kept { .. } => None,
-    }
+    let lying = checkouts.iter().filter_map(|(root, checkout)| {
+        let lies = Lies::of(files, checkout)?;
+        Some((root.clone(), lies))
+    });
+    let lying = lying.collect();
+    assemble(kinds, roots, lying, read_files, said, None)
 }
 
 /// The files of one root that kinds read, each read, and what is said of the others and of the
-/// walk.
+/// walk. `within` is the checkout of a repository.
 pub(crate) fn read_root(
     kinds: &Kinds,
     root: &Root,
+    within: Option<&Checkout>,
     files: &dyn Files,
 ) -> (Vec<Arc<FileState>>, Vec<Said>) {
-    let listing = list(kinds, root, &[], files);
+    let listing = list(kinds, root, within, &[], files);
     let mut read_files = Vec::new();
     let mut spent = Spent::of(root);
     for listed in listing.files {
@@ -148,27 +150,56 @@ pub(super) fn rank(origin: &Origin) -> Rank {
     }
 }
 
-/// The roots asked for, each once, with the kept projects of each home, in the order of a
-/// snapshot, the canonical path of each root asked for, in the order in which they were given, and
-/// what is said of the folders of the kept projects that the walk left out. A root
-/// is its folder, whatever spelling named it: two roots of one scope whose folders have one
-/// canonical path are one, under the spelling that came first ([`Root::is`]). A kept project of
-/// `before`, the roots of the snapshot before, stays one where the walk may have missed it.
+/// A root, and whether it was one before it is asked for its folder. One that was not is a checkout
+/// behind a link of a repository.
+pub(crate) type Known = (Root, bool);
+
+/// Roots that were asked for their folders.
+pub(crate) struct Asked {
+    /// The roots, each once, in the order of a snapshot.
+    pub(crate) roots: Vec<Root>,
+    /// The canonical path of each root asked for, in the order in which they were given: `None`
+    /// for a checkout that is no root, since a link of a repository stands on its way.
+    pub(crate) places: Vec<Option<PathBuf>>,
+    /// The checkout of each root that is a repository, as the way to it ended.
+    pub(crate) checkouts: BTreeMap<Root, Checkout>,
+    /// What is said of the folders of the kept projects that the walk left out.
+    pub(crate) said: Vec<Said>,
+}
+
+/// The roots asked for, each once, with the kept projects of each home. A root is its folder,
+/// whatever spelling named it: two roots of one scope whose folders have one canonical path are
+/// one, under the spelling that came first ([`Root::place`]). A kept project of `before`, the roots
+/// of the snapshot before, stays one where the walk may have missed it. A checkout that was behind
+/// a link stays so while nobody knows what stands there.
 pub(crate) fn roots_of(
     kinds: &Kinds,
-    roots: &[Root],
+    roots: &[Known],
     before: &[Root],
     files: &dyn Files,
-) -> (Vec<Root>, Vec<PathBuf>, Vec<Said>) {
+    asks: &Asks,
+) -> Asked {
     // Each root is asked for its folder once, and not once for each other root.
-    let places: Vec<PathBuf> = roots.iter().map(|root| root.place(files)).collect();
     let mut known = BTreeSet::new();
-    let once: Vec<&Root> = roots
-        .iter()
-        .zip(&places)
-        .filter(|(root, place)| known.insert((root.in_repository(), root.scope(), *place)))
-        .map(|(root, _)| root)
-        .collect();
+    let (mut places, mut checkouts) = (Vec::new(), BTreeMap::new());
+    let mut once: Vec<&Root> = Vec::new();
+    let ways = Ways::new(files);
+    for (root, was_one) in roots {
+        let is_known = |checkout: &Option<Checkout>| {
+            (checkout.as_ref()).is_none_or(|checkout| checkout.is_there().is_some())
+        };
+        let stands = root.stands(&ways, asks);
+        let stands = stands.filter(|(_, checkout)| *was_one || is_known(checkout));
+        let Some((place, checkout)) = stands else {
+            places.push(None);
+            continue;
+        };
+        if known.insert((root.in_repository(), root.scope(), place.clone())) {
+            once.push(root);
+            checkouts.extend(checkout.map(|checkout| (root.clone(), checkout)));
+        }
+        places.push(Some(place));
+    }
     let mut all: BTreeSet<Root> = once.iter().copied().cloned().collect();
     let mut said = Vec::new();
     for root in once {
@@ -178,7 +209,12 @@ pub(crate) fn roots_of(
             said.extend(stops);
         }
     }
-    (in_order(all), places, said)
+    Asked {
+        roots: in_order(all),
+        places,
+        checkouts,
+        said,
+    }
 }
 
 /// Roots in the order of a snapshot: the home, then the kept projects and the repositories by
@@ -401,11 +437,19 @@ fn stopped(origin: &Origin, path: Option<FilePath>, why: Stopped) -> Said {
 }
 
 /// The files of one root (the module doc of `crate::registry`, step 2): the files that a kind of
-/// its scope reads, and a problem for each personal file inside a repository, each file of a
-/// later kind, and each file that no kind reads in a folder that a pattern names, or at the top
-/// with the ending of a definition. `before` has the files of the root that the snapshot before
-/// holds, of which the listing says which it may have missed.
-pub(crate) fn list(kinds: &Kinds, root: &Root, before: &[&FilePath], files: &dyn Files) -> Listing {
+/// its scope reads, and a problem for each personal file inside a repository, each file of a later
+/// kind, and each file that no kind reads in a folder that a pattern names, or at the top with the
+/// ending of a definition. `before` has the files of the root that the snapshot before holds, of
+/// which the listing says which it may have missed. `within` is the checkout of a repository, whose
+/// files stay within it: it is known by its canonical path and by the spelling that named the root.
+/// The home and a kept folder are the person's own, and their links lead wherever they lead.
+pub(crate) fn list(
+    kinds: &Kinds,
+    root: &Root,
+    within: Option<&Checkout>,
+    before: &[&FilePath],
+    files: &dyn Files,
+) -> Listing {
     let scope = root.scope();
     let in_repository = root.in_repository();
     let built_personal = kinds
@@ -459,14 +503,7 @@ pub(crate) fn list(kinds: &Kinds, root: &Root, before: &[&FilePath], files: &dyn
         patterns.any(|pattern| pattern.fits(scope, path))
     };
     let origin = Origin::Root(root.clone());
-    // A repository's files stay within its checkout, which is known by its canonical path and by
-    // the spelling that named the root: the home and a kept folder are the person's own, and their
-    // links lead wherever they lead.
-    let within = match root {
-        Root::Repository(checkout) => Some(Checkout::named(files, checkout)),
-        Root::Home(_) | Root::Kept { .. } => None,
-    };
-    let walk = file::walk_first(files, &root.folder(), &first, &enter, within.as_ref());
+    let walk = file::walk_first(files, &root.folder(), &first, &enter, within);
     let mut listing = Listing::default();
     let seen: BTreeSet<&FilePath> = walk.files.iter().map(|found| &found.path).collect();
     let missed = before.iter().copied();
@@ -1080,6 +1117,42 @@ mod tests {
         assert_eq!(snapshot.files(), 0);
     }
 
+    /// Files that give no answer, as those of a drive that is away.
+    struct Silent;
+
+    impl Files for Silent {
+        fn items(&self, _: &Path) -> io::Result<Vec<Item>> {
+            Err(io::ErrorKind::TimedOut.into())
+        }
+
+        fn stamp(&self, _: &Path) -> io::Result<Option<Stamp>> {
+            Err(io::ErrorKind::TimedOut.into())
+        }
+
+        fn read(&self, _: &Path) -> io::Result<Vec<u8>> {
+            Err(io::ErrorKind::TimedOut.into())
+        }
+
+        fn canonical(&self, _: &Path) -> io::Result<PathBuf> {
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
+
+    /// A checkout that gives no answer is a root, so that the reason is said, unless it was none
+    /// for a link.
+    #[test]
+    fn a_checkout_that_gives_no_answer_is_what_it_was() {
+        let shop = Root::Repository(PathBuf::from("shop"));
+        for asks in [Asks::AsNamed, Asks::ByItsWay(file::Whose::default())] {
+            for was_one in [true, false] {
+                let known = [(shop.clone(), was_one)];
+                let Asked { roots, places, .. } = roots_of(&kinds(), &known, &[], &Silent, &asks);
+                assert_eq!(!roots.is_empty(), was_one, "{asks:?}");
+                assert_eq!(places[0].is_some(), was_one, "{asks:?}");
+            }
+        }
+    }
+
     /// Files whose folders list their entries in the opposite order.
     struct Reversed(Memory);
 
@@ -1363,8 +1436,8 @@ mod tests {
                 ("projects/loose/router.toml", ""),
             ],
         );
-        let (roots, _, said) =
-            roots_of(&kinds(), &[Root::Home(PathBuf::from("home"))], &[], &memory);
+        let home = [(Root::Home(PathBuf::from("home")), true)];
+        let Asked { roots, said, .. } = roots_of(&kinds(), &home, &[], &memory, &Asks::AsNamed);
         assert_eq!(
             roots,
             [

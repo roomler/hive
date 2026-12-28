@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use hive_core::plan::DefinitionVersion;
 
-use super::load::{self, Listed, Said};
+use super::load::{self, Asked, Known, Listed, Said};
 use super::spent::Spent;
 use super::{FileChange, FileState, Origin, Snapshot};
-use crate::file::{FilePath, Files, Lies, Root, Stamp};
+use crate::file::{Asks, Checkout, FilePath, Files, Lies, Root, Stamp};
 use crate::kind::{Erased, Kinds};
 use crate::problem::Code;
 use crate::version::digest_of;
@@ -37,27 +37,40 @@ impl Shipped {
 }
 
 /// The snapshot of the roots as they stand, made from the snapshot before it (the module doc of
-/// `crate::registry`). A file whose stamp is the one it had is taken over from the snapshot
-/// before, and shared with it, unless `every` asks for every file to be read or the stamp is not
-/// believed yet (the module doc there, A file that a scan passes over). A file that is read
-/// and does not load, and loaded before, keeps the definition, the version and the places it had,
-/// with the problems of its new text. A file that the listing may have missed, since its folder
-/// could not be listed, is taken over as it was: only a listing that saw the folder says that a file
-/// is gone. Beside it stands the canonical path of each of `roots`, in their order.
+/// `crate::registry`). A file whose stamp is the one it had is taken over from the snapshot before,
+/// and shared with it, unless `every` asks for every file to be read or the stamp is not believed
+/// yet (the module doc there, A file that a scan passes over). A file that is read and does not
+/// load, and loaded before, keeps the definition, the version and the places it had, with the
+/// problems of its new text. A file that the listing may have missed, since its folder could not be
+/// listed, is taken over as it was: only a listing that saw the folder says that a file is gone.
+/// Beside it stands the canonical path of each of `roots`, in their order, and `None` for a
+/// checkout behind a link of a repository, which the snapshot does not hold.
 pub(super) fn refresh(
     kinds: &Kinds,
-    roots: &[Root],
+    roots: &[Known],
     shipped: &Shipped,
     before: &Snapshot,
-    files: &dyn Files,
+    (files, asks): (&dyn Files, &Asks),
     every: bool,
-) -> (Snapshot, Vec<PathBuf>) {
+) -> (Snapshot, Vec<Option<PathBuf>>) {
     let mut earlier: BTreeMap<&Origin, BTreeMap<&FilePath, &Arc<FileState>>> = BTreeMap::new();
     for file in &before.files {
         let of_root = earlier.entry(&file.origin).or_default();
         of_root.insert(&file.path, file);
     }
-    let (roots, places, mut said) = load::roots_of(kinds, roots, &before.roots, files);
+    let asked = load::roots_of(kinds, roots, &before.roots, files, asks);
+    // What was known of a checkout stays also while a link is in its place.
+    let linked = roots.iter().zip(&asked.places);
+    let linked = linked.filter(|(_, place)| place.is_none());
+    let mut lying: BTreeMap<Root, Lies> = linked
+        .filter_map(|((root, _), _)| Some((root.clone(), before.checkouts.get(root)?.clone())))
+        .collect();
+    let Asked {
+        roots,
+        places,
+        checkouts,
+        mut said,
+    } = asked;
     said.extend(shipped.refused.iter().cloned());
     let mut read_files = shipped.files.clone();
     for root in &roots {
@@ -69,7 +82,7 @@ pub(super) fn refresh(
             .copied()
             .collect();
         let earlier = |path: &FilePath| earlier.and_then(|of_root| of_root.get(path)).copied();
-        let listing = load::list(kinds, root, &paths, files);
+        let listing = load::list(kinds, root, checkouts.get(root), &paths, files);
         // A kept project whose own folder cannot be listed stands at or below a folder that the walk
         // for the kept projects told already with the same words: one cause is told once.
         let folder = root.folder();
@@ -104,11 +117,11 @@ pub(super) fn refresh(
             read_files.push(state);
         }
     }
-    let checkouts = roots
-        .iter()
-        .filter_map(|root| lies(root, before, files, every))
-        .collect();
-    let snapshot = load::assemble(kinds, roots, checkouts, read_files, said, Some(before));
+    for (root, checkout) in &checkouts {
+        let known = before.checkouts.get(root);
+        lying.extend(lies(known, checkout, files, every).map(|lies| (root.clone(), lies)));
+    }
+    let snapshot = load::assemble(kinds, roots, lying, read_files, said, Some(before));
     (snapshot, places)
 }
 
@@ -187,18 +200,25 @@ fn restamped(old: &Arc<FileState>, stamp: Option<Stamp>) -> Arc<FileState> {
     })
 }
 
-/// Where a checkout lies in git. What the snapshot before knew of it stays, whatever its file `.git`
-/// says since (the module doc of `crate::registry`, A worktree), and is added to where `every` file is
-/// read.
-fn lies(root: &Root, before: &Snapshot, files: &dyn Files, every: bool) -> Option<(Root, Lies)> {
-    let Some(known) = before.checkouts.get(root) else {
-        return load::lies(root, files);
-    };
-    let mut known = known.clone();
-    if every && let Some((_, now)) = load::lies(root, files) {
-        known.learn(now);
+/// Where a checkout lies in git. What the snapshot before knew of it, `known`, stays, whatever its
+/// file `.git` says since (the module doc of `crate::registry`, A worktree), and is added to where
+/// `every` file is read.
+fn lies(known: Option<&Lies>, checkout: &Checkout, files: &dyn Files, every: bool) -> Option<Lies> {
+    let now = (every || known.is_none())
+        .then(|| Lies::of(files, checkout))
+        .flatten();
+    learned(known.cloned(), now)
+}
+
+/// What is known of where a checkout lies, with what was read of it now.
+fn learned(known: Option<Lies>, now: Option<Lies>) -> Option<Lies> {
+    match (known, now) {
+        (Some(mut known), Some(now)) => {
+            known.learn(now);
+            Some(known)
+        }
+        (known, now) => known.or(now),
     }
-    Some((root.clone(), known))
 }
 
 /// The files of a root that no snapshot holds yet, listed and read, and what is said of the rest:
@@ -206,15 +226,16 @@ fn lies(root: &Root, before: &Snapshot, files: &dyn Files, every: bool) -> Optio
 /// two phases).
 #[derive(Debug)]
 pub(super) struct Alone {
-    lies: Option<(Root, Lies)>,
+    lies: Option<Lies>,
     files: Vec<Arc<FileState>>,
     said: Vec<Said>,
 }
 
-/// The files of `root` alone, listed and read, and nothing of another root.
-pub(super) fn alone(kinds: &Kinds, root: &Root, files: &dyn Files) -> Alone {
-    let lies = load::lies(root, files);
-    let (files, said) = load::read_root(kinds, root, files);
+/// The files of `root` alone, the repository with the checkout `within`, listed and read, and
+/// nothing of another root.
+pub(super) fn alone(kinds: &Kinds, root: &Root, within: &Checkout, files: &dyn Files) -> Alone {
+    let lies = Lies::of(files, within);
+    let (files, said) = load::read_root(kinds, root, Some(within), files);
     Alone { lies, files, said }
 }
 
@@ -231,8 +252,9 @@ pub(super) fn with_roots(
     let mut read_files = before.files.clone();
     let mut said = before.said.clone();
     for (root, alone) in new {
+        let lies = learned(checkouts.remove(&root), alone.lies);
+        checkouts.extend(lies.map(|lies| (root.clone(), lies)));
         roots.insert(root);
-        checkouts.extend(alone.lies);
         read_files.extend(alone.files);
         said.extend(alone.said);
     }

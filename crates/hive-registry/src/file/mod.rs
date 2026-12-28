@@ -61,6 +61,10 @@
 //! of theirs. A file that is no link needs none. A link that ends in no file counts as a file does against
 //! [`MOST_FILES`], so a number of them ends the walk.
 //!
+//! The way down to a checkout is no part of it. A checkout that is a root is asked for anew at each
+//! scan, and another repository may hold its folder. So that way is walked too, and a link of a
+//! repository there is followed nowhere ([`Whose::checkout_at`], which says whose a link is).
+//!
 //! The search for the checkout that holds a folder ([`repository_of`]) works out the way to
 //! `.hive/project.toml` the same way, so it follows no link of a repository either, and one search takes as
 //! many steps along links as a walk does. It takes the nearest folder whose `.hive` holds a project file or
@@ -73,6 +77,7 @@
 //! gives the text, the lines and the version of a checkout of Linux.
 
 mod git;
+mod way;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -81,6 +86,8 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 pub(crate) use self::git::{Lies, key_of};
+pub(crate) use self::way::Asks;
+pub use self::way::{End, LinkOf, MARKS, Met, Reached, Says, Ways, What, Whose, walk_to};
 use crate::place::Place;
 
 /// The folder of a repository that holds its definitions.
@@ -162,19 +169,28 @@ impl Root {
         }
     }
 
-    /// Whether two roots are one: of one kind, with folders of one canonical path. A root is its
-    /// folder, whatever spelling named it: another case on a system that folds it, a `..`, a link
-    /// or a junction. A folder that has no canonical path, as one that is not there, is compared
-    /// as it is spelt.
-    pub fn is(&self, other: &Self, files: &dyn Files) -> bool {
-        core::mem::discriminant(self) == core::mem::discriminant(other)
-            && (self == other || self.place(files) == other.place(files))
+    /// The folder that names the root by its canonical path, or as it is spelt where it has none,
+    /// as where it is not there. Two roots of one kind with one such folder are one, whatever
+    /// spelling named each: another case on a system that folds it, a `..`, a link or a junction.
+    /// `None` for a checkout that is none there any more, since a link of a repository stands on
+    /// its way ([`Whose::checkout_at`]).
+    pub(crate) fn place(&self, files: &dyn Files, asks: &Asks) -> Option<PathBuf> {
+        self.stands(files, asks).map(|(place, _)| place)
     }
 
-    /// The folder that names the root by its canonical path, or as it is spelt where it has none.
-    pub(crate) fn place(&self, files: &dyn Files) -> PathBuf {
+    /// The place of the root as [`Root::place`] says it, with the checkout that lies there where it
+    /// is a repository, by one look at the way to it.
+    pub(crate) fn stands(
+        &self,
+        files: &dyn Files,
+        asks: &Asks,
+    ) -> Option<(PathBuf, Option<Checkout>)> {
         let named = self.named();
-        files.canonical(&named).unwrap_or(named)
+        if let Self::Repository(checkout) = self {
+            let checkout = Checkout::reached(checkout, asks.reaches(files, checkout))?;
+            return Some((checkout.canonical.clone(), Some(checkout)));
+        }
+        Some((files.canonical(&named).unwrap_or(named), None))
     }
 }
 
@@ -787,29 +803,39 @@ pub(crate) struct Checkout {
     canonical: PathBuf,
     /// The spelling that named the checkout, where it counts and is not its canonical path.
     named: Option<PathBuf>,
-    /// Whether nobody knows if the checkout is there, as on a drive that is away.
-    away: bool,
+    /// Whether the checkout is there, and `None` where nobody knows, as on a drive that is away.
+    there: Option<bool>,
 }
 
 impl Checkout {
-    /// The checkout that a spelling names. Its canonical path is asked of `files`, which follows
-    /// the links of the spelling up to the checkout and nothing below it, so nothing is asked of a
-    /// place that a link of the repository names. Where it has none, as where nothing stands
-    /// there, the checkout is known by the spelling alone.
-    pub(crate) fn named(files: &dyn Files, named: &Path) -> Self {
-        let canonical = files.canonical(named);
-        let error = canonical.as_ref().err();
-        let away = error.is_some_and(|error| error.kind() != io::ErrorKind::NotFound);
-        let canonical = canonical.unwrap_or_else(|_| named.to_owned());
+    /// The checkout that a spelling names, where the way to it ended at `reached`: up to the
+    /// checkout and nothing below it, so nothing was asked of a place that a link of the repository
+    /// names. Where nothing stands there, or nobody knows, the checkout is known by the spelling
+    /// alone, and nothing is asked of it. `None` where a link of a repository stands on the way: it
+    /// is no checkout there.
+    pub(crate) fn reached(named: &Path, reached: Reached) -> Option<Self> {
+        let (canonical, there) = match reached {
+            Reached::At(canonical) => (canonical, Some(true)),
+            Reached::Nothing => (named.to_owned(), Some(false)),
+            Reached::Unknown(_) => (named.to_owned(), None),
+            Reached::Linked(_) => return None,
+        };
         // A spelling with a `..` is not kept. One that is not written whole is kept, and counts
         // for nothing: it is the start of no text written whole (`inside_by_text`).
         let plain = named.components().all(|step| step != Component::ParentDir);
         let named = (plain && !same_place(named, &canonical)).then(|| named.to_owned());
-        Self {
+        Some(Self {
             canonical,
             named,
-            away,
-        }
+            there,
+        })
+    }
+
+    /// The checkout that a test names.
+    #[cfg(test)]
+    pub(crate) fn named(files: &dyn Files, named: &Path) -> Self {
+        let checkout = Self::reached(named, Asks::AsNamed.reaches(files, named));
+        checkout.unwrap_or_else(|| panic!("a folder that is asked for as it is named"))
     }
 
     /// A checkout known by its canonical path alone.
@@ -817,13 +843,19 @@ impl Checkout {
         Self {
             canonical: canonical.to_owned(),
             named: None,
-            away: false,
+            there: Some(true),
         }
     }
 
     /// The canonical path.
     pub(crate) fn canonical(&self) -> &Path {
         &self.canonical
+    }
+
+    /// Whether the checkout is there, and `None` where nobody knows. Nothing is asked of it but
+    /// where it is.
+    pub(crate) fn is_there(&self) -> Option<bool> {
+        self.there
     }
 
     /// The steps of a text written whole after the checkout, where the text begins with its
@@ -885,7 +917,11 @@ pub(crate) fn walk_first(
             walker.entered.insert(top);
             walker.below(folder, None, 0);
         }
-        Some(within) if within.away => walker.walk.stops.push(Stop::Unreadable(None)),
+        Some(within) if within.there.is_none() => {
+            walker.walk.stops.push(Stop::Unreadable(None));
+        }
+        // Something may stand there by now, as a link that a pull makes once the folder is away.
+        Some(within) if within.there == Some(false) => {}
         Some(within) => {
             let name = folder.file_name().map_or_else(PathBuf::new, PathBuf::from);
             // The way to the folder has steps of its own, so that the files taken first find all of theirs.
