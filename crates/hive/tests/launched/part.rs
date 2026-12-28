@@ -26,8 +26,8 @@ use hive::daemon::launched::keeper::{
     ARRIVED, Ask, ERRORS, REACH, Reach, Record, STREAM, TREE, Tell, boot, start_of,
 };
 use hive::daemon::launched::part::{
-    ACT_MOST, Answers, Given, Intake, KEPT, Keeper, LAUNCHING, LIMITS, Launched, Launching, Lets,
-    NotHeld, Outcome, PENDING, Pending, SESSIONS, SPENT, Versions,
+    ACT_MOST, Answers, Begins, Given, Intake, KEPT, Keeper, LAUNCHING, LIMITS, Launched, Launching,
+    Lets, NotHeld, Outcome, PENDING, Pending, SESSIONS, SPENT, Versions,
 };
 use hive::daemon::launched::seeking::LOOK;
 use hive::daemon::launched::spawn::{AGAIN_MOST, KeeperSpawn};
@@ -1978,6 +1978,179 @@ fn a_launch_that_fails_before_its_keeper_starts_keeps_nothing() {
         [RunOutcome::NotStarted],
         "the run of a launch that failed stands for ever: look at not_begun in crates/hive/src/daemon/launched/part.rs"
     );
+}
+
+/// The person's definitions, which tell the test that a launch asks for them, and answer once the test says so.
+struct Waited {
+    asked: mpsc::Sender<()>,
+    goes: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Definitions for Waited {
+    fn definition(&self, _: &Launch) -> io::Result<Definition> {
+        let _ = self.asked.send(());
+        let goes = self.goes.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = goes.recv_timeout(WAIT);
+        Ok(Definition::default())
+    }
+}
+
+/// The variable that makes [`waiting_keeper`] play a keeper that starts nothing yet.
+const WAITING_ROLE: &str = "HIVE_LAUNCHED_WAITING";
+
+/// The files by which it says which process it is, and by which the test ends it.
+const IS: &str = "is.txt";
+const GOES: &str = "goes.txt";
+
+/// A program of the test below, which plays a keeper that was handed what it starts and did not start it yet: it
+/// writes the id of its process in the session's folder, waits for the word of the test and ends without a word of
+/// its own. Without its variable it passes at once.
+#[test]
+#[ignore = "a helper program that the tests of this file start; it does nothing without its variable"]
+fn waiting_keeper() {
+    if std::env::var_os(WAITING_ROLE).is_none() {
+        return;
+    }
+    let spec: serde_json::Value =
+        serde_json::from_reader(io::stdin().lock()).expect("a spec that reads");
+    let folder = PathBuf::from(spec["folder"].as_str().expect("the session's folder"));
+    std::fs::write(folder.join(IS), std::process::id().to_string()).expect("its id");
+    let deadline = Deadline::after(WAIT);
+    let (_open, pause) = mpsc::channel::<()>();
+    while !folder.join(GOES).exists() && !deadline.passed() {
+        let _ = pause.recv_timeout(Duration::from_millis(20));
+    }
+    std::process::exit(1);
+}
+
+/// While a launch is under way the part says how far it is: that no program of the session ran before a keeper was
+/// handed what it starts, and then which keeper that is. A launch that failed has no program again until the log
+/// holds that it did not begin, and is under way no more then.
+#[test]
+fn a_launch_under_way_says_whether_a_keeper_starts_it_and_which() {
+    let home = Home::new("launched-part-beginning").expect("a folder");
+    let kit = installed(home.folder());
+    let mut daemon = Daemon::new(home.folder());
+    let refusing = TakesNoEvent::before(&daemon.memory);
+    daemon.writer = Arc::clone(&refusing) as Arc<dyn Write>;
+    let clock = after_the_start(0);
+    daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+    let (asked, asks) = mpsc::channel();
+    let (go, goes) = mpsc::channel();
+    let mut seams = every_seam(home.folder());
+    let goes = Mutex::new(goes);
+    seams.definitions = Some(Arc::new(Waited { asked, goes }));
+    let mut keeper = helper(&kit, AGAIN_MOST);
+    keeper.words[0] = "part::waiting_keeper".into();
+    keeper.vars.push((WAITING_ROLE.into(), "yes".into()));
+    let mut launched = part_kept_by(seams, &Arc::new(Taken::default()), keeper);
+    daemon.start(&mut launched);
+    assert!(launched.beginning().is_empty(), "nothing was launched");
+    let body = launch_body("Pick the apples.");
+    let session = daemon
+        .ask(&launched, "sessions.launch", None, &body)
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+        .expect("a launch names its session");
+    let is = |begins| BTreeMap::from([(session, begins)]);
+    assert_eq!(launched.beginning(), is(Begins::NotYet), "as it is taken");
+    asks.recv_timeout(WAIT).expect("the launch begins");
+    assert_eq!(launched.beginning(), is(Begins::NotYet), "without a keeper");
+    go.send(()).expect("it goes on");
+    let folder = || kept_folders(home.folder()).remove(&session);
+    let mut id = None::<u32>;
+    daemon.within("the keeper says which process it is", || {
+        let said = folder().and_then(|folder| std::fs::read_to_string(folder.join(IS)).ok());
+        id = said.and_then(|said| said.parse().ok());
+        id.is_some()
+    });
+    let id = id.expect("its id");
+    let start = start_of(id).expect("the system names it");
+    assert_eq!(launched.beginning(), is(Begins::Under { id, start }));
+    refusing.refuses.store(true, Ordering::SeqCst);
+    std::fs::write(folder().expect("kept").join(GOES), "").expect("the word of the test");
+    daemon.within("the log refuses the end", || {
+        daemon.diagnosed().contains("is not recorded yet")
+    });
+    assert_eq!(
+        launched.beginning(),
+        is(Begins::NotYet),
+        "its keeper is gone, and the log holds no end of it"
+    );
+    refusing.refuses.store(false, Ordering::SeqCst);
+    daemon.within("the launch is recorded as one that never began", || {
+        clock.advance(hive_core::time::Duration::from_millis(1_000).expect("a second"));
+        ends(&daemon) == ["lost"] && launched.beginning().is_empty()
+    });
+}
+
+/// Of two launches that are under way at once, each stands under its own keeper. Neither keeper starts before the part
+/// holds both sessions, so that one written down for the wrong session shows whichever of them comes first.
+#[test]
+fn two_launches_under_way_stand_each_under_its_own_keeper() {
+    let home = Home::new("launched-part-two").expect("a folder");
+    let kit = installed(home.folder());
+    let daemon = Daemon::new(home.folder());
+    let (asked, asks) = mpsc::channel();
+    let (go, goes) = mpsc::channel();
+    let mut seams = every_seam(home.folder());
+    let goes = Mutex::new(goes);
+    seams.definitions = Some(Arc::new(Waited { asked, goes }));
+    let mut keeper = helper(&kit, AGAIN_MOST);
+    keeper.words[0] = "part::waiting_keeper".into();
+    keeper.vars.push((WAITING_ROLE.into(), "yes".into()));
+    let mut launched = part_kept_by(seams, &Arc::new(Taken::default()), keeper);
+    daemon.start(&mut launched);
+    let body = launch_body("Pick the apples.");
+    let both = [(); 2].map(|()| {
+        daemon
+            .ask(&launched, "sessions.launch", None, &body)
+            .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+            .expect("a launch names its session")
+    });
+    for _ in both {
+        asks.recv_timeout(WAIT).expect("each launch begins");
+    }
+    assert_eq!(launched.held().len(), 2, "the part holds both");
+    for _ in both {
+        go.send(()).expect("it goes on");
+    }
+    let mut ids = BTreeMap::<SessionId, u32>::new();
+    daemon.within("each keeper says which process it is", || {
+        for (session, folder) in kept_folders(home.folder()) {
+            let said = std::fs::read_to_string(folder.join(IS)).ok();
+            ids.extend(said.and_then(|said| Some((session, said.parse().ok()?))));
+        }
+        ids.len() == 2
+    });
+    let is = both.map(|session| {
+        let id = ids[&session];
+        let start = start_of(id).expect("the system names it");
+        (session, Begins::Under { id, start })
+    });
+    assert_eq!(launched.beginning(), BTreeMap::from(is));
+    for folder in kept_folders(home.folder()).into_values() {
+        std::fs::write(folder.join(GOES), "").expect("the word of the test");
+    }
+    daemon.within("both launches are over", || launched.beginning().is_empty());
+}
+
+/// A launch that began is under way until its keeper recorded the harness, and no longer.
+#[test]
+fn a_launch_is_under_way_until_its_harness_is_recorded() {
+    let home = Home::new("launched-part-begun").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let daemon = Daemon::new(home.folder()).with_kit(&kit, turns(1));
+    let mut launched = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut launched);
+    let body = launch_body("Pick the apples.");
+    let session = daemon
+        .ask(&launched, "sessions.launch", None, &body)
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+        .expect("a launch names its session");
+    daemon.within("the launch is over", || launched.beginning().is_empty());
+    let folder = kept_folders(home.folder()).remove(&session).expect("kept");
+    assert!(folder.join(TREE).exists(), "nothing names its harness");
 }
 
 /// A profile on which nothing may start any more once the launch is recorded.

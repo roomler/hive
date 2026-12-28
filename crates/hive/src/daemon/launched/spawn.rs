@@ -113,6 +113,10 @@ pub enum Given {
 /// the keeper told one ([`Tell::Ended`]).
 pub type Ends = Arc<dyn Fn(&str, Option<i32>) + Send + Sync>;
 
+/// Who is told of the process of each keeper before it is handed what it starts: with the folder of the session and the
+/// id of the process.
+pub type Keeps = Arc<dyn Fn(&Path, u32) + Send + Sync>;
+
 /// Starts each session in a keeper of its own, and reaches it there.
 #[derive(Clone)]
 pub struct KeeperSpawn {
@@ -143,6 +147,8 @@ pub struct KeeperSpawn {
     read: Arc<Mutex<BTreeMap<String, u64>>>,
     /// Who is told of each session that ended while a follower gave its stream, if anybody.
     ends: Option<Ends>,
+    /// Who is told of the process of each keeper, if anybody.
+    keeps: Option<Keeps>,
 }
 
 impl core::fmt::Debug for KeeperSpawn {
@@ -176,6 +182,7 @@ impl KeeperSpawn {
             given: Arc::default(),
             read: Arc::default(),
             ends: None,
+            keeps: None,
         }
     }
 
@@ -211,6 +218,14 @@ impl KeeperSpawn {
     #[must_use]
     pub fn with_ends(mut self, ends: Ends) -> Self {
         self.ends = Some(ends);
+        self
+    }
+
+    /// Each start tells `keeps` of the process of its keeper before the keeper is handed what it starts, so before
+    /// any program of the session runs.
+    #[must_use]
+    pub fn with_keeps(mut self, keeps: Keeps) -> Self {
+        self.keeps = Some(keeps);
         self
     }
 
@@ -321,6 +336,9 @@ impl KeeperSpawn {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut child = detached(&mut command)?;
+        if let Some(keeps) = &self.keeps {
+            keeps(&spec.folder, child.id());
+        }
         let told = handed(&mut child, spec).and_then(|()| {
             child
                 .stdout
