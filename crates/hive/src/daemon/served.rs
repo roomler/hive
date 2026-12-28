@@ -157,6 +157,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
+use super::defined::moves::Moves;
 use super::hub::{Hub, NotWritten, with_the_log_followed, with_the_turn};
 use super::inbox::send::HeldSessions;
 use super::inbox::sender::Sender;
@@ -178,7 +179,7 @@ use crate::enforce::launch::NoLaunch;
 /// What a served resource is given with a request: the state of the daemon as the server of phase 1
 /// is given it, and the actor of the credential that passed the door, which is `None` for the one
 /// route that a code reaches.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Serving<'a> {
     /// The state of the daemon at the request.
     pub state: &'a State<'a>,
@@ -202,6 +203,8 @@ pub struct Serving<'a> {
     /// The tasks, as the projections of the hub hold them, to read alone: a command on one is judged in
     /// its job, against what the writer holds.
     pub tasks: &'a Tasks,
+    /// Where the projects stood, where the daemon reads the files of the person (`defined/moves.rs`).
+    pub moves: Option<Arc<Moves>>,
     /// What the routes of the inbox read beside that state (`inbox/serve.rs`).
     pub inbox: Shown<'a>,
     /// What the command that sets a budget reads beside it (`placing/setting.rs`).

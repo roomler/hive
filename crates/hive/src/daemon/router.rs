@@ -36,24 +36,25 @@
 //! (B19's `Shadow::unwritten`), and the next pass asks them again.
 //!
 //! **The policy of a session** is the one that the snapshot of the registry that stands gives its
-//! project, with the router file of the checkout of its workspace as its own where the tree knows
-//! that checkout (D15 of B19, [`Policies`]). While files disagree about that project, it is the policy
-//! by which a launch of the same work would be placed, and where that launch would wait nothing is
-//! decided and the writer keeps why (`hive_router::rules::ways`), which the list shows. Where the daemon reads the files
-//! of the person, the snapshot is the one that stands when the job decides, and the writer first asks the registry
-//! for the checkout of the workspace of each subject, once for each workspace in a run of the
-//! daemon (`Checkouts::below`): so a session that starts below a checkout, a worker in it, and a
-//! session that the start decides after a restart, before any hook made that checkout a root of
-//! the registry again, are each decided by the files of that checkout and never by a part of the
-//! files. The log names the folder, and a transcript may have named it before, so the writer reads
-//! the way to it anew, and asks for no folder on another machine: beside itself where the folder
-//! resolved when it was recorded, and on this node alone where it did not ([`Asks`]). The policies
-//! and the writer's memory are kept under one lock ([`Writing`]), so a new snapshot, which makes
-//! the writer forget its refusals and the sessions that waited (D16 of B19), cannot come
-//! between the policies by which a job decides and what it keeps. The log leaves a value of the vault out of a folder, so
-//! after a restart nobody knows such a folder until a hook names it: a pass decides nothing of a session there, and
-//! asks again once one more folder is known ([`decisions`]). Where the ledger holds a subject
-//! with more than one shadow decision, which no writer writes, the daemon says how many in its log
+//! project, with the router file of the checkout that holds its workspace as its own where the tree
+//! knows that folder (D15 of B19, [`Policies`]). That checkout is the nearest folder with a project
+//! file at the workspace or above it, whatever git says of the folder. While files disagree about that
+//! project, it is the policy by which a launch of the same work would be placed, and where that launch
+//! would wait nothing is decided and the writer keeps why (`hive_router::rules::ways`), which the list shows. Where the
+//! daemon reads the files of the person, the snapshot is the one that stands when the job decides, and
+//! the writer first asks the registry for the checkout of the workspace of each subject, once for each
+//! workspace in a run of the daemon (`Checkouts::below`): so a session that starts below a checkout, a
+//! worker in it, and a session that the start decides after a restart, before any hook made that
+//! checkout a root of the registry again, are each decided by the files of that checkout and never by a
+//! part of the files. The log names the folder, and a transcript may have named it before, so the
+//! writer reads the way to it anew, and asks for no folder on another machine: beside itself where the
+//! folder resolved when it was recorded, and on this node alone where it did not ([`Asks`]). The
+//! policies and the writer's memory are kept under one lock ([`Writing`]), so a new snapshot, which
+//! makes the writer forget its refusals and the sessions that waited (D16 of B19), cannot come between
+//! the policies by which a job decides and what it keeps. The log leaves a value of the vault out of a
+//! folder, so after a restart nobody knows such a folder until a hook names it: a pass decides nothing
+//! of a session there, and asks again once one more folder is known ([`decisions`]). Where the ledger
+//! holds a subject with more than one shadow decision, which no writer writes, the daemon says how many in its log
 //! ([`Ledger::twice`]), once each time the count rises.
 //! - **The drift** judges each request by the spellings of the models that the build ships
 //!   ([`files::spellings`]).
@@ -190,10 +191,10 @@ impl Routed<'_> {
 /// The policies by which the writer of shadow mode decides a session: those of one snapshot of the
 /// registry (`defined.rs`), or none.
 pub trait Policies: Send + Sync {
-    /// What the routes give the request of a session's facts, the checkout of its workspace being
-    /// `checkout` where the tree knows it: its policy, or that there is none or why a launch of it would
-    /// wait, and then the session waits.
-    fn policy(&self, facts: &Facts, checkout: Option<&Folder>) -> OfRoutes;
+    /// What the routes give the request of a session's facts, whose workspace is the folder `folder` where the
+    /// tree knows it: its policy, or that there is none or why a launch of it would wait, and then the session
+    /// waits.
+    fn policy(&self, facts: &Facts, folder: Option<&Folder>) -> OfRoutes;
 }
 
 /// The writer of shadow mode: its memory, and the policies of the snapshot of the registry that
@@ -254,17 +255,17 @@ impl Asks<'_> {
     }
 }
 
-/// The texts of the shadow decisions of every subject that came to wait in `ledger` since the
-/// writer of `writing` last decided, or that it is to ask again, and that it does not refuse, each
-/// under an id made from `clock` and `entropy`, on the node `node`. The checkout of a session's
-/// workspace is the one that `tree` records for it, where the workspace is a folder of `node`, the
-/// node of the home whose registry gives the policies. Where the daemon reads the files of the
-/// person (`checkouts`), the policies are those of the snapshot that stands, once the registry was
-/// asked for the checkout of each workspace not in `asked`, which then holds it (the module doc). One whose
-/// folder holds a value of the vault is asked for by the folder as a hook named it, and where nobody knows
-/// that, nobody has read its files, so nothing is decided of it. Once one more folder is known as it came, the writer
-/// forgets as after a change of a file, and asks again. So it does not matter whether the pass came before the hook
-/// that named the folder, or before the disk said where that one leads.
+/// The texts of the shadow decisions of every subject that came to wait in `ledger` since the writer of
+/// `writing` last decided, or that it is to ask again, and that it does not refuse, each under an id
+/// made from `clock` and `entropy`, on the node `node`. The folder of a session's workspace is the one
+/// that `tree` records for it, where it is a folder of `node`, the node of the home whose registry
+/// gives the policies. Where the daemon reads the files of the person (`checkouts`), the policies are
+/// those of the snapshot that stands, once the registry was asked for the checkout of each workspace
+/// not in `asked`, which then holds it (the module doc). One whose folder holds a value of the vault is asked
+/// for by the folder as a hook named it, and where nobody knows that, nobody has read its files, so nothing is
+/// decided of it. Once one more folder is known as it came, the writer forgets as after a change of a file, and asks
+/// again. So it does not matter whether the pass came before the hook that named the folder, or before the disk said
+/// where that one leads.
 ///
 /// It gives the texts with the decisions that they write, which the caller gives back to the writer
 /// where it does not write the texts (`Shadow::unwritten`).
@@ -297,8 +298,7 @@ pub fn decisions(
         let workspace = facts.found.workspace();
         let place = tree.place(workspace).filter(|place| place.node == node);
         let Some(recorded) = checkouts else {
-            let checkout = place.and_then(|place| place.checkout);
-            return policies.policy(facts, checkout.as_ref());
+            return policies.policy(facts, place.as_ref().map(|place| &place.folder));
         };
         let came = place.as_ref().map(|place| recorded.came.place(place));
         let Some(place) = came.map_or(Some(None), |place| place.map(Some)) else {
@@ -310,11 +310,7 @@ pub fn decisions(
         {
             recorded.ask(place);
         }
-        let checkout = place.and_then(|place| place.checkout);
-        recorded
-            .checkouts
-            .policies()
-            .policy(facts, checkout.as_ref())
+        (recorded.checkouts.policies()).policy(facts, place.as_ref().map(|place| &place.folder))
     });
     let texts = decided
         .iter()

@@ -17052,6 +17052,18 @@ mod tests {
                     let says = says.unwrap_or("The sanitizer does not pass the standing rules");
                     assert!(words.contains(says), "a confirmation, {case}: {words}");
                 }
+                // And so is the word that a project moved or is gone. The hub of the test reads no
+                // project files, so one that is taken for the person's is answered for that.
+                let body = serde_json::json!({ "project": "019af463-8f9b-7002-8203-040506070809", "shown": hash, "said": "gone" });
+                for (bearer, says) in [(&token, says), (&page, of_a_page)] {
+                    let body = body.to_string().into_bytes();
+                    let (status, words) =
+                        ask("POST", "/v1/project-moves", bearer, body, known).await;
+                    let refused = if says.is_some() { 422 } else { 500 };
+                    assert_eq!(status, refused, "a move, {case}: {words}");
+                    let says = says.unwrap_or("reads no project files");
+                    assert!(words.contains(says), "a move, {case}: {words}");
+                }
                 // Whose it is comes before what it is about: a session is refused on an item that
                 // no view holds as well.
                 let no_item = format!(

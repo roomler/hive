@@ -4,14 +4,17 @@ use hive_core::event::budget::{BoundPlace, BudgetPlace};
 use hive_core::event::{EventFields, EventId, Source, workspace};
 use hive_core::id::RANDOM_BYTES;
 use hive_core::place::System;
-use hive_registry::kinds::project::ProjectPath;
+use hive_registry::file::{Disk, Files};
+use hive_registry::kinds::project::{self, ProjectPath};
 use hive_router::budget::{Budget, Spending};
 use hive_router::enforce::account_of;
 use hive_store::projections::tree::Tree;
 
 use super::super::budgets::Told;
 use super::super::desk::{Back, Desk, Went};
-use super::super::world::{World, agent_id, at, node, project_id, run_id, session_id, spawn};
+use super::super::world::{
+    World, agent_id, at, declares, node, project_id, run_id, session_id, spawn,
+};
 use super::*;
 use crate::daemon::stamp::StampClock;
 
@@ -623,6 +626,47 @@ fn a_launch_whose_files_do_not_read_or_name_another_project_is_refused_at_every_
         &world,
         "Hive reads no declaration of the project of this work",
     );
+}
+
+/// The project stands where the file of the main checkout says, so its routes are known. Its limits are not, since those
+/// of the file that gives way hold as well (docs/concepts/project.md). So Hive launches in neither checkout until the
+/// two agree, and the words name the file of the worktree.
+#[test]
+fn hive_launches_nothing_while_a_worktree_names_another_parent_than_its_main_checkout() {
+    let levels = [Level::Shadow, Level::Advise, Level::Enforce];
+    for order in [["tree", "main"], ["main", "tree"]] {
+        let mut world = World::new("launch-worktree");
+        world.in_a_worktree(2, "name = \"web\"\n");
+        world.checkouts = order.to_vec();
+        world.writes("main/.git/HEAD", "ref: refs/heads/main\n");
+        // Git names the main checkout by its canonical path.
+        let main = Disk.canonical(&world.home.folder().join("main"));
+        let admin = main.expect("a checkout").join(".git/worktrees/tree");
+        world.writes("tree/.git", &format!("gitdir: {}\n", admin.display()));
+        let projects = project::tree(&world.registry().current()).projects;
+        let web = projects.iter().find(|one| one.id == project_id(2));
+        let parent = web.map(|web| web.parent);
+        assert_eq!(
+            parent,
+            Some(Some(project_id(1))),
+            "by the main checkout: {RULES}"
+        );
+
+        let file = shown("tree/.hive/project.toml");
+        for level in levels {
+            let no = outcome_of(&world, &launch(1), level).expect_err("the limits are not known");
+            assert!(no.words.contains(&file), "{level:?}: {}: {RULES}", no.words);
+        }
+
+        world.writes(
+            "tree/.hive/project.toml",
+            &declares(2, "name = \"web\"\nparent = \"shop\"\n"),
+        );
+        for level in levels {
+            let launch = outcome_of(&world, &launch(1), level);
+            assert!(launch.is_ok(), "{level:?}: {launch:?}: {RULES}");
+        }
+    }
 }
 
 #[test]

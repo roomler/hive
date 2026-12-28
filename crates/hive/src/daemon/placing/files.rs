@@ -8,7 +8,8 @@
 //! - **the checkout that the work runs in**, whose project file and routes are the work's own, and
 //! - **the main checkout of its repository**, where the work runs in a worktree. A session writes in
 //!   its own worktree, so where that one were the only checkout loaded, the session could write the
-//!   limits that hold it. The files of the main checkout then stand beside it.
+//!   limits that hold it. The files of the main checkout then stand beside it. They are read first, since the
+//!   project file of a worktree gives way to them, and the first place that a project has is the one that is kept.
 //!
 //! The main checkout is the folder that holds the `.git` that the worktrees of the repository share.
 //! A repository with no such folder, as a bare one, has none, and the file of the worktree stands
@@ -197,6 +198,37 @@ pub fn stands(
     let folder = folder(files, stood);
     let recorded = place.checkout.as_ref().map(|one| Path::new(one.as_str()));
     let top = recorded.map(|top| resolved(files, top));
+    known.learn(files, place.checkout.as_ref(), place.repository.as_ref());
+    let mut mains: Vec<PathBuf> = Vec::new();
+    let mut over = Vec::new();
+    for one in ways(files, stood).iter().flat_map(|way| known.over(way)) {
+        if !over.contains(&one) {
+            over.push(one);
+        }
+    }
+    // Where no way leads into the worktree that git named, its main checkouts hold the work all the same.
+    let by_git = recorded.iter().flat_map(|top| ways(files, top));
+    for one in by_git.flat_map(|top| known.over(&top)) {
+        if !over.iter().any(|(main, _)| *main == one.0) {
+            over.push(one);
+        }
+    }
+    let is_there = |at: &Path| self::folder(files, at).is_some();
+    let is_main_there = over.iter().any(|(main, _)| is_there(main));
+    // How each project file of a main checkout lies above the work.
+    let mut levels = BTreeSet::new();
+    for (main, below) in over {
+        let found = mains_of(files, not, &main, &below);
+        let at = main.join(&below);
+        for main in &found {
+            add(main);
+            levels.extend(at.strip_prefix(main).ok().map(Path::to_owned));
+        }
+        let nearest = found.into_iter().next();
+        mains.extend(nearest.filter(|nearest| !mains.contains(nearest)));
+    }
+    // The file of a worktree gives way to the one of its main checkout, so its own comes after that one: a project
+    // whose first place was read of the worktree alone would keep that one.
     let mut is_held = folder.is_some();
     let own = match &folder {
         Some(folder) => repository_of(files, folder, not.home, not.person),
@@ -218,37 +250,7 @@ pub fn stands(
     if let Some(own) = own.as_ref().filter(|_| folder.is_some()) {
         add(own);
     }
-    known.learn(files, place.checkout.as_ref(), place.repository.as_ref());
-    let mut mains: Vec<PathBuf> = Vec::new();
-    let mut over = Vec::new();
-    for one in ways(files, stood).iter().flat_map(|way| known.over(way)) {
-        if !over.contains(&one) {
-            over.push(one);
-        }
-    }
-    // Where no way leads into the worktree that git named, its main checkouts hold the work all the same.
-    let by_git = recorded.iter().flat_map(|top| ways(files, top));
-    for one in by_git.flat_map(|top| known.over(&top)) {
-        if !over.iter().any(|(main, _)| *main == one.0) {
-            over.push(one);
-        }
-    }
-    let is_there = |at: &Path| self::folder(files, at).is_some();
-    let is_nowhere = !is_held
-        && !top.as_deref().is_some_and(is_there)
-        && !over.iter().any(|(main, _)| is_there(main));
-    // How each project file of a main checkout lies above the work.
-    let mut levels = BTreeSet::new();
-    for (main, below) in over {
-        let found = mains_of(files, not, &main, &below);
-        let at = main.join(&below);
-        for main in &found {
-            add(main);
-            levels.extend(at.strip_prefix(main).ok().map(Path::to_owned));
-        }
-        let nearest = found.into_iter().next();
-        mains.extend(nearest.filter(|nearest| !mains.contains(nearest)));
-    }
+    let is_nowhere = !is_held && !top.as_deref().is_some_and(is_there) && !is_main_there;
     let at = resolved(files, stood);
     let is_of_main = |one: &Path| (at.strip_prefix(one)).is_ok_and(|level| levels.contains(level));
     if let Some(top) = &top {
@@ -454,6 +456,27 @@ pub fn above(files: &dyn Files, not: Not<'_>, top: Option<&Path>, at: &Path) -> 
     found
 }
 
+/// The folders with a project file in the main checkouts of the worktree that holds `at`, a canonical folder, those of
+/// each from its top down: `checkout` and `repository` are what git names for it now. The file of a worktree gives way
+/// to these (`hive_registry::kinds::project`, Files that disagree), so whoever has the registry read its checkout has
+/// it read them first.
+pub fn mains_above(
+    files: &dyn Files,
+    not: Not<'_>,
+    at: &Path,
+    (checkout, repository): (Option<&Folder>, Option<&Folder>),
+) -> Vec<PathBuf> {
+    let met = Worktrees::default();
+    met.learn(files, checkout, repository);
+    let mut mains = Vec::new();
+    for (main, below) in met.over(at) {
+        let mut found = mains_of(files, not, &main, &below);
+        found.reverse();
+        mains.append(&mut found);
+    }
+    mains
+}
+
 /// The folders with a project file above `checkout`, a folder with one, up to the top of its repository, the
 /// topmost first. That top is the nearest folder that holds a `.git`, and it is most often the checkout itself,
 /// so that nothing more is looked at.
@@ -572,7 +595,7 @@ impl Worktrees {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use hive_core::id::{NodeId, RANDOM_BYTES};
     use hive_core::place::{Folder, System, links};
     use hive_registry::file::{Disk, Item, Stamp};
@@ -828,8 +851,8 @@ mod tests {
         assert_eq!(added, 2, "{RULES}");
         assert_eq!(
             loaded.repositories(),
-            [canonical(&tree), canonical(&main)],
-            "{RULES}"
+            [canonical(&main), canonical(&tree)],
+            "the file of the main checkout goes before: {RULES}"
         );
         assert!(!stands.alone, "{RULES}");
         let own = own_of(&stands).expect("the worktree is the own checkout");
@@ -879,9 +902,9 @@ mod tests {
         assert_eq!(
             loaded.repositories(),
             [
-                canonical(&tree.join("shop")),
                 canonical(&main.join("shop")),
-                canonical(&main)
+                canonical(&main),
+                canonical(&tree.join("shop"))
             ],
             "{RULES}"
         );
@@ -1338,7 +1361,7 @@ mod tests {
 
     /// The file system of this node, where a link to another machine stands in the place of each folder
     /// `led`. A disk of a test names no other machine.
-    struct LedAway;
+    pub struct LedAway;
 
     impl Resolve for LedAway {
         fn system(&self) -> System {
@@ -1367,7 +1390,7 @@ mod tests {
     }
 
     /// The files of the disk, none of which may be asked for that lies behind a folder `led`.
-    struct NoneLed;
+    pub struct NoneLed;
 
     impl NoneLed {
         fn ask(at: &Path) -> Disk {
