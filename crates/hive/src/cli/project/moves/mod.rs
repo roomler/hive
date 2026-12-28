@@ -24,7 +24,8 @@
 //! `--confirm` shows on the standard error what is confirmed, asks once more, and sends a confirmation for
 //! each project, `POST /v1/project-moves`. What it says of a project is what the files say: `moved` where
 //! they give it another place, and `gone` where none declares it. One whose files do not agree cannot be
-//! confirmed, and is said to be one.
+//! confirmed, and is said to be one. Where the project keeps its place and a checkout of it names another project now,
+//! the words are of that checkout: a yes lets it go to the other project, and this one stays where it is.
 //!
 //! It asks as `hive steer rules --confirm` does (`crate::cli::steer::rules`): what is sent is what is shown,
 //! by the hash of each entry, which the command makes itself of what it read. Nothing is sent without a
@@ -243,7 +244,7 @@ pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> Cod
     if asked != Code::Done {
         return asked;
     }
-    send(call, daemon, &look, &commands)
+    send(call, daemon, &look, &items, &commands)
 }
 
 /// The lines that name the home where it is not the person's default one.
@@ -348,11 +349,13 @@ fn unanswered(error: &std::io::Error) -> Fault {
     Fault::Io(std::io::Error::new(error.kind(), error.to_string()))
 }
 
-/// Sends `commands` one after the other until one is not taken, and says what became of them.
+/// Sends `commands` one after the other until one is not taken, and says what became of them, by the `items` that were
+/// shown.
 fn send(
     call: &mut Call<'_, '_>,
     daemon: &dyn Daemon,
     look: &Look<'_>,
+    items: &[ProjectMove],
     commands: &[ConfirmMove],
 ) -> Code {
     let mut taken: Vec<Value> = Vec::new();
@@ -365,7 +368,8 @@ fn send(
         };
         match answer_to(daemon.command(MOVES, &body), look) {
             Ok(accepted) => {
-                lines.extend(page::confirmed(&accepted));
+                let shown = items.iter().find(|entry| entry.project == command.project);
+                lines.extend(page::confirmed(&accepted, shown));
                 taken.push(serde_json::to_value(&accepted).unwrap_or_default());
             }
             Err((fault, more)) => {

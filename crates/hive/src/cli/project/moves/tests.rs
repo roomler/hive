@@ -71,6 +71,27 @@ fn open() -> Value {
     entry(DOCS, "clients/docs", json!({"kind": "open"}), files)
 }
 
+/// The shop, which keeps its place by one file, while each of `others` names the lab.
+fn left(now: Value, others: &[&str]) -> Value {
+    let mut files = vec![json!({"file": SHOP_FILE, "project": SHOP, "path": "clients/shop"})];
+    let others = others.iter().enumerate();
+    files.extend(others.map(|(at, path)| {
+        let file = format!("/srv/work/tree-{at}/.hive/project.toml");
+        json!({"file": file, "project": DOCS, "path": path})
+    }));
+    entry(SHOP, "clients/shop", now, json!(files))
+}
+
+/// A place at the top, or below the clients without their pins.
+fn at_place(path: &str) -> Value {
+    let above = if path.contains('/') {
+        json!([{"project": CLIENTS, "path": "clients", "declared": true, "pins": []}])
+    } else {
+        json!([])
+    };
+    json!({"kind": "moved", "place": {"path": path, "above": above}})
+}
+
 fn hash(entry: &Value) -> &str {
     entry["shown"].as_str().expect("a hash")
 }
@@ -282,7 +303,7 @@ fn the_projects_are_shown_whole_and_nothing_is_sent() {
             &format!("THE FILES\n| {SHOP_FILE}\ndeclares the project, at\n| shop\n"),
             &shop,
             "Project 2\n| clients/docs\n",
-            "IT IS GONE",
+            "NO FILE THAT HIVE READS NOW DECLARES IT: it is gone, or",
             "is not there or does not load now.\n",
             &docs,
             "Project 3\n",
@@ -335,6 +356,103 @@ fn a_project_that_is_gone_says_what_places_the_work_in_its_folders() {
             assert!(!joined.contains(one), "{one} in {joined}");
         }
     }
+}
+
+/// A checkout of a project names another one, and the project keeps its place by another file. The person reads that,
+/// before their word and after it, and never that the project moved: also where the other one has the same path, where
+/// a file of the home gives it its place and not the checkout that took its id, and where a project above it is
+/// declared by no file.
+#[test]
+fn a_checkout_that_names_another_project_is_not_said_to_be_a_project_that_moved() {
+    const NAMES: &str = "A CHECKOUT OF IT NAMES ANOTHER PROJECT NOW.";
+    const STAYS: &str = "The project itself has not moved.";
+    const ONE_PATH: &str = "Both projects stand at one path now";
+    for (path, others) in [
+        ("lab", &["lab"][..]),
+        ("clients/shop", &["clients/shop"]),
+        ("lab", &["further", "lab"]),
+        ("lab", &["clients/shop"]),
+    ] {
+        let one = left(at_place(path), others);
+        let stub = Stub::new(&[one], [took(SHOP, Some("clients/shop"))]);
+        let (code, output, errors) = at(&Desk::typing(&[DIGITS]), &stub, &["--confirm"]);
+        assert_eq!((code, stub.sent().len()), (Code::Done, 1), "{errors}");
+        let shown = errors.replace('\n', " ");
+        holds(
+            &shown,
+            &[
+                NAMES,
+                STAYS,
+                "waits until you say that this is right.",
+                "THE PLACE OF THE PROJECT, WHICH IT KEEPS | clients/shop",
+                &format!("THE PLACE OF THAT OTHER PROJECT | {path}"),
+                "THESE PINS HOLD NO MORE for new work there: | reviews",
+                "declares the project, at | clients/shop",
+                &format!(
+                    "declares another one now, of the id {DOCS}, at | {}",
+                    others[0]
+                ),
+            ],
+        );
+        let said = output.replace('\n', " ");
+        holds(
+            &said,
+            &[
+                "belongs to that one",
+                SHOP,
+                "keeps its place, at | clients/shop",
+            ],
+        );
+        assert_eq!(said.contains(ONE_PATH), path == "clients/shop", "{said}");
+        for words in [&shown, &said] {
+            assert!(!words.contains("MOVED"), "{words}");
+            assert!(!words.contains(" moved, and its work"), "{words}");
+            assert!(!words.contains("THE FILES GIVE IT NOW"), "{words}");
+        }
+    }
+
+    // What is to be mended is the other project.
+    let one = left(json!({"kind": "open"}), &["nobody/lab"]);
+    let (_, output, _) = at(&Desk::script(), &Stub::new(&[one], []), &[]);
+    let shown = output.replace('\n', " ");
+    holds(&shown, &[NAMES, STAYS, "nothing to confirm before"]);
+    assert!(!shown.contains("ITS FILES DO NOT AGREE"), "{shown}");
+}
+
+/// A project that moved is said to have moved, whatever another checkout of it names besides, and a worktree whose
+/// file still gives the old place changes nothing of that. So is one below a project that has another id now.
+#[test]
+fn a_project_that_moved_is_said_to_have_moved_beside_a_checkout_that_names_another() {
+    let old = json!({"file": "/srv/work/tree/.hive/project.toml", "project": SHOP, "path": "clients/shop"});
+    let other = |path: &str| json!({"file": "/srv/work/lab/.hive/project.toml", "project": DOCS, "path": path});
+    let own = |path: &str| json!({"file": SHOP_FILE, "project": SHOP, "path": path});
+    let elsewhere = json!({"kind": "moved", "place": {"path": "clients/shop", "above": [
+        {"project": DOCS, "path": "clients", "declared": true, "pins": []}
+    ]}});
+    for (now, files) in [
+        (at_place("shop"), json!([own("shop"), old, other("lab")])),
+        (at_place("shop"), json!([own("shop"), other("shop")])),
+        (
+            elsewhere,
+            json!([own("clients/shop"), other("clients/shop")]),
+        ),
+        // Where no file tells which of the two it is.
+        (at_place("shop"), json!([])),
+    ] {
+        let one = entry(SHOP, "clients/shop", now, files);
+        let (_, output, _) = at(&Desk::script(), &Stub::new(&[one], []), &[]);
+        let shown = output.replace('\n', " ");
+        holds(
+            &shown,
+            &["IT MOVED.", "THE PLACE THAT THE FILES GIVE IT NOW"],
+        );
+        assert!(!shown.contains("ANOTHER PROJECT"), "{shown}");
+    }
+    // Its files name its place, and a project above it is declared by none any more.
+    let mut one = left(json!({"kind": "open"}), &["lab"]);
+    one["kept"]["above"][0]["declared"] = json!(false);
+    let (_, output, _) = at(&Desk::script(), &Stub::new(&[one], []), &[]);
+    holds(&output, &["ITS FILES DO NOT AGREE"]);
 }
 
 /// One question confirms what stands on the screens, each project by its own hash and with the word that its

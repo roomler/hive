@@ -3,6 +3,10 @@
 //! Every part of an entry stands in the lines, since the hash of a confirmation is of all of them: the place
 //! that the project had with the pins above it, what the files say now, and the files that say it. The types
 //! are taken apart without a rest, so a member that the contract gains does not compile until it is shown.
+//!
+//! A project of which a checkout names another project now stands in the list as well, though it has its place still.
+//! The person confirms then that the checkout belongs to that other project, and not that this one moved, so it is said
+//! so ([`is_left`]).
 
 use hive_api::contract::project_moves::{
     MoveAccepted, MoveFile, Now, PinMatches, PinView, ProjectAbove, ProjectMove, ProjectPlace,
@@ -40,6 +44,36 @@ pub fn of(items: &[ProjectMove], for_scripts: bool) -> Vec<Line> {
     lines
 }
 
+/// Whether the project of an entry has its place still, and checkouts of it wait alone that name another project now.
+///
+/// The contract has no member for it, and the files tell it. The entry shows the place of the other project then, as
+/// the file of a checkout gives it or one of the home. Of a project that moved it is the place that a file of its own
+/// names, and never one below the same projects.
+fn is_left(entry: &ProjectMove) -> bool {
+    let says = |path: &str| {
+        entry
+            .files
+            .iter()
+            .any(|file| file.project == Some(entry.project) && file.path.as_deref() == Some(path))
+    };
+    let mut named = entry.files.iter().filter_map(|file| file.project);
+    let names_another = named.any(|named| named != entry.project);
+    let above = |place: &ProjectPlace| -> Vec<ProjectId> {
+        place.above.iter().map(|above| above.project).collect()
+    };
+    let kept = &entry.kept;
+    match &entry.now {
+        Now::Moved { place } => {
+            names_another && (above(place) == above(kept) || !says(&place.path))
+        }
+        Now::Open => {
+            // A project of which a file names the kept place, below projects that files declare, has that place.
+            names_another && says(&kept.path) && kept.above.iter().all(|above| above.declared)
+        }
+        Now::Gone | Now::Other => false,
+    }
+}
+
 fn project(entry: &ProjectMove, lines: &mut Vec<Line>) {
     let ProjectMove {
         project,
@@ -50,10 +84,17 @@ fn project(entry: &ProjectMove, lines: &mut Vec<Line>) {
     } = entry;
     lines.push(words(&kept.path));
     lines.push(says(format!("Its id is {project}.")));
+    let is_left = is_left(entry);
     lines.push(says(match now {
+        Now::Moved { .. } if is_left => {
+            "A CHECKOUT OF IT NAMES ANOTHER PROJECT NOW. The project itself has not moved. New work in each checkout that names that other one waits until you say that this is right."
+        }
         Now::Moved { .. } => "IT MOVED. Its work waits until you say that this is right.",
         Now::Gone => {
-            "IT IS GONE: no file that Hive reads now declares it. Its work waits until you say that this is right."
+            "NO FILE THAT HIVE READS NOW DECLARES IT: it is gone, or a checkout of it gives no answer, which stands at its file below. Its work waits until you say that it is gone."
+        }
+        Now::Open if is_left => {
+            "A CHECKOUT OF IT NAMES ANOTHER PROJECT NOW. The project itself has not moved. New work in that checkout waits. The files do not agree on where that other project stands, or name a project above it that no file declares, and there is nothing to confirm before they are mended."
         }
         Now::Open => {
             "ITS FILES DO NOT AGREE on where it stands, or name a project above it that no file declares. Its work waits, and there is nothing to confirm before they are mended."
@@ -63,13 +104,22 @@ fn project(entry: &ProjectMove, lines: &mut Vec<Line>) {
         }
     }));
     lines.push(Line::Gap);
-    lines.push(says("THE PLACE THAT IT HAD"));
+    lines.push(says(if is_left {
+        "THE PLACE OF THE PROJECT, WHICH IT KEEPS"
+    } else {
+        "THE PLACE THAT IT HAD"
+    }));
     place(kept, lines);
     if let Now::Moved { place: now } = now {
         lines.push(Line::Gap);
-        lines.push(says("THE PLACE THAT THE FILES GIVE IT NOW"));
+        let (heading, work) = if is_left {
+            ("THE PLACE OF THAT OTHER PROJECT", "new work there")
+        } else {
+            ("THE PLACE THAT THE FILES GIVE IT NOW", "its work")
+        };
+        lines.push(says(heading));
         place(now, lines);
-        lost(kept, now, lines);
+        lost(kept, now, work, lines);
     } else if matches!(now, Now::Gone) {
         lines.push(Line::Gap);
         let another = files.iter().any(|file| file.project.is_some());
@@ -178,8 +228,8 @@ fn matched(matches: &PinMatches, lines: &mut Vec<Line>) {
     }
 }
 
-/// What the person gives up by the new place: the pins of the old one that no project above holds now.
-fn lost(kept: &ProjectPlace, now: &ProjectPlace, lines: &mut Vec<Line>) {
+/// What the person gives up by the new place for `work`: the pins of the old one that no project above holds now.
+fn lost(kept: &ProjectPlace, now: &ProjectPlace, work: &str, lines: &mut Vec<Line>) {
     let holds = |project, pin: &PinView| {
         (now.above.iter()).any(|above| above.project == project && above.pins.contains(pin))
     };
@@ -192,11 +242,13 @@ fn lost(kept: &ProjectPlace, now: &ProjectPlace, lines: &mut Vec<Line>) {
     }
     lines.push(Line::Gap);
     if lost.is_empty() {
-        lines.push(says("No pin that is known ends for its work by this."));
+        lines.push(says(format!(
+            "No pin that is known ends for {work} by this."
+        )));
     } else {
-        lines.push(says(
-            "IF YOU CONFIRM IT, THESE PINS HOLD NO MORE for its work:",
-        ));
+        lines.push(says(format!(
+            "IF YOU CONFIRM IT, THESE PINS HOLD NO MORE for {work}:"
+        )));
         lines.extend(lost.into_iter().map(|pin| words(pin.rule.as_str())));
     }
     if unknown {
@@ -222,7 +274,7 @@ fn file_of(project: ProjectId, one: &MoveFile, lines: &mut Vec<Line>) {
             lines.push(says(if *id == project {
                 "declares the project, at".to_owned()
             } else {
-                format!("declared the project, and declares another one now, of the id {id}, at")
+                format!("declares another one now, of the id {id}, at")
             }));
             lines.push(words(path.as_deref().unwrap_or_default()));
         }
@@ -256,14 +308,33 @@ pub fn beside(left: usize) -> Vec<Line> {
     ))]
 }
 
-/// What was confirmed.
-pub fn confirmed(accepted: &MoveAccepted) -> Vec<Line> {
+/// What was confirmed of `entry`, as it was shown.
+pub fn confirmed(accepted: &MoveAccepted, entry: Option<&ProjectMove>) -> Vec<Line> {
     let MoveAccepted {
         command: _,
         project,
         path,
     } = accepted;
+    let is_left = entry.is_some_and(is_left);
+    let is_shared = |path: &str| {
+        let now = entry.map(|entry| &entry.now);
+        matches!(now, Some(Now::Moved { place }) if place.path == path)
+    };
     match path {
+        Some(path) if is_left => {
+            let mut lines = vec![
+                says(format!(
+                    "Each checkout that names the other project belongs to that one now, and new work there waits no more for that. The project {project} keeps its place, at"
+                )),
+                words(path),
+            ];
+            if is_shared(path) {
+                lines.push(says(
+                    "Both projects stand at one path now: where two clones say so, new work in both waits until one has another name.",
+                ));
+            }
+            lines
+        }
         Some(path) => vec![
             says(format!(
                 "The project {project} moved, and its work waits no more for that. It stands at"
