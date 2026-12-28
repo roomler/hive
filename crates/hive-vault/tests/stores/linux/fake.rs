@@ -7,9 +7,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use zbus::blocking::Connection;
+use zbus::connection::Builder;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{Connection, block_on};
+
+use super::calls::{OwnedObjectPath, OwnedValue, Step as _, Value};
 
 /// The value that the item of the fake holds.
 pub const VALUE: &[u8] = b"invented-value-of-the-fake";
@@ -89,7 +91,11 @@ impl Fake {
             setting,
             asked: Asked::default(),
         }));
-        let connection = zbus::blocking::connection::Builder::address(address)
+        // The builder takes the name once the objects are served and their calls are listened for. A
+        // server that starts on a connection that is there says nothing of when it listens, and
+        // the first call can come before.
+        let builder = Builder::address(address)
+            .step()
             .unwrap()
             .serve_at(
                 SERVICE_PATH,
@@ -97,6 +103,7 @@ impl Fake {
                     state: state.clone(),
                 },
             )
+            .step()
             .unwrap()
             .serve_at(
                 COLLECTION,
@@ -104,6 +111,7 @@ impl Fake {
                     state: state.clone(),
                 },
             )
+            .step()
             .unwrap()
             .serve_at(
                 ITEM,
@@ -111,6 +119,7 @@ impl Fake {
                     state: state.clone(),
                 },
             )
+            .step()
             .unwrap()
             .serve_at(
                 PROMPT,
@@ -118,13 +127,15 @@ impl Fake {
                     state: state.clone(),
                 },
             )
+            .step()
             .unwrap()
             .serve_at(SESSION, Session)
+            .step()
             .unwrap()
             .name("org.freedesktop.secrets")
-            .unwrap()
-            .build()
+            .step()
             .unwrap();
+        let connection = block_on(builder.build()).unwrap();
         Self {
             state,
             _connection: connection,

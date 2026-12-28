@@ -1,6 +1,7 @@
 //! The secret service of Linux, on a private bus with a keyring of the test or a fake of the test
 //! (`fake`), and with no bus.
 
+mod calls;
 mod fake;
 
 use std::collections::HashMap;
@@ -16,9 +17,9 @@ use hive_vault::backends::{
     Backend, BackendError, BackendKind, Backends, Interaction, Secret, contract,
 };
 use hive_vault::folder::Folder;
-use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::Connection;
 
+use self::calls::{Object, OwnedObjectPath, OwnedValue, Value, connect};
 use self::fake::{Asked, Fake, Setting};
 use super::{Scratch, TestFiles, entry, fresh_vault};
 
@@ -137,10 +138,7 @@ impl PrivateService {
 
     /// A connection of the test to the bus, for the calls that the store never makes.
     fn connection(&self) -> Connection {
-        zbus::blocking::connection::Builder::address(self.address.as_str())
-            .unwrap()
-            .build()
-            .unwrap()
+        connect(&self.address)
     }
 
     fn place(&self) -> SystemPlace {
@@ -153,17 +151,6 @@ impl Drop for PrivateService {
         let _ = self.bus.kill();
         let _ = self.bus.wait();
     }
-}
-
-/// A proxy of the secret service at `path`.
-fn proxy<'c>(bus: &'c Connection, path: &str, interface: &str) -> Proxy<'c> {
-    Proxy::new(
-        bus,
-        "org.freedesktop.secrets",
-        path.to_owned(),
-        interface.to_owned(),
-    )
-    .unwrap()
 }
 
 /// A command with no variable of the person's environment but the path of the programs, and with
@@ -220,7 +207,7 @@ fn a_locked_collection_is_refused_without_a_prompt() {
         .unwrap();
 
     let bus = service.connection();
-    let secrets = |path: &str, interface: &str| proxy(&bus, path, interface);
+    let secrets = |path: &str, interface: &str| Object::new(&bus, path, interface);
     let service_proxy = secrets("/org/freedesktop/secrets", "org.freedesktop.Secret.Service");
     let collection: OwnedObjectPath = service_proxy.call("ReadAlias", &("default",)).unwrap();
     let _: (Vec<OwnedObjectPath>, OwnedObjectPath) = service_proxy
@@ -234,7 +221,7 @@ fn a_locked_collection_is_refused_without_a_prompt() {
     );
     assert_eq!(store.remove(&kept), Err(BackendError::Asks));
     let locked: bool = secrets(collection.as_str(), "org.freedesktop.Secret.Collection")
-        .get_property("Locked")
+        .is("Locked")
         .unwrap();
     assert!(locked, "no prompt unlocked the collection");
 }
@@ -245,7 +232,7 @@ fn two_items_of_one_entry_are_refused() {
     let store = system::open(&service.place(), Interaction::Refused).unwrap();
     let twice = entry(&fresh_vault(), "vault:stores/twice");
     let bus = service.connection();
-    let secrets = |path: &str, interface: &str| proxy(&bus, path, interface);
+    let secrets = |path: &str, interface: &str| Object::new(&bus, path, interface);
     let service_proxy = secrets("/org/freedesktop/secrets", "org.freedesktop.Secret.Service");
     let collection: OwnedObjectPath = service_proxy.call("ReadAlias", &("default",)).unwrap();
     let (_, session): (OwnedValue, OwnedObjectPath) = service_proxy

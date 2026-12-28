@@ -13,8 +13,8 @@
 //! that the person dismisses is a refusal. A collection that is missing is no place to make one:
 //! the store says so and writes nothing.
 //!
-//! The calls go through the blocking calls of `zbus`, which run on a runtime of their own, so they
-//! are made on a thread that is no worker of another runtime. They are `OpenSession` with the
+//! Each call blocks its thread until the answer came ([`calls`]) and runs on a runtime of `zbus`, so
+//! they are made on a thread that is no worker of another runtime. They are `OpenSession` with the
 //! algorithm `plain` and `Close`, `ReadAlias("default")`, `SearchItems` of the collection with the
 //! two attributes and no fewer, `CreateItem` with `replace`, `GetSecret`, `Delete`, `Unlock`, and
 //! `Prompt` where a person is there. Nothing lists the items of a collection.
@@ -28,14 +28,13 @@
 
 use std::collections::HashMap;
 
-use zbus::blocking::proxy::Builder;
-use zbus::blocking::{Connection, Proxy};
-use zbus::proxy::CacheProperties;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
-
 use super::SystemPlace;
 use crate::backends::{Backend, BackendError, BackendKind, Interaction, Secret};
 use crate::handles::EntryName;
+
+mod calls;
+
+use calls::{Connection, Object, ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 /// The name of the service on the bus.
 const SERVICE: &str = "org.freedesktop.secrets";
@@ -195,12 +194,12 @@ fn no_service(error: &zbus::Error) -> bool {
 
 /// A session of the service, closed at the drop.
 struct Session<'s> {
-    proxy: Proxy<'s>,
+    proxy: Object<'s>,
 }
 
 impl Session<'_> {
     fn path(&self) -> ObjectPath<'_> {
-        self.proxy.path().as_ref()
+        self.proxy.path()
     }
 }
 
@@ -222,10 +221,7 @@ impl SecretService {
     pub fn open(place: &SystemPlace, interaction: Interaction) -> Result<Self, BackendError> {
         let bus = match place {
             SystemPlace::Own => Connection::session(),
-            SystemPlace::Bus(address) => {
-                zbus::blocking::connection::Builder::address(address.as_str())
-                    .and_then(zbus::blocking::connection::Builder::build)
-            }
+            SystemPlace::Bus(address) => Connection::at(address),
             SystemPlace::Keychain(path) => {
                 return Err(BackendError::Failed(format!(
                     "the vault names a keychain file, a place of macOS, and this node runs Linux: {}",
@@ -241,21 +237,20 @@ impl SecretService {
         }
     }
 
-    fn bus_proxy<'p>(&self, path: &'p str, interface: &'static str) -> zbus::Result<Proxy<'p>> {
-        Builder::new(&self.bus)
-            .destination(SERVICE)?
-            .path(path)?
-            .interface(interface)?
-            .cache_properties(CacheProperties::No)
-            .build()
+    fn bus_proxy<'p>(&self, path: &'p str, interface: &'static str) -> zbus::Result<Object<'p>> {
+        self.bus.object(SERVICE, path, interface)
     }
 
-    fn proxy<'p>(&self, path: &'p str, interface: &'static str) -> Result<Proxy<'p>, BackendError> {
+    fn proxy<'p>(
+        &self,
+        path: &'p str,
+        interface: &'static str,
+    ) -> Result<Object<'p>, BackendError> {
         self.bus_proxy(path, interface)
             .map_err(|error| failed(&error))
     }
 
-    fn service(&self) -> Result<Proxy<'static>, BackendError> {
+    fn service(&self) -> Result<Object<'static>, BackendError> {
         self.proxy(SERVICE_PATH, SERVICE_INTERFACE)
     }
 
@@ -268,12 +263,9 @@ impl SecretService {
         let (_, path): (OwnedValue, OwnedObjectPath) = self
             .bus_proxy(SERVICE_PATH, SERVICE_INTERFACE)?
             .call("OpenSession", &("plain", Value::from("")))?;
-        let proxy = Builder::new(&self.bus)
-            .destination(SERVICE)?
-            .path(path)?
-            .interface("org.freedesktop.Secret.Session")?
-            .cache_properties(CacheProperties::No)
-            .build()?;
+        let proxy = self
+            .bus
+            .object(SERVICE, path, "org.freedesktop.Secret.Session")?;
         Ok(Session { proxy })
     }
 
@@ -301,7 +293,7 @@ impl SecretService {
     ) -> Result<(), BackendError> {
         let locked: bool = self
             .proxy(path.as_str(), interface)?
-            .get_property("Locked")
+            .is("Locked")
             .map_err(|error| failed(&error))?;
         if !locked {
             return Ok(());
@@ -437,6 +429,7 @@ mod tests {
     use hive_core::handle::Handle;
     use hive_testkit::canary::Canary;
 
+    use super::calls::Step as _;
     use super::*;
     use crate::handles::{Mark, VaultId};
 
@@ -468,11 +461,13 @@ mod tests {
         let canary = Canary::new(29, 1);
         let planted = String::from_utf8(canary.values()[0].clone()).unwrap();
         let call = zbus::message::Message::method_call("/", "CreateItem")
+            .step()
             .and_then(|call| call.build(&()))
             .unwrap();
         let answer = |name: &str| {
             let message =
                 zbus::message::Message::error(&call.header(), "org.freedesktop.DBus.Error.Failed")
+                    .step()
                     .and_then(|error| error.build(&(planted.as_str(),)))
                     .unwrap();
             let name = zbus::names::OwnedErrorName::try_from(name).unwrap();
