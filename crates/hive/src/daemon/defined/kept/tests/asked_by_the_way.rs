@@ -148,22 +148,95 @@ fn work_goes_by_a_link_that_the_scan_knew_before_the_policies_asked() {
     }
 }
 
-/// The link leads to another machine by now, or it went. That is an answer, though nothing there is asked for: the work of
-/// the project goes by its other files.
+/// What stands where a link of the person stood.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Now {
+    /// A link to another machine.
+    LedAway,
+    /// A link that a repository holds.
+    Pulled,
+    /// Nothing.
+    Nothing,
+}
+
+/// The link leads to another machine by now, or is one of a repository, or it went. Each is an answer, though nothing is
+/// asked for behind the first two: the work of the project goes by its other files.
 #[test]
 fn work_does_not_go_by_where_a_link_led_that_is_another_one_now() {
-    for to in [Some(SHARE), None] {
+    for now in [Now::LedAway, Now::Pulled, Now::Nothing] {
         let (mut shop, _, asked) = behind_a_link(Shop::new("kept-led-away"));
         std::fs::remove_file(project_file(&shop.clone)).expect("the file goes");
         shop.scan();
-        assert!(shop.filed_waits(), "{to:?}: the premise");
-        match to {
-            Some(to) => asked.says(&shop.shop, Some(to)),
-            None => unlink(&shop.shop),
+        assert!(shop.filed_waits(), "{now:?}: the premise");
+        match now {
+            Now::LedAway => asked.says(&shop.shop, Some(SHARE)),
+            Now::Pulled => {
+                let git = shop.world.home.folder().join(".git");
+                std::fs::create_dir(git).expect("the folder of a repository");
+            }
+            Now::Nothing => unlink(&shop.shop),
         }
         shop.scan();
-        assert!(!shop.filed_waits(), "{to:?}: {RULE}");
+        assert!(!shop.filed_waits(), "{now:?}: {RULE}");
+        let led = shop.watching().moves.places().led.clone();
+        assert!(led.is_empty(), "{now:?}: {led:?}: {RULE}");
     }
+}
+
+/// The file system fails with the kind of error of what it does not support, where the daemon asks whether a folder is one
+/// of a repository. That is no answer, as any other error is none: the work waits on.
+#[test]
+fn an_error_of_the_file_system_is_no_answer_whatever_its_kind_is() {
+    for kind in [io::ErrorKind::Unsupported, io::ErrorKind::Other] {
+        let (mut shop, _, asked) = behind_a_link(Shop::new("kept-led-kind"));
+        std::fs::remove_file(project_file(&shop.clone)).expect("the file goes");
+        shop.scan();
+        assert!(shop.filed_waits(), "{kind:?}: the premise");
+        asked.refuses_by(kind);
+        for _ in 0..2 {
+            shop.scan();
+            assert!(shop.filed_waits(), "{kind:?}: {RULE}");
+        }
+    }
+}
+
+/// A scan says of a link that it leads elsewhere where the person turned it, and not where it came, or where the file of an
+/// older build does not say where it led. A start says nothing of one that leads where it led.
+#[test]
+fn a_link_is_said_to_lead_elsewhere_only_where_it_was_turned() {
+    const TURNED: &str = "a link in the place of a checkout leads elsewhere now, and";
+    const KNOWN: &str = "it is known now where a link in the place of a checkout leads, or";
+    let mut shop = Shop::new("kept-led-said");
+    let third = shop.world.declare("third", (SHOP, "shop"), None);
+    let _ = shop.watching().checkouts(None).below(&text(&third));
+    shop.scan();
+    shop.goes(Goes::Deleted);
+    shop.links(To::Clone);
+    let says = |shop: &mut Shop, of: &str, says: &str| {
+        let said = shop.scan().unwrap_or_else(|| panic!("{of}: {RULE}"));
+        assert!(said.contains(says), "{of}: {said}: {RULE}");
+        let other = if says == KNOWN { TURNED } else { KNOWN };
+        assert!(!said.contains(other), "{of}: {said}: {RULE}");
+        assert_eq!(shop.scan(), None, "{of}: {RULE}");
+    };
+    shop.starts_again();
+    says(&mut shop, "it came", KNOWN);
+    shop.watching = None;
+    let kept = std::fs::read(shop.world.file()).expect("the file");
+    let mut kept: serde_json::Value = serde_json::from_slice(&kept).expect("its form");
+    for one in kept["checkouts"].as_array_mut().expect("the checkouts") {
+        one.as_object_mut().expect("a checkout").remove("leads");
+    }
+    std::fs::write(shop.world.file(), kept.to_string()).expect("the file is written");
+    shop.starts_again();
+    says(&mut shop, "the file did not say it", KNOWN);
+    unlink(&shop.shop);
+    link_to_folder(&third, &shop.shop);
+    says(&mut shop, "it was turned", TURNED);
+    shop.starts_again();
+    assert_eq!(shop.scan(), None, "it leads where it led: {RULE}");
+    unlink(&shop.shop);
+    says(&mut shop, "it went", KNOWN);
 }
 
 /// The link leads to another machine, where a checkout is a root of this daemon since a session started there. Work in the
@@ -307,7 +380,7 @@ impl Files for Questions {
 }
 
 /// How each question about `path` fails, in the order of [`EACH`].
-fn failed(files: &dyn Files, path: &Path) -> [Option<io::ErrorKind>; 7] {
+fn failed(files: &dyn Files, path: &Path) -> [Option<io::Error>; 7] {
     [
         files.items(path).err(),
         files.stamp(path).err(),
@@ -317,7 +390,6 @@ fn failed(files: &dyn Files, path: &Path) -> [Option<io::ErrorKind>; 7] {
         files.standing(path).err(),
         files.read_here(path).err(),
     ]
-    .map(|error| error.map(|error| error.kind()))
 }
 
 /// The questions of [`Files`].
@@ -344,11 +416,12 @@ fn nothing_is_asked_of_another_machine_by_any_question() {
         beside: Spelling::of(Disk.system(), &text(&home)),
     };
     let asked = || std::mem::take(&mut *files.0.lock().unwrap_or_else(PoisonError::into_inner));
-    let went = Some(io::ErrorKind::TimedOut);
-    assert_eq!(failed(&near, &home.join("shop")), [went; 7], "{RULE}");
+    let is_not_asked = |error: Option<io::Error>| error.is_some_and(|error| NotAsked::is(&error));
+    let here = failed(&near, &home.join("shop")).map(is_not_asked);
+    assert_eq!(here, [false; 7], "{RULE}");
     assert_eq!(asked(), EACH, "{RULE}");
-    let there = failed(&near, &person.join("shop"));
-    assert_eq!(there, [Some(NOT_ASKED); 7], "{RULE}");
+    let there = failed(&near, &person.join("shop")).map(is_not_asked);
+    assert_eq!(there, [true; 7], "{RULE}");
     assert!(asked().is_empty(), "{RULE}");
     let _ = failed(&near, &person);
     assert_eq!(asked(), ["canonical"], "{RULE}");

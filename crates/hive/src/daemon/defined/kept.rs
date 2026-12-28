@@ -83,11 +83,14 @@
 //! such a link is there, and the first scan that sees it says so, with the link and the repository
 //! ([`Watching::behind_links`]). That holds of a root on another machine as well, which the registry reads there.
 //!
-//! Work of a project in the place of a checkout that is no root goes by the one to which a link of the person there
-//! leads (`super::Policied`). Where that is, each look at a checkout notes ([`Moves::notes`]), at a start and in a scan,
-//! and the file keeps it. The policies go by the note and ask nothing themselves. Where nobody knows it for a moment, as
-//! where a mark of a repository gives no answer, it leads where it led, over a start as well: so no work that waits for a
-//! file there is let go. Each scan asks again, and what it finds is news.
+//! Work of a project in the place of a checkout goes by the one to which a link of the person there leads
+//! (`super::Held::holder`). Each of the two is known by its own name, whichever the registry has: one that is no root and is
+//! not gone, or that gave no answer yet, has work wait for its file. Where the link leads, each look at a checkout notes
+//! ([`Moves::notes`]), at a start and in a scan, and the file keeps it. The policies go by the note and ask nothing
+//! themselves. Where nobody knows it for a moment, as where a mark of a repository gives no answer or the drive of the link
+//! is away, it leads where it led: work that waits for a file there goes on waiting, over a start as well. After a start,
+//! and while the drive behind the link is away, the other work there may wait too, until the file system answers. Each scan
+//! asks again, and what it finds is news.
 //!
 //! # Since when
 //!
@@ -146,6 +149,7 @@
 //! them on a dead mount the one behind them is known after ten scans.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -692,7 +696,7 @@ fn read(home: &Path) -> Found {
 }
 
 /// Whether a checkout is surely gone (the module doc).
-fn is_gone(files: &dyn Files, checkout: &Path) -> bool {
+pub(super) fn is_gone(files: &dyn Files, checkout: &Path) -> bool {
     let nothing = |path| matches!(files.standing(path), Err(error) if error.kind() == io::ErrorKind::NotFound);
     let above = |path| matches!(files.standing(path), Ok(Standing::Folder));
     nothing(checkout) && checkout.parent().is_some_and(above)
@@ -708,8 +712,24 @@ pub(super) fn is_silent(files: &dyn Files, since: &Since, checkout: &Path) -> bo
 /// The checkouts that a link of a repository is on the way to, each with that link.
 pub(super) type Linked = BTreeMap<PathBuf, LinkOf>;
 
-/// The error for what [`Near`] asks nobody.
-pub(super) const NOT_ASKED: io::ErrorKind = io::ErrorKind::Unsupported;
+/// What [`Near`] says in place of an answer where it asks nobody. The file system says it of nothing.
+#[derive(Debug)]
+pub(super) struct NotAsked;
+
+impl NotAsked {
+    /// Whether an error is this one.
+    pub(super) fn is(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
+impl fmt::Display for NotAsked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("it may lie on another machine, so nobody asks for it")
+    }
+}
+
+impl std::error::Error for NotAsked {}
 
 /// The files, of which nothing is asked that may lie on another machine than the home in the folder `beside`, by the
 /// text of each path before it is asked (`Spelling::may_be_asked`). The folder of the person is theirs wherever it lies.
@@ -723,7 +743,8 @@ impl Near<'_> {
     fn asked(&self, path: &Path) -> io::Result<&dyn Files> {
         let spelled = folder(path).map(|path| Spelling::of(self.beside.system(), &path));
         let may = spelled.is_some_and(|path| path.may_be_asked(&self.beside));
-        may.then_some(self.files).ok_or_else(|| NOT_ASKED.into())
+        may.then_some(self.files)
+            .ok_or_else(|| io::Error::other(NotAsked))
     }
 }
 
@@ -962,6 +983,12 @@ impl Looking {
                 for one in [one].into_iter().chain(leads) {
                     is_one_with(&self.since, one, &added.root);
                 }
+                // Where the registry has it by the name of the link that its old place holds, nobody noted a project of it.
+                if let Root::Repository(root) = &added.root
+                    && root != one
+                {
+                    self.moves.hands_over(root, one);
+                }
                 None
             }
         };
@@ -1019,41 +1046,32 @@ impl Looking {
         self.linked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What stands in the place of a checkout ([`reached`]). What is known to have gone is on no drive that is away,
-    /// whatever stands above it by now.
-    fn in_place(&self, files: &dyn Files, checkout: &Path) -> InPlace {
+    /// What stands in the place of a checkout, the way to which ends at `reached`. What is known to have gone is on no
+    /// drive that is away, whatever stands above it by now.
+    fn in_place(&self, files: &dyn Files, checkout: &Path, reached: &Reached) -> InPlace {
         let has_gone = went(&self.since, checkout).is_some();
         // Below a distribution of WSL nobody says what a link of the person is, which the system follows.
         let is_file = |at: &Path| matches!(files.standing(at), Ok(Standing::File(_)));
-        match self.reached(files, checkout) {
-            Reached::At(at) if !is_file(&at) => match self.is_one(&at, checkout) {
+        match reached {
+            Reached::At(at) if !is_file(at) => match self.is_one(at, checkout) {
                 true => InPlace::Itself,
-                false => InPlace::Another(at),
+                false => InPlace::Another(at.clone()),
             },
-            Reached::Linked(link) => self.behind(checkout, link),
+            Reached::Linked(link) => self.behind(checkout, link.clone()),
             Reached::Nothing if has_gone || is_gone(files, checkout) => InPlace::Nothing,
+            // A link on this machine leads there, so the folder is not here.
+            Reached::Unknown(error) if NotAsked::is(error) && !self.is_elsewhere(checkout) => {
+                InPlace::Something
+            }
             _ if has_gone => InPlace::Something,
             _ => InPlace::Unknown,
         }
     }
 
-    /// Where the way to a checkout ends ([`reached`]), which is noted ([`Moves::notes`]).
+    /// Where the way to a checkout ends ([`reached`]).
     fn reached(&self, files: &dyn Files, checkout: &Path) -> Reached {
         let by = (self.places.system(), &self.beside);
-        let reached = reached(files, &self.moves, by, checkout);
-        self.moves.notes(checkout, &reached);
-        reached
-    }
-
-    /// Where the way to a root ends, on another machine as well. A link of the person is noted as it is followed for work,
-    /// which none to another machine is.
-    fn reached_as_a_root(&self, files: &dyn Files, root: &Path) -> Reached {
-        let reached = self.moves.whose.checkout_at(files, root);
-        match &reached {
-            Reached::At(at) if at != root => drop(self.reached(files, root)),
-            _ => self.moves.notes(root, &reached),
-        }
-        reached
+        reached(files, &self.moves, by, checkout)
     }
 
     /// Whether a checkout lies on another machine than the home, so that nothing is asked for there because the file names
@@ -1084,11 +1102,19 @@ impl Looking {
     /// gone is read as well, and has no file (the module doc, A checkout whose folder is gone). Where a link stands in its
     /// place, what that leads to is read by its own name, and never by that of the link (A link in its place).
     fn look(&self, checkout: &Path) -> Looked {
-        self.look_at(checkout, &self.in_place(self.files.as_ref(), checkout))
+        let files = self.files.as_ref();
+        let reached = self.reached(files, checkout);
+        let place = self.in_place(files, checkout, &reached);
+        self.look_at(files, checkout, (&place, &reached))
     }
 
-    /// The same for a checkout of which it is known what stands in its place.
-    fn look_at(&self, checkout: &Path, place: &InPlace) -> Looked {
+    /// The same for a checkout of which it is known where the way to it ends, and what stands in its place.
+    fn look_at(
+        &self,
+        files: &dyn Files,
+        checkout: &Path,
+        (place, reached): (&InPlace, &Reached),
+    ) -> Looked {
         let at = match place {
             InPlace::Itself => Some(checkout),
             InPlace::Another(to) => Some(to.as_path()),
@@ -1101,6 +1127,9 @@ impl Looking {
         } else if !matches!(place, InPlace::Itself) {
             is_gone_since(&self.since, checkout, self.clock.now());
         }
+        // Noted once it is known whether the checkout is one: whoever asks meanwhile goes by where the link led, and then by
+        // the checkout itself, whose files nobody read yet.
+        self.moves.notes(files, checkout, reached);
         let read = match place {
             InPlace::Another(to) if has_file => {
                 self.moves.hands_over(checkout, to);
@@ -1413,31 +1442,40 @@ impl Watching {
         let roots = self.registry().repositories();
         let displaced = self.displaced(&roots);
         let of_a_root = |root: PathBuf| {
-            let reached = looking.reached_as_a_root(files, &root);
+            let reached = looking.moves.whose.checkout_at(files, &root);
             let stands = |at: &Path| files.standing(&project_file(at));
             let has_its_file = matches!(&reached, Reached::At(at)
                 if matches!(stands(at), Ok(Standing::File(_) | Standing::Link(_))));
+            let is_itself = matches!(&reached, Reached::At(at) if looking.is_one(at, &root));
+            // A link of the person is followed for work, and so noted, to no other machine.
+            let reached = match reached {
+                Reached::At(at) if at == root => Reached::At(at),
+                Reached::Linked(link) => Reached::Linked(link),
+                _ => looking.reached(files, &root),
+            };
             if has_its_file && went(&self.since, &root).is_none() {
+                looking.moves.notes(files, &root, &reached);
                 return None;
             }
-            let place = match reached {
-                Reached::Linked(link) => looking.behind(&root, link),
-                Reached::At(at) if looking.is_one(&at, &root) => InPlace::Itself,
-                _ => looking.in_place(files, &root),
+            let place = match is_itself {
+                true => InPlace::Itself,
+                false => looking.in_place(files, &root, &reached),
             };
-            Some((root, place))
+            Some((root, place, reached))
         };
         let was_a_root =
             |one: &PathBuf| went(&self.since, one).is_none() && looking.is_elsewhere(one);
         let (dropped, displaced): (Vec<_>, Vec<_>) = displaced.into_keys().partition(was_a_root);
         let asked = roots.into_iter().chain(dropped).filter_map(of_a_root);
         let displaced = displaced.into_iter().map(|one| {
-            let place = looking.in_place(files, &one);
-            (one, place)
+            let reached = looking.reached(files, &one);
+            let place = looking.in_place(files, &one, &reached);
+            (one, place, reached)
         });
-        for (checkout, place) in asked.chain(displaced) {
+        for (checkout, place, reached) in asked.chain(displaced) {
             let was_there = went(&self.since, &checkout).is_none();
-            if let Looked::Read(read) = looking.look_at(&checkout, &place) {
+            let looked = looking.look_at(files, &checkout, (&place, &reached));
+            if let Looked::Read(read) = looked {
                 looking.those_read().extend(read);
                 looking.add_those_read();
             }

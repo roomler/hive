@@ -289,7 +289,7 @@ pub struct Policied {
     system: System,
     /// The checkouts that are roots, by the keys of their own spellings, and of where each leads now, where a link was
     /// put in its place. A snapshot holds two that lead to one folder for one, so no key is that of two. The other one is
-    /// here by its own key, with the root to which it leads, and holds unfiled work besides ([`Held::displaced`]).
+    /// known by its own name ([`Held::holder`]).
     checkouts: BTreeMap<String, PathBuf>,
     /// Those that are roots.
     roots: BTreeSet<PathBuf>,
@@ -354,16 +354,6 @@ impl Policied {
     /// of the checkouts cannot be read.
     fn over_the_kept(mut self, moves: &moves::Moves, places: Arc<moves::Places>) -> Self {
         self.since = Arc::clone(&moves.since);
-        // One in whose place a link of the person stands to another root: the files there hold the work of a project. Each
-        // look at a kept checkout notes that, so the disk is not asked here, where it may give no answer.
-        let away = kept::away(&moves.remembered);
-        for (key, checkout, _) in self.displaced(&away) {
-            let to = places.led.get(&checkout).and_then(|to| self.key_at(to));
-            let root = to.and_then(|to| self.checkouts.get(&to));
-            if let Some(root) = root.cloned() {
-                self.checkouts.entry(key).or_insert(root);
-            }
-        }
         let file = moves.home.join(CHECKOUTS_FILE).display().to_string();
         self.unread = (Arc::clone(&moves.unread), file);
         let says = moves::Says::of(&self.snapshot);
@@ -376,9 +366,9 @@ impl Policied {
 
     /// The project to which a checkout is held: the one that it declared, or that of the checkout with whose new
     /// project it came.
-    fn holds(&self, checkout: &Path) -> Option<&ProjectId> {
-        let declared = self.places.declared.get(checkout);
-        declared.or_else(|| self.came.get(checkout))
+    fn holds(&self, checkout: &Path) -> Option<ProjectId> {
+        let declared = self.places.declared_by(checkout);
+        declared.or_else(|| self.came.get(checkout).copied())
     }
 
     /// The checkouts that are kept and are no roots of the snapshot, but for those of `away` ([`kept::displaced`]), each
@@ -388,15 +378,17 @@ impl Policied {
         away: &BTreeMap<PathBuf, kept::Away>,
     ) -> Vec<(String, PathBuf, kept::Times)> {
         let displaced = kept::displaced(&self.since, away, |one| self.roots.contains(one));
-        let of_root = |key: &String| {
-            let root = self.checkouts.get(key).and_then(|root| self.key_at(root));
-            root.as_ref() == Some(key)
-        };
         let displaced = displaced.into_iter();
         displaced
             .filter_map(|(one, times)| Some((self.key_at(&one)?, one, times)))
-            .filter(|(key, _, _)| !of_root(key))
+            .filter(|(key, _, _)| self.root_named(key).is_none())
             .collect()
+    }
+
+    /// The root whose own spelling has this key.
+    fn root_named(&self, key: &str) -> Option<&Path> {
+        let root = self.checkouts.get(key)?;
+        (self.key_at(root).as_deref() == Some(key)).then_some(root)
     }
 
     fn key(&self, folder: &Folder) -> String {
@@ -461,41 +453,6 @@ impl Policied {
         }
     }
 
-    /// The own checkout of the work (`placing/door.rs`), where `counts` says what counts for it.
-    fn own(&self, work: &Work<'_>, counts: &Counts) -> Option<Origin> {
-        let mut nears: Vec<_> = match work.at {
-            At::Folder(_) => {
-                let checkouts = counts
-                    .above
-                    .iter()
-                    .filter_map(|key| self.checkouts.get(key));
-                let near = checkouts.map(|one| place_files::Near {
-                    root: origin_of(one),
-                    // One that nobody noted yet came later than each session.
-                    since: Some(kept::noted(&self.since, one).unwrap_or(Timestamp::MAX)),
-                });
-                near.collect()
-            }
-            At::Read { roots } => roots.to_vec(),
-        };
-        nears.retain(|near| {
-            let Origin::Root(Root::Repository(one)) = &near.root else {
-                return true;
-            };
-            let declares = || project::project_of(&self.snapshot, &near.root);
-            let key = || self.key_of(one, &counts.above);
-            !self.holds_nothing(one, counts) && counts.has(key, declares)
-        });
-        door::own(&self.snapshot, self.unfiled, work, &nears).cloned()
-    }
-
-    /// Which of the keys `above` is one of a checkout that is a root.
-    fn key_of<'a>(&self, checkout: &Path, above: &'a [String]) -> Option<&'a str> {
-        let is_it = |key: &String| (self.checkouts.get(key)).is_some_and(|one| one == checkout);
-        let mut above = above.iter();
-        above.find(|key| is_it(key)).map(String::as_str)
-    }
-
     /// The ways up from `project` for work in the checkout `own`, or from the project to which this one is held, where
     /// that waits for the word of the person. Work in a checkout whose file names another project than that waits too.
     fn ways(&self, project: ProjectId, own: Option<Origin>) -> Arc<Ways> {
@@ -504,7 +461,7 @@ impl Policied {
             _ => None,
         };
         let declared = checkout.and_then(|one| self.holds(one));
-        let kept = declared.and_then(|declared| self.places.stood.get(declared));
+        let kept = declared.and_then(|declared| self.places.stood.get(&declared));
         let left = checkout.and_then(|one| self.left.get(one));
         if let Some((now, kept)) = left.zip(kept) {
             return Arc::new(Ways {
@@ -516,7 +473,7 @@ impl Policied {
             });
         }
         let declared = declared.filter(|declared| self.waiting.contains_key(declared));
-        let project = declared.copied().unwrap_or(project);
+        let project = declared.unwrap_or(project);
         let makes = || {
             let kept = self.places.stood.get(&project);
             let mut ways = files::ways_from(&self.snapshot, project, own.as_ref(), kept);
@@ -579,10 +536,12 @@ impl Counts {
 /// The policies of a snapshot held against all that the home keeps, by which work of every kind gets its routes
 /// (`placing/door.rs`). Beside those of [`Policied`] it knows the kept checkouts that are no roots yet ([`kept`],
 /// The start): work in one of them waits, and so does the work of a project that no file declares and that one
-/// of them declared last.
+/// of them declared last. And it knows those that are none any more, each by its own name ([`Self::holder`]).
 struct Held {
     policied: Arc<Policied>,
     away: Arc<BTreeMap<PathBuf, kept::Away>>,
+    /// Those that are no roots and gave an answer, by the keys of their own spellings ([`Policied::displaced`]).
+    displaced: Vec<(String, PathBuf, kept::Times)>,
     /// The folder of the place that the files were asked for, where they were asked for one.
     folder: Option<Folder>,
 }
@@ -593,8 +552,81 @@ impl Held {
         Self {
             policied: Arc::new(Policied::of(snapshot, unfiled, places)),
             away: Arc::default(),
+            displaced: Vec::new(),
             folder: None,
         }
+    }
+
+    /// The checkout by which the work of `counts` goes in the place with the key `key`: the one that is there, or the one to
+    /// which a link of the person led from there last ([`moves::Places::led`]). Each is known by its own name, since the
+    /// registry may have the two for one, by the name of the link. One that is no root and is not gone, or that gave no
+    /// answer yet, holds the work as well, which then waits for its file. `None` where no checkout holds it.
+    fn holder(&self, key: &str, counts: &Counts) -> Option<Holder<'_>> {
+        let (policied, led) = (&*self.policied, &self.policied.places.led);
+        let is_unfiled = counts.project == policied.unfiled;
+        let (mut key, mut known) = (key.to_owned(), None);
+        for step in 0..=led.len() {
+            let named = policied.root_named(&key);
+            // One that was read by its own name since is a root, and no more away.
+            if named.is_none()
+                && let Some(away) = kept::away_at(&self.away, &key)
+            {
+                return Some(Holder::Away(away));
+            }
+            let own = self.holds_unfiled(&key, counts);
+            let root = own.or_else(|| policied.checkout(&key, counts));
+            // Unfiled work stays with the checkout in whose folder it began.
+            if is_unfiled && root.is_some() {
+                return root.map(Holder::Known);
+            }
+            known = root.or(known);
+            let displaced = self.displaced.iter().find(|(at, _, _)| *at == key);
+            let one = displaced.map(|(_, one, _)| one.as_path());
+            let one = one.or(named);
+            let next = one.and_then(|one| led.get(one));
+            let Some(next) = next.and_then(|to| policied.key_at(to)) else {
+                let itself = one.filter(|one| !policied.holds_nothing(one, counts));
+                return root.or(itself).or(known).map(Holder::Known);
+            };
+            // Two notes of different times may lead to each other. Then nobody knows where the work goes.
+            if step == led.len() {
+                known = known.or(one);
+            }
+            key = next;
+        }
+        known.map(Holder::Known)
+    }
+
+    /// The own checkout of the work (`placing/door.rs`), where `counts` says what counts for it.
+    fn own(&self, work: &Work<'_>, counts: &Counts) -> Option<Origin> {
+        let policied = &*self.policied;
+        let holder = |key: &str| Some(self.holder(key, counts)?.checkout());
+        let near = |one: &Path| place_files::Near {
+            root: origin_of(one),
+            // One that nobody noted yet came later than each session.
+            since: Some(kept::noted(&policied.since, one).unwrap_or(Timestamp::MAX)),
+        };
+        let above = counts.above.iter();
+        let above: Vec<_> = above.filter_map(|key| Some((key, holder(key)?))).collect();
+        let read = |read: &place_files::Near| match &read.root {
+            Origin::Root(Root::Repository(one)) if policied.holds_nothing(one, counts) => {
+                Some(near(holder(&policied.key_at(one)?)?))
+            }
+            _ => Some(read.clone()),
+        };
+        let mut nears: Vec<_> = match work.at {
+            At::Folder(_) => above.iter().map(|(_, one)| near(one)).collect(),
+            At::Read { roots } => roots.iter().filter_map(read).collect(),
+        };
+        nears.retain(|near| {
+            let Origin::Root(Root::Repository(one)) = &near.root else {
+                return true;
+            };
+            let at = || above.iter().find(|(_, holder)| holder == one);
+            let declares = || project::project_of(&policied.snapshot, &near.root);
+            counts.has(|| at().map(|(key, _)| key.as_str()), declares)
+        });
+        door::own(&policied.snapshot, policied.unfiled, work, &nears).cloned()
     }
 
     /// The project file for which work waits since the drive or the share of its checkout gave no answer yet: that of
@@ -607,10 +639,9 @@ impl Held {
         let declared = &policied.places.declared;
         // One that is a root stands nearer than any that is away above it.
         let nearest = counts.above.iter().find_map(|key| {
-            if policied.checkout(key, counts).is_some() {
+            let Holder::Away(away) = self.holder(key, counts)? else {
                 return Some(None);
-            }
-            let away = kept::away_at(&self.away, key)?;
+            };
             let declares = || declared.get(away).copied();
             counts.has(|| Some(key), declares).then_some(Some(away))
         });
@@ -623,20 +654,21 @@ impl Held {
     /// The nearest checkout that holds unfiled work of `counts` though it is no root: its folder is gone and a link stands
     /// in its place, or stood there at the last start, so that the registry has what that leads to. It is known by its own
     /// name, whatever that is and whichever of the two was read first ([`kept`], A link in its place).
-    fn displaced(&self, counts: &Counts) -> Option<PathBuf> {
+    fn displaced(&self, counts: &Counts) -> Option<&Path> {
+        let mut above = counts.above.iter();
+        above.find_map(|key| self.holds_unfiled(key, counts))
+    }
+
+    /// The same for the place with the key `key`.
+    fn holds_unfiled(&self, key: &str, counts: &Counts) -> Option<&Path> {
         let policied = &*self.policied;
-        if counts.project != policied.unfiled {
-            return None;
-        }
-        let holds = |(key, checkout, times): (String, PathBuf, kept::Times)| {
-            let at = counts.above.iter().position(|one| *one == key)?;
-            let declares = || policied.places.declared.get(&checkout).copied();
-            let is_held = times.hold(counts.began) && !policied.places.let_go(&checkout);
-            (is_held && counts.has(|| Some(&key), declares)).then_some((at, checkout))
-        };
-        let displaced = policied.displaced(&self.away).into_iter();
-        let (_, nearest) = displaced.filter_map(holds).min()?;
-        Some(nearest)
+        let mut displaced = self.displaced.iter();
+        let (_, checkout, times) = displaced.find(|(at, _, _)| at == key)?;
+        let declares = || policied.places.declared.get(checkout).copied();
+        let is_held = counts.project == policied.unfiled
+            && times.hold(counts.began)
+            && !policied.places.let_go(checkout);
+        (is_held && counts.has(|| Some(key), declares)).then_some(checkout)
     }
 
     /// The policy that the files give `request`, whose prices are those of `at`, for work in `folder` whose session
@@ -655,6 +687,22 @@ impl Held {
     }
 }
 
+/// The checkout by which work goes in a place ([`Held::holder`]).
+enum Holder<'a> {
+    /// It gave an answer.
+    Known(&'a Path),
+    /// It gave none yet.
+    Away(&'a Path),
+}
+
+impl<'a> Holder<'a> {
+    fn checkout(self) -> &'a Path {
+        match self {
+            Self::Known(one) | Self::Away(one) => one,
+        }
+    }
+}
+
 impl Door for Held {
     fn ways(&self, work: &Work<'_>) -> Arc<Ways> {
         let folder = match work.at {
@@ -665,7 +713,7 @@ impl Door for Held {
         let away = self.awaited(&counts).map(|file| Why::Unknown { file });
         let unread = || (self.policied.unread()).map(|file| Why::Forgotten { file });
         let displaced = || {
-            let file = kept::file_of(&self.displaced(&counts)?);
+            let file = kept::file_of(self.displaced(&counts)?);
             Some(Why::Unknown { file })
         };
         if let Some(why) = away.or_else(unread).or_else(displaced) {
@@ -675,7 +723,7 @@ impl Door for Held {
             });
         }
         let ways = |work: &Work<'_>| {
-            let own = self.policied.own(work, &counts);
+            let own = self.own(work, &counts);
             let is_in_one = own.is_some();
             (self.policied.ways(work.project, own), is_in_one)
         };
@@ -708,11 +756,14 @@ impl Door for Held {
             )),
             Why::Unknown { file } => {
                 let is_it = |one: &&PathBuf| *file == kept::file_of(one);
-                // It holds unfiled work alone ([`Policied::holds_nothing`]).
-                let roots = self.policied.roots.iter();
-                let displaced = self.policied.displaced(&self.away);
-                let displaced = displaced.iter().map(|(_, one, _)| one);
-                let mut gone = (roots.filter(|one| self.policied.is_gone(one))).chain(displaced);
+                // One that is gone, or has a link in its place, holds unfiled work alone ([`Policied::holds_nothing`]). Each
+                // other one that is no root stands still.
+                let policied = &*self.policied;
+                let is_gone = |one: &&PathBuf| policied.is_gone(one);
+                let is_led = |one: &&PathBuf| policied.places.led.contains_key(*one);
+                let displaced = self.displaced.iter().map(|(_, one, _)| one);
+                let displaced = displaced.filter(|one| is_gone(one) || is_led(one));
+                let mut gone = policied.roots.iter().filter(is_gone).chain(displaced);
                 if let Some(gone) = gone.find(is_it) {
                     return Some(format!(
                         "The checkout {} is gone with its folder. Work that began there and is filed under no project waits until its session ends, also where the folder comes back and after a new start of the daemon, so the same call gets no other answer. A new session in another folder does not wait for it.",
@@ -774,6 +825,7 @@ impl Holds {
             Arc::new(policied.over_the_kept(&self.moves, stood))
         });
         Held {
+            displaced: policied.displaced(&away),
             policied,
             away,
             folder,
@@ -1522,8 +1574,8 @@ impl Watching {
         self.moves.see(&self.current());
         self.keep();
         let looks = self.ask_for_the_kept();
-        let leads_elsewhere = self.leads_elsewhere();
-        let turned = (changed.is_none()).then(|| self.turned(leads_elsewhere));
+        let links = self.links_changed();
+        let turned = (changed.is_none()).then(|| self.turned(links));
         let turned = turned.flatten();
         let news = filled.chain(self.moves.news()).chain(turned).collect();
         (self.changed(changed, news), looks)
@@ -1531,8 +1583,8 @@ impl Watching {
 
     /// What is said where a folder that says which files hold work is another than it was, though no file changed: one
     /// that the home lists for a project leads elsewhere, that of a checkout without its project file went or came, or a
-    /// link in the place of a checkout `leads_elsewhere`.
-    fn turned(&mut self, leads_elsewhere: bool) -> Option<String> {
+    /// link in the place of a checkout did, of which `links` says it.
+    fn turned(&mut self, links: Option<&str>) -> Option<String> {
         self.quiet += 1;
         let is_due = self.quiet >= LISTED_EVERY;
         if is_due {
@@ -1545,18 +1597,27 @@ impl Watching {
             Some("hive daemon: a folder that a project file of the home lists leads elsewhere now, and the work there goes by that".to_owned())
         } else if gone_in(&snapshot, now) != gone_in(&snapshot, before) {
             Some("hive daemon: the folder of a checkout without its project file went or came, and the work there goes by that".to_owned())
-        } else if leads_elsewhere {
-            Some("hive daemon: a link in the place of a checkout leads elsewhere now, and the work of a project there goes by that".to_owned())
         } else {
-            None
+            links.map(|links| {
+                format!("hive daemon: {links}, and the work of a project there goes by that")
+            })
         }
     }
 
-    /// Whether a link of the person in the place of a kept checkout leads elsewhere than at the scan before, or than the
-    /// home kept it before the first.
-    fn leads_elsewhere(&mut self) -> bool {
+    /// What is said of the links of the person in the places of kept checkouts, where they are others than at the scan
+    /// before, or than the home kept them before the first. A home of an older build kept none.
+    fn links_changed(&mut self) -> Option<&'static str> {
         let led = self.moves.places().led.clone();
-        std::mem::replace(&mut self.led, led.clone()) != led
+        let before = std::mem::replace(&mut self.led, led.clone());
+        let is_turned =
+            |(one, to): (&PathBuf, &PathBuf)| before.get(one).is_some_and(|was| was != to);
+        if led.iter().any(is_turned) {
+            Some("a link in the place of a checkout leads elsewhere now")
+        } else {
+            (led != before).then_some(
+                "it is known now where a link in the place of a checkout leads, or that none is there any more",
+            )
+        }
     }
 
     /// What the hub is given after a scan that found `changed`, with `news` of what came besides, or `None`

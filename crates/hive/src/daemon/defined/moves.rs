@@ -186,11 +186,24 @@ impl Places {
             places.stood.extend(now.map(|now| (project, now.clone())));
         }
         for (checkout, declares) in declaring(snapshot) {
-            let declared_it = places.declared.get(&checkout) == Some(&project);
+            let declared_it = self.declared.get(&checkout) == Some(&project);
             match declares {
                 // What was shown is the place of one project. A checkout that names a further one is the next entry.
-                Some(declares) if declared_it && (word.is_gone || word.names == Some(declares)) => {
-                    places.declared.insert(checkout, declares);
+                Some(declares)
+                    if self.declared_by(&checkout) == Some(project)
+                        && (word.is_gone || word.names == Some(declares)) =>
+                {
+                    let names = self.names(&checkout);
+                    // Another name from whose place a link leads there goes with it where the project moved. Where that is
+                    // gone, it is let go (below).
+                    let is_its = |one: &Path| {
+                        names.contains(&one) || !word.is_gone && self.are_one(one, &checkout)
+                    };
+                    for (one, declared) in &mut places.declared {
+                        if *declared == project && is_its(one) {
+                            *declared = declares;
+                        }
+                    }
                 }
                 // A project that moved is declared by another file, and the one of this checkout is lost.
                 None if declared_it && word.is_gone => {
@@ -253,13 +266,40 @@ impl Places {
         self.gone_over(snapshot).chain(came).collect()
     }
 
+    /// The names of the checkout whose files a snapshot has by the name `checkout`: that one, and then each to which a link
+    /// of the person led from the one before. The snapshot has them all by the name that came first, and the files are those
+    /// of the last one, by which the work in each of these places goes (`super::Held::holder`). So what the person is asked
+    /// ([`Self::gone_over`]), the files that they are shown ([`entry`]) and what their word changes ([`Self::by_the_word`])
+    /// all go by these names.
+    fn names<'a>(&'a self, checkout: &'a Path) -> Vec<&'a Path> {
+        let mut names = vec![checkout];
+        while let Some(to) = names.last().and_then(|one| self.led.get(*one))
+            && !names.contains(&to.as_path())
+        {
+            names.push(to);
+        }
+        names
+    }
+
+    /// Whether two names are those of one checkout, so that the files are the same.
+    fn are_one(&self, one: &Path, other: &Path) -> bool {
+        self.names(one).pop() == self.names(other).pop()
+    }
+
+    /// The project to which the checkout is held whose files a snapshot has by the name `checkout`: that of the last of its
+    /// names that declared one ([`Self::names`], [`Moves::hands_over`]), whichever name came first.
+    pub(super) fn declared_by(&self, checkout: &Path) -> Option<ProjectId> {
+        let mut names = self.names(checkout).into_iter().rev();
+        names.find_map(|one| self.declared.get(one)).copied()
+    }
+
     /// Each checkout whose file names another project than the one that it declared and that is kept, with the two.
     fn gone_over<'a>(
         &'a self,
         snapshot: &'a Snapshot,
     ) -> impl Iterator<Item = (PathBuf, ProjectId, ProjectId)> + 'a {
         declaring(snapshot).filter_map(|(checkout, names)| {
-            let declared = *self.declared.get(&checkout)?;
+            let declared = self.declared_by(&checkout)?;
             let names = names.filter(|names| *names != declared)?;
             (self.stood.contains_key(&declared)).then_some((checkout, declared, names))
         })
@@ -330,14 +370,21 @@ impl Places {
         }
         for (checkout, declares) in declaring(snapshot) {
             let Some(declares) = declares else { continue };
-            after.let_go.remove(&checkout);
+            let names = self.names(&checkout);
+            for one in &names {
+                after.let_go.remove(*one);
+            }
             // It declares nothing while it is held to another project.
             if taken.contains_key(&declares) && !after.declared.contains_key(&checkout) {
                 continue;
             }
-            let declared = after.declared.entry(checkout).or_insert(declares);
-            if !after.stood.contains_key(declared) {
-                *declared = declares;
+            (after.declared.entry(checkout.clone())).or_insert(declares);
+            for one in names {
+                if let Some(declared) = after.declared.get_mut(one)
+                    && !after.stood.contains_key(declared)
+                {
+                    *declared = declares;
+                }
             }
         }
         after
@@ -466,13 +513,16 @@ fn entry(
     let came = places.came(snapshot);
     let declared_it = |origin: &Origin| match origin {
         Origin::Root(Root::Repository(checkout)) => {
-            let held = places.declared.get(checkout).or_else(|| came.get(checkout));
-            held == Some(&project)
+            let declared = places.declared_by(checkout);
+            declared.or_else(|| came.get(checkout).copied()) == Some(project)
         }
         _ => false,
     };
-    let mut files: Vec<MoveFile> = (snapshot.all::<ProjectKind>().into_iter())
+    let all = snapshot.all::<ProjectKind>().into_iter();
+    let shown: Vec<_> = all
         .filter(|file| file.definition.id == project || declared_it(&file.origin))
+        .collect();
+    let mut files: Vec<MoveFile> = (shown.iter())
         .filter_map(|file| {
             let Origin::Root(root) = &file.origin else {
                 return None;
@@ -489,8 +539,16 @@ fn entry(
         .filter(|(_, declares)| declares.is_some())
         .map(|(checkout, _)| checkout)
         .collect();
+    // One whose file is shown by another of its names did not lose it.
+    let is_shown = |checkout: &Path| {
+        shown.iter().any(|file| match &file.origin {
+            Origin::Root(Root::Repository(one)) => places.are_one(one, checkout),
+            _ => false,
+        })
+    };
     let without = (places.declared.iter())
-        .filter(|(checkout, declared)| **declared == project && !load.contains(*checkout));
+        .filter(|(checkout, declared)| **declared == project && !load.contains(*checkout))
+        .filter(|(checkout, _)| silent.contains(*checkout) || !is_shown(checkout));
     files.extend(without.map(|(checkout, _)| {
         let file = kept::project_file(checkout).display().to_string();
         MoveFile {
@@ -552,11 +610,13 @@ impl Moves {
     }
 
     /// Notes where the way to `checkout` ends now ([`kept::reached`]), by which the work of a project goes that ran there.
-    /// Where nobody knows it, it leads where it led. A link to another machine is one that nobody follows.
-    pub(super) fn notes(&self, checkout: &Path, reached: &file::Reached) {
+    /// Where nobody knows it, it leads where it led, and so it does where the folder above it is not there, as on a drive
+    /// that is away. A link to another machine is one that nobody follows.
+    pub(super) fn notes(&self, files: &dyn Files, checkout: &Path, reached: &file::Reached) {
         let leads = match reached {
             file::Reached::At(to) => Some(to).filter(|to| *to != checkout),
-            file::Reached::Unknown(error) if error.kind() != kept::NOT_ASKED => return,
+            file::Reached::Unknown(error) if !kept::NotAsked::is(error) => return,
+            file::Reached::Nothing if !kept::is_gone(files, checkout) => return,
             _ => None,
         };
         let mut held = self.held();

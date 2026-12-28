@@ -35,6 +35,7 @@ mod a_link_in_its_place;
 mod a_link_of_a_repository;
 mod alike;
 mod asked_by_the_way;
+mod by_its_own_name;
 mod gone_with_its_folder;
 
 /// Where the rule is stated.
@@ -1073,6 +1074,36 @@ fn work_waits_for_a_kept_checkout_whose_drive_is_away() {
             assert_eq!(tier(given), Tier::Max);
         }
     }
+}
+
+/// A checkout without its project file gave no answer yet since the start, and one that stands below it did, as a session
+/// started there. That one is nearer, so work in it goes by its own files. Work in the other one waits.
+#[test]
+fn work_in_a_checkout_below_one_that_is_away_does_not_wait_for_that() {
+    let world = World::new("kept-away-above");
+    let outer = world.declare("drive/outer", (SHOP, "shop"), None);
+    let inner = world.declare("drive/outer/inner", (CLIENTS, "clients"), None);
+    let of_shop = session(id(SHOP), at(1));
+    let of_clients = session(id(CLIENTS), at(1));
+    let mut watching = world.start();
+    given(&watching, &of_shop, &outer);
+    given(&watching, &of_clients, &inner);
+    world.scan(&mut watching);
+    std::fs::remove_file(project_file(&outer)).expect("the file goes");
+    world.scan(&mut watching);
+    assert_eq!(world.kept(), [outer.clone(), inner.clone()], "{RULE}");
+    drop(watching);
+    let drive = world.home.folder().join("drive");
+    let away = world.home.folder().join("away");
+    std::fs::rename(&drive, &away).expect("the drive goes");
+    let watching = world.start_without(2, &outer);
+    assert_eq!(given(&watching, &of_clients, &inner), unknown(&inner));
+    std::fs::rename(&away, &drive).expect("the drive is back");
+    let of_inner = given(&watching, &of_clients, &inner);
+    assert_eq!(tier(of_inner), Tier::Standard, "{RULE}");
+    let policies = watching.checkouts(None).policies();
+    let of_outer = policies.policy(&of_shop, Some(&text(&outer)));
+    assert_eq!(of_outer, unknown(&outer), "the premise: {RULE}");
 }
 
 /// A kept checkout whose folder went while no daemon ran leaves the file as one does that goes while it runs. Where the
