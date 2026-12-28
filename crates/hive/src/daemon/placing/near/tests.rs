@@ -244,3 +244,5 @@ fn a_path_that_leads_to_another_machine_is_not_asked_for() {
         }
     }
 }
+
+mod played;

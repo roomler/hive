@@ -14,10 +14,19 @@
 //! What a method reads of the path itself, and not of where it leads, is judged by the folder that holds it:
 //! a link there gives its text.
 //!
+//! **A link whose text is no Unicode** has no spelling, so the way of a spelling ends at it, and nothing says there
+//! that it is a link. Whoever is asked for the path follows it all the same. So from there on the registry walks
+//! (`hive_registry::file::walk_to`), which reads a link as the system gives it. Each name is judged before it is
+//! asked for, by its text with a sign in the place of what is no Unicode. On Windows the registry makes no path of
+//! some texts, as that of a device, and passes such a link by its name: nothing below that name is asked for. All of
+//! this holds for a link that is the last name of a path. Below one in the middle nothing is asked for, as below each
+//! name of which nobody knows what it is.
+//!
 //! **One reading is one moment.** The files of a call are read while its hook waits, for milliseconds, and the
 //! same folders are on the way to many files. So each [`Near`] asks the file system once what stands at a path
 //! and where it leads, and the next reading asks anew. A file is no such answer: its stamp and its text are
-//! asked for each time.
+//! asked for each time. The walk of the registry asks for itself, once for each folder beside which the path may
+//! lie, and its answer is kept.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -26,7 +35,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hive_core::place::links::{Stands, Way};
 use hive_core::place::{Folder, Spelling};
-use hive_registry::file::{Files, Item, Stamp, Standing};
+use hive_registry::file::{End, Files, Item, Says, Stamp, Standing, What, walk_to};
 use hive_store::ingest::places::Resolve;
 use hive_store::projections::tree::places::Place;
 
@@ -117,11 +126,35 @@ impl<'a> Near<'a> {
         let near = folder_of(at).is_some_and(|folder| {
             let at = Spelling::of(self.places.system(), &folder);
             let stands = |path: &str| self.stands(path);
-            let mut ways = self.beside.iter().map(|beside| at.way(beside, &stands));
-            ways.any(|way| way != Way::Elsewhere)
+            self.beside
+                .iter()
+                .any(|beside| match at.way(beside, &stands) {
+                    Way::To(end, Stands::Other) => self.walks_near(Path::new(end.text()), beside),
+                    Way::To(..) | Way::Nothing => true,
+                    Way::Elsewhere => false,
+                })
         });
         lock(&self.judged).insert(at.to_owned(), near);
         near
+    }
+
+    /// The same for the end of a way, of which its spelling does not tell what it is (the module doc, A link whose
+    /// text is no Unicode).
+    fn walks_near(&self, at: &Path, beside: &Spelling) -> bool {
+        let files = Judged {
+            files: self.files,
+            beside,
+            followed: Mutex::default(),
+        };
+        let end = walk_to(&files, at, &mut |met| match met.what {
+            What::Text(_) => {
+                lock(&files.followed).push(met.link.to_owned());
+                Says::Follow
+            }
+            What::Refused(error) => Says::Unknown(error),
+        });
+        // What is unseen is followed by the system, and nobody read where to.
+        matches!(end, End::Lies { unseen: None, .. } | End::Nothing { .. })
     }
 
     /// What stands at a path on the way to another one.
@@ -148,6 +181,60 @@ impl<'a> Near<'a> {
         near.then_some(self.files).ok_or_else(|| {
             io::Error::other("it leads to another machine, or nobody can tell where")
         })
+    }
+}
+
+/// The files as a walk asks for them, each path judged by its text before it is asked for.
+struct Judged<'a> {
+    files: &'a dyn Files,
+    beside: &'a Spelling,
+    /// The links that were followed. Where the text of one was read the way goes on where that leads, so what is asked
+    /// for below the link itself is behind a text that was not.
+    followed: Mutex<Vec<PathBuf>>,
+}
+
+impl Judged<'_> {
+    fn asks(&self, at: &Path) -> io::Result<&dyn Files> {
+        let is_behind = |link: &PathBuf| at != link && at.starts_with(link);
+        if lock(&self.followed).iter().any(is_behind) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let text = Folder::new(at.to_string_lossy()).ok();
+        let at = text.map(|text| Spelling::of(self.beside.system(), &text));
+        at.is_some_and(|at| at.may_be_asked(self.beside))
+            .then_some(self.files)
+            .ok_or_else(|| io::ErrorKind::Unsupported.into())
+    }
+}
+
+impl Files for Judged<'_> {
+    // A walk asks for none of these five, and the text of a path does not say where its last name leads.
+    fn items(&self, _: &Path) -> io::Result<Vec<Item>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn stamp(&self, _: &Path) -> io::Result<Option<Stamp>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn read(&self, _: &Path) -> io::Result<Vec<u8>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn entries(&self, _: &Path) -> io::Result<Vec<Item>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn read_here(&self, _: &Path) -> io::Result<Vec<u8>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
+        self.asks(path)?.canonical(path)
+    }
+
+    fn standing(&self, path: &Path) -> io::Result<Standing> {
+        self.asks(path)?.standing(path)
     }
 }
 
