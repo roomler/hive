@@ -10,7 +10,6 @@
 
 use std::fs;
 use std::io::{Seek as _, SeekFrom, Write as _};
-use std::net::{Ipv4Addr, TcpListener};
 use std::thread;
 
 use hive::daemon::home::write_api_file;
@@ -446,11 +445,8 @@ fn api_file_naming(clean: &Clean, port: u16) {
 }
 
 fn stale_port(clean: &mut Clean) {
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .and_then(|listener| listener.local_addr())
-        .expect("a free port")
-        .port();
-    api_file_naming(clean, port);
+    // The system gives port 1 to nobody, while a port that was let go can be another program's by now.
+    api_file_naming(clean, 1);
 }
 
 fn pretender(clean: &mut Clean) {
