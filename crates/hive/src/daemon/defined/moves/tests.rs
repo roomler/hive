@@ -236,7 +236,11 @@ fn a_place_that_a_worktree_alone_gave_is_shown_and_waits_for_the_person() {
     places.stood.insert(id(SHOP), stood);
     places.declared.insert(tree.clone(), id(SHOP));
     let checkouts = BTreeMap::from([(tree.clone(), at(0))]);
-    let contents = Contents::of(checkouts, Arc::new(places), VecDeque::new());
+    let contents = Contents::of(
+        kept::tests::timed(checkouts),
+        Arc::new(places),
+        VecDeque::new(),
+    );
     kept::write(&world.hive(), &contents, &|| true).expect("the file is written");
 
     let mut watching = world.start();

@@ -13,8 +13,8 @@
 //! # Where it is kept
 //!
 //! In [`CHECKOUTS_FILE`], a file of the home beside `daemon.json`, readable by its owner alone. It holds the
-//! folder of each checkout, the time since which it is one, the id of the project that its file declared last, and
-//! nothing else of its files. It is no event: the log
+//! folder of each checkout, the time since which it is one, the id of the project that its file declared last, when its
+//! folder went where it did, and nothing else of its files. It is no event: the log
 //! says in which folder a session started and the top of its git checkout, and neither is always the folder whose
 //! `.hive/` was read.
 //!
@@ -27,16 +27,58 @@
 //! the home itself went, or another stands at its path, nothing is written: the daemon stops then
 //! (`listen/standing.rs`), and the file there is another daemon's.
 //!
-//! A checkout leaves the file only where its folder is surely gone: nothing stands there, and the folder above
-//! it is there. A drive that is away, a folder that nobody may read and any other fault keep it. A mount whose
-//! folder stays behind when it goes looks like a checkout that is gone: it comes back with the first scan that
-//! finds it again, and after a restart with its next session. So one on a share, or on a drive that never comes back,
-//! stays in the file for good, and where the file would pass its bound no other checkout is kept any more, which the
-//! daemon says.
+//! A checkout leaves the file only some time after its folder is surely gone: nothing stands there, and the folder above
+//! it is there. What was seen to go so stays gone where the folder above it goes later, as an emptied folder of worktrees
+//! does. A drive that is away, a folder that nobody may read and any other fault keep it. A mount whose
+//! folder stays behind when it goes looks like a checkout that is gone, and is one again with the first scan that finds
+//! its project file. So one on a share, or on a drive that never comes back, stays in the file for good, and where the
+//! file would pass its bound no other checkout is kept any more, which the daemon says.
 //!
-//! What waited for the files of a checkout that is gone is asked again without it: after a restart its project is
-//! one that no file declares. A checkout whose folder goes while the daemon runs is a root until that ends, and holds
-//! no work from the next scan on either (`super::gone_in`), as after a restart.
+//! # A checkout whose folder is gone
+//!
+//! It holds no work of a project from the next scan on (`super::gone_in`): what waited for its files is asked again
+//! without it. It holds the sessions alone that are filed under no project and began while it was a checkout
+//! ([`Times::hold`]): before its folder went, by the time of the scan that saw it, and after it came. Nobody knows the
+//! pins above their work, and each could move the folder away to end its own wait.
+//!
+//! It holds them after a restart as well, since a session that has the token of the daemon can have it stop. So the
+//! file still names the checkout, with the time at which a scan found it gone, and a start makes it a root as it was one
+//! before. What the file says does not name the sessions: the log does, by the folder and by the time at which each
+//! began.
+//!
+//! - **Until when.** While one of these sessions lives, and then for thirty days ([`RESUMED_WITHIN_MS`]): one that
+//!   ended goes on where it is resumed. The hub is asked for them, at most once a minute and only where a checkout is
+//!   gone. It forgets a session a day after its end, so a checkout stays for thirty days after its folder went, whether
+//!   it knows one or not. Where the hub cannot say it, as before it read the log, everything stays: not known is not
+//!   gone. Nor does the start alone forget one.
+//! - **How many.** Where more than [`GONE_MOST`] are gone, those leave the file first whose sessions ended first, and
+//!   the daemon says so. One with a session that lives stays whatever their number, until the file is full, which the
+//!   daemon says as well.
+//! - **A plain folder in its place**, one without a project file, is none of the checkout: a session that begins there
+//!   after the folder went does not wait for that. What began before goes on as while nothing stood there. Where the
+//!   folder goes and comes between two scans, nobody saw it gone, and the checkout is one that lost its project file.
+//! - **A project file in its place** makes it a checkout again, since the same time as before, whether the file loads or
+//!   not. A session that began in a plain folder there before the file came waits from then on. A file that nobody may read
+//!   does not, since nobody knows then what stands there, and nor does something else by the name of the file or of a
+//!   folder above it. The project that it declared before stays kept, so where the new file names another one the person
+//!   is asked for their word ([`super::moves`]).
+//! - **The word of the person** that its project is gone ends it at once ([`super::moves`]).
+//!
+//! The daemon says it of each such checkout that holds a session which lives. Whoever can write the files of the home
+//! can take the entry out, or the session out of the log, and nothing here holds against that.
+//!
+//! # A link in its place
+//!
+//! A session can put a link in the place of its folder, to another checkout or to a copy of its own. The registry and
+//! each of its snapshots hold two roots that lead to one folder for one, by the name that came first. So the gone checkout
+//! does not depend on being a root: what is noted of it ([`Since`]) is written to the file, and asked by the door by the
+//! checkout's own name, whether the registry has it or not ([`displaced`]).
+//!
+//! A start makes no checkout a root by the name of a link. It reads what the link leads to by its own name, where that has
+//! a project file, so the roots are the same in whichever order the threads come to them. That one is a checkout since the
+//! earlier time of the two. Where the link leads to no checkout, the one in whose place it stands is gone since then, as
+//! where nothing stands there. A scan looks at each such place again, and makes the checkout a root once no link is there
+//! any more. Of a link to another machine nothing is asked.
 //!
 //! # Since when
 //!
@@ -147,6 +189,16 @@ const SIDE_BY_SIDE: usize = 4;
 /// How long after its last answer a kept checkout is asked for again, of which nobody could say.
 const AGAIN: Duration = Duration::from_secs(60);
 
+/// How long the file names a checkout whose folder is gone after the last of its sessions ended, in milliseconds: thirty
+/// days. The end of a session says nothing: one can post its end, wait and be resumed, and goes on with the start that
+/// it had. Claude Code keeps a conversation for thirty days by default, and nothing resumes one that it no longer has.
+/// One that ends `lost`, since nobody saw it for a day, can be resumed as well.
+const RESUMED_WITHIN_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// The most checkouts whose folder is gone that the file names, but for those that hold a session which lives. Every scan
+/// asks for the place of each.
+const GONE_MOST: usize = 100;
+
 /// How many events of the log are read at a time.
 const PAGE: NonZeroUsize = NonZeroUsize::new(1_000).expect("a page of events");
 
@@ -171,6 +223,12 @@ struct KeptCheckout {
     /// The project that its file declared last, where one loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project: Option<ProjectId>,
+    /// When a scan found its folder gone. A build that does not know it passes over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gone: Option<Timestamp>,
+    /// Until when the file names it then ([`Went::until`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until: Option<Timestamp>,
 }
 
 /// The place that a project had: its path and the projects above it, nearest first.
@@ -192,8 +250,8 @@ struct KeptAnswer {
 /// What the file holds.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub(super) struct Contents {
-    /// The checkouts, each with the time since which it is one.
-    pub(super) checkouts: BTreeMap<PathBuf, Timestamp>,
+    /// The checkouts, each with its times.
+    pub(super) checkouts: BTreeMap<PathBuf, Times>,
     /// Where the projects stood.
     pub(super) places: Arc<Places>,
     /// The last answers to confirmations.
@@ -203,7 +261,7 @@ pub(super) struct Contents {
 impl Contents {
     /// What is written of these parts: no checkout whose project the person let go.
     pub(super) fn of(
-        mut checkouts: BTreeMap<PathBuf, Timestamp>,
+        mut checkouts: BTreeMap<PathBuf, Times>,
         places: Arc<Places>,
         answers: VecDeque<Answered>,
     ) -> Self {
@@ -220,11 +278,13 @@ impl Contents {
         KeptCheckouts {
             version: VERSION,
             checkouts: (self.checkouts.iter())
-                .filter_map(|(one, since)| {
+                .filter_map(|(one, times)| {
                     Some(KeptCheckout {
                         folder: folder(one)?,
-                        since: *since,
+                        since: times.since,
                         project: self.places.declared.get(one).copied(),
+                        gone: times.went.map(|went| went.at),
+                        until: times.went.and_then(|went| went.until),
                     })
                 })
                 .collect(),
@@ -254,7 +314,12 @@ impl Contents {
             if let Some(project) = one.project {
                 places.declared.insert(checkout.clone(), project);
             }
-            contents.checkouts.insert(checkout, one.since);
+            let until = one.until;
+            let times = Times {
+                since: one.since,
+                went: one.gone.map(|at| Went { at, until }),
+            };
+            contents.checkouts.insert(checkout, times);
         }
         for one in form.projects {
             let path = ProjectPath::new(&one.path)?;
@@ -276,20 +341,73 @@ impl Contents {
     }
 }
 
-/// Since when each checkout is one, by its canonical folder.
-pub(super) type Since = Arc<Mutex<BTreeMap<PathBuf, Timestamp>>>;
+/// Since when each checkout is one, and when its folder went, by its canonical folder.
+pub(super) type Since = Arc<Mutex<BTreeMap<PathBuf, Times>>>;
+
+/// The times of a checkout.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) struct Times {
+    /// Since when it is one.
+    pub(super) since: Timestamp,
+    /// When its folder went, where it is gone and no project file came back since.
+    pub(super) went: Option<Went>,
+}
+
+impl From<Timestamp> for Times {
+    fn from(since: Timestamp) -> Self {
+        Self { since, went: None }
+    }
+}
+
+impl Times {
+    /// Whether a checkout that is gone, or that is no root, holds a session that is filed under no project and began at
+    /// `began`: one that began while it was a checkout. One of which nobody knows when it began may have.
+    pub(super) fn hold(&self, began: Option<Timestamp>) -> bool {
+        let is_before = |began: Timestamp| self.went.is_none_or(|went| began <= went.at);
+        began.is_none_or(|began| self.since < began && is_before(began))
+    }
+}
+
+/// A checkout that is gone with its folder.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) struct Went {
+    /// When a scan found it so.
+    pub(super) at: Timestamp,
+    /// Until when the file names it, or `None` while a session of it lives or nobody asked for them yet.
+    pub(super) until: Option<Timestamp>,
+}
+
+/// A session that is filed under no project, as the tree of the hub has it.
+#[derive(Clone, Debug)]
+pub struct Unfiled {
+    /// The folders on this node that it was in, or `None` where nobody knows one of them, as where the log leaves a value
+    /// out of it.
+    pub folders: Option<Vec<Folder>>,
+    /// When it began.
+    pub began: Timestamp,
+    /// When it ended, where it did.
+    pub ended: Option<Timestamp>,
+}
+
+fn times_of(since: &Since) -> MutexGuard<'_, BTreeMap<PathBuf, Times>> {
+    since.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The time of a checkout that is one since ever.
 pub(super) fn ever() -> Timestamp {
     Timestamp::from_unix_millis(0).expect("the first time")
 }
 
+/// The time `millis` after `from`.
+fn later(from: Timestamp, millis: u64) -> Timestamp {
+    (Span::from_millis(millis).ok())
+        .and_then(|span| from.checked_add(span))
+        .unwrap_or(Timestamp::MAX)
+}
+
 /// When a checkout is asked for again that gave no answer at `now`.
 fn after_a_while(now: Timestamp) -> Timestamp {
-    (u64::try_from(AGAIN.as_millis()).ok())
-        .and_then(|while_| Span::from_millis(while_).ok())
-        .and_then(|while_| now.checked_add(while_))
-        .unwrap_or(Timestamp::MAX)
+    later(now, u64::try_from(AGAIN.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Whether what gave no answer is asked for again at `now`, after a clock that was set back as well.
@@ -297,16 +415,87 @@ fn is_due(from: Timestamp, now: Timestamp) -> bool {
     from <= now || from > after_a_while(now)
 }
 
+/// The times of `checkout`, or `None` where nobody noted it.
+pub(super) fn times(since: &Since, checkout: &Path) -> Option<Times> {
+    times_of(since).get(checkout).copied()
+}
+
 /// Since when `checkout` is one, or `None` where nobody noted it.
 pub(super) fn noted(since: &Since, checkout: &Path) -> Option<Timestamp> {
-    let since = since.lock().unwrap_or_else(PoisonError::into_inner);
-    since.get(checkout).copied()
+    Some(times(since, checkout)?.since)
+}
+
+/// When a scan found that `checkout` is gone with its folder, where no project file came back since.
+pub(super) fn went(since: &Since, checkout: &Path) -> Option<Timestamp> {
+    Some(times(since, checkout)?.went?.at)
+}
+
+/// The home and the folder of the person, whose `.hive` make no checkout.
+pub(super) type Not<'a> = (&'a Path, Option<&'a Path>);
+
+/// Whether the folder `at` is a checkout by its project file, and that one reads. It need not load. A file or a link in
+/// the place of its folders is none, and of one that nobody may read nobody knows it.
+fn has_its_file(files: &dyn Files, (home, person): Not<'_>, at: &Path) -> bool {
+    let file = project_file(at);
+    let reads = || match files.standing(&file) {
+        Ok(Standing::File(_)) => files.read_here(&file).is_ok(),
+        // The registry says where it leads, and nobody follows it here.
+        Ok(Standing::Link(_)) => true,
+        Ok(Standing::Folder) | Err(_) => false,
+    };
+    repository_of(files, at, home, person).as_deref() == Some(at) && reads()
+}
+
+/// Notes that `checkout` is one again where it was gone with its folder and has a project file now ([`has_its_file`]),
+/// and says whether it was so.
+pub(super) fn came_back(since: &Since, files: &dyn Files, not: Not<'_>, checkout: &Path) -> bool {
+    let is_back = went(since, checkout).is_some() && has_its_file(files, not, checkout);
+    if is_back {
+        stands_again(since, checkout);
+    }
+    is_back
+}
+
+fn stands_again(since: &Since, checkout: &Path) {
+    if let Some(times) = times_of(since).get_mut(checkout) {
+        times.went = None;
+    }
+}
+
+/// Notes that `checkout` is gone with its folder since `now`, where that was not known before.
+fn is_gone_since(since: &Since, checkout: &Path, now: Timestamp) {
+    let mut since = times_of(since);
+    let times = (since.entry(checkout.to_owned())).or_insert_with(|| Times::from(ever()));
+    times.went.get_or_insert(Went {
+        at: now,
+        until: None,
+    });
+}
+
+/// The checkouts that are noted and are no roots, by `is_root`, nor among those that gave no answer yet: the folder of
+/// each is gone and a link stands in its place, so that the registry has what that leads to (the module doc, A link in
+/// its place).
+pub(super) fn displaced(
+    since: &Since,
+    away: &BTreeMap<PathBuf, Away>,
+    is_root: impl Fn(&Path) -> bool,
+) -> Vec<(PathBuf, Times)> {
+    let since = times_of(since);
+    let is_one = |checkout: &Path| !is_root(checkout) && !away.contains_key(checkout);
+    let displaced = since.iter().filter(|(checkout, _)| is_one(checkout));
+    (displaced.map(|(checkout, times)| (checkout.clone(), *times))).collect()
 }
 
 /// Notes that `checkout` is one since `now`, where it is not known since before, or since ever where its
-/// file did not load in `snapshot`, the one with which it came, or the tree of that one leaves its project out.
-pub(super) fn came(since: &Since, checkout: &Path, now: Timestamp, snapshot: &Snapshot) {
-    let origin = Origin::Root(Root::Repository(checkout.to_owned()));
+/// file did not load in `snapshot`, the one with which it came, or the tree of that one leaves its project out. The
+/// registry has it as `root`, by another name where a link leads there.
+pub(super) fn came(
+    since: &Since,
+    checkout: &Path,
+    now: Timestamp,
+    (root, snapshot): (&Root, &Snapshot),
+) {
+    let origin = Origin::Root(root.clone());
     // The tree is made of every file, so it is made only for a checkout that nobody noted yet.
     let has_a_place = || {
         project::project_of(snapshot, &origin).is_some_and(|project| {
@@ -314,9 +503,23 @@ pub(super) fn came(since: &Since, checkout: &Path, now: Timestamp, snapshot: &Sn
             tree.projects.iter().any(|one| one.id == project)
         })
     };
-    (since.lock().unwrap_or_else(PoisonError::into_inner))
+    times_of(since)
         .entry(checkout.to_owned())
-        .or_insert_with(|| if has_a_place() { now } else { ever() });
+        .or_insert_with(|| Times::from(if has_a_place() { now } else { ever() }));
+}
+
+/// Notes that `checkout` leads to `root`, which the registry has, as where a session moved its checkout and left a link, or
+/// where a folder got another case. The root is one since the earlier time of the two then, or a start would end the wait
+/// of that session in the new place, which was no checkout when it began.
+fn is_one_with(since: &Since, checkout: &Path, root: &Root) {
+    let Root::Repository(root) = root else {
+        return;
+    };
+    let mut since = times_of(since);
+    if let Some(known) = since.get(checkout).map(|times| times.since) {
+        let times = (since.entry(root.clone())).or_insert_with(|| Times::from(known));
+        times.since = times.since.min(known);
+    }
 }
 
 /// Notes the checkouts of `snapshot` that nobody noted yet, for whoever added some and does not know which. A call of
@@ -330,7 +533,7 @@ pub(super) fn came_unnamed(
     let roots = snapshot.roots();
     let is_root = |one: &Path| roots.contains(&Root::Repository(one.to_owned()));
     let new: Vec<&PathBuf> = {
-        let known = since.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = times_of(since);
         let checkouts = roots.iter().filter_map(|root| match root {
             Root::Repository(checkout) => Some(checkout),
             _ => None,
@@ -338,7 +541,8 @@ pub(super) fn came_unnamed(
         checkouts.filter(|one| !known.contains_key(*one)).collect()
     };
     for checkout in new {
-        came(since, checkout, now, snapshot);
+        let root = Root::Repository(checkout.clone());
+        came(since, checkout, now, (&root, snapshot));
     }
     for checkout in away(remembered).keys().filter(|one| is_root(one)) {
         remembered_no_more(remembered, checkout);
@@ -376,7 +580,12 @@ pub(super) fn awaited(
         |checkout: &&Path| project.is_some() && declared.get(*checkout).copied() == project;
     let declared = || away.keys().map(PathBuf::as_path).find(declares);
     let checkout = own.or_else(declared)?;
-    Some(project_file(checkout).display().to_string())
+    Some(file_of(checkout))
+}
+
+/// The project file of `checkout`, as the reason of a wait names it.
+pub(super) fn file_of(checkout: &Path) -> String {
+    project_file(checkout).display().to_string()
 }
 
 /// The project file of each checkout of `away`, with the project to which `declared` holds it. That is not the one that
@@ -385,10 +594,7 @@ pub(super) fn unread(
     away: &BTreeMap<PathBuf, Away>,
     declared: &BTreeMap<PathBuf, ProjectId>,
 ) -> Vec<(ProjectId, String)> {
-    let of_project = |one: &PathBuf| {
-        let file = project_file(one).display().to_string();
-        Some((*declared.get(one)?, file))
-    };
+    let of_project = |one: &PathBuf| Some((*declared.get(one)?, file_of(one)));
     away.keys().filter_map(of_project).collect()
 }
 
@@ -405,6 +611,14 @@ pub(super) struct Keeping {
     failed: bool,
     /// What closes with the last answer that the start asked for.
     asked: Mutex<Option<mpsc::Receiver<()>>>,
+    /// When the hub said last which sessions are filed under no project.
+    heard: Option<Timestamp>,
+    /// The checkouts that are gone with their folder and that the file names no more, since their time is over.
+    over: BTreeSet<PathBuf>,
+    /// Those of which it was said that they hold a session which lives.
+    told: BTreeSet<PathBuf>,
+    /// Whether more are gone with their folder than the file names, which is said once.
+    is_full: bool,
     /// How long it waits for the answers: [`WITHIN`], and longer in a test whose disk answers them all.
     within: Duration,
 }
@@ -466,9 +680,34 @@ fn is_gone(files: &dyn Files, checkout: &Path) -> bool {
     nothing(checkout) && checkout.parent().is_some_and(above)
 }
 
-/// Whether the folder of a checkout gives no answer and is not surely gone either, as one whose drive is away.
-pub(super) fn is_silent(files: &dyn Files, checkout: &Path) -> bool {
-    !matches!(files.standing(checkout), Ok(Standing::Folder)) && !is_gone(files, checkout)
+/// Whether the folder of a checkout gives no answer and is not surely gone either, as one whose drive is away. One that is
+/// known to have gone is no such one, also where the folder above it went since.
+pub(super) fn is_silent(files: &dyn Files, since: &Since, checkout: &Path) -> bool {
+    let is_known = || went(since, checkout).is_some() || is_gone(files, checkout);
+    !matches!(files.standing(checkout), Ok(Standing::Folder)) && !is_known()
+}
+
+/// What stands in the place of a checkout.
+enum InPlace {
+    /// Its folder, or another one that is no link.
+    Itself,
+    /// Nothing, and it is gone: the folder above it is there, or a scan saw it go before.
+    Nothing,
+    /// The folder with this canonical path, to which a link leads that stands there or above it.
+    Another(PathBuf),
+    /// Something of which nothing more is asked, as a file or a link to another machine, and it is known to have gone.
+    Something,
+    /// Nobody can say it, as where its drive is away, or it may not be asked for (the module doc, What the file may
+    /// name).
+    Unknown,
+}
+
+/// A checkout that was read and is to be added.
+struct ToAdd {
+    checkout: PathBuf,
+    read: CheckoutRead,
+    /// The kept checkout in whose place a link to it stands.
+    leads: Option<PathBuf>,
 }
 
 fn locked(remembered: &Remembered) -> MutexGuard<'_, Arc<BTreeMap<PathBuf, Away>>> {
@@ -489,7 +728,7 @@ pub(super) fn nearest(remembered: &Remembered, folder: &Path) -> Option<PathBuf>
         .map(Path::to_owned)
 }
 
-/// Notes that the registry has `checkout`, or that it is gone.
+/// Notes that the registry has `checkout`.
 pub(super) fn remembered_no_more(remembered: &Remembered, checkout: &Path) {
     let mut remembered = locked(remembered);
     if remembered.contains_key(checkout) {
@@ -515,19 +754,17 @@ struct Looking {
     gone: Arc<AtomicU64>,
     known: Arc<Worktrees>,
     /// The checkouts that were read and are to be added.
-    read: Arc<Mutex<Vec<(PathBuf, CheckoutRead)>>>,
+    read: Arc<Mutex<Vec<ToAdd>>>,
     /// Held by the thread that adds them.
     adding: Arc<Mutex<()>>,
 }
 
-/// What became of a remembered checkout that was asked for.
+/// What became of a kept checkout that was asked for.
 enum Looked {
-    /// It is a root.
+    /// The registry has it, or what the link in its place leads to.
     Settled,
-    /// It is surely gone.
-    Gone,
-    /// It was read, behind its main checkouts, and all are to be added.
-    Read(Vec<(PathBuf, CheckoutRead)>),
+    /// It was read, or what the link in its place leads to, behind its main checkouts, and all are to be added.
+    Read(Vec<ToAdd>),
     /// It is asked for again later.
     Later,
 }
@@ -538,10 +775,11 @@ impl Looking {
     fn go(&self) {
         while let Some(checkout) = self.next_kept() {
             match self.look(&checkout) {
-                Looked::Settled => remembered_no_more(&self.remembered, &checkout),
-                Looked::Gone => {
+                Looked::Settled => {
+                    if went(&self.since, &checkout).is_some() {
+                        self.gone.fetch_add(1, Ordering::SeqCst);
+                    }
                     remembered_no_more(&self.remembered, &checkout);
-                    self.gone.fetch_add(1, Ordering::SeqCst);
                 }
                 Looked::Read(read) => {
                     self.those_read().extend(read);
@@ -597,27 +835,41 @@ impl Looking {
         if !asked_of(&self.recorded).met.insert(checkout.clone()) {
             return;
         }
-        if let Some(read) = self.read(&checkout) {
+        if let Some(read) = self.read(&checkout, None) {
             self.those_read().extend(read);
             self.add_those_read();
         }
     }
 
-    /// Reads a checkout that stands behind the main checkouts of its worktree, or gives `None` where it is a root.
-    fn read(&self, checkout: &Path) -> Option<Vec<(PathBuf, CheckoutRead)>> {
+    /// Reads a checkout that stands behind the main checkouts of its worktree, or gives `None` where it is a root. `leads`
+    /// is the kept checkout in whose place a link to it stands.
+    fn read(&self, checkout: &Path, leads: Option<&Path>) -> Option<Vec<ToAdd>> {
         let files = self.files.as_ref();
-        let reads = |one: &Path| match Registry::read_repository(&self.registry, one, files) {
-            ReadCheckout::New(read) => Some((one.to_owned(), *read)),
-            ReadCheckout::Root(_) => None,
+        let reads = |one: &Path, leads: Option<&Path>| match Registry::read_repository(
+            &self.registry,
+            one,
+            files,
+        ) {
+            ReadCheckout::New(read) => Some(ToAdd {
+                checkout: one.to_owned(),
+                read: *read,
+                leads: leads.map(Path::to_owned),
+            }),
+            ReadCheckout::Root(added) => {
+                for one in [one].into_iter().chain(leads) {
+                    is_one_with(&self.since, one, &added.root);
+                }
+                None
+            }
         };
-        let own = reads(checkout)?;
+        let own = reads(checkout, leads)?;
         let by = (files, self.places.as_ref());
         let mains = super::mains_at(by, checkout, &self.home, self.person.as_deref());
-        let read = mains.iter().filter_map(|main| reads(main)).chain([own]);
-        Some(read.collect())
+        let read = mains.iter().filter_map(|main| reads(main, None));
+        Some(read.chain([own]).collect())
     }
 
-    fn those_read(&self) -> MutexGuard<'_, Vec<(PathBuf, CheckoutRead)>> {
+    fn those_read(&self) -> MutexGuard<'_, Vec<ToAdd>> {
         self.read.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -632,36 +884,82 @@ impl Looking {
                 Err(TryLockError::WouldBlock) => return,
             };
             let read = std::mem::take(&mut *self.those_read());
-            let (checkouts, read): (Vec<_>, Vec<_>) = read.into_iter().unzip();
+            let (checkouts, read): (Vec<_>, Vec<_>) = (read.into_iter())
+                .map(|one| ((one.checkout, one.leads), one.read))
+                .unzip();
             let added = Registry::add_read(&self.registry, read, self.files.as_ref());
             let now = self.clock.now();
-            for (checkout, added) in checkouts.iter().zip(&added) {
+            for ((checkout, leads), added) in checkouts.iter().zip(&added) {
                 if added.new {
-                    self.added.fetch_add(1, Ordering::SeqCst);
+                    let is_gone = went(&self.since, checkout).is_some();
+                    let count = if is_gone { &self.gone } else { &self.added };
+                    count.fetch_add(1, Ordering::SeqCst);
                 }
-                came(&self.since, checkout, now, &added.snapshot);
-                remembered_no_more(&self.remembered, checkout);
+                let of = (&added.root, added.snapshot.as_ref());
+                came(&self.since, checkout, now, of);
+                for one in [checkout].into_iter().chain(leads) {
+                    is_one_with(&self.since, one, &added.root);
+                    remembered_no_more(&self.remembered, one);
+                }
+                came_back(&self.since, self.files.as_ref(), self.not(), checkout);
                 // The first call of a worker then asks for none of them.
                 self.known.meets(self.files.as_ref(), checkout);
             }
         }
     }
 
-    /// Asks for one kept checkout, and reads it where its folder is there. Nothing on another machine is asked
-    /// for (the module doc, What the file may name).
-    fn look(&self, checkout: &Path) -> Looked {
+    fn not(&self) -> Not<'_> {
+        (&self.home, self.person.as_deref())
+    }
+
+    /// What stands in the place of a checkout. Nothing on another machine is asked for (the module doc, What the file may
+    /// name). What is known to have gone is on no drive that is away, whatever stands above it by now.
+    fn in_place(&self, checkout: &Path) -> InPlace {
         let system = self.places.system();
         let Some(named) = folder(checkout) else {
-            return Looked::Later;
+            return InPlace::Unknown;
         };
-        let way = Spelling::of(system, &named).way(&Spelling::of(system, &self.beside), &|path| {
+        let own = Spelling::of(system, &named);
+        let way = own.way(&Spelling::of(system, &self.beside), &|path| {
             self.places.stands(path)
         });
+        let files = self.files.as_ref();
+        let has_gone = || went(&self.since, checkout).is_some();
         match way {
-            Way::To(_, Stands::Folder) => self.read(checkout).map_or(Looked::Settled, Looked::Read),
-            Way::Nothing if is_gone(self.files.as_ref(), checkout) => Looked::Gone,
-            Way::Nothing | Way::To(..) | Way::Elsewhere => Looked::Later,
+            Way::To(to, Stands::Folder) if to.key() == own.key() => InPlace::Itself,
+            Way::To(to, Stands::Folder) => {
+                let to = files.canonical(Path::new(to.text()));
+                to.map_or(InPlace::Unknown, InPlace::Another)
+            }
+            Way::Nothing if has_gone() || is_gone(files, checkout) => InPlace::Nothing,
+            Way::To(..) | Way::Elsewhere if has_gone() => InPlace::Something,
+            Way::To(..) | Way::Nothing | Way::Elsewhere => InPlace::Unknown,
         }
+    }
+
+    /// Asks for one kept checkout, notes whether it is gone, and reads it where its folder is there. One that is surely
+    /// gone is read as well, and has no file (the module doc, A checkout whose folder is gone). Where a link stands in its
+    /// place, what that leads to is read by its own name, and never by that of the link (A link in its place).
+    fn look(&self, checkout: &Path) -> Looked {
+        let place = self.in_place(checkout);
+        let at = match &place {
+            InPlace::Itself => Some(checkout),
+            InPlace::Another(to) => Some(to.as_path()),
+            InPlace::Nothing | InPlace::Something => None,
+            InPlace::Unknown => return Looked::Later,
+        };
+        let has_file = at.is_some_and(|at| has_its_file(self.files.as_ref(), self.not(), at));
+        if has_file {
+            stands_again(&self.since, checkout);
+        } else if !matches!(place, InPlace::Itself) {
+            is_gone_since(&self.since, checkout, self.clock.now());
+        }
+        let read = match &place {
+            InPlace::Another(to) if has_file => self.read(to, Some(checkout)),
+            InPlace::Itself | InPlace::Nothing => self.read(checkout, None),
+            _ => None,
+        };
+        read.map_or(Looked::Settled, Looked::Read)
     }
 }
 
@@ -763,6 +1061,10 @@ impl Watching {
             broken,
             failed: false,
             asked: Mutex::default(),
+            heard: None,
+            over: BTreeSet::new(),
+            told: BTreeSet::new(),
+            is_full: false,
             within: WITHIN,
         });
         if let Some(kept) = kept {
@@ -853,10 +1155,10 @@ impl Watching {
     fn remember(&mut self, contents: Contents) {
         let kept = &contents.checkouts;
         {
-            let mut since = self.since.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut since = times_of(&self.since);
             for (checkout, kept) in kept {
-                let since = since.entry(checkout.clone()).or_insert(*kept);
-                *since = (*since).min(*kept);
+                let times = since.entry(checkout.clone()).or_insert(*kept);
+                times.since = times.since.min(kept.since);
             }
         }
         let system = self.places.system();
@@ -929,13 +1231,132 @@ impl Watching {
         })
     }
 
-    /// The line for the kept checkouts that turned out to be gone since the scan before, whose work is asked for
-    /// again.
+    /// The line for the kept checkouts that turned out to be gone since the scan before. The work of a project that
+    /// waited for them is asked for again.
     pub(super) fn gone(&self) -> Option<String> {
         let gone = self.gone.swap(0, Ordering::SeqCst);
         (gone > 0).then(|| {
-            format!("hive daemon: {gone} kept checkouts are gone, and work does not wait for their files any more")
+            format!("hive daemon: {gone} kept checkouts are gone, and the work of a project does not wait for their files any more")
         })
+    }
+
+    /// Notes which checkouts are gone with their folder, and which of those are checkouts again. Both ways on which the
+    /// daemon asks the disk have to say that nothing stands there. A scan does so before it reads the files: one that comes
+    /// in between is read by it, or else noted by the next. A root that has its project file is asked for that alone. One
+    /// that is no root becomes one here once no link stands in its place.
+    pub(super) fn note_the_gone(&mut self) {
+        let Some(looking) = self.looking() else {
+            return;
+        };
+        let files = self.files.as_ref();
+        let has_its_file = |root: &Path| {
+            let stands = files.standing(&project_file(root));
+            matches!(stands, Ok(Standing::File(_) | Standing::Link(_)))
+        };
+        let roots = self.registry().repositories();
+        let displaced = self.displaced(&roots);
+        let asked = roots.into_iter();
+        let asked = asked.filter(|root| went(&self.since, root).is_some() || !has_its_file(root));
+        for checkout in asked.chain(displaced.into_keys()) {
+            let was_there = went(&self.since, &checkout).is_none();
+            if let Looked::Read(read) = looking.look(&checkout) {
+                looking.those_read().extend(read);
+                looking.add_those_read();
+            }
+            let goes = was_there && went(&self.since, &checkout).is_some();
+            if let Some(keeping) = (self.keeping.as_mut()).filter(|_| goes) {
+                keeping.over.remove(&checkout);
+                keeping.told.remove(&checkout);
+            }
+        }
+    }
+
+    /// The checkouts that are noted and are none of `roots` ([`displaced`]), but for one that is a root by another
+    /// spelling of its name.
+    fn displaced(&self, roots: &[PathBuf]) -> BTreeMap<PathBuf, Times> {
+        let known: BTreeSet<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        let is_root = |one: &Path| known.contains(one);
+        let displaced = displaced(&self.since, &away(&self.remembered), is_root);
+        if displaced.is_empty() {
+            return BTreeMap::new();
+        }
+        let system = self.places.system();
+        let key = |one: &Path| Some(Spelling::of(system, &folder(one)?).key().to_owned());
+        let keys: BTreeSet<Option<String>> = roots.iter().map(|root| key(root)).collect();
+        let is_another = |one: &Path| !keys.contains(&key(one));
+        (displaced.into_iter())
+            .filter(|(one, _)| is_another(one))
+            .collect()
+    }
+
+    /// Whether the hub is to say now which sessions are filed under no project ([`Watching::hears`]): where a checkout is
+    /// gone with its folder, and at most once a minute.
+    pub fn asks_for_the_unfiled(&self) -> bool {
+        let now = self.clock.now();
+        let is_due = |keeping: &Keeping| {
+            let heard = keeping.heard;
+            heard.is_none_or(|heard| is_due(after_a_while(heard), now))
+        };
+        self.keeping.as_ref().is_some_and(is_due)
+            && (times_of(&self.since).values()).any(|times| times.went.is_some())
+    }
+
+    /// Takes which sessions are filed under no project, as the hub has them: until when the file names each checkout that
+    /// is gone with its folder hangs on them (the module doc, A checkout whose folder is gone).
+    pub fn hears(&mut self, unfiled: &[Unfiled]) {
+        let Some(keeping) = &mut self.keeping else {
+            return;
+        };
+        let now = self.clock.now();
+        keeping.heard = Some(now);
+        let system = self.places.system();
+        let above = |folders: &Vec<Folder>| -> BTreeSet<String> {
+            let above = (folders.iter()).flat_map(|one| Spelling::of(system, one).ancestors());
+            above.map(|one| one.key().to_owned()).collect()
+        };
+        let unfiled: Vec<_> = (unfiled.iter())
+            .map(|one| (one, one.folders.as_ref().map(above)))
+            .collect();
+        for (checkout, times) in times_of(&self.since).iter_mut() {
+            let known = *times;
+            let (Some(went), Some(folder)) = (&mut times.went, folder(checkout)) else {
+                continue;
+            };
+            let key = Spelling::of(system, &folder).key().to_owned();
+            let is_its = |(one, above): &&(&Unfiled, Option<BTreeSet<String>>)| {
+                let is_in = above.as_ref().is_none_or(|above| above.contains(&key));
+                is_in && known.hold(Some(one.began))
+            };
+            let its: Vec<&Unfiled> = (unfiled.iter().filter(is_its))
+                .map(|(one, _)| *one)
+                .collect();
+            let lives = its.iter().filter(|one| one.ended.is_none());
+            // One whose folder nobody knows may be in it.
+            let living = (lives.clone()).filter(|one| one.folders.is_some()).count();
+            if lives.count() > 0 {
+                went.until = None;
+                keeping.over.remove(checkout);
+                if living > 0 && keeping.told.insert(checkout.clone()) {
+                    keeping.said.say(format!(
+                        "hive daemon: the checkout {} is gone with its folder, and {living} sessions that began in it are filed under no project. Their work waits until they end, also after a new start of the daemon, since nobody knows which rules held it. A new session does not wait for it",
+                        checkout.display()
+                    ));
+                }
+                continue;
+            }
+            let most = later(now, RESUMED_WITHIN_MS);
+            let ends = its.iter().filter_map(|one| one.ended);
+            let last = ends.map(|ended| later(ended, RESUMED_WITHIN_MS)).max();
+            // One that a clock which was ahead put off is not put off for longer than from now on.
+            let until = went.until.unwrap_or(most).max(last.unwrap_or(ever()));
+            let until = until.min(most);
+            went.until = Some(until);
+            if until <= now {
+                keeping.over.insert(checkout.clone());
+            } else {
+                keeping.over.remove(checkout);
+            }
+        }
     }
 
     /// Reads the file again where it could not be read, and has the checkouts of the log asked for where the home
@@ -1026,27 +1447,33 @@ impl Watching {
     /// Writes the file where the checkouts are others than it says or where it is not there, after a scan, once each
     /// folder of the log was asked for.
     pub(super) fn keep(&mut self) {
-        let Some(keeping) = (self.keeping.as_mut()).filter(|keeping| keeping.fill.is_none()) else {
-            return;
-        };
         if !asked_of(&self.recorded).left.is_empty() {
             return;
         }
         // The remembered ones are asked for on their own threads alone, since one may not answer.
         let mut held: BTreeSet<PathBuf> = away(&self.remembered).keys().cloned().collect();
-        let roots = (self.registry.lock())
-            .unwrap_or_else(PoisonError::into_inner)
-            .repositories();
-        held.extend((roots.into_iter()).filter(|root| !is_gone(self.files.as_ref(), root)));
+        let roots = self.registry().repositories();
+        held.extend(self.displaced(&roots).into_keys());
+        held.extend(roots);
+        let Some(keeping) = (self.keeping.as_mut()).filter(|keeping| keeping.fill.is_none()) else {
+            return;
+        };
         // A folder that is no text cannot be written, and comes with its next session.
         held.retain(|checkout| folder(checkout).is_some());
-        let held: BTreeMap<PathBuf, Timestamp> = {
-            let since = self.since.lock().unwrap_or_else(PoisonError::into_inner);
-            let of = |checkout: &PathBuf| since.get(checkout).copied().unwrap_or_else(ever);
+        let mut held: BTreeMap<PathBuf, Times> = {
+            let since = times_of(&self.since);
+            let of = |checkout: &PathBuf| since.get(checkout).copied();
             held.into_iter()
-                .map(|one| (one.clone(), of(&one)))
+                .map(|one| (one.clone(), of(&one).unwrap_or_else(|| Times::from(ever()))))
                 .collect()
         };
+        held.retain(|checkout, times| times.went.is_none() || !keeping.over.contains(checkout));
+        let too_many = within_the_most(&mut held);
+        if !std::mem::replace(&mut keeping.is_full, too_many > 0) && too_many > 0 {
+            keeping.said.say(format!(
+                "hive daemon: more than {GONE_MOST} checkouts are gone with their folder, so {CHECKOUTS_FILE} does not name {too_many} of them any more, those whose sessions ended first. A session of one of these that is resumed after a new start of the daemon does not wait for it"
+            ));
+        }
         let place = self.home.join(CHECKOUTS_FILE);
         let missing = matches!(std::fs::symlink_metadata(place), Err(error) if error.kind() == io::ErrorKind::NotFound);
         // A confirmation writes the file as well. The places are held for the copy alone, since each worker and each
@@ -1083,6 +1510,22 @@ impl Watching {
             Err(_) => {}
         }
     }
+}
+
+/// Takes those out of `held` whose sessions ended first, where more than [`GONE_MOST`] are gone with their folder, and
+/// says how many.
+fn within_the_most(held: &mut BTreeMap<PathBuf, Times>) -> usize {
+    let gone = held.values().filter(|times| times.went.is_some()).count();
+    let until = |times: &Times| times.went.and_then(|went| went.until);
+    let mut ended: Vec<(Timestamp, PathBuf)> = (held.iter())
+        .filter_map(|(checkout, times)| Some((until(times)?, checkout.clone())))
+        .collect();
+    ended.sort();
+    ended.truncate(gone.saturating_sub(GONE_MOST));
+    for (_, checkout) in &ended {
+        held.remove(checkout);
+    }
+    ended.len()
 }
 
 /// What the daemon says of a file that names no checkouts.

@@ -96,7 +96,7 @@ pub struct Stands {
     /// holds the work then, also where the run is filed under another one.
     pub alone: bool,
     /// Whether nothing says which files hold the work: its folder does not stand, no root of the registry holds
-    /// it, and neither its checkout nor a main checkout of it stands.
+    /// it, nor does a checkout that the home keeps, and neither its checkout nor a main checkout of it stands.
     pub is_nowhere: bool,
     /// The way to the routes of the snapshot ([`super::door`]).
     pub door: Arc<dyn Door>,

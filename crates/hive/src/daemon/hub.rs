@@ -278,6 +278,7 @@ pub use self::turn::while_a_job_has_them;
 pub use self::turn::with_the_turn;
 use self::turn::{Apart, Turn};
 use super::ahead::{Ahead, Pages};
+use super::defined::Unfiled;
 use super::defined::moves::Moves;
 use super::diagnostics::Diagnostics;
 use super::ends::{Ends, Gone, KeptEnd, needed};
@@ -3240,6 +3241,35 @@ where
             }
             self.stops = Some(stops.clone());
         }
+    }
+
+    /// The sessions of this node that the tree holds and that are filed under no project, the ended ones among them
+    /// until they fold, or `None` where the hub cannot say it now: its projections took nothing of the log yet, or
+    /// start again after a failure (`defined/kept.rs`, A checkout whose folder is gone).
+    pub fn unfiled_sessions(&self) -> Option<Vec<Unfiled>> {
+        let followers = self.projections();
+        followers.at()?;
+        let tree = tree_of(&followers);
+        let (here, came) = (self.installation.node, self.says.came());
+        let mut runs = tree.runs();
+        runs.retain(|run| run.project == self.ingest.home().unfiled);
+        let agents = runs.iter().flat_map(|run| tree.agents(run.id));
+        let sessions = agents.flat_map(|node| tree.sessions(node.agent.id));
+        let unfiled = sessions.map(|session| {
+            let places = tree.placements(session.id).into_iter();
+            let places = places.map(|(_, placement)| tree.place(placement.workspace()));
+            let places: Option<Vec<_>> = places.collect();
+            let known = places.filter(|places| !places.is_empty());
+            Unfiled {
+                folders: known.and_then(|places| {
+                    let here = places.iter().filter(|place| place.node == here);
+                    here.map(|place| came.folder(&place.folder)).collect()
+                }),
+                began: session.started_at,
+                ended: session.end.as_ref().map(|end| end.at),
+            }
+        });
+        Some(unfiled.collect())
     }
 
     /// The confirmed folders that do not load, for the registry to read them before its next scan, or

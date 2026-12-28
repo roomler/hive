@@ -28,10 +28,12 @@
 //!   folder, as a worktree that the person deleted, counts no more, neither while the daemon runs nor once it starts
 //!   again. Where none is left, the files of the project place the work. Its limits are found by more than that
 //!   ([`super::files`]). A run that is filed under no project has no such files, and its session could end its wait by
-//!   moving its own folder. So it waits for a checkout that is gone as well, until the daemon starts again and forgets
-//!   that one.
+//!   moving its own folder. So it waits for a checkout that is gone as well, over a restart too, which `defined/kept.rs`
+//!   says how long. Work that began after the folder went is none of that checkout, whatever project it is filed under,
+//!   until a project file stands there again. Nor is that of a session which began before the folder was a checkout.
 //! - **A link in the place of the folder** leads a worker to other checkouts than those that the log names. The files
-//!   are read where it leads, and the worker waits where either of the two has it wait.
+//!   are read where it leads, and the worker waits where either of the two has it wait. The checkout that is gone holds
+//!   what it held by its own name, wherever the link leads.
 //!
 //! # What the home lists
 //!

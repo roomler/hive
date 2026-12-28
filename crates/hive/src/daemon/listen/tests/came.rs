@@ -499,8 +499,13 @@ fn a_call_that_nobody_can_place_is_refused_at_enforce_and_told_at_advise() {
         ] {
             let case = format!("{level}, {why}: {RULES}");
             let mut till = Till::at(level);
-            till.declares(folder, "0.0");
             let at = till.folder(folder);
+            if goes {
+                // It is no checkout, which the home would name once it is gone (`defined/kept.rs`).
+                fs::create_dir_all(&at).expect("a plain folder");
+            } else {
+                till.declares(folder, "0.0");
+            }
             let daemon = till.serves();
             daemon.starts(&at.join(hidden));
             daemon.ends();
