@@ -6,7 +6,8 @@ its releases.
 `stand-in/` holds the programs that stand in for the harness, for `hive-pty` and for Hive's
 commands, so that a test runs a whole session with no model, and the screens that the stand-in
 harness shows. `cost/` holds answers of `GET /v1/cost?by=project` in the form of the API, and what
-`hive import check` prints, as the session step reads them.
+`hive import check` prints, as the session step reads them. `kill.mjs` is no stand-in: it ends a
+process that a test may have left running.
 
 `shapes/` holds an invented adapter for the step of the shapes. Its folders `hooks/`,
 `transcripts/` and `telemetry/` stand for the adapter's folders of fixtures, with a folder

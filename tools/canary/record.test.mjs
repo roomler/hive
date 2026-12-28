@@ -14,6 +14,7 @@ import { recordingFile, hookLine, callsOf, looseLine, recorder as recorderOf, EN
 import { guard, statusLineCost, SESSION_CAP } from "./session.mjs";
 import { searched } from "./main.mjs";
 import { benchIn } from "./bench.mjs";
+import { killIfRunning } from "./fixtures/kill.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const node = process.execPath;
@@ -304,7 +305,7 @@ test("a recorder that the harness ends ends Hive's command first, by SIGKILL pas
   child.stdin.end(JSON.stringify({ session_id: "s1", hook_event_name: "Stop" }));
   const pid = await deafIn(log);
   t.after(() => {
-    if (pid !== undefined && running(pid)) process.kill(pid, "SIGKILL");
+    if (pid !== undefined && running(pid)) killIfRunning(pid);
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   });
   assert.ok(Number.isInteger(pid), "Hive's command started, and ignores SIGTERM");
@@ -345,7 +346,7 @@ test("a command of Hive's that does not end even when the recorder ended it by f
   const ending = recorderOf(["hook", "Stop", hooks, calls, "--", node, hive, "hook", "claude-code"], { input, output, env: { ...process.env, STAND_IN_HIVE_LOG: log, STAND_IN_HIVE_DEAF: "1" }, ends, clock, end: { asked: 1_000, forced: 300 }, force: (child) => void forced.push(child.pid) });
   const pid = await deafIn(log);
   t.after(() => {
-    if (pid !== undefined && running(pid)) process.kill(pid, "SIGKILL");
+    if (pid !== undefined && running(pid)) killIfRunning(pid);
   });
   assert.ok(Number.isInteger(pid), "Hive's command started, and ignores SIGTERM");
   ends.emit("SIGTERM");
@@ -386,7 +387,7 @@ test("a helper of the headers that the recorder's mode pass let go is named loos
   const ending = recorderOf(["pass", calls, "--", node, hive, "telemetry", "headers", "--port", "47011"], { input: Readable.from([]), output, env: { ...process.env, STAND_IN_HIVE_LOG: log, STAND_IN_HIVE_DEAF: "1" }, ends, clock, end: { asked: 1_000, forced: 300 }, force: (child) => void forced.push(child.pid) });
   const pid = await deafIn(log);
   t.after(() => {
-    if (pid !== undefined && running(pid)) process.kill(pid, "SIGKILL");
+    if (pid !== undefined && running(pid)) killIfRunning(pid);
   });
   assert.ok(Number.isInteger(pid), "the helper started, and ignores SIGTERM");
   ends.emit("SIGTERM");

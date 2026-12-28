@@ -13,6 +13,7 @@ import { HEADERS_HELPER } from "./record.mjs";
 import { COMPARISON } from "./smoke.mjs";
 import { raised, TESTED_FILE } from "./release.mjs";
 import { baseOf, diff, fixtureAt, rulesOf, shapesBeside, render, SCRIPT_KINDS } from "./shape.mjs";
+import { killIfRunning } from "./fixtures/kill.mjs";
 import { FORGE_LIMIT_MS } from "../ci/scope.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -588,6 +589,6 @@ test("a gh that ignores SIGTERM is ended by SIGKILL at its bound, and the forge 
     assert.equal(ran.stdout, "ETIMEDOUT\n", "and the forge failed on gh's bound");
     assert.equal(alive(pid), false, "nothing of it runs on");
   } finally {
-    if (pid !== undefined && alive(pid)) process.kill(pid, "SIGKILL");
+    if (pid !== undefined && alive(pid)) killIfRunning(pid);
   }
 });
