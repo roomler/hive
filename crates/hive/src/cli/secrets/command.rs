@@ -591,7 +591,7 @@ fn not_taken_back(error: &VaultError, left: Option<&Left>, stored: bool, log: &s
         }
         (Some(left), Some((entry, removal))) => words.push_str(&format!(
             " The store did not remove the entry {entry} of {} ({removal}): no handle names it, \
-             and it holds the value until it is removed with the store's own tool.",
+             and it may hold the value until it is removed with the store's own tool.",
             left.value
         )),
         (None, _) => {}

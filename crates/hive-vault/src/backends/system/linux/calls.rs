@@ -2,6 +2,9 @@
 //! came. `zbus` has asynchronous calls alone, and [`zbus::block_on`] runs each of them on a runtime
 //! that it keeps for the process, whose own threads read the bus between two calls.
 //!
+//! The bound of a call holds the wait for its answer, and not the sending: a bus that is stopped
+//! takes some hundred calls of one connection before the next waits.
+//!
 //! What stands here builds with the versions 5 and 6 of `zbus`: the names that version 6 gave anew
 //! ([`Value`] and those beside it) and the steps of a builder ([`Step`]) are all in which they differ.
 
@@ -127,6 +130,56 @@ impl Connection {
     }
 }
 
+impl Connection {
+    /// Calls `method` of the object of the program `destination` at `path`, whose answer can be waited
+    /// for again once a bound has passed. A thread sends the call and waits, for as long as the
+    /// program is on the bus and says nothing.
+    pub(super) fn begin<B>(
+        &self,
+        destination: &'static str,
+        path: &OwnedObjectPath,
+        interface: &'static str,
+        method: &'static str,
+        body: &B,
+    ) -> zbus::Result<Answer>
+    where
+        B: Serialize + DynamicType,
+    {
+        let call = Message::method_call(path.as_str(), method)
+            .step()?
+            .destination(destination)
+            .step()?
+            .interface(interface)
+            .step()?
+            .build(body)?;
+        let object = self.object(destination, path.as_str().to_owned(), interface)?;
+        let (answered, answer) = mpsc::channel();
+        thread::Builder::new()
+            .name("hive-vault-call".to_owned())
+            .spawn(move || answered.send(object.answer_to(call)))?;
+        Ok(Answer(answer))
+    }
+}
+
+/// The answer to a call that was begun ([`Connection::begin`]).
+pub(super) struct Answer(mpsc::Receiver<zbus::Result<Message>>);
+
+impl Answer {
+    /// The answer, where it comes within `bound`. It is given once.
+    pub(super) fn within(&self, bound: Duration) -> Option<zbus::Result<Message>> {
+        match self.0.recv_timeout(bound) {
+            Ok(answer) => Some(answer),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(gone())),
+        }
+    }
+}
+
+/// What a call is answered with whose program left the bus, or whose connection closed.
+fn gone() -> zbus::Error {
+    io::Error::from(io::ErrorKind::BrokenPipe).into()
+}
+
 /// An object on the bus, by one of its interfaces, or none once it is dropped: what it holds of the
 /// bus is let go on the runtime.
 pub(super) struct Object<'p>(Option<zbus::Proxy<'p>>);
@@ -166,6 +219,40 @@ impl Object<'_> {
     /// The property `name`, which says yes or no.
     pub(super) fn is(&self, name: &str) -> zbus::Result<bool> {
         block_on(self.proxy().get_property(name))
+    }
+
+    /// Sends `call`, and waits for its answer without a bound. The message is dropped once it is
+    /// sent, so that the value of a write is not held for as long as a service says nothing.
+    fn answer_to(&self, call: Message) -> zbus::Result<Message> {
+        let proxy = self.proxy();
+        block_on(async {
+            let mut owners = proxy.receive_owner_changed().await?;
+            let mut messages = MessageStream::from(proxy.connection());
+            let serial = Some(call.primary_header().serial_num());
+            proxy.connection().send(&call).await?;
+            drop(call);
+            poll_fn(|cx| {
+                loop {
+                    match Pin::new(&mut messages).poll_next(cx) {
+                        Poll::Ready(Some(Ok(message))) => {
+                            if message.header().reply_serial() != serial {
+                                continue;
+                            }
+                            return Poll::Ready(match message.message_type() {
+                                message::Type::Error => Err(message.into()),
+                                _ => Ok(message),
+                            });
+                        }
+                        Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(error)),
+                        Poll::Ready(None) => return Poll::Ready(Err(gone())),
+                        Poll::Pending => {
+                            return Pin::new(&mut owners).poll_next(cx).map(|_| Err(gone()));
+                        }
+                    }
+                }
+            })
+            .await
+        })
     }
 
     /// Calls `method`, which asks the person, and gives the signal `name` that says what came of it,

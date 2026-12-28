@@ -15,15 +15,21 @@
 //!
 //! Each call blocks its thread until the answer came ([`calls`]) and runs on a runtime of `zbus`, so
 //! they are made on a thread that is no worker of another runtime. They are `OpenSession` with the
-//! algorithm `plain` and `Close`, `ReadAlias("default")`, which is also the
-//! first call of a connection, `SearchItems` of the collection with the
-//! two attributes and no fewer, `CreateItem` with `replace`, `GetSecret`, `Delete`, `Unlock`, and
-//! `Prompt` where a person is there. Nothing lists the items of a collection.
+//! algorithm `plain` and `Close`, `ReadAlias("default")`, which is also the first call of a
+//! connection, `SearchItems` of the collection with the two attributes and no fewer, `CreateItem`
+//! with `replace`, `GetSecret`, `Delete`, `Unlock`, and `Prompt` where a person is there. Nothing
+//! lists the items of a collection.
 //!
 //! A call that is not answered within [`ANSWERS_WITHIN`] is a refusal, and so is a bus that does not
 //! answer the connection. `Prompt` alone has no bound, since a service can answer it only once the
 //! person has: the wait ends with the signal `Completed`, with an error that answers the call, which
 //! is how a service can say that the person dismissed it, or where the service leaves the bus.
+//!
+//! A write that is not answered within the bound may still be done later. The store keeps waiting for
+//! its answer, and a removal of the entry, which is what the vault does after a write that failed,
+//! waits for it once more: it then removes what was written, or says that the service may still do
+//! the write, or may have done it where it does not show the item, so that the vault names the entry
+//! to the person.
 //!
 //! The session bus is the user's own, so the value goes over it as it is (`plain`). The messages
 //! of the bus that carry it, to the service on a `put` and back on a `get`, are freed by `zbus`
@@ -33,6 +39,7 @@
 //! into its answer is never shown, since nothing says what it holds.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use super::SystemPlace;
@@ -41,7 +48,7 @@ use crate::handles::EntryName;
 
 mod calls;
 
-use calls::{Connection, Object, ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use calls::{Answer, Connection, Object, ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 /// The name of the service on the bus.
 const SERVICE: &str = "org.freedesktop.secrets";
@@ -68,6 +75,33 @@ const BYTES: &str = "application/octet-stream";
 pub struct SecretService {
     bus: Connection,
     interaction: Interaction,
+    /// How long the service has for one answer.
+    bound: Duration,
+    /// The writes that were not answered within the bound, by the text of their entry.
+    unanswered: Mutex<HashMap<String, Write>>,
+}
+
+/// A write that the store said has failed, and that the service may do all the same.
+enum Write {
+    /// Its answer is still waited for.
+    Waiting(Answer),
+    /// No answer comes any more, or a late one said that it was done.
+    MayBeDone,
+}
+
+/// Whether the write that is answered so may be done: the service says that it is, with no prompt
+/// that is still to be shown, or it left the bus and said nothing. An error of its own is a no.
+fn may_be_done(answer: &zbus::Result<zbus::message::Message>) -> bool {
+    let no_reply = |name: &str| name == "org.freedesktop.DBus.Error.NoReply";
+    match answer {
+        Ok(created) => created
+            .body()
+            .deserialize::<(OwnedObjectPath, OwnedObjectPath)>()
+            .map_or(true, |(_, prompt)| prompt.as_str() == NOTHING),
+        Err(zbus::Error::MethodError(name, _, _)) => no_reply(name.as_str()),
+        Err(zbus::Error::FDO(error)) => no_reply(zbus::DBusError::name(error.as_ref()).as_str()),
+        Err(_) => true,
+    }
 }
 
 impl core::fmt::Debug for SecretService {
@@ -118,9 +152,10 @@ const ERRORS: [&str; 28] = [
     "org.freedesktop.Secret.Error.NoSuchObject",
 ];
 
-/// How long the bus and the service have for the answer to one call. `Prompt` alone has no
-/// bound: a service can answer it only once the person has. The libraries of D-Bus wait as
-/// long.
+/// How long the bus and the service have for the answer to one call. The libraries of D-Bus wait as
+/// long. `Prompt` alone has no bound: a service can answer it only once the person has. A service that
+/// asks the person within another call, as pass_secret_service does where `gpg` asks for the passphrase
+/// in `GetSecret`, gives them this long, and the next try finds the key open.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(25);
 
 /// What `error` is, in words of Hive's own: an error of [`ERRORS`] by its name, the failure of a
@@ -143,6 +178,9 @@ fn words_of(error: &zbus::Error) -> String {
     }
 }
 
+/// What the store says of a call whose answer did not come within the bound.
+const LATE: &str = "the secret service did not answer in time";
+
 /// Whether `error` says that the answer did not come within the bound.
 fn too_late(error: &zbus::Error) -> bool {
     matches!(error, zbus::Error::InputOutput(io) if io.kind() == std::io::ErrorKind::TimedOut)
@@ -151,7 +189,7 @@ fn too_late(error: &zbus::Error) -> bool {
 /// A call of the bus that failed.
 fn failed(error: &zbus::Error) -> BackendError {
     if too_late(error) {
-        return BackendError::Failed("the secret service did not answer in time".to_owned());
+        return BackendError::Failed(LATE.to_owned());
     }
     BackendError::Failed(format!(
         "the secret service answered with {}",
@@ -263,11 +301,52 @@ impl SecretService {
             }
         }
         .map_err(|error| unconnected(&error))?;
-        let store = Self { bus, interaction };
+        let store = Self {
+            bus,
+            interaction,
+            bound,
+            unanswered: Mutex::default(),
+        };
         match store.first_call().and_then(|()| store.open_session()) {
             Ok(_) => Ok(store),
             Err(error) => Err(unopened(&error)),
         }
+    }
+
+    /// The writes that were not answered within the bound, by the text of their entry.
+    fn unanswered(&self) -> std::sync::MutexGuard<'_, HashMap<String, Write>> {
+        self.unanswered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for the answer to a write of `entry` that did not come within the bound, for one bound
+    /// more. Until it came the service may still do the write, whatever it holds now, so that a
+    /// removal would find nothing and leave the value behind it. The answer is whether such a write
+    /// may have been done.
+    fn settled(&self, entry: &EntryName) -> Result<bool, BackendError> {
+        let write = self.unanswered().remove(&entry.text());
+        let answer = match write {
+            None => return Ok(false),
+            Some(Write::MayBeDone) => {
+                self.unanswered().insert(entry.text(), Write::MayBeDone);
+                return Ok(true);
+            }
+            Some(Write::Waiting(answer)) => answer,
+        };
+        if let Some(answered) = answer.within(self.bound) {
+            let done = may_be_done(&answered);
+            if done {
+                self.unanswered().insert(entry.text(), Write::MayBeDone);
+            }
+            return Ok(done);
+        }
+        self.unanswered()
+            .insert(entry.text(), Write::Waiting(answer));
+        Err(BackendError::Failed(
+            "the secret service has not answered a write of the entry, and may still do it"
+                .to_owned(),
+        ))
     }
 
     fn bus_proxy<'p>(&self, path: &'p str, interface: &'static str) -> zbus::Result<Object<'p>> {
@@ -422,6 +501,7 @@ impl Backend for SecretService {
         if value.len() > self.most() {
             return Err(BackendError::TooLarge { most: self.most() });
         }
+        self.settled(entry)?;
         let collection = self.collection()?;
         let session = self.session()?;
         let label = format!("hive {}", entry.account());
@@ -432,12 +512,29 @@ impl Backend for SecretService {
                 Value::from(attributes(entry)),
             ),
         ]);
-        let (_, prompt): (OwnedObjectPath, OwnedObjectPath) = value.expose(|bytes| {
-            let secret = (session.path(), &[] as &[u8], bytes, BYTES);
-            self.proxy(collection.as_str(), "org.freedesktop.Secret.Collection")?
-                .call("CreateItem", &(properties, secret, true))
-                .map_err(|error| failed(&error))
-        })?;
+        let creation = value
+            .expose(|bytes| {
+                let secret = (session.path(), &[] as &[u8], bytes, BYTES);
+                self.bus.begin(
+                    SERVICE,
+                    &collection,
+                    "org.freedesktop.Secret.Collection",
+                    "CreateItem",
+                    &(properties, secret, true),
+                )
+            })
+            .map_err(|error| failed(&error))?;
+        let Some(created) = creation.within(self.bound) else {
+            self.unanswered()
+                .insert(entry.text(), Write::Waiting(creation));
+            return Err(BackendError::Failed(LATE.to_owned()));
+        };
+        if created.is_err() && may_be_done(&created) {
+            self.unanswered().insert(entry.text(), Write::MayBeDone);
+        }
+        let (_, prompt): (OwnedObjectPath, OwnedObjectPath) = created
+            .and_then(|created| created.body().deserialize())
+            .map_err(|error| failed(&error))?;
         self.answered(&prompt)
     }
 
@@ -455,15 +552,32 @@ impl Backend for SecretService {
     }
 
     fn remove(&self, entry: &EntryName) -> Result<(), BackendError> {
+        let may_be_done = self.settled(entry)?;
         let collection = self.collection()?;
         let Some(item) = self.item(&collection, entry)? else {
-            return Ok(());
+            // Another service can own the name by now, and the one before holds the item.
+            return if may_be_done {
+                Err(BackendError::Failed(
+                    "a write of the entry may have been done, and the secret service does not show it"
+                        .to_owned(),
+                ))
+            } else {
+                Ok(())
+            };
         };
         let prompt: OwnedObjectPath = self
             .proxy(item.as_str(), "org.freedesktop.Secret.Item")?
             .call("Delete", &())
-            .map_err(|error| failed(&error))?;
-        self.answered(&prompt)
+            .map_err(|error| {
+                if too_late(&error) {
+                    BackendError::Failed(format!("{LATE}, so the entry may be gone"))
+                } else {
+                    failed(&error)
+                }
+            })?;
+        self.answered(&prompt)?;
+        self.unanswered().remove(&entry.text());
+        Ok(())
     }
 }
 
@@ -495,6 +609,45 @@ mod tests {
             attributes(&EntryName::matcher_without_id(&vault))[HANDLE],
             "matcher"
         );
+    }
+
+    /// What answers a write that the store no longer waited for, and whether it may be done.
+    #[test]
+    fn a_late_answer_says_whether_the_write_may_be_done() {
+        let call = zbus::message::Message::method_call("/", "CreateItem")
+            .step()
+            .and_then(|call| call.build(&()))
+            .unwrap();
+        let created = |prompt: &str| {
+            let paths = ["/item", prompt].map(|path| OwnedObjectPath::try_from(path).unwrap());
+            zbus::message::Message::method_return(&call.header())
+                .step()
+                .and_then(|answer| answer.build(&(&paths[0], &paths[1])))
+        };
+        let error = |name: &str| {
+            let message = zbus::message::Message::error(&call.header(), name)
+                .step()
+                .and_then(|error| error.build(&("invented",)))
+                .unwrap();
+            Err(zbus::Error::from(message))
+        };
+        for (what, answer, may_be) in [
+            ("done", created(NOTHING), true),
+            ("a prompt that nobody shows", created("/prompt"), false),
+            (
+                "refused",
+                error("org.freedesktop.Secret.Error.IsLocked"),
+                false,
+            ),
+            ("gone", error("org.freedesktop.DBus.Error.NoReply"), true),
+            (
+                "a connection that closed",
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()),
+                true,
+            ),
+        ] {
+            assert_eq!(may_be_done(&answer), may_be, "{what}");
+        }
     }
 
     /// Whatever the service or the bus writes into its answer, its error shows none of it, nor a
