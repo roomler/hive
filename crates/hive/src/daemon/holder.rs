@@ -234,7 +234,8 @@
 //! given and may have changed. A process that leaves the tree of its session and carries no variable
 //! of its harness is no longer seen as the session's: one that a service of the system starts, or
 //! WMI, or `cron`, whose environment is that of the service, and one that left the tree after its
-//! starter took the variable away. macOS shows no environment of the programs that it protects, its
+//! starter took the variable away. On Linux the second is still seen where Hive launched the session, below the keeper
+//! (`watch/keepers.rs`). macOS shows no environment of the programs that it protects, its
 //! own among them. Ticket #130 names this, and the presence of block B29 covers the short list of
 //! answers that need more.
 //!
@@ -880,6 +881,13 @@ fn placed(
         (Whose::NoSession, Around::Empty) => Whose::Unplaced(Untold::Unanswered, said),
         (end, _) => end,
     }
+}
+
+/// Whether the system says that `parent` started `child`, which both run.
+pub fn is_child(child: Process, parent: Process) -> bool {
+    let named = OfTheSystem::default().named(child.id);
+    matches!(named, Named::Runs { made, parent: Some(id) }
+        if id == parent.id && made.is_none_or(|made| made == child.made))
 }
 
 /// The id of the harness below which the process of the id `id` runs, as `tree` says, where one is found:

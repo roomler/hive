@@ -294,7 +294,8 @@
 //! moves the watch away from the process that runs it. Whose a connection is (`holder.rs`) is judged
 //! by more than that. Beside the session it follows, the watch keeps every process that a hook, a
 //! record, the file of the home (Over a restart) or a keeper (`watch/keepers.rs`) ever named as the
-//! harness of a session, with that session, for as long as the process runs (`Watched::named`). A
+//! harness of a session, with that session, for as long as the process runs (`Watched::named`), and the
+//! keeper itself for as long as that runs. What a keeper named counts also before the first hook of its session. A
 //! later hook adds a process and takes none away, whatever the order of the two, and so does the end
 //! of the session. A record adds the process that it names also where the session ended or where Hive
 //! launched it, which the watch follows by no record. Each look of the tick drops the processes that
@@ -359,7 +360,7 @@ mod keepers;
 mod kept;
 
 #[cfg(test)]
-pub(crate) use keepers::tests::{record_of, write_record};
+pub(crate) use keepers::tests::{record_of, record_under, write_reach, write_record};
 pub use kept::{WATCH_FILE, nameless};
 
 /// The header that names the process of the harness that ran a hook: its id on the node, in
@@ -414,6 +415,13 @@ pub trait Processes: Send + Sync {
     /// (`sources::shown`).
     fn shown(&self, process: Process) -> Shown;
 
+    /// Whether `process`, which runs, can be the keeper of the session of `harness`: it runs the program of Hive, is
+    /// not the daemon, and started the harness (`harness.rs`). No where nobody says.
+    fn can_keep(&self, process: Process, harness: Process) -> bool {
+        let _ = (process, harness);
+        false
+    }
+
     /// How long ago the system started (`sources::up_for`), or `None` where nobody says.
     fn up_for(&self) -> Option<Duration> {
         None
@@ -435,6 +443,10 @@ impl Processes for OfTheSystem {
 
     fn shown(&self, process: Process) -> Shown {
         sources::shown(process)
+    }
+
+    fn can_keep(&self, process: Process, harness: Process) -> bool {
+        harness::can_keep(process, harness)
     }
 
     fn up_for(&self) -> Option<Duration> {
@@ -611,6 +623,12 @@ pub struct Watched {
     /// can have made that connection unseen, each with its keeper, where one was handed what it starts
     /// (`watch/keepers.rs`, A launch under way).
     beginning: BTreeMap<SessionId, Option<Process>>,
+    /// The keeper of each session that Hive launched, as the keeper itself recorded it, for as long as it runs: the
+    /// session, the id and the time at which the system made it (`watch/keepers.rs`, The keeper itself).
+    keepers: BTreeSet<(SessionId, u32, u64)>,
+    /// The sessions that Hive launched and of which no process was known at a question, as it was said once
+    /// (`watch/keepers.rs`, What it is worth).
+    unplaced: BTreeSet<SessionId>,
     /// Where the home keeps it (`watch/kept.rs`), or `None` for a watch in memory alone.
     keeping: Option<kept::Keeping>,
     /// To which it says what it has to say.
@@ -719,6 +737,8 @@ impl Watched {
             misnamed: BTreeSet::new(),
             by_a_keeper: BTreeSet::new(),
             beginning: BTreeMap::new(),
+            keepers: BTreeSet::new(),
+            unplaced: BTreeSet::new(),
             keeping: None,
             said: None,
         }
@@ -1556,8 +1576,8 @@ impl Watched {
     /// The harness of each session that it watches, in the order of the sessions, and after them
     /// every other process that was named as the harness of a session and that still runs: what a
     /// climb of `holder.rs` looks for, to tell whether a connection is a session's (the module doc,
-    /// Every process that was named). At the end stands the keeper of each launch under way, below which its harness
-    /// is (`watch/keepers.rs`).
+    /// Every process that was named). At the end stands the keeper of each session that Hive launched, below which its
+    /// harness is: of each launch under way, and of each whose record named it (`watch/keepers.rs`).
     pub fn harnesses(&self) -> Vec<(SessionId, Held)> {
         let watched = self
             .sessions
@@ -1572,8 +1592,11 @@ impl Watched {
                     .get(session)
                     .is_none_or(|hold| hold.held != *held)
             });
-        let keepers = (self.beginning.iter())
-            .filter_map(|(session, keeper)| Some((*session, Held::Under((*keeper)?))));
+        let beginning = (self.beginning.iter())
+            .filter_map(|(session, keeper)| Some((*session, (*keeper)?.id, (*keeper)?.made)));
+        let keepers: BTreeSet<_> = self.keepers.iter().copied().chain(beginning).collect();
+        let keepers = (keepers.into_iter())
+            .map(|(session, id, made)| (session, Held::Under(Process { id, made })));
         watched.chain(named).chain(keepers).collect()
     }
 
@@ -1641,6 +1664,8 @@ mod tests {
         seen: Mutex<BTreeMap<u32, Seen>>,
         roles: Mutex<BTreeMap<u32, Role>>,
         shown: Mutex<BTreeMap<u32, Shown>>,
+        /// Those that run the program of Hive.
+        of_hive: Mutex<BTreeSet<u32>>,
         /// The processes that were asked for, in their order.
         asked: Mutex<Vec<u32>>,
         /// The processes whose environments were asked for, in their order.
@@ -1667,6 +1692,13 @@ mod tests {
                 .lock()
                 .expect("the roles of the test")
                 .insert(id, role);
+        }
+
+        /// The process `id` runs the program of Hive, which is no harness, and started every harness.
+        pub(super) fn keeps(&self, id: u32) {
+            self.plays(id, Role::Other);
+            let mut of_hive = self.of_hive.lock().expect("the programs of the test");
+            of_hive.insert(id);
         }
 
         /// The system says `shown` of the environment of the process `id`.
@@ -1750,6 +1782,11 @@ mod tests {
                 .get(&process.id)
                 .copied()
                 .unwrap_or(Shown::Open)
+        }
+
+        fn can_keep(&self, process: Process, _: Process) -> bool {
+            let of_hive = self.of_hive.lock().expect("the programs of the test");
+            of_hive.contains(&process.id)
         }
     }
 

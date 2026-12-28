@@ -995,10 +995,10 @@ fn a_launched_session_is_known_while_the_file_is_refused() {
     let clock = SimulatedClock::new(minute(0));
     let (mut watched, _lines) = start_on(&home, Arc::clone(&told) as _, Some(BOOT), &clock);
     watched.watch(&[session], 41, minute(1));
-    watched.ask_the_keepers(session, home.folder());
+    watched.ask_the_keepers(home.folder());
     assert!(!watched.knows(session), "by a hook alone");
     write_record(home.folder(), session, &record_of(41, Some(7)));
-    watched.ask_the_keepers(session, home.folder());
+    watched.ask_the_keepers(home.folder());
     assert!(watched.knows(session), "Watched::ask_the_keepers");
     let again = [Start {
         session,
@@ -1030,7 +1030,7 @@ fn an_end_that_names_none_leaves_a_launched_session_to_its_keeper() {
         let clock = SimulatedClock::new(minute(0));
         let (mut watched, _lines) = start_on(&home, Arc::clone(&told) as _, Some(BOOT), &clock);
         watched.acts_unnamed(&[session], minute(2));
-        watched.ask_the_keepers(session, home.folder());
+        watched.ask_the_keepers(home.folder());
         assert!(!watched.knows(session), "it acts, shut: {shuts}");
         watched.ends_unnamed(&[session], minute(1));
         assert!(
@@ -1049,7 +1049,7 @@ fn an_end_that_names_none_leaves_a_launched_session_to_its_keeper() {
         drop(closed);
         for mut watched in [watched, start(&home, &told)] {
             watched.look(|_| false);
-            watched.ask_the_keepers(session, home.folder());
+            watched.ask_the_keepers(home.folder());
             assert!(watched.knows(session), "and later, shut: {shuts}");
         }
     }
@@ -1101,7 +1101,7 @@ fn a_start_of_the_spool_takes_no_act_back() {
         }
         watched.started(&again, None, minute(-7));
         for mut watched in [watched, start(&home, &told)] {
-            watched.ask_the_keepers(session, home.folder());
+            watched.ask_the_keepers(home.folder());
             assert_eq!(watched.knows(session), !acts, "an act before it: {acts}");
         }
     }
@@ -1123,7 +1123,7 @@ fn an_act_of_before_the_last_named_start_says_nothing() {
     watched.started(&again, Some(41.into()), minute(3));
     watched.watch(&[session], 41, minute(3));
     watched.started(&again, None, minute(5));
-    watched.ask_the_keepers(session, home.folder());
+    watched.ask_the_keepers(home.folder());
     for (at, knows) in [(2, true), (3, true), (6, false)] {
         watched.acts_unnamed(&[session], minute(at));
         assert_eq!(watched.knows(session), knows, "an act at {at}");

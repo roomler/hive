@@ -25,6 +25,10 @@
 //! `claude` on Linux. Elsewhere such a one is not told from any other program of `node`, so its
 //! process is not known, as if no hook had named it.
 //!
+//! The keeper of a session that Hive launched is told by its program as well ([`can_keep`]): the one of Hive, by the
+//! name that it was started by, and it is the parent of the harness. So no record of a keeper names the terminal of
+//! the person, nor another `hive` of theirs.
+//!
 //! # The variable
 //!
 //! A harness names its process to what it starts in a variable of the environment, which the shim of
@@ -39,6 +43,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::path::Path;
 
+use super::holder;
 use super::sources::{self, Process, Program, Variable};
 use crate::cli::hook::harness_process;
 
@@ -113,6 +118,29 @@ pub fn of_the_system(process: Process) -> Role {
         sources::program(process).as_ref(),
         std::process::id(),
     )
+}
+
+/// Whether `process`, which runs, can be the keeper of the session of `harness` (the module doc, The program): it runs
+/// the program of Hive, or the one that the daemon runs where that has another name, it is not the daemon, and it
+/// started the harness.
+pub fn can_keep(process: Process, harness: Process) -> bool {
+    let daemon = std::process::id();
+    let own = sources::process(daemon).and_then(sources::program);
+    keeps(process.id, sources::program(process), own, daemon) && holder::is_child(harness, process)
+}
+
+/// Whether the process `id`, which runs `program`, can be a keeper of the daemon, which is the process `daemon` and
+/// runs `own`.
+fn keeps(id: u32, program: Option<Program>, own: Option<Program>, daemon: u32) -> bool {
+    let named = |program: Program| {
+        let name = program.name.to_ascii_lowercase();
+        name.strip_suffix(".exe").map(str::to_owned).unwrap_or(name)
+    };
+    let own = own.map(named);
+    id != daemon
+        && program
+            .map(named)
+            .is_some_and(|name| name == "hive" || own == Some(name))
 }
 
 /// What the environment of a process says of the harness below which it was started.
@@ -226,18 +254,29 @@ pub(crate) mod testing {
 
         /// One that started a process below it, which does nothing, and the id of that one.
         pub(crate) fn with_a_child() -> (Self, u32) {
-            let mut started = Self::asked("starts", &[]);
-            let id = started.said(|line| line.split(BELOW).nth(1)?.trim().parse().ok());
-            let id = id.expect("the helper says which process it started");
-            (started, id)
+            Self::asked("starts", &[]).with_its_child()
+        }
+
+        fn with_its_child(mut self) -> (Self, u32) {
+            let id = self.said(|line| line.split(BELOW).nth(1)?.trim().parse().ok());
+            (self, id.expect("the helper says which process it started"))
+        }
+
+        /// The same, running as the program `hive`.
+        pub(crate) fn of_hive_with_a_child() -> (Self, u32) {
+            Self::named("hive", "starts", &[]).with_its_child()
         }
 
         fn asked(what: &str, given: &[(&str, &str)]) -> Self {
+            Self::named("claude", what, given)
+        }
+
+        fn named(name: &str, what: &str, given: &[(&str, &str)]) -> Self {
             let folder = Home::new("claude").expect("a folder of the test");
             let own = std::env::current_exe().expect("the test knows its program");
             let file = folder
                 .folder()
-                .join(format!("claude{}", std::env::consts::EXE_SUFFIX));
+                .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
             // A link where the system makes one, since the executable is large. macOS may name any
             // process of a file with two names by either of them, so there it is a copy.
             let linked = !cfg!(target_os = "macos") && std::fs::hard_link(&own, &file).is_ok();
@@ -479,6 +518,23 @@ pub(crate) mod testing {
         assert_ne!(below, claude.id());
         assert!(sources::process(below).is_some(), "the one below it runs");
     }
+
+    /// The keeper of a harness is the `hive` that started it. Another `hive` of the person is none, whatever a file
+    /// says, and neither is another program that started the harness, as a terminal.
+    #[test]
+    fn only_the_hive_that_started_the_harness_is_its_keeper() {
+        use super::can_keep;
+        use crate::daemon::sources;
+
+        let process = |id: u32| sources::process(id).expect("it runs");
+        let (hive, harness) = Claude::of_hive_with_a_child();
+        let (another, _below) = Claude::of_hive_with_a_child();
+        let (terminal, in_it) = Claude::with_a_child();
+        let [hive, another, terminal] = [&hive, &another, &terminal].map(|of| process(of.id()));
+        assert!(can_keep(hive, process(harness)));
+        assert!(!can_keep(another, process(harness)), "another hive");
+        assert!(!can_keep(terminal, process(in_it)), "another program");
+    }
 }
 
 #[cfg(test)]
@@ -538,6 +594,27 @@ mod tests {
         }
         assert_eq!(role(41, Some(&claude), 41), Role::Other, "the daemon");
         assert_eq!(role(41, Some(&claude), 7), Role::Harness);
+    }
+
+    /// A keeper runs the program of Hive, also an earlier or a later one than the daemon, or the one that the daemon
+    /// runs. Nothing that a person works in is one, nor the harness, nor the daemon.
+    #[test]
+    fn only_the_program_of_hive_can_keep() {
+        let own = |name: &str| Some(program(name, None));
+        for (name, daemon) in [
+            ("hive", "hive"),
+            ("hive.exe", "hive.exe"),
+            ("Hive.exe", "hive-new.exe"),
+            ("hive-new.exe", "hive-new.exe"),
+        ] {
+            assert!(keeps(41, own(name), own(daemon), 7), "{name}, {daemon}");
+            assert!(!keeps(7, own(name), own(daemon), 7), "the daemon, {name}");
+        }
+        for name in ["bash", "WindowsTerminal.exe", "claude", "hive-notes"] {
+            assert!(!keeps(41, own(name), own("hive"), 7), "{name}");
+        }
+        assert!(keeps(41, own("hive"), None, 7), "its own is not told");
+        assert!(!keeps(41, None, None, 7), "the system does not say");
     }
 
     /// The environment names the harness in the variable that the shim of its hooks reads, by the

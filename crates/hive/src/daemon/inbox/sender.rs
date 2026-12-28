@@ -8,7 +8,8 @@
 //! An agent runs as the person's user, so it can read the token of `api.json` and send an answer to
 //! its own request as the person. So the socket asks the system, for each command of the inbox and
 //! each of a session that carries that token, whose the connection is (`holder.rs`), against every
-//! process that was named as the harness of a session and that still runs (`Watched::harnesses`), and
+//! process that was named as the harness of a session and that still runs (`Watched::harnesses`), of a session
+//! that Hive launched from the start of its harness on, whatever the log says of it (`watch/keepers.rs`), and
 //! the hub refuses the command, `422 command_refused`, where:
 //!
 //! - the connection comes from the process of a session's harness, from below it, or from a process
@@ -885,7 +886,7 @@ fn unheld(sessions: &[SessionId], learns: Learns, again: &str) -> (String, &'sta
             "It started a short time ago and still learns which sessions run: as a rule it knows within two minutes, so {again} then."
         ),
         Learns::ByUse => format!(
-            "A session makes itself known by its next hook: use it once, and then {again}. End one that is still named after that: it went on while the daemon was down, or it runs as a program that Hive does not know. One that is open nowhere any more goes by itself an hour, or at the latest a day, after its last event, and at once where you take it up again."
+            "One that Hive is just launching is known as soon as it runs. Every other session makes itself known by its next hook: use it once, and then {again}. End one that is still named after that: it went on while the daemon was down, or it runs as a program that Hive does not know. One that is open nowhere any more goes by itself an hour, or at the latest a day, after its last event, and at once where you take it up again."
         ),
     };
     (which, shown, helps)
