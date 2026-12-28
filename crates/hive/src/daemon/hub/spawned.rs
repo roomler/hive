@@ -442,6 +442,7 @@ impl Spawned {
         // Nor is it asked where nobody knows whose call it is.
         let no_caller = || ask.agent.is_none().then_some(NoFacts::NoCaller);
         let unjudged = laid.as_ref().err().cloned().or_else(no_caller);
+        let is_there = matches!(laid, Ok(files) if !files.stands.is_nowhere);
         let before;
         let Said {
             stands, types, all, ..
@@ -465,6 +466,7 @@ impl Spawned {
             .run_and_agent(session)
             .and_then(|(run, _)| tree.run(run));
         let run = run.map(|run| (run.id, run.project));
+        let found = (run.zip(place).filter(|_| is_there)).map(|((run, _), of)| (run, of.workspace));
         let of = (stands, *all);
         let laid: Result<(), NoFacts> = self.around((tree, told), of, run, now, |around, cost| {
             let around = Around {
@@ -488,6 +490,10 @@ impl Spawned {
             );
             Ok(())
         });
+        // Only now: whoever sees that the place is no longer missing finds what its files say in the lines.
+        if let Some((run, place)) = found {
+            lock(&self.placing.unlearned).found(run, place);
+        }
         match laid {
             Ok(()) => {
                 self.laid.set(true);

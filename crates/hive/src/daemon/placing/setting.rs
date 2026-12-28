@@ -13,16 +13,16 @@
 //!   nothing holds it yet, so it is no cap that holds the work. What comes to hold it names it here as well.
 //! - **What could not be asked** is said by the file. One that never read is said as that, and one that
 //!   reads and disagrees with another one as a project of which nobody knows what stands above it. The file of a
-//!   checkout that did not answer since the daemon started counts as one that never read, for the project that it
-//!   declared last ([`Grounds::unread`]), also where another file gives that project.
+//!   checkout that did not answer since the daemon started counts as one that never read, for the project to
+//!   which the home holds it ([`Grounds::unread`]), also where another file gives that project.
 //! - **What was not asked yet.** The file that sets a cap may lie in a checkout, which the daemon reads once it asks the
 //!   place of a run there ([`super::learning`]), and any checkout may declare any project. The budget of a run or
 //!   of a project is set at once all the same, since a folder may never answer, as on a drive that is away, and the
 //!   person has to be able to stop what is spent. It holds from then on, and so do the caps of all files, whenever they
 //!   are read. The answer names the caps that are known by then, and one run whose place was not asked
 //!   ([`Unasked::RunFolder`]): no reading asked it yet, the log leaves its folder out, or the list in force does not
-//!   hold the rule of the router. The run of the budget is named as well where nothing stood at its place, since the
-//!   drive may be away. It names each project that neither a tree nor a file gives as well, since nobody
+//!   hold the rule of the router. The run of the budget, or one above it, is named as well where nothing stood at its
+//!   place, since the drive may be away. It names each project that neither a tree nor a file gives as well, since nobody
 //!   knows what stands above it ([`Unasked::ProjectUnknown`]). A hub that places no worker has no folder to name
 //!   ([`Unasked::Other`]).
 //! - **An item that waits** since the budget of this place was reached goes with the command that gives it
@@ -108,12 +108,12 @@ pub struct Placed<'a> {
 }
 
 impl Placed<'_> {
-    /// A run of `tree` with a place on the node `here` that was not asked ([`Unlearned::not_asked`]), `own` where the
-    /// budget is one of that run.
-    fn not_asked(&self, tree: &Tree, here: NodeId, own: Option<RunId>) -> Option<RunId> {
+    /// A run of `tree` with a place on the node `here` that was not asked ([`Unlearned::not_asked`]), the first of `line`
+    /// that is one, which holds the run of the budget and those above it.
+    fn not_asked(&self, tree: &Tree, here: NodeId, line: &[RunId]) -> Option<RunId> {
         let unlearned = self.unlearned.lock();
         let unlearned = unlearned.unwrap_or_else(PoisonError::into_inner);
-        unlearned.not_asked(tree, here, own)
+        unlearned.not_asked(tree, here, line)
     }
 }
 
@@ -165,15 +165,15 @@ fn command(
     }
     // Before the lines are read: a place that counts as asked here has said by then what holds its runs.
     let node = state.installation.node;
-    let own = match place {
-        BudgetOf::Run { run } => Some(runs.counts_as(run)),
-        _ => None,
+    let line = match place {
+        BudgetOf::Run { run } => runs.line(run),
+        _ => Vec::new(),
     };
     let not_asked = match (place, &shown.placed) {
         // No file in a checkout holds an account.
         (BudgetOf::Account { .. }, _) => None,
         (_, Some(placed)) => {
-            let run = placed.not_asked(runs.tree, node, own);
+            let run = placed.not_asked(runs.tree, node, &line);
             run.map(|run| Unasked::RunFolder { run })
         }
         (_, None) => Some(Unasked::Other),

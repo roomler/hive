@@ -376,24 +376,20 @@ pub(super) fn awaited(
         |checkout: &&Path| project.is_some() && declared.get(*checkout).copied() == project;
     let declared = || away.keys().map(PathBuf::as_path).find(declares);
     let checkout = own.or_else(declared)?;
-    Some(file_of(checkout))
+    Some(project_file(checkout).display().to_string())
 }
 
-/// The project file of `checkout`.
-fn file_of(checkout: &Path) -> String {
-    let folder = Root::Repository(checkout.to_owned()).folder();
-    folder.join("project.toml").display().to_string()
-}
-
-/// The project file of each checkout of `away`, with the project that `declared` gives it. One to which it gives none is
-/// left out.
+/// The project file of each checkout of `away`, with the project to which `declared` holds it. That is not the one that
+/// the file names while the person has yet to say that the project moved. One that is held to none is left out.
 pub(super) fn unread(
     away: &BTreeMap<PathBuf, Away>,
     declared: &BTreeMap<PathBuf, ProjectId>,
 ) -> Vec<(ProjectId, String)> {
-    let checkouts = away.keys();
-    let of_projects = checkouts.filter_map(|one| Some((*declared.get(one)?, file_of(one))));
-    of_projects.collect()
+    let of_project = |one: &PathBuf| {
+        let file = project_file(one).display().to_string();
+        Some((*declared.get(one)?, file))
+    };
+    away.keys().filter_map(of_project).collect()
 }
 
 /// The keeping of the checkouts of a [`Watching`].
