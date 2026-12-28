@@ -259,14 +259,10 @@ fn a_server_that_is_down_fails_the_fetch_and_the_stage_is_cleaned() {
     let home = Home::new("nodes-down").expect("a home");
     let staged = staged(&home.folder().join("release"));
     let file = archive(&staged.release);
-    let down = {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
-        let address = listener.local_addr().expect("its address");
-        drop(listener);
-        format!("http://{address}/")
-    };
+    // The system gives port 1 to nobody, while a port that was let go can be another program's by now.
+    let down = "http://127.0.0.1:1/";
     assert!(
-        Release::fetch(&down).is_err(),
+        Release::fetch(down).is_err(),
         "the home reads no release from a server that is down"
     );
     let node = Node::new("nodes-down-world", &home.folder().join("profile"));
