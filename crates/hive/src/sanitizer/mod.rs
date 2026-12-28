@@ -31,7 +31,8 @@
 //!
 //! **Closed is not empty.** Where a vault stands and its matcher cannot be made, as where the
 //! system would have to ask the person before it gives the key, or where the folder of the vault
-//! holds its files and lost the one with its id, the sanitizer is closed, and
+//! holds its files and lost the one with its id, or where it or the home is behind a link that leads
+//! to nothing ([`vault::Place::Away`]), the sanitizer is closed, and
 //! [`HomeSanitizer::closed`] says why. A body is then unchecked, and no store takes it. An event
 //! passes, since a run without its events is told wrong, checked against the values that were found
 //! last where there are any, and by the patterns, which need no vault. It tries again once a file of the
@@ -74,7 +75,7 @@ use hive_store::contract::{Checked, Sanitizer};
 use hive_vault::matcher::Matcher;
 use hive_vault::vault::Vault;
 
-use crate::vault::{self, By, NotOpened};
+use crate::vault::{self, By, Gone, NotOpened, Place};
 
 pub mod allowed;
 pub mod consent;
@@ -134,6 +135,20 @@ const FILES: [&str; 5] = [
 /// The folders of a vault: that of its encrypted files and that of its grants. What comes and goes in
 /// them comes with a change of a file, so only whether they are there counts.
 const FOLDERS: [&str; 2] = ["files", "grants"];
+
+/// What the mark holds in the place of the id where nobody can tell whether the home has a vault, since this is not there.
+/// No file gives it, and a home without a vault has another, so the vault is read again as it goes and as it comes back.
+fn missed(gone: Gone) -> Seen {
+    let nth = match gone {
+        Gone::Vault => 1,
+        Gone::Home => 2,
+        Gone::NoHome => 3,
+    };
+    Some((0, None, nth))
+}
+
+/// What the mark holds of what is there and cannot be looked at.
+const UNSEEN: Seen = Some((u64::MAX, None, 0));
 
 /// What a text is searched by, as the functions that mask ask for it: the values of one matcher, and the
 /// patterns.
@@ -421,17 +436,29 @@ pub trait Guarded: Send + Sync {
 pub struct VaultOf(pub PathBuf);
 
 impl VaultOf {
-    /// The mark of the vault, whose files and folders `seen` looks at. Each hook has it made three times, and most
-    /// homes have no vault. So where the file with the id and the folder of the vault are not there, nothing in
-    /// the folder is asked for: it is not there either.
-    fn marked(&self, seen: &dyn Fn(&Path) -> Seen) -> Mark {
+    /// The mark of the vault, whose files and folders `seen` looks at, and of whose folder `place` says what it is.
+    /// Each hook has it made three times, and most homes have no vault. So where the file with the id is not there, and
+    /// no folder of a vault is either, nothing in the folder is asked for.
+    fn marked(
+        &self,
+        seen: &dyn Fn(&Path) -> Seen,
+        place: &dyn Fn(&Path) -> io::Result<Place>,
+    ) -> Mark {
         let folder = vault::folder(&self.0);
         let settings = seen(&self.0.join(vault::SETTINGS));
         let [id, others @ ..] = FILES.map(|name| folder.join(name));
         let id = seen(&id);
-        if id.is_none() && seen(&folder).is_none() {
-            let within = [None; FILES.len() + FOLDERS.len()];
-            return Mark([settings].into_iter().chain(within).collect());
+        if id.is_none() {
+            let id = match place(&self.0) {
+                Ok(Place::Nothing) => Some(None),
+                Ok(Place::Away(gone)) => Some(missed(gone)),
+                Ok(Place::Folder) => None,
+                Err(_) => Some(UNSEEN),
+            };
+            if let Some(id) = id {
+                let others = [None; FILES.len() - 1 + FOLDERS.len()];
+                return Mark([settings, id].into_iter().chain(others).collect());
+            }
         }
         let files = others.map(|file| seen(&file));
         // The time of a folder is that of the last change in it.
@@ -466,7 +493,7 @@ impl VaultOf {
 
 impl Guarded for VaultOf {
     fn mark(&self) -> Mark {
-        self.marked(&seen)
+        self.marked(&seen, &vault::place)
     }
 
     fn matcher(&self) -> Result<Matcher, Closed> {
@@ -495,7 +522,7 @@ fn seen(file: &Path) -> Seen {
     match std::fs::metadata(file) {
         Ok(found) => Some((found.len(), found.modified().ok(), id(&found))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => Some((u64::MAX, None, 0)),
+        Err(_) => UNSEEN,
     }
 }
 

@@ -31,6 +31,7 @@ use super::{
     without_a_yes,
 };
 use crate::vault::files::HomeFiles;
+use crate::vault::tests::away::{LINKS, unlink};
 use crate::vault::{self, By};
 
 mod fields;
@@ -1342,8 +1343,8 @@ fn each_file_of_the_vault_is_looked_at_and_nobody_is_asked() {
     assert_eq!((made.is_err(), asked), (true, Some(By::Matcher)));
 }
 
-/// Each hook looks at the vault three times. In a home without one the disk is asked three times for a look, and not
-/// for each file and folder that is not there, and the mark is the one that asking for each gives. In a folder that lost
+/// Each hook looks at the vault three times. In a home without one the disk is asked four times for a look, twice
+/// of them for what stands in the place of the folder, and not for each file and folder that is not there, and the mark is the one that asking for each gives. In a folder that lost
 /// the file with the id, and in a vault that stands, each is asked for.
 #[test]
 fn a_look_at_a_vault_that_is_not_there_asks_the_disk_for_nothing_in_it() {
@@ -1352,9 +1353,13 @@ fn a_look_at_a_vault_that_is_not_there_asks_the_disk_for_nothing_in_it() {
     let folder = vault::folder(home.folder());
     let look = || {
         let asked = Mutex::new(Vec::new());
-        let mark = vault_of.marked(&|path| {
+        let seen = |path: &Path| {
             lock(&asked).push(path.to_owned());
             seen(path)
+        };
+        let mark = vault_of.marked(&seen, &|home| {
+            lock(&asked).push(vault::folder(home));
+            vault::place(home)
         });
         assert_eq!(mark, vault_of.mark());
         (mark, asked.into_inner().expect("what was asked for"))
@@ -1363,8 +1368,16 @@ fn a_look_at_a_vault_that_is_not_there_asks_the_disk_for_nothing_in_it() {
     let settings = home.folder().join(vault::SETTINGS);
     let id = folder.join("vault.json");
     let (none, asked) = look();
-    assert_eq!(asked, [settings, id.clone(), folder.clone()]);
+    assert_eq!(asked, [settings.clone(), id.clone(), folder.clone()]);
     assert_eq!(none, Mark(vec![None; 1 + within]));
+    std::fs::write(&settings, "system = \"none\"\n").expect("vault.toml");
+    let (set, asked) = look();
+    assert_ne!(
+        set, none,
+        "the settings are in the mark of a home without a vault"
+    );
+    assert_eq!(asked.len(), 3);
+    std::fs::remove_file(&settings).expect("the settings go");
 
     std::fs::create_dir_all(&folder).expect("the folder of the vault");
     let (lost, asked) = look();
@@ -1494,6 +1507,93 @@ fn it_follows_the_vault_of_its_home() {
     // A person who takes the whole vault away has none.
     std::fs::remove_dir_all(vault::folder(folder)).expect("the vault goes");
     assert_eq!(passes(&sanitizer, VALUE), Ok(VALUE.to_owned()));
+}
+
+/// A home that goes away with its vault, as one on a drive that is taken out, closes the sanitizer, and it is open as
+/// before once the home is back. So does a file that comes into the place of the folder of a vault.
+#[test]
+fn a_home_that_is_away_with_its_vault_closes_it() {
+    for (kind, links) in LINKS {
+        let place = Home::new("sanitizer-home-away").expect("a folder of the test");
+        let (home, drive) = (place.folder().join("home"), place.folder().join("drive"));
+        std::fs::create_dir(&drive).expect("the drive");
+        write_the_ids(&drive);
+        if !links(&drive, &home) {
+            continue;
+        }
+        let sanitizer = HomeSanitizer::of(&home, Arc::new(SimulatedClock::new(at(0))));
+        let (taken, unmade) = (place.folder().join("taken"), Ok(VALUE.to_owned()));
+        for (guards, whole) in [(false, unmade), (true, Ok(HANDLE.to_owned()))] {
+            if guards {
+                guards_the_value(&home);
+            }
+            assert_eq!(passes(&sanitizer, VALUE), whole, "{kind}");
+            std::fs::rename(&drive, &taken).expect("the drive goes");
+            let why = closed(&sanitizer).unwrap_or_else(|| panic!("{kind}: it is open"));
+            assert!(why.0.contains("connect the drive"), "{kind}: {why:?}");
+            assert_eq!(
+                passes(&sanitizer, VALUE),
+                Err(NotPassed::Unchecked),
+                "{kind}"
+            );
+            std::fs::rename(&taken, &drive).expect("the drive is back");
+            assert_eq!(passes(&sanitizer, VALUE), whole, "{kind}");
+        }
+    }
+    let home = Home::new("sanitizer-file").expect("a home of the test");
+    write_the_ids(home.folder());
+    let sanitizer = HomeSanitizer::of(home.folder(), Arc::new(SimulatedClock::new(at(0))));
+    assert_eq!(passes(&sanitizer, VALUE), Ok(VALUE.to_owned()));
+    std::fs::write(vault::folder(home.folder()), "").expect("a file");
+    assert_eq!(passes(&sanitizer, VALUE), Err(NotPassed::Unchecked));
+}
+
+/// A vault whose folder is a link that leads to nothing, as to a drive that was taken out, is no home without one: the
+/// sanitizer closes with words that say so and what helps, also where it found no vault before, and no body is stored and
+/// nothing is sent. It is open again once the vault is back or the link is gone.
+#[test]
+fn a_vault_that_is_away_closes_it() {
+    for (kind, links) in LINKS {
+        for is_away_at_first in [true, false] {
+            let home = Home::new("sanitizer-away").expect("a home of the test");
+            let folder = vault::folder(home.folder());
+            let drive = home.folder().join("drive");
+            write_the_ids(home.folder());
+            guards_the_value(home.folder());
+            std::fs::rename(&folder, &drive).expect("the vault moves onto the drive");
+            let sanitizer = HomeSanitizer::of(home.folder(), Arc::new(SimulatedClock::new(at(0))));
+            if !is_away_at_first {
+                assert_eq!(passes(&sanitizer, VALUE), Ok(VALUE.to_owned()));
+            }
+            if !links(&home.folder().join("taken"), &folder) {
+                continue;
+            }
+            let why = closed(&sanitizer).unwrap_or_else(|| panic!("{kind}: it is open"));
+            let helps = why.0.contains("is a link") && why.0.contains("remove the link");
+            assert!(helps, "{kind}: {why:?}");
+            assert_eq!(
+                passes(&sanitizer, VALUE),
+                Err(NotPassed::Unchecked),
+                "{kind}"
+            );
+            let sent = sanitizer.sent_in(None, "a line");
+            assert_eq!(sent, SentIn::CannotLook(why.0.clone()), "{kind}");
+            assert_eq!(sanitizer.keeps_a_short_one(), Err(why), "{kind}");
+
+            if cfg!(windows) {
+                std::fs::rename(&drive, home.folder().join("taken")).expect("it is back");
+            } else {
+                // No vault is opened behind a link here, so its folder takes the place of the link.
+                unlink(&folder);
+                std::fs::rename(&drive, &folder).expect("it is back");
+            }
+            assert_eq!(passes(&sanitizer, VALUE), Ok(HANDLE.to_owned()), "{kind}");
+            if cfg!(windows) {
+                unlink(&folder);
+                assert_eq!(passes(&sanitizer, VALUE), Ok(VALUE.to_owned()), "{kind}");
+            }
+        }
+    }
 }
 
 /// A folder that the system does not let the daemon look at is not a home without a vault.
