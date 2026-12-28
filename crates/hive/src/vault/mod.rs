@@ -13,6 +13,11 @@
 //! | the daemon, for the matcher of the sanitizer | the person's own, which never asks |
 //! | the commands of the daemon ([`serve`]), and `hive secrets list` | none: they read the book and the grants, and no value |
 //!
+//! **Whether a home has a vault is asked in one place** ([`place`]). It has none only where the home stands and holds
+//! nothing in the place of the folder. A folder that is a link which leads to nothing, as to a drive that was taken
+//! out, is a vault that is away, and in a home that is away itself nobody can tell ([`Gone`]). So nobody opens a vault
+//! there, and nobody makes another in its place.
+//!
 //! No function here prints or logs a value, and no error holds one: [`said`] puts an error of the
 //! vault into words, from what the error holds, which is never a byte of a value.
 
@@ -91,6 +96,8 @@ pub enum System {
 pub enum NotOpened {
     /// The home has no ids yet: its daemon never started.
     NoIds,
+    /// Nobody can tell whether the home has a vault, since this is not there ([`Place::Away`]).
+    Away(Gone),
     /// A file of the home did not read, by the words of the system.
     Home(String),
     /// [`SETTINGS`] does not read: the line, from 1, that is not one it takes.
@@ -105,6 +112,11 @@ impl core::fmt::Display for NotOpened {
             Self::NoIds => {
                 f.write_str("the home has no ids yet: start its daemon once with hive daemon start")
             }
+            Self::Away(gone) => f.write_str(match gone {
+                Gone::Vault => AWAY,
+                Gone::Home => HOME_AWAY,
+                Gone::NoHome => NO_HOME,
+            }),
             Self::Home(why) => write!(f, "a file of the home did not read: {why}"),
             Self::Settings(line) => write!(
                 f,
@@ -113,6 +125,102 @@ impl core::fmt::Display for NotOpened {
             ),
             Self::Vault(error) => f.write_str(&said(error)),
         }
+    }
+}
+
+/// What is said of a vault that is away, and what helps. No system but Windows opens a vault behind a link, also where
+/// the link leads to one (`Vault::standing`). No words here name a path, since one can hold a value.
+#[cfg(windows)]
+const AWAY: &str = "the folder vault in the home of Hive is a link, and what it leads to cannot be reached, so nobody \
+                    knows what the vault holds: connect the drive or the share that it leads to, or remove the link \
+                    where the home is to have no vault";
+#[cfg(not(windows))]
+const AWAY: &str = "the folder vault in the home of Hive is a link, and what it leads to cannot be reached, so nobody \
+                    knows what the vault holds: put the folder of the vault itself in the place of the link, as no \
+                    vault is opened behind one, or remove the link where the home is to have no vault";
+
+/// What is said of a home that is away with the vault that it may hold.
+const HOME_AWAY: &str = "the home of Hive cannot be reached, as the way to it goes over a link or a drive that leads \
+                         to nothing, so nobody knows whether it holds a vault: connect the drive or the share on \
+                         which the home stands";
+
+/// What is said where no home stands. One on a drive that is mounted in a folder looks the same while it is not.
+const NO_HOME: &str = "no home of Hive stands there, so nobody knows whether it holds a vault: start its daemon once \
+                       with hive daemon start, or, where the home stands on a drive, connect that drive";
+
+/// What is not there, so that nobody can tell whether the home has a vault.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Gone {
+    /// The folder of the vault is a link, and what it leads to cannot be reached: a drive that was taken out, a share
+    /// that is gone.
+    Vault,
+    /// The home cannot be reached, as it or a folder above it is such a link, or lies on a drive that is not there.
+    Home,
+    /// No home was made there, as far as the system shows.
+    NoHome,
+}
+
+/// What stands in the place of the vault of a home.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    /// Nothing, in a home that stands: the home has no vault.
+    Nothing,
+    /// A folder, or a link that leads to one. Whether a vault stands in it, its id says.
+    Folder,
+    /// Nobody can tell, since this is not there.
+    Away(Gone),
+}
+
+/// What stands in the place of the vault of `home`, or why the system does not say it. Whoever asks whether a home has
+/// a vault asks here. It costs two questions to the disk, and a few more where the home is not there.
+pub fn place(home: &Path) -> io::Result<Place> {
+    let folder = folder(home);
+    match std::fs::symlink_metadata(&folder) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+        Ok(_) => {
+            return match std::fs::metadata(&folder) {
+                Ok(found) => is_folder(&found, Place::Folder),
+                Err(_) => Ok(Place::Away(Gone::Vault)),
+            };
+        }
+    }
+    match std::fs::metadata(home) {
+        Ok(found) => is_folder(&found, Place::Nothing),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Place::Away(way_to(home))),
+        Err(error) => Err(error),
+    }
+}
+
+/// `place` where what was found is a folder. Nothing stands in a file.
+fn is_folder(found: &std::fs::Metadata, place: Place) -> io::Result<Place> {
+    if found.is_dir() {
+        return Ok(place);
+    }
+    let why = "a file stands in the place of the home of Hive or of the folder vault in it";
+    Err(io::Error::new(io::ErrorKind::NotADirectory, why))
+}
+
+/// Why `home` is not there. The nearest name on the way to it that is there leads on, and then no home was made, or it
+/// is a link that leads to nothing. Where no name is there, not even the root, the drive is not.
+fn way_to(home: &Path) -> Gone {
+    let whole = std::path::absolute(home);
+    let whole = whole.as_deref().unwrap_or(home);
+    let nearest = (whole.ancestors()).find(|name| std::fs::symlink_metadata(name).is_ok());
+    if nearest.is_some_and(|name| std::fs::metadata(name).is_ok()) {
+        Gone::NoHome
+    } else {
+        Gone::Home
+    }
+}
+
+/// Whether the home has a folder of a vault, or why nobody can tell.
+fn has_folder(home: &Path) -> Result<bool, NotOpened> {
+    match place(home) {
+        Ok(Place::Nothing) => Ok(false),
+        Ok(Place::Folder) => Ok(true),
+        Ok(Place::Away(gone)) => Err(NotOpened::Away(gone)),
+        Err(error) => Err(NotOpened::Home(error.to_string())),
     }
 }
 
@@ -245,8 +353,9 @@ fn away(why: &BackendError, kept: &[Handle]) -> String {
 }
 
 /// Opens the vault of `home` for `by`, and makes it where it does not stand: for the person's
-/// add alone.
+/// add alone. It makes none where one is away.
 pub fn open(home: &Path, by: By) -> Result<Vault, NotOpened> {
+    has_folder(home)?;
     let node = node(home)?;
     let system = store_of(home, by, system::open)?;
     open_over(home, node, system).map_err(NotOpened::Vault)
@@ -254,9 +363,9 @@ pub fn open(home: &Path, by: By) -> Result<Vault, NotOpened> {
 
 /// Opens the vault of `home` for `by` where it stands, and `None` where it does not, as before
 /// the person's first add makes it: nothing is made or written, and where the home holds no folder
-/// of a vault, neither the ids of the home nor a store is read.
+/// of a vault, neither the ids of the home nor a store is read. A vault that is away is an error and not `None`.
 pub fn standing(home: &Path, by: By) -> Result<Option<Vault>, NotOpened> {
-    if !folder(home).exists() {
+    if !has_folder(home)? {
         return Ok(None);
     }
     let node = node(home)?;

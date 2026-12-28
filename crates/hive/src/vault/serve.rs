@@ -18,8 +18,13 @@
 //! vault that does not open at the start, or whose grants do not end, is said through the
 //! diagnostics of the daemon and kept as its error: the daemon starts, and every command of
 //! `secrets` is refused with it, so that nothing is admitted from a vault that the daemon could not
-//! read whole. One that stands and does not open at a request refuses that request alone with why,
-//! and the next request looks again. The part holds the vault for the node of the home until its
+//! read whole. One that is away at the start, behind a link that leads to nothing
+//! ([`super::Place`]), is said as well, and each request looks for it again: its grants of an
+//! earlier daemon end as it is opened, so none of them admits a use once the drive is back. That
+//! ends a grant too that this daemon gave between the return and that request, so whoever gives one
+//! opens the vault through this part first. One that stands and does not open at a request refuses
+//! that request alone with why, and the next request looks again. The part holds the vault for the
+//! node of the home until its
 //! stop, and [`SecretsServe`] finds it by the node of the request. A daemon that holds no vault for
 //! its node, as one whose part did not start for want of the ids of its home, answers as one whose
 //! vault did not open: `500 internal` to a look and `422 command_refused` to a command. The build
@@ -89,7 +94,8 @@ use hive_vault::deliver::GrantToken;
 use hive_vault::handles::Record;
 use hive_vault::vault::{Vault, VaultError};
 
-use super::{By, NotOpened, said};
+use super::{By, Gone, NotOpened, said};
+use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::parts::{Part, Serve, With};
 use crate::daemon::served::{Command, Decided, Reply, Serving};
 use crate::daemon::sources::SystemEntropy;
@@ -125,6 +131,8 @@ enum Kept {
     Open(Arc<Vault>),
     /// Why the vault of the start did not open.
     Refused(String),
+    /// The vault was away at the start, as this was not there, so the grants of an earlier daemon have not ended.
+    Away(Gone),
 }
 
 impl Opened {
@@ -132,16 +140,10 @@ impl Opened {
     /// the home holds a vault, and by the first request after the person made it where the home
     /// holds none (the module doc, The part).
     pub fn of(home: &Path) -> Self {
-        let standing = super::standing(home, By::Book).and_then(|vault| match vault {
-            Some(vault) => vault
-                .revoke_all()
-                .map(|()| Some(vault))
-                .map_err(NotOpened::Vault),
-            None => Ok(None),
-        });
-        let kept = match standing {
+        let kept = match Self::first(home) {
             Ok(None) => Kept::Not,
             Ok(Some(vault)) => Kept::Open(Arc::new(vault)),
+            Err(NotOpened::Away(gone)) => Kept::Away(gone),
             Err(error) => Kept::Refused(error.to_string()),
         };
         Self {
@@ -149,6 +151,15 @@ impl Opened {
             vault: Mutex::new(kept),
             seen: Mutex::new(Following::default()),
         }
+    }
+
+    /// The vault of `home` as the daemon opens it first: with every grant of an earlier daemon ended.
+    fn first(home: &Path) -> Result<Option<Vault>, NotOpened> {
+        let Some(vault) = super::standing(home, By::Book)? else {
+            return Ok(None);
+        };
+        vault.revoke_all().map_err(NotOpened::Vault)?;
+        Ok(Some(vault))
     }
 
     /// The vault `vault`, or the words of why there is none.
@@ -167,6 +178,7 @@ impl Opened {
     fn refused_at_start(&self) -> Option<String> {
         match &*lock(&self.vault) {
             Kept::Refused(why) => Some(why.clone()),
+            Kept::Away(gone) => Some(NotOpened::Away(*gone).to_string()),
             Kept::Not | Kept::Open(_) => None,
         }
     }
@@ -179,7 +191,8 @@ impl Opened {
     /// opened and kept. Neither a look nor an opening makes or writes anything, so a folder whose
     /// id the person's first add has not yet written is no vault yet. A vault that stands and
     /// does not open at a call is not kept: the call has why, and the next looks again. Or why the
-    /// vault of the start did not open, which is kept.
+    /// vault of the start did not open, which is kept. One that was away at the start is looked for at
+    /// each call too, and its grants of an earlier daemon end as it is opened.
     pub fn vault(&self) -> Result<Option<Arc<Vault>>, String> {
         let mut kept = lock(&self.vault);
         match &*kept {
@@ -190,12 +203,17 @@ impl Opened {
                 }
                 *kept = Kept::Not;
             }
-            Kept::Not => {}
+            Kept::Not | Kept::Away(_) => {}
         }
         let Some(home) = &self.home else {
             return Ok(None);
         };
-        match super::standing(home, By::Book) {
+        let found = if matches!(*kept, Kept::Away(_)) {
+            Self::first(home)
+        } else {
+            super::standing(home, By::Book)
+        };
+        match found {
             Ok(None) => Ok(None),
             Ok(Some(vault)) => {
                 let vault = Arc::new(vault);
@@ -213,23 +231,19 @@ pub struct VaultPart {
     node: Option<NodeId>,
 }
 
-impl Part for VaultPart {
-    fn name(&self) -> &'static str {
-        "vault"
-    }
-
-    fn start(&mut self, with: &With<'_>) -> io::Result<()> {
-        let node = match super::node(with.home) {
+impl VaultPart {
+    /// Opens the vault of `home` and holds it for its node, and says through `diagnostics` where it does not open.
+    pub(super) fn opens(&mut self, home: &Path, diagnostics: &Diagnostics) {
+        let node = match super::node(home) {
             Ok(node) => node,
             Err(error) => {
-                with.diagnostics
-                    .say(format!("The vault serves no route of secrets: {error}."));
-                return Ok(());
+                diagnostics.say(format!("The vault serves no route of secrets: {error}."));
+                return;
             }
         };
-        let opened = Opened::of(with.home);
+        let opened = Opened::of(home);
         if let Some(why) = opened.refused_at_start() {
-            with.diagnostics.say(format!(
+            diagnostics.say(format!(
                 "The vault of the home did not open, and every command of secrets is refused: {why}."
             ));
         }
@@ -237,6 +251,16 @@ impl Part for VaultPart {
         open.retain(|(held, _)| *held != node);
         open.push((node, Arc::new(opened)));
         self.node = Some(node);
+    }
+}
+
+impl Part for VaultPart {
+    fn name(&self) -> &'static str {
+        "vault"
+    }
+
+    fn start(&mut self, with: &With<'_>) -> io::Result<()> {
+        self.opens(with.home, with.diagnostics);
         Ok(())
     }
 
