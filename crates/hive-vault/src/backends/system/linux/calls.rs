@@ -5,15 +5,21 @@
 //! What stands here builds with the versions 5 and 6 of `zbus`: the names that version 6 gave anew
 //! ([`Value`] and those beside it) and the steps of a builder ([`Step`]) are all in which they differ.
 
+use std::future::poll_fn;
 use std::pin::Pin;
+use std::sync::mpsc;
+use std::task::Poll;
+use std::time::Duration;
+use std::{io, thread};
 
 use serde::Serialize;
+use zbus::connection::Builder;
 use zbus::export::futures_core::Stream;
 use zbus::message::Message;
-use zbus::proxy::{CacheProperties, SignalStream};
+use zbus::proxy::CacheProperties;
 #[allow(deprecated, reason = "version 6 has it under another name as well")]
 use zbus::zvariant::{self, DynamicDeserialize, DynamicType};
-use zbus::{AsyncDrop as _, block_on, message, proxy};
+use zbus::{AsyncDrop as _, MessageStream, block_on, message, proxy};
 
 /// A value of any type.
 #[allow(deprecated, reason = "version 6 has it under another name as well")]
@@ -44,7 +50,7 @@ impl<T> Step for zbus::Result<T> {
     }
 }
 
-impl Step for zbus::connection::Builder<'_> {
+impl Step for Builder<'_> {
     type Made = Self;
 
     fn step(self) -> zbus::Result<Self> {
@@ -72,15 +78,29 @@ impl Step for message::Builder<'_> {
 pub(super) struct Connection(zbus::Connection);
 
 impl Connection {
-    /// The session bus of the user.
-    pub(super) fn session() -> zbus::Result<Self> {
-        block_on(zbus::Connection::session()).map(Self)
+    /// The session bus that the environment names. A call that is not answered within `bound` ends,
+    /// and so does the connecting.
+    pub(super) fn session(bound: Duration) -> zbus::Result<Self> {
+        Self::made(Builder::session().step()?, bound)
     }
 
-    /// The bus at `address`.
-    pub(super) fn at(address: &str) -> zbus::Result<Self> {
-        let builder = zbus::connection::Builder::address(address).step()?;
-        block_on(builder.build()).map(Self)
+    /// The bus at `address`, with the same bound.
+    pub(super) fn at(address: &str, bound: Duration) -> zbus::Result<Self> {
+        Self::made(Builder::address(address).step()?, bound)
+    }
+
+    /// `zbus` bounds each call by itself, but not the handshake before the first. So a thread
+    /// connects, and is left to itself where the bus says nothing.
+    fn made(builder: Builder<'static>, bound: Duration) -> zbus::Result<Self> {
+        let builder = builder.method_timeout(bound);
+        let (connected, answer) = mpsc::channel();
+        thread::Builder::new()
+            .name("hive-vault-bus".to_owned())
+            .spawn(move || connected.send(block_on(builder.build())))?;
+        answer
+            .recv_timeout(bound)
+            .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut).into()))
+            .map(Self)
     }
 
     /// The object of the program `destination` at `path`, by one of its interfaces. It keeps no
@@ -148,30 +168,59 @@ impl Object<'_> {
         block_on(self.proxy().get_property(name))
     }
 
-    /// The signals `name` that the object sends from now on.
-    pub(super) fn receive_signal(&self, name: &'static str) -> zbus::Result<Signals> {
-        block_on(self.proxy().receive_signal(name)).map(|signals| Signals(Some(signals)))
-    }
-}
-
-/// The signals of one name of an object, in their order, or none once they are dropped: the bus is
-/// told that they are asked for no more.
-pub(super) struct Signals(Option<SignalStream<'static>>);
-
-impl Drop for Signals {
-    fn drop(&mut self) {
-        if let Some(signals) = self.0.take() {
-            block_on(signals.async_drop());
-        }
-    }
-}
-
-impl Signals {
-    /// The next one, waited for, or none once the connection is closed.
-    pub(super) fn next(&mut self) -> Option<Message> {
-        let signals = self.0.as_mut()?;
-        block_on(std::future::poll_fn(|cx| {
-            Pin::new(&mut *signals).poll_next(cx)
-        }))
+    /// Calls `method`, which asks the person, and gives the signal `name` that says what came of it,
+    /// or none once the service has left its name on the bus. An error that answers the call ends the
+    /// wait as well. The person has all the time there is: a service can answer the call at once or
+    /// only after the person, so it is sent past the bound that `zbus` gives to the calls.
+    pub(super) fn ask<B>(
+        &self,
+        method: &'static str,
+        body: &B,
+        name: &'static str,
+    ) -> zbus::Result<Option<Message>>
+    where
+        B: Serialize + DynamicType,
+    {
+        let proxy = self.proxy();
+        block_on(async {
+            let mut owners = proxy.receive_owner_changed().await?;
+            let mut signals = proxy.receive_signal(name).await?;
+            let mut messages = MessageStream::from(proxy.connection());
+            let call = Message::method_call(proxy.path(), method)
+                .step()?
+                .destination(proxy.destination())
+                .step()?
+                .interface(proxy.interface())
+                .step()?
+                .build(body)?;
+            let serial = Some(call.primary_header().serial_num());
+            proxy.connection().send(&call).await?;
+            let came = poll_fn(|cx| {
+                let ended = loop {
+                    match Pin::new(&mut messages).poll_next(cx) {
+                        Poll::Ready(Some(Ok(message))) => {
+                            if message.message_type() == message::Type::Error
+                                && message.header().reply_serial() == serial
+                            {
+                                break Poll::Ready(Err(message.into()));
+                            }
+                        }
+                        Poll::Ready(Some(Err(error))) => break Poll::Ready(Err(error)),
+                        Poll::Ready(None) => break Poll::Ready(Ok(None)),
+                        Poll::Pending => {
+                            break Pin::new(&mut owners).poll_next(cx).map(|_| Ok(None));
+                        }
+                    }
+                };
+                // A signal that came before the end is there by now, and it is what counts.
+                match Pin::new(&mut signals).poll_next(cx) {
+                    Poll::Ready(signal) => Poll::Ready(Ok(signal)),
+                    Poll::Pending => ended,
+                }
+            })
+            .await;
+            signals.async_drop().await;
+            came
+        })
     }
 }

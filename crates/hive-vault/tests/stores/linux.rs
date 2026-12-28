@@ -10,8 +10,10 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use hive_vault::backends::file::FileStore;
+use hive_vault::backends::system::linux::SecretService;
 use hive_vault::backends::system::{self, SystemPlace};
 use hive_vault::backends::{
     Backend, BackendError, BackendKind, Backends, Interaction, Secret, contract,
@@ -404,6 +406,130 @@ fn where_a_person_is_there_the_prompt_is_shown_and_a_dismissal_refuses() {
             reads: 1,
             ..Asked::default()
         }
+    );
+}
+
+#[test]
+fn a_prompt_ends_where_the_service_leaves_the_bus() {
+    let setting = Setting {
+        item_locked: true,
+        prompts: true,
+        leaves_at_prompt: true,
+        ..Setting::default()
+    };
+    let (_service, fake, store) = over_a_fake("leaves", setting, Interaction::Allowed);
+    let kept = entry(&fresh_vault(), "vault:stores/leaves");
+    let ended = store.get(&kept);
+    assert!(
+        matches!(ended, Err(BackendError::Failed(ref why)) if why.contains("closed before")),
+        "{:?}",
+        ended.err()
+    );
+    assert_eq!(fake.asked().prompts, 1);
+}
+
+/// What a read gives where the service answers the call of its prompt only once the person has
+/// answered, and the person takes longer than a call may.
+fn after_a_slow_person(test: &str, dismisses: bool) -> Result<Vec<u8>, BackendError> {
+    let setting = Setting {
+        item_locked: true,
+        prompts: true,
+        ..Setting::default()
+    };
+    let (service, fake, _store) = over_a_fake(test, setting, Interaction::Allowed);
+    let kept = entry(&fresh_vault(), "vault:stores/slow-person");
+    let silent = service._scratch.path().join("silent");
+    let _listener = std::os::unix::net::UnixListener::bind(&silent).unwrap();
+    let silent = SystemPlace::Bus(format!("unix:path={}", silent.display()));
+    let mut last = Err(BackendError::Missing);
+    // Where the machine is so slow that the bound ends another call, the next is longer.
+    for tenths in [2, 20, 200] {
+        let bound = Duration::from_millis(100 * tenths);
+        let (tells, told) = std::sync::mpsc::channel();
+        fake.holds_prompts(tells);
+        last = std::thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                SecretService::open_within(&service.place(), Interaction::Allowed, bound)
+                    .and_then(|store| store.get(&kept))
+                    .map(|value| value.expose(<[u8]>::to_vec))
+            });
+            while told.recv_timeout(Duration::from_millis(10)).is_err() {
+                if read.is_finished() {
+                    return read.join().unwrap();
+                }
+            }
+            // The bound passes twice while the person thinks: a bus that says nothing keeps it.
+            for _ in 0..2 {
+                let ended = SecretService::open_within(&silent, Interaction::Refused, bound);
+                assert!(ended.is_err());
+            }
+            assert!(!read.is_finished(), "the read ended before the person did");
+            fake.person_answers(dismisses);
+            read.join().unwrap()
+        });
+        let late = |why: &str| why.contains("did not answer in time");
+        if !matches!(last, Err(BackendError::Failed(ref why)) if late(why)) {
+            break;
+        }
+    }
+    last
+}
+
+#[test]
+fn a_person_has_longer_for_a_prompt_than_a_call_has() {
+    let read = after_a_slow_person("slow-person", false);
+    assert_eq!(read, Ok(fake::VALUE.to_vec()));
+}
+
+#[test]
+fn a_dismissal_that_only_the_answer_of_the_prompt_says_is_a_refusal() {
+    let read = after_a_slow_person("slow-dismissal", true);
+    assert!(
+        matches!(read, Err(BackendError::Failed(ref why)) if why.contains("the error ")),
+        "{read:?}"
+    );
+}
+
+#[test]
+fn a_service_that_takes_a_call_and_never_answers_is_a_refusal() {
+    let service = PrivateService::start("says-nothing", Starts::Nothing);
+    let fake = Fake::serve(
+        &service.address,
+        Setting {
+            says_nothing: true,
+            ..Setting::default()
+        },
+    );
+    // Where the machine is so slow that the bound ends the connecting, the next is longer.
+    for tenths in [2, 20, 200] {
+        let bound = Duration::from_millis(100 * tenths);
+        let answer =
+            SecretService::open_within(&service.place(), Interaction::Refused, bound).map(drop);
+        let Err(BackendError::Failed(why)) = answer else {
+            panic!("{answer:?}");
+        };
+        if fake.asked().unanswered > 0 {
+            assert_eq!(why, "the secret service did not answer in time");
+            return;
+        }
+    }
+    panic!("no call came to the fake");
+}
+
+#[test]
+fn a_bus_that_never_answers_is_a_refusal() {
+    let scratch = Scratch::new("silent-bus");
+    let path = scratch.path().join("bus");
+    // The system takes the connection for the listener, which never looks at it.
+    let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let place = SystemPlace::Bus(format!("unix:path={}", path.display()));
+    let bound = Duration::from_millis(100);
+    let answer = SecretService::open_within(&place, Interaction::Refused, bound).map(drop);
+    assert_eq!(
+        answer,
+        Err(BackendError::Failed(
+            "the session bus did not answer in time".to_owned()
+        ))
     );
 }
 
