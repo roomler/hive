@@ -4,6 +4,7 @@ use hive_core::clock::{Clock, SimulatedClock};
 use hive_core::id::{AgentId, PersonId, ProjectId, RANDOM_BYTES, RunId, SessionId};
 use hive_core::name::RunName;
 use hive_core::place::System;
+use hive_core::place::links::Stands;
 use hive_core::placement::{Placement, PlacementFields, Tier};
 use hive_core::time::Duration as Span;
 use hive_registry::file::{Disk as FilesOnDisk, Item, Stamp};
@@ -31,6 +32,7 @@ use crate::daemon::placing::files::tests::{LedAway, NoneLed};
 use crate::daemon::placing::world::{held, link_to_folder, unlink};
 
 mod a_link_in_its_place;
+mod a_link_of_a_repository;
 mod alike;
 mod gone_with_its_folder;
 
@@ -136,6 +138,11 @@ impl World {
     /// A start of the daemon over `files` and `places`, with what it says.
     fn start_on(&self, files: Arc<dyn Files>, places: Arc<dyn Resolve>) -> (Watching, Queue) {
         self.start_with(files, places, Box::new(self.store.reader()))
+    }
+
+    /// A start of the daemon over a disk of which `places` says what stands at a path, to the files as well.
+    fn start_by(&self, places: Arc<dyn Resolve>) -> (Watching, Queue) {
+        self.start_on(Arc::new(By(Arc::clone(&places))), places)
     }
 
     /// A start of the daemon that takes from `reader` what the log says.
@@ -605,6 +612,43 @@ fn a_drive_that_comes_back_brings_its_checkouts_back() {
     let said = first.map(|(_, said)| said);
     let said = (said.or_else(|| world.scan(&mut watching))).expect("a checkout came");
     assert!(said.contains("1 checkouts"), "{said}");
+}
+
+/// The files of a disk of which these places say what stands at a path.
+struct By(Arc<dyn Resolve>);
+
+impl By {
+    fn asked<'a>(&self, path: &'a Path) -> io::Result<&'a Path> {
+        match self.0.stands(text(path).as_str()) {
+            Stands::Other => Err(io::ErrorKind::TimedOut.into()),
+            Stands::Nothing => Err(io::ErrorKind::NotFound.into()),
+            Stands::Folder | Stands::File | Stands::Link(_) => Ok(path),
+        }
+    }
+}
+
+impl Files for By {
+    fn items(&self, folder: &Path) -> io::Result<Vec<Item>> {
+        FilesOnDisk.items(folder)
+    }
+    fn stamp(&self, file: &Path) -> io::Result<Option<Stamp>> {
+        FilesOnDisk.stamp(file)
+    }
+    fn read(&self, file: &Path) -> io::Result<Vec<u8>> {
+        FilesOnDisk.read(file)
+    }
+    fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
+        FilesOnDisk.canonical(self.asked(path)?)
+    }
+    fn entries(&self, folder: &Path) -> io::Result<Vec<Item>> {
+        FilesOnDisk.entries(folder)
+    }
+    fn standing(&self, path: &Path) -> io::Result<Standing> {
+        FilesOnDisk.standing(self.asked(path)?)
+    }
+    fn read_here(&self, file: &Path) -> io::Result<Vec<u8>> {
+        FilesOnDisk.read_here(file)
+    }
 }
 
 /// The files of the disk, of which one folder says that nobody may ask for it.
@@ -1629,10 +1673,7 @@ fn nothing_on_another_machine_is_asked_for_because_of_the_file() {
         );
     };
     let start = |world: &World| {
-        let (watching, _) = world.start_on(
-            Arc::new(FilesOnDisk),
-            Arc::clone(&places) as Arc<dyn Resolve>,
-        );
+        let (watching, _) = world.start_by(Arc::clone(&places) as Arc<dyn Resolve>);
         looked(&watching);
         watching
     };
@@ -1726,7 +1767,7 @@ fn checkouts_that_do_not_answer_hold_up_no_other_and_stay_kept() {
         checkouts: slow.iter().map(|one| text(one)).collect(),
         answers: Mutex::new(waits),
     };
-    let (mut watching, lines) = world.start_on(Arc::new(FilesOnDisk), Arc::new(places));
+    let (mut watching, lines) = world.start_by(Arc::new(places));
     let said = lines.taken();
     let named = format!("{SIDE_BY_SIDE} kept checkouts did not answer");
     assert!(
@@ -1805,17 +1846,14 @@ fn a_session_is_given_the_nearest_kept_checkout_above_it() {
     for checkout in [&outer, &inner] {
         std::fs::remove_file(checkout.join(".hive").join("project.toml")).expect("the file goes");
     }
-    let (answers, waits): (Sender<()>, _) = channel();
-    let places = Slow {
-        checkouts: vec![text(&outer), text(&inner)],
-        answers: Mutex::new(waits),
-    };
-    let (watching, _) = world.start_on(Arc::new(FilesOnDisk), Arc::new(places));
+    // No way leads to the inner one past the outer one.
+    let silent = Arc::new(alike::Silent::of(&outer));
+    let (watching, _) = world.start_by(Arc::clone(&silent) as Arc<dyn Resolve>);
+    silent.answers();
     let below = inner.join("src");
     std::fs::create_dir_all(&below).expect("a folder");
     watching.checkouts(None).below(&text(&below));
     assert_eq!(watching.registry().repositories(), [inner], "{RULE}");
-    drop(answers);
 }
 
 /// A clock on which each question is a millisecond later than the one before.

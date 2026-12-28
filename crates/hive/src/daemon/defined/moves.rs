@@ -84,7 +84,7 @@ use hive_api::server::{Answer, Asking, json, problem};
 use hive_core::clock::Clock;
 use hive_core::id::ProjectId;
 use hive_core::time::Timestamp;
-use hive_registry::file::{Files, Root};
+use hive_registry::file::{Files, Root, Whose};
 use hive_registry::kinds::project::{self, ProjectKind, ProjectPath, project_of};
 use hive_registry::kinds::router::Rule;
 use hive_registry::registry::{Changed, Origin, Registry, Snapshot};
@@ -140,6 +140,10 @@ pub struct Moves {
     pub(super) files: Arc<dyn Files>,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) home: PathBuf,
+    /// The folder of the person.
+    pub(super) person: Option<PathBuf>,
+    /// Whose a link is on the way to a checkout, as the registry says it.
+    pub(super) whose: Whose,
     pub(super) unfiled: ProjectId,
     /// Whether the file that keeps them cannot be read.
     pub(super) unread: Arc<AtomicBool>,
@@ -530,18 +534,31 @@ impl Moves {
         Arc::clone(&self.held().places)
     }
 
+    /// Holds the checkout `to`, to which a link in the place of `from` leads, to the project that this one declared last,
+    /// so that a question to the person goes on. One that declared a project itself is held to that.
+    pub(super) fn hands_over(&self, from: &Path, to: &Path) {
+        let mut held = self.held();
+        let declared = held.places.declared.get(from).copied();
+        let Some(declared) = declared.filter(|_| !held.places.declared.contains_key(to)) else {
+            return;
+        };
+        let mut places = Places::clone(&held.places);
+        places.declared.insert(to.to_owned(), declared);
+        held.places = Arc::new(places);
+    }
+
     fn current(&self) -> Arc<Snapshot> {
         (self.registry.lock())
             .unwrap_or_else(PoisonError::into_inner)
             .current()
     }
 
-    /// Reads the files of every root again, one scan at a time. What changed, and whether they were read to the end:
+    /// Reads `files` of every root again, one scan at a time. What changed, and whether they were read to the end:
     /// the registry drops a scan during which another snapshot came.
-    pub(super) fn scan(&self) -> (Option<Changed>, bool) {
+    pub(super) fn scan(&self, files: &dyn Files) -> (Option<Changed>, bool) {
         let _alone = (self.scanning.lock()).unwrap_or_else(PoisonError::into_inner);
         let before = self.current();
-        let changed = Registry::scan_shared(&self.registry, self.files.as_ref(), self.clock.now());
+        let changed = Registry::scan_shared(&self.registry, files, self.clock.now());
         // It also gives nothing where files were written with the text that they had. Then the next one says so.
         let is_counted = changed.is_some() || Arc::ptr_eq(&before, &self.current());
         (changed, is_counted)
@@ -551,7 +568,7 @@ impl Moves {
     /// read to the end ([`Moves::scan`]), for which it tries a few times.
     pub(super) fn reads_again(&self) -> bool {
         (0..TRIES).any(|_| {
-            let (changed, is_counted) = self.scan();
+            let (changed, is_counted) = self.scan(self.files.as_ref());
             if let Some(changed) = changed {
                 self.held().news.push(format!(
                     "hive daemon: the definition files changed ({} of them), and each run that starts from now on takes them",

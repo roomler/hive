@@ -145,7 +145,7 @@ impl Shop {
         self.says(SaidOfMove::Gone);
     }
 
-    fn says(&mut self, said: SaidOfMove) {
+    pub(super) fn says(&mut self, said: SaidOfMove) {
         let now = self.world.clock.now();
         let page = self.watching().moves.page(now);
         assert_eq!(page.items.len(), 1, "one waits: {RULE}");
@@ -512,10 +512,13 @@ fn what_is_no_checkout_in_the_place_of_one_that_is_gone_does_not_bring_it_back()
         shop.passes(1);
         let new = shop.world.clock.now();
         for when in ["at once", "a scan later", "after a start", "after another"] {
+            let of = format!("{place}, {when}");
             if when.starts_with("after") {
                 shop.starts_on(Arc::new(odd()));
+                let roots = shop.watching().registry().repositories();
+                let is_a_root = roots.contains(&shop.shop);
+                assert_eq!(is_a_root, place != "a file", "{of}: {RULE}");
             }
-            let of = format!("{place}, {when}");
             assert!(shop.first_waits(), "{of}: {RULE}");
             assert!(!shop.waits(ids().unfiled, new), "{of}: {RULE}");
             shop.scan();

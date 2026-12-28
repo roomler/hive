@@ -927,7 +927,7 @@ fn a_write_of_the_file_holds_up_nobody_who_asks_for_the_places() {
                 moves.see(&moves.current());
                 let file = home.join("office").join(".hive").join("project.toml");
                 std::fs::write(file, &of_nobody).expect("the file of the office");
-                assert!(moves.scan().0.is_some(), "it changed");
+                assert!(moves.scan(moves.files.as_ref()).0.is_some(), "it changed");
             }
             true
         }
