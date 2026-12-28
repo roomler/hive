@@ -95,7 +95,7 @@ use super::kept::{self, Contents};
 use crate::daemon::parts::{Serve, Stands};
 use crate::daemon::served::{Aside, Beside, Reply, Serving};
 
-/// How often the files are read for one word of the person.
+/// How often the files are read for one word of the person, and for a session in a checkout that is back.
 const TRIES: usize = 8;
 
 /// The most answers that are kept.
@@ -126,7 +126,7 @@ pub(super) struct Held {
     pub(super) places: Arc<Places>,
     pub(super) answers: VecDeque<Answered>,
     /// The checkouts as the last scan kept them, or `None` where none kept them yet.
-    pub(super) checkouts: Option<BTreeMap<PathBuf, Timestamp>>,
+    pub(super) checkouts: Option<BTreeMap<PathBuf, kept::Times>>,
     /// The snapshot whose places were seen last.
     seen: Option<Arc<Snapshot>>,
     /// What came by a confirmation since the last scan, each a line for the person.
@@ -148,6 +148,8 @@ pub struct Moves {
     pub(super) stands: Stands,
     /// The kept checkouts that gave no answer yet.
     pub(super) remembered: kept::Remembered,
+    /// Since when each checkout is one, and when its folder went.
+    pub(super) since: kept::Since,
     /// Held over a scan.
     pub(super) scanning: Arc<Mutex<()>>,
     /// Held over each write of the file that keeps them, which may take as long as the disk does. `held` is not.
@@ -161,6 +163,8 @@ struct Word {
     is_gone: bool,
     /// The project to which a checkout goes that declared this one, where another file keeps this one its place.
     names: Option<ProjectId>,
+    /// The checkouts that are kept and are no roots, since a link stands in the place of each ([`kept::displaced`]).
+    displaced: BTreeSet<PathBuf>,
 }
 
 impl Places {
@@ -188,7 +192,15 @@ impl Places {
             }
         }
         if word.is_gone {
-            places.declared.retain(|_, declared| *declared != project);
+            let declared_it = places
+                .declared
+                .extract_if(.., |_, declared| *declared == project);
+            let is_displaced = |checkout: &PathBuf| word.displaced.contains(checkout);
+            let gone: Vec<_> = declared_it
+                .map(|(checkout, _)| checkout)
+                .filter(is_displaced)
+                .collect();
+            places.let_go.extend(gone);
         }
         places
     }
@@ -535,12 +547,27 @@ impl Moves {
         (changed, is_counted)
     }
 
+    /// Reads the files of every root again now, and has the next scan give the hub what they define. Whether they were
+    /// read to the end ([`Moves::scan`]), for which it tries a few times.
+    pub(super) fn reads_again(&self) -> bool {
+        (0..TRIES).any(|_| {
+            let (changed, is_counted) = self.scan();
+            if let Some(changed) = changed {
+                self.held().news.push(format!(
+                    "hive daemon: the definition files changed ({} of them), and each run that starts from now on takes them",
+                    changed.files.len()
+                ));
+            }
+            is_counted
+        })
+    }
+
     /// The checkouts that give no answer: those that a start asked for and does not have yet, and those of `snapshot`
     /// whose files went with their drive since. The disk is asked for the latter here, so no lock is held meanwhile.
     fn silent(&self, snapshot: &Snapshot) -> BTreeSet<PathBuf> {
         let mut silent: BTreeSet<_> = kept::away(&self.remembered).keys().cloned().collect();
         let lost = declaring(snapshot).filter(|(_, declares)| declares.is_none());
-        let went = |checkout: &PathBuf| kept::is_silent(self.files.as_ref(), checkout);
+        let went = |checkout: &PathBuf| kept::is_silent(self.files.as_ref(), &self.since, checkout);
         silent.extend(lost.map(|(checkout, _)| checkout).filter(went));
         silent
     }
@@ -606,20 +633,7 @@ impl Moves {
     pub fn confirm(&self, command: AnyUuid, sent: ConfirmMove) -> Result<MoveAccepted, Problem> {
         // What stood before the scan is seen before it.
         self.see(&self.current());
-        let mut is_read = false;
-        for _ in 0..TRIES {
-            let (changed, is_counted) = self.scan();
-            if let Some(changed) = changed {
-                self.held().news.push(format!(
-                    "hive daemon: the definition files changed ({} of them), and each run that starts from now on takes them",
-                    changed.files.len()
-                ));
-            }
-            is_read = is_counted;
-            if is_read {
-                break;
-            }
-        }
+        let is_read = self.reads_again();
         let _alone = (self.writing.lock()).unwrap_or_else(PoisonError::into_inner);
         let snapshot = self.current();
         let says = Says::of(&snapshot);
@@ -657,10 +671,16 @@ impl Moves {
             (SaidOfMove::Gone, Now::Gone) => None,
             (_, now) => return Err(Problem::new(ErrorCode::CommandRefused, unfit(now))),
         };
+        let is_root = |one: &Path| {
+            let one = Root::Repository(one.to_owned());
+            snapshot.roots().contains(&one)
+        };
+        let displaced = kept::displaced(&self.since, &kept::away(&self.remembered), is_root);
         let word = Word {
             project,
             is_gone: goes.is_none(),
             names,
+            displaced: displaced.into_iter().map(|(one, _)| one).collect(),
         };
         // The project that the person let a checkout go to has its first place from here on.
         let after = |places: &Places| {

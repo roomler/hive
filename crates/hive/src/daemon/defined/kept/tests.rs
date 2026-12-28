@@ -30,7 +30,9 @@ use crate::daemon::hub::Checkouts;
 use crate::daemon::placing::files::tests::{LedAway, NoneLed};
 use crate::daemon::placing::world::{held, link_to_folder, unlink};
 
+mod a_link_in_its_place;
 mod alike;
+mod gone_with_its_folder;
 
 /// Where the rule is stated.
 const RULE: &str = "the module doc of crates/hive/src/daemon/defined/kept.rs";
@@ -206,6 +208,21 @@ impl World {
         watching.scan().map(|(_, said)| said)
     }
 
+    /// The hub says that no session is filed under no project, and once more a little over thirty days later, each time
+    /// before a scan.
+    fn thirty_days_pass(&self, watching: &mut Watching) {
+        for _ in 0..2 {
+            assert!(watching.asks_for_the_unfiled(), "{RULE}");
+            watching.hears(&[]);
+            (self.clock).advance(Span::from_millis(SCAN_EVERY_MS).expect("an interval"));
+            // What it asks for on other threads finds the folders as they stand now.
+            let (_, looks) = watching.scan_and_ask();
+            assert_eq!(looks.recv(), Err(mpsc::RecvError), "nobody sends");
+            let days = Span::from_millis(RESUMED_WITHIN_MS).expect("thirty days");
+            (self.clock).advance(days);
+        }
+    }
+
     /// The log records that a session was in `folder` on this node.
     fn recorded(&mut self, number: u16, folder: &Path) {
         self.recorded_on(ids().node, number, (folder, Some(folder)));
@@ -307,9 +324,19 @@ fn a_folder_of_the_log_leads_where_the_disk_says_now() {
     assert_eq!(spelled(&link, Some(&log)), None, "it is gone");
 }
 
+/// Checkouts of which none is gone, each since its time.
+pub(in crate::daemon::defined) fn timed(
+    checkouts: BTreeMap<PathBuf, Timestamp>,
+) -> BTreeMap<PathBuf, Times> {
+    let timed = checkouts.into_iter();
+    timed
+        .map(|(one, since)| (one, Times::from(since)))
+        .collect()
+}
+
 /// Checkouts and nothing else.
 fn of(checkouts: BTreeMap<PathBuf, Timestamp>) -> Contents {
-    Contents::of(checkouts, Arc::default(), VecDeque::new())
+    Contents::of(timed(checkouts), Arc::default(), VecDeque::new())
 }
 
 /// The project `path` waits, of which no file says anything any more.
@@ -495,8 +522,8 @@ fn a_session_that_started_while_the_file_was_broken_waits_when_it_loads_again() 
     assert_eq!(given(&watching, &first, &other), unknown(&other), "{RULE}");
 }
 
-/// A checkout leaves the file where its folder is gone and the folder above it is there, and stays where
-/// that is gone too, as on a drive that is away.
+/// A checkout is gone where its folder is and the folder above it is there, and leaves the file thirty days later. It
+/// stays where that one is gone too, as on a drive that is away.
 #[test]
 fn a_checkout_is_kept_until_its_folder_is_surely_gone() {
     let world = World::new("kept-gone");
@@ -516,6 +543,8 @@ fn a_checkout_is_kept_until_its_folder_is_surely_gone() {
     std::fs::rename(&drive, &away).expect("the drive goes");
     std::fs::remove_dir_all(&near).expect("the checkout goes");
     world.scan(&mut watching);
+    assert_eq!(kept(), both, "{RULE}");
+    world.thirty_days_pass(&mut watching);
     assert_eq!(kept(), std::slice::from_ref(&far), "{RULE}");
     drop(watching);
 
@@ -540,6 +569,7 @@ fn a_checkout_is_kept_until_its_folder_is_surely_gone() {
     assert_eq!(kept(), std::slice::from_ref(&far));
     std::fs::remove_dir_all(&far).expect("the checkout goes");
     world.scan(&mut watching);
+    world.thirty_days_pass(&mut watching);
     assert_eq!(kept(), Vec::<PathBuf>::new(), "{RULE}");
 }
 
@@ -805,7 +835,7 @@ fn a_file_that_cannot_be_read_for_a_moment_is_not_written_over() {
     );
     assert_eq!(
         kept.checkouts,
-        BTreeMap::from([(other, at(0)), (shop, at(0))])
+        timed(BTreeMap::from([(other, at(0)), (shop, at(0))]))
     );
 }
 
@@ -1000,8 +1030,8 @@ fn work_waits_for_a_kept_checkout_whose_drive_is_away() {
     }
 }
 
-/// A kept checkout whose folder went while no daemon ran leaves the file. Where the daemon learns it later, it
-/// says so, and the work that waited is asked for again.
+/// A kept checkout whose folder went while no daemon ran leaves the file as one does that goes while it runs. Where the
+/// daemon learns it later, it says so, and the work of a project that waited is asked for again.
 #[test]
 fn a_kept_checkout_that_went_without_a_daemon_leaves_the_file() {
     let world = World::new("kept-went");
@@ -1011,14 +1041,16 @@ fn a_kept_checkout_that_went_without_a_daemon_leaves_the_file() {
     let mut places = Places::default();
     places.declared = BTreeMap::from(kept.map(|(checkout, project)| (checkout.clone(), project)));
     let checkouts = BTreeMap::from(kept.map(|(checkout, _)| (checkout.clone(), at(0))));
-    let contents = Contents::of(checkouts, Arc::new(places), VecDeque::new());
+    let contents = Contents::of(timed(checkouts), Arc::new(places), VecDeque::new());
     super::write(&world.hive(), &contents, &|| true).expect("the file is written");
     std::fs::remove_dir_all(&near).expect("the checkout goes");
     let drive = far.parent().expect("the drive").to_owned();
     std::fs::remove_dir_all(&drive).expect("the drive goes");
     let mut watching = world.start_without(1, &far);
-    assert_eq!(world.kept(), std::slice::from_ref(&far), "{RULE}");
+    assert_eq!(world.kept().len(), 2, "{RULE}");
     assert_eq!(world.scan(&mut watching), None, "a start has no news of it");
+    world.thirty_days_pass(&mut watching);
+    assert_eq!(world.kept(), std::slice::from_ref(&far), "{RULE}");
 
     let nowhere = world.home.folder().to_owned();
     let of_shop = session(id(SHOP), at(1));
@@ -1036,6 +1068,7 @@ fn a_kept_checkout_that_went_without_a_daemon_leaves_the_file() {
     assert!(said.contains("1 kept checkouts are gone"), "{said}");
     assert_eq!(tier(given(&watching, &of_shop, &nowhere)), Tier::Standard);
     world.scan(&mut watching);
+    world.thirty_days_pass(&mut watching);
     assert_eq!(world.kept(), Vec::<PathBuf>::new(), "{RULE}");
 }
 
@@ -1303,8 +1336,12 @@ fn a_wait_in_a_checkout_that_is_gone_names_what_ends_it() {
     world.scan(&mut watching);
     drop(watching);
     let (watching, _) = world.start_on_disk();
-    assert!(way_out.contains("started the daemon again"), "{way_out}");
-    assert_eq!(of_none(&watching), (None, None), "after a restart: {RULE}");
+    assert!(
+        way_out.contains("after a new start of the daemon"),
+        "{way_out}"
+    );
+    let again = (Some(unknown(&shop)), Some(way_out));
+    assert_eq!(of_none(&watching), again, "after a restart: {RULE}");
 }
 
 /// Two checkouts disagree about what stands above their project, so the tree has no place for it, and the first session
@@ -1424,7 +1461,7 @@ fn a_checkout_that_the_call_of_a_worker_brings_is_noted_like_one_of_a_session() 
             .lock()
             .expect("the times")
             .get(checkout)
-            .copied();
+            .map(|times| times.since);
         assert_eq!(known, Some(since), "{RULE}");
     }
     assert!(locked(&watching.remembered).is_empty(), "{RULE}");
@@ -1805,12 +1842,16 @@ fn the_checkouts_that_were_read_are_added_together() {
         let ReadCheckout::New(read) = read else {
             panic!("{} is no root yet", checkout.display());
         };
-        looking.those_read().push((checkout.clone(), *read));
+        looking.those_read().push(ToAdd {
+            checkout: checkout.clone(),
+            read: *read,
+            leads: None,
+        });
     }
     looking.add_those_read();
     assert_eq!(watching.registry().repositories(), checkouts);
     let since = watching.since.lock().expect("the times");
-    let since: BTreeSet<Timestamp> = since.values().copied().collect();
+    let since: BTreeSet<Timestamp> = since.values().map(|times| times.since).collect();
     assert_eq!(since.len(), 1, "{RULE}: {since:?}");
 }
 

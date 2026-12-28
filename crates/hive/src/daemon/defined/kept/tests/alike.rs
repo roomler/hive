@@ -89,8 +89,6 @@ struct Row {
     given: [Is; 2],
     /// What the two are given after a restart, and once a scan knows that the folder went, where that is another thing.
     again: Option<[Is; 2]>,
-    /// What they are given after a restart, where that is another thing than once a scan knows it.
-    anew: Option<[Is; 2]>,
 }
 
 const ROW: Row = Row {
@@ -102,7 +100,6 @@ const ROW: Row = Row {
     between: Between::Nothing,
     given: [Pinned, Pinned],
     again: None,
-    anew: None,
 };
 
 const ROWS: &[Row] = &[
@@ -452,8 +449,7 @@ const ROWS: &[Row] = &[
         ..ROW
     },
     Row {
-        // The main checkout declares the project. A session that began once the file was lost is filed under none, and a
-        // restart forgets the worktree.
+        // The main checkout declares the project. A session that began once the file was lost is filed under none.
         state: "a worktree beside the main checkout that lost it, and that goes",
         at: ("tree", "tree"),
         met: &["main"],
@@ -461,7 +457,6 @@ const ROWS: &[Row] = &[
         leaves: Some("tree"),
         given: [Waits, Waits],
         again: Some([Pinned, Waits]),
-        anew: Some([Pinned, Unpinned]),
         ..ROW
     },
     Row {
@@ -470,7 +465,6 @@ const ROWS: &[Row] = &[
         files: [&[("main", Broken)], &[]],
         leaves: Some("main"),
         given: [Waits, Waits],
-        anew: Some([Unpinned, Unpinned]),
         ..ROW
     },
     Row {
@@ -479,7 +473,6 @@ const ROWS: &[Row] = &[
         files: [&[("clone", Shop), ("main", Top)], &[]],
         leaves: Some("main"),
         given: [Waits, Waits],
-        anew: Some([Unpinned, Unpinned]),
         ..ROW
     },
     Row {
@@ -790,7 +783,7 @@ impl World {
 }
 
 /// What a launch, a worker and a launch once more are given in `place`.
-fn sides(watching: &Watching, facts: &Facts, place: &Place) -> [OfRoutes; 3] {
+pub(super) fn sides(watching: &Watching, facts: &Facts, place: &Place) -> [OfRoutes; 3] {
     let launch = || {
         let checkouts = watching.checkouts(None);
         let _ = checkouts.below(&place.folder);
@@ -825,7 +818,7 @@ fn by_hive(watching: &Watching, facts: &Facts, place: &Place) -> Option<OfRoutes
 }
 
 /// What the words before a launch say of one in `place`.
-fn words(world: &World, facts: &Facts, place: &Place) -> OfRoutes {
+pub(super) fn words(world: &World, facts: &Facts, place: &Place) -> OfRoutes {
     let of_the_home = OfFiles::read(&world.hive(), ids(), &FilesOnDisk, None);
     let files = of_the_home.with_the_kept(ANSWERED);
     let files = files.with_that_of(&place.folder, &FilesOnDisk);
@@ -842,9 +835,22 @@ fn is(given: &OfRoutes) -> Is {
 }
 
 /// The disk, on which one folder gives no answer until it is let.
-struct Silent {
+pub(super) struct Silent {
     folder: Folder,
     answers: AtomicBool,
+}
+
+impl Silent {
+    pub(super) fn of(folder: &Path) -> Self {
+        Self {
+            folder: text(folder),
+            answers: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn answers(&self) {
+        self.answers.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Resolve for Silent {
@@ -1005,8 +1011,9 @@ fn a_session_that_moves_its_checkout_and_leaves_a_link_waits_as_before() {
     }
 }
 
-/// As before, and the work runs in the copy itself. A worker is asked by the checkout at the link at once. The decisions
-/// of shadow mode know where that one leads from the next change of a file on, and after a restart.
+/// As before, and the work runs in the copy itself. A worker is asked by the checkout at the link at once. So are the
+/// decisions of shadow mode once a session started in the copy whose file does not load. Else they know where the link
+/// leads from the next change of a file on, and after a restart.
 #[test]
 fn work_in_the_copy_to_which_a_link_in_the_old_place_leads_waits() {
     for starts_again in [false, true] {
@@ -1029,8 +1036,9 @@ fn work_in_the_copy_to_which_a_link_in_the_old_place_leads_waits() {
             drop(watching);
             watching = world.start_on_disk().0;
         } else {
-            let [shadow, worker, _] = given(&watching);
-            assert_eq!([shadow, worker], [Unpinned, Waits], "{RULE}");
+            let asks = || (watching.checkouts(None).policies()).policy(&first, Some(&place.folder));
+            assert_eq!(is(&asks()), Unpinned, "no session started there: {RULE}");
+            assert_eq!(given(&watching), [Waits; 3], "{RULE}");
             let another = format!("id = \"{}\"\n", id(ANOTHER));
             world.write("hive-home/projects/another/project.toml", &another);
         }
@@ -1265,7 +1273,7 @@ fn a_launch_and_a_worker_wait_or_go_by_the_same_ways_in_each_state_of_the_files(
         }
         let (mut watching, _) = world.start_on_disk();
         world.scan(&mut watching);
-        let given = row.anew.or(row.again).unwrap_or(row.given);
+        let given = row.again.unwrap_or(row.given);
         ask(&watching, "of before, after a restart", &first, given[0]);
         ask(&watching, "of after, after a restart", &later, given[1]);
         // No session starts in a folder that is gone.

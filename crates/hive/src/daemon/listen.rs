@@ -3339,8 +3339,10 @@ async fn asked(hub: Arc<Mutex<Hub<SqliteStore>>>, firing: Outside, seams: Arc<dy
 /// holds the rule of the router (`placing/learning.rs`), and the registry reads the folders that the person
 /// confirmed with the standing rules of the inbox and that do not load. After a scan that changed no file the
 /// daemon looks at the folders of the projects again (`inbox/confirmed.rs`); without a confirmation it does
-/// neither. `rules` take their file again on the same thread, with no lock of the hub held, as they write
-/// their table, and what they say of it is said ([`scanned`]). It runs until the runtime of the serving ends;
+/// neither. Where a checkout is gone with its folder, the hub is asked before a scan which sessions are filed
+/// under no project (`defined/kept.rs`), at most once a minute. `rules` take their file again on the same
+/// thread, with no lock of the hub held, as they write their table, and what they say of it is said
+/// ([`scanned`]). It runs until the runtime of the serving ends;
 /// a scan that panicked ends it, and the panic is said as every panic is.
 /// A home that is not the daemon's any more, as `stands` says, ends it as well ([`scanned_at_home`]).
 async fn scan_on_the_clock(
@@ -3366,6 +3368,13 @@ async fn scan_on_the_clock(
         let folders = on_the_hub(&hub, |hub| hub.folders_to_load())
             .await
             .flatten();
+        if watching.asks_for_the_unfiled()
+            && let Some(unfiled) = on_the_hub(&hub, |hub| hub.unfiled_sessions())
+                .await
+                .flatten()
+        {
+            watching.hears(&unfiled);
+        }
         let (rules, stands) = (rules.clone(), Arc::clone(&stands));
         let job = move || {
             let scan =

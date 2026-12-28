@@ -1049,6 +1049,69 @@ fn a_restart_ends_no_wait_for_a_checkout_that_lost_its_project_file() {
     serving.stop();
 }
 
+/// A session starts in a checkout whose project file does not load, so it is filed under no project, and the checkout
+/// moves away. The daemon says that the session waits for it, and so does the next one, since the home keeps such a
+/// checkout while the log knows a session of it that lives, and for a time after its end (`daemon/defined/kept.rs`).
+#[test]
+fn a_restart_forgets_no_checkout_that_is_gone_while_a_session_of_it_lives() {
+    let work = Home::new("registry-gone-work").expect("a folder of the work of the test");
+    let shop = work.folder().join("shop");
+    write(&shop, ".hive/project.toml", "id = ");
+    let hook = |event: &str| {
+        serde_json::json!({
+            "hook_event_name": event,
+            "session_id": "s1",
+            "cwd": shop.display().to_string(),
+            "source": "startup",
+            "reason": "exit",
+        })
+    };
+    let serving = Serving::start(Home::new("registry-gone").expect("a home of the test"));
+    serving.hook(&hook("SessionStart"));
+    // What the file says of the checkout: whether it is gone, and whether a time ends that.
+    let kept = |serving: &Serving| {
+        let text = std::fs::read(serving.home.folder().join("checkouts.json")).ok()?;
+        let kept: Value = serde_json::from_slice(&text).ok()?;
+        let shop = kept["checkouts"].as_array()?.first()?.clone();
+        Some((!shop["gone"].is_null(), !shop["until"].is_null()))
+    };
+    let waits = |serving: &Serving, for_what: &dyn Fn(&Serving) -> bool, what: &str| {
+        let bound = Deadline::after(WAIT);
+        while !for_what(serving) {
+            assert!(
+                !bound.passed(),
+                "{what} within {WAIT:?}: {:?}",
+                kept(serving)
+            );
+            serving.past_the_next_scan();
+            pause(Duration::from_millis(20));
+        }
+    };
+    waits(
+        &serving,
+        &|serving| kept(serving) == Some((false, false)),
+        "it is kept",
+    );
+    std::fs::rename(&shop, work.folder().join("left")).expect("the checkout moves");
+    let said = |serving: &Serving| {
+        let text = serving.said.text();
+        text.contains("is gone with its folder, and 1 sessions that began in it")
+    };
+    waits(&serving, &said, "the daemon says it");
+    assert_eq!(kept(&serving), Some((true, false)));
+
+    let serving = serving.restarted();
+    waits(&serving, &said, "the next daemon says it");
+    assert_eq!(kept(&serving), Some((true, false)));
+    serving.hook(&hook("SessionEnd"));
+    waits(
+        &serving,
+        &|serving| kept(serving) == Some((true, true)),
+        "its end is seen",
+    );
+    serving.stop();
+}
+
 /// A file of one rule, `name`, that refuses the call of a tool and closes its point while the
 /// daemon does not answer.
 fn a_rule(name: &str) -> String {

@@ -421,6 +421,68 @@ fn a_run_is_filed_by_its_real_folder() {
     );
 }
 
+/// Until when the home keeps a checkout that is gone hangs on the sessions that are filed under no project
+/// (`defined/kept.rs`). The hub gives each with its folder as it came, and says so where nobody knows that. A hub that
+/// took nothing of the log yet knows none, and does not say that there is none. A folder on another node is none of here.
+#[test]
+fn the_sessions_that_are_filed_under_no_project_are_told_with_their_folders_as_they_came() {
+    let mut first = hubbed(Vec::new(), Some(guard()));
+    assert!(first.hub.unfiled_sessions().is_none(), "nothing was read");
+    let plain = json!({ "source": "startup", "session_id": "s2", "cwd": "/srv/plain" });
+    let ends = json!({ "reason": "exit", "session_id": "s2", "cwd": "/srv/plain" });
+    post(&mut first, 1, "SessionStart", plain);
+    post(&mut first, 2, "SessionEnd", ends);
+    let masked = json!({ "source": "startup" });
+    post(&mut first, 3, "SessionStart", masked);
+    let home = Home::new("masked-unfiled").expect("a home of the test");
+    let shop = home.folder().join(TOOL).join("shop");
+    std::fs::create_dir_all(&shop).expect("the folder of the session");
+    let project = ProjectId::new(first.hub.clock.now(), [5; 10]);
+    first.hub.declare(Arc::new(Real(project)));
+    let of_a_project = json!({ "source": "startup", "session_id": "s3", "cwd": shop });
+    post(&mut first, 4, "SessionStart", of_a_project);
+    assert!(filed(&first).contains(&project), "the premise");
+
+    let told = |hubbed: &Hubbed| {
+        let told = hubbed.hub.unfiled_sessions().expect("the log is read");
+        let mut told: Vec<_> = (told.into_iter())
+            .map(|one| {
+                let began = one.began.unix_millis() - 1_893_484_800_000;
+                let ended = one
+                    .ended
+                    .map(|ended| ended.unix_millis() - 1_893_484_800_000);
+                // Windows spells what does not stand there with its own strokes.
+                let folders = one.folders.map(|folders| {
+                    let folders = folders.iter().map(|one| one.as_str().replace('\\', "/"));
+                    folders.collect::<Vec<_>>()
+                });
+                (began, ended, folders)
+            })
+            .collect();
+        told.sort_by_key(|(began, ..)| *began);
+        told
+    };
+    let plain = (1_000, Some(2_000), Some(vec!["/srv/plain".to_owned()]));
+    let masked = Some(vec![format!("/srv/{VALUE}/shop")]);
+    assert_eq!(told(&first), [plain.clone(), (3_000, None, masked)]);
+    let again = hubbed(first.texts(), Some(guard()));
+    assert_eq!(
+        told(&again),
+        [plain, (3_000, None, None)],
+        "after a restart"
+    );
+    let here = first.hub.installation.node.to_string();
+    let there = NodeId::new(first.hub.clock.now(), [6; 10]).to_string();
+    let texts = first.texts().into_iter();
+    let texts = texts.map(|text| text.replace(&here, &there)).collect();
+    let none = Some(Vec::new());
+    assert_eq!(
+        told(&hubbed(texts, Some(guard()))),
+        [(1_000, Some(2_000), none.clone()), (3_000, None, none)],
+        "on another node"
+    );
+}
+
 /// The run of a session that its stream tells first is filed by its real folder too.
 #[test]
 fn a_run_of_a_stream_is_filed_by_its_real_folder() {
