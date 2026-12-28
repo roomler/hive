@@ -7,6 +7,7 @@ mod fake;
 #[path = "../../src/backends/system/linux/calls.rs"]
 #[allow(dead_code, reason = "the test needs one of them")]
 mod of_the_store;
+mod relay;
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _};
@@ -808,6 +809,20 @@ fn only_a_bus_with_no_service_is_no_store_and_a_service_that_refuses_is_a_refusa
     };
     assert_eq!(backends.default_kind(), BackendKind::System);
     assert!(backends.of(backends.default_kind()).is_err());
+}
+
+/// RUSTSEC-2026-0724: such a message cut the store off from the bus, and each call after it failed.
+#[test]
+fn a_message_with_an_unknown_header_field_leaves_the_store_on_the_bus() {
+    let service = PrivateService::start("unknown-field", Starts::Nothing);
+    let _fake = Fake::serve(&service.address, Setting::default());
+    let scratch = Scratch::new("unknown-field-relay");
+    let path = scratch.path().join("bus");
+    relay::start(&path, &service.address);
+    let place = SystemPlace::Bus(format!("unix:path={}", path.display()));
+    let store = system::open(&place, Interaction::Refused).unwrap();
+    let kept = entry(&fresh_vault(), "vault:stores/unknown-field");
+    store.get(&kept).unwrap();
 }
 
 #[test]
