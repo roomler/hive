@@ -57,6 +57,7 @@ use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, SeededEntropy, SimulatedClock};
 use hive_core::cost::{Count, Money};
 use hive_core::event::permission::{PermissionVerdict, Requested};
+use hive_core::event::session::Started;
 use hive_core::event::{
     Data, Event, EventFields, EventId, EventKey, KindName, ReadEvent, Source, budget, run, turn,
 };
@@ -84,6 +85,7 @@ use hive_testkit::runner::process::Deadline;
 use hive_vault::matcher::{MatchKey, Matcher};
 
 use super::keeper::{HELPER, ONE_THREAD, ROLE};
+use super::spawn::{MISHEARD, MISHEARD_HELPER};
 use super::tree::{WAIT, gone_within, the_orphan};
 
 /// The version of the fake harness, which the declaration tests.
@@ -2153,6 +2155,102 @@ fn a_launch_is_under_way_until_its_harness_is_recorded() {
     assert!(folder.join(TREE).exists(), "nothing names its harness");
 }
 
+/// A launch whose keeper recorded the harness and then answers nothing, until the daemon gives it up at a step of the
+/// test: the part, the session, the record, and the file with whose sight that step comes.
+fn launch_of_a_misheard_keeper(
+    home: &Home,
+    daemon: &Daemon,
+    kit: &Path,
+) -> (Launched, SessionId, Record, PathBuf) {
+    let goes = home.folder().join("goes");
+    let mut keeper = helper(kit, AGAIN_MOST);
+    keeper.words[0] = MISHEARD_HELPER.into();
+    keeper.vars.push((MISHEARD.into(), goes.clone().into()));
+    let mut launched = part_kept_by(
+        every_seam(home.folder()),
+        &Arc::new(Taken::default()),
+        keeper,
+    );
+    daemon.start(&mut launched);
+    let body = launch_body("Pick the apples.");
+    let session = daemon
+        .ask(&launched, "sessions.launch", None, &body)
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+        .expect("a launch names its session");
+    let mut record = None::<Record>;
+    daemon.within("its keeper records the harness", || {
+        let folder = kept_folders(home.folder()).remove(&session);
+        let bytes = folder.and_then(|folder| std::fs::read(folder.join(TREE)).ok());
+        record = bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        record.is_some()
+    });
+    let begins = launched.beginning().remove(&session);
+    assert!(matches!(begins, Some(Begins::Under { .. })), "{begins:?}");
+    (launched, session, record.expect("the record"), goes)
+}
+
+/// The keeper of a launch does not answer once it started the harness, and the daemon ends it. The harness is ended
+/// with it, and the launch is then recorded as one that did not begin, and its run with it: nobody is told of an end
+/// while something of the session runs.
+#[test]
+fn a_launch_whose_keeper_does_not_answer_ends_with_nothing_that_runs() {
+    let home = Home::new("launched-part-misheard").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let daemon = Daemon::new(home.folder()).with_kit(&kit, turns(1));
+    let (launched, session, record, goes) = launch_of_a_misheard_keeper(&home, &daemon, &kit);
+    let runs = || hive_testkit::fake::orphan::runs(record.harness).expect("the system tells it");
+    assert!(runs(), "the harness is not there");
+    std::fs::write(&goes, "").expect("the word of the test");
+    daemon.within("the launch is recorded as one that did not begin", || {
+        let is_told = !ends(&daemon).is_empty();
+        assert!(!is_told || !runs(), "an end is told while the harness runs");
+        is_told && launched.beginning().is_empty()
+    });
+    assert_eq!(ends(&daemon), ["lost"]);
+    assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted]);
+    assert_eq!(launched.held(), [], "the session {session} is held");
+    let said = daemon.diagnosed();
+    let words = format!(
+        "the keeper was ended; the harness that its record names, the process {}, runs no more",
+        record.harness
+    );
+    assert!(said.contains(&words), "{said}");
+}
+
+/// The daemon is killed after it ended such a keeper and before the log took the end of the launch. The next start
+/// records it, though the stream that the keeper made is there.
+#[test]
+fn a_launch_that_failed_and_was_not_recorded_so_is_recorded_by_the_next_start() {
+    let home = Home::new("launched-part-misheard-cut").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let mut daemon = Daemon::new(home.folder()).with_kit(&kit, turns(1));
+    let refusing = TakesNoEvent::before(&daemon.memory);
+    daemon.writer = Arc::clone(&refusing) as Arc<dyn Write>;
+    let (launched, session, _, goes) = launch_of_a_misheard_keeper(&home, &daemon, &kit);
+    refusing.refuses.store(true, Ordering::SeqCst);
+    std::fs::write(&goes, "").expect("the word of the test");
+    daemon.within("the log refuses the end", || {
+        daemon.diagnosed().contains("is not recorded yet")
+    });
+    assert_eq!(
+        launched.beginning(),
+        BTreeMap::from([(session, Begins::NotYet)]),
+        "nothing of it runs, and the log holds no end of it"
+    );
+    drop(launched);
+    refusing.refuses.store(false, Ordering::SeqCst);
+    assert_eq!(ends(&daemon), Vec::<String>::new());
+    let mut next = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut next);
+    daemon.within(
+        "the next start records it: look at not_begun_in in crates/hive/src/daemon/launched/part.rs",
+        || ends(&daemon) == ["lost"],
+    );
+    assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted]);
+}
+
 /// A profile on which nothing may start any more once the launch is recorded.
 struct Changed(Folders);
 
@@ -3092,6 +3190,8 @@ fn the_run_of_a_stopped_launch_that_never_began_ends_at_the_next_start() {
     daemon.memory.run(|writing| {
         writing.writer().append(stop).expect("the store takes it");
     });
+    // The next start reads what is committed, which the next job does.
+    daemon.memory.run(|_| ());
     let entry = std::fs::read_dir(home.folder().join(LAUNCHING))
         .expect("the folder")
         .flatten()
@@ -3405,6 +3505,110 @@ fn a_launch_recorded_and_not_begun_at_a_kill_is_said_once_by_the_next_start() {
         kept_folders(home.folder()).is_empty(),
         "it is launched again"
     );
+}
+
+/// The text of the start of the session of the launch `record`, which its harness names `harness_id`.
+fn start_text(record: &Event, harness_id: ExternalId) -> String {
+    let start = Event::new(EventFields {
+        id: EventId::derived(&EventKey {
+            session: record.session.expect("a session"),
+            kind: KindName::of::<Started>(),
+            harness_id: harness_id.clone(),
+        }),
+        data: Data::SessionStarted(Started {
+            harness: harness(),
+            workspace: WorkspaceId::new(at(), [97; RANDOM_BYTES]),
+            harness_id: Some(harness_id),
+        }),
+        actor: None,
+        ..(**record).clone()
+    });
+    serde_json::to_string(&start.expect("the start of the session")).expect("JSON")
+}
+
+/// The file of a launch could not be removed as its session began, and is there still at a start after that session ran
+/// and ended: it is dropped, and no end is recorded of a session and a run that had theirs.
+#[test]
+fn a_launch_whose_session_ran_and_ended_is_not_said_as_one_that_did_not_begin() {
+    let home = Home::new("launched-part-left").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(1));
+    daemon.within("the launch is kept no longer", || {
+        left_launching(home.folder()) == 0
+    });
+    let launch = of_kind(&daemon, "session.launched").remove(0);
+    let name = folder.file_name().and_then(|name| name.to_str());
+    let harness_id = ExternalId::from_reported(name.expect("a name")).expect("an id");
+    let start = vec![start_text(&launch, harness_id.clone())];
+    daemon.memory.run(|writing| {
+        writing.writer().append(start).expect("the store takes it");
+    });
+    daemon
+        .ask(&launched, "sessions.prompt", Some(session), &text(COUNT))
+        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    daemon.within("the session ends", || !ends(&daemon).is_empty());
+    drop(launched);
+    let mut next = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut next);
+    daemon.within("the next start lets the session go", || {
+        next.held().is_empty() && !folder.join(KEPT).exists()
+    });
+    drop(next);
+    let ended = ends(&daemon);
+    let left = Launching {
+        event: launch.id,
+        end: EventId::new(at(), [78; RANDOM_BYTES]),
+        run_end: Some(EventId::new(at(), [79; RANDOM_BYTES])),
+        node: launch.node,
+        session,
+        run: launch.run.expect("a run"),
+        agent: launch.agent.expect("an agent"),
+        harness_id: Some(harness_id),
+    };
+    let file = home.folder().join(LAUNCHING).join("left.json");
+    std::fs::write(file, serde_json::to_vec(&left).expect("JSON")).expect("the file");
+    let mut again = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut again);
+    daemon.within("the launch is kept no longer", || {
+        left_launching(home.folder()) == 0
+    });
+    let says = "look at ran_and_ended in crates/hive/src/daemon/launched/part.rs";
+    assert_eq!(ends(&daemon), ended, "{says}");
+    assert_eq!(run_ends(&daemon), [], "{says}");
+    let said = daemon.diagnosed();
+    assert!(!said.contains("never began"), "{said}");
+}
+
+/// A launch that failed after its harness said that it started, and whose end the log did not take, has a start and no
+/// end: the next start records that it did not begin.
+#[test]
+fn a_launch_that_failed_after_the_start_of_its_session_is_recorded_by_the_next_start() {
+    let home = Home::new("launched-part-start-alone").expect("a folder");
+    let kit = installed(home.folder());
+    let daemon = Daemon::new(home.folder());
+    launch_cut(&daemon, &kit, &daemon.memory);
+    let kept = std::fs::read_dir(home.folder().join(LAUNCHING))
+        .expect("the folder")
+        .flatten()
+        .next()
+        .expect("the launch is kept");
+    let kept: Launching =
+        serde_json::from_slice(&std::fs::read(kept.path()).expect("the file")).expect("a launch");
+    let launch = of_kind(&daemon, "session.launched").remove(0);
+    let start = vec![start_text(&launch, kept.harness_id.expect("an id"))];
+    daemon.memory.run(|writing| {
+        writing.writer().append(start).expect("the store takes it");
+    });
+    // The next start reads what is committed, which the next job does.
+    daemon.memory.run(|_| ());
+    let mut next = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut next);
+    daemon.within("the launch is kept no longer", || {
+        left_launching(home.folder()) == 0
+    });
+    assert_eq!(ends(&daemon), ["lost"]);
+    assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted]);
 }
 
 /// A launch whose record the log does not hold did nothing and says nothing.
@@ -7862,7 +8066,6 @@ fn closed_unasked(source: Source, unread: usize) {
         asks("call-2", &"B".repeat(300)),
         asks("call-3", "Bash"),
         asks(&"z".repeat(300), "Bash"),
-        // The last that closes, so that the others were looked for once it is said.
         asks("call-4\nof two lines", "Bash"),
         Step::Stop,
         Step::Await(Awaited::FollowUp),
@@ -7908,7 +8111,8 @@ fn closed_unasked(source: Source, unread: usize) {
         "the daemon's log says that nobody was asked: look at say_unasked in crates/hive/src/daemon/launched/part.rs",
         || {
             pass();
-            says(r"call-4\nof two lines") > 0
+            // They are said in the order of their ids, so the one that is too long comes last, where it is said.
+            says(r"call-4\nof two lines") > 0 && says(&"z".repeat(ExternalId::MAX_LEN)) == unread
         },
     );
     pass();

@@ -75,6 +75,15 @@ fn bounds() -> Bounds {
     }
 }
 
+/// The variable by which [`keeper`] stands as it writes down which process the harness is, until a line of the test.
+const STANDS: &str = "HIVE_LAUNCHED_TREE_STANDS";
+
+/// What it says before the error with which the harness did not start.
+const STARTED: &str = "the start gave: ";
+
+/// The line at which it cannot write that down.
+const CANNOT: &str = "cannot";
+
 /// A program of the tests below, which plays the keeper of a session over the harness installed
 /// in the folder that its variable names, or over [`harness`] as [`KIND`] names it. Without its
 /// variable it passes at once.
@@ -106,19 +115,36 @@ fn keeper() {
     };
     let owned = |texts: Vec<&str>| texts.into_iter().map(str::to_owned).collect::<Vec<_>>();
     let nothing = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let mut tree = holder
-        .start(Start {
-            program: &program,
-            args: &owned(args),
-            dir: &std::env::current_dir().expect("a working folder"),
-            remove: &owned(remove),
-            set: &set,
-            errors: File::options()
-                .write(true)
-                .open(nothing)
-                .expect("the null device"),
-        })
-        .unwrap_or_else(|error| panic!("the keeper starts the harness: {error}"));
+    let start = Start {
+        program: &program,
+        args: &owned(args),
+        dir: &std::env::current_dir().expect("a working folder"),
+        remove: &owned(remove),
+        set: &set,
+        errors: File::options()
+            .write(true)
+            .open(nothing)
+            .expect("the null device"),
+    };
+    let stands = |id| {
+        let mut line = String::new();
+        if std::env::var_os(STANDS).is_some() {
+            say(&format!("{HARNESS}{id}"));
+            let _ = std::io::stdin().read_line(&mut line);
+        }
+        if line.trim() == CANNOT {
+            return Err(std::io::Error::other(CANNOT));
+        }
+        Ok(())
+    };
+    let started = holder.start(start, &stands);
+    if std::env::var_os(STANDS).is_some() {
+        let error = started.as_ref().err().map(ToString::to_string);
+        say(&format!("{STARTED}{}", error.unwrap_or_default()));
+        // The test looks at what is left before this process ends.
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+    let mut tree = started.unwrap_or_else(|error| panic!("the keeper starts the harness: {error}"));
     let mut output = tree.harness().stdout.take().expect("the output");
     std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
     // Held open, so that the harness waits for its follow-up, until the end closes it.
@@ -332,6 +358,11 @@ impl Keeper {
     /// Starts the helper over the harness installed in `installed`, or over [`harness`] as `kind`
     /// names it.
     fn over(installed: &Path, kind: Option<&str>) -> Self {
+        Self::of(Self::command(installed, kind), 0).0
+    }
+
+    /// The command of [`Keeper::over`].
+    fn command(installed: &Path, kind: Option<&str>) -> Command {
         let mut command =
             Command::new(std::env::current_exe().expect("the path of the test executable"));
         command
@@ -340,7 +371,19 @@ impl Keeper {
         if let Some(kind) = kind {
             command.env(KIND, kind);
         }
-        Self::of(command, 0).0
+        command
+    }
+
+    /// Starts the helper over [`harness`], which writes the file `ready` once it runs, and gives it as it stands
+    /// ([`STANDS`]), with the id of the process that it is to write down.
+    fn standing(home: &Home, ready: &Path) -> (Self, u32) {
+        let kind = format!("deaf:{}", ready.display());
+        let mut command = Self::command(home.folder(), Some(&kind));
+        command.env(STANDS, "1");
+        let keeper = Self::of(command, 0).0;
+        let harness = keeper.after(HARNESS).parse().expect("the id is a number");
+        assert_eq!(runs(harness), Ok(true), "no process is there");
+        (keeper, harness)
     }
 
     /// Starts `command` with its input and output piped, with no console and these flags on
@@ -835,6 +878,35 @@ fn ended(home: &Home, way: &str) -> (String, u64) {
         "the harness ({harness}) runs on after the end"
     );
     said
+}
+
+/// No program of a session runs before its keeper has written down which process it is: a keeper that is killed as it
+/// writes leaves no process that nothing names.
+#[test]
+fn a_keeper_that_is_killed_as_it_records_the_harness_leaves_none() {
+    let home = Home::new(&word("unrecorded")).expect("a folder");
+    let ready = home.folder().join("ready");
+    let (mut keeper, harness) = Keeper::standing(&home, &ready);
+    keeper.child.kill().expect("the keeper is killed");
+    let _ = keeper.child.wait();
+    assert!(
+        gone_within(harness),
+        "the process of the harness ({harness}) outlives the keeper that did not record it: look at start in crates/hive/src/daemon/launched/start.rs"
+    );
+    assert!(!ready.exists(), "the harness ran before it was recorded");
+}
+
+/// A harness that cannot be recorded is not started, and the start gives why.
+#[test]
+fn a_harness_that_cannot_be_recorded_does_not_start() {
+    let home = Home::new(&word("not-recorded")).expect("a folder");
+    let ready = home.folder().join("ready");
+    let (mut keeper, harness) = Keeper::standing(&home, &ready);
+    let input = keeper.input.as_mut().expect("the input of the keeper");
+    writeln!(input, "{CANNOT}").expect("the word of the test");
+    assert_eq!(keeper.after(STARTED), CANNOT);
+    assert!(gone_within(harness), "its process ({harness}) stays");
+    assert!(!ready.exists(), "it ran");
 }
 
 #[test]

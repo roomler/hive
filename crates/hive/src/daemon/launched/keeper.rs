@@ -6,8 +6,9 @@
 //! The keeper answers the daemon on a port of the loopback address, which it writes with a token
 //! and a proof key of its own in [`REACH`] in the session's folder, readable by its user alone, and
 //! as one line on its standard output for the daemon that started it, and then holds its own
-//! process ([`super::tree`]), starts the harness in the tree and records the tree in [`TREE`]. It
-//! then:
+//! process ([`super::tree`]) and starts the harness in the tree, whose program runs only once the
+//! keeper recorded the tree in [`TREE`]: so a keeper that is ended at any moment leaves no harness that
+//! nothing names. It then:
 //!
 //! - appends each line that the harness writes on its standard output, whole and of any length,
 //!   to the session's stream ([`STREAM`] in the session's folder, for its user alone), and what
@@ -116,7 +117,7 @@ use hive_core::clock::Clock;
 use hive_core::time::{Duration, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use super::start::{Input, Start};
+use super::start::{Input, Known, Start};
 use super::tree::{self, Bounds, Tree};
 use crate::daemon::home::{append_own, make_own_folder, write_own_file};
 use crate::sanitizer::keeping::{Flow, Keeping, NotWhole, Sought};
@@ -495,7 +496,7 @@ impl core::fmt::Debug for Reach {
     }
 }
 
-/// The tree of a session, as its keeper records it in [`TREE`] once the harness runs: so that the
+/// The tree of a session, as its keeper records it in [`TREE`] before the harness runs its program: so that the
 /// daemon that finds the keeper gone can tell the keeper and the harness from processes that the
 /// system gave their ids again, and end what the keeper left of the tree. The daemon compares each
 /// start only for equality with the start of the process that holds the id now, never orders it
@@ -930,28 +931,30 @@ fn keep(
     write_own_file(&spec.folder, REACH, &reached)?;
     tell_reach(&reached);
     wipe(reached);
+    let known = |harness| {
+        let record = Record {
+            harness,
+            start: start_of(harness),
+            keeper_start: start_of(std::process::id()),
+            boot: boot(),
+        };
+        let recorded = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        write_own_file(&spec.folder, TREE, &recorded).map(drop)
+    };
     let started = append_own(&spec.folder.join(ERRORS)).and_then(|errors| {
         let (output, input) = io::pipe()?;
-        Ok((start(&spec, input)?, errors, output))
+        Ok((start(&spec, input, &known)?, errors, output))
     });
     // Now, and not only as the session ends.
     drop(spec.wiped());
     let (mut tree, errors, said) = match started {
         Ok(started) => started,
         Err(error) => {
-            let _ = fs::remove_file(spec.folder.join(REACH));
+            // No harness runs that was not started, and a record of one may stand already.
+            forget(&spec.folder, &Ok(None));
             return Err(error);
         }
     };
-    let record = Record {
-        harness: tree.id(),
-        start: start_of(tree.id()),
-        keeper_start: start_of(std::process::id()),
-        boot: boot(),
-    };
-    let recorded = serde_json::to_vec(&record)
-        .map_err(io::Error::other)
-        .and_then(|bytes| write_own_file(&spec.folder, TREE, &bytes));
     let output = tree.harness().stdout.take();
     let keep = Arc::new(Keep {
         token,
@@ -987,8 +990,7 @@ fn keep(
         keeping: Mutex::new(keeping),
         changed: Condvar::new(),
     });
-    let recorded = recorded.and_then(|_| keep.read_errors(said));
-    let served = recorded.and_then(|()| {
+    let served = keep.read_errors(said).and_then(|()| {
         let keep = Arc::clone(&keep);
         std::thread::Builder::new()
             .spawn(move || serve(&listener, &keep))
@@ -1047,7 +1049,7 @@ fn told_end(ending: &Ending) -> Tell {
 /// Removes what the keeper wrote in the session's `folder` as it ends: [`TREE`] where its tree
 /// ended, and then [`REACH`]. A record removed after the reach would say for a moment that a tree
 /// may run which ended; a record left after a failed end says that it may run (the module doc).
-fn forget(folder: &Path, ending: &Ending) {
+pub(super) fn forget(folder: &Path, ending: &Ending) {
     if ending.is_ok() {
         let _ = fs::remove_file(folder.join(TREE));
     }
@@ -1111,21 +1113,23 @@ fn tell_reach(reached: &[u8]) {
         .and_then(|()| output.flush());
 }
 
-/// Starts the harness of `spec` in the tree of this process, its standard error to `errors`.
-fn start(spec: &KeepSpec, errors: PipeWriter) -> io::Result<Tree> {
+/// Starts the harness of `spec` in the tree of this process once `known` wrote down which process it is, its standard
+/// error to `errors`.
+fn start(spec: &KeepSpec, errors: PipeWriter, known: Known<'_>) -> io::Result<Tree> {
     #[cfg(windows)]
     let errors = File::from(std::os::windows::io::OwnedHandle::from(errors));
     #[cfg(not(windows))]
     let errors = File::from(std::os::fd::OwnedFd::from(errors));
     let holder = tree::hold_this_process()?;
-    holder.start(Start {
+    let start = Start {
         program: &spec.program,
         args: &spec.args,
         dir: &spec.dir,
         remove: &spec.remove,
         set: &spec.set,
         errors,
-    })
+    };
+    holder.start(start, known)
 }
 
 /// Overwrites bytes that held a secret before they are let go.

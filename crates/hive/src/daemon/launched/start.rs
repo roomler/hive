@@ -18,6 +18,12 @@
 //!
 //! The harness itself holds the value for as long as it runs, as it must.
 //!
+//! No program of a session runs before its keeper has written down which process that is: a keeper can be ended at any
+//! moment, and what it started and nobody knows of could be ended by nobody. So the process of the harness is made
+//! first and waits, its id is given to who writes it down ([`Known`]), and only then does it run the program. On Linux and
+//! macOS it waits between the fork and the `execve` for a word of the keeper, and ends where the keeper is gone before
+//! it gave one. On Windows its first thread is made suspended, and the job of a keeper that is gone ends it.
+//!
 //! The calls of the system that the standard library does not give are the module's one use of
 //! unsafe code, each allowed by name with its reason.
 
@@ -58,6 +64,10 @@ impl std::fmt::Debug for Start<'_> {
             .finish()
     }
 }
+
+/// What writes down which process the harness is, by its id, before that process runs the program of the harness. Where it
+/// gives an error the harness is not started.
+pub type Known<'a> = &'a (dyn Fn(u32) -> io::Result<()> + Sync);
 
 /// The process of the harness, with its standard input and output.
 #[cfg(unix)]
@@ -172,31 +182,69 @@ fn units(text: &OsStr) -> impl Iterator<Item = Unit> + '_ {
 }
 
 /// Starts the harness, its standard input and output piped to this process: on Windows with
-/// `flags`, and on Linux and macOS as the leader of a process group of its own. The environment
-/// that was built for it is overwritten once this returns.
-pub fn start(start: Start<'_>, #[cfg(windows)] flags: u32) -> io::Result<Harness> {
+/// `flags`, and on Linux and macOS as the leader of a process group of its own. It runs its program
+/// once `known` wrote its id down (the module doc). The environment that was built for it is overwritten
+/// once this returns.
+pub fn start(
+    start: Start<'_>,
+    known: Known<'_>,
+    #[cfg(windows)] flags: u32,
+) -> io::Result<Harness> {
     let block = Block::of(std::env::vars_os(), start.remove, start.set)?;
     #[cfg(unix)]
-    return unix::start(start, block);
+    return unix::start(start, block, known);
     #[cfg(windows)]
-    windows::start(start, &block, flags)
+    windows::start(start, &block, known, flags)
 }
 
 /// The start on Linux and macOS.
 #[cfg(unix)]
 #[allow(
     unsafe_code,
-    reason = "execve between fork and exec with a block of the environment that this module holds: the standard library copies the environment and overwrites no copy"
+    reason = "execve between fork and exec with a block of the environment that this module holds, since the standard library copies the environment and overwrites no copy, and the wait of the new process before it"
 )]
 mod unix {
     use std::ffi::{CString, OsStr, c_char};
-    use std::io;
+    use std::io::{self, Read as _, Write as _};
+    use std::os::fd::{AsRawFd as _, RawFd};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::process::CommandExt as _;
     use std::process::{Command, Stdio};
     use std::ptr;
 
-    use super::{Block, Harness, Start};
+    use super::{Block, Harness, Known, Start};
+
+    /// The wait of the new process before it runs its program, by the ends of two pipes.
+    pub(super) struct Wait {
+        /// Where it says its id.
+        pub(super) says: RawFd,
+        /// Where the word comes that it is written down.
+        pub(super) word: RawFd,
+        /// The end from which that word comes, of which the new process has a copy.
+        pub(super) gives: RawFd,
+    }
+
+    impl Wait {
+        /// Says the id of this process, and waits for the word. It is an error where the word cannot come any more.
+        pub(super) fn over(&self) -> io::Result<()> {
+            // SAFETY: the calls take numbers and places of this function with their lengths, and each of them is safe
+            // between fork and exec.
+            unsafe {
+                // With its own copy open it would wait for ever for a keeper that is gone.
+                libc::close(self.gives);
+                let id = libc::getpid().to_ne_bytes();
+                if libc::write(self.says, id.as_ptr().cast(), id.len()) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut word = [0_u8; 1];
+                match libc::read(self.word, word.as_mut_ptr().cast(), 1) {
+                    1 => Ok(()),
+                    0 => Err(io::Error::from_raw_os_error(libc::ECANCELED)),
+                    _ => Err(io::Error::last_os_error()),
+                }
+            }
+        }
+    }
 
     /// What `execve` takes: the program, its arguments and its environment, each list of pointers
     /// ended by a null.
@@ -259,8 +307,15 @@ mod unix {
         }
     }
 
-    pub(super) fn start(start: Start<'_>, block: Block) -> io::Result<Harness> {
+    pub(super) fn start(start: Start<'_>, block: Block, known: Known<'_>) -> io::Result<Harness> {
         let exec = Exec::of(&start, block)?;
+        let (mut said, says) = io::pipe()?;
+        let (word, mut gives) = io::pipe()?;
+        let wait = Wait {
+            says: says.as_raw_fd(),
+            word: word.as_raw_fd(),
+            gives: gives.as_raw_fd(),
+        };
         let mut command = Command::new(start.program);
         command
             .current_dir(start.dir)
@@ -269,10 +324,35 @@ mod unix {
             .stderr(Stdio::from(start.errors))
             .process_group(0);
         // SAFETY: the closure runs in the child after the standard library set it up, and calls
-        // `execve` alone, which is safe between fork and exec: it takes no lock and no memory.
-        unsafe { command.pre_exec(move || Err(exec.now())) };
-        // The command owns the closure and with it the block, which goes with the command here.
-        command.spawn()
+        // what is safe between fork and exec alone: it takes no lock and no memory.
+        unsafe {
+            command.pre_exec(move || {
+                wait.over()?;
+                Err(exec.now())
+            })
+        };
+        std::thread::scope(|beside| {
+            // On a thread of its own, since the standard library gives the child back once it runs its program.
+            let writes = std::thread::Builder::new().spawn_scoped(beside, move || {
+                let mut id = [0; size_of::<u32>()];
+                // The pipe ends without an id where no process came as far, of which the start tells.
+                if said.read_exact(&mut id).is_err() {
+                    return Ok(());
+                }
+                known(u32::from_ne_bytes(id))?;
+                gives.write_all(&[1])
+            })?;
+            // The command owns the closure and with it the block, which goes with the command here.
+            let started = command.spawn();
+            drop(says);
+            let written = writes.join().unwrap_or_else(|_| {
+                Err(io::Error::other(
+                    "what writes down which process the harness is did not finish",
+                ))
+            });
+            // A harness that was not written down did not start for that.
+            started.map_err(|error| written.err().unwrap_or(error))
+        })
     }
 }
 
@@ -293,18 +373,18 @@ mod windows {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+        HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
-        CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-        EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
         InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-        STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
-    use super::{Block, Start};
+    use super::{Block, Known, Start};
     use crate::daemon::install::windows::argument;
 
     /// The room of each pipe of the harness in bytes, which is what the standard library gives the
@@ -476,7 +556,12 @@ mod windows {
         Ok(())
     }
 
-    pub(super) fn start(start: Start<'_>, block: &Block, flags: u32) -> io::Result<Harness> {
+    pub(super) fn start(
+        start: Start<'_>,
+        block: &Block,
+        known: Known<'_>,
+        flags: u32,
+    ) -> io::Result<Harness> {
         let (its_input, stdin) = pipe()?;
         let (stdout, its_output) = pipe()?;
         let errors = start.errors;
@@ -519,7 +604,10 @@ mod windows {
                 ptr::null(),
                 ptr::null(),
                 1,
-                flags | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                flags
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_SUSPENDED,
                 block.0.as_ptr().cast(),
                 dir.as_ptr(),
                 (&raw const startup).cast(),
@@ -529,10 +617,25 @@ mod windows {
         if made == 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: the call gave a handle of the thread, which nothing uses, and one of the
-        // process, which nothing else owns.
-        unsafe { CloseHandle(started.hThread) };
-        let process = unsafe { OwnedHandle::from_raw_handle(started.hProcess) };
+        // SAFETY: the call gave a handle of the thread and one of the process, which nothing else owns.
+        let (thread, process) = unsafe {
+            (
+                OwnedHandle::from_raw_handle(started.hThread),
+                OwnedHandle::from_raw_handle(started.hProcess),
+            )
+        };
+        let runs = known(started.dwProcessId).and_then(|()| {
+            // SAFETY: the handle is the thread's own, and open.
+            match unsafe { ResumeThread(thread.as_raw_handle()) } {
+                u32::MAX => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        });
+        if let Err(error) = runs {
+            // SAFETY: the handle is the process's own, and open. It ran nothing yet.
+            unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+            return Err(error);
+        }
         Ok(Harness {
             id: started.dwProcessId,
             process,
@@ -559,6 +662,28 @@ mod tests {
         #[cfg(windows)]
         let text = String::from_utf16(&block.0).map_err(io::Error::other)?;
         Ok(text.replace('\0', "|"))
+    }
+
+    /// A process that cannot say its id, or cannot hear the word that this is written down, does not run its program.
+    #[cfg(unix)]
+    #[test]
+    fn a_wait_whose_pipes_fail_is_an_error() {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+
+        let (word, mut gives) = io::pipe().expect("a pipe");
+        gives.write_all(&[1]).expect("the word");
+        let word = word.as_raw_fd();
+        let closed = -1;
+        for (says, word) in [(closed, word), (gives.as_raw_fd(), closed)] {
+            let wait = unix::Wait {
+                says,
+                word,
+                gives: closed,
+            };
+            let error = wait.over().expect_err("its pipe is closed").raw_os_error();
+            assert_eq!(error, Some(libc::EBADF), "{says} {word}");
+        }
     }
 
     /// The block holds the variables of this process but those removed, and those set in the place
@@ -620,6 +745,7 @@ mod tests {
                     .open("NUL")
                     .expect("the null device"),
             },
+            &|_| Ok(()),
             windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
         )
         .expect("the program starts");
@@ -689,6 +815,7 @@ mod tests {
                     .open("NUL")
                     .expect("the null device"),
             },
+            &|_| Ok(()),
             windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
         )
         .expect("the program starts");

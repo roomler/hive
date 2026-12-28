@@ -6,7 +6,7 @@
 //! that gives up says so in the log, without the token, and one whose keeper ended while its
 //! follow was broken reads the rest of the stream from its file; the asks again are paced and
 //! counted by the daemon's clock; a keeper that tells no reach within the wait, and one whose first
-//! follow failed, is killed.
+//! follow failed, is killed, and nothing of its session runs once the start gives its error.
 //!
 //! Each keeper is the helper of [`super::keeper`], which runs the keeper's function, as the
 //! program runs it in its mode `keep`, or a fake keeper of this file ([`fake_keeper`]).
@@ -20,7 +20,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hive::daemon::diagnostics::Diagnostics;
-use hive::daemon::launched::keeper::{Ask, REACH, Reach, STREAM, TREE, Tell, write_tell};
+use hive::daemon::launched::keeper::{
+    Ask, REACH, Reach, Record, STREAM, TREE, Tell, boot, start_of, write_tell,
+};
 use hive::daemon::launched::spawn::{AGAIN_PACE, Given, KeeperSpawn, seek};
 use hive::daemon::sources::SystemClock;
 use hive::sanitizer::allowed::AllowKey;
@@ -95,10 +97,15 @@ fn heard() -> (Arc<dyn Lines>, Hears) {
 
 /// The spawn of the daemon, whose keepers are the helper of this executable.
 fn spawn() -> KeeperSpawn {
+    spawn_as(HELPER)
+}
+
+/// The spawn of the daemon, whose keepers are the helper `name` of this executable.
+fn spawn_as(name: &str) -> KeeperSpawn {
     KeeperSpawn::new(
         std::env::current_exe().expect("the path of the test executable"),
         vec![
-            HELPER.into(),
+            name.into(),
             "--exact".into(),
             "--ignored".into(),
             ONE_THREAD.into(),
@@ -141,6 +148,9 @@ const FAKE: &str = "HIVE_LAUNCHED_FAKE_KEEPER";
 /// The variable that names the file into which the fake keeper writes its id.
 const FAKE_ID: &str = "HIVE_LAUNCHED_FAKE_KEEPER_ID";
 
+/// The variable that names the file into which it writes its reach, as a keeper does before it tells it.
+const FAKE_REACH: &str = "HIVE_LAUNCHED_FAKE_KEEPER_REACH";
+
 /// The name of the fake keeper in this executable.
 const FAKE_HELPER: &str = "spawn::fake_keeper";
 
@@ -160,13 +170,11 @@ fn fake_keeper() {
     }
     if role == "closed" {
         end_the_line_of_the_harness();
-        let reach = Reach {
-            port: NOBODYS,
-            token: "d4".repeat(32),
-            proof: ProofKey::from_bytes([0x3c; 32]),
-            keeper: std::process::id(),
-            since: Timestamp::MIN,
-        };
+        let reach = no_reach();
+        if let Some(file) = std::env::var_os(FAKE_REACH) {
+            let written = serde_json::to_vec(&reach).expect("JSON");
+            std::fs::write(file, written).expect("the reach is written");
+        }
         let mut output = std::io::stdout().lock();
         serde_json::to_writer(&mut output, &reach).expect("the reach is told");
         output
@@ -214,6 +222,23 @@ fn gone_soon(id: u32) -> bool {
     }
 }
 
+/// A program that plays a harness, which its keeper started as the leader of a group of its own and which runs until
+/// it is ended.
+fn a_harness() -> std::process::Child {
+    let mut command = std::process::Command::new(
+        std::env::current_exe().expect("the path of the test executable"),
+    );
+    command
+        .args([FAKE_HELPER, "--exact", "--ignored", ONE_THREAD])
+        .env(FAKE, "silent")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    command.spawn().expect("a program that runs")
+}
+
 /// The id that the fake keeper wrote into `file`.
 fn fake_id(file: &Path) -> u32 {
     std::fs::read_to_string(file)
@@ -223,12 +248,35 @@ fn fake_id(file: &Path) -> u32 {
         .expect("an id")
 }
 
+/// A keeper that is late with its reach may have started the harness as the daemon gives it up: a harness that it
+/// recorded is ended with it.
 #[test]
 fn a_keeper_that_tells_no_reach_within_the_wait_is_killed() {
     let home = Home::new("launched-spawn-silent").expect("a folder");
     let id = home.folder().join("keeper.id");
     let (lines, _heard) = heard();
-    let started = fake_spawn("silent", &id).start(&plan(home.folder(), &home), lines);
+    let plan = plan(home.folder(), &home);
+    let mut harness = a_harness();
+    let record = Record {
+        harness: harness.id(),
+        start: start_of(harness.id()),
+        keeper_start: None,
+        boot: boot(),
+    };
+    std::fs::create_dir_all(&plan.folder).expect("the folder of the session");
+    std::fs::write(
+        plan.folder.join(TREE),
+        serde_json::to_vec(&record).expect("JSON"),
+    )
+    .expect("the record of the keeper");
+    let started = fake_spawn("silent", &id).start(&plan, lines);
+    // By its state: a process has ended a moment before the last of its threads lets it be waited for.
+    let runs = !gone(harness.id());
+    let _ = harness.kill().and_then(|()| harness.wait());
+    assert!(
+        !runs && !plan.folder.join(TREE).exists(),
+        "the harness of a keeper that was killed runs on: look at keeper in crates/hive/src/daemon/launched/spawn.rs"
+    );
     assert!(
         started
             .as_ref()
@@ -268,21 +316,259 @@ fn the_variables_that_a_session_does_not_get_are_named_in_the_log() {
     assert!(line.contains("ORCHARD_KEY, ORCHARD_TOKEN"), "{line}");
 }
 
+/// A keeper that hangs before it started anything is killed as well, and the reach that it wrote goes: nothing says then
+/// that something of the session may run.
 #[test]
 fn a_start_whose_first_follow_failed_kills_its_keeper() {
     let home = Home::new("launched-spawn-unfollowed").expect("a folder");
     let id = home.folder().join("keeper.id");
     let (lines, _heard) = heard();
-    let started = fake_spawn("closed", &id).start(&plan(home.folder(), &home), lines);
+    let plan = plan(home.folder(), &home);
+    std::fs::create_dir_all(&plan.folder).expect("the folder of the session");
+    let started = fake_spawn("closed", &id)
+        .with_var(FAKE_REACH, plan.folder.join(REACH))
+        .start(&plan, lines);
     assert!(
         started.is_err(),
         "a start whose keeper's port refuses its first follow was taken for started: {started:?}"
     );
     let keeper = fake_id(&id);
+    assert!(!plan.folder.join(REACH).exists(), "the reach stays");
     assert!(
-        gone_soon(keeper),
+        gone(keeper),
         "the keeper of a start whose first follow failed runs on ({keeper}): look at start in crates/hive/src/daemon/launched/spawn.rs"
     );
+}
+
+/// The variable that makes [`misheard_keeper`] play its part, and that names the file at whose sight the first
+/// follow of its start fails.
+pub(super) const MISHEARD: &str = "HIVE_LAUNCHED_MISHEARD";
+
+/// The variable by which it takes the asks after that follow all the same, which names the folder of its session.
+const HEARS_AFTER: &str = "HIVE_LAUNCHED_MISHEARD_HEARS";
+
+/// The name of [`misheard_keeper`] among the tests of the executable.
+pub(super) const MISHEARD_HELPER: &str = "spawn::misheard_keeper";
+
+/// A program of the tests below: a real keeper, whose own word of where it is reached is not read, since it does
+/// not begin a line. Once the file that its variable names is there, it says another reach, at which the first
+/// follow of its start fails: so the test chooses the step at which the daemon gives the keeper up, as it does with
+/// one that answers nothing in time. The port of that reach refuses every ask, or, where the other variable is set,
+/// the first one alone. Without its variable it passes at once.
+#[test]
+#[ignore = "a helper program that the tests of this file start; it does nothing without its variable"]
+fn misheard_keeper() {
+    let Some(goes) = std::env::var_os(MISHEARD).map(PathBuf::from) else {
+        return;
+    };
+    let say = |words: &str| {
+        let mut output = std::io::stdout().lock();
+        let said = output.write_all(words.as_bytes());
+        said.and_then(|()| output.flush()).expect("it is said");
+    };
+    say("its own word: ");
+    std::thread::spawn(move || {
+        let deadline = Deadline::after(HELPER_MOST);
+        let (_open, pause) = mpsc::channel::<()>();
+        while !goes.exists() && !deadline.passed() {
+            let _ = pause.recv_timeout(Duration::from_millis(20));
+        }
+        let mut reach = no_reach();
+        let mut takes = None;
+        if let Some(folder) = std::env::var_os(HEARS_AFTER).map(PathBuf::from) {
+            let own = std::fs::read(folder.join(REACH)).expect("its own reach");
+            reach = serde_json::from_slice(&own).expect("a reach");
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+            let keeper = std::mem::replace(&mut reach.port, port_of(&listener));
+            takes = Some((listener, keeper));
+        }
+        let told = serde_json::to_string(&reach).expect("JSON");
+        say(&format!("\n{told}\n"));
+        if let Some((listener, keeper)) = takes {
+            let (mut first, _) = listener.accept().expect("the first follow");
+            let mut nonce = String::new();
+            let _ = BufReader::new(&first).read_line(&mut nonce);
+            first.write_all(b"{}\n").expect("no proof");
+            drop(first);
+            let (asks, _) = listener.accept().expect("the end");
+            let keeper = TcpStream::connect((Ipv4Addr::LOCALHOST, keeper)).expect("the keeper");
+            std::thread::scope(|both| {
+                both.spawn(|| std::io::copy(&mut &asks, &mut &keeper));
+                both.spawn(|| std::io::copy(&mut &keeper, &mut &asks));
+            });
+        }
+    });
+    super::keeper::keeps();
+}
+
+/// The port of `listener`.
+fn port_of(listener: &TcpListener) -> u16 {
+    listener.local_addr().expect("the port").port()
+}
+
+/// A reach of this process at which nobody answers.
+fn no_reach() -> Reach {
+    Reach {
+        port: NOBODYS,
+        token: "d4".repeat(32),
+        proof: ProofKey::from_bytes([0x3c; 32]),
+        keeper: std::process::id(),
+        since: Timestamp::MIN,
+    }
+}
+
+/// The first follow of a start fails once its keeper recorded the harness, which runs with an orphan: nothing of them is
+/// left once the start gives its error.
+fn misheard(name: &str, hears_after: bool) {
+    let home = Home::new(name).expect("a folder");
+    let mut steps = waiting(true);
+    // Out of the group of the harness, where only the keeper finds it.
+    let new_session = hears_after && cfg!(target_os = "linux");
+    steps[1] = Step::Orphan { new_session };
+    let installed = installed(&home, steps);
+    let orphans = Orphans::of(&installed);
+    let goes = home.folder().join("goes");
+    let plan = plan(&installed, &home);
+    let folder = plan.folder.clone();
+    let mut spawn = spawn_as(MISHEARD_HELPER).with_var(MISHEARD, &goes);
+    if hears_after {
+        spawn = spawn.with_var(HEARS_AFTER, &folder);
+    }
+    let (lines, _heard) = heard();
+    let start = std::thread::spawn(move || spawn.start(&plan, lines));
+    let orphan = the_orphan(&orphans);
+    let read = |name| std::fs::read(folder.join(name)).expect("what the keeper wrote");
+    let record: Record = serde_json::from_slice(&read(TREE)).expect("a record");
+    let reach: Reach = serde_json::from_slice(&read(REACH)).expect("a reach");
+    assert_eq!(runs(record.harness), Ok(true), "the harness does not run");
+    std::fs::write(&goes, "").expect("the word of the test");
+    let started = start.join().expect("the start gives back");
+    assert!(started.is_err(), "it is taken for started: {started:?}");
+    let left = [reach.keeper, record.harness, orphan];
+    for (what, id) in ["keeper", "harness", "orphan"].iter().zip(left) {
+        assert!(
+            gone(id),
+            "the {what} ({id}) runs on after its start failed: look at undone in crates/hive/src/daemon/launched/spawn.rs"
+        );
+    }
+    for left in [REACH, TREE] {
+        assert!(
+            !folder.join(left).exists(),
+            "{left} says that something of the session may run"
+        );
+    }
+}
+
+/// The first follow of a start fails while the harness runs, and the daemon ends the keeper, which does not answer.
+/// Nothing of the session runs once the start gives its error, and nothing says that it may.
+#[test]
+fn a_keeper_that_is_ended_leaves_no_harness_that_runs() {
+    misheard("launched-spawn-misheard", false);
+}
+
+/// The same where the keeper answers the end after all: it ends its whole tree, also what left the group of the harness.
+#[test]
+fn a_keeper_that_is_ended_and_still_answers_ends_its_whole_tree() {
+    misheard("launched-spawn-misheard-first", true);
+}
+
+/// A program that no process runs before this is let go: whatever starts it waits, and the system says that it does.
+#[cfg(target_os = "linux")]
+#[allow(
+    unsafe_code,
+    reason = "fcntl with a lease and signal, the calls of Linux by which the opening of a file waits, which the standard library does not give"
+)]
+mod held {
+    use std::fs::File;
+    use std::os::fd::AsRawFd as _;
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use hive_testkit::runner::process::Deadline;
+
+    pub(super) struct Held(File);
+
+    impl Held {
+        /// Over `program`, asked for until `deadline`: the system refuses it for as long as a process that another test
+        /// started as the program was written has it open.
+        pub(super) fn over(program: &Path, deadline: Deadline) -> Self {
+            // The system says with this signal that somebody waits, and it would end the tests.
+            // SAFETY: the call sets the action of one signal to the system's own `SIG_IGN`.
+            unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) };
+            let file = File::open(program).expect("the program");
+            let (_open, pause) = mpsc::channel::<()>();
+            // SAFETY: the call takes the file, which is open, and a number.
+            while unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) } != 0 {
+                let error = std::io::Error::last_os_error();
+                let is_open = error.raw_os_error() == Some(libc::EAGAIN);
+                assert!(is_open && !deadline.passed(), "{error}");
+                let _ = pause.recv_timeout(Duration::from_millis(20));
+            }
+            Self(file)
+        }
+
+        /// Whether a process waits to run it.
+        pub(super) fn is_waited_for(&self) -> bool {
+            // SAFETY: as above.
+            let lease = unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_GETLEASE) };
+            lease != libc::F_WRLCK
+        }
+    }
+}
+
+/// The processes that run in the session `session` of the system, which is that of the keeper of this id.
+#[cfg(target_os = "linux")]
+fn in_the_session_of(session: u32) -> Vec<u32> {
+    let all = std::fs::read_dir("/proc").expect("the processes").flatten();
+    all.filter_map(|entry| {
+        let id = entry.file_name().to_str()?.parse().ok()?;
+        let text = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+        let (_, after) = text.rsplit_once(')')?;
+        let fields: Vec<&str> = after.split_whitespace().collect();
+        (fields[0] != "Z" && fields[3].parse() == Ok(session)).then_some(id)
+    })
+    .collect()
+}
+
+/// The first follow of a start fails as its keeper starts the harness: the process is there and does not run its
+/// program yet. The daemon ends the keeper, and nothing of the session is there once the start gives its error.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_keeper_that_is_ended_as_it_starts_the_harness_leaves_no_process() {
+    let home = Home::new("launched-spawn-as-it-starts").expect("a folder");
+    let installed = installed(&home, waiting(false));
+    let goes = home.folder().join("goes");
+    let mut plan = plan(&installed, &home);
+    let program = home.folder().join("fake");
+    std::fs::copy(&plan.program, &program).expect("the program of the harness");
+    plan.program.clone_from(&program);
+    let folder = plan.folder.clone();
+    let deadline = Deadline::after(WAIT);
+    let held = held::Held::over(&program, deadline);
+    let spawn = spawn_as(MISHEARD_HELPER).with_var(MISHEARD, &goes);
+    let (lines, _heard) = heard();
+    let start = std::thread::spawn(move || spawn.start(&plan, lines));
+    let (_open, pause) = mpsc::channel::<()>();
+    while !held.is_waited_for() {
+        assert!(!deadline.passed(), "nothing starts the harness");
+        let _ = pause.recv_timeout(Duration::from_millis(20));
+    }
+    let reach = std::fs::read(folder.join(REACH)).expect("the reach of the keeper");
+    let reach: Reach = serde_json::from_slice(&reach).expect("a reach");
+    std::fs::write(&goes, "").expect("the word of the test");
+    let started = start.join().expect("the start gives back");
+    assert!(started.is_err(), "it is taken for started: {started:?}");
+    assert_eq!(
+        in_the_session_of(reach.keeper),
+        Vec::<u32>::new(),
+        "a harness is left without its keeper, with a record: {}",
+        folder.join(TREE).exists()
+    );
+    for left in [REACH, TREE] {
+        assert!(!folder.join(left).exists(), "{left} stays");
+    }
+    drop(held);
 }
 
 /// The next `count` lines heard.

@@ -106,7 +106,7 @@ use std::process::ExitStatus;
 use hive_core::clock::Clock;
 use hive_core::time::{Duration, Timestamp};
 
-use super::start::{self, Harness, Input, Start};
+use super::start::{self, Harness, Input, Known, Start};
 use crate::daemon::holder::{CLIMB_MOST, Named, OfTheSystem, Tree as Processes};
 #[cfg(all(unix, not(target_os = "linux")))]
 use kin::Process;
@@ -152,16 +152,16 @@ pub fn hold_this_process() -> io::Result<Holder> {
 }
 
 impl Holder {
-    /// Starts the harness as the first process of the tree, with an environment of its own that is
-    /// overwritten after it ([`super::start`]): on Windows with no window, and on Linux and macOS as
-    /// the leader of a process group of its own. On Linux it holds a pidfd of the harness from its
+    /// Starts the harness as the first process of the tree, once `known` wrote down which process it is, with an
+    /// environment of its own that is overwritten after it ([`super::start`]): on Windows with no
+    /// window, and on Linux and macOS as the leader of a process group of its own. On Linux it holds a pidfd of the harness from its
     /// start, by which the end waits until the harness is reaped, and on macOS it watches the tree
     /// from then on; a system that gives none of it fails the start, and the harness is ended.
-    pub fn start(self, start: Start<'_>) -> io::Result<Tree> {
+    pub fn start(self, start: Start<'_>, known: Known<'_>) -> io::Result<Tree> {
         #[cfg(windows)]
-        let child = start::start(start, windows::FLAGS)?;
+        let child = start::start(start, known, windows::FLAGS)?;
         #[cfg(unix)]
-        let mut child = start::start(start)?;
+        let mut child = start::start(start, known)?;
         #[cfg(target_os = "linux")]
         let held = linux::pidfd_of(child.id());
         #[cfg(all(unix, not(target_os = "linux")))]
