@@ -65,7 +65,7 @@ tokio = { version = "1.54.1", features = ["io-std", "macros", "net", "rt-multi-t
 toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 uuid = { version = "1.29.3", features = ["serde"] }
 windows-sys = { version = "0.61.2", default-features = false }
-zbus = { version = "5.19.0", default-features = false, features = ["blocking-api", "tokio"] }
+zbus = { version = "6.9.0", default-features = false, features = ["proxy", "tokio-multithread"] }
 zeroize = "1.9.2"
 
 # Lints that hold for every crate. `just ci` runs clippy with every warning as an error.
