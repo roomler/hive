@@ -90,8 +90,8 @@ use super::launched;
 use super::launched::commands::LaunchSeams;
 use super::launched::keeper::{ERRORS, REACH, TREE};
 use super::launched::part::{
-    Answers, Given, Intake, KEPT, Keeper, Launched, Lets, NotHeld, SESSIONS, Versions, folders_in,
-    paused, unlisted,
+    Answers, Begins, Given, Intake, KEPT, Keeper, Launched, Lets, NotHeld, SESSIONS, Versions,
+    folders_in, paused, unlisted,
 };
 use super::live::Watch;
 use super::parts::{Known, Log, Part, Stands, With};
@@ -475,6 +475,15 @@ impl Launches for OfThisHome {
             }
         }
         Some(held)
+    }
+
+    fn beginning(&self) -> BTreeMap<SessionId, Begins> {
+        let Some(place) = self.place.upgrade() else {
+            return BTreeMap::new();
+        };
+        let place = place.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = place.held.as_ref();
+        held.map_or_else(BTreeMap::new, |held| held.launched.beginning())
     }
 
     fn are_kept(&self) -> bool {
@@ -1421,6 +1430,19 @@ mod tests {
             .take();
         let launches = launches.expect("the hub is told");
         assert_eq!(launches.held(), Some(BTreeSet::from([unread, ended])));
+        assert!(launches.beginning().is_empty(), "nothing is launched");
+        let begins = |session, begins| {
+            let place = part.held.lock().unwrap_or_else(PoisonError::into_inner);
+            let held = place.held.as_ref().expect("the part runs");
+            held.launched.begins(session, begins);
+        };
+        begins(ended, Begins::NotYet);
+        begins(unread, Begins::Under { id: 7, start: 1 });
+        let under = BTreeMap::from([
+            (ended, Begins::NotYet),
+            (unread, Begins::Under { id: 7, start: 1 }),
+        ]);
+        assert_eq!(launches.beginning(), under, "as far as the part says");
         // The part looks once at the session, beside this test, and then not before the clock moves. A look at files that
         // the test took away already would let the session go.
         let mut said = std::iter::from_fn(|| said.recv_timeout(WAIT).ok());
@@ -1444,6 +1466,7 @@ mod tests {
         std::fs::rename(&aside, &sessions).expect("it is brought back");
         part.stop();
         assert_eq!(launches.held(), None, "the part stopped");
+        assert!(launches.beginning().is_empty(), "nobody says it");
     }
 
     /// A writer that keeps what the part tells the hub of its launches, and an empty log, or one that does

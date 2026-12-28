@@ -85,6 +85,53 @@ fn the_record_of_a_keeper_names_the_process_of_its_session_where_that_process_ru
     assert!(!watched.knows(session), "a home that launched nothing");
 }
 
+/// A session whose launch is under way is known: where no keeper was handed what it starts there is no process to look
+/// for, and else its keeper is that process, for as long as it runs. What was said before counts no more.
+#[test]
+fn a_launch_under_way_makes_its_session_known_by_the_keeper_that_starts_it() {
+    let told = Arc::new(Told::default());
+    told.runs(41, 7);
+    // It runs the program of Hive, which is no harness.
+    told.plays(41, Role::Other);
+    let session = draw_session(1);
+    let mut watched = Watched::new(told as _);
+    let under = |id, start| Begins::Under { id, start };
+    for (case, begins, known, keeper) in [
+        ("no keeper yet", Some(Begins::NotYet), true, false),
+        ("its keeper", Some(under(41, 7)), true, true),
+        ("one of another start", Some(under(41, 8)), false, false),
+        ("one that is gone", Some(under(42, 7)), false, false),
+        ("its keeper again", Some(under(41, 7)), true, true),
+        ("no launch", None, false, false),
+    ] {
+        watched.are_beginning(begins.map(|begins| (session, begins)).into_iter().collect());
+        assert_eq!(watched.knows(session), known, "{case}");
+        let process = Held::Under(Process { id: 41, made: 7 });
+        let harnesses = Vec::from_iter(keeper.then_some((session, process)));
+        assert_eq!(watched.harnesses(), harnesses, "{case}");
+        assert!(!watched.told_of(session), "{case}: no harness is named");
+        assert!(!watched.knows(draw_session(2)), "{case}: another session");
+    }
+}
+
+/// A launch under way makes its session known no more once a hook says that another harness acts in it and names no
+/// process.
+#[test]
+fn a_launch_under_way_makes_no_session_known_in_which_another_harness_acts_that_names_none() {
+    for begins in [Begins::NotYet, Begins::Under { id: 40, start: 7 }] {
+        let told = Arc::new(Told::default());
+        told.runs(40, 7);
+        told.runs(41, 7);
+        let session = draw_session(1);
+        let mut watched = Watched::new(told as _);
+        watched.are_beginning([(session, begins)].into());
+        watched.watch(&[session], 41, minute(1));
+        assert!(watched.knows(session), "{begins:?}: its harness acts");
+        watched.acts_unnamed(&[session], minute(2));
+        assert!(!watched.knows(session), "{begins:?}: another one acts");
+    }
+}
+
 /// A record that names a process that can be no harness, as the terminal of the person, makes nothing
 /// of the person's a session's, and is said once. One whose program the system does not say counts
 /// for nothing until it does.
