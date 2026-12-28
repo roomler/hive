@@ -3844,8 +3844,8 @@ where
     }
 
     /// What the adapter of `harness` declares, where files are read ahead for `call`: the list in force holds the
-    /// rule of the router, or one that reads what a worker starts on, and Hive launched the session of the call,
-    /// in a version that it was tested with.
+    /// rule of the router, or one that can match the call and reads what a worker starts on, and Hive launched the
+    /// session of the call, in a version that it was tested with.
     fn asked_about(
         &self,
         harness: &str,
@@ -3853,7 +3853,7 @@ where
         framed: Option<&Option<HarnessVersion>>,
     ) -> Option<&Declaration> {
         let list = self.rules.as_ref()?.asker().in_force();
-        if !(step::holds(&list) || step::reads_the_start(&list)) {
+        if !(step::holds(&list) || step::reads_the_start(&list, harness, &call.tool)) {
             return None;
         }
         let mut adapters = self.adapters.iter().map(|adapter| adapter.declaration());

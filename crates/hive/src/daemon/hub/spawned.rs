@@ -403,7 +403,7 @@ impl Spawned {
         let list = rules.asker().in_force();
         // The level is of no account here: the desk is asked with the one of the rule.
         let spawn = spawned(ask, Level::Shadow)?;
-        let read: Vec<RuleName> = list.read_starts_on(ask.point).cloned().collect();
+        let read: Vec<RuleName> = list.read_starts_on_of(ask).cloned().collect();
         let asked = step::is_asked(ask, &list);
         if read.is_empty() && !asked {
             return None;

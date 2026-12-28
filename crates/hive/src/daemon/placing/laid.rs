@@ -8,8 +8,8 @@
 //! 1. It asks the input for the few members that say whether it is of such a call ([`Call::of`]). Most
 //!    inputs are not, and cost a look at their bytes.
 //! 2. The hub says in which place the session runs, where its list holds the rule of the router or one of
-//!    the file that reads what a worker starts on, and is asked about the session: this home launched it, in
-//!    a version that Hive was tested with.
+//!    the file that can match the call and reads what a worker starts on, and is asked about the session: this
+//!    home launched it, in a version that Hive was tested with.
 //! 3. The files are read ([`Reading::read`]), and the hub takes the hook with what they say ([`Laid`]). After
 //!    them the places of the runs are read that the daemon has not asked yet ([`super::learning`]).
 //!
@@ -97,6 +97,8 @@ impl Input {
 pub struct Call {
     /// The session, as its harness names it.
     pub session: ExternalId,
+    /// The tool that is called, one of [`ASKED`].
+    pub tool: String,
     /// The configuration folder of the session.
     pub config: Option<PathBuf>,
     /// The folder that the session is in, as it came.
@@ -120,6 +122,7 @@ impl Call {
         }
         Some(Self {
             session: ExternalId::from_reported(input.session_id.as_deref()?).ok()?,
+            tool: tool.to_owned(),
             config: input.config(),
             cwd: (input.cwd.as_deref()).and_then(|cwd| Folder::new(cwd).ok()),
         })
@@ -856,6 +859,7 @@ mod tests {
         for tool in ["Agent", "Task", "Workflow"] {
             let call = of(&input(tool)).unwrap_or_else(|| panic!("{tool}: {RULES}"));
             assert_eq!(call.session.as_str(), "s1", "{tool}: {RULES}");
+            assert_eq!(call.tool, tool, "{RULES}");
             let cwd = call.cwd.expect("the input names the folder");
             assert_eq!(cwd.as_str(), "/work/shop", "{tool}: {RULES}");
             let config = call.config.expect("the transcript names the folder");
