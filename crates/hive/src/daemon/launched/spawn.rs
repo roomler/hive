@@ -10,9 +10,12 @@
 //!   within [`ANSWER_WAIT`] of real time, so it waits for no file, and follows the session's stream from its
 //!   first byte. What reaches the session again is its own folder, where the keeper writes its
 //!   reach and its stream, so a folder that is no text is refused before anything starts. A keeper
-//!   that tells no reach within the wait is killed, before it starts the harness; a start whose
-//!   first follow fails asks the keeper to end the session, and kills the keeper where the end is
-//!   not told.
+//!   that tells no reach within the wait is killed; a start whose first follow fails asks the keeper
+//!   to end the session, and kills it then, whatever it answered. A start that ended its
+//!   keeper so gives its error only once that keeper is gone and what it left of the tree is ended,
+//!   which it can tell since no harness runs before it is recorded ([`TREE`]), and removes the reach
+//!   and the record as a keeper does as it ends. What does not end within the wait keeps both, and
+//!   whoever launched the session holds it on by them.
 //! - **send** and **end:** one ask on a connection of its own. An end of a session whose keeper is
 //!   gone is done only where the keeper's tree ended, as the next paragraph says.
 //! - **attach:** follows the stream from the byte asked for. Where the keeper no longer runs, by
@@ -76,7 +79,7 @@ use hive_core::clock::Clock;
 use hive_core::time::Duration;
 
 use super::keeper::{self, Ask, KeepSpec, REACH, Reach, STREAM, TREE, Tell, read_tell};
-use super::part::SESSIONS;
+use super::part::{SESSIONS, end_left_tree, keeper_is_gone, recorded};
 use crate::daemon::diagnostics::Diagnostics;
 use crate::sanitizer::keeping::Sought;
 use crate::sanitizer::{Closed, HomeSanitizer};
@@ -97,6 +100,12 @@ const VERSION_MOST: u64 = 64 * 1024;
 /// How long, in milliseconds of real time, a pause between two asks waits at most before it reads
 /// the daemon's clock again.
 const PACE_LOOK: u64 = 20;
+
+/// How long, in milliseconds by the daemon's clock, a start that failed looks whether what its keeper left has ended,
+/// and how long it waits between two looks, in milliseconds of real time. One look may take seconds. It looks as many
+/// times as that many pauses hold at most, so that a clock that stands or is set back does not hold it.
+const LEFT_MOST: u64 = 10_000;
+const LEFT_PACE: u64 = 20;
 
 /// How far the stream of a session was given, from its first byte.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -326,7 +335,8 @@ impl KeeperSpawn {
 
     /// Starts a keeper for `spec`, and gives its reach, once it told it within its answer wait,
     /// with its process. A keeper that cannot be handed its spec, or tells no reach within the
-    /// wait, is killed: it starts the harness only once it told its reach.
+    /// wait, is killed. It starts the harness once it told its reach, so one that ended by itself
+    /// before that started none, and one that is late may have started it as it is killed.
     fn keeper(&self, spec: &KeepSpec) -> io::Result<(Reach, Child)> {
         let mut command = Command::new(&self.program);
         command
@@ -348,11 +358,54 @@ impl KeeperSpawn {
         });
         match told {
             Ok(reach) => Ok((reach, child)),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                self.undone(child, &spec.folder);
+                Err(error)
+            }
             Err(error) => {
                 let _ = child.kill();
                 reaped(child);
                 Err(error)
             }
+        }
+    }
+
+    /// Ends what is left of a start that failed, of the session in `folder`: kills its keeper and waits until that ended,
+    /// ends what it left of the tree, and removes its reach and its record then. Where the keeper or the harness does
+    /// not end within the wait, both stay (the module doc). The daemon's log says it of a keeper that still ran: one that
+    /// ended by itself, as where the program does not start, was not ended here.
+    fn undone(&self, mut keeper: Child, folder: &Path) {
+        let still_ran = matches!(keeper.try_wait(), Ok(None));
+        let _ = keeper.kill();
+        let _ = reaped(keeper).recv_timeout(self.answer_wait);
+        // The process that the reach names holds the tree, and where that is another one and runs, the tree is left to it.
+        if !keeper_is_gone(folder) {
+            return;
+        }
+        let named = match recorded(folder) {
+            Some(record) => format!(
+                "the harness that its record names, the process {}, runs no more",
+                record.harness
+            ),
+            None => "no record names a harness of it".into(),
+        };
+        let (_open, pause) = mpsc::channel::<()>();
+        let first = self.clock.now();
+        for _ in 0..LEFT_MOST / LEFT_PACE {
+            if end_left_tree(folder, None, &*self.clock).forget {
+                if still_ran {
+                    self.diagnostics.say(format!(
+                        "launched: the start of the session in {} failed while its keeper still ran, and the keeper was ended; {named}",
+                        folder.display()
+                    ));
+                }
+                return keeper::forget(folder, &Ok(None));
+            }
+            let passed = self.clock.now().since(first);
+            if passed.map_or(0, Duration::as_millis) >= LEFT_MOST {
+                return;
+            }
+            let _ = pause.recv_timeout(std::time::Duration::from_millis(LEFT_PACE));
         }
     }
 }
@@ -388,11 +441,14 @@ fn detached(command: &mut Command) -> io::Result<Child> {
 }
 
 /// Waits for a keeper's process on a thread of its own: a keeper that ended stays a process that
-/// waits to be reaped, on Linux and macOS, for as long as the daemon runs.
-fn reaped(mut child: Child) {
+/// waits to be reaped, on Linux and macOS, for as long as the daemon runs. What it gives tells once it ended.
+fn reaped(mut child: Child) -> mpsc::Receiver<()> {
+    let (tell, ended) = mpsc::channel();
     let _ = std::thread::Builder::new().spawn(move || {
         let _ = child.wait();
+        let _ = tell.send(());
     });
+    ended
 }
 
 /// Hands `spec` to the keeper on its standard input, closes it, and wipes the bytes handed, which
@@ -1056,15 +1112,14 @@ impl Spawn for KeeperSpawn {
         let started = self.keeper(&spec);
         // Each value is overwritten here.
         drop(spec);
-        let (reach, mut child) = started?;
-        let followed = follow(self, &process, &reach, 0, lines);
-        if followed.is_err() && !matches!(answered(&reach, &Ask::End), Ok(Tell::Ended { .. })) {
-            // A session that is not followed is ended, and its keeper killed where it did not end
-            // it: on Linux and macOS a tree that its killed keeper left is in its record (T172).
-            let _ = child.kill();
+        let (reach, child) = started?;
+        if let Err(error) = follow(self, &process, &reach, 0, lines) {
+            // Its keeper is asked first, which ends more of the tree than its record names.
+            let _ = answered(&reach, &Ask::End);
+            self.undone(child, &plan.folder);
+            return Err(error);
         }
         reaped(child);
-        followed?;
         // Whoever put a value into the vault meanwhile found no keeper to hand it to.
         if !sought_of(&sanitizer).is_ok_and(|now| now == given) {
             self.seeks_again(&plan.folder);
@@ -1122,17 +1177,19 @@ impl Spawn for KeeperSpawn {
 
 #[cfg(test)]
 mod tests {
-    use std::process::{Command, Stdio};
-    use std::sync::mpsc;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
+    use hive_core::clock::{Clock, SimulatedClock};
+    use hive_core::time::Timestamp;
     use hive_testkit::fake::orphan::runs;
     use hive_testkit::runner::home::Home;
     use hive_testkit::runner::process::Deadline;
 
-    use super::{Given, KeeperSpawn, STREAM, TAIL, Untold, answer_of, io, told, whole_lines};
+    use super::{Given, KeeperSpawn, STREAM, TAIL, TREE, Untold, answer_of, io, told, whole_lines};
     use crate::daemon::diagnostics::Diagnostics;
-    use crate::daemon::launched::keeper::{Tell, write_tell};
+    use crate::daemon::launched::keeper::{Record, Tell, boot, write_tell};
     use crate::daemon::sources::SystemClock;
 
     /// What a keeper does not take yet is told as what may be tried again, and as nothing that may
@@ -1260,6 +1317,103 @@ mod tests {
         std::fs::write(file, std::process::id().to_string()).expect("the id is written");
         let (_held, wait) = mpsc::channel::<()>();
         let _ = wait.recv();
+    }
+
+    /// The helper above as a keeper that this process started: it runs on where `file` names where it writes its id,
+    /// and has ended by itself where nothing does.
+    fn a_keeper(file: Option<&std::path::Path>) -> Child {
+        let mut command =
+            Command::new(std::env::current_exe().expect("the path of the test executable"));
+        command
+            .args([
+                "daemon::launched::spawn::tests::silent",
+                "--exact",
+                "--ignored",
+            ])
+            .envs(file.map(|file| (SILENT, file)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut keeper = command.spawn().expect("the helper starts");
+        if file.is_none() {
+            keeper.wait().expect("the helper ends");
+        }
+        keeper
+    }
+
+    /// The log says that a keeper was ended only where it still ran as the start failed. It says nothing of one that
+    /// ended by itself, as the keeper of a program that does not start.
+    #[test]
+    fn a_keeper_that_ended_by_itself_is_not_said_to_be_ended() {
+        struct Said(mpsc::Sender<String>);
+        impl io::Write for Said {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let _ = self.0.send(String::from_utf8_lossy(bytes).into_owned());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let home = Home::new("launched-spawn-by-itself").expect("a folder");
+        let (diagnostics, queue) = Diagnostics::new();
+        let (tell, says) = mpsc::channel();
+        queue
+            .write_to(Said(tell))
+            .expect("the writer of the log starts");
+        let clock = Arc::new(SystemClock);
+        let spawn = KeeperSpawn::new("keeper".into(), Vec::new(), clock, diagnostics.clone());
+        spawn.undone(a_keeper(None), home.folder());
+        diagnostics.say("the first is done".into());
+        let runs_on = a_keeper(Some(&home.folder().join("silent.id")));
+        spawn.undone(runs_on, home.folder());
+        let next = || {
+            says.recv_timeout(Duration::from_secs(60))
+                .expect("the log says it")
+        };
+        let first = next();
+        assert!(first.contains("the first is done"), "{first}");
+        let second = next();
+        assert!(
+            second.contains("while its keeper still ran, and the keeper was ended; no record names a harness of it"),
+            "{second}"
+        );
+    }
+
+    /// A look at what a keeper left may take seconds, as where the system does not end the harness: the start that
+    /// failed gives its error once its wait has passed by the clock, however few looks that were. What may run stays
+    /// named.
+    #[test]
+    fn a_start_that_failed_waits_by_the_time_that_passed() {
+        /// A clock by which five seconds pass between two readings.
+        struct Slow(SimulatedClock);
+        impl Clock for Slow {
+            fn now(&self) -> Timestamp {
+                self.0
+                    .advance(hive_core::time::Duration::from_millis(5_000).expect("a duration"))
+            }
+        }
+        let home = Home::new("launched-spawn-slow-look").expect("a folder");
+        // Without a start nobody knows whether the process of this id is the harness, and it is not ended.
+        let record = Record {
+            harness: std::process::id(),
+            start: None,
+            keeper_start: None,
+            boot: boot(),
+        };
+        let tree = home.folder().join(TREE);
+        std::fs::write(&tree, serde_json::to_vec(&record).expect("JSON")).expect("the record");
+        let from = SystemClock.now();
+        let clock = Arc::new(Slow(SimulatedClock::new(from)));
+        let counts = Arc::clone(&clock) as Arc<dyn Clock>;
+        let spawn = KeeperSpawn::new("keeper".into(), Vec::new(), counts, Diagnostics::new().0);
+        spawn.undone(a_keeper(None), home.folder());
+        let passed = clock.now().since(from).expect("the clock goes on");
+        assert!(
+            passed.as_millis() <= 60_000,
+            "a start that failed was held for {passed:?}: look at undone in crates/hive/src/daemon/launched/spawn.rs"
+        );
+        assert!(tree.exists(), "nothing names what may run");
     }
 
     #[test]

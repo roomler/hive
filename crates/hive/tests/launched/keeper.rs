@@ -104,6 +104,11 @@ fn keeper() {
         on_one_processor();
     }
     end_the_line_of_the_harness();
+    keeps();
+}
+
+/// Runs the function of the keeper on the standard input of this process, and exits with its code.
+pub(crate) fn keeps() -> ! {
     std::thread::spawn(|| {
         let (_held, wait) = mpsc::channel::<()>();
         let _ = wait.recv_timeout(HELPER_MOST);
@@ -403,6 +408,21 @@ pub(crate) fn waiting(twice: bool) -> Vec<Step> {
     }
     steps.push(Step::End { exit: 0 });
     steps
+}
+
+/// A keeper whose harness does not start leaves nothing that says that one may run, though it recorded the process before
+/// the system refused its program.
+#[test]
+fn a_keeper_whose_harness_does_not_start_leaves_no_record() {
+    let home = Home::new("launched-keeper-no-program").expect("a folder");
+    let mut spec = spec(home.folder(), &home);
+    spec.program = home.folder().join("no-program");
+    let mut keeper = Started::start(&spec);
+    assert_eq!(keeper.ended(), Some(false), "the keeper tells no failure");
+    assert!(spec.folder.exists(), "it did not come to the start");
+    for left in [TREE, REACH] {
+        assert!(!spec.folder.join(left).exists(), "{left} stays");
+    }
 }
 
 #[test]
