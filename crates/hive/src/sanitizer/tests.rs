@@ -26,8 +26,8 @@ use super::allowed::{AllowKey, KEY};
 use super::consent::{Spent, Yes};
 use super::own::Own;
 use super::{
-    AGAIN_MS, Closed, FAULT, Guarded, HomeSanitizer, LOST, MAKES, Mark, OVERTAKEN, READING,
-    Reading, SILENT, Searched, SentIn, Values, VaultOf, WITHIN, left_out, lock, seen,
+    AGAIN_MS, Closed, FAULT, FILES, FOLDERS, Guarded, HomeSanitizer, LOST, MAKES, Mark, OVERTAKEN,
+    READING, Reading, SILENT, Searched, SentIn, Values, VaultOf, WITHIN, left_out, lock, seen,
     without_a_yes,
 };
 use crate::vault::files::HomeFiles;
@@ -1340,6 +1340,45 @@ fn each_file_of_the_vault_is_looked_at_and_nobody_is_asked() {
         Ok(None)
     });
     assert_eq!((made.is_err(), asked), (true, Some(By::Matcher)));
+}
+
+/// Each hook looks at the vault three times. In a home without one the disk is asked three times for a look, and not
+/// for each file and folder that is not there, and the mark is the one that asking for each gives. In a folder that lost
+/// the file with the id, and in a vault that stands, each is asked for.
+#[test]
+fn a_look_at_a_vault_that_is_not_there_asks_the_disk_for_nothing_in_it() {
+    let home = Home::new("sanitizer-no-vault").expect("a home of the test");
+    let vault_of = VaultOf(home.folder().to_owned());
+    let folder = vault::folder(home.folder());
+    let look = || {
+        let asked = Mutex::new(Vec::new());
+        let mark = vault_of.marked(&|path| {
+            lock(&asked).push(path.to_owned());
+            seen(path)
+        });
+        assert_eq!(mark, vault_of.mark());
+        (mark, asked.into_inner().expect("what was asked for"))
+    };
+    let within = FILES.len() + FOLDERS.len();
+    let settings = home.folder().join(vault::SETTINGS);
+    let id = folder.join("vault.json");
+    let (none, asked) = look();
+    assert_eq!(asked, [settings, id.clone(), folder.clone()]);
+    assert_eq!(none, Mark(vec![None; 1 + within]));
+
+    std::fs::create_dir_all(&folder).expect("the folder of the vault");
+    let (lost, asked) = look();
+    assert_eq!((lost, asked.len()), (none.clone(), 2 + within));
+    std::fs::write(folder.join("handles.json"), "one").expect("a file of the vault");
+    assert_ne!(look().0, none, "a vault that lost its id is told from none");
+    std::fs::write(&id, "one").expect("the file with the id");
+    let (stands, asked) = look();
+    assert_ne!(stands, none);
+    assert_eq!(
+        asked.len(),
+        1 + within,
+        "the folder itself is not asked for"
+    );
 }
 
 /// Whatever a vault writes after its id says that one stood in the folder, whichever of it is left. The

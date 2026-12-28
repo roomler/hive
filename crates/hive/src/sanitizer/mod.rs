@@ -421,6 +421,30 @@ pub trait Guarded: Send + Sync {
 pub struct VaultOf(pub PathBuf);
 
 impl VaultOf {
+    /// The mark of the vault, whose files and folders `seen` looks at. Each hook has it made three times, and most
+    /// homes have no vault. So where the file with the id and the folder of the vault are not there, nothing in
+    /// the folder is asked for: it is not there either.
+    fn marked(&self, seen: &dyn Fn(&Path) -> Seen) -> Mark {
+        let folder = vault::folder(&self.0);
+        let settings = seen(&self.0.join(vault::SETTINGS));
+        let [id, others @ ..] = FILES.map(|name| folder.join(name));
+        let id = seen(&id);
+        if id.is_none() && seen(&folder).is_none() {
+            let within = [None; FILES.len() + FOLDERS.len()];
+            return Mark([settings].into_iter().chain(within).collect());
+        }
+        let files = others.map(|file| seen(&file));
+        // The time of a folder is that of the last change in it.
+        let folders = FOLDERS.map(|name| seen(&folder.join(name)).map(|(_, _, id)| (0, None, id)));
+        Mark(
+            [settings, id]
+                .into_iter()
+                .chain(files)
+                .chain(folders)
+                .collect(),
+        )
+    }
+
     /// The matcher of the vault as `standing` opens it: for the matcher, so that no store of the system
     /// asks the person.
     fn matcher_of(
@@ -442,11 +466,7 @@ impl VaultOf {
 
 impl Guarded for VaultOf {
     fn mark(&self) -> Mark {
-        let folder = vault::folder(&self.0);
-        let files = FILES.map(|name| seen(&folder.join(name)));
-        let folders = FOLDERS.map(|name| stands(&folder.join(name)));
-        let settings = seen(&self.0.join(vault::SETTINGS));
-        Mark([settings].into_iter().chain(files).chain(folders).collect())
+        self.marked(&seen)
     }
 
     fn matcher(&self) -> Result<Matcher, Closed> {
@@ -477,11 +497,6 @@ fn seen(file: &Path) -> Seen {
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(_) => Some((u64::MAX, None, 0)),
     }
-}
-
-/// Whether `folder` is there, and that it is the same one. Its time is that of the last change in it.
-fn stands(folder: &Path) -> Seen {
-    seen(folder).map(|(_, _, id)| (0, None, id))
 }
 
 /// The id of a file on its disk, which another file that takes its name does not have, where the
