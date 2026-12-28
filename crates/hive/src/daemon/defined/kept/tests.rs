@@ -1369,6 +1369,37 @@ fn a_worker_called_in_a_kept_checkout_that_is_away_is_told_that_its_file_is_not_
     assert!(limits(stands.own.as_ref()).is_err(), "{RULE}");
 }
 
+/// A checkout whose drive is away since the start is named by its file, with the project that it declared last, also
+/// where another checkout declares that project. Once it is read it is named no more.
+#[test]
+fn the_file_of_a_checkout_that_is_away_is_named_with_its_project() {
+    let world = World::new("kept-unread");
+    let far = world.declare("drive/far", (SHOP, "shop"), None);
+    let near = world.declare("near", (SHOP, "shop"), None);
+    let mut watching = world.start();
+    for checkout in [&far, &near] {
+        watching.checkouts(None).below(&text(checkout));
+    }
+    world.scan(&mut watching);
+    assert_eq!(watching.grounds(None).unread(), Vec::new(), "{RULE}");
+    drop(watching);
+    let (drive, away) = (
+        far.parent().expect("the drive"),
+        world.home.folder().join("away"),
+    );
+    std::fs::rename(drive, &away).expect("the drive goes");
+
+    let mut watching = world.start_without(1, &far);
+    let grounds = watching.grounds(None);
+    let file = far.join(".hive").join("project.toml").display().to_string();
+    assert_eq!(grounds.unread(), [(id(SHOP), file)], "{RULE}");
+    std::fs::rename(&away, drive).expect("the drive is back");
+    (world.clock).advance(Span::from_millis(60_000).expect("a minute"));
+    let (_, looks) = watching.scan_and_ask();
+    assert_eq!(looks.recv(), Err(mpsc::RecvError), "nobody sends");
+    assert_eq!(grounds.unread(), Vec::new(), "{RULE}");
+}
+
 /// The call of a worker has the registry read a checkout that no session started in since the start. It is one
 /// since then, and is awaited no more.
 #[test]

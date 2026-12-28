@@ -141,6 +141,13 @@ pub trait Grounds: Send + Sync {
     /// before, and nothing is asked of the disk.
     fn stands(&self, place: Option<&Place>) -> Stands;
 
+    /// The project file of each checkout that the home keeps and that did not answer since the daemon started, as on a
+    /// drive that is away, with the project that it declared last. Whoever asks for the files that stand as well asks
+    /// for these first, since one that answers meanwhile is among those.
+    fn unread(&self) -> Vec<(ProjectId, String)> {
+        Vec::new()
+    }
+
     /// The types of workers that a session there can call, whose configuration folder is `config`
     /// ([`super::types::of`]).
     fn types(&self, place: Option<&Place>, config: Option<&Path>) -> Types;

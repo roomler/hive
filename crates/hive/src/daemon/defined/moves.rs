@@ -513,6 +513,11 @@ impl Moves {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Where the projects stood, as it was kept last.
+    pub(super) fn places(&self) -> Arc<Places> {
+        Arc::clone(&self.held().places)
+    }
+
     fn current(&self) -> Arc<Snapshot> {
         (self.registry.lock())
             .unwrap_or_else(PoisonError::into_inner)

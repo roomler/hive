@@ -12,15 +12,19 @@
 //!   ([`super::line`]). An account has none here: the file of the accounts may set a budget of a day for one, and
 //!   nothing holds it yet, so it is no cap that holds the work. What comes to hold it names it here as well.
 //! - **What could not be asked** is said by the file. One that never read is said as that, and one that
-//!   reads and disagrees with another one as a project of which nobody knows what stands above it.
+//!   reads and disagrees with another one as a project of which nobody knows what stands above it. The file of a
+//!   checkout that did not answer since the daemon started counts as one that never read, for the project that it
+//!   declared last ([`Grounds::unread`]), also where another file gives that project.
 //! - **What was not asked yet.** The file that sets a cap may lie in a checkout, which the daemon reads once it asks the
 //!   place of a run there ([`super::learning`]), and any checkout may declare any project. The budget of a run or
 //!   of a project is set at once all the same, since a folder may never answer, as on a drive that is away, and the
 //!   person has to be able to stop what is spent. It holds from then on, and so do the caps of all files, whenever they
-//!   are read. The answer names the caps that are known by then, and says that something was not asked, as what this
-//!   build has no name for ([`Unasked::Other`]): a place that no reading asked yet, one whose folder the log leaves
-//!   out, any place while the list in force does not hold the rule of the router, and what stands above a project
-//!   that neither a tree nor a file gives.
+//!   are read. The answer names the caps that are known by then, and one run whose place was not asked
+//!   ([`Unasked::RunFolder`]): no reading asked it yet, the log leaves its folder out, or the list in force does not
+//!   hold the rule of the router. The run of the budget is named as well where nothing stood at its place, since the
+//!   drive may be away. It names each project that neither a tree nor a file gives as well, since nobody
+//!   knows what stands above it ([`Unasked::ProjectUnknown`]). A hub that places no worker has no folder to name
+//!   ([`Unasked::Other`]).
 //! - **An item that waits** since the budget of this place was reached goes with the command that gives it
 //!   another cap, since what it says is no longer so. It stays while the cap that it names still holds the same
 //!   work: one that a project file sets, or one that a command gave the same run by its other name. Where a file and
@@ -104,10 +108,12 @@ pub struct Placed<'a> {
 }
 
 impl Placed<'_> {
-    /// Whether every place in which `tree` holds a run on the node `here` was asked.
-    fn asked(&self, tree: &Tree, here: NodeId) -> bool {
+    /// A run of `tree` with a place on the node `here` that was not asked ([`Unlearned::not_asked`]), `own` where the
+    /// budget is one of that run.
+    fn not_asked(&self, tree: &Tree, here: NodeId, own: Option<RunId>) -> Option<RunId> {
         let unlearned = self.unlearned.lock();
-        (unlearned.unwrap_or_else(PoisonError::into_inner)).every(tree, here)
+        let unlearned = unlearned.unwrap_or_else(PoisonError::into_inner);
+        unlearned.not_asked(tree, here, own)
     }
 }
 
@@ -159,12 +165,20 @@ fn command(
     }
     // Before the lines are read: a place that counts as asked here has said by then what holds its runs.
     let node = state.installation.node;
-    let is_asked = match (place, &shown.placed) {
-        // No file in a checkout holds an account.
-        (BudgetOf::Account { .. }, _) => true,
-        (_, Some(placed)) => placed.asked(runs.tree, node),
-        (_, None) => false,
+    let own = match place {
+        BudgetOf::Run { run } => Some(runs.counts_as(run)),
+        _ => None,
     };
+    let not_asked = match (place, &shown.placed) {
+        // No file in a checkout holds an account.
+        (BudgetOf::Account { .. }, _) => None,
+        (_, Some(placed)) => {
+            let run = placed.not_asked(runs.tree, node, own);
+            run.map(|run| Unasked::RunFolder { run })
+        }
+        (_, None) => Some(Unasked::Other),
+    };
+    let away = (shown.placed).map_or_else(Vec::new, |placed| placed.grounds.unread());
     let of_files = (shown.placed).map(|placed| {
         let stands = placed.grounds.stands(None);
         let held = (placed.lines)(&stands);
@@ -175,10 +189,10 @@ fn command(
         Some((snapshot, held)) => (snapshot, &**held),
         None => (&nothing.0, &nothing.1),
     };
-    let (binds, mut unweighed) = holds_beside(place, runs, held, snapshot, accounts);
-    if !is_asked && !unweighed.contains(&Unasked::Other) {
-        unweighed.push(Unasked::Other);
-    }
+    let (binds, mut unweighed) = holds_beside(place, runs, held, (snapshot, &away), accounts);
+    let is_of_one_away = |one: &Unasked| matches!(one, Unasked::ProjectFile { file } if away.iter().any(|(_, away)| away == file));
+    let is_asked = not_asked.is_none() && !unweighed.iter().any(is_of_one_away);
+    unweighed.extend(not_asked);
     let says = said(&binds, &unweighed)?;
     let changed = Changed {
         place,
@@ -253,7 +267,7 @@ struct Changed {
     accounts: Vec<Account>,
     /// The caps of project files that stand at the same place.
     of_files: Vec<(CapPlace, Money)>,
-    /// Whether every place was asked whose files may set one more.
+    /// Whether every place and every checkout was asked whose files may set one more.
     is_asked: bool,
 }
 
@@ -396,12 +410,12 @@ fn recorded(
 }
 
 /// Every other cap that holds all the work of `place`, and what could not be asked for one (the module
-/// doc).
+/// doc), by the files that were read and those of the checkouts that did not answer ([`Grounds::unread`]).
 fn holds_beside(
     place: BudgetOf,
     runs: Runs<'_>,
     held: &Lines,
-    snapshot: &Snapshot,
+    (snapshot, away): (&Snapshot, &[(ProjectId, String)]),
     accounts: &[Account],
 ) -> (Vec<StillBinds>, Vec<Unasked>) {
     let mut found = Found {
@@ -426,6 +440,7 @@ fn holds_beside(
                 };
                 let line = held.of(*one, of.project);
                 found.given(held, &line);
+                found.away(away, &line);
                 let (files, unread) = limits(snapshot, &line, (None, &[]));
                 let place = CapPlace::Run { run: *one };
                 for file in files.iter().flat_map(|of| &of.files) {
@@ -443,6 +458,7 @@ fn holds_beside(
         BudgetOf::Account { .. } => Vec::new(),
     };
     found.given(held, &projects);
+    found.away(away, &projects);
     let (files, unread) = limits(snapshot, &projects, (None, &[]));
     let of_files = files.iter().map(|one: &Limited| one.project);
     let mut over: Vec<ProjectId> = Vec::new();
@@ -512,9 +528,21 @@ impl Found {
 
     /// Of one of `projects` that neither a tree nor a file gives, nobody knows what stands above it.
     fn given(&mut self, held: &Lines, projects: &[ProjectId]) {
-        let is_given = projects.iter().all(|one| held.gives(*one));
-        if !is_given && !self.unweighed.contains(&Unasked::Other) {
-            self.unweighed.push(Unasked::Other);
+        for project in projects.iter().copied().filter(|one| !held.gives(*one)) {
+            let one = Unasked::ProjectUnknown { project };
+            if !self.unweighed.contains(&one) {
+                self.unweighed.push(one);
+            }
+        }
+    }
+
+    /// The files of `away` that declared one of `projects` last.
+    fn away(&mut self, away: &[(ProjectId, String)], projects: &[ProjectId]) {
+        for (_, file) in away.iter().filter(|(of, _)| projects.contains(of)) {
+            let one = Unasked::ProjectFile { file: file.clone() };
+            if !self.unweighed.contains(&one) {
+                self.unweighed.push(one);
+            }
         }
     }
 
