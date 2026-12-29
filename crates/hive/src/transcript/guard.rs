@@ -17,12 +17,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use hive_core::time::Timestamp;
+use hive_vault::folder::Folder;
 use hive_vault::matcher::Matcher;
 use hive_vault::vault::Vault;
 
 use super::mask::Masks;
 use crate::sanitizer::own::Own;
-use crate::vault::{self, By, NotOpened};
+use crate::vault::{self, By, NotOpened, Place};
 
 /// How a vault is opened: `None` where the home holds none.
 type Opens = Box<dyn Fn(&Path) -> Result<Option<Vault>, NotOpened> + Send + Sync>;
@@ -69,11 +70,11 @@ impl Guard {
     }
 
     /// The masks as the vault and the values of Hive itself stand at `now`, or `None` where the vault
-    /// does not open or gives no matcher, and no text may be given.
+    /// does not open, gives no matcher or changed while it was read, and no text may be given.
     pub fn masks(&self, now: Timestamp) -> Option<Arc<Masks>> {
         self.own.looks(now);
-        // The files are looked at before the vault is opened, so that a change between the two is
-        // seen as one at the next call.
+        // What was read of a vault counts only where the vault is the same behind the reading as before it. One that
+        // goes away meanwhile reads as one that guards nothing.
         let stamps = self.stamps()?;
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         // Taken under the lock, so that no call puts older ones in the place of newer ones.
@@ -87,10 +88,17 @@ impl Guard {
                 }
                 before.vault
             }
-            _ => match (self.opens)(&self.home).ok()? {
-                None => None,
-                Some(vault) => Some(Arc::new(vault.matcher().ok()?)),
-            },
+            _ => {
+                let read = match (self.opens)(&self.home).ok()? {
+                    None if self.are_of_a_vault(&stamps) => return None,
+                    None => None,
+                    Some(vault) => Some(Arc::new(vault.matcher().ok()?)),
+                };
+                if self.stamps()? != stamps {
+                    return None;
+                }
+                read
+            }
         };
         let masks = Arc::new(Masks::of(vault.clone(), Arc::clone(&own)));
         *kept = Some(Kept {
@@ -102,13 +110,34 @@ impl Guard {
         Some(masks)
     }
 
+    /// Whether one of `stamps` is of what only a vault writes. A folder that lost the file with the id is no home
+    /// without a vault, as for the sanitizer. The lock is taken before the id is written, and says nothing.
+    fn are_of_a_vault(&self, stamps: &[Stamp]) -> bool {
+        let folder = Folder::at(vault::folder(&self.home));
+        let written = [
+            folder.id_file(),
+            folder.book(),
+            folder.known(),
+            folder.key_record(),
+            folder.file_key(),
+            folder.files(),
+            folder.grants(),
+        ];
+        stamps.iter().any(|stamp| written.contains(&stamp.0))
+    }
+
     /// The stamps of the files of the vault and of its settings, in the order of their names, none
-    /// where the home holds no vault, or `None` where they do not read.
+    /// where the home holds no vault, or `None` where they do not read and where
+    /// the vault is away.
     fn stamps(&self) -> Option<Vec<Stamp>> {
         let mut stamps = Vec::new();
         let folder = match std::fs::read_dir(vault::folder(&self.home)) {
             Ok(folder) => folder,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(stamps),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A vault that is away, as one on a drive that was taken out, is no home without one.
+                let has_none = matches!(vault::place(&self.home), Ok(Place::Nothing));
+                return has_none.then_some(stamps);
+            }
             Err(_) => return None,
         };
         let mut paths = vec![self.home.join(vault::SETTINGS)];
