@@ -1055,6 +1055,7 @@ fn looks(hubbed: &mut Hubbed, session: &str, pid: u32) {
         began: Timestamp::MIN,
         ended: Timestamp::MIN,
         whole: true,
+        is_cut: false,
         records: hive_claude::sessions::Read {
             records: vec![record_of(session, pid)],
             ..hive_claude::sessions::Read::default()

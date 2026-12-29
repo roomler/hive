@@ -6907,7 +6907,7 @@ where
     /// Takes in what a look of the importer of transcripts found (`quiet.rs`).
     pub fn looked(&mut self, mut look: Look) {
         if let Some(folders) = &self.folders {
-            folders.looked();
+            folders.looked(look.is_cut);
         }
         let read = std::mem::take(&mut look.records);
         if !read.skipped.keys().eq(self.records_skipped.iter()) {

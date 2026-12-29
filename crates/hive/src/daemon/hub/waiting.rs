@@ -42,6 +42,11 @@ use crate::import::importer::HEAD_TICKS;
 /// holds the file. One that was forgotten has lost its place before the other files of its session.
 const FORGOTTEN_AFTER: u64 = 5 * HEAD_TICKS;
 
+/// How many looks that were cut short count as one. A tick ends at a part that the store does not keep, so it says nothing of the
+/// transcripts behind that. It counts for a little all the same: a part may be refused for good, and nobody waits behind a file
+/// that is gone for longer than an hour of such ticks.
+const CUT_SHORT: u64 = 12;
+
 /// What the jobs know of the disk in the place of asking it, and what was left for it.
 #[derive(Clone)]
 pub(super) struct Folders {
@@ -50,9 +55,10 @@ pub(super) struct Folders {
     left: Arc<Mutex<AllLeft>>,
 }
 
-/// All that was left, and how many looks the importer made.
+/// All that was left, and what the looks of the importer count.
 #[derive(Default)]
 struct AllLeft {
+    /// One for a look that was cut short, and [`CUT_SHORT`] for any other.
     looks: u64,
     /// By the number of its first line, with which the files of several may begin.
     of: HashMap<u64, Vec<Left>>,
@@ -75,7 +81,7 @@ struct Left {
     place: u64,
     /// The door by which it asked, so that whoever asks again asks the same.
     through: JobDoor,
-    /// The look of the importer that came to it last.
+    /// What the looks counted as the importer came to it last.
     looked: u64,
 }
 
@@ -160,11 +166,12 @@ impl AllLeft {
         sessions.filter(is_named_before).collect()
     }
 
-    /// Notes that the importer looked at all its transcripts, and forgets what it did not come to for long.
-    fn looked(&mut self) {
-        self.looks += 1;
+    /// Notes that the importer looked at its transcripts, at all but where the look `is_cut`, and forgets what it did not come to for
+    /// long.
+    fn looked(&mut self, is_cut: bool) {
+        self.looks += if is_cut { 1 } else { CUT_SHORT };
         let looks = self.looks;
-        let is_forgotten = |left: &mut Left| left.looked + FORGOTTEN_AFTER <= looks;
+        let is_forgotten = |left: &mut Left| left.looked + FORGOTTEN_AFTER * CUT_SHORT <= looks;
         let all = self.of.values_mut();
         let forgotten: Vec<Left> = all
             .flat_map(|of_one| of_one.extract_if(.., is_forgotten))
@@ -382,9 +389,9 @@ impl Folders {
         }
     }
 
-    /// Notes that the importer looked at all its transcripts.
-    pub(super) fn looked(&self) {
-        lock(&self.left).looked();
+    /// Notes that the importer looked at its transcripts, and whether that look was cut short.
+    pub(super) fn looked(&self, is_cut: bool) {
+        lock(&self.left).looked(is_cut);
     }
 
     /// Whether lines of a file that name the sessions `seen` are left, where another file was left before these that names those

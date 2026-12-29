@@ -2096,6 +2096,7 @@ fn a_refused_launch_says_whether_the_daemon_still_learns_which_sessions_run() {
             began: now,
             ended: now,
             whole: true,
+            is_cut: false,
             records: hive_claude::sessions::Read::default(),
         });
         assert_eq!(learns(&hubbed), soon, "a look that no tick took in");
@@ -2894,6 +2895,7 @@ fn a_session_taken_up_again_by_a_process_that_no_hook_knows_answers_nothing_as_t
                 began: clock.now(),
                 ended: clock.now(),
                 whole: true,
+                is_cut: false,
                 records: hive_claude::sessions::Read {
                     records: vec![record],
                     ..hive_claude::sessions::Read::default()
@@ -3116,6 +3118,7 @@ fn an_hour_without_a_word_withdraws_no_item_of_a_harness_that_runs() {
             began: clock.now(),
             ended: clock.now(),
             whole: true,
+            is_cut: false,
             records: hive_claude::sessions::Read::default(),
         };
         let ticks = |hubbed: &mut Hubbed| {
