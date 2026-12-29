@@ -1278,3 +1278,57 @@ fn the_routes_stand_with_the_setting_steer_alone() {
     assert!(MovesServe.stands(true));
     assert!(!MovesServe.stands(false), "{RULE}");
 }
+
+/// The names of a checkout go on along the links of the person to where the last one leads, also by notes of different times,
+/// and each is named once where two of them lead to each other. It is held to the project of the last one that declared one.
+#[test]
+fn the_names_of_a_checkout_end_where_the_last_link_leads() {
+    let [shop, till, zoo] = ["shop", "till", "zoo"].map(Path::new);
+    for (led, declared, names, held) in [
+        (
+            vec![],
+            vec![(shop, SHOP), (till, CLIENTS)],
+            vec![shop],
+            SHOP,
+        ),
+        (
+            vec![(shop, till)],
+            vec![(shop, SHOP), (till, CLIENTS)],
+            vec![shop, till],
+            CLIENTS,
+        ),
+        (
+            vec![(shop, till)],
+            vec![(shop, SHOP)],
+            vec![shop, till],
+            SHOP,
+        ),
+        (
+            vec![(shop, till), (till, zoo)],
+            vec![(shop, SHOP), (till, SHOP), (zoo, CLIENTS)],
+            vec![shop, till, zoo],
+            CLIENTS,
+        ),
+        (
+            vec![(shop, till), (till, shop)],
+            vec![(shop, SHOP), (till, CLIENTS)],
+            vec![shop, till],
+            CLIENTS,
+        ),
+    ] {
+        let of = |(one, to): (&Path, &Path)| (one.to_owned(), to.to_owned());
+        let places = Places {
+            led: led.into_iter().map(of).collect(),
+            declared: (declared.into_iter())
+                .map(|(one, project)| (one.to_owned(), id(project)))
+                .collect(),
+            ..Places::default()
+        };
+        assert_eq!(places.names(shop), names, "{RULE}");
+        assert_eq!(
+            places.declared_by(shop),
+            Some(id(held)),
+            "{names:?}: {RULE}"
+        );
+    }
+}

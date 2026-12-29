@@ -10,6 +10,9 @@ use super::a_link_in_its_place::{ALL, To, assert_waits};
 use super::gone_with_its_folder::{Goes, Shop};
 use super::*;
 
+/// What a test does at each question about the files.
+type AtEach = Box<dyn Fn() + Send>;
+
 /// The disk, with each path of which something is asked. While it refuses, nobody may know whether a folder is one of a
 /// repository.
 #[derive(Default)]
@@ -19,10 +22,13 @@ pub(super) struct Followed {
     /// Those that are asked for as they are, so that a link there is not followed.
     named: Mutex<Vec<PathBuf>>,
     pub(super) refuses: AtomicBool,
+    /// By which error it does, where not by that of what nobody may see.
+    by: Mutex<Option<io::ErrorKind>>,
     /// A folder on another machine or in a distribution of WSL, and the one of the disk that plays it.
     played: (PathBuf, PathBuf),
     /// A path at which a link with this text stands, or of which the system says nothing now.
     says: Mutex<Option<(PathBuf, Option<PathBuf>)>>,
+    at_each: Mutex<Option<AtEach>>,
 }
 
 /// A folder on another machine.
@@ -83,6 +89,23 @@ impl Followed {
         *self.says.lock().unwrap_or_else(PoisonError::into_inner) = says;
     }
 
+    pub(super) fn refuses_by(&self, kind: io::ErrorKind) {
+        *self.by.lock().unwrap_or_else(PoisonError::into_inner) = Some(kind);
+        self.refuses.store(true, Ordering::SeqCst);
+    }
+
+    /// Each question about the files does this first.
+    pub(super) fn at_each(&self, does: Option<AtEach>) {
+        *self.at_each.lock().unwrap_or_else(PoisonError::into_inner) = does;
+    }
+
+    fn is_asked(&self) {
+        let does = self.at_each.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(does) = &*does {
+            does();
+        }
+    }
+
     pub(super) fn asked(&self) -> MutexGuard<'_, Vec<PathBuf>> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -120,6 +143,7 @@ impl Followed {
 
 impl Files for Followed {
     fn items(&self, folder: &Path) -> io::Result<Vec<Item>> {
+        self.is_asked();
         self.note(folder);
         FilesOnDisk.items(&self.real(folder)?)
     }
@@ -128,6 +152,7 @@ impl Files for Followed {
         FilesOnDisk.stamp(&self.real(file)?)
     }
     fn read(&self, file: &Path) -> io::Result<Vec<u8>> {
+        self.is_asked();
         self.note(file);
         FilesOnDisk.read(&self.real(file)?)
     }
@@ -146,10 +171,12 @@ impl Files for Followed {
         FilesOnDisk.entries(&self.real(folder)?)
     }
     fn standing(&self, path: &Path) -> io::Result<Standing> {
+        self.is_asked();
         self.note_name(path);
         let is_mark = MARKS.iter().any(|mark| path.ends_with(mark));
         if is_mark && self.refuses.load(Ordering::SeqCst) {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            let by = *self.by.lock().unwrap_or_else(PoisonError::into_inner);
+            return Err(by.unwrap_or(io::ErrorKind::PermissionDenied).into());
         }
         let says = self.says.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((at, says)) = &*says
@@ -171,6 +198,7 @@ impl Files for Followed {
         }
     }
     fn read_here(&self, file: &Path) -> io::Result<Vec<u8>> {
+        self.is_asked();
         self.note_name(file);
         FilesOnDisk.read_here(&self.real(file)?)
     }

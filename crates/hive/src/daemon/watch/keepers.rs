@@ -66,8 +66,8 @@
 //! record is written. It counts from then on (Whatever the log says).
 //!
 //! On macOS and Linux the process of the harness runs the program of Hive between its record and its own program. So of
-//! a session whose launch is under way nobody says that the process of its record is no harness. Where it is none once
-//! the launch is done, the next question says it.
+//! a session whose launch the watch knows to be under way nobody says that the process of its record is no harness. Where
+//! it is none once the launch is done, the next question that reads the records says it.
 //!
 //! # What it is worth
 //!
