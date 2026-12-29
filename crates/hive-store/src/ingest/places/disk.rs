@@ -158,7 +158,10 @@ pub fn canonical(folder: &Path) -> Option<PathBuf> {
 ///
 /// Whoever writes to the checkout writes these files, and may put a link in their place. So each path is
 /// asked for beside the folder of the file that names it alone, one link at a time ([`Spelling::way`]): a
-/// repository that lies on another machine than its checkout is none here.
+/// repository that lies on another machine than its checkout is none here. And each folder is taken only
+/// where the disk said that a folder stands there. Of a name for which it gave no answer nobody knows
+/// whether it is a link, and what asks for the whole path follows one. So `None` says as well that nobody
+/// knows the repository.
 ///
 /// A folder below a name that Windows reads in two ways has none either. The folder is given as plain
 /// text, and what opens it later by that text may open the other folder.
@@ -187,7 +190,7 @@ fn checkout_of(files: &dyn Asked, resolved: &Spelling) -> Option<(Folder, Folder
             match leads(&worktree.from_here("commondir")?) {
                 Way::To(file, Stands::File) => {
                     let common = worktree.from_here(&files.line(file.text())?)?;
-                    let Way::To(common, _) = common.way(&worktree, &stands) else {
+                    let Way::To(common, Stands::Folder) = common.way(&worktree, &stands) else {
                         return None;
                     };
                     common
@@ -344,7 +347,7 @@ fn without_verbatim(path: PathBuf) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
     use hive_core::strategy::config;
@@ -371,6 +374,10 @@ mod tests {
         system: System,
         put: BTreeMap<String, Put>,
         asked: RefCell<Vec<String>>,
+        /// How many times it was asked what stands at a path.
+        looks: Cell<usize>,
+        /// Which of those questions gets no answer, where one does not.
+        unanswered: Option<usize>,
     }
 
     impl Files {
@@ -379,6 +386,8 @@ mod tests {
                 system,
                 put: put.into_iter().collect(),
                 asked: RefCell::default(),
+                looks: Cell::default(),
+                unanswered: None,
             }
         }
 
@@ -405,7 +414,9 @@ mod tests {
 
     impl Asked for Files {
         fn stands(&self, path: &str) -> Stands {
+            let look = self.looks.replace(self.looks.get() + 1);
             match self.at(path) {
+                _ if self.unanswered == Some(look) => Stands::Other,
                 Some(Put::Folder) => Stands::Folder,
                 Some(Put::File(_)) => Stands::File,
                 Some(Put::Link(text)) => Stands::Link(text),
@@ -421,8 +432,13 @@ mod tests {
             }
         }
 
+        /// A link is followed, as every system does it. The one of a mounted volume is the folder itself.
         fn folder(&self, path: &str) -> Option<Folder> {
-            matches!(self.at(path), Some(Put::Folder)).then(|| Folder::new(path).expect("a folder"))
+            match self.at(path)? {
+                Put::Link(text) if !text.starts_with(r"\\?\Volume{") => self.folder(&text),
+                Put::Folder | Put::Link(_) => Some(Folder::new(path).expect("a folder")),
+                Put::File(_) | Put::Pipe => None,
+            }
         }
     }
 
@@ -508,6 +524,44 @@ mod tests {
         assert_eq!(module.checkout(r"C:\src\wt"), of_module);
         let own = found(r"C:\src\main", r"C:\src\main\.git");
         assert_eq!(windows(&[]).checkout(r"C:\src\main"), own);
+        // The repository of a worktree stands wherever its commondir leads on this node, and may be a bare one.
+        for (named, stands, common) in [
+            (
+                "../../../near",
+                (r"C:\src\main\near", link(".git")),
+                r"C:\src\main\.git",
+            ),
+            (
+                "D:/main/.git",
+                (r"D:\main\.git", Put::Folder),
+                r"D:\main\.git",
+            ),
+            ("C:/src/far", (r"C:\src\far", link(r"D:\main")), r"D:\main"),
+            ("D:/", (r"D:\", Put::Folder), r"D:\"),
+            (
+                "C:/src/volume",
+                (r"C:\src\volume", link(r"\\?\Volume{0a1b}\")),
+                r"C:\src\volume",
+            ),
+        ] {
+            let files = windows(&[
+                (commondir, file(named)),
+                (r"D:\main\config", file("")),
+                stands,
+            ]);
+            let of_worktree = found(r"C:\src\wt", common);
+            assert_eq!(
+                files.checkout(r"C:\src\wt\app"),
+                of_worktree,
+                "{named}: {SEARCH}"
+            );
+        }
+        let bare = windows(&[
+            (dot_git, file("gitdir: C:/src/shop.git/worktrees/wt\n")),
+            (r"C:\src\shop.git\worktrees\wt\commondir", file("../..\n")),
+        ]);
+        let of_bare = found(r"C:\src\wt", r"C:\src\shop.git");
+        assert_eq!(bare.checkout(r"C:\src\wt\app"), of_bare, "{SEARCH}");
         // A checkout on a share whose files name that share.
         let shared = found(r"\\cedar\work\wt", r"\\cedar\work\main\.git");
         assert_eq!(windows(&[]).checkout(r"\\cedar\work\wt"), shared);
@@ -585,6 +639,57 @@ mod tests {
         for at in [dot_git, commondir] {
             let files = windows(&[(at, Put::Pipe)]);
             assert_eq!(files.checkout(r"C:\src\wt"), None, "{at}: {SEARCH}");
+        }
+    }
+
+    /// Whichever question of the search the disk leaves without an answer, a link that stands there is not
+    /// followed, and no other folder is said to be the repository: nobody knows it then, or it is the one
+    /// that it is.
+    #[test]
+    fn a_name_for_which_the_disk_gives_no_answer_is_followed_nowhere() {
+        let commondir = r"C:\src\main\.git\worktrees\wt\commondir";
+        let away = r"\\birch\work\main\.git";
+        let main = Some((r"C:\src\wt".to_owned(), r"C:\src\main\.git".to_owned()));
+        for (other, whole) in [
+            (vec![], main.clone()),
+            (vec![(commondir, file("C:/src/near"))], None),
+            (
+                vec![
+                    (commondir, file("C:/src/away")),
+                    (r"C:\src\away", link(away)),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    (commondir, file("C:/src/near")),
+                    (r"C:\src\near", link(r"C:\src\main\.git")),
+                ],
+                main,
+            ),
+        ] {
+            let files = windows(&other);
+            assert_eq!(
+                files.checkout(r"C:\src\wt\app"),
+                whole,
+                "{other:?}: {SEARCH}"
+            );
+            let looks = files.looks.get();
+            assert!(looks > 0, "the premise");
+            for look in 0..looks {
+                let files = Files {
+                    unanswered: Some(look),
+                    ..windows(&other)
+                };
+                let said = files.checkout(r"C:\src\wt\app");
+                let asked = files.asked.borrow();
+                let far = asked.iter().find(|path| path.starts_with(r"\\"));
+                assert_eq!(far, None, "question {look} of {other:?}: {SEARCH}");
+                assert!(
+                    said.is_none() || said == whole,
+                    "question {look} of {other:?} gives {said:?}: {SEARCH}"
+                );
+            }
         }
     }
 
