@@ -135,6 +135,9 @@ const THEIRS: &[&str] = &[
     "spool/claude-code/waits/letter.log",
     "spool/claude-code/waits/letter.lost",
     "spool/claude-code/waits/019af463-8f9b-7007-8203-040506070809.txt",
+    "spool/claude-code/waits/019af4638f9b70078203040506070809.log",
+    "spool/claude-code/waits/letters-of-a-friend-about-the-garden.lost",
+    "spool/claude-code/waits.old/019af463-8f9b-7007-8203-040506070809.log",
     "taken/letter",
     "taken/ends/letter.end",
     "statusline/claude-code/letter",
@@ -364,7 +367,7 @@ fn every_name_that_hive_makes_or_made_goes_and_the_home_with_it() {
 #[test]
 fn what_a_session_that_waits_left_goes_and_a_file_beside_it_stays() {
     use crate::daemon::spool::Note;
-    use crate::daemon::waits::{BOUNDS, Bounds, Input, Kept, Kind, Said, Waits};
+    use crate::daemon::waits::{BOUNDS, Bounds, Input, Kept, Said, Waits};
 
     let none = Bounds {
         of_one: 0,
@@ -378,15 +381,13 @@ fn what_a_session_that_waits_left_goes_and_a_file_beside_it_stays() {
             let text = format!("189345600000{n}.0123456789abcdef0123456789abcdef");
             Stamp::parse(&text).expect("a stamp")
         };
+        // As the file of the session holds it.
+        let said = serde_json::json!({"kind": "hook", "folder": "/work/shop"});
+        let said: Said = serde_json::from_value(said).expect("it reads");
         for (n, bounds, kept) in [(1, BOUNDS, Kept::Waits), (2, none, Kept::Lost)] {
             let input = Input {
                 stamp: stamp(n),
-                said: Said {
-                    kind: Kind::Hook,
-                    folder: "/work/shop".to_owned(),
-                    by_key: false,
-                    decided: Vec::new(),
-                },
+                said: said.clone(),
                 note: Note::default(),
                 body: b"{}".to_vec(),
             };
@@ -1195,6 +1196,8 @@ fn a_text_of_a_person_under_a_name_of_hives_is_a_stranger() {
             "2030-01-01 a day\n",
             "{\"a\":1}",
             "{\"a\":",
+            "{\"lost\":1}",
+            "{\"lost\":1,\"since\":\"2030-01-01T00:00:00.000Z\"}",
             "[1, 2]",
             "\u{fc}ber",
         ] {
