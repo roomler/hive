@@ -5,12 +5,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hive_core::event::secret::Delivery;
 use hive_core::time::Timestamp;
+use hive_testkit::runner::home::Home;
 use hive_vault::backends::Secret;
+use hive_vault::folder::Folder;
 use hive_vault::vault::Add;
 
 use super::super::guard::Guard;
 use super::super::mask::Masks;
 use crate::daemon::home::write_own_file;
+use crate::vault::tests::away::{LINKS, unlink};
 use crate::vault::tests::{Joined, everywhere, handle};
 
 /// The guard of the vault of `joined`, and how often it opened the vault.
@@ -88,6 +91,130 @@ fn a_home_without_a_vault_has_nothing_to_replace() {
         .masks(Timestamp::MIN)
         .expect("nothing is guarded");
     assert_eq!(masks.shown(&text_of(&joined, 0)).masked, 0);
+}
+
+/// A home in which no vault was found gives no text once its vault is away, behind a link that leads to nothing, and
+/// gives it again once the link is gone.
+#[test]
+fn a_vault_that_is_away_gives_no_masks_also_where_none_was_before() {
+    for (kind, links) in LINKS {
+        let joined = Joined::fresh("transcript-guard-gone");
+        let home = joined.home.folder();
+        let guard = Guard::new(home);
+        let gives = || guard.masks(Timestamp::MIN).is_some();
+        assert!(gives(), "{kind}: a home without a vault");
+        let link = crate::vault::folder(home);
+        if !links(&home.join("taken"), &link) {
+            continue;
+        }
+        assert!(!gives(), "{kind}: the vault is away");
+        unlink(&link);
+        assert!(gives(), "{kind}: the link is gone");
+    }
+}
+
+/// So it is where the home goes away with its vault, behind a link or with no link, and where a file comes into the
+/// place of the home or of the folder.
+#[test]
+fn a_home_that_is_away_gives_no_masks_until_it_is_back() {
+    let ways = LINKS.iter().map(|&(kind, links)| (kind, Some(links)));
+    for (kind, links) in ways.chain([("no link", None)]) {
+        let place = Home::new("transcript-guard-home").expect("a folder of the test");
+        let (home, taken) = (place.folder().join("home"), place.folder().join("taken"));
+        let drive = if links.is_some() {
+            place.folder().join("drive")
+        } else {
+            home.clone()
+        };
+        std::fs::create_dir(&drive).expect("the drive");
+        if links.is_some_and(|links| !links(&drive, &home)) {
+            continue;
+        }
+        let guard = Guard::new(&home);
+        let gives = || guard.masks(Timestamp::MIN).is_some();
+        assert!(gives(), "{kind}: a home without a vault");
+        std::fs::rename(&drive, &taken).expect("the drive goes");
+        assert!(!gives(), "{kind}: the home is away");
+        std::fs::write(&drive, "").expect("a file");
+        assert!(!gives(), "{kind}: a file is no home");
+        std::fs::remove_file(&drive).expect("the file goes");
+        std::fs::rename(&taken, &drive).expect("the drive is back");
+        assert!(gives(), "{kind}: the home is back");
+        let folder = crate::vault::folder(&home);
+        std::fs::write(&folder, "").expect("a file");
+        assert!(!gives(), "{kind}: a file is no folder of a vault");
+        std::fs::remove_file(&folder).expect("the file goes");
+        assert!(gives(), "{kind}: the file is gone");
+    }
+}
+
+/// A vault that goes while it is opened, before its other files are read, reads as one that guards nothing. What was
+/// made of it is neither given nor kept, although each of its files is as before once it is back.
+#[test]
+fn what_was_read_while_the_vault_changed_gives_no_masks() {
+    let joined = Arc::new(Joined::new("transcript-guard-goes"));
+    add(&joined, "client/one", 0);
+    let folder = crate::vault::folder(joined.home.folder());
+    let taken = joined.home.folder().join("taken");
+    let (vault, from, to) = (Arc::clone(&joined), folder.clone(), taken.clone());
+    let goes = AtomicUsize::new(1);
+    let guard = Guard::opening(joined.home.folder(), move |_| {
+        let opened = vault.vault();
+        if goes.swap(0, Ordering::Relaxed) == 1 {
+            std::fs::rename(&from, &to).expect("the vault goes");
+        }
+        Ok(Some(opened))
+    });
+    let given = guard.masks(Timestamp::MIN);
+    assert!(given.is_none(), "the vault went while it was read");
+    std::fs::rename(&taken, &folder).expect("the vault is back");
+    let masks = guard.masks(Timestamp::MIN).expect("it is read again");
+    assert_eq!(masks.shown(&text_of(&joined, 0)).text, "vault:client/one");
+}
+
+/// A folder that lost the file with the id of its vault is no home without one for as long as anything is left in it
+/// that a vault writes after its id. The lock is taken before that and says nothing, as does a file of another.
+#[test]
+fn what_is_left_of_a_vault_gives_no_masks() {
+    let joined = Arc::new(Joined::new("transcript-guard-left"));
+    add(&joined, "client/one", 0);
+    let folder = Folder::at(crate::vault::folder(joined.home.folder()));
+    let away = joined.home.folder().join("away");
+    let (vault, id) = (Arc::clone(&joined), folder.id_file());
+    let guard = Guard::opening(joined.home.folder(), move |_| {
+        Ok(id.exists().then(|| vault.vault()))
+    });
+    let gives = || guard.masks(Timestamp::MIN).is_some();
+    assert!(gives(), "the vault stands");
+    std::fs::rename(folder.id_file(), &away).expect("the id goes");
+    assert!(!gives(), "the other files are there");
+    std::fs::rename(&away, folder.id_file()).expect("the id is back");
+    assert!(gives(), "the vault stands again");
+
+    std::fs::remove_dir_all(folder.root()).expect("the vault goes");
+    std::fs::create_dir(folder.root()).expect("the folder of a vault");
+    for says_nothing in [folder.lock_file(), folder.root().join("other")] {
+        std::fs::write(&says_nothing, "").expect("a file in it");
+        assert!(gives(), "{}", says_nothing.display());
+    }
+    let files = [
+        folder.book(),
+        folder.known(),
+        folder.key_record(),
+        folder.file_key(),
+    ];
+    for left in files {
+        std::fs::write(&left, "").expect("a file of the vault");
+        assert!(!gives(), "{}", left.display());
+        std::fs::remove_file(&left).expect("the file goes");
+        assert!(gives(), "{} is gone", left.display());
+    }
+    for left in [folder.files(), folder.grants()] {
+        std::fs::create_dir(&left).expect("a folder of the vault");
+        assert!(!gives(), "{}", left.display());
+        std::fs::remove_dir(&left).expect("the folder goes");
+        assert!(gives(), "{} is gone", left.display());
+    }
 }
 
 #[test]

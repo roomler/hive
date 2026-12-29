@@ -688,6 +688,9 @@ mod tests {
         }
     }
 
+    /// A folder that stands and holds no vault, which is all that these tests need of a home.
+    const HOME: &str = env!("CARGO_MANIFEST_DIR");
+
     /// A harness of whose transcripts nothing is read.
     const ONE_HARNESS: Harness = Harness {
         name: "one-harness",
@@ -707,7 +710,7 @@ mod tests {
     fn conversations_at(shelf: impl Shelf + 'static, clock: SimulatedClock) -> Open {
         Open::new(
             Arc::new(shelf),
-            Guard::opening(Path::new("no-home"), |_| Ok(None)),
+            Guard::opening(Path::new(HOME), |_| Ok(None)),
             vec![ONE_HARNESS],
             Prompts::new(HERE.parse().expect("the id of a node"), None),
             Arc::new(clock),
@@ -803,7 +806,7 @@ mod tests {
 
     #[test]
     fn no_page_is_read_while_the_vault_gives_no_matcher() {
-        let guard = Guard::opening(Path::new("no-home"), |_| Err(NotOpened::NoIds));
+        let guard = Guard::opening(Path::new(HOME), |_| Err(NotOpened::NoIds));
         // The guard looks at the files of the vault first, and this folder holds none.
         let clock = Arc::new(SimulatedClock::new(Timestamp::MIN));
         let here: NodeId = HERE.parse().expect("the id of a node");
@@ -946,7 +949,7 @@ mod tests {
         };
         let open = Open::new(
             Arc::clone(files) as Arc<dyn Shelf>,
-            Guard::opening(Path::new("no-home"), |_| Ok(None)),
+            Guard::opening(Path::new(HOME), |_| Ok(None)),
             vec![Harness {
                 name: "claude-code",
                 titles: reads,
