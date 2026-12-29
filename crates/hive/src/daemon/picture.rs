@@ -1,0 +1,511 @@
+//! The picture of the disk ([`Picture`]): what the readers of the daemon brought last of each folder that it goes by.
+//!
+//! A folder may lie on a drive that is away, on a share that hangs or on a disk that is only slow, and the system stops
+//! no question that was asked of it. So nobody who has other work asks the disk. Readers ask it, on threads of
+//! their own, and everybody else goes by what they brought.
+//!
+//! # A place
+//!
+//! What is read together is a place: a checkout with its definition files, a folder that a file names, a folder of the
+//! home. It is known by the key of its spelling (`hive_core::place`), so `\\?\C:\shop` and `C:\shop` are one. A place
+//! is read by one reader at a time, and what a reading brought is taken as a whole at its end.
+//!
+//! - **What was brought last stands**, for as long as nothing newer comes, however old it is.
+//! - **A late answer counts when it comes.** Each question has a number from the moment at which it was asked, and an
+//!   answer never takes the place of one to a later question.
+//! - **What was never brought is unknown.** [`NotRead`] says so, and nothing else leaves the picture where nobody knows: no
+//!   error by which the system gave up, no "not found" and no folder that resolves to nothing. Whoever makes something of
+//!   the files and the folders has it only with the first thing of which nobody knows ([`Pass::made`], [`Memory::made`]).
+//! - **No question goes out for a path with a link on it that nobody judged.** The way to each is walked name by name,
+//!   whoever asks and whenever, the readers by themselves too. So a pull that put links where folders were has no other
+//!   machine asked, however they lead on, and a file that names a folder has none asked either (`picture/world.rs`). What a
+//!   walk met counts for [`WITHIN`] in its reading: a link that somebody puts there in that time, or while a question is
+//!   out, is followed by the questions of that reading, as a scan of the disk itself follows it.
+//! - **An error by which the system gives up is no answer** (`picture/world.rs`): nothing that was known goes by it,
+//!   and nobody hears that the folder answers again. Where a place gives none at the end of its reading, nothing of
+//!   that reading counts. A drive or a volume of which the system said "not found" and that is back within one reading may
+//!   be told as gone until the next.
+//! - **Behind a link that leads nowhere nobody knows what is there.** A volume that goes may leave its empty mount point,
+//!   and what lay on it is not gone while a link still leads there.
+//!
+//! # Who waits
+//!
+//! - **A scan** begins a pass ([`Picture::pass`]). It has all that the pass before asked brought again, waits for the
+//!   readers together, and at most [`WITHIN`] in all. Then it reads from the memory. What is new to it, as a file that
+//!   somebody wrote, is brought within the same time, and what does not come is there for a later pass.
+//! - **Who can wait a moment**, as the hook of a session that starts, looks at one folder ([`Picture::look`]).
+//! - **Who must not wait**, as a job of the writer of the log, asks the memory ([`Picture::memory`]). It never asks the
+//!   disk. What it asked for is brought behind it, so the next one has it, and whoever was told that a folder is
+//!   unknown hears when it answers ([`Picture::on_answer`]).
+//!
+//! # The readers
+//!
+//! The places that answered in time when they were read last have [`LANES`] readers, and all others, the new ones and
+//! the late ones, have as many of their own, so that a folder without an answer does not take the reader of one that
+//! answers (`picture/places.rs`).
+//!
+//! - **A place is late** where nothing came of it within [`WITHIN`]. Its reader stays with it, and another one takes
+//!   the next place. Nobody waits for its next reading either, so a folder that is only slow holds up one pass. At most
+//!   [`LATE`] readers stay so. From then on a late place keeps the turn of the others, and a pass waits for none that has
+//!   no reader. So there are twice [`LANES`] threads and [`LATE`] more at most, and one that tells the news.
+//! - **A folder is quiet** where [`MISSES`] places below it gave no answer and none below it gave one since. Then
+//!   nothing below it is asked but one place, and the next one where that gives no answer either, for as long as fewer
+//!   than twice [`MISSES`] are out, or than [`MISSES`] where half of [`LATE`] are taken. After [`AGAIN`] one more is
+//!   asked, each in its turn, and where as many are out already, one that nobody read yet, while less than half of
+//!   [`LATE`] is taken. A new place is asked at once. One answer ends it. So a share with hundreds of checkouts that
+//!   goes away is waited for once, and nobody needs a list of the drives, the shares and the mounts of the node. Where
+//!   the disk said that a place lies elsewhere, as behind a link, the folders above that one count.
+//! - **A place that the system gave up** is asked again after [`AGAIN`]. On Windows a share is given up after some time,
+//!   while a question of Linux to a mount that hangs may never come back. Where one is out for [`GIVEN_UP`], the place
+//!   is asked again beside it, for twice as many readings as [`MISSES`] in all. One that never comes back keeps its part
+//!   of that room. Once all of it is taken, a place whose question is out is read again when that comes back, or after a
+//!   start of the daemon.
+//! - **A link that nobody read yet** gives its text first, which hangs on nothing that lies elsewhere. So links to a
+//!   dead share count for the share, and not for the folder in which they stand beside others that answer.
+//!
+//! Whoever uses a picture begins a pass every some seconds, since nobody else sees that a reading is late for which
+//! nobody waits.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use hive_core::clock::Clock;
+use hive_core::place::{Folder, System};
+use hive_core::time::Timestamp;
+use hive_registry::file::Files;
+use hive_registry::version::VERIFY_EVERY;
+use hive_store::ingest::places::{Resolution, Resolve};
+
+use asked::{Answer, Answers, Question};
+pub use asked::{NotRead, Unsure, Why};
+use places::State;
+pub use world::Person;
+use world::{By, World};
+
+mod asked;
+mod last;
+mod places;
+mod readers;
+#[cfg(test)]
+mod tests;
+mod world;
+
+/// How long a pass waits for the readers in all, and whoever looks at one folder for that one.
+pub const WITHIN: Duration = Duration::from_secs(2);
+
+/// After how long a place that the system gave up is asked again, and one place of a quiet folder.
+pub const AGAIN: Duration = Duration::from_secs(60);
+
+/// After how long a question that never came back is given up, and its place asked again beside it.
+pub const GIVEN_UP: Duration = Duration::from_secs(60 * 60);
+
+/// How many readers read the places that answered in time, and as many read the others.
+pub const LANES: usize = 4;
+
+/// How many readers may stay with places that are late.
+pub const LATE: usize = 32;
+
+/// After how many places without an answer the folder above them is quiet.
+pub const MISSES: usize = 4;
+
+/// After how many passes in which nobody asked for it an answer about a file is forgotten.
+const FORGOTTEN_AFTER: u64 = 64;
+
+/// How many answers about where a folder lies are kept. The ones that nobody asked for the longest go first.
+const PLACES_KEPT: usize = 4096;
+
+/// The folder in which a checkout keeps its definition files, and what says of which repository it is.
+const IN_A_CHECKOUT: [&str; 2] = [".hive", ".git"];
+
+/// What a reading of a whole folder asks, as [`Picture::look`] has it read.
+pub type Reads = Arc<dyn Fn(&Path, &dyn Files, &dyn Resolve) + Send + Sync>;
+
+/// The bounds of the readers.
+#[derive(Clone)]
+struct Bounds {
+    /// [`WITHIN`].
+    within: Duration,
+    /// Whether a place is late as soon as it is asked, as a test says of one that it holds, so that it waits for no
+    /// real time. No place is in a daemon.
+    is_late_at_once: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self {
+            within: WITHIN,
+            is_late_at_once: Arc::new(|_| false),
+        }
+    }
+}
+
+/// The picture of the disk (the module doc). A clone is the same picture.
+#[derive(Clone)]
+pub struct Picture {
+    of: Arc<Kept>,
+}
+
+struct Kept {
+    world: Arc<World>,
+    reads: Reads,
+    clock: Arc<dyn Clock>,
+    bounds: Bounds,
+    /// The number of the last question.
+    count: Arc<AtomicU64>,
+    state: Mutex<State>,
+    /// Rings where a reading ended, or a place is late.
+    came: Condvar,
+    wakes: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let silent = self.silent();
+        f.debug_struct("Picture").field("silent", &silent).finish()
+    }
+}
+
+/// What the disk said last.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Known<T> {
+    /// What it said.
+    pub given: T,
+    /// When it was asked for, as the clock of the daemon says it: the answer may have come much later.
+    pub brought: Timestamp,
+    /// Whether the folder gives no answer now, so that nobody knows whether it is so still.
+    pub is_silent: bool,
+}
+
+/// What came of a look at a folder ([`Picture::look`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Looked {
+    /// It was read now. Where the way to it leads to what nobody can judge, nobody knows still what is there
+    /// ([`Picture::placed`]).
+    Now,
+    /// It gave no answer now, and what was brought before stands.
+    Before,
+    /// It never gave an answer.
+    Unknown,
+}
+
+/// A place without an answer, or a folder below which nothing gives one ([`Picture::silent`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Silent {
+    /// The folder.
+    pub at: PathBuf,
+    /// Since when nobody has an answer, as the clock of the daemon says it.
+    pub since: Timestamp,
+    /// Whether it stands for all the places below it.
+    pub is_all_below: bool,
+}
+
+impl Picture {
+    /// The picture of what `files` and `places` say, on the node of `person`. A whole folder is read as `reads` reads it.
+    pub fn new(
+        files: Arc<dyn Files>,
+        places: Arc<dyn Resolve>,
+        reads: Reads,
+        person: Person,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self::within((files, places), reads, person, clock, Bounds::default())
+    }
+
+    fn within(
+        (files, places): (Arc<dyn Files>, Arc<dyn Resolve>),
+        reads: Reads,
+        person: Person,
+        clock: Arc<dyn Clock>,
+        bounds: Bounds,
+    ) -> Self {
+        let system = places.system();
+        Self {
+            of: Arc::new(Kept {
+                world: Arc::new(World::new(files, places, person, Arc::clone(&clock))),
+                reads,
+                clock,
+                count: Arc::default(),
+                state: Mutex::new(State::new(system, bounds.within)),
+                bounds,
+                came: Condvar::new(),
+                wakes: Mutex::default(),
+            }),
+        }
+    }
+
+    /// Has `wakes` called each time an answer comes of which somebody was told that nobody knows it. The question is asked
+    /// again and again, until 64 passes went by in which nobody asked it: who waits longer asks it in each pass. It is
+    /// called on the thread of a reader, which holds nothing meanwhile, and once for all that answers while it runs.
+    pub fn on_answer(&self, wakes: impl Fn() + Send + Sync + 'static) {
+        *lock(&self.of.wakes) = Some(Arc::new(wakes));
+    }
+
+    /// Begins a pass (the module doc, Who waits): what it gives is asked by one scan.
+    pub fn pass(&self) -> Pass {
+        let began = self.of.clock.now();
+        let mut state = lock(&self.of.state);
+        state.is_overdue(began);
+        let number = state.pass_begins(began);
+        self.of.start(&mut state);
+        let wait = state.wait_begins();
+        let state = self
+            .of
+            .came
+            .wait_timeout_while(state, self.of.bounds.within, |state| state.awaits_any());
+        let (mut state, waited) = state.unwrap_or_else(PoisonError::into_inner);
+        if waited.timed_out() {
+            state.wait_is_over(wait, began);
+            state.awaits_none();
+            self.of.start(&mut state);
+        }
+        drop(state);
+        Pass {
+            of: self.clone(),
+            number,
+            began,
+            is_spent: AtomicBool::new(waited.timed_out()),
+        }
+    }
+
+    /// What was brought until now, for one who must not wait (the module doc, Who waits).
+    pub fn memory(&self) -> Memory {
+        Memory { of: self.clone() }
+    }
+
+    /// Where `folder` lies, as it is known now. It asks no disk ([`Picture::memory`]).
+    ///
+    /// # Errors
+    ///
+    /// Where nobody knows it.
+    pub fn placed(&self, folder: &Folder) -> Result<Known<Resolution>, NotRead> {
+        self.of_a_place(&Question::Resolve(folder.clone()))
+    }
+
+    /// Where the folder lies that a file in `beside` names, as [`Picture::placed`] says it.
+    ///
+    /// # Errors
+    ///
+    /// Where nobody knows it.
+    pub fn placed_beside(
+        &self,
+        folder: &Folder,
+        beside: &Folder,
+    ) -> Result<Known<Resolution>, NotRead> {
+        self.of_a_place(&Question::Named(folder.clone(), beside.clone()))
+    }
+
+    fn of_a_place(&self, question: &Question) -> Result<Known<Resolution>, NotRead> {
+        let known = self.known(question)?;
+        let given = match known.given {
+            Answer::Resolution(given) => given,
+            _ => Resolution::default(),
+        };
+        Ok(Known {
+            given,
+            brought: known.brought,
+            is_silent: known.is_silent,
+        })
+    }
+
+    /// What is known of a question now, which is brought anew behind it.
+    fn known(&self, question: &Question) -> Result<Known<Answer>, NotRead> {
+        let kept = &self.of;
+        let now = kept.clock.now();
+        let mut state = lock(&kept.state);
+        let place = kept.place(&mut state, question);
+        if !state.last.is_of_this_pass(question) {
+            state.wants(place, question, now);
+            kept.start(&mut state);
+        }
+        let known = state.says(question);
+        if known.is_err() {
+            state.is_missed(place, question);
+        }
+        known
+    }
+
+    /// Reads the whole folder `folder` now, and waits for it at most [`WITHIN`]. Where it is silent already it waits
+    /// for nothing.
+    pub fn look(&self, folder: &Path) -> Looked {
+        let now = self.of.clock.now();
+        let mut state = lock(&self.of.state);
+        let place = state.place(folder, By::Given);
+        state.is_overdue(now);
+        state.touches(place);
+        let reading = state.wants_whole(place, now);
+        self.of.start(&mut state);
+        let Some(reading) = reading else {
+            return state.looked(place, None);
+        };
+        let wait = state.wait_begins();
+        let state = self
+            .of
+            .came
+            .wait_timeout_while(state, self.of.bounds.within, |state| {
+                state.may_read(place, reading)
+            });
+        let (mut state, waited) = state.unwrap_or_else(PoisonError::into_inner);
+        if waited.timed_out() {
+            state.wait_is_over(wait, now);
+            self.of.start(&mut state);
+        }
+        state.looked(place, Some(reading))
+    }
+
+    /// The places that give no answer now, and once for all of them each folder below which none does.
+    pub fn silent(&self) -> Vec<Silent> {
+        lock(&self.of.state).silent()
+    }
+}
+
+impl Kept {
+    /// The place in which `path` lies: a checkout for what is in its definition files, one folder of the home, and
+    /// any other path itself.
+    fn place_of<'a>(&self, path: &'a Path) -> &'a Path {
+        if let Some(home) = self.world.home_of(path)
+            && let Ok(below) = path.strip_prefix(home)
+        {
+            let names = below.components().count();
+            let is_kept = below.starts_with(hive_registry::file::PROJECTS);
+            let own = names.min(if is_kept { 2 } else { 1 });
+            return path.ancestors().nth(names - own).unwrap_or(path);
+        }
+        let is_in_one = |at: &&Path| {
+            at.file_name()
+                .is_some_and(|name| IN_A_CHECKOUT.iter().any(|own| name == *own))
+        };
+        let own = path.ancestors().find(is_in_one).and_then(Path::parent);
+        own.unwrap_or(path)
+    }
+
+    /// The place of a question.
+    fn place(&self, state: &mut State, question: &Question) -> u64 {
+        let known = state.last.place_of(question);
+        let place = known.unwrap_or_else(|| {
+            let path = question.path();
+            let is_itself = question.is_of_the_ingest();
+            let own = if is_itself { path } else { self.place_of(path) };
+            state.place(own, self.world.by(question))
+        });
+        state.touches(place);
+        place
+    }
+}
+
+/// The answers of one pass ([`Picture::pass`]).
+pub struct Pass {
+    of: Picture,
+    number: u64,
+    began: Timestamp,
+    /// Whether the time of the pass is over.
+    is_spent: AtomicBool,
+}
+
+impl Pass {
+    /// What `makes` makes of the files and the folders.
+    ///
+    /// # Errors
+    ///
+    /// The same, where it met something of which nobody knows.
+    pub fn made<T>(
+        &self,
+        makes: impl FnOnce(&dyn Files, &dyn Resolve) -> T,
+    ) -> Result<T, Unsure<T>> {
+        asked::made(self, makes)
+    }
+
+    /// How long this pass may wait still. A clock that is set back gives it no more than the whole time.
+    fn left(&self) -> Duration {
+        if self.is_spent.load(Ordering::SeqCst) {
+            return Duration::ZERO;
+        }
+        let gone = between(self.began, self.of.of.clock.now());
+        self.of.of.bounds.within.saturating_sub(gone)
+    }
+}
+
+impl Answers for Pass {
+    fn system(&self) -> System {
+        self.of.of.world.system()
+    }
+
+    fn answer(&self, question: Question) -> Result<Answer, NotRead> {
+        let kept = &self.of.of;
+        let mut state = lock(&kept.state);
+        state.last.is_used(&question, self.number);
+        if state.last.is_of(&question, self.number) {
+            return state.says(&question).map(|known| known.given);
+        }
+        let left = self.left();
+        let place = kept.place(&mut state, &question);
+        state.is_overdue(kept.clock.now());
+        let is_asked = state.wants(place, &question, self.began);
+        kept.start(&mut state);
+        if is_asked && !left.is_zero() {
+            let waited = kept.came.wait_timeout_while(state, left, |state| {
+                !state.last.is_of(&question, self.number) && state.may_come(place)
+            });
+            let (after, waited) = waited.unwrap_or_else(PoisonError::into_inner);
+            state = after;
+            if waited.timed_out() {
+                self.is_spent.store(true, Ordering::SeqCst);
+                // It may have begun a moment ago, as what is left of the time of a pass may be short.
+                state.is_overdue(kept.clock.now());
+                kept.start(&mut state);
+            }
+        }
+        state.last.is_used(&question, self.number);
+        state.says(&question).map(|known| known.given)
+    }
+}
+
+/// The answers that were brought until now ([`Picture::memory`]).
+pub struct Memory {
+    of: Picture,
+}
+
+impl Memory {
+    /// What `makes` makes of the files and the folders.
+    ///
+    /// # Errors
+    ///
+    /// The same, where it met something of which nobody knows.
+    pub fn made<T>(
+        &self,
+        makes: impl FnOnce(&dyn Files, &dyn Resolve) -> T,
+    ) -> Result<T, Unsure<T>> {
+        asked::made(self, makes)
+    }
+}
+
+impl Answers for Memory {
+    fn system(&self) -> System {
+        self.of.of.world.system()
+    }
+
+    fn answer(&self, question: Question) -> Result<Answer, NotRead> {
+        self.of.known(&question).map(|known| known.given)
+    }
+}
+
+/// The time from `earlier` to `now`, and none where the clock was set back meanwhile.
+fn between(earlier: Timestamp, now: Timestamp) -> Duration {
+    let gone = now.since(earlier);
+    gone.map_or(Duration::ZERO, |gone| {
+        Duration::from_millis(gone.as_millis())
+    })
+}
+
+/// The time `by` after `now`.
+fn after(now: Timestamp, by: Duration) -> Timestamp {
+    let millis = u64::try_from(by.as_millis()).ok();
+    let by = millis.and_then(|millis| hive_core::time::Duration::from_millis(millis).ok());
+    by.and_then(|by| now.checked_add(by))
+        .unwrap_or(Timestamp::MAX)
+}
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
