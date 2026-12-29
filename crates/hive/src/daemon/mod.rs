@@ -142,6 +142,7 @@ pub mod taken;
 pub mod tasks;
 pub mod telemetry;
 pub(crate) mod through;
+pub mod to_rotate;
 pub mod twins;
 pub mod ui;
 pub mod unseen;
