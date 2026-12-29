@@ -31,9 +31,17 @@ pub const IDS_FILE: &str = "ids.json";
 const IDS_MOST: usize = 4 * 1024;
 
 /// The ids of the home: those of [`IDS_FILE`], or, where the home has no such file yet, three that
-/// `made` draws, which it writes into the file before it gives them.
+/// `made` draws, which it writes into the file before it gives them. The error of a file that does not read says
+/// where it lies, for the person who starts the daemon.
 pub fn kept(home: &Path, mut made: impl FnMut() -> io::Result<Draw>) -> io::Result<Home> {
-    if let Some(kept) = read_ids(home)? {
+    let kept = read_ids(home).map_err(|error| {
+        let file = home.join(IDS_FILE);
+        io::Error::new(
+            error.kind(),
+            format!("{error}. The file is {}", file.display()),
+        )
+    })?;
+    if let Some(kept) = kept {
         return Ok(kept);
     }
     let ids = Home {
@@ -46,7 +54,8 @@ pub fn kept(home: &Path, mut made: impl FnMut() -> io::Result<Draw>) -> io::Resu
 }
 
 /// Reads [`IDS_FILE`] of a home: `None` where the home has none. A file that is not the user's own,
-/// or that does not hold the three ids, is an error that names it.
+/// or that does not hold the three ids, is an error that names it, and never the path of the home: these words
+/// are the reason of a closed sanitizer too (`GET /v1/installation`), and a path can hold the name of a person.
 pub fn read_ids(home: &Path) -> io::Result<Option<Home>> {
     let file = home.join(IDS_FILE);
     let bytes = match read_own(&file, IDS_MOST) {
@@ -55,10 +64,7 @@ pub fn read_ids(home: &Path) -> io::Result<Option<Home>> {
         Err(error) => {
             return Err(io::Error::new(
                 error.kind(),
-                format!(
-                    "the ids of the home in {} do not read: {error}",
-                    file.display()
-                ),
+                format!("the ids of the home in its {IDS_FILE} do not read: {error}"),
             ));
         }
     };
@@ -81,8 +87,7 @@ pub fn read_ids(home: &Path) -> io::Result<Option<Home>> {
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "the ids of the home in {} do not read: the file holds no node, person and project for unfiled work. Move it away to start the home with new ids",
-                file.display()
+                "the ids of the home in its {IDS_FILE} do not read: the file holds no node, person and project for unfiled work. Move it away to start the home with new ids"
             ),
         )),
     }
@@ -143,5 +148,23 @@ mod tests {
                 .contains(&home.folder().join(IDS_FILE).display().to_string()),
             "the error names the file: {error}"
         );
+    }
+
+    /// A file that cannot be read, as a folder in its place, and one that holds no ids say which file it is and not where the
+    /// home lies.
+    #[test]
+    fn the_ids_that_do_not_read_say_no_path() {
+        let broken = TestHome::new("ids-broken").expect("a home of the test");
+        write_own_file(broken.folder(), IDS_FILE, b"{}").expect("a file");
+        let closed = TestHome::new("ids-closed").expect("a home of the test");
+        std::fs::create_dir(closed.folder().join(IDS_FILE)).expect("a folder");
+        for home in [broken, closed] {
+            let error = read_ids(home.folder())
+                .expect_err("no ids read")
+                .to_string();
+            assert!(error.contains(IDS_FILE), "{error}");
+            let name = home.folder().file_name().expect("the home has a name");
+            assert!(!error.contains(&*name.to_string_lossy()), "{error}");
+        }
     }
 }

@@ -45,6 +45,7 @@ use crate::daemon::spool::Note;
 use crate::daemon::stamp::{SEED_BYTES, STAMP, Stamp};
 use crate::daemon::taken::HOLD_TICKS;
 use crate::daemon::waits::{BOUNDS, Bounds};
+use crate::sanitizer::HomeSanitizer;
 use crate::sanitizer::guards::HomeGuards;
 use crate::sanitizer::tests::{HANDLE, Told, VALUE, guarding};
 
@@ -196,6 +197,8 @@ impl Node {
 
     /// The sessions that wait, as the daemon tells the person of them.
     fn told(&mut self) -> Option<SessionsThatWait> {
+        // The listener does so before it takes the lock.
+        self.hub.hub.doors().asks();
         let token = self.hub.token.clone();
         let answer = self.hub.ask("GET", "/v1/installation", &token, &[], b"");
         let installation: Installation =
@@ -2383,7 +2386,8 @@ fn no_folder_is_named_while_nobody_knows_the_values_of_the_vault() {
     assert!(named(), "{RULES}");
 }
 
-/// The person asks often, and under the lock of the hub. So the files of the vault are looked at once for all the names.
+/// The person asks often, and under the lock of the hub. So the files of the vault are looked at once for all the names and for
+/// whether the sanitizer is closed.
 #[test]
 fn the_vault_is_looked_at_once_for_all_the_folders() {
     let looks = Arc::new(AtomicUsize::new(0));
@@ -2411,12 +2415,13 @@ fn the_vault_is_looked_at_once_for_all_the_folders() {
         }
         after - before
     };
-    let without = of_one_question(0);
-    assert_eq!(
-        [3, 6].map(&mut of_one_question),
-        [without + 1; 2],
-        "{RULES}"
-    );
+    assert_eq!([0, 3, 6].map(&mut of_one_question), [1; 3], "{RULES}");
+    // That look is taken before the lock of the hub. A disk that hangs would hold up every hook under it.
+    let before = looks.load(Ordering::SeqCst);
+    let token = node.hub.token.clone();
+    let answer = node.hub.ask("GET", "/v1/installation", &token, &[], b"");
+    assert_eq!(answer.status, 200);
+    assert_eq!(looks.load(Ordering::SeqCst), before, "{RULES}");
 }
 
 /// The first input of a session has no room, and one behind it does. The person is told since when the session waits, and not

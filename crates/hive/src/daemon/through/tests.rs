@@ -3,6 +3,8 @@
 
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 
 use hive_adapter::{Asked, Seen};
 use hive_core::clock::{SeededEntropy, SimulatedClock};
@@ -13,11 +15,14 @@ use hive_core::time::Timestamp;
 use hive_store::contract::{
     Checked, MemoryStore, NoSanitizer, Reader as _, Scope, Store as _, StoreId,
 };
+use hive_vault::matcher::Matcher;
 use serde_json::{Value, json};
 
 use super::*;
 use crate::daemon::hub::testing::Noted;
-use crate::sanitizer::tests::{HANDLE, VALUE, guarding};
+use crate::sanitizer::allowed::AllowKey;
+use crate::sanitizer::tests::{HANDLE, Told, VALUE, guarding};
+use crate::sanitizer::{Closed, Guarded, Mark};
 
 /// The door of a job over a vault that guards [`VALUE`].
 fn through() -> JobDoor {
@@ -736,4 +741,284 @@ fn lines_with(source: &str, words: &[&str]) -> Vec<String> {
     }
     lines.retain(|line| !line.starts_with("//") && words.iter().any(|word| line.contains(word)));
     lines
+}
+
+/// The look of the person begins and ends no time of which the log of the events tells: one that finds the sanitizer open
+/// between two texts leaves the event of the first one as it is, also for the door that looks next. The time since which it is
+/// closed is that of whoever looked first, a door or the person, and a new reason leaves it, also where a door found it open
+/// before.
+#[test]
+fn a_look_of_the_person_changes_nothing_that_a_door_does() {
+    let (sanitizer, vault, clock) = guarding();
+    let says = Says {
+        clock: Arc::new(clock.clone()),
+        ..says(&Diagnostics::new().0)
+    };
+    let turns = |why: Option<&'static str>| {
+        vault.closes(why);
+        vault.guards(&[(HANDLE, VALUE)]);
+        sanitizer.ready();
+        clock.advance(hive_core::time::Duration::from_millis(1_000).expect("a second"));
+    };
+    let told = || (says.sees(&sanitizer).1).map(|closed| (closed.since, closed.why));
+    let passed = || says.passed().map(|event| event.id);
+    turns(Some("the store says no"));
+    let first = clock.now();
+    let _ = says.looks(&sanitizer);
+    let event = passed();
+    turns(Some("the store is locked"));
+    assert_eq!(told(), Some((first, "the store is locked".to_owned())));
+    turns(None);
+    assert_eq!(told(), None);
+    turns(Some("the store says no"));
+    let second = clock.now();
+    assert_eq!(told(), Some((second, "the store says no".to_owned())));
+    assert_eq!(passed(), event, "no door found it open");
+    turns(Some("the store is locked"));
+    let _ = says.looks(&sanitizer);
+    assert_eq!(told(), Some((second, "the store is locked".to_owned())));
+    assert_eq!(passed(), event, "the door found it closed both times");
+    // A door finds it open, and then the person finds it closed before the next door does.
+    turns(None);
+    let _ = says.looks(&sanitizer);
+    turns(Some("the store says no"));
+    let third = clock.now();
+    assert_eq!(told(), Some((third, "the store says no".to_owned())));
+    turns(Some("the store says no"));
+    let _ = says.looks(&sanitizer);
+    assert_eq!(told(), Some((third, "the store says no".to_owned())));
+    let another = passed();
+    assert_ne!(another, event, "the door found another time");
+    let _ = says.looks(&sanitizer);
+    assert_eq!(passed(), another, "that time goes on for the next door");
+}
+
+/// A vault whose store gives no answer for as long as a test holds its lock. So it is with its files, where each look takes
+/// the next lock of `disk`, if there is one, and says what stood there as it began.
+#[derive(Clone, Default)]
+pub(crate) struct Stuck {
+    pub(crate) told: Arc<Told>,
+    pub(crate) store: Arc<Mutex<()>>,
+    disk: Arc<Mutex<VecDeque<Arc<Mutex<()>>>>>,
+    /// Whether a look at the files runs into a fault.
+    faults: Arc<AtomicBool>,
+}
+
+impl Guarded for Stuck {
+    fn mark(&self) -> Mark {
+        assert!(!self.faults.load(Ordering::Relaxed), "a fault of the test");
+        let mark = self.told.mark();
+        let next = self.disk.lock().expect("the locks").pop_front();
+        if let Some(next) = next {
+            drop(next.lock());
+        }
+        mark
+    }
+
+    fn matcher(&self) -> Result<Matcher, Closed> {
+        drop(self.store.lock());
+        self.told.matcher()
+    }
+
+    fn keeps_a_short_one(&self) -> Result<bool, Closed> {
+        self.told.keeps_a_short_one()
+    }
+
+    fn allow_key(&self) -> std::io::Result<Option<AllowKey>> {
+        self.told.allow_key()
+    }
+}
+
+/// What the person is told: whether the values of now are known, and since when the sanitizer is closed and why.
+type Heard = (bool, Option<(Timestamp, String)>);
+
+/// One who asks about a vault that hangs where a test has it hang.
+#[derive(Clone)]
+struct Person {
+    vault: Stuck,
+    clock: SimulatedClock,
+    sanitizer: HomeSanitizer,
+    says: Says,
+}
+
+impl Person {
+    /// One who knows that the vault answers.
+    fn new() -> Self {
+        let vault = Stuck::default();
+        vault.told.guards(&[(HANDLE, VALUE)]);
+        let clock = SimulatedClock::new(Timestamp::from_unix_millis(0).expect("a time"));
+        let person = Self {
+            sanitizer: HomeSanitizer::over(Box::new(vault.clone()), Arc::new(clock.clone())),
+            vault,
+            says: Says {
+                clock: Arc::new(clock.clone()),
+                ..says(&Diagnostics::new().0)
+            },
+            clock,
+        };
+        assert_eq!(person.asks(), (true, None));
+        person
+    }
+
+    fn asks(&self) -> Heard {
+        self.says.look.asks(&self.says, &self.sanitizer);
+        self.found()
+    }
+
+    /// Asks and waits for 5 ms at the most, as does each who asks from now on.
+    fn asks_shortly(&self) -> Heard {
+        self.says.look.waits_for(Duration::from_millis(5));
+        self.asks()
+    }
+
+    /// Asks on a thread of its own.
+    fn asks_apart(&self) -> mpsc::Receiver<Heard> {
+        let (gives, given) = mpsc::channel();
+        let person = self.clone();
+        std::thread::spawn(move || gives.send(person.asks()));
+        given
+    }
+
+    fn found(&self) -> Heard {
+        let (known, closed) = self.says.found();
+        let is_now = matches!(known, Some(Known::Now(_)));
+        (is_now, closed.map(|closed| (closed.since, closed.why)))
+    }
+
+    fn passes(&self) {
+        let second = hive_core::time::Duration::from_millis(1_000).expect("a second");
+        self.clock.advance(second);
+    }
+
+    /// Two locks, for the next two looks at the files.
+    fn two_locks(&self) -> [Arc<Mutex<()>>; 2] {
+        let two = [(); 2].map(|()| Arc::new(Mutex::new(())));
+        let mut disk = self.vault.disk.lock().expect("the locks");
+        disk.extend(two.iter().map(Arc::clone));
+        two
+    }
+
+    /// Returns once `left` of these locks wait for a look.
+    fn comes_to(&self, left: usize) {
+        while self.vault.disk.lock().expect("the locks").len() > left {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// How long a test waits for an answer that comes at once.
+const AT_ONCE: Duration = Duration::from_secs(30);
+
+/// The person waits for a bounded time, whatever hangs, and is told meanwhile that the sanitizer is closed: no values are
+/// given for a name then. Once the vault answers, the next question says what is so.
+#[test]
+fn the_person_waits_for_no_vault_that_hangs() {
+    let person = Person::new();
+    let clock = &person.clock;
+
+    // The files give no answer. A second question waits for nothing, and the time is that of the first.
+    let [first, second] = person.two_locks();
+    let (hangs, hangs_again) = (first.lock(), second.lock());
+    let silent = (false, Some((clock.now(), seen::SILENT.to_owned())));
+    assert_eq!(person.asks_shortly(), silent);
+    person.passes();
+    person.says.look.waits_for(10 * AT_ONCE);
+    let heard = person.asks_apart().recv_timeout(AT_ONCE);
+    assert_eq!(heard.expect("nobody waits for that look twice"), silent);
+    person.passes();
+    // That look ends, and the one for the second question hangs as well, since now.
+    drop(hangs);
+    let again = loop {
+        let heard = person.asks_shortly();
+        if !heard.0 && heard != silent {
+            break heard;
+        }
+    };
+    let silent = (false, Some((clock.now(), seen::SILENT.to_owned())));
+    assert_eq!(again, silent);
+    drop(hangs_again);
+    while person.asks() != (true, None) || !person.says.look.rests() {}
+
+    // The files say that the vault changed, and the store gives no answer. Before the look came to the store, it is the
+    // files that are silent. It says that the vault is being read before it waits for the store.
+    let hangs = person.vault.store.lock();
+    person.vault.told.guards(&[(HANDLE, VALUE)]);
+    let (at, why) = loop {
+        let (is_now, closed) = person.asks_shortly();
+        assert!(!is_now, "nobody can ask for the values");
+        let closed = closed.expect("it is open or closed");
+        if closed.1 != seen::SILENT {
+            break closed;
+        }
+    };
+    assert_eq!(at, clock.now());
+    assert!(why.contains("being read"), "{why}");
+    drop(hangs);
+    while person.asks() != (true, None) {}
+}
+
+/// Who asks while a look goes on is told what the next one finds, since the vault may have changed after that one began.
+#[test]
+fn a_look_that_began_before_the_question_answers_nobody() {
+    let person = Person::new();
+    let [first, second] = person.two_locks();
+    let (hangs, hangs_again) = (first.lock(), second.lock());
+    let before = person.asks_apart();
+    // That look saw the vault, and now it changes.
+    person.comes_to(1);
+    person.vault.told.closes(Some("the store says no"));
+    person.vault.told.guards(&[(HANDLE, VALUE)]);
+    let asked = person.says.look.asked();
+    let after = person.asks_apart();
+    while person.says.look.asked() == asked {
+        std::thread::yield_now();
+    }
+    drop(hangs);
+    let heard = before.recv_timeout(AT_ONCE).expect("its look ended");
+    assert_eq!(heard, (true, None), "what stood as it asked");
+    // The next look goes on, so nobody has its answer yet.
+    person.comes_to(0);
+    let early = after.recv_timeout(Duration::from_millis(5));
+    assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+    drop(hangs_again);
+    let heard = after.recv_timeout(AT_ONCE).expect("the next look ended");
+    let closed = Some((person.clock.now(), "the store says no".to_owned()));
+    assert_eq!(heard, (false, closed));
+}
+
+/// A look that runs into a fault, and one that gets no thread, leave the sanitizer closed, with a reason that says so and
+/// since when it is. The next question has the vault looked at again.
+#[test]
+fn a_look_without_an_answer_leaves_the_sanitizer_closed() {
+    let person = Person::new();
+    let since = person.clock.now();
+    let unseen = (false, Some((since, seen::UNSEEN.to_owned())));
+    let fails = || {
+        let mut begins = false;
+        let none = |_| {
+            begins = true;
+            Err(std::io::Error::other("the system gives no thread"))
+        };
+        (person.says.look).asks_on(none, &person.says, &person.sanitizer);
+        assert!(begins, "no look goes on");
+        person.found()
+    };
+    assert_eq!(fails(), unseen);
+    person.passes();
+    assert_eq!(fails(), unseen, "it is closed since the first of them");
+    assert_eq!(person.asks(), (true, None));
+
+    let since = person.clock.now();
+    person.vault.told.closes(Some("the store says no"));
+    person.vault.told.guards(&[(HANDLE, VALUE)]);
+    let no = (false, Some((since, "the store says no".to_owned())));
+    assert_eq!(person.asks(), no);
+    person.passes();
+    person.vault.faults.store(true, Ordering::Relaxed);
+    let unseen = (false, Some((since, seen::UNSEEN.to_owned())));
+    let heard = person.asks_apart().recv_timeout(AT_ONCE);
+    assert_eq!(heard.expect("such a look ends"), unseen);
+    assert_eq!(fails(), unseen);
+    person.vault.faults.store(false, Ordering::Relaxed);
+    assert_eq!(person.asks(), no, "it was closed all the while");
 }

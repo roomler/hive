@@ -59,7 +59,8 @@ use crate::contract::query::{
 use crate::contract::resource::Resource;
 use crate::contract::routes::{Method, Route, path_value};
 use crate::contract::views::{
-    ActorView, ApiVersion, Installation, One, Page, SessionsThatWait, SiftedPage, Uses,
+    ActorView, ApiVersion, Installation, One, Page, SanitizerState, SessionsThatWait, SiftedPage,
+    Uses,
 };
 use crate::contract::{MAJOR, REVISION};
 
@@ -562,15 +563,17 @@ fn served(
 /// `GET /v1/installation` as the daemon answers it, where it serves the resources `beside` through
 /// the crates beside the server (`hive::daemon::parts`): the answer of the server, whose `serves`
 /// names after the resources of [`SERVES`] each resource of `beside` that it does not name yet,
-/// once and in the order of [`Resource::ALL`]. It says which sessions wait for their folder, where any
-/// does, since the daemon alone keeps what comes of them. With nothing beside and none that waits, it is
-/// the answer of the server.
+/// once and in the order of [`Resource::ALL`]. It says what a person has to know of the sanitizer, where
+/// that is anything, and which sessions wait for their folder, where any does: the daemon alone holds the
+/// one and keeps what comes of the others. With none of the three it is the answer of the server.
 pub fn installation_beside(
     facts: &InstallationFacts,
     beside: &[Resource],
+    sanitizer: Option<SanitizerState>,
     waits: Option<SessionsThatWait>,
 ) -> Answer {
     ok(&Installation {
+        sanitizer,
         waits,
         ..installation(facts, beside)
     })
