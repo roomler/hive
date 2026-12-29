@@ -446,10 +446,10 @@ impl Observing for Standing {
     }
 }
 
-/// A daemon that knows nothing of any session but the call `call-1` of `Bash`, which it holds open in
-/// each once it is told so.
+/// A daemon that knows nothing of any session but the calls `call-1` and `call-2` of `Bash`, which it holds open
+/// in each once it is told so. They are of the session's own agent, as the part in the home kept that one.
 #[derive(Clone, Default)]
-struct HeldLater(Arc<AtomicBool>);
+struct HeldLater(Arc<AtomicBool>, PathBuf);
 
 impl KnownSessions for HeldLater {
     fn session(&self, _: &ExternalId) -> Option<Tree> {
@@ -464,16 +464,20 @@ impl KnownSessions for HeldLater {
         false
     }
 
-    fn standing(&self, _: SessionId) -> Stands {
+    fn standing(&self, session: SessionId) -> Stands {
+        if !self.0.load(Ordering::SeqCst) {
+            return Stands::default();
+        }
         let id = |text| ExternalId::from_reported(text).expect("an id");
-        let call = OpenCall::new(
-            Some(id("call-1")),
-            id("Bash"),
-            AgentId::new(at(), [1; RANDOM_BYTES]),
-            TurnId::new(at(), [2; RANDOM_BYTES]),
-        );
-        let held = self.0.load(Ordering::SeqCst);
-        Stands::new(held.then_some(call).into_iter().collect(), vec![])
+        let folders = kept_folders(&self.1);
+        let folder = folders.get(&session).expect("a session of the home");
+        let kept = std::fs::read(folder.join(KEPT)).expect("the record of the session");
+        let kept: hive::daemon::launched::part::Kept =
+            serde_json::from_slice(&kept).expect("the record reads");
+        let turn = TurnId::new(at(), [2; RANDOM_BYTES]);
+        let calls = ["call-1", "call-2"]
+            .map(|call| OpenCall::new(Some(id(call)), id("Bash"), kept.agent, turn));
+        Stands::new(calls.into(), vec![])
     }
 }
 
@@ -7823,7 +7827,7 @@ fn asked_early(lost: Option<&str>, told: Vec<(&str, Data)>) {
     let mut daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
     let clock = Arc::new(SimulatedClock::new(at()));
     daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
-    let held = HeldLater::default();
+    let held = HeldLater(Arc::default(), home.folder().to_owned());
     let taken = Arc::new(Taken::default());
     let launched = part_observing(
         held.clone(),
@@ -9502,7 +9506,7 @@ fn a_part_that_starts_again_tells_only_the_requests_that_still_wait() {
         }
         steps.extend([Step::Await(Awaited::FollowUp), Step::End { exit: 0 }]);
         let daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
-        let held = HeldLater::default();
+        let held = HeldLater(Arc::default(), home.folder().to_owned());
         held.0.store(true, Ordering::SeqCst);
         let part = |taken: &Arc<Taken>| {
             part_observing(
@@ -11514,7 +11518,7 @@ impl Intake for Undecided {
 /// The part over `intake` in a daemon that holds the call `call-1` of each session open, as the hook before
 /// the call opens it.
 fn part_holding(home: &Path, kit: &Path, intake: Arc<dyn Intake>) -> Launched {
-    let held = HeldLater::default();
+    let held = HeldLater(Arc::default(), home.to_owned());
     held.0.store(true, Ordering::SeqCst);
     part_observing(
         held,
@@ -11683,6 +11687,84 @@ fn an_answer_that_is_no_yes_in_the_session_keeps_no_decision() {
     assert_eq!(became(handed), Outcome::Gone);
     drop(launched);
     assert_eq!(taken.decided(session), []);
+}
+
+/// The session writes each answer back that it was given, so a part that starts again knows from the stream what was
+/// answered. It asks for that call no more, and for the one that still waits once, which takes its answer. The yes of
+/// the first part is told as arrived by the record of the keeper, and never as given to nobody. One that came past
+/// the part has no record, and is told as not known.
+#[test]
+fn a_part_that_starts_again_asks_no_more_for_what_the_session_has_an_answer_to() {
+    for by_the_part in [true, false] {
+        let home = Home::new("launched-part-behind").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let steps = vec![
+            Step::Start { resumed_from: None },
+            Step::Await(Awaited::FollowUp),
+            asks("call-1", "Bash"),
+            asks("call-2", "Bash"),
+            Step::Await(Awaited::Answer),
+            Step::Await(Awaited::FollowUp),
+            Step::End { exit: 0 },
+        ];
+        let daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
+        let taken = Arc::new(Taken::default());
+        let launched = part_holding(home.folder(), &kit, Arc::clone(&taken) as Arc<dyn Intake>);
+        let (daemon, launched, session, folder, taken) = asking_of(&home, daemon, launched, taken);
+        daemon.within("both calls are asked for", || {
+            taken.requested(session) == ["call-1", "call-2"]
+        });
+        let (yes, first) = (PermissionVerdict::Allow, a_record(&daemon));
+        if by_the_part {
+            let handed = answer_of(first, &launched.answers(), session, "call-1", yes);
+            assert_eq!(became(handed), Outcome::Reached);
+        } else {
+            let asked = requests(&folder);
+            let (_, request) = &asked[0];
+            let input = serde_json::json!({ "command": "git push" });
+            past_the_part()
+                .send(
+                    folder.to_str().expect("a folder of text"),
+                    &hive_claude::steer::allow(request, &input),
+                )
+                .expect("the session takes a line");
+        }
+        daemon.within("the session writes the yes back", || {
+            let lines = stream_lines(&folder);
+            lines.iter().any(|line| line.contains("control_response"))
+        });
+        drop(launched);
+
+        let past = stream_lines(&folder).len();
+        let next = Arc::new(Taken::default());
+        let mut again = part_holding(home.folder(), &kit, Arc::clone(&next) as Arc<dyn Intake>);
+        daemon.start(&mut again);
+        daemon.within("the stream is read again", || next.count(session) >= past);
+        daemon.within("what still waits is told", || {
+            !next.requested(session).is_empty()
+        });
+        // The first daemon stopped before it heard what became of the yes, so the next one gives it again.
+        let handed = answer_of(first, &again.answers(), session, "call-1", yes);
+        let expected = if by_the_part {
+            Outcome::Reached
+        } else {
+            Outcome::Unknown
+        };
+        assert_eq!(became(handed), expected, "{}", daemon.said());
+        let handed = answer(&daemon, &again.answers(), session, "call-2", yes);
+        assert_eq!(became(handed), Outcome::Reached, "{}", daemon.said());
+        daemon.within("the second yes reaches the session", || {
+            verdicts(&kit).len() == 2
+        });
+        drop(again);
+        assert_eq!(
+            next.requested(session),
+            ["call-2"],
+            "by the part: {by_the_part}: look at Waits::Answered in crates/hive-claude/src/launch/control.rs"
+        );
+        assert_eq!(verdicts(&kit), ["allow", "allow"]);
+    }
 }
 
 /// A request that was answered by no record, as a daemon of another build may have sent it, is told

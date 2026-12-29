@@ -498,6 +498,11 @@ impl Whole {
     /// before it asks, by which the daemon knows the call, so the hook runs here as well: where it does not come,
     /// the daemon tells the person of the request only after half a minute.
     fn calls(&self, session: &str, turn: usize, id: &str) {
+        self.calls_by(session, turn, id, &json!({}));
+    }
+
+    /// [`Whole::calls`], where `by` is what the hook says of the agent that makes the call.
+    fn calls_by(&self, session: &str, turn: usize, id: &str, by: &Value) {
         let mut asked = Value::Null;
         self.within(&format!("the call {id} asks for its permission"), || {
             let lines = self.stream(session);
@@ -506,11 +511,13 @@ impl Whole {
             asked = of_it.unwrap_or_default();
             !asked.is_null()
         });
-        let more = json!({
+        let mut more = json!({
             "tool_name": asked["tool_name"],
             "tool_input": asked["input"],
             "tool_use_id": id,
         });
+        let keys = more.as_object_mut().expect("the input of a hook");
+        keys.extend(by.as_object().cloned().into_iter().flatten());
         self.hooks(session, CALLED, turn, more);
     }
 
@@ -1883,6 +1890,67 @@ fn a_session_is_at_work_once_it_was_given_the_yes() {
         assert_eq!(listed(&whole), "running", "after the call {id}");
     }
     whole.answers_with(&session, "Packed.", (1, 1));
+    whole.ends(&session);
+}
+
+/// A worker in the background asks for a permission, and the turn of the main thread ends before the person answers,
+/// once and twice. The item stays in the inbox, and the yes reaches the call, which runs. Claude Code names the
+/// worker on its stream too, and the fake harness does not, so the hook of the call alone says here that a worker
+/// makes it.
+#[test]
+fn what_a_worker_in_the_background_asks_is_answered_after_the_turn_ended() {
+    let whole = Whole::steered("launched-worker");
+    let worker = json!({ "agent_id": "a1b2c3d4", "agent_type": "Explore" });
+    let calls = [("call-1", "git push orchard"), ("call-2", "git tag basket")];
+    let prompted = Step::Await(Awaited::FollowUp);
+    let mut steps = Vec::new();
+    for ((id, input), turns) in calls.into_iter().zip([1, 2]) {
+        let mut asks = asks_for(id, "Bash", input);
+        // Each turn ends once it took a prompt, so that the item is there before.
+        let ends = [prompted.clone(), Step::Stop];
+        asks.splice(1..1, ends.iter().cycle().take(2 * turns).cloned());
+        steps.extend(asks);
+        steps.push(prompted.clone());
+    }
+    let session = whole.launch("Pack the baskets.", steps);
+    whole.hooks(&session, "SubagentStart", 1, worker.clone());
+    let asks = |turn: usize| {
+        let (id, input) = calls[turn - 1];
+        whole.calls_by(&session, turn, id, &worker);
+        let item = whole.asked_for(&session, input);
+        whole.done(&["steer", "prompt", &session, "Mind the wet grass."]);
+        whole.finishes(&session, turn);
+        whole.within("its turn ended", || {
+            whole.count(&session, "turn.ended") == turn && whole.state(&session) == "idle"
+        });
+        assert_eq!(whole.asked_for(&session, input)["item"], item["item"]);
+        item
+    };
+    let item = asks(1);
+    whole.allows(&session, &item, "call-1");
+
+    whole.done(&["steer", "prompt", &session, "Now the tags."]);
+    whole.takes(&session, "Now the tags.", 2);
+    let item = asks(2);
+    whole.done(&["steer", "prompt", &session, "And the labels."]);
+    whole.takes(&session, "And the labels.", 3);
+    whole.finishes(&session, 3);
+    whole.within("its turn ended", || {
+        whole.count(&session, "turn.ended") == 3 && whole.state(&session) == "idle"
+    });
+    whole.allows(&session, &item, "call-2");
+
+    let events = whole.events(&session);
+    let of = |kind: &str| -> Vec<&Value> {
+        let of_it = events.iter().filter(|event| event["kind"] == kind);
+        of_it.collect()
+    };
+    let asked = of("permission.requested");
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    let main = &of("turn.started")[0]["agent"];
+    for event in asked {
+        assert_ne!(&event["agent"], main, "the worker asks: {event}");
+    }
     whole.ends(&session);
 }
 
