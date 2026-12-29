@@ -58,7 +58,8 @@ pub struct Resolution {
     /// On a Linux node, the source of the resolved folder by the mount table
     /// (`hive_core::place::mounts::Mounts::source`).
     pub source: Option<String>,
-    /// The top of the checkout that holds the folder, resolved.
+    /// The top of the checkout that holds the folder, resolved. `None` where there is none, and where
+    /// nobody knows it, as where the disk gave no answer for a name on the way to its repository.
     pub checkout: Option<Folder>,
     /// The common folder of the repository of that checkout, resolved.
     pub repository: Option<Folder>,
