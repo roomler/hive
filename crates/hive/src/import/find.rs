@@ -176,7 +176,8 @@ pub enum Finding {
     /// No whole tick was made yet and the memory in the home does not name a file of it that is
     /// there (the module doc, Before the first whole tick), the last tick did not get to it, as
     /// another program holds its file or a folder where it lies or may lie, or as the tick ended
-    /// early, or the importer went.
+    /// early, the daemon left its first lines for later
+    /// ([`NotNow`](super::importer::NotNow)), or the importer went.
     #[default]
     NotLooked,
     /// The importer took no file under a listed folder for it: none bears its name, or none that
