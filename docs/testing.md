@@ -549,7 +549,27 @@ Two things are checked against the real harness and a real model, under a cap.
 
 Both run on an API account whose key is a secret of the environment `canary`, never of the repository, which every branch reaches. A night holds at most one US dollar, and a session at most 0.30 US dollars: where a night runs more than one session, each is stopped lower, so that the caps of its sessions and a margin of 0.05 US dollars for each, for what a session spends after it is stopped, fit in the dollar. A re-run of a night starts no session and says so, and a run by hand holds a cap of its own. A subscription login is never placed on a runner. The smoke's own cost shows in Hive, under the project `hive`.
 
-The smoke compares money at list price and tokens under the provider's own definitions; the one table `MAPPING` of [`tools/canary/smoke.mjs`](../tools/canary/smoke.mjs) maps Hive's totals to the provider's and names where Hive defines each. A day is the day in UTC on which a session started. A session that ran over midnight in UTC is left out, with the days that it touched, and the comparison says so. A day counts only where a request was made, and a day on which neither side saw one ends the row of nights that agree.
+The smoke compares money at list price and tokens under the provider's own definitions; the one table `MAPPING` of [`tools/canary/smoke.mjs`](../tools/canary/smoke.mjs) maps Hive's totals to the provider's and names where Hive defines each. A day is the day in UTC on which a session started. A session that ran over midnight in UTC is left out, with the days that it touched, and the comparison says so. A day counts only where a request was made, and a day on which neither side saw one ends the row of nights that agree. An answer of the provider that has not the form of its own pages fails the job `provider`, and is never read as a day without use.
+
+The report is read with a token of the provider that the run gets for its own token of the forge, through [workload identity federation](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions), so no key that reads it is stored anywhere. The person sets it up once, in the provider's Console, on its page of the workload identity:
+
+1. The issuer of GitHub Actions.
+2. A service account with the role `admin`, which is a member of the workspace that the rule names.
+3. A rule that grants the scope `org:admin`, whose token lives for ten minutes at most (`token_lifetime_seconds`), since the job needs it for less. Its subject is the one that the forge gives this repository for the environment `canary-provider`, letter for letter.
+
+The subject is read from the forge and not written by hand. A repository made or moved since the middle of 2026 has one that holds the ids of its owner and of itself, and a rule for the name alone then matches nothing. `gh api repos/<owner>/<name>/actions/oidc/customization/sub` answers with `sub_claim_prefix`, and the subject is that prefix with `:environment:canary-provider` behind it. For an invented repository with the prefix `repo:willow@1001/ochre@2002`, it is `repo:willow@1001/ochre@2002:environment:canary-provider`. Where the rule does not match, the provider answers 401, and the job `provider` says so.
+
+The environment `canary-provider` is open to the main branch alone, as `canary` is, since a token of it may manage the organisation. The reports take no narrower scope from a federated token: `read:analytics`, which their pages name, is a scope of the keys of a Claude Enterprise organisation. A token with `org:admin` may manage the whole organisation, so the organisation holds nothing but the canary's account. The ids, none of which is a secret, are the variable `CANARY_FEDERATION` of the repository, an object of JSON:
+
+| Name | What it holds |
+|---|---|
+| `audience` | the audience that the rule asks for, such as `https://api.anthropic.com` |
+| `organization` | the UUID of the organisation |
+| `rule` | the id of the rule, `fdrl_...` |
+| `key` | the id of the canary's key, `apikey_...`, and never the key itself |
+| `workspace` | the id of a workspace, `wrkspc_...`, only where the rule holds for more than one |
+
+Until the variable is set, the job `provider` compares nothing, stays green, and says so as a warning of the run. A variable that does not name the ids fails it.
 
 Hive's commands under the canary run with the key stripped from their environment. The hooks, the one command that a session is allowed to run (`node --version`) and the sub-agent inherit the harness's environment, the key included. The canary accepts that: the bench holds invented files alone, and the canary answers yes to no other question of permission, but in one case that the recording cannot tell. It answers yes only in the step that asks for that command, and only where the newest call of a tool that the hooks recorded since its last answer has not ended and is that command whole; where no such call is recorded yet, it waits for it, and answers nothing. The case is a run of that command that the harness allowed without asking, whose end is not recorded yet when the question of a second command of the same turn shows, before that command's own call. The first run by hand looks for a switch of the release that strips credentials from the processes that the harness starts; where it has one, the bench sets it and a test holds it.
 

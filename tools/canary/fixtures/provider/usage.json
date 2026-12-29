@@ -1,233 +1,316 @@
 {
   "data": [
     {
-      "starting_at": "2030-01-01T00:00:00Z",
-      "ending_at": "2030-01-02T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 1000,
-          "output_tokens": 200,
-          "cache_read_input_tokens": 30000,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 4000,
-            "ephemeral_1h_input_tokens": 0
-          }
+      "starting_at": "2030-01-08T00:00:00Z",
+      "ending_at": "2030-01-09T00:00:00Z",
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001"
+      },
+      "usage": {
+        "uncached_input_tokens": 1377,
+        "cache_creation": {
+          "ephemeral_1h_input_tokens": 1000,
+          "ephemeral_5m_input_tokens": 4000
         },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 300,
-          "output_tokens": 50,
-          "cache_read_input_tokens": 2000,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 1000,
-            "ephemeral_1h_input_tokens": 0
-          }
-        }
-      ]
-    },
-    {
-      "starting_at": "2030-01-02T00:00:00Z",
-      "ending_at": "2030-01-03T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 1010,
-          "output_tokens": 201,
-          "cache_read_input_tokens": 30100,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 4000,
-            "ephemeral_1h_input_tokens": 0
-          }
+        "cache_read_input_tokens": 32700,
+        "output_tokens": 257,
+        "total_tokens": 39334,
+        "server_tool_use": {
+          "web_search_requests": 0
         },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 301,
-          "output_tokens": 50,
-          "cache_read_input_tokens": 2000,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 1000,
-            "ephemeral_1h_input_tokens": 0
-          }
-        }
-      ]
-    },
-    {
-      "starting_at": "2030-01-03T00:00:00Z",
-      "ending_at": "2030-01-04T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 1020,
-          "output_tokens": 202,
-          "cache_read_input_tokens": 30200,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 4000,
-            "ephemeral_1h_input_tokens": 0
-          }
-        },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 302,
-          "output_tokens": 50,
-          "cache_read_input_tokens": 2000,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 1000,
-            "ephemeral_1h_input_tokens": 0
-          }
-        }
-      ]
-    },
-    {
-      "starting_at": "2030-01-04T00:00:00Z",
-      "ending_at": "2030-01-05T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 1030,
-          "output_tokens": 203,
-          "cache_read_input_tokens": 30300,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 4000,
-            "ephemeral_1h_input_tokens": 0
-          }
-        },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 303,
-          "output_tokens": 50,
-          "cache_read_input_tokens": 2000,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 1000,
-            "ephemeral_1h_input_tokens": 0
-          }
-        }
-      ]
-    },
-    {
-      "starting_at": "2030-01-05T00:00:00Z",
-      "ending_at": "2030-01-06T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 1040,
-          "output_tokens": 204,
-          "cache_read_input_tokens": 30400,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 4000,
-            "ephemeral_1h_input_tokens": 0
-          }
-        },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 304,
-          "output_tokens": 50,
-          "cache_read_input_tokens": 2000,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 1000,
-            "ephemeral_1h_input_tokens": 0
-          }
-        }
-      ]
-    },
-    {
-      "starting_at": "2030-01-06T00:00:00Z",
-      "ending_at": "2030-01-07T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 1050,
-          "output_tokens": 205,
-          "cache_read_input_tokens": 30500,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 4000,
-            "ephemeral_1h_input_tokens": 0
-          }
-        },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 305,
-          "output_tokens": 50,
-          "cache_read_input_tokens": 2000,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 1000,
-            "ephemeral_1h_input_tokens": 0
-          }
-        }
-      ]
+        "requests": 9
+      }
     },
     {
       "starting_at": "2030-01-07T00:00:00Z",
       "ending_at": "2030-01-08T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 1060,
-          "output_tokens": 206,
-          "cache_read_input_tokens": 30600,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 4000,
-            "ephemeral_1h_input_tokens": 0
-          }
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001"
+      },
+      "usage": {
+        "uncached_input_tokens": 1366,
+        "cache_creation": {
+          "ephemeral_1h_input_tokens": 1000,
+          "ephemeral_5m_input_tokens": 4000
         },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 306,
-          "output_tokens": 50,
-          "cache_read_input_tokens": 2000,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 1000,
-            "ephemeral_1h_input_tokens": 0
-          }
-        }
-      ]
+        "cache_read_input_tokens": 32600,
+        "output_tokens": 256,
+        "total_tokens": 39222,
+        "server_tool_use": {
+          "web_search_requests": 0
+        },
+        "requests": 9
+      }
     },
     {
-      "starting_at": "2030-01-08T00:00:00Z",
-      "ending_at": "2030-01-09T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 1070,
-          "output_tokens": 207,
-          "cache_read_input_tokens": 30700,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 4000,
-            "ephemeral_1h_input_tokens": 0
-          }
+      "starting_at": "2030-01-06T00:00:00Z",
+      "ending_at": "2030-01-07T00:00:00Z",
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001"
+      },
+      "usage": {
+        "uncached_input_tokens": 1355,
+        "cache_creation": {
+          "ephemeral_1h_input_tokens": 1000,
+          "ephemeral_5m_input_tokens": 4000
         },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "uncached_input_tokens": 307,
-          "output_tokens": 50,
-          "cache_read_input_tokens": 2000,
-          "cache_creation": {
-            "ephemeral_5m_input_tokens": 1000,
-            "ephemeral_1h_input_tokens": 0
-          }
-        }
-      ]
+        "cache_read_input_tokens": 32500,
+        "output_tokens": 255,
+        "total_tokens": 39110,
+        "server_tool_use": {
+          "web_search_requests": 0
+        },
+        "requests": 9
+      }
     },
     {
-      "starting_at": "2030-01-09T00:00:00Z",
-      "ending_at": "2030-01-10T00:00:00Z",
-      "results": []
+      "starting_at": "2030-01-05T00:00:00Z",
+      "ending_at": "2030-01-06T00:00:00Z",
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001"
+      },
+      "usage": {
+        "uncached_input_tokens": 1344,
+        "cache_creation": {
+          "ephemeral_1h_input_tokens": 1000,
+          "ephemeral_5m_input_tokens": 4000
+        },
+        "cache_read_input_tokens": 32400,
+        "output_tokens": 254,
+        "total_tokens": 38998,
+        "server_tool_use": {
+          "web_search_requests": 0
+        },
+        "requests": 9
+      }
+    },
+    {
+      "starting_at": "2030-01-04T00:00:00Z",
+      "ending_at": "2030-01-05T00:00:00Z",
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001"
+      },
+      "usage": {
+        "uncached_input_tokens": 1333,
+        "cache_creation": {
+          "ephemeral_1h_input_tokens": 1000,
+          "ephemeral_5m_input_tokens": 4000
+        },
+        "cache_read_input_tokens": 32300,
+        "output_tokens": 253,
+        "total_tokens": 38886,
+        "server_tool_use": {
+          "web_search_requests": 0
+        },
+        "requests": 9
+      }
+    },
+    {
+      "starting_at": "2030-01-03T00:00:00Z",
+      "ending_at": "2030-01-04T00:00:00Z",
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001"
+      },
+      "usage": {
+        "uncached_input_tokens": 1322,
+        "cache_creation": {
+          "ephemeral_1h_input_tokens": 1000,
+          "ephemeral_5m_input_tokens": 4000
+        },
+        "cache_read_input_tokens": 32200,
+        "output_tokens": 252,
+        "total_tokens": 38774,
+        "server_tool_use": {
+          "web_search_requests": 0
+        },
+        "requests": 9
+      }
+    },
+    {
+      "starting_at": "2030-01-02T00:00:00Z",
+      "ending_at": "2030-01-03T00:00:00Z",
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001"
+      },
+      "usage": {
+        "uncached_input_tokens": 1311,
+        "cache_creation": {
+          "ephemeral_1h_input_tokens": 1000,
+          "ephemeral_5m_input_tokens": 4000
+        },
+        "cache_read_input_tokens": 32100,
+        "output_tokens": 251,
+        "total_tokens": 38662,
+        "server_tool_use": {
+          "web_search_requests": 0
+        },
+        "requests": 9
+      }
+    },
+    {
+      "starting_at": "2030-01-01T00:00:00Z",
+      "ending_at": "2030-01-02T00:00:00Z",
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001"
+      },
+      "usage": {
+        "uncached_input_tokens": 1300,
+        "cache_creation": {
+          "ephemeral_1h_input_tokens": 1000,
+          "ephemeral_5m_input_tokens": 4000
+        },
+        "cache_read_input_tokens": 32000,
+        "output_tokens": 250,
+        "total_tokens": 38550,
+        "server_tool_use": {
+          "web_search_requests": 0
+        },
+        "requests": 9
+      }
     }
   ],
   "has_more": false,

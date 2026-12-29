@@ -6,7 +6,7 @@
 // `session.json`, with the count of its requests;
 // the totals of a day are the sum over the sessions that started on that day, in UTC
 // ([`hiveNights`]). The provider's are those of its reports of cost and of tokens for the API
-// account's key, a bucket a day ([`providerTotals`]). How each total of Hive's maps to the
+// account's key, a row for each day that has use ([`providerTotals`]). How each total of Hive's maps to the
 // provider's, and where Hive defines its side, is the one table [`MAPPING`].
 //
 // The provider's report trails by hours and says when it was made (`data_refreshed_at`), so a day
@@ -19,10 +19,18 @@
 //
 // The job `provider` reaches the provider through workload identity federation: the run's token
 // of the forge (OIDC) is exchanged for a token of the provider under a rule that only the
-// environment `canary-provider` meets ([`providerToken`]). The ids that the exchange needs are
-// the variable `CANARY_FEDERATION` of the repository, never a file; until the person provides
-// them, the job skips and says why (D2). The forms of the provider's answers and of the exchange
-// are those of the design's notes, and the first live run checks them, as it checks the screens.
+// environment `canary-provider` meets ([`providerToken`]). The rule grants the scope `org:admin`,
+// the one scope of a federated token that the reports take, and so its service account has the role
+// `admin` in the provider's organisation; the scope `read:analytics` belongs to a key of another
+// kind of organisation, and no rule grants it. The ids that the exchange needs are
+// the variable `CANARY_FEDERATION` of the repository, never a file ([`federationOf`]); until the
+// person provides them, the job skips and says why (D2).
+//
+// The forms of the answers are those of the provider's pages "Get Token Usage By Dimension" and "Get
+// Cost By Dimension" of its API reference, and those of the exchange of its page "WIF reference". An
+// answer of another form is an error that says what is missing, and never a total of nothing: a day
+// totals nothing only where a report of the described form covers it and holds no row for it
+// ([`checkedPage`]).
 //
 // No function here reads the clock or waits: the day of the night and a fetch with its bound are
 // given by `main.mjs`, and by a test.
@@ -51,7 +59,7 @@ export const PROVIDER = {
   usage: "/v1/organizations/analytics/usage",
   token: "/v1/oauth/token",
   beta: "analytics-usage-cost-2026-08-24",
-  version: "2023-06-01",
+  version: "2026-10-21",
 };
 
 /** The file of the comparison in `out/` of the job `provider`, the one file of its artifact. */
@@ -59,6 +67,15 @@ export const COMPARISON = "comparison.json";
 
 /** The most pages of one report that a night reads. */
 const PAGES = 20;
+
+/** The rows that a page of a report is asked to hold, the most that the provider gives. */
+const ROWS = 1_000;
+
+/** How often a night asks for one report from its first page, where the cursor of a page expired. */
+const STARTS = 3;
+
+/** The answer of the provider to a cursor that expired, since its data was refreshed between two pages. */
+const EXPIRED = 410;
 
 /** One day in milliseconds. */
 const DAY_MS = 86_400_000;
@@ -129,8 +146,8 @@ export const MAPPING = [
 /** The names of the totals, in the order of a comparison. */
 const TOTALS = MAPPING.map((row) => row.total);
 
-/** A field of a result of the provider's report, by its path of names joined by `.`. */
-const fieldOf = (/** @type {any} */ result, /** @type {string} */ field) => field.split(".").reduce((at, name) => at?.[name], result);
+/** A field of the metrics of a row of the provider's report, by its path of names joined by `.`. */
+const fieldOf = (/** @type {any} */ metrics, /** @type {string} */ field) => field.split(".").reduce((at, name) => at?.[name], metrics);
 
 /** Totals of nothing. */
 const nothing = () => /** @type {Totals} */ ({ money: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
@@ -144,12 +161,33 @@ const startOf = (/** @type {string} */ day) => {
 /** The day of UTC that a time falls in. */
 const dayOf = (/** @type {number} */ ms) => new Date(ms).toISOString().slice(0, 10);
 
-/** A whole number that an answer holds, or 0 where it holds none. */
+/** A whole number of Hive's totals, or 0 where they hold none. */
 const count = (/** @type {unknown} */ value) => {
   if (value === undefined || value === null) return 0;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new Error("a count of tokens or of money is a whole number from 0");
   return value;
 };
+
+/** An error for an answer of a report whose form is not the one that the provider's page describes. It quotes nothing of the answer. */
+const otherForm = (/** @type {string} */ report, /** @type {string} */ what) => new Error(`the provider's report of ${report} has not the form that its page describes: ${what}`);
+
+/**
+ * What an answer holds as JSON, or undefined where it is none: the reader's own error would quote the
+ * start of the answer.
+ * @param {Response} answer
+ * @returns {Promise<any>}
+ */
+const jsonOf = async (answer) => {
+  const text = await answer.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+};
+
+/** Whether a value is an object with names, and no list. */
+const named = (/** @type {unknown} */ value) => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /**
  * Micro-dollars from a text of a decimal number of cents, as the provider writes an amount, by
@@ -168,45 +206,67 @@ export function microDollars(cents) {
 }
 
 /**
- * The bucket of a day in an answer of a report of the provider, and whether the report covers the
- * day: it was made after the day ended.
- * @param {any} answer
- * @param {string} day
+ * A row of a report of the provider for the canary's key: its day, and its metrics (`usage` or
+ * `cost` of the row).
+ * @typedef {{ day: string, metrics: any }} Row
  */
-const bucketOf = (answer, day) => {
-  const refreshed = Date.parse(answer?.data_refreshed_at ?? "");
-  if (Number.isNaN(refreshed)) throw new Error("an answer of the provider's report says when it was made, in data_refreshed_at");
-  if (!Array.isArray(answer.data)) throw new Error("an answer of the provider's report holds its buckets in data");
-  const start = startOf(day);
-  const bucket = answer.data.find((/** @type {any} */ b) => Date.parse(b?.starting_at) === start);
-  if (bucket !== undefined && Date.parse(bucket.ending_at) !== start + DAY_MS) throw new Error(`the bucket of ${day} in the provider's report is no day: it is asked with time_bucket_width=1d`);
-  return { covered: refreshed > start + DAY_MS, results: Array.isArray(bucket?.results) ? bucket.results : [] };
-};
+
+/**
+ * A report of the provider, or a page of one, held against the form that its page describes: when it
+ * was made, null where the provider has made none over any part of the days, and its rows. A row
+ * stands for one day of UTC and names the key under `group`, since the report is asked for with
+ * `time_bucket_width=1d` and `group_by[]=api_key_id`, and holds every figure that [`MAPPING`] reads.
+ * Whatever is not so is an error, so that no answer of another form is taken for a day without use. A
+ * row of another key than the one asked for is refused too, since the filter did not hold.
+ * @param {"cost" | "usage"} report
+ * @param {any} answer
+ * @param {string} key the id of the canary's key, which the report was asked for
+ * @returns {{ refreshed: number | null, rows: Row[] }}
+ */
+export function checkedPage(report, answer, key) {
+  if (!named(answer) || !Array.isArray(answer.data)) throw otherForm(report, "it holds no list data");
+  const refreshed = answer.data_refreshed_at === null ? null : Date.parse(typeof answer.data_refreshed_at === "string" ? answer.data_refreshed_at : "");
+  if (Number.isNaN(refreshed)) throw otherForm(report, "data_refreshed_at says neither when it was made nor null");
+  if (refreshed === null && answer.data.length > 0) throw otherForm(report, "it holds rows, and data_refreshed_at says that it was never made");
+  const rows = answer.data.map((/** @type {any} */ row) => {
+    const start = Date.parse(typeof row?.starting_at === "string" ? row.starting_at : "");
+    const end = Date.parse(typeof row?.ending_at === "string" ? row.ending_at : "");
+    if (Number.isNaN(start) || Number.isNaN(end)) throw otherForm(report, "a row names no starting_at or no ending_at");
+    if (start % DAY_MS !== 0 || end !== start + DAY_MS) throw otherForm(report, "a row stands for no day of UTC, though it is asked for with time_bucket_width=1d");
+    if (!named(row.group) || row.group.api_key_id === undefined) throw otherForm(report, "a row holds no group with an api_key_id");
+    if (row.group.api_key_id !== key) throw new Error(`the provider's report of ${report} holds the figures of another key than the canary's, or of none`);
+    const metrics = row[report];
+    if (!named(metrics)) throw otherForm(report, `a row holds no ${report}`);
+    if (report === "cost" && metrics.currency !== "USD") throw new Error("the provider's report of cost is in another currency than US dollars, which Hive's is in");
+    for (const field of MAPPING.filter((one) => one.report === report).flatMap((one) => one.provider)) {
+      const value = fieldOf(metrics, field);
+      if (report === "cost" ? typeof value !== "string" : typeof value !== "number") throw otherForm(report, `a row holds no ${report}.${field}`);
+    }
+    return { day: dayOf(start), metrics };
+  });
+  return { refreshed, rows };
+}
 
 /**
  * The provider's totals of a day, from the answers of its reports of cost and of tokens for one
- * key, a bucket a day. An amount of cost is its list amount, in cents. A day that either report
- * does not cover yet is null; a day that both cover and that holds no bucket is nothing. A result
- * that names another key than the one asked for is refused, since the filter did not hold.
+ * key: the sum of every row of the day. An amount of cost is its list amount, in cents. A day that
+ * either report does not cover yet is null: the report was made before the day ended, or never. A
+ * day that both cover and that has no row is nothing, since the provider gives a row only where it
+ * saw use.
  * @param {unknown} cost
  * @param {unknown} tokens
  * @param {string} day `YYYY-MM-DD`, a day of UTC
- * @param {string} [key] the id of the canary's key, which the reports were asked for
+ * @param {string} key the id of the canary's key, which the reports were asked for
  * @returns {Totals | null}
  */
 export function providerTotals(cost, tokens, day, key) {
-  const [money, used] = [bucketOf(cost, day), bucketOf(tokens, day)];
-  if (!money.covered || !used.covered) return null;
-  for (const result of [...money.results, ...used.results]) {
-    if (key !== undefined && result?.api_key_id != null && result.api_key_id !== key) throw new Error("the provider's report holds the figures of another key than the canary's");
-  }
+  const end = startOf(day) + DAY_MS;
+  const reports = { cost: checkedPage("cost", cost, key), usage: checkedPage("usage", tokens, key) };
+  if (Object.values(reports).some(({ refreshed }) => refreshed === null || refreshed <= end)) return null;
   const totals = nothing();
-  for (const result of money.results) {
-    if (result?.currency !== "USD") throw new Error(`the provider's report of cost is in ${JSON.stringify(result?.currency)}, and Hive's in US dollars`);
-  }
-  for (const row of MAPPING) {
-    for (const result of row.report === "cost" ? money.results : used.results) {
-      for (const field of row.provider) totals[row.total] += row.report === "cost" ? microDollars(String(fieldOf(result, field))) : count(fieldOf(result, field));
+  for (const { total, report, provider } of MAPPING) {
+    for (const { metrics } of reports[report].rows.filter((row) => row.day === day)) {
+      for (const field of provider) totals[total] += report === "cost" ? microDollars(fieldOf(metrics, field)) : count(fieldOf(metrics, field));
     }
   }
   return totals;
@@ -309,7 +369,7 @@ export const noComparison = (skipped, failed) => ({ skipped, failed, days: [], u
  *   session over midnight also by the day it ended
  * @param {unknown} cost the provider's report of cost over the days
  * @param {unknown} tokens the provider's report of tokens over the days
- * @param {string} [key] the id of the canary's key
+ * @param {string} key the id of the canary's key
  * @returns {Smoke}
  */
 export function compareDays(days, hive, cost, tokens, key) {
@@ -334,23 +394,45 @@ export function compareDays(days, hive, cost, tokens, key) {
       continue;
     }
     const requests = sessions.reduce((all, session) => all + count(session.requests), 0);
-    if (requests === 0 && TOTALS.every((total) => provider[total] === 0)) idle.push(day);
-    else compared.push(compare(day, sum(sessions), provider));
+    const totals = sum(sessions);
+    if (requests === 0 && TOTALS.every((total) => totals[total] === 0 && provider[total] === 0)) idle.push(day);
+    else compared.push(compare(day, totals, provider));
   }
   const last = compared.at(-1)?.day ?? null;
   return { skipped: null, failed: false, days: compared, uncovered, crossed, idle, last, streak: last === null ? 0 : streak(compared, last) };
 }
 
 /**
- * The ids that the exchange of tokens needs, from the variable `CANARY_FEDERATION`: the audience
- * of the forge's token, the provider's organisation and rule of federation, and the id of the
- * canary's key, whose reports are read. Null, with the reason, where the variable does not name
- * them.
+ * The ids of federation.
+ * @typedef {{ audience: string, organization: string, rule: string, key: string, workspace?: string }} Ids
+ */
+
+/**
+ * The form of each id of the variable `CANARY_FEDERATION` that has one, and what it is. An id of
+ * another form is refused before anything is asked, since the reports answer a filter that names no
+ * key with no row and no error, and the exchange answers any id that it does not know with the
+ * same refusal.
+ * @type {Record<string, { form: RegExp, means: string }>}
+ */
+const FORMS = {
+  organization: { form: /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i, means: "the UUID of the provider's organisation" },
+  rule: { form: /^fdrl_\w+$/, means: "the id of a rule of federation, fdrl_..." },
+  key: { form: /^apikey_\w+$/, means: "the id of the canary's key, apikey_..., and never the key itself" },
+  workspace: { form: /^wrkspc_\w+$/, means: "the id of a workspace, wrkspc_..." },
+};
+
+/**
+ * The ids that the exchange of tokens needs, from the variable `CANARY_FEDERATION`, an object of
+ * JSON: `audience`, the audience of the forge's token that the rule asks for; `organization` and
+ * `rule`, the provider's organisation and its rule of federation; `key`, the id of the canary's key,
+ * whose reports are read; and `workspace` only where the rule holds for more than one workspace of
+ * that organisation, since the exchange then asks for one. Null, with the reason, where the variable
+ * does not name them; the reason quotes nothing of the variable.
  * @param {string | undefined} text
- * @returns {{ ids: { audience: string, organization: string, rule: string, key: string } | null, reason: string | null }}
+ * @returns {{ ids: Ids | null, reason: string | null }}
  */
 export function federationOf(text) {
-  if (!text) return { ids: null, reason: "the repository has no variable CANARY_FEDERATION yet: the person provides the provider's organisation and its rule of federation (D2), and the row of seven nights waits" };
+  if (!text) return { ids: null, reason: "the repository has no variable CANARY_FEDERATION yet: the person provides the provider's organisation and its rule of federation, which grants the scope org:admin (D2), and the row of seven nights waits" };
   let ids;
   try {
     ids = JSON.parse(text);
@@ -359,8 +441,21 @@ export function federationOf(text) {
   }
   const missing = ["audience", "organization", "rule", "key"].filter((name) => typeof ids?.[name] !== "string" || ids[name] === "");
   if (missing.length > 0) return { ids: null, reason: `the variable CANARY_FEDERATION names no ${missing.join(", ")}` };
-  return { ids: { audience: ids.audience, organization: ids.organization, rule: ids.rule, key: ids.key }, reason: null };
+  const workspace = ids.workspace === undefined ? {} : { workspace: String(ids.workspace) };
+  /** @type {Ids} */
+  const taken = { audience: ids.audience, organization: ids.organization, rule: ids.rule, key: ids.key, ...workspace };
+  const other = Object.entries(taken).filter(([name, id]) => FORMS[name] !== undefined && !FORMS[name].form.test(id));
+  if (other.length > 0) return { ids: null, reason: `the variable CANARY_FEDERATION holds an id of another form: ${other.map(([name]) => `${name} is ${FORMS[name].means}`).join("; ")}` };
+  return { ids: taken, reason: null };
 }
+
+/**
+ * A line of the log that the forge shows as a warning on the page of the run as well, so that a
+ * green job that measured nothing is told from one that did. The words are the canary's own.
+ * @param {string} text one line
+ * @returns {string}
+ */
+export const warning = (text) => `::warning title=The canary::${text}`;
 
 /**
  * What the job `provider` asks of the world, which a test gives as stand-ins: a fetch with its
@@ -412,10 +507,13 @@ export function hiveNights(repository, days, io) {
   return nights;
 }
 
+/** What a person looks at where the provider refuses the exchange (401), which gives one answer whatever did not fit. */
+const REFUSED = " The rule may not match this run: its subject has to be the one that the forge gives this repository for the environment canary-provider, letter for letter, with the ids of the owner and of the repository where the forge writes them (docs/testing.md says how to read it), and its audience the one of CANARY_FEDERATION. Or the variable names another rule or organisation. The history of the workload identity in the provider's Console may say why.";
+
 /**
  * The provider's token, by the exchange of the run's token of the forge under the rule of
  * federation. Neither token is printed or written.
- * @param {{ audience: string, organization: string, rule: string }} ids
+ * @param {Pick<Ids, "audience" | "organization" | "rule" | "workspace">} ids
  * @param {Record<string, string | undefined>} env
  * @param {ProviderIo} io
  * @returns {Promise<string>}
@@ -426,31 +524,50 @@ export async function providerToken(ids, env, io) {
   asked.searchParams.set("audience", ids.audience);
   const forge = await io.fetch(asked, { headers: { authorization: `bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` } });
   if (!forge.ok) throw new Error(`the forge gave no token: it answered ${forge.status}`);
-  const assertion = (await forge.json())?.value;
+  const assertion = (await jsonOf(forge))?.value;
   if (typeof assertion !== "string" || assertion === "") throw new Error("the forge's answer holds no token");
   const exchanged = await io.fetch(`${PROVIDER.base}${PROVIDER.token}`, {
     method: "POST",
     headers: { "content-type": "application/json", "anthropic-version": PROVIDER.version },
-    body: JSON.stringify({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion, organization_id: ids.organization, federation_rule_id: ids.rule }),
+    body: JSON.stringify({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion, organization_id: ids.organization, federation_rule_id: ids.rule, ...(ids.workspace === undefined ? {} : { workspace_id: ids.workspace }) }),
   });
-  if (!exchanged.ok) throw new Error(`the provider took no token of the forge under the rule: it answered ${exchanged.status}`);
-  const token = (await exchanged.json())?.access_token;
+  if (!exchanged.ok) throw new Error(`the provider took no token of the forge under the rule: it answered ${exchanged.status}.${exchanged.status === 401 ? REFUSED : ""}`);
+  const token = (await jsonOf(exchanged))?.access_token;
   if (typeof token !== "string" || token === "") throw new Error("the provider's answer to the exchange holds no access_token");
   return token;
 }
 
 /**
- * One report of the provider over the days, for one key, a bucket a day, every page of it. The
- * report as a whole was made when its oldest page says.
+ * One report of the provider over the days, for one key, a row a day that has use, every page of it,
+ * each held against the form that the provider's page describes ([`checkedPage`]). The report as a
+ * whole was made when its oldest page says. A cursor expires where the provider refreshes its data
+ * between two pages: the report is then asked for again from its first page, and what was read of
+ * it is let go, at most [`STARTS`] times in all.
  * @param {"cost" | "usage"} report
  * @param {{ token: string, key: string, from: string, to: string }} at
  * @param {ProviderIo} io
- * @returns {Promise<{ data: unknown[], data_refreshed_at: string }>}
+ * @returns {Promise<{ data: unknown[], data_refreshed_at: string | null }>}
  */
 export async function askReport(report, at, io) {
+  for (let starts = 0; starts < STARTS; starts++) {
+    const whole = await pagesOf(report, at, io);
+    if (whole !== null) return whole;
+  }
+  throw new Error(`the provider's report of ${report} was refreshed between its pages ${STARTS} times, and was not read whole`);
+}
+
+/**
+ * Every page of a report from its first ([`askReport`]), or null where the cursor of a page expired.
+ * @param {"cost" | "usage"} report
+ * @param {{ token: string, key: string, from: string, to: string }} at
+ * @param {ProviderIo} io
+ * @returns {Promise<{ data: unknown[], data_refreshed_at: string | null } | null>}
+ */
+async function pagesOf(report, at, io) {
   /** @type {unknown[]} */
   const data = [];
-  let refreshed = "";
+  /** @type {(number | null)[]} */
+  const made = [];
   /** @type {string | null} */
   let page = null;
   for (let pages = 0; pages < PAGES; pages++) {
@@ -458,24 +575,35 @@ export async function askReport(report, at, io) {
     url.searchParams.set("starting_at", at.from);
     url.searchParams.set("ending_at", at.to);
     url.searchParams.set("time_bucket_width", "1d");
+    url.searchParams.append("group_by[]", "api_key_id");
     url.searchParams.append("api_key_ids[]", at.key);
+    url.searchParams.set("limit", String(ROWS));
     if (page !== null) url.searchParams.set("page", page);
     const answer = await io.fetch(url, { headers: { authorization: `Bearer ${at.token}`, "anthropic-version": PROVIDER.version, "anthropic-beta": PROVIDER.beta } });
-    if (!answer.ok) throw new Error(`the provider's report of ${report} answered ${answer.status}`);
-    const body = await answer.json();
-    data.push(...(Array.isArray(body?.data) ? body.data : []));
-    const made = String(body?.data_refreshed_at ?? "");
-    if (refreshed === "" || Date.parse(made) < Date.parse(refreshed)) refreshed = made;
-    if (!body?.has_more) return { data, data_refreshed_at: refreshed };
-    page = String(body.next_page);
+    if (page !== null && answer.status === EXPIRED) return null;
+    if (!answer.ok) throw new Error(`the provider's report of ${report} answered ${answer.status}${answer.status === 403 ? ": the rule of federation has to grant the scope org:admin, and its service account needs the role admin" : ""}`);
+    const body = await jsonOf(answer);
+    if (body === undefined) throw otherForm(report, "it is no JSON");
+    made.push(checkedPage(report, body, at.key).refreshed);
+    data.push(...body.data);
+    if (typeof body.has_more !== "boolean") throw otherForm(report, "has_more does not say whether another page follows");
+    if (!body.has_more) {
+      const oldest = made.reduce((least, one) => (least === null || one === null ? null : Math.min(least, one)));
+      // Rows with a page that was never made contradict each other, and say so where they are read.
+      return { data, data_refreshed_at: oldest === null ? null : new Date(oldest).toISOString() };
+    }
+    if (typeof body.next_page !== "string" || body.next_page === "") throw otherForm(report, "has_more says that another page follows, and next_page names none");
+    page = body.next_page;
   }
   throw new Error(`the provider's report of ${report} has more than ${PAGES} pages for ${WINDOW} days`);
 }
 
 /**
  * `provider <folder>`: the comparison of the days before the night, in `out/comparison.json` of
- * the folder, which is all that the job keeps. Without the ids of federation it skips and says
- * why; where the forge or the provider fails, it says that it failed, and the log says why.
+ * the folder, which is all that the job keeps. Where the repository has no variable of the ids of
+ * federation it skips and says why; where the variable does not name them, or the forge or the
+ * provider fails, it says that it failed, and the log says why. A job that skipped, or that compared
+ * no day, is green and has measured nothing, so it says so as a warning of the run ([`warning`]).
  * @param {string} folder
  * @param {Record<string, string | undefined>} env
  * @param {Pick<ProviderIo, "fetch" | "today"> & Partial<ProviderIo>} given
@@ -495,8 +623,12 @@ export async function providerStep(folder, env, given) {
   const write = (/** @type {Smoke} */ smoke) => fs.writeFileSync(path.join(out, COMPARISON), `${JSON.stringify(smoke, null, 2)}\n`);
   const { ids, reason } = federationOf(env.FEDERATION);
   if (ids === null) {
+    if (env.FEDERATION) {
+      write(noComparison(null, true));
+      throw new Error(reason ?? "the variable CANARY_FEDERATION names no ids");
+    }
     write(noComparison(reason, false));
-    io.print(`the comparison with the provider is skipped: ${reason}`);
+    io.print(warning(`the comparison with the provider is skipped: ${reason}`));
     return 0;
   }
   let smoke;
@@ -518,6 +650,7 @@ export async function providerStep(folder, env, given) {
   for (const day of smoke.uncovered) io.print(`${day}: the provider's report does not cover it yet`);
   for (const day of smoke.crossed) io.print(`${day}: a session ran over midnight in UTC, and the day is left out`);
   for (const day of smoke.idle) io.print(`${day}: neither Hive nor the provider saw a request, and the day is no night of the row`);
+  if (smoke.days.length === 0) io.print(warning("the comparison with the provider compared no day: no night of the window has a session with a request that the provider's report covers"));
   io.print(`nights in a row that agree: ${smoke.streak} of ${NIGHTS}`);
   return 0;
 }

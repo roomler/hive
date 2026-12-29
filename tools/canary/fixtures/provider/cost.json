@@ -1,169 +1,268 @@
 {
   "data": [
     {
-      "starting_at": "2030-01-01T00:00:00Z",
-      "ending_at": "2030-01-02T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "3.10"
-        },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "0.400000"
-        }
-      ]
-    },
-    {
-      "starting_at": "2030-01-02T00:00:00Z",
-      "ending_at": "2030-01-03T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "4.17"
-        },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "0.401234"
-        }
-      ]
+      "starting_at": "2030-01-06T00:00:00Z",
+      "ending_at": "2030-01-07T00:00:00Z",
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001",
+        "cost_type": null,
+        "token_type": null
+      },
+      "cost": {
+        "currency": "USD",
+        "amount": "4.684936",
+        "list_amount": "5.856170",
+        "requests": 9
+      }
     },
     {
       "starting_at": "2030-01-03T00:00:00Z",
       "ending_at": "2030-01-04T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "5.24"
-        },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "0.402468"
-        }
-      ]
-    },
-    {
-      "starting_at": "2030-01-04T00:00:00Z",
-      "ending_at": "2030-01-05T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "3.31"
-        },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "0.403702"
-        }
-      ]
-    },
-    {
-      "starting_at": "2030-01-05T00:00:00Z",
-      "ending_at": "2030-01-06T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "4.38"
-        },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "0.404936"
-        }
-      ]
-    },
-    {
-      "starting_at": "2030-01-06T00:00:00Z",
-      "ending_at": "2030-01-07T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "5.45"
-        },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "0.406170"
-        }
-      ]
-    },
-    {
-      "starting_at": "2030-01-07T00:00:00Z",
-      "ending_at": "2030-01-08T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "3.52"
-        },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "0.407404"
-        }
-      ]
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001",
+        "cost_type": null,
+        "token_type": null
+      },
+      "cost": {
+        "currency": "USD",
+        "amount": "4.513974",
+        "list_amount": "5.642468",
+        "requests": 9
+      }
     },
     {
       "starting_at": "2030-01-08T00:00:00Z",
       "ending_at": "2030-01-09T00:00:00Z",
-      "results": [
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "4.59"
-        },
-        {
-          "api_key_id": "apikey_canary_0001",
-          "model": "claude-haiku-0-1",
-          "cost_type": "tokens",
-          "currency": "USD",
-          "list_amount": "0.408638"
-        }
-      ]
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001",
+        "cost_type": null,
+        "token_type": null
+      },
+      "cost": {
+        "currency": "USD",
+        "amount": "3.998910",
+        "list_amount": "4.998638",
+        "requests": 9
+      }
     },
     {
-      "starting_at": "2030-01-09T00:00:00Z",
-      "ending_at": "2030-01-10T00:00:00Z",
-      "results": []
+      "starting_at": "2030-01-05T00:00:00Z",
+      "ending_at": "2030-01-06T00:00:00Z",
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001",
+        "cost_type": null,
+        "token_type": null
+      },
+      "cost": {
+        "currency": "USD",
+        "amount": "3.827949",
+        "list_amount": "4.784936",
+        "requests": 9
+      }
+    },
+    {
+      "starting_at": "2030-01-02T00:00:00Z",
+      "ending_at": "2030-01-03T00:00:00Z",
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001",
+        "cost_type": null,
+        "token_type": null
+      },
+      "cost": {
+        "currency": "USD",
+        "amount": "3.656987",
+        "list_amount": "4.571234",
+        "requests": 9
+      }
+    },
+    {
+      "starting_at": "2030-01-07T00:00:00Z",
+      "ending_at": "2030-01-08T00:00:00Z",
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001",
+        "cost_type": null,
+        "token_type": null
+      },
+      "cost": {
+        "currency": "USD",
+        "amount": "3.141923",
+        "list_amount": "3.927404",
+        "requests": 9
+      }
+    },
+    {
+      "starting_at": "2030-01-04T00:00:00Z",
+      "ending_at": "2030-01-05T00:00:00Z",
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001",
+        "cost_type": null,
+        "token_type": null
+      },
+      "cost": {
+        "currency": "USD",
+        "amount": "2.970962",
+        "list_amount": "3.713702",
+        "requests": 9
+      }
+    },
+    {
+      "starting_at": "2030-01-01T00:00:00Z",
+      "ending_at": "2030-01-02T00:00:00Z",
+      "group": {
+        "product": null,
+        "model": null,
+        "context_window": null,
+        "inference_geo": null,
+        "speed": null,
+        "slack_channel_id": null,
+        "claude_tag_category": null,
+        "claude_tag_user_id": null,
+        "rbac_group_id": null,
+        "workspace_id": null,
+        "service_tier": null,
+        "user_profile_id": null,
+        "agent_id": null,
+        "environment_id": null,
+        "deployment_id": null,
+        "session_id": null,
+        "actor": null,
+        "actor_type": null,
+        "api_key_id": "apikey_canary_0001",
+        "cost_type": null,
+        "token_type": null
+      },
+      "cost": {
+        "currency": "USD",
+        "amount": "2.800000",
+        "list_amount": "3.500000",
+        "requests": 9
+      }
     }
   ],
   "has_more": false,
