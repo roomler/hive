@@ -31,6 +31,7 @@ use super::{NotOpened, System, open_over, settings};
 use crate::daemon::hub::Hub;
 use crate::daemon::hub::testing::{Hubbed, hub_with};
 
+pub(crate) mod away;
 mod gate;
 
 /// The seed of the canary values of these tests.

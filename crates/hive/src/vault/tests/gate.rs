@@ -21,7 +21,7 @@ use crate::vault::serve::{Held, Opened};
 use crate::vault::{By, NotOpened, SETTINGS, open};
 
 /// The use of a session of a test on `node`, whose ids are made of `n`.
-fn session(node: NodeId, n: u8) -> UseOf {
+pub(super) fn session(node: NodeId, n: u8) -> UseOf {
     let at = Timestamp::from_unix_millis(7).unwrap();
     UseOf {
         node,
