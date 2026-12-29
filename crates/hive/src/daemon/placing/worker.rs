@@ -216,7 +216,8 @@ pub enum NoFacts {
     /// The harness names the agent that makes the call by an id that was withheld or that does not read, so nobody
     /// knows which one of the session it is.
     NoCaller,
-    /// That folder is gone, and nothing says which files held it (`super::files::Stands::is_nowhere`).
+    /// That folder is gone or behind a link that is not followed (`super::near`), and nothing says which files held it
+    /// (`super::files::Stands::is_nowhere`).
     Gone,
 }
 

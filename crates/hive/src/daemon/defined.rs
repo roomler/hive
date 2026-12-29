@@ -1805,8 +1805,9 @@ fn mains_at(
     let Some(found) = folder_of(canonical).map(|of| places.resolve(&of)) else {
         return Vec::new();
     };
-    let own = [canonical, home].into_iter().chain(person);
-    let near = Near::new(files, places, None, own);
+    let whose = hive_registry::file::Whose::at_home(home, person.map(Path::to_owned));
+    let beside = (whose, [canonical].into_iter().chain(person));
+    let near = Near::new((files, places), None, beside, [home]);
     let by_git = (found.checkout.as_ref(), found.repository.as_ref());
     place_files::mains_above(&near, Not { home, person }, canonical, by_git)
 }
@@ -1968,9 +1969,11 @@ impl OfPlaces {
     /// `config`.
     fn near<'a>(&'a self, place: Option<&Place>, config: Option<&Path>) -> Near<'a> {
         let managed = self.managed.iter().map(PathBuf::as_path);
-        let own = [Some(self.home.as_path()), self.person.as_deref(), config];
-        let own = own.into_iter().flatten().chain(managed);
-        Near::new(self.files.as_ref(), self.places.as_ref(), place, own)
+        let theirs = [Some(self.home.as_path()), config].into_iter().flatten();
+        let whose = hive_registry::file::Whose::at_home(&self.home, self.person.clone());
+        let by = (self.files.as_ref(), self.places.as_ref());
+        let beside = (whose, self.person.as_deref());
+        Near::new(by, place, beside, theirs.chain(managed))
     }
 }
 

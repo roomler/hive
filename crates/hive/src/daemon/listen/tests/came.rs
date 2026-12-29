@@ -487,7 +487,7 @@ fn a_call_that_nobody_can_place_is_refused_at_enforce_and_told_at_advise() {
                 "",
                 true,
                 nothing(),
-                "is gone, and nothing says which files held it",
+                "is gone, or is behind a link that Hive does not follow, and nothing says which files held it",
             ),
             (
                 "plain",

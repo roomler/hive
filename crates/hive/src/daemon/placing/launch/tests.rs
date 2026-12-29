@@ -853,3 +853,16 @@ fn a_launch_runs_in_the_one_folder_of_its_project_or_in_the_one_that_is_named() 
         assert!(DECLARED.contains(says), "{says}");
     }
 }
+
+/// The folder of a launch that is gone may be behind a link that nobody follows, and then it is not enough that the
+/// folder is there.
+#[test]
+fn a_launch_into_no_folder_names_both_causes_and_what_helps_for_each() {
+    let words = unjudged(&NoFacts::Gone).words;
+    for says in [
+        "its folder is gone, or is behind a link that Hive does not follow",
+        "Once the folder is there again, and no such link leads to it,",
+    ] {
+        assert!(words.contains(says), "{words}: {RULES}");
+    }
+}

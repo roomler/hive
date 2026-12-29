@@ -2,6 +2,7 @@
 //! command may be, by what the daemon holds as it comes, and what becomes of the item of a cap that is reached.
 
 use hive_api::contract::door::Asked;
+use hive_registry::file::Root;
 
 use super::*;
 use crate::daemon::holder::Whose;
@@ -221,6 +222,62 @@ fn the_budget_of_each_project_may_hold_a_session_whose_place_was_not_asked() {
     assert_eq!(reading.learns(), Some(true), "it is asked");
     let after = [1, 3].map(|n| judged(&played, n, true));
     assert_eq!(after, [Some(422), None], "{SETTING}");
+}
+
+/// [`Ground`], where the first look at the place [`OTHER`] misses what stands there.
+struct Blinks {
+    ground: Ground,
+    /// The own checkout of the place by that look, or `None` where it finds nothing that stands.
+    own: Option<Origin>,
+    /// How many looks were made there.
+    looks: AtomicUsize,
+}
+
+impl Grounds for Blinks {
+    fn stands(&self, place: Option<&Place>) -> Stands {
+        let stands = self.ground.stands(place);
+        if stands.mains.is_empty() || self.looks.fetch_add(1, Ordering::SeqCst) > 0 {
+            return stands;
+        }
+        Stands {
+            mains: Vec::new(),
+            is_nowhere: self.own.is_none(),
+            own: self.own.clone(),
+            ..stands
+        }
+    }
+
+    fn types(&self, place: Option<&Place>, config: Option<&Path>) -> Types {
+        self.ground.types(place, config)
+    }
+
+    fn folders(&self, project: ProjectId, here: NodeId) -> Vec<Place> {
+        self.ground.folders(project, here)
+    }
+}
+
+/// A place is asked once, so one look that failed there does not leave it as one at which nothing stands, nor as one
+/// whose own checkout is not known.
+#[test]
+fn a_place_at_which_one_look_failed_is_looked_at_once_more() {
+    let no_root = Origin::Root(Root::Repository(OTHER.into()));
+    for own in [None, Some(no_root)] {
+        let case = format!("{own:?}: the module doc of crates/hive/src/daemon/placing/learning.rs");
+        let mut played = in_a_worktree(Homely::new("capped-blinks"), Some(Level::Enforce));
+        let blinks = Arc::new(Blinks {
+            ground: in_worktree(&played.home, &played.asked),
+            own,
+            looks: AtomicUsize::new(0),
+        });
+        let placing = played.hubbed.hub.placing.as_mut();
+        placing.expect("the hub places workers").grounds = Arc::clone(&blinks) as Arc<dyn Grounds>;
+        let reading = played.hubbed.hub.learns_ahead();
+        let reading = reading.expect("the place of the session is to be asked");
+        assert_eq!(reading.learns(), Some(true), "it is asked");
+        assert_eq!(blinks.looks.load(Ordering::SeqCst), 2, "{case}");
+        let after = [1, 3].map(|n| judged(&played, n, true));
+        assert_eq!(after, [Some(422), None], "{case}");
+    }
 }
 
 /// A command that names no id is refused by its route as every other one, also for a place that nothing names.

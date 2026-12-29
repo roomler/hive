@@ -25,7 +25,7 @@ impl Shop {
     }
 
     /// Whether work of the project waits in the folder of the shop, for shadow mode and a launch. A worker goes by the
-    /// place to which the link leads as well, whosever that is.
+    /// place to which the link leads as well, where no repository keeps the link.
     fn filed_waits(&self) -> bool {
         let watching = self.watching.as_ref().expect("a daemon runs");
         let policies = watching.checkouts(None).policies();
