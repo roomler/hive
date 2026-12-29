@@ -43,6 +43,10 @@ const MADE: &[&str] = &[
     "spool/claude-code/1893456000000.0123456789abcdef0123456789abcdef.hook",
     "spool/claude-code/unread/d1.seg.12.torn",
     "spool/claude-code/unread/1893456000000.0123456789abcdef0123456789abcdef-1.hook",
+    "spool/claude-code/waits/019af463-8f9b-7007-8203-040506070809.log",
+    "spool/claude-code/waits/019af463-8f9b-7007-8203-040506070809.log.new",
+    "spool/claude-code/waits/019af463-8f9b-7007-8203-040506070809.lost",
+    "spool/claude-code/waits/019af463-8f9b-7007-8203-040506070809.lost.new",
     "taken/1893456000000",
     "taken/ends/1893456000000.0123456789abcdef0123456789abcdef.019af463-8f9b-7005-8203-040506070809.019af463-8f9b-7006-8203-040506070809.end",
     "statusline/claude-code/0123456789abcdef0123456789abcdef",
@@ -128,6 +132,9 @@ const THEIRS: &[&str] = &[
     "spool/letter.dropped.txt",
     "spool/claude-code/letter.txt",
     "spool/claude-code/unread/letter.txt",
+    "spool/claude-code/waits/letter.log",
+    "spool/claude-code/waits/letter.lost",
+    "spool/claude-code/waits/019af463-8f9b-7007-8203-040506070809.txt",
     "taken/letter",
     "taken/ends/letter.end",
     "statusline/claude-code/letter",
@@ -177,6 +184,8 @@ fn real(path: &str) -> Option<Vec<u8>> {
         "2030-01-01T00:00:00.000Z hive daemon: it serves\n2030".to_owned()
     } else if path.contains(".dropped") || path.contains(".count") {
         "too_large 2\nspool_full 14\n".to_owned()
+    } else if path.contains("/waits/") && path.contains(".lost") {
+        r#"{"lost":4,"folder":"/work/shop","since":"2030-01-01T00:00:00.000Z"}"#.to_owned()
     } else if path.starts_with("spool/") && path.contains(".hook") {
         hook.to_owned()
     } else if path.starts_with("spool/") {
@@ -348,6 +357,61 @@ fn every_name_that_hive_makes_or_made_goes_and_the_home_with_it() {
         "the home h is removed, with its database and logs"
     );
     take(&home, elsewhere()).expect("a home that is gone is nothing to do");
+}
+
+/// What the daemon keeps of a session that waits for its folder, by the code that writes it: the inputs, and the count of those
+/// that had no room. All of it goes, and its folder. A file of a person beside it stays and is named.
+#[test]
+fn what_a_session_that_waits_left_goes_and_a_file_beside_it_stays() {
+    use crate::daemon::spool::Note;
+    use crate::daemon::waits::{BOUNDS, Bounds, Input, Kept, Kind, Said, Waits};
+
+    let none = Bounds {
+        of_one: 0,
+        of_all: 0,
+    };
+    let fills = |home: &Path| {
+        let one = "019af463-8f9b-7007-8203-040506070809"
+            .parse()
+            .expect("an id");
+        let stamp = |n: u8| {
+            let text = format!("189345600000{n}.0123456789abcdef0123456789abcdef");
+            Stamp::parse(&text).expect("a stamp")
+        };
+        for (n, bounds, kept) in [(1, BOUNDS, Kept::Waits), (2, none, Kept::Lost)] {
+            let input = Input {
+                stamp: stamp(n),
+                said: Said {
+                    kind: Kind::Hook,
+                    folder: "/work/shop".to_owned(),
+                    by_key: false,
+                    decided: Vec::new(),
+                },
+                note: Note::default(),
+                body: b"{}".to_vec(),
+            };
+            let (mut waits, _) = Waits::open(home, bounds);
+            let came = waits.keep(("claude-code", one), &input);
+            assert_eq!(came.expect("it is written"), kept);
+        }
+    };
+    let (_test, home) = home_of("setup-made-waits", &["ids.json"]);
+    fills(&home);
+    let made = files_in(&home);
+    assert_eq!(made.len(), 3, "the ids, the inputs and the count: {made:?}");
+    // Where nothing proves the home, as after a person deleted it, they are told by what they hold.
+    fs::remove_file(home.join("ids.json")).expect("the ids go");
+    assert_eq!(strangers(&home), Vec::<PathBuf>::new());
+    let taken = take(&home, elsewhere()).expect("nothing holds it up");
+    assert_eq!(taken, Taken::default());
+    assert!(!home.exists());
+
+    let letter = "spool/claude-code/waits/letter.txt";
+    let (_test, home) = home_of("setup-made-waits-beside", &["ids.json", letter]);
+    fills(&home);
+    let taken = take(&home, elsewhere()).expect("nothing holds it up");
+    assert_eq!(below(&taken.stays), [letter]);
+    assert_eq!(files_in(&home), [letter]);
 }
 
 /// The names that the list gives for its folders are those of the text above, whole.

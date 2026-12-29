@@ -433,7 +433,7 @@ static PROFILES: &[Made] = &[folders(
 )];
 
 /// What the spool holds of one harness: the appended file, the segments, the files of one hook of
-/// an earlier build, and what did not read.
+/// an earlier build, what did not read, and the inputs of the sessions that wait for their folder.
 static SPOOLED: &[Made] = &[
     all_told(
         |name| name == spool::OPEN || ends(unmoved(name), &[spool::SEGMENT]),
@@ -453,6 +453,20 @@ static SPOOLED: &[Made] = &[
             all_told(
                 |name| ends(unmoved(name), &[spool::ENDING]),
                 |_, bytes| told::hook(bytes),
+            ),
+        ],
+    ),
+    // `<session>.log` and `<session>.lost` (`daemon/waits.rs`).
+    folder(
+        "waits",
+        &[
+            all_told(
+                |name| within(unmoved(name), "", ".log").is_some_and(uuid),
+                |_, bytes| told::frames(bytes),
+            ),
+            all_told(
+                |name| within(unmoved(name), "", ".lost").is_some_and(uuid),
+                |_, bytes| told::object(bytes, &["lost", "folder", "since"]),
             ),
         ],
     ),
