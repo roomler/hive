@@ -4162,7 +4162,7 @@ fn read_in(
         scratch,
         Arc::clone(&spawn) as Arc<dyn Spawn>,
         program(),
-        &[Capability::AnswerPermission],
+        &[Capability::AnswerPermission, Capability::Interrupt],
         observing,
     );
     let sink = Arc::new(AnswersAtOnce::default());
@@ -4738,25 +4738,33 @@ fn an_init_a_denial_and_a_limit_are_told_as_the_context_reads_their_lines() {
     assert!(!told.contains("planted"), "{told}");
 }
 
-/// A request of a worker is raised under the worker, in the turn of the session.
+/// A request of a worker is raised under the worker, in the turn of the session, whether the request names it
+/// or the line of its call, and by its name in the log.
 #[test]
 fn a_request_of_a_worker_is_raised_under_that_worker() {
-    let scratch = Scratch::new("control-worker-raised");
-    let daemon = Arc::new(HeldLater::default());
-    let (control, spawn, sink) = read_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
-    let mut asks = can_use("req-1", "mcp__one__HALF", "toolu_1", &json!({}));
-    asks["request"]["agent_id"] = json!("worker-1");
-    // Half of a character, as JavaScript writes one that was cut.
-    let asks = asks.to_string().replace("HALF", r"\ud83d");
-    spawn.latest().line(0, asks.as_bytes());
-    let unheard = control.look_again(&|_| true);
-    assert_eq!(control.raise(&unheard[0], last()), Some(Raised::Named));
-    let kept = sink.kept.lock().unwrap();
-    let seen = &kept.last().unwrap().seen;
-    assert_eq!(seen.len(), 1, "the session of the request is seen");
-    let event = &kept.last().unwrap().events[0];
-    let worker = AgentId::worker(event.session.unwrap(), &id("worker-1"));
-    assert_eq!((event.agent, event.turn), (Some(worker), Some(last())));
+    for by_its_call in [false, true] {
+        let scratch = Scratch::new("control-worker-raised");
+        let daemon = Arc::new(Masks::default());
+        let (control, spawn, sink) = read_in(&scratch, daemon);
+        let mut asks = can_use("req-1", "mcp__one__HALF", "toolu_1", &json!({}));
+        if by_its_call {
+            spawn.write(&calls(Some("worker-planted"), None, "toolu_1"));
+        } else {
+            asks["request"]["agent_id"] = json!("worker-planted");
+        }
+        // Half of a character, as JavaScript writes one that was cut.
+        let asks = asks.to_string().replace("HALF", r"\ud83d");
+        spawn.latest().line(0, asks.as_bytes());
+        let unheard = control.look_again(&|_| true);
+        assert_eq!(control.raise(&unheard[0], last()), Some(Raised::Named));
+        let kept = sink.kept.lock().unwrap();
+        let seen = &kept.last().unwrap().seen;
+        assert_eq!(seen.len(), 1, "the session of the request is seen");
+        let event = &kept.last().unwrap().events[0];
+        let worker = AgentId::worker(event.session.unwrap(), &id("worker-1"));
+        let of = (event.agent, event.turn);
+        assert_eq!(of, (Some(worker), Some(last())), "{by_its_call}");
+    }
 }
 
 /// A request whose call never reaches Hive, as where its hook failed, is raised without it: under the id
@@ -5159,6 +5167,588 @@ fn a_result_closes_what_the_main_thread_asked_and_not_what_a_worker_asked() {
         sent(&spawn.seen()[before])["response"]["request_id"],
         "req-2"
     );
+}
+
+/// How the control learns that a worker asks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NamedBy {
+    /// The request itself, as the types of the harness say.
+    Request,
+    /// The line of the call, before the request or after it.
+    Call,
+    CallAfter,
+    /// The hook of the call, before the request or after it.
+    Hook,
+    HookAfter,
+}
+
+const NAMED: [NamedBy; 5] = [
+    NamedBy::Request,
+    NamedBy::Call,
+    NamedBy::CallAfter,
+    NamedBy::Hook,
+    NamedBy::HookAfter,
+];
+
+/// The id of the worker of [`WorkerAsked`] and of the call that started it.
+const WORKER: &str = "a1b2c3d4";
+const STARTED: &str = "toolu_start";
+
+/// Hive holds the call `toolu_1` of the session `NEW` once the hook of it came, as the call of the worker
+/// [`WORKER`], or as one of the main thread.
+#[derive(Default)]
+struct WorkerAsked {
+    came: AtomicBool,
+    of_the_main: bool,
+}
+
+impl Known for WorkerAsked {
+    fn session(&self, harness_id: &ExternalId) -> Option<Tree> {
+        HookAsked.session(harness_id)
+    }
+
+    fn ended(&self, _: SessionId) -> Option<EndCause> {
+        None
+    }
+
+    fn started(&self, _: SessionId) -> bool {
+        true
+    }
+
+    fn standing(&self, session: SessionId) -> hive_adapter::Standing {
+        let tree = HookAsked::tree();
+        if session != tree.session || !self.came.load(Ordering::SeqCst) {
+            return hive_adapter::Standing::default();
+        }
+        let agent = if self.of_the_main {
+            tree.agent
+        } else {
+            AgentId::worker(session, &id(WORKER))
+        };
+        let call = OpenCall::new(Some(id("toolu_1")), id("Bash"), agent, last());
+        hive_adapter::Standing::new(vec![call], vec![])
+    }
+}
+
+impl Observing for WorkerAsked {
+    fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).unwrap();
+        observe(&Cx::new(
+            NodeId::new(at, [7; RANDOM_BYTES]),
+            &SimulatedClock::new(at),
+            &SeededEntropy::new(7),
+            self,
+        ));
+    }
+
+    fn unheard(&self) -> bool {
+        true
+    }
+}
+
+/// The message of the worker `worker`, which the call `started` started, that makes the call `call`.
+fn calls(worker: Option<&str>, started: Option<&str>, call: &str) -> Value {
+    json!({
+        "type": "assistant",
+        "session_id": NEW,
+        "agent_id": worker,
+        "parent_tool_use_id": started,
+        "message": { "role": "assistant", "content": [
+            { "type": "tool_use", "id": call, "name": "Bash", "input": { "command": "ls" } },
+        ] },
+    })
+}
+
+/// The `can_use_tool` of the call `call`, under the request `request`, which names the worker `worker`.
+fn worker_asks(request: &str, call: &str, worker: &str) -> Value {
+    let mut asks = can_use(request, "Bash", call, &json!({ "command": "ls" }));
+    asks["request"]["agent_id"] = json!(worker);
+    asks
+}
+
+/// The session `NEW` in which the worker [`WORKER`] asks for the call `toolu_1` under the request `req-1`, and
+/// the control learns that it is a worker's as `named` says.
+fn asked_by_a_worker(
+    scratch: &Scratch,
+    named: NamedBy,
+) -> (ClaudeControl, Arc<Recorder>, Arc<AnswersAtOnce>) {
+    let daemon = Arc::new(WorkerAsked::default());
+    let (control, spawn, sink) = read_in(scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
+    let mut asks = worker_asks("req-1", "toolu_1", WORKER);
+    if named != NamedBy::Request {
+        asks["request"].as_object_mut().unwrap().remove("agent_id");
+    }
+    let call = calls(Some(WORKER), Some(STARTED), "toolu_1");
+    daemon.came.store(named == NamedBy::Hook, Ordering::SeqCst);
+    if named == NamedBy::Call {
+        spawn.write(&call);
+    }
+    spawn.write(&asks);
+    if named == NamedBy::CallAfter {
+        spawn.write(&call);
+    }
+    if named == NamedBy::HookAfter {
+        daemon.came.store(true, Ordering::SeqCst);
+        assert_eq!(control.look_again(&|_| true), []);
+    }
+    // The call stands no longer once its turn ended.
+    daemon.came.store(false, Ordering::SeqCst);
+    (control, spawn, sink)
+}
+
+/// Whether the yes to the call `call` goes to the session `NEW` now, under the request `request` and with
+/// no other line. Where it does not, it is `Gone` and nothing is sent.
+fn reaches(control: &ClaudeControl, spawn: &Recorder, call: &str, request: &str) -> bool {
+    let before = spawn.seen().len();
+    let answered = control.steer(&reach_of_the_session(), yes(call), &token(VERSION));
+    let seen = spawn.seen();
+    match answered {
+        Ok(_) => {
+            let [line] = &seen[before..] else {
+                panic!("one line is sent: {seen:?}");
+            };
+            assert_eq!(sent(line)["response"]["request_id"], request);
+            true
+        }
+        Err(ControlError::Gone) => {
+            assert_eq!(seen.len(), before, "nothing is sent");
+            false
+        }
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
+/// The two lines in which a session says that the task `task` ended, each on its own.
+fn ends(task: &str, started: &str, run: &str) -> [Value; 2] {
+    let of = |subtype: &str, more: (&str, Value)| {
+        json!({
+            "type": "system", "subtype": subtype, "session_id": NEW,
+            "task_id": task, "run_id": run, more.0: more.1,
+        })
+    };
+    let mut told = of("task_notification", ("status", json!("completed")));
+    told["tool_use_id"] = json!(started);
+    let patch = json!({ "status": "completed" });
+    [of("task_updated", ("patch", patch)), told]
+}
+
+/// The answer to the request `request`, as the session writes it: to an interrupt, or to a request of its own as it
+/// comes back.
+fn answered(request: &str, subtype: &str) -> Value {
+    json!({
+        "type": "control_response",
+        "response": { "subtype": subtype, "request_id": request, "response": {} },
+    })
+}
+
+/// Interrupts the session `NEW` through the control, and gives its answer, which it has not written yet.
+fn interrupted(control: &ClaudeControl, spawn: &Recorder, subtype: &str) -> Value {
+    let reach = reach_of_the_session();
+    control
+        .steer(&reach, Steer::Interrupt, &token(VERSION))
+        .unwrap();
+    let asked = sent(&spawn.seen().pop().unwrap());
+    assert_eq!(asked["request"]["subtype"], "interrupt", "{asked}");
+    answered(asked["request_id"].as_str().unwrap(), subtype)
+}
+
+/// What a worker in the background asked waits over the end of every turn of the main thread, whichever way the
+/// control learns that it is a worker's, and the yes goes to that request once.
+#[test]
+fn what_a_worker_asked_outlives_every_turn_of_the_main_thread() {
+    for named in NAMED {
+        for turns in [0, 1, 2, 40] {
+            let scratch = Scratch::new("control-worker-turns");
+            let (control, spawn, _sink) = asked_by_a_worker(&scratch, named);
+            for _ in 0..turns {
+                spawn.write(&result());
+            }
+            assert!(
+                reaches(&control, &spawn, "toolu_1", "req-1"),
+                "{named:?}, {turns} turns: look at Waits::Ended in crates/hive-claude/src/launch/control.rs"
+            );
+            assert!(!reaches(&control, &spawn, "toolu_1", "req-1"), "{named:?}");
+        }
+    }
+}
+
+/// The call that Hive holds as one of the main thread, or of which nobody says whose it is, closes with the turn.
+#[test]
+fn what_the_main_thread_asked_ends_with_its_turn_though_hive_holds_its_call() {
+    for came in [true, false] {
+        let scratch = Scratch::new("control-main-held");
+        let daemon = Arc::new(WorkerAsked {
+            came: AtomicBool::new(came),
+            of_the_main: true,
+        });
+        let (control, spawn, _sink) = read_in(&scratch, daemon);
+        spawn.write(&calls(None, None, "toolu_1"));
+        spawn.write(&can_use("req-1", "Bash", "toolu_1", &json!({})));
+        spawn.write(&result());
+        assert!(!reaches(&control, &spawn, "toolu_1", "req-1"), "{came}");
+    }
+}
+
+/// What ends the request of a worker: its call ran or was refused, the harness took the request back, the
+/// worker ended without an answer, the session was interrupted, or it was stopped. No yes goes out after any of
+/// them, also not where the turn of the main thread ended before.
+#[test]
+fn what_a_worker_asked_ends_with_its_call_its_worker_and_its_session() {
+    enum Ends {
+        By(Value),
+        Interrupt,
+        Stop,
+    }
+    let mut lines = vec![
+        json!({ "type": "user", "agent_id": WORKER, "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "toolu_1", "content": "" }
+        ] } }),
+        json!({ "type": "system", "subtype": "permission_denied", "tool_use_id": "toolu_1" }),
+        json!({ "type": "control_cancel_request", "request_id": "req-1" }),
+    ];
+    lines.extend(ends(WORKER, STARTED, "run-1"));
+    let mut all: Vec<Ends> = lines.into_iter().map(Ends::By).collect();
+    all.extend([Ends::Interrupt, Ends::Stop]);
+    for named in NAMED {
+        for (n, ends) in all.iter().enumerate() {
+            for turns in [0, 1] {
+                let scratch = Scratch::new("control-worker-ends");
+                let (control, spawn, _sink) = asked_by_a_worker(&scratch, named);
+                for _ in 0..turns {
+                    spawn.write(&result());
+                }
+                match ends {
+                    Ends::By(line) => spawn.write(line),
+                    Ends::Interrupt => spawn.write(&interrupted(&control, &spawn, "success")),
+                    Ends::Stop => control
+                        .stop(&reach_of_the_session(), &token(VERSION))
+                        .unwrap(),
+                }
+                assert!(
+                    !reaches(&control, &spawn, "toolu_1", "req-1"),
+                    "{named:?}, {turns} turns, the end {n}: look at wait in crates/hive-claude/src/launch/control.rs"
+                );
+            }
+        }
+    }
+}
+
+/// Of two workers and the main thread that ask at once, the end of the turn closes what the main thread asked, and
+/// the end of a worker what that worker asked, whether the line names it by its id or by the call that
+/// started it, and whatever the line of the call says of the worker beside the request.
+#[test]
+fn each_of_two_workers_and_the_main_thread_ends_what_it_asked_itself() {
+    /// What the line of a call says of the worker that makes it, beside the call that started it.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Says {
+        Worker,
+        Nothing,
+        NoLine,
+    }
+    let [updated, notified] = ends(WORKER, STARTED, "run-1");
+    let mut only_its_call = notified.clone();
+    only_its_call["task_id"] = json!(null);
+    for (says, end) in [
+        (Says::Worker, &updated),
+        (Says::Worker, &notified),
+        (Says::Worker, &only_its_call),
+        (Says::Nothing, &updated),
+        (Says::Nothing, &only_its_call),
+        (Says::NoLine, &updated),
+        (Says::NoLine, &notified),
+    ] {
+        let scratch = Scratch::new("control-two-workers");
+        let (control, spawn, _sink) = read_in(&scratch, Arc::new(Standing));
+        for (n, worker, started) in [(1, WORKER, STARTED), (2, "e5f6a7b8", "toolu_other")] {
+            let call = format!("toolu_{n}");
+            let named = (says == Says::Worker).then_some(worker);
+            if says != Says::NoLine {
+                spawn.write(&calls(named, Some(started), &call));
+            }
+            spawn.write(&worker_asks(&format!("req-{n}"), &call, worker));
+        }
+        spawn.write(&calls(None, None, "toolu_3"));
+        spawn.write(&can_use("req-3", "Bash", "toolu_3", &json!({})));
+        spawn.write(end);
+        let reaches = |n: u8| {
+            let (call, request) = (format!("toolu_{n}"), format!("req-{n}"));
+            reaches(&control, &spawn, &call, &request)
+        };
+        assert!(!reaches(1), "{says:?}: {end}");
+        assert!(reaches(3), "{says:?}: {end}");
+        spawn.write(&can_use("req-4", "Bash", "toolu_4", &json!({})));
+        spawn.write(&result());
+        assert!(!reaches(4), "{says:?}: {end}");
+        assert!(reaches(2), "{says:?}: {end}");
+    }
+}
+
+/// Two workers that one call started end each on its own, whichever way the control knows the one that asks.
+#[test]
+fn two_workers_of_one_start_end_each_on_its_own() {
+    const OTHER_WORKER: &str = "e5f6a7b8";
+    for named in NAMED {
+        for (ended, waits) in [(OTHER_WORKER, true), (WORKER, false)] {
+            for line in ends(ended, STARTED, "run-1") {
+                let scratch = Scratch::new("control-one-start");
+                let (control, spawn, _sink) = asked_by_a_worker(&scratch, named);
+                // The line of the call may come at any time, and names no worker here where the hook did.
+                if matches!(named, NamedBy::Hook | NamedBy::HookAfter) {
+                    spawn.write(&calls(None, Some(STARTED), "toolu_1"));
+                }
+                spawn.write(&line);
+                assert_eq!(
+                    reaches(&control, &spawn, "toolu_1", "req-1"),
+                    waits,
+                    "{named:?}: {line}: look at is_of in crates/hive-claude/src/launch/control.rs"
+                );
+            }
+        }
+    }
+}
+
+/// A line that says the end of an earlier run of a worker closes nothing that the run after it asked, whatever their
+/// ids are, and the end of that run closes it. The end of a run is said twice, and a run is forgotten by it.
+#[test]
+fn the_end_of_an_earlier_run_closes_nothing_of_the_run_after_it() {
+    let starts = |run: &str| {
+        json!({
+            "type": "system", "subtype": "task_started", "task_type": "local_agent",
+            "task_id": WORKER, "run_id": run,
+        })
+    };
+    // The id of a run holds the time by the clock of the harness, which can be set back.
+    for [first, second, third] in [["run-1", "run-2", "run-3"], ["run-3", "run-2", "run-1"]] {
+        let scratch = Scratch::new("control-worker-runs");
+        let (control, spawn, _sink) = read_in(&scratch, Arc::new(Standing));
+        spawn.write(&starts(first));
+        spawn.write(&starts(second));
+        spawn.write(&worker_asks("req-1", "toolu_1", WORKER));
+        for late in ends(WORKER, STARTED, first) {
+            spawn.write(&late);
+        }
+        assert!(
+            reaches(&control, &spawn, "toolu_1", "req-1"),
+            "{first}: look at ends in crates/hive-claude/src/launch/control.rs"
+        );
+        for (n, end) in ends(WORKER, STARTED, second).iter().enumerate() {
+            let (request, call) = (format!("req-a{n}"), format!("toolu_a{n}"));
+            spawn.write(&worker_asks(&request, &call, WORKER));
+            spawn.write(end);
+            assert!(!reaches(&control, &spawn, &call, &request), "{end}");
+        }
+        // The start of the third run is not told, as where its line did not read.
+        spawn.write(&worker_asks("req-2", "toolu_2", WORKER));
+        spawn.write(&ends(WORKER, STARTED, third)[0]);
+        assert!(!reaches(&control, &spawn, "toolu_2", "req-2"), "{third}");
+    }
+}
+
+/// The session writes back each answer that it is given. That closes no other request, also none that asked for the
+/// same call since, and an answer under an id that nobody here gave closes nothing.
+#[test]
+fn an_answer_that_comes_back_closes_no_other_request() {
+    for says in [yes as fn(&str) -> Steer, no] {
+        let scratch = Scratch::new("control-comes-back");
+        let (control, spawn, _sink) = read_in(&scratch, Arc::new(Standing));
+        let reach = reach_of_the_session();
+        spawn.write(&can_use("req-1", "Bash", "toolu_1", &json!({})));
+        spawn.write(&can_use("req-2", "Bash", "toolu_2", &json!({})));
+        spawn.write(&worker_asks("req-3", "toolu_3", WORKER));
+        control
+            .steer(&reach, says("toolu_1"), &token(VERSION))
+            .unwrap();
+        let back = sent(&spawn.seen().pop().unwrap());
+        assert_eq!(back["type"], "control_response", "{back}");
+        // The same call asks again before the answer comes back.
+        spawn.write(&can_use("req-4", "Bash", "toolu_1", &json!({})));
+        spawn.write(&back);
+        for unknown in ["hive-1", "hive-0123456789abcdef-1", "req-9", ""] {
+            spawn.write(&answered(unknown, "success"));
+        }
+        for (request, call) in [
+            ("req-4", "toolu_1"),
+            ("req-2", "toolu_2"),
+            ("req-3", "toolu_3"),
+        ] {
+            assert!(
+                reaches(&control, &spawn, call, request),
+                "{call} waits no longer: look at Waits::Answered in crates/hive-claude/src/launch/control.rs"
+            );
+        }
+    }
+}
+
+/// A daemon that starts again finds in the stream which requests were answered: it tells none of those, and says so
+/// to its context once. What waits beside them waits on, over an interrupt that an earlier control asked for as
+/// well. An answer that is given again goes to whoever keeps the session, who knows which one it was given.
+#[test]
+fn a_daemon_that_starts_again_tells_no_request_that_was_answered() {
+    let scratch = Scratch::new("control-answered-before");
+    let daemon = Arc::new(HeldLater::default());
+    let (control, spawn, _) = read_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
+    let past = [
+        worker_asks("req-1", "toolu_1", WORKER),
+        worker_asks("req-2", "toolu_2", WORKER),
+        answered("hive-0123456789abcdef-1", "success"),
+        answered("req-1", "success"),
+        result(),
+    ]
+    .map(|line| serde_json::to_vec(&line).unwrap());
+    let end: usize = past.iter().map(|line| line.len() + 1).sum();
+    spawn.written.store(end as u64, Ordering::SeqCst);
+    control
+        .reattach(&reach_of_the_session(), Arc::new(Nowhere))
+        .unwrap();
+    let (lines, mut at) = (spawn.latest(), 0);
+    for line in &past {
+        lines.line(at, line);
+        at += line.len() as u64 + 1;
+    }
+    let waits: Vec<String> = (control.look_again(&|_| true).into_iter())
+        .map(|unheard| unheard.call)
+        .collect();
+    assert_eq!(waits, ["toolu_2"]);
+    let answered = Unheard {
+        session: id(NEW),
+        call: "toolu_1".into(),
+    };
+    assert_eq!(*daemon.unasked.lock().unwrap(), [(answered, true)]);
+    for n in [1, 2] {
+        let (call, request) = (format!("toolu_{n}"), format!("req-{n}"));
+        assert!(reaches(&control, &spawn, &call, &request), "{call}");
+    }
+}
+
+/// Who made a call is held no longer than the call can ask: until it ran, its worker ended, or the session was
+/// interrupted.
+#[test]
+fn who_made_a_call_is_forgotten_with_the_call() {
+    let ran = json!({ "type": "user", "message": { "role": "user", "content": [
+        { "type": "tool_result", "tool_use_id": "toolu_1", "content": "" }
+    ] } });
+    let [ended, _] = ends(WORKER, STARTED, "run-1");
+    for line in [Some(ran), Some(ended), None] {
+        let scratch = Scratch::new("control-worker-forgotten");
+        let (control, spawn, _sink) = read_in(&scratch, Arc::new(Standing));
+        spawn.write(&calls(Some(WORKER), Some(STARTED), "toolu_1"));
+        let line = line.unwrap_or_else(|| interrupted(&control, &spawn, "success"));
+        spawn.write(&line);
+        spawn.write(&can_use("req-1", "Bash", "toolu_1", &json!({})));
+        spawn.write(&result());
+        assert!(!reaches(&control, &spawn, "toolu_1", "req-1"), "{line}");
+    }
+}
+
+/// An interrupt that the session refused closes nothing, and one that it did closes nothing that is asked after it.
+#[test]
+fn an_interrupt_closes_what_was_asked_before_it_and_only_where_it_was_done() {
+    let scratch = Scratch::new("control-worker-interrupt");
+    let (control, spawn, _sink) = read_in(&scratch, Arc::new(Standing));
+    spawn.write(&worker_asks("req-1", "toolu_1", WORKER));
+    spawn.write(&interrupted(&control, &spawn, "error"));
+    assert!(reaches(&control, &spawn, "toolu_1", "req-1"), "refused");
+
+    spawn.write(&worker_asks("req-2", "toolu_2", WORKER));
+    spawn.write(&can_use("req-3", "Bash", "toolu_3", &json!({})));
+    spawn.write(&interrupted(&control, &spawn, "success"));
+    assert!(!reaches(&control, &spawn, "toolu_2", "req-2"), "the worker");
+    assert!(!reaches(&control, &spawn, "toolu_3", "req-3"), "the main");
+    spawn.write(&worker_asks("req-4", "toolu_4", WORKER));
+    spawn.write(&result());
+    assert!(reaches(&control, &spawn, "toolu_4", "req-4"), "asked after");
+}
+
+/// A daemon that starts again reads the stream from its start. What a worker asked before turns that ended is
+/// told once more at the end of that stream and takes the yes, also where only the line of its call names the
+/// worker, and what the worker did not wait for any more is told to nobody.
+#[test]
+fn a_daemon_that_starts_again_finds_what_a_worker_asked_before_the_turn_ended() {
+    for (named, ended) in [
+        (NamedBy::Request, false),
+        (NamedBy::Call, false),
+        (NamedBy::CallAfter, false),
+        (NamedBy::Call, true),
+    ] {
+        let scratch = Scratch::new("control-worker-again");
+        let daemon = Arc::new(HeldLater::default());
+        let (control, spawn, _) = read_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
+        let mut asks = worker_asks("req-1", "toolu_1", WORKER);
+        let call = calls(Some(WORKER), Some(STARTED), "toolu_1");
+        let mut past = match named {
+            NamedBy::Request => vec![asks],
+            by => {
+                asks["request"].as_object_mut().unwrap().remove("agent_id");
+                let mut lines = vec![call, asks];
+                if by == NamedBy::CallAfter {
+                    lines.reverse();
+                }
+                lines
+            }
+        };
+        past.extend([result(), result()]);
+        if ended {
+            past.push(ends(WORKER, STARTED, "run-1")[0].clone());
+        }
+        let past: Vec<Vec<u8>> = (past.iter())
+            .map(|line| serde_json::to_vec(line).unwrap())
+            .collect();
+        let end: usize = past.iter().map(|line| line.len() + 1).sum();
+        spawn.written.store(end as u64, Ordering::SeqCst);
+        let sink = Arc::new(AnswersAtOnce::default());
+        control
+            .reattach(&reach_of_the_session(), Arc::clone(&sink) as Arc<dyn Sink>)
+            .unwrap();
+        let (lines, mut at) = (spawn.latest(), 0);
+        for line in &past {
+            lines.line(at, line);
+            at += line.len() as u64 + 1;
+        }
+        let unheard = control.look_again(&|_| true);
+        assert_eq!(unheard.len(), usize::from(!ended), "{named:?}");
+        for unheard in &unheard {
+            assert_eq!(control.raise(unheard, last()), Some(Raised::Named));
+        }
+        assert_eq!(told_of(&sink).0, usize::from(!ended), "{named:?}");
+        spawn.write(&result());
+        assert_eq!(
+            reaches(&control, &spawn, "toolu_1", "req-1"),
+            !ended,
+            "{named:?}"
+        );
+    }
+}
+
+/// The request of the past whose call Hive holds as that of a worker is one of that worker, also where the hook of
+/// the call comes between the line of the request and the end of that past.
+#[test]
+fn a_request_of_the_past_is_the_worker_s_whose_call_hive_holds() {
+    let asks = can_use("req-1", "Bash", "toolu_1", &json!({ "command": "ls" }));
+    let past = [asks, answered("req-9", "success")].map(|line| serde_json::to_vec(&line).unwrap());
+    let end: usize = past.iter().map(|line| line.len() + 1).sum();
+    for held_first in [true, false] {
+        let scratch = Scratch::new("control-worker-past");
+        let daemon = Arc::new(WorkerAsked::default());
+        let (control, spawn, _) = read_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
+        spawn.written.store(end as u64, Ordering::SeqCst);
+        daemon.came.store(held_first, Ordering::SeqCst);
+        let sink = Arc::new(AnswersAtOnce::default());
+        let given = Arc::clone(&sink) as Arc<dyn Sink>;
+        control.reattach(&reach_of_the_session(), given).unwrap();
+        let (lines, mut at) = (spawn.latest(), 0);
+        for line in &past {
+            assert_eq!(told_of(&sink).0, 0, "{held_first}: the past goes on");
+            lines.line(at, line);
+            at += line.len() as u64 + 1;
+            daemon.came.store(true, Ordering::SeqCst);
+        }
+        assert_eq!(told_of(&sink).0, 1, "{held_first}");
+        spawn.write(&result());
+        assert!(
+            reaches(&control, &spawn, "toolu_1", "req-1"),
+            "{held_first}: look at caught_up in crates/hive-claude/src/launch/control.rs"
+        );
+    }
 }
 
 /// A call whose input holds half of a character waits as any other, and a yes lets it run with the

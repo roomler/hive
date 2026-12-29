@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::{
     ANOTHER_SESSION, MASKED, Masked, NO_CALL, NO_SESSION, NO_TYPE, NOT_A_LINE, NOT_OPEN, SPENT,
-    UNSEARCHED, Waiting, Waits, begun, init_version, limits, observe, observe_allowed,
+    UNSEARCHED, Waiting, Waits, Worker, begun, init_version, limits, observe, observe_allowed,
     observe_begun, observe_named, spent, waits,
 };
 use crate::adapter::{declaration, harness};
@@ -873,7 +873,7 @@ fn a_request_waits_under_its_call_with_its_id_and_its_input() {
         Some(Waits::Asked(
             CALL.into(),
             Waiting {
-                worker: false,
+                worker: None,
                 request: "2a7e4c1b-3d9f-4b8a-a6c5-7e1d0f2b9c38".into(),
                 tool: "Bash".into(),
                 input: raw(r#"{"command":"ls"}"#),
@@ -1061,4 +1061,150 @@ fn a_result_a_denial_and_the_end_of_the_turn_close_what_waits() {
         assert_eq!(waits(&bytes(&line)), None, "{line}");
     }
     assert_eq!(waits(b"not json"), None);
+}
+
+/// A worker as a line names it, by its id and by the call that started it.
+fn named(id: Option<&str>, started_by: Option<&str>) -> Worker {
+    Worker {
+        id: id.map(Into::into),
+        started_by: started_by.map(Into::into),
+    }
+}
+
+/// The request of a worker names it, also where its id does not read, and that of the main thread names none.
+#[test]
+fn a_request_names_the_worker_that_asks() {
+    for (says, asks) in [
+        (json!("worker-1"), Some(named(Some("worker-1"), None))),
+        (json!(7), Some(Worker::default())),
+        (Value::Null, None),
+    ] {
+        let mut line = asked("Bash", CALL);
+        line["request"]["agent_id"] = says;
+        let Some(Waits::Asked(_, waiting)) = waits(&bytes(&line)) else {
+            panic!("a request that waits: {line}");
+        };
+        assert_eq!(waiting.worker, asks, "{line}");
+    }
+}
+
+/// Two names are of one worker by its id where both hold it, and by the call that started it where one does not. Two
+/// that share nothing, or hold nothing, are not.
+#[test]
+fn a_worker_is_known_by_its_id_and_else_by_its_start() {
+    let one = named(Some("worker-1"), Some("toolu_start"));
+    for (other, same) in [
+        (named(Some("worker-1"), None), true),
+        (named(Some("worker-1"), Some("toolu_again")), true),
+        (named(Some("worker-2"), Some("toolu_start")), false),
+        (named(None, Some("toolu_start")), true),
+        (named(None, Some("toolu_again")), false),
+        (Worker::default(), false),
+    ] {
+        assert_eq!((one.is(&other), other.is(&one)), (same, same), "{other:?}");
+    }
+    assert!(!Worker::default().is(&Worker::default()), "nobody is named");
+}
+
+/// The calls of a message are said with the worker that makes them, whichever way the line names it. Those of the
+/// main thread, and a message without a call, say nothing.
+#[test]
+fn a_message_names_the_worker_that_makes_its_calls() {
+    let mut line = json!({
+        "type": "assistant",
+        "agent_id": "worker-1",
+        "parent_tool_use_id": "toolu_start",
+        "message": { "role": "assistant", "content": [
+            { "type": "text", "text": "Both now." },
+            { "type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {} },
+            { "type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {} },
+        ] },
+    });
+    let calls = || vec!["toolu_1".to_owned(), "toolu_2".to_owned()];
+    for (id, started_by) in [
+        (Some("worker-1"), Some("toolu_start")),
+        (Some("worker-1"), None),
+        (None, Some("toolu_start")),
+    ] {
+        line["agent_id"] = json!(id);
+        line["parent_tool_use_id"] = json!(started_by);
+        let called = Waits::Called(calls(), named(id, started_by));
+        assert_eq!(waits(&bytes(&line)), Some(called), "{line}");
+    }
+    line["agent_id"] = json!("worker-1");
+    line["message"]["content"] = json!([{ "type": "text", "text": "Done." }]);
+    assert_eq!(waits(&bytes(&line)), None, "no call");
+    line["message"]["content"] = json!([{ "type": "tool_use", "id": "toolu_1" }]);
+    line["agent_id"] = Value::Null;
+    line["parent_tool_use_id"] = Value::Null;
+    assert_eq!(waits(&bytes(&line)), None, "the main thread");
+}
+
+/// Both lines of the end of a task say that the worker ended, however it did, and in which run. A task that
+/// goes on, or that is held, did not end. The start of a worker says its run.
+#[test]
+fn the_lines_of_a_task_say_its_run_and_its_end() {
+    let of = |subtype: &str, more: Value| {
+        let mut line = json!({
+            "type": "system", "subtype": subtype, "task_id": "worker-1", "run_id": "run-1",
+        });
+        line.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        waits(&bytes(&line))
+    };
+    let runs = Waits::Runs("worker-1".into(), "run-1".into());
+    for kind in [json!("local_agent"), json!(null)] {
+        let says = of("task_started", json!({ "task_type": kind }));
+        assert_eq!(says, Some(runs.clone()), "{kind}");
+    }
+    let shell = json!({ "task_type": "local_bash" });
+    assert_eq!(of("task_started", shell), None, "it is no worker");
+    assert_eq!(of("task_started", json!({ "run_id": null })), None);
+    let ended = |started_by, run: Option<&str>| {
+        let worker = named(Some("worker-1"), started_by);
+        Some(Waits::WorkerEnded(worker, run.map(Into::into)))
+    };
+    for status in ["completed", "failed", "stopped", "killed"] {
+        let says = json!({ "status": status, "tool_use_id": "toolu_start" });
+        assert_eq!(
+            of("task_notification", says),
+            ended(Some("toolu_start"), Some("run-1"))
+        );
+        let says = json!({ "patch": { "status": status }, "run_id": null });
+        assert_eq!(of("task_updated", says), ended(None, None), "{status}");
+    }
+    for status in ["pending", "running", "paused"] {
+        let says = json!({ "status": status, "patch": { "status": status } });
+        for subtype in ["task_notification", "task_updated", "task_progress"] {
+            assert_eq!(of(subtype, says.clone()), None, "{subtype} {status}");
+        }
+    }
+    let says = json!({ "status": "completed", "patch": { "description": "Picks." } });
+    assert_eq!(of("task_updated", says), None, "the patch says no status");
+    assert_eq!(of("task_progress", json!({ "status": "completed" })), None);
+}
+
+/// An answer says the request that it answers, by the id beside its subtype, and whether by a success: that to an
+/// interrupt, and that to a request of the session as it comes back. Without that id it says nothing.
+#[test]
+fn an_answer_names_the_request_that_it_answers() {
+    for (response, done) in [
+        (json!({ "subtype": "success", "response": {} }), true),
+        (
+            json!({ "subtype": "success", "response": { "behavior": "deny", "request_id": "req-9" } }),
+            true,
+        ),
+        (json!({ "subtype": "error", "error": "Not now." }), false),
+        (json!({}), false),
+    ] {
+        let mut line = json!({ "type": "control_response", "response": response });
+        assert_eq!(waits(&bytes(&line)), None, "{line}");
+        line["request_id"] = json!("req-8");
+        assert_eq!(waits(&bytes(&line)), None, "{line}");
+        line["response"]["request_id"] = json!("req-1");
+        let says = Waits::Answered("req-1".into(), done);
+        assert_eq!(waits(&bytes(&line)), Some(says), "{line}");
+    }
+    assert_eq!(waits(&bytes(&json!({ "type": "control_response" }))), None);
 }

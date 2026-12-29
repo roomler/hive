@@ -104,7 +104,8 @@ pub enum Arg {
     OutputStreamJson,
     /// `--verbose`, which the stream of output needs.
     Verbose,
-    /// `--replay-user-messages`: each prompt comes back on the stream, under its id.
+    /// `--replay-user-messages`: each prompt comes back on the stream, under its id, and so does each answer
+    /// to a request of the session, under the id of that request.
     ReplayUserMessages,
     /// `--session-id`: the harness's id of a new session, which Hive gives.
     SessionId(ExternalId),

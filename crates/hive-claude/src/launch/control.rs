@@ -87,10 +87,12 @@
 //! is no longer reached. Where the line of an answer does not reach the session, the request waits
 //! again, so that the person can answer it again, unless the session closed it meanwhile. A line
 //! that broke off on its way is an error of the harness and never `Gone`, since the session may have
-//! it. The end of the main thread's turn closes what that thread asked. A request that names a worker
-//! by its `agent_id` stays open, since a worker in the background outlives that turn. No recording
-//! shows such a request yet: that a worker's request names it, and that it still waits then, is
-//! supposed. An answer to one that the session did close with that turn is sent, and counts as given.
+//! it. The end of the main thread's turn closes what that thread asked. The request of a worker stays
+//! open, since a worker in the background outlives that turn, and Claude Code 2.1.354 takes a yes to it then:
+//! until its call or the worker ends, the harness takes the request back, or the session did
+//! an interrupt ([`super::stream`] says which line closes what, and what names a worker). An answer to one that
+//! the harness closed and that no line told of is sent, and counts as given: the harness drops it, and
+//! nothing runs by it.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
@@ -108,7 +110,7 @@ use hive_adapter::{
 use hive_core::account::LimitWindow;
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::event::{Data, Event, Source};
-use hive_core::id::{ExternalId, TurnId};
+use hive_core::id::{AgentId, ExternalId, SessionId, TurnId};
 use hive_core::name::RoleName;
 use hive_core::placement::{AccountRef, Placement, PlacementFields};
 use hive_core::time::Timestamp;
@@ -120,7 +122,7 @@ use super::root::{NoRoot, repository_root, settings_file};
 use super::rules::{self, Hook};
 use super::spawn::{Held, Lines, Spawn};
 use super::stream::Masked;
-use super::stream::{Waiting, Waits, limits};
+use super::stream::{Waiting, Waits, Worker, limits};
 use super::{Refused, Start, native, plan, stream};
 use crate::carry::{Carried, carried};
 use crate::{render, steer};
@@ -287,9 +289,60 @@ struct Asked {
     /// Whether the reading of the stream has not come yet to the end that it had as the session was taken
     /// up, so that a later line may close the request.
     held_back: bool,
+    /// The worker that made the call as Hive holds it, with its session ([`stream::made_by_worker`]).
+    made_by: MadeBy,
+}
+
+/// What the lines of a stream said of the workers of its session that did not end.
+#[derive(Default)]
+struct Workers {
+    /// Their calls that did not end, by the ids of those, each with its worker.
+    calls: BTreeMap<String, Worker>,
+    /// The run that each of them is in, by its id.
+    runs: BTreeMap<String, String>,
+}
+
+impl Workers {
+    /// Adds to the worker that the request of the call `call` names what the line of that call says of it.
+    fn name(&self, call: &str, worker: &mut Option<Worker>) {
+        if let Some(caller) = self.calls.get(call) {
+            let worker = worker.get_or_insert_default();
+            worker.id = worker.id.take().or_else(|| caller.id.clone());
+            worker.started_by.clone_from(&caller.started_by);
+        }
+    }
+
+    /// Whether the end of `worker` in the run `run` counts, and forgets the worker then. The line of an
+    /// earlier run can come after the worker was taken up again.
+    fn ends(&mut self, worker: &Worker, run: Option<&String>) -> bool {
+        if let Some(id) = &worker.id {
+            let last = self.runs.get(id);
+            if last.zip(run).is_some_and(|(last, run)| last != run) {
+                return false;
+            }
+            self.runs.remove(id);
+        }
+        self.calls.retain(|_, caller| !caller.is(worker));
+        true
+    }
 }
 
 impl Asked {
+    /// Whether a worker of the session asked, and not its main thread.
+    fn is_of_a_worker(&self) -> bool {
+        self.waiting.worker.is_some() || self.made_by.is_some()
+    }
+
+    /// Whether `worker` asked: by the hook of the call where that named the worker, and else by the stream.
+    fn is_of(&self, worker: &Worker) -> bool {
+        let id = worker.id.as_deref();
+        let id = id.and_then(|id| ExternalId::from_reported(id).ok());
+        match self.made_by.zip(id) {
+            Some(((session, agent), id)) => agent == AgentId::worker(session, &id),
+            None => (self.waiting.worker.as_ref()).is_some_and(|asks| asks.is(worker)),
+        }
+    }
+
     /// Tells the context that the request, of the call `call`, waits no longer, where nobody was told of it.
     fn gone(&self, call: &str) {
         if let Some(early) = &self.early {
@@ -326,12 +379,18 @@ impl Early {
     /// holds it.
     fn unheld(&self, waiting: &Waiting, turn: TurnId) -> Option<(Observed, bool)> {
         let mut names = true;
+        // The line of the call may name the worker where that of the request does not.
+        let worker = waiting.worker.as_ref().map(|worker| Worker {
+            id: (worker.id.as_deref()).map(|id| self.observing.masked(id)),
+            started_by: None,
+        });
         let mut observed = self.observing.read(&self.line, &mut |cx, line| {
-            let (call, waiting) = match stream::waits(line) {
+            let (call, mut waiting) = match stream::waits(line) {
                 Some(Waits::Asked(call, waiting)) => (call, waiting),
                 // What is left of the line asks nothing: only that the session waits is told.
                 _ => (String::new(), waiting.unnamed()),
             };
+            waiting.worker.clone_from(&worker);
             let (observed, named) = stream::observe_unheld(
                 &self.declaration,
                 Input::new(&Source::LaunchStream, line).with_stated(self.stated.as_ref()),
@@ -363,7 +422,7 @@ impl Early {
 
     /// What the line says now, or `None` where it still tells no request, as where Hive does not hold its
     /// call open, or where the request is not whole: told under its call, it would seem to take an answer.
-    fn look(&self) -> Option<Observed> {
+    fn look(&self) -> Option<(Observed, MadeBy)> {
         if !self.whole {
             return None;
         }
@@ -373,28 +432,34 @@ impl Early {
             &*self.observing,
             (&self.line, self.stated.as_ref()),
         )
-        .filter(requests)
+        .filter(|(observed, _)| requests(observed))
     }
 }
 
+/// The worker that made the call of a request as Hive holds it ([`Asked::made_by`]).
+type MadeBy = Option<(SessionId, AgentId)>;
+
 /// What a line of the session `session`, beside which the version `stated` is stated, says in the context as
-/// it stands now.
+/// it stands now, and the worker that asks in it, where Hive holds its call as that of one.
 fn observed(
     declaration: &Declaration,
     session: &ExternalId,
     observing: &dyn Observing,
     (line, stated): (&[u8], Option<&HarnessVersion>),
-) -> Option<Observed> {
+) -> Option<(Observed, MadeBy)> {
+    let mut made_by = None;
     let mut observed = observing.read(line, &mut |cx, line| {
         let input = Input::new(&Source::LaunchStream, line).with_stated(stated);
-        stream::observe(declaration, input, session, cx)
+        let observed = stream::observe(declaration, input, session, cx);
+        made_by = stream::made_by_worker(declaration, &observed, session, cx);
+        observed
     })?;
     if !observed.asked.is_empty()
         && let Some(Waits::Asked(_, waiting)) = stream::waits(line)
     {
         as_asked(&mut observed, &waiting);
     }
-    Some(observed)
+    Some((observed, made_by))
 }
 
 /// Gives the request in `observed` the words of `waiting`, which is read from its line as it came: the
@@ -405,14 +470,16 @@ fn as_asked(observed: &mut Observed, waiting: &Waiting) {
     }
 }
 
-/// Takes the line `early` from the request of `call` in `session`. False where it waits no longer, or
-/// where the call was asked for again.
-fn told(open: &Open, session: &str, call: &str, early: &Arc<Early>) -> bool {
+/// Takes the line `early` from the request of `call` in `session`, whose call `made_by` made. False where
+/// it waits no longer, or where the call was asked for again.
+fn told(open: &Open, session: &str, call: &str, early: &Arc<Early>, made_by: MadeBy) -> bool {
     let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
-    open.get_mut(session)
-        .and_then(|calls| calls.get_mut(call))
-        .and_then(|asked| asked.early.take_if(|kept| Arc::ptr_eq(kept, early)))
-        .is_some()
+    let asked = open.get_mut(session).and_then(|calls| calls.get_mut(call));
+    asked.is_some_and(|asked| {
+        asked.made_by = asked.made_by.or(made_by);
+        let told = asked.early.take_if(|kept| Arc::ptr_eq(kept, early));
+        told.is_some()
+    })
 }
 
 /// The control of Claude Code.
@@ -550,6 +617,8 @@ impl ClaudeControl {
             until: AtomicU64::new(0),
             behind: AtomicBool::new(false),
             limited: Mutex::default(),
+            workers: Mutex::default(),
+            asks: self.asks(),
         });
         let process = self
             .seams
@@ -572,11 +641,17 @@ impl ClaudeControl {
         Ok(Launched::new(plan.session, Reach::new(reach)))
     }
 
-    /// The id of the next request that the control sends a session: `hive-`, the part of this
-    /// control, and the count of the request.
+    /// How the id of each request begins that this control sends a session: `hive-` and its own part.
+    fn asks(&self) -> String {
+        format!("hive-{:016x}-", self.run)
+    }
+
+    /// The id of the next request that the control sends a session: [`ClaudeControl::asks`] and the count of
+    /// the request. The control asks a session for an interrupt and for nothing else, and the reader takes the
+    /// answer under such an id for that of an interrupt ([`Waits::Answered`]).
     fn request(&self) -> String {
         let count = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
-        format!("hive-{:016x}-{count}", self.run)
+        format!("{}{count}", self.asks())
     }
 
     /// Keeps the id `prompt` of a prompt that goes to the session `session` now, before it goes: the harness
@@ -620,19 +695,19 @@ impl ClaudeControl {
         let mut unheard = Vec::new();
         for (session, call, request, early) in waiting {
             if !held(&early.session) {
-                if self.told(&session, &call, &early) {
+                if self.told(&session, &call, &early, None) {
                     early.unasked(&call, &request);
                 }
                 continue;
             }
-            let Some(observed) = early.look() else {
+            let Some((observed, made_by)) = early.look() else {
                 unheard.push(Unheard {
                     session: early.session.clone(),
                     call,
                 });
                 continue;
             };
-            if self.told(&session, &call, &early) {
+            if self.told(&session, &call, &early, made_by) {
                 early.sink.take(observed);
             }
         }
@@ -659,7 +734,7 @@ impl ClaudeControl {
         if observed.events.is_empty() {
             return None;
         }
-        let told = self.told(&session, &unheard.call, &early);
+        let told = self.told(&session, &unheard.call, &early, None);
         told.then(|| {
             early.sink.take(observed);
             if names { Raised::Named } else { Raised::Unread }
@@ -668,8 +743,8 @@ impl ClaudeControl {
 
     /// Looks at the request of the line `early` no more. False where it waits no longer, or where the
     /// call was asked for again.
-    fn told(&self, session: &str, call: &str, early: &Arc<Early>) -> bool {
-        told(&self.open, session, call, early)
+    fn told(&self, session: &str, call: &str, early: &Arc<Early>, made_by: MadeBy) -> bool {
+        told(&self.open, session, call, early, made_by)
     }
 
     /// The id under which the call waits in the session that the log names `call`: the same, or the one that
@@ -1058,6 +1133,10 @@ struct Reader {
     behind: AtomicBool,
     /// The last reading of each window, by its time and the share by which it was ordered.
     limited: Mutex<BTreeMap<LimitWindow, (Timestamp, u32)>>,
+    /// What the lines read so far said of the workers.
+    workers: Mutex<Workers>,
+    /// How the id of each request of the control to the session begins ([`ClaudeControl::asks`]).
+    asks: String,
 }
 
 impl Reader {
@@ -1080,10 +1159,13 @@ impl Reader {
         let waits = stream::waits(line)?;
         let mut opened = None;
         let mut gone: Vec<(String, Asked)> = Vec::new();
+        let mut untold = None;
+        let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         let calls = open.entry(self.key.clone()).or_default();
         match waits {
-            Waits::Asked(call, waiting) => {
+            Waits::Asked(call, mut waiting) => {
+                workers.name(&call, &mut waiting.worker);
                 // Two requests that name no call wait beside each other.
                 let call = if call.is_empty() {
                     format!("of the request {}", waiting.request)
@@ -1096,29 +1178,78 @@ impl Reader {
                     answering: false,
                     early: None,
                     held_back,
+                    made_by: None,
                 };
                 calls.insert(call, asked);
             }
             Waits::Closed(closed) => {
                 for call in closed {
+                    workers.calls.remove(&call);
                     if let Some(asked) = calls.remove(&call) {
                         gone.push((call, asked));
                     }
                 }
             }
+            // It closes all that was asked before this line, so also what was asked after the interrupt went out.
+            Waits::Answered(request, done) if request.starts_with(&self.asks) => {
+                if done {
+                    *workers = Workers::default();
+                    gone.extend(std::mem::take(calls));
+                }
+            }
+            // It stays open for an answer that comes again, as after a restart that came before anybody was told
+            // what became of the first: whoever keeps the session knows which one it was given.
+            Waits::Answered(request, _) => {
+                let mut waits = calls.iter_mut();
+                let answered = waits.find(|(_, asked)| asked.waiting.request == request);
+                if let Some((call, asked)) = answered
+                    && let Some(early) = asked.early.take()
+                {
+                    untold = Some((early, call.clone(), asked.waiting.clone()));
+                }
+            }
             Waits::Cancelled(request) => {
                 gone.extend(calls.extract_if(.., |_, asked| asked.waiting.request == request));
             }
-            Waits::Ended => gone.extend(calls.extract_if(.., |_, asked| !asked.waiting.worker)),
+            Waits::Ended => gone.extend(calls.extract_if(.., |_, asked| !asked.is_of_a_worker())),
+            Waits::Called(made, worker) => {
+                for call in made {
+                    workers.calls.insert(call.clone(), worker.clone());
+                    // The harness writes its requests past its messages, so the one can overtake the other.
+                    if let Some(asked) = calls.get_mut(&call) {
+                        workers.name(&call, &mut asked.waiting.worker);
+                    }
+                }
+            }
+            Waits::Runs(task, run) => {
+                workers.runs.insert(task, run);
+            }
+            Waits::WorkerEnded(worker, run) => {
+                if workers.ends(&worker, run.as_ref()) {
+                    gone.extend(calls.extract_if(.., |_, asked| asked.is_of(&worker)));
+                }
+            }
         }
         if calls.is_empty() {
             open.remove(&self.key);
         }
         drop(open);
+        drop(workers);
         for (call, asked) in gone {
             asked.gone(&call);
         }
+        if let Some((early, call, waiting)) = untold {
+            early.unasked(&call, &waiting);
+        }
         opened
+    }
+
+    /// Keeps that `made_by` made the call `call`, where it still waits.
+    fn made(&self, call: &str, made_by: MadeBy) {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(asked) = (open.get_mut(&self.key)).and_then(|calls| calls.get_mut(call)) {
+            asked.made_by = made_by;
+        }
     }
 
     /// Leaves the request `request` of the call `call`, where it still waits, at that nobody is told of it.
@@ -1154,8 +1285,8 @@ impl Reader {
                 .collect()
         };
         for (call, request, early) in waiting {
-            if let Some(observed) = early.look() {
-                if told(&self.open, &self.key, &call, &early) {
+            if let Some((observed, made_by)) = early.look() {
+                if told(&self.open, &self.key, &call, &early, made_by) {
                     self.sink.take(observed);
                 }
             } else if !self.observing.unheard() {
@@ -1253,10 +1384,13 @@ impl Lines for Reader {
         };
         let opened = self.wait(line, of_the_past);
         let observed = if let Some(prompt) = self.begun(line) {
-            self.observing.read(line, &mut |cx, line| {
-                let input = Input::new(&Source::LaunchStream, line).with_stated(stated.as_ref());
-                stream::observe_begun(&self.declaration, input, &self.session, &prompt, cx)
-            })
+            self.observing
+                .read(line, &mut |cx, line| {
+                    let input =
+                        Input::new(&Source::LaunchStream, line).with_stated(stated.as_ref());
+                    stream::observe_begun(&self.declaration, input, &self.session, &prompt, cx)
+                })
+                .map(|observed| (observed, None))
         } else {
             observed(
                 &self.declaration,
@@ -1265,7 +1399,10 @@ impl Lines for Reader {
                 (line, stated.as_ref()),
             )
         };
-        if let Some(mut observed) = observed {
+        if let Some((mut observed, made_by)) = observed {
+            if let Some((call, ..)) = &opened {
+                self.made(call, made_by);
+            }
             let early = opened.filter(|(.., whole)| of_the_past || !whole || !requests(&observed));
             if let Some((call, request, whole)) = &early {
                 let kept = Early {
@@ -1443,6 +1580,8 @@ impl Control for ClaudeControl {
             until: AtomicU64::new(until),
             behind: AtomicBool::new(until > 0),
             limited: Mutex::default(),
+            workers: Mutex::default(),
+            asks: self.asks(),
         });
         self.seams
             .spawn

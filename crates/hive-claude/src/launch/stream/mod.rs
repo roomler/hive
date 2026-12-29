@@ -47,12 +47,47 @@
 //!
 //! The control reads the same lines for the requests that wait for Hive's answer ([`waits`]): a
 //! `can_use_tool` opens one under the `tool_use_id` of its call, with the `request_id` and the
-//! input that the answer names; the `tool_result` of the call, its `permission_denied` or a
-//! `control_cancel_request` under its `request_id` closes it, and the `result` of the turn closes
-//! every one. The input stays as the session wrote it, byte for byte, so that a yes lets that call
-//! run and no other. Whoever keeps the stream masks the secrets in it, and says so on the line
-//! ([`MASKED`]): the input of such a request is not the one that the session wrote, and no yes goes to it
-//! ([`Waiting::masked`]).
+//! input that the answer names. The input stays as the session wrote it, byte for byte, so that a yes
+//! lets that call run and no other. Whoever keeps the stream masks the secrets in it, and says so on the
+//! line ([`MASKED`]): the input of such a request is not the one that the session wrote, and no yes goes
+//! to it ([`Waiting::masked`]). A request is closed by the first of these:
+//!
+//! | Line | Closes |
+//! |---|---|
+//! | `user` with the `tool_result` of a call, or `system` `permission_denied` of it | the request of that call |
+//! | `control_cancel_request` | the request of that `request_id` |
+//! | `result` | every request of the main thread, whose turn ended, and none of a worker |
+//! | `system` `task_notification` or `task_updated` that says that a worker ended | every request of that worker |
+//! | `control_response` `success` under an id that this control gave | every request that stands before this line, also one that came after the interrupt went out: the session did the interrupt that Hive asked for ([`Waits::Answered`]) |
+//!
+//! Under the `request_id` of a request of the session, a `control_response` is the answer that the session was
+//! given: the harness writes it back, as `--replay-user-messages` makes it. The line closes nothing. Nobody is
+//! told of that request any more, and it stays for an answer that is given again after a restart: whoever keeps
+//! the session has the record of the one that it was given. Every other request waits on. Under any other id
+//! the line says nothing, and an `error` to an interrupt closes nothing.
+//!
+//! An answered request that stays goes by the lines of the table, as every other one does. For the agents of
+//! a workflow no line says the result of a call or their end, so after a start of the daemon their answered
+//! requests stay until the session ends or did an interrupt. They hold nothing up.
+//!
+//! A worker in the background goes on after the turn that started it, and so does what it asks. Claude Code
+//! 2.1.354 was seen to do so:
+//!
+//! - The lines of a worker hold its `agent_id`, and the call that started it as `parent_tool_use_id`. Its
+//!   `can_use_tool` holds its `agent_id` too.
+//! - The request of a worker in the background waits on past the `result` of the turn that started it and past
+//!   that of the next turn, and a yes after that lets the call run.
+//! - A worker that ended says so in both lines of its task. One that is taken up again keeps its `task_id` and
+//!   gets a new `run_id`.
+//! - An interrupt takes back each request that waits by a `control_cancel_request`, and is answered after that.
+//!   It ends every worker: one in the background before the answer, one in the foreground after it.
+//! - The agents of a workflow name themselves in their requests alone. No line says their calls, the results
+//!   of those or the end of each.
+//!
+//! The control goes by whatever names the worker: the request, the line of its call ([`Waits::Called`]), or
+//! the hook of that call ([`made_by_worker`]), by which the item of the request goes too. Where nothing names
+//! one, the main thread asked. What the hook alone said is not known again from a stream that is read again
+//! after the turn of the call ended.
 //!
 //! Half of a character, which the harness writes as an escape where a text was cut, is read as U+FFFD
 //! wherever it stands in a line, and hides nothing that stands beside it.
@@ -70,7 +105,7 @@ use hive_core::event::{
     Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, permission,
     session, tool,
 };
-use hive_core::id::{AgentId, ExternalId, RANDOM_BYTES, ReportedName, TurnId};
+use hive_core::id::{AgentId, ExternalId, RANDOM_BYTES, ReportedName, SessionId, TurnId};
 use hive_core::placement::DialSetting;
 use hive_core::time::Timestamp;
 use hive_rules::guard::halves::made_whole;
@@ -180,9 +215,6 @@ struct Request {
     subtype: String,
     tool_name: Option<String>,
     tool_use_id: Option<String>,
-    /// The worker whose call it is, where the request names one. No recording shows a request that
-    /// does.
-    agent_id: Option<String>,
 }
 
 /// The keys of a request that waits for an answer, each read on its own, so that one of another form hides
@@ -228,9 +260,29 @@ pub struct Waiting {
     /// Whether something in the line was masked, and why. A yes sends the input back, and would let another
     /// call run than the one that asked.
     pub masked: Option<Masked>,
-    /// Whether the request names a worker of the session. One that names none counts as the main
-    /// thread's.
-    pub worker: bool,
+    /// The worker that asks, where the request or the line of its call names one.
+    pub worker: Option<Worker>,
+}
+
+/// A worker inside the session, as the lines of the stream name it. A line can name one in a form that does
+/// not read, and then says no more than that it is a worker's.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Worker {
+    /// The harness's id of it: the `agent_id` of what it says and asks, and the `task_id` of what is said of it.
+    pub id: Option<String>,
+    /// The id of the call that started it.
+    pub started_by: Option<String>,
+}
+
+impl Worker {
+    /// Whether both name the same worker: by its id where both know it, since one call can start several,
+    /// and else by the call that started it.
+    pub fn is(&self, other: &Self) -> bool {
+        match (&self.id, &other.id) {
+            (Some(id), Some(other)) => id == other,
+            _ => self.started_by.is_some() && self.started_by == other.started_by,
+        }
+    }
 }
 
 impl Waiting {
@@ -276,10 +328,33 @@ pub enum Waits {
     /// it waits no longer.
     Cancelled(String),
     /// The turn of the main thread ended (`result`), and no request of that thread waits any longer.
-    /// One of a worker may: a worker in the background runs on, and no recording shows yet that the
-    /// result closes what it asked.
+    /// One of a worker may, since a worker in the background goes on.
     Ended,
+    /// This worker makes the calls under these ids (`assistant`), each of which may ask next.
+    Called(Vec<String>, Worker),
+    /// The worker of this `task_id` started its run of this `run_id` (`system` `task_started`). One that is
+    /// taken up again starts another run. A task of another kind, as a command of the shell, says nothing.
+    Runs(String, String),
+    /// This worker ended, in the run of this `run_id` where the line names one (`system` `task_notification` or
+    /// `task_updated`), so nothing that it asked waits any longer.
+    WorkerEnded(Worker, Option<String>),
+    /// The request of this `request_id` was answered (`control_response`), and whether by a `success`. It is one
+    /// of Hive to the session, or one of the session, whose answer the harness writes back: the id alone
+    /// tells which.
+    ///
+    /// Hive asks a session for an interrupt and for nothing else ([`crate::steer::interrupt`]). One that was done ended
+    /// the turn and every worker, also those in the background, so nothing that was asked before its answer
+    /// waits any longer. By the types of the Agent SDK the harness spares the workers where its host declares
+    /// that it stops each by itself, and Hive does not.
+    Answered(String, bool),
 }
+
+/// The kind of a task that is a worker (`task_type`).
+const WORKER: &str = "local_agent";
+
+/// How a task ended that ended, in `task_notification` and in `task_updated`. One that is `pending`, `running`
+/// or `paused` did not.
+const ENDS: [&str; 4] = ["completed", "failed", "stopped", "killed"];
 
 /// The line with U+FFFD in place of each half of a character ([`made_whole`]), which the harness
 /// writes as an escape where a text was cut. JSON takes such an escape and no text of Rust holds
@@ -329,9 +404,29 @@ pub fn waits(line: &[u8]) -> Option<Waits> {
                         Masked::Secret
                     }
                 }),
-                worker: agent.is_some(),
+                worker: agent.map(|agent| Worker {
+                    id: read(agent),
+                    started_by: None,
+                }),
             };
             Some(Waits::Asked(call.unwrap_or_default(), waiting))
+        }
+        "assistant" => {
+            let names = |value: Option<&RawValue>| value.is_some_and(|value| value.get() != "null");
+            if !names(told.agent_id) && !names(told.parent_tool_use_id) {
+                return None;
+            }
+            let worker = Worker {
+                id: told.agent_id.and_then(read),
+                started_by: told.parent_tool_use_id.and_then(read),
+            };
+            let blocks: Vec<&RawValue> = read(read::<Message<'_>>(told.message?)?.content)?;
+            let called: Vec<String> = blocks
+                .into_iter()
+                .filter_map(read::<CallBlock>)
+                .map(|block| block.id)
+                .collect();
+            (!called.is_empty()).then_some(Waits::Called(called, worker))
         }
         "user" => {
             let blocks: Vec<&RawValue> = read(read::<Message<'_>>(told.message?)?.content)?;
@@ -343,10 +438,34 @@ pub fn waits(line: &[u8]) -> Option<Waits> {
                 .collect();
             (!closed.is_empty()).then_some(Waits::Closed(closed))
         }
-        "system" if read::<String>(told.subtype?)? == "permission_denied" => {
-            Some(Waits::Closed(vec![read(told.tool_use_id?)?]))
+        "system" => {
+            let subtype: String = read(told.subtype?)?;
+            let run = told.run_id.and_then(read);
+            let status = match subtype.as_str() {
+                "permission_denied" => return Some(Waits::Closed(vec![read(told.tool_use_id?)?])),
+                "task_started" => {
+                    let kind: Option<String> = told.task_type.and_then(read);
+                    let worker = kind.is_none_or(|kind| kind == WORKER);
+                    return worker.then_some(Waits::Runs(read(told.task_id?)?, run?));
+                }
+                "task_notification" => told.status,
+                "task_updated" => read::<Patch<'_>>(told.patch?)?.status,
+                _ => None,
+            };
+            let ended = ENDS.contains(&read::<String>(status?)?.as_str());
+            let worker = Worker {
+                id: told.task_id.and_then(read),
+                started_by: told.tool_use_id.and_then(read),
+            };
+            ended.then_some(Waits::WorkerEnded(worker, run))
         }
         "control_cancel_request" => Some(Waits::Cancelled(id_text(told.request_id?))),
+        "control_response" => {
+            let answer: Answer<'_> = read(told.response?)?;
+            let done = answer.subtype.and_then(read::<String>);
+            let done = done.is_some_and(|subtype| subtype == "success");
+            Some(Waits::Answered(id_text(answer.request_id?), done))
+        }
         "result" => Some(Waits::Ended),
         _ => None,
     }
@@ -378,6 +497,22 @@ struct Told<'a> {
     message: Option<&'a RawValue>,
     #[serde(borrow)]
     tool_use_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    agent_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    parent_tool_use_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    task_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    task_type: Option<&'a RawValue>,
+    #[serde(borrow)]
+    run_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    status: Option<&'a RawValue>,
+    #[serde(borrow)]
+    patch: Option<&'a RawValue>,
+    #[serde(borrow)]
+    response: Option<&'a RawValue>,
     /// [`MASKED`].
     #[serde(borrow)]
     hive_masked: Option<&'a RawValue>,
@@ -398,12 +533,62 @@ struct Block {
     tool_use_id: String,
 }
 
+/// A block of a message that makes a call, which is the one kind of block with an id.
+#[derive(Deserialize)]
+struct CallBlock {
+    id: String,
+}
+
+/// What a `control_response` answers, and how.
+#[derive(Deserialize)]
+struct Answer<'a> {
+    #[serde(borrow)]
+    subtype: Option<&'a RawValue>,
+    #[serde(borrow)]
+    request_id: Option<&'a RawValue>,
+}
+
+/// What changed of a task (`task_updated`).
+#[derive(Deserialize)]
+struct Patch<'a> {
+    #[serde(borrow)]
+    status: Option<&'a RawValue>,
+}
+
 /// The session of a line, in its tree, with what the reading needs of the context.
 struct Place<'a> {
     declaration: &'a Declaration,
     tree: Tree,
     session: &'a ExternalId,
     cx: &'a Cx<'a>,
+}
+
+/// Where the session `session` stands: as Hive holds it, or as one that was started by hand.
+fn tree_of(declaration: &Declaration, session: &ExternalId, cx: &Cx<'_>) -> Tree {
+    cx.known.session(session).unwrap_or_else(|| {
+        Tree::by_hand(
+            &declaration.harness,
+            declaration.session_ids,
+            cx.node,
+            session,
+        )
+    })
+}
+
+/// The worker that asks in `observed`, with its session, where the call is not of the session's own agent. A
+/// request that [`observe`] tells has the agent of its call as Hive holds it, which the hook of the call named,
+/// whatever the stream says of it. The item of the request goes by that agent, and so does what waits.
+pub fn made_by_worker(
+    declaration: &Declaration,
+    observed: &Observed,
+    session: &ExternalId,
+    cx: &Cx<'_>,
+) -> Option<(SessionId, AgentId)> {
+    let asks = |event: &&Event| matches!(event.data, Data::PermissionRequested(_));
+    let request = observed.events.iter().find(asks)?;
+    let own = tree_of(declaration, session, cx).agent;
+    let (of, agent) = (request.session?, request.agent?);
+    (agent != own).then_some((of, agent))
 }
 
 /// The version that a line names where it is the `init` of the session `session`, or of no session
@@ -480,14 +665,7 @@ pub fn observe(
         observed.skipped.push(ANOTHER_SESSION);
         return observed;
     }
-    let tree = cx.known.session(session).unwrap_or_else(|| {
-        Tree::by_hand(
-            &declaration.harness,
-            declaration.session_ids,
-            cx.node,
-            session,
-        )
-    });
+    let tree = tree_of(declaration, session, cx);
     let place = Place {
         declaration,
         tree,
@@ -536,7 +714,7 @@ const UNREAD: &str = "unread";
 
 /// The request `waiting` of the call `call`, which the line of `input` opened and whose call Hive does not
 /// hold, in the turn `turn`: what [`observe`] makes of the line where Hive holds the call, with the agent
-/// that the line names. One of a worker, which can outlive the turn that started it, counts to that
+/// that `waiting` names. One of a worker, which can outlive the turn that started it, counts to that
 /// turn as well. Whether the request names its call is told beside it: where the id of the call or its tool
 /// does not read, it is told as a request of a tool that is not known and of no call, so that no yes goes
 /// to a call that nobody could be shown.
@@ -548,16 +726,9 @@ pub fn observe_unheld(
     turn: TurnId,
     cx: &Cx<'_>,
 ) -> (Observed, bool) {
-    let tree = cx.known.session(session).unwrap_or_else(|| {
-        Tree::by_hand(
-            &declaration.harness,
-            declaration.session_ids,
-            cx.node,
-            session,
-        )
-    });
-    let agent = worker(input.bytes)
-        .and_then(|worker| ExternalId::from_reported(&worker).ok())
+    let tree = tree_of(declaration, session, cx);
+    let agent = (waiting.worker.as_ref())
+        .and_then(|worker| ExternalId::from_reported(worker.id.as_deref()?).ok())
         .map_or(tree.agent, |worker| AgentId::worker(tree.session, &worker));
     let mut observed = Observed::default();
     token(declaration, input.stated.cloned(), &mut observed);
@@ -612,14 +783,7 @@ pub fn observe_begun(
     prompt: &ExternalId,
     cx: &Cx<'_>,
 ) -> Observed {
-    let tree = cx.known.session(session).unwrap_or_else(|| {
-        Tree::by_hand(
-            &declaration.harness,
-            declaration.session_ids,
-            cx.node,
-            session,
-        )
-    });
+    let tree = tree_of(declaration, session, cx);
     let mut observed = Observed::default();
     token(declaration, input.stated.cloned(), &mut observed);
     let place = Place {
@@ -651,14 +815,7 @@ pub fn observe_allowed(
     call: &ExternalId,
     cx: &Cx<'_>,
 ) -> Observed {
-    let tree = cx.known.session(session).unwrap_or_else(|| {
-        Tree::by_hand(
-            &declaration.harness,
-            declaration.session_ids,
-            cx.node,
-            session,
-        )
-    });
+    let tree = tree_of(declaration, session, cx);
     let mut observed = Observed::default();
     observed.tested = Some(tested.clone());
     let place = Place {
@@ -679,13 +836,6 @@ pub fn observe_allowed(
     }
     let seen = Seen::new(place.tree.session, session.clone(), None);
     observed.with_seen(vec![seen])
-}
-
-/// The worker that the request of a line names.
-fn worker(line: &[u8]) -> Option<String> {
-    let whole = whole(line);
-    let told: Told<'_> = serde_json::from_slice(&whole).ok()?;
-    read::<Request>(told.request?)?.agent_id
 }
 
 /// The skip of a line that the reader takes nothing of: its type, with the subtype of a line of the
