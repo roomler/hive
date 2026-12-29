@@ -30,9 +30,14 @@
 //! kept in memory, so after a start this is all that holds for an item that a hook had dated back.
 //!
 //! **A job answers by the rules that stand as it runs** ([`Standing`]). It may wait behind others for
-//! the writer, and a rule that the hub took out meanwhile answers nothing in it. **The disk is asked in
-//! the job** of the tick, where a rule would take an item by its time and its words, and never by the tick
-//! itself, which holds the hub ([`Standing::is_due`]), nor in the job of a hook, whose answer waits for it.
+//! the writer, and a rule that the hub took out meanwhile answers nothing in it.
+//!
+//! **No job asks the disk where a session asks** ([`Standing::go_by`]). The tick has the folders read before its job, where a
+//! rule would take an item by its time and its words ([`Standing::unread`]), with no lock held, and the job goes by what was
+//! read for it. **A folder of which nobody knows decides nothing**: the item waits for the person, who may answer it as ever, and
+//! the next tick asks again. That is so too of a folder that the person confirmed and that gives no answer. A rule answers in
+//! the name of the person, so for it nothing counts that was read before its own tick began ([`Looked`]), nor what was read of a
+//! folder that is silent since: a session may have put another folder there in between.
 //!
 //! An item of a run that the tree of the projections does not hold is left to the person, as its
 //! project is not known, and a rule of that project may ask about it. That is an item whose run was
@@ -110,7 +115,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use hive_adapter::Asked;
 use hive_api::contract::inbox::WHOLE_MOST;
@@ -129,6 +134,7 @@ use hive_core::name::RuleName;
 use hive_core::needs::{
     NeedsError, NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, RaisedItemFields,
 };
+use hive_core::place::Folder;
 use hive_core::time::{Duration, Timestamp};
 use hive_orch::inbox::confirm::given::Confirmation;
 use hive_orch::inbox::confirm::in_force::{InForce as Ruled, Sessions};
@@ -143,11 +149,11 @@ use hive_orch::inbox::source::{
     Id, PERMISSION_OPTIONS, QUESTION_OPTIONS, Question, Raise, SECRET_OPTIONS, permissions, secrets,
 };
 use hive_store::contract::{BlobError, Blobs, Passed, Sanitizer};
-use hive_store::ingest::places::Disk;
 use hive_store::projections::tree::Tree;
 
 use self::held::{Hold, Holds};
 use self::place::Folders;
+use super::picture::{Picture, Search};
 
 pub mod allowed;
 pub mod called;
@@ -329,6 +335,8 @@ pub struct Standing {
     now: Arc<Mutex<Stands>>,
     /// Each item whose raise the job of a hook wrote, for as long as it is open.
     raised: Arc<Mutex<BTreeMap<NeedsYouId, Raised>>>,
+    /// What was read of the disk, where the rules go by that.
+    picture: Arc<OnceLock<Picture>>,
 }
 
 /// Whether a standing rule stands behind what it answered before ([`Standing::behind`]).
@@ -379,7 +387,13 @@ impl Standing {
         Self {
             now: Arc::new(Mutex::new(stands)),
             raised: Arc::default(),
+            picture: Arc::default(),
         }
+    }
+
+    /// Has the rules ask `picture` for every folder, and no disk, for every clone.
+    pub fn go_by(&self, picture: &Picture) {
+        let _ = self.picture.set(picture.clone());
     }
 
     /// The rules in force from `now` on, for every clone. Rules that say what those before said, over the
@@ -446,7 +460,15 @@ impl Standing {
 
     /// Keeps what the daemon saw of each of `items` as it was raised, and forgets each item that is open
     /// no more in `inbox`, which holds them.
+    ///
+    /// The folder of each is asked for now, so that a surface can soon say whether a rule will answer there.
     pub fn raised(&self, items: Vec<Raised>, inbox: &Inbox) {
+        if let Some(picture) = self.picture.get() {
+            let folders = items.iter().filter_map(|one| one.folder.as_deref());
+            for of in folders.filter_map(search_of) {
+                let _ = picture.remembers(&of);
+            }
+        }
         let mut raised = self.saw();
         raised.extend(items.into_iter().map(|one| (one.item, one)));
         raised.retain(|item, _| {
@@ -456,23 +478,45 @@ impl Standing {
     }
 
     /// The sessions of the items whose runs `tree` files, over the rules as they stand now. Where only what
-    /// falls at or before `until` is asked for, the disk is asked for nothing else.
-    fn known<'a>(&'a self, tree: &'a Tree, until: Option<Timestamp>) -> Known<'a> {
+    /// falls at or before `until` is asked for, no folder is asked for besides, and each by what its tick `looked` at.
+    fn known<'a>(&'a self, tree: &'a Tree, until: Option<(Timestamp, Looked)>) -> Known<'a> {
+        let (until, looked) = until.unzip();
         Known {
             stands: self.stands().clone(),
             standing: self,
             tree,
             until,
+            looked,
             places: RefCell::default(),
+            unread: RefCell::default(),
         }
     }
 
+    /// The folders of which nobody knows yet and that say whether a rule may take an item of `inbox` at `now`, as
+    /// [`Standing::takes`] asks for them by what its tick `looked` at. They are looked at before that.
+    pub fn unread(
+        &self,
+        inbox: &Inbox,
+        tree: &Tree,
+        confirmed: Option<&Confirmation>,
+        (now, looked): (Timestamp, Looked),
+    ) -> Vec<Search> {
+        let sessions = self.known(tree, Some((now, looked)));
+        let rules = &sessions.stands.rules;
+        if !sessions.stands.held && rules.answers_by(confirmed) {
+            rules.rules.takes(inbox, &sessions, now);
+        }
+        let mut unread = sessions.unread.into_inner();
+        unread.dedup();
+        unread
+    }
+
     /// Whether the time came at `now` for a rule to take an item of `inbox`, whose runs `tree` files, by the
-    /// clock of the daemon and the words of the rules. It asks the disk for nothing, so the hub asks it
+    /// clock of the daemon and the words of the rules. It asks for no folder, so the hub asks it
     /// under its lock, and [`Standing::takes`] in the job says whether the rule may answer there.
     pub fn is_due(&self, inbox: &Inbox, tree: &Tree, now: Timestamp) -> bool {
         let sessions = ByTime {
-            known: self.known(tree, Some(now)),
+            known: self.known(tree, Some((now, Looked(None)))),
             is_due: Cell::new(false),
         };
         let stands = &sessions.known.stands;
@@ -485,15 +529,15 @@ impl Standing {
 
     /// What the rules take at `now` by the clock of the daemon, of the items of `inbox`, whose runs
     /// `tree` files: nothing where `confirmed`, the last confirmation of the log, is not the one by which
-    /// they answer.
+    /// they answer. A rule goes by what its tick `looked` at.
     pub fn takes(
         &self,
         inbox: &Inbox,
         tree: &Tree,
         confirmed: Option<&Confirmation>,
-        now: Timestamp,
+        (now, looked): (Timestamp, Looked),
     ) -> Vec<Take> {
-        let sessions = self.known(tree, Some(now));
+        let sessions = self.known(tree, Some((now, looked)));
         let rules = &sessions.stands.rules;
         if sessions.stands.held || !rules.answers_by(confirmed) {
             return Vec::new();
@@ -578,8 +622,8 @@ impl Stands {
 }
 
 /// The sessions of the items of an inbox, as the daemon knows them: the project to which the tree files
-/// a run at its start, and the folder that the hook named as its session asked, looked at on the disk at
-/// this moment. A run that the tree does not hold has no project that is known, and an item whose raise
+/// a run at its start, and the folder that the hook named as its session asked, as it was looked at last, or is on
+/// the disk at this moment where nobody looks at it for the rules ([`Standing::go_by`]). A run that the tree does not hold has no project that is known, and an item whose raise
 /// this daemon did not see has no folder.
 struct Known<'a> {
     stands: Stands,
@@ -587,18 +631,60 @@ struct Known<'a> {
     tree: &'a Tree,
     /// The time after which nothing is asked for, or `None` where any is.
     until: Option<Timestamp>,
+    /// What the tick looked at that asks, or `None` where whoever asks only shows what a rule will do.
+    looked: Option<Looked>,
     /// Where the sessions work that asked, each folder looked at once.
     places: RefCell<BTreeMap<PathBuf, Option<Where>>>,
+    /// What nobody knows. To the rules such a folder is one that is not there, so none answers by it. None answers by another folder
+    /// in its place either: of a repository the list names one alone for a place in its checkouts (`confirm/list.rs`).
+    unread: RefCell<Vec<Search>>,
+}
+
+/// When a tick began to have the folders looked at by which its rules answer, or `None` where it did not. What was read before
+/// that decides nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Looked(pub Option<Timestamp>);
+
+/// The search for what stands at `folder`, where its path is one of a folder.
+fn search_of(folder: &Path) -> Option<Search> {
+    Some(Search::of_a_place(Folder::new(folder.to_str()?).ok()?))
 }
 
 impl Known<'_> {
-    /// Where the session of `item` works, as the disk says it.
+    /// What `makes` makes of what stands at `folder`. A rule answers by what was read since its tick began, from a folder that
+    /// gives answers still. A surface that says beforehand what a rule will do goes by what was read last.
+    fn looked_at<T>(&self, folder: &Path, makes: impl Fn(place::By<'_>) -> Option<T>) -> Option<T> {
+        let Some(picture) = self.standing.picture.get() else {
+            return makes(place::ON_DISK);
+        };
+        let of = search_of(folder)?;
+        let since_then = |began| {
+            let known = picture.searched(&of, Some(began)).ok();
+            known.filter(|known| !known.is_silent)
+        };
+        let tape = match self.looked {
+            Some(Looked(began)) => began.and_then(since_then),
+            None => picture.remembers(&of),
+        };
+        let made = tape.map(|tape| tape.given.made(|files, places| makes((files, places))));
+        match made {
+            Some(Ok(made)) => made,
+            // The tick has it searched anew. The search asks for all that anything here may ask.
+            _ => {
+                self.unread.borrow_mut().push(of);
+                None
+            }
+        }
+    }
+
+    /// Where the session of `item` works.
     fn place(&self, item: NeedsYouId) -> Option<Where> {
         let folder = self.standing.saw().get(&item)?.folder.clone()?;
         if let Some(known) = self.places.borrow().get(&folder) {
             return known.clone();
         }
-        let place = self.stands.rules.folders.place(&Disk, &folder);
+        let folders = &self.stands.rules.folders;
+        let place = self.looked_at(&folder, |by| folders.place(by, &folder));
         self.places.borrow_mut().insert(folder, place.clone());
         place
     }
@@ -638,12 +724,12 @@ impl Sessions for Known<'_> {
     }
 
     fn found(&self, folder: &Path) -> Option<Found> {
-        place::found(&Disk, folder)
+        self.looked_at(folder, |by| place::found(by, folder))
     }
 
     fn earliest(&self, take: &Take) -> Option<Timestamp> {
         let (at, first) = self.by_the_clock(take)?;
-        // Where the item waits by the clock alone, the disk says nothing more of it.
+        // Where the item waits by the clock alone, its folder says nothing more of it.
         if self.stands.added.is_empty() || self.until.is_some_and(|until| at > until) {
             return Some(at);
         }
@@ -655,7 +741,7 @@ impl Sessions for Known<'_> {
     }
 }
 
-/// The sessions of the items as [`Known`] has them, by time alone: it asks the disk for nothing, lets no rule
+/// The sessions of the items as [`Known`] has them, by time alone: it asks for no folder, lets no rule
 /// answer, and keeps whether one would have to be asked for.
 struct ByTime<'a> {
     known: Known<'a>,
@@ -1278,15 +1364,17 @@ pub fn falls_due(
 /// holds another confirmation than the one by which they answer, or a further lapse of it: the projections of
 /// the hub may be behind the log for a moment, and it holds the files against a new confirmation beside its
 /// lock, so the person may have confirmed other rules since. The next tick asks again.
+///
+/// They go by what the tick `looked` at.
 pub fn rule_takes(
     inbox: &Inbox,
     (standing, tree): (&Standing, &Tree),
-    now: Timestamp,
+    (now, looked): (Timestamp, Looked),
     around: &Around<'_>,
 ) -> Result<Vec<Event>, Unwritten> {
     let mut events = Vec::new();
     let confirmed = inbox.confirmed(around.node);
-    for take in standing.takes(inbox, tree, confirmed.as_ref(), now) {
+    for take in standing.takes(inbox, tree, confirmed.as_ref(), (now, looked)) {
         let Some(entry) = inbox.entry(take.item) else {
             continue;
         };

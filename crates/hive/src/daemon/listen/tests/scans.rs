@@ -113,3 +113,47 @@ fn no_confirmed_folder_is_read_or_looked_at_for_a_home_that_went() {
     fs::remove_dir(&work).expect("the folder goes");
     assert_eq!(news(Some(&[]), 1), None, "the home went after the look");
 }
+
+/// No scan comes after one that panicked, so the daemon says what that means. One that the end of the serving stopped says
+/// nothing.
+#[test]
+fn a_scan_that_panicked_is_the_last_one_and_that_is_said() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime");
+    let said = |ends: fn(&tokio::task::JoinHandle<()>)| {
+        let scan = runtime.spawn(async { panic!("the scan of the test") });
+        ends(&scan);
+        let ended = runtime.block_on(scan).expect_err("it ended");
+        no_more_scans(&ended)
+    };
+    let line = said(|_| ()).expect("it is said");
+    assert!(line.contains("until the daemon starts again"), "{line}");
+    assert_eq!(said(tokio::task::JoinHandle::abort), None);
+}
+
+/// A session waits for the next scan, as its checkout is back. The scan runs at once, whatever its interval says, and the drain is
+/// woken behind it.
+#[test]
+fn a_scan_that_somebody_waits_for_runs_at_once_and_the_drain_behind_it() {
+    let home = TestHome::new("scan-that-is-wanted").expect("a home of the test");
+    let mut started = started(&home);
+    let watching = started.watching.take().expect("it watches the files");
+    let rounds = watching.rounds();
+    let (tick, woken) = mpsc::sync_channel(1);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime of the test");
+    runtime.spawn(scan_on_the_clock(
+        watching,
+        Arc::new(|| true),
+        tick,
+        None,
+        Arc::clone(&started.hub),
+        Diagnostics::new().0,
+    ));
+    rounds.asks();
+    assert_eq!(woken.recv_timeout(WAIT), Ok(()), "nobody waits any more");
+    runtime.shutdown_background();
+}

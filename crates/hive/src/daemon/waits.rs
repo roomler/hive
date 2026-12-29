@@ -53,13 +53,15 @@
 //! **A file that the disk may not hold,** as one that does not open or sync now, keeps the hooks of its session in the spool
 //! as well ([`Waits::sync`]). The drain hands them again, and those of the other sessions leave the spool.
 //!
-//! **Where the disk answers, a wait has an end.** It may say that nothing is where the way to the folder leads, or give an error
-//! of the device at the folder (`Why::has_an_end` in `picture/asked.rs`). The drive is out then, or it is gone for good. Such a
-//! session waits for a day from the time of its oldest input, or until its inputs pass the bound ([`Waits::is_over`]), and is filed without a
-//! project then. Where all of them together pass their bound, the wait of each such session is over, also of one that holds
-//! little: it is filed as it would be without this module. None of its inputs is lost for want of room
-//! ([`Waits::keep_past_the_bound`]). So it is with one whose oldest input is more than a minute from now, as of a clock that
-//! was ahead. One whose folder gives no answer waits until it does.
+//! **Every wait has an end, and one place says which** (`Unread::ends` in `picture.rs`). One whose folder gives no answer, or
+//! a checkout above it, waits until it does, whatever the disk said before, and so does one for which a scan of the files is
+//! at work. Every other one waits for a day. The disk may say that nothing is where the way to the folder leads, or give an
+//! error of the device: the drive is out then, or it is gone for good. Or a checkout is back, and no scan of the files reads
+//! it. Such a session waits for a day from the time of its oldest input, or until its inputs pass the bound
+//! ([`Waits::is_over`]), and is filed without a project then. Where all of them together pass their bound, the wait of each
+//! such session is over, also of one that holds little: it is filed as it would be without this module. None of its inputs is
+//! lost for want of room ([`Waits::keep_past_the_bound`]). So it is with one whose oldest input is more than a minute from
+//! now, as of a clock that was ahead.
 //!
 //! **A file that does not read now,** as one that another program holds, holds its session: what comes of it stays with
 //! whoever brought it, so that nothing goes to the log before what lies there, until the file reads
@@ -648,6 +650,12 @@ impl Waits {
         }
         let (folder, _) = self.of.get(&session)?.waits_for()?;
         Some(folder.as_str().to_owned())
+    }
+
+    /// The time of its oldest input, where it waits.
+    pub fn since(&self, session: SessionId) -> Option<Timestamp> {
+        let (_, since) = self.of.get(&session)?.waits_for()?;
+        Some(since)
     }
 
     /// Whether the session waited for a day, from the time of its oldest input, or the bound is passed, of its own inputs or of

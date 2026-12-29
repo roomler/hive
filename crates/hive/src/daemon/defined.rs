@@ -72,13 +72,12 @@
 //! the main checkout that git names is added before the worktree ([`mains_at`]). Were the worktree read alone, the
 //! first place that its project is given would be the one that the worktree says, and that is kept ([`moves`]).
 //!
-//! The checkout is added in the registry's two phases too: the job of the hook lists and reads the
-//! `.hive/` folder of the checkout alone, outside the lock of the registry, and takes the lock to
-//! make it a root and swap in the snapshot with its files, which keeps the files of the other roots
-//! as they stand. So a listing of the home that takes long holds no hook, and a listing of the
-//! checkout that takes long holds no reader of the registry and no scan. It holds its own hook and
-//! the writer of the store that runs the job of that hook, since the run is filed by what the
-//! checkout declares.
+//! The checkout is added in the registry's two phases too: its `.hive/` folder alone is listed and read
+//! outside the lock of the registry, and the lock is taken to make it a root and swap in the snapshot with
+//! its files, which keeps the files of the other roots as they stand. So a listing of the home that takes
+//! long holds no hook, and a listing of the checkout that takes long holds no reader of the registry and no
+//! scan. **The job of the hook reads nothing of it by itself** (`defined/below.rs`): a reader of the picture
+//! does before it, and where that got no answer the session waits, and nobody else does.
 //!
 //! The home keeps which checkouts are roots, and a start gives them to the registry again, so that a
 //! restart changes nothing of what the files say ([`kept`]).
@@ -86,10 +85,10 @@
 //! # Each folder is asked for once
 //!
 //! The declarations and the policies of a snapshot name each folder as the file system spells it. A session
-//! that starts in a new checkout makes a new snapshot, in the job of its hook, and every other hook waits for
-//! that job. On Windows one folder takes about a millisecond, so asking for each of a hundred checkouts again
-//! would hold every session up by a tenth of a second. So the daemon keeps what it was told of each folder
-//! ([`Once`]), and the job asks for the folders of the new checkout alone. The next scan after it asks for all of
+//! that starts in a new checkout makes a new snapshot, and waits until each folder of it is known. On Windows
+//! one folder takes about a millisecond, so asking for each of a hundred checkouts again would take a tenth of
+//! a second. So the daemon keeps what it was told of each folder ([`Once`]), and the folders of the new checkout
+//! alone are asked for. The next scan after it asks for all of
 //! them again, on its own thread, as does every scan that finds a change, and makes the policies with them. A folder
 //! that was moved, or a link that leads elsewhere, is known from then on, also where a session starts in a checkout
 //! that the daemon knows. The folders that a file of the home lists for a project are that project's whatever stands
@@ -146,7 +145,7 @@ use hive_core::place::Folder;
 use hive_core::place::{Spelling, System, links};
 use hive_core::placement::DialSetting;
 use hive_core::time::Timestamp;
-use hive_registry::file::{Disk as FilesOnDisk, Files, Root, Standing, Whose, repository_of};
+use hive_registry::file::{Disk as FilesOnDisk, Files, Root, Whose, repository_of};
 use hive_registry::kinds::sanitizer::{self, InForce};
 use hive_registry::kinds::{self, accounts, prices, project, role, router};
 use hive_registry::problem::printable;
@@ -168,6 +167,7 @@ use hive_store::projections::tree::places::Place;
 use super::hub::{Checkouts, first_world, unfiled};
 use super::inbox::confirmed::Declares;
 use super::inbox::place;
+use super::picture::{Picture, Silence};
 use super::placing::door::{self, At, Door, Work};
 use super::placing::files::{self as place_files, Grounds, Not, Stands, Worktrees};
 use super::placing::near::Near;
@@ -176,7 +176,10 @@ use super::router::Policies;
 use crate::doctor::machine::managed_settings;
 use crate::rules::file::{self as rules_file, Unread};
 use crate::rules::making::Definitions as RuleDefinitions;
+pub use below::Rounds;
+use below::{Adds, Below, ByDisk, Looks};
 
+mod below;
 mod kept;
 pub mod moves;
 
@@ -824,10 +827,20 @@ impl Holds {
         away: Arc<BTreeMap<PathBuf, kept::Away>>,
         folder: Option<Folder>,
     ) -> Held {
-        let places = self.places.as_ref();
+        self.held_by(self.places.as_ref(), snapshot, away, folder)
+    }
+
+    /// The same with the folders asked for on `places`.
+    fn held_by(
+        &self,
+        places: &dyn Named,
+        snapshot: &Arc<Snapshot>,
+        away: Arc<BTreeMap<PathBuf, kept::Away>>,
+        folder: Option<Folder>,
+    ) -> Held {
         let stood = self.moves.see(snapshot);
         let of = (Arc::clone(snapshot), Some(Arc::clone(&stood)));
-        let policied = Of::made(&self.policied, of, places, |snapshot| {
+        let policied = Of::made_by(&self.policied, of, (&self.places, places), |snapshot| {
             let policied = Policied::of(snapshot, self.unfiled, places);
             Arc::new(policied.over_the_kept(&self.moves, stood))
         });
@@ -1219,6 +1232,43 @@ impl Once {
         self.said.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// What was said of `folder`, beside `beside` where a file names it, where it was asked for.
+    fn known(&self, folder: &Folder, beside: Option<&Folder>) -> Option<Resolution> {
+        let said = self.said();
+        match beside {
+            Some(beside) => (said.named).get(&(folder.clone(), beside.clone())).cloned(),
+            None => said.folders.get(folder).cloned(),
+        }
+    }
+
+    /// Takes what somebody else was told, where nobody asked yet.
+    fn hears(&self, folder: &Folder, beside: Option<&Folder>, found: &Resolution) {
+        let mut said = self.said();
+        let new = || found.clone();
+        match beside {
+            Some(beside) => {
+                let by = (folder.clone(), beside.clone());
+                said.named.entry(by).or_insert_with(new);
+            }
+            None => {
+                said.folders.entry(folder.clone()).or_insert_with(new);
+            }
+        }
+    }
+
+    /// What was said to stand at `path`, where it was asked.
+    fn stood(&self, path: &str) -> Option<links::Stands> {
+        self.said().stood.get(path).cloned()
+    }
+
+    /// The same of what stands at `path`.
+    fn hears_what_stands(&self, path: &str, stood: &links::Stands) {
+        let mut said = self.said();
+        said.stood
+            .entry(path.to_owned())
+            .or_insert_with(|| stood.clone());
+    }
+
     /// What `makes` makes with every folder asked for again. Whoever asks meanwhile is told what was said
     /// before, and from then on what was said now.
     fn again<T>(&self, makes: impl FnOnce(&dyn Resolve) -> T) -> T {
@@ -1238,7 +1288,7 @@ impl Resolve for Once {
     }
 
     fn resolve(&self, folder: &Folder) -> Resolution {
-        let known = self.said().folders.get(folder).cloned();
+        let known = self.known(folder, None);
         known.unwrap_or_else(|| {
             let found = self.places.resolve(folder);
             self.said().folders.insert(folder.clone(), found.clone());
@@ -1251,8 +1301,7 @@ impl Resolve for Once {
     }
 
     fn stands(&self, path: &str) -> links::Stands {
-        let known = self.said().stood.get(path).cloned();
-        known.unwrap_or_else(|| {
+        self.stood(path).unwrap_or_else(|| {
             let found = self.places.stands(path);
             self.said().stood.insert(path.to_owned(), found.clone());
             found
@@ -1260,10 +1309,10 @@ impl Resolve for Once {
     }
 
     fn resolve_named(&self, folder: &Folder, beside: &Folder) -> Resolution {
-        let by = (folder.clone(), beside.clone());
-        let known = self.said().named.get(&by).cloned();
+        let known = self.known(folder, Some(beside));
         known.unwrap_or_else(|| {
             let found = self.places.resolve_named(folder, beside);
+            let by = (folder.clone(), beside.clone());
             self.said().named.insert(by, found.clone());
             found
         })
@@ -1287,6 +1336,7 @@ pub struct Watching {
     known: Arc<Worktrees>,
     /// How many checkouts the registry was given since its load ([`Watching::checkouts`]).
     added: Arc<AtomicU64>,
+    rounds: Arc<Rounds>,
     /// How many of them the last scan gave the hub.
     given: u64,
     /// Where the links in the place of kept checkouts led at the last scan ([`moves::Places::led`]).
@@ -1380,6 +1430,7 @@ impl Watching {
             person,
             known: Arc::default(),
             added: Arc::default(),
+            rounds: Arc::default(),
             given: 0,
             led: BTreeMap::new(),
             standing: Mutex::default(),
@@ -1492,17 +1543,40 @@ impl Watching {
     /// doc, A checkout that a session starts in), for the person whose folder is `person`, which
     /// is no checkout.
     pub fn checkouts(&self, person: Option<PathBuf>) -> Arc<dyn Checkouts> {
+        Arc::new(ByDisk {
+            of: self.adds(person),
+            files: Arc::clone(&self.files),
+            places: Arc::clone(&self.places),
+        })
+    }
+
+    /// The same for the writer of the log, which goes by what `picture` knows and asks no disk (`defined/below.rs`). The
+    /// readers of the picture make the searches from here on.
+    pub fn checkouts_by(&self, person: Option<PathBuf>, picture: &Picture) -> Arc<dyn Checkouts> {
+        let of = self.adds(person);
+        picture.searches_by(Arc::new(of.looks.clone()));
         Arc::new(Below {
-            registry: Arc::clone(&self.registry),
+            of,
+            picture: picture.clone(),
+            last: Mutex::default(),
+            rounds: Arc::clone(&self.rounds),
+            back: Mutex::default(),
+        })
+    }
+
+    fn adds(&self, person: Option<PathBuf>) -> Adds {
+        Adds {
+            looks: Looks {
+                registry: Arc::clone(&self.registry),
+                holds: self.holds(),
+                home: self.home.clone(),
+                person,
+            },
             added: Arc::clone(&self.added),
             node: self.ids.node,
-            files: Arc::clone(&self.files),
-            holds: self.holds(),
-            home: self.home.clone(),
-            person,
             clock: Arc::clone(&self.clock),
-            declared: Mutex::new(None),
-        })
+            declared: Mutex::default(),
+        }
     }
 
     /// What each of those that place work gets its policies from.
@@ -1573,6 +1647,7 @@ impl Watching {
     /// The scan, and what closes once each kept checkout that it asks for on threads of their own gave an
     /// answer.
     fn scan_and_ask(&mut self) -> (Option<(Defined, String)>, mpsc::Receiver<()>) {
+        let scan = self.rounds.begins();
         let filled = self.fill();
         // The places of what stands are kept before a file is read again.
         self.moves.see(&self.current());
@@ -1590,7 +1665,14 @@ impl Watching {
         let turned = (changed.is_none()).then(|| self.turned(links));
         let turned = turned.flatten();
         let news = filled.chain(self.moves.news()).chain(turned).collect();
-        (self.changed(changed, news), looks)
+        let changed = self.changed(changed, news);
+        scan.ends();
+        (changed, looks)
+    }
+
+    /// The scans of these files, for whoever runs them when somebody waits for one.
+    pub fn rounds(&self) -> Arc<Rounds> {
+        Arc::clone(&self.rounds)
     }
 
     /// What is said where a folder that says which files hold work is another than it was, though no file changed: one
@@ -1885,19 +1967,27 @@ fn mains_at(
     place_files::mains_above(&near, Not { home, person }, canonical, by_git)
 }
 
-/// The checkouts that sessions start in, over the registry of a [`Watching`] (the module doc, A
-/// checkout that a session starts in).
-struct Below {
-    registry: Arc<Mutex<Registry>>,
-    added: Arc<AtomicU64>,
-    node: NodeId,
-    files: Arc<dyn Files>,
-    holds: Holds,
-    home: PathBuf,
-    person: Option<PathBuf>,
-    clock: Arc<dyn Clock>,
-    /// The declarations of the last snapshot that a question gave, by that snapshot.
-    declared: Mutex<Option<Of<dyn Declarations>>>,
+/// The folders that the files name, as whoever makes something of a snapshot asks for them ([`Of`]).
+trait Named: Resolve {
+    /// How long what was made of what it said is kept.
+    fn lasts(&self) -> Lasts {
+        Lasts::Always
+    }
+
+    /// Whether `silence` lasts still.
+    fn is_still(&self, _: &Silence) -> bool {
+        false
+    }
+}
+
+impl Named for Once {}
+
+/// How long what was made of a snapshot is kept, beside that and its round.
+enum Lasts {
+    NotAtAll,
+    Always,
+    /// As long as nothing of what gave no answer gives one.
+    While(Silence),
 }
 
 /// What was made of a snapshot, once for it and for the round in which its folders were asked for.
@@ -1906,6 +1996,8 @@ struct Of<T: ?Sized> {
     round: u64,
     /// Where the projects stood, for what is made of that as well.
     stood: Option<Arc<moves::Places>>,
+    /// What gave no answer meanwhile, where something did.
+    silence: Option<Silence>,
     made: Arc<T>,
 }
 
@@ -1914,109 +2006,57 @@ impl<T: ?Sized> Of<T> {
     /// `makes` where it is of another one, or of another round of `once`.
     fn made(
         kept: &Mutex<Option<Self>>,
-        (snapshot, stood): (Arc<Snapshot>, Option<Arc<moves::Places>>),
+        of: (Arc<Snapshot>, Option<Arc<moves::Places>>),
         once: &Once,
+        makes: impl FnOnce(&Arc<Snapshot>) -> Arc<T>,
+    ) -> Arc<T> {
+        Self::made_by(kept, of, (once, once), makes)
+    }
+
+    /// The same, where `makes` asks `named` for the folders. No lock is held meanwhile, as it may ask the disk: a worker that is
+    /// placed waits for that, and the writer of the log for no disk.
+    fn made_by(
+        kept: &Mutex<Option<Self>>,
+        (snapshot, stood): (Arc<Snapshot>, Option<Arc<moves::Places>>),
+        (once, named): (&Once, &dyn Named),
         makes: impl FnOnce(&Arc<Snapshot>) -> Arc<T>,
     ) -> Arc<T> {
         // Read first: what is made while a scan asks again is made anew at the next question.
         let round = once.said().round;
-        let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(of) = kept.as_ref()
-            && Arc::ptr_eq(&of.snapshot, &snapshot)
-            && of.round == round
-            && of.stood.as_ref().map(Arc::as_ptr) == stood.as_ref().map(Arc::as_ptr)
-        {
-            return Arc::clone(&of.made);
+        if let Some(made) = Self::kept(kept, (&snapshot, stood.as_ref()), (once, named)) {
+            return made;
         }
         let made = makes(&snapshot);
-        *kept = Some(Self {
+        let silence = match named.lasts() {
+            Lasts::NotAtAll => return made,
+            Lasts::Always => None,
+            Lasts::While(silence) => Some(silence),
+        };
+        *kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(Self {
             snapshot,
             round,
             stood,
+            silence,
             made: Arc::clone(&made),
         });
         made
     }
-}
 
-impl Checkouts for Below {
-    fn below(&self, folder: &Folder) -> Option<Arc<dyn Declarations>> {
-        let files = self.files.as_ref();
-        let canonical = files
-            .canonical(Path::new(folder.as_str()))
-            .ok()
-            .filter(|canonical| matches!(files.standing(canonical), Ok(Standing::Folder)))?;
-        let person = self.person.as_deref();
-        let not = (self.home.as_path(), person);
-        let add = |checkout: &Path| {
-            let registry = self.registry.lock();
-            let stands = (registry.unwrap_or_else(PoisonError::into_inner)).current();
-            // The registry compares a checkout with the canonical path of each root that it has.
-            if (stands.roots()).contains(&Root::Repository(checkout.to_owned())) {
-                // One that was gone and is made anew, as a worktree of the same name, has files that no scan read yet, and
-                // the session that starts there now is filed by them.
-                if kept::came_back(&self.holds.since, files, not, checkout) {
-                    self.holds.moves.reads_again();
-                    let registry = self.registry.lock();
-                    return (registry.unwrap_or_else(PoisonError::into_inner)).current();
-                }
-                return stands;
-            }
-            let added = Registry::add_repository_shared(&self.registry, checkout, files);
-            // The checkout is counted once the snapshot that stands holds it, so a scan that reads the
-            // count and then the snapshot finds it there (`Watching::scan`).
-            if added.new {
-                self.added.fetch_add(1, Ordering::SeqCst);
-            }
-            let (holds, now) = (&self.holds, self.clock.now());
-            let of = (&added.root, added.snapshot.as_ref());
-            kept::came(&holds.since, checkout, now, of);
-            kept::came_back(&holds.since, files, not, checkout);
-            kept::remembered_no_more(&holds.remembered, checkout);
-            added.snapshot
-        };
-        let checkouts = checkouts_at(files, &canonical, &self.home, person);
-        // A kept checkout that lost its project file is a root as it was before the restart, and declares
-        // nothing.
-        let kept = kept::nearest(&self.holds.remembered, &canonical);
-        let is_new = {
-            let registry = self.registry.lock();
-            let snapshot = registry.unwrap_or_else(PoisonError::into_inner).current();
-            let is_root = |one: &PathBuf| snapshot.roots().contains(&Root::Repository(one.clone()));
-            !checkouts.iter().all(is_root)
-        };
-        if kept.is_some() || is_new {
-            let by = (files, self.holds.places.as_ref() as &dyn Resolve);
-            for main in mains_at(by, &canonical, &self.home, person) {
-                add(&main);
-            }
-        }
-        if let Some(checkout) = kept {
-            add(&checkout);
-        }
-        let mut snapshot = None;
-        for checkout in &checkouts {
-            snapshot = Some(add(checkout));
-        }
-        let snapshot = snapshot?;
-        let places = self.holds.places.as_ref();
-        Some(Of::made(
-            &self.declared,
-            (snapshot, None),
-            places,
-            |snapshot| Arc::new(Declared::of(snapshot, self.node, places)),
-        ))
-    }
-
-    fn policies(&self) -> Arc<dyn Policies> {
-        let away = kept::away(&self.holds.remembered);
-        let registry = self.registry.lock();
-        let snapshot = registry.unwrap_or_else(PoisonError::into_inner).current();
-        Arc::new(self.holds.held(&snapshot, away, None))
-    }
-
-    fn moves(&self) -> Option<Arc<moves::Moves>> {
-        Some(Arc::new(self.holds.moves.clone()))
+    /// What `kept` holds of this snapshot and these places, in the round of now, where what gave no answer to `named` gives none
+    /// still.
+    fn kept(
+        kept: &Mutex<Option<Self>>,
+        (snapshot, stood): (&Arc<Snapshot>, Option<&Arc<moves::Places>>),
+        (once, named): (&Once, &dyn Named),
+    ) -> Option<Arc<T>> {
+        let round = once.said().round;
+        let kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let of = kept.as_ref()?;
+        let is_of_it = Arc::ptr_eq(&of.snapshot, snapshot)
+            && of.round == round
+            && of.stood.as_ref().map(Arc::as_ptr) == stood.map(Arc::as_ptr)
+            && of.silence.as_ref().is_none_or(|of| named.is_still(of));
+        is_of_it.then(|| Arc::clone(&of.made))
     }
 }
 
@@ -2206,7 +2246,7 @@ mod tests {
     use hive_core::place::Folder;
     use hive_core::time::{Duration, Timestamp};
     use hive_orch::inbox::rules::Reach;
-    use hive_registry::file::Disk as FilesOnDisk;
+    use hive_registry::file::{Disk as FilesOnDisk, Standing};
     use hive_registry::problem::Severity;
     use hive_registry::version::VERIFY_EVERY;
     use hive_store::ingest::places::Disk;

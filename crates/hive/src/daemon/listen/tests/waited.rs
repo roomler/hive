@@ -1,22 +1,97 @@
 //! What the drain does for the folders of the sessions (`Drain::waited`).
 
+use std::collections::BTreeSet;
+use std::sync::atomic::AtomicUsize;
+
 use hive_core::event::Source;
 use hive_core::event::workspace::Folder;
-use hive_core::id::{NodeId, PersonId, SessionId};
-use hive_registry::file::Disk as FilesOnDisk;
+use hive_core::id::{NodeId, PersonId, ProjectId, RANDOM_BYTES, SessionId};
+use hive_core::place::Spelling;
+use hive_registry::file::{Disk as FilesOnDisk, Files};
 use hive_store::ingest::Home;
-use hive_store::ingest::places::Disk;
+use hive_store::ingest::attribute::Declarations;
+use hive_store::ingest::places::{Disk, Resolve};
 use serde_json::json;
 
 use super::*;
 use crate::daemon::defined::Watching;
+use crate::daemon::hub::Checkouts;
 use crate::daemon::listen::person_of;
 use crate::daemon::picture::tests::{BROKEN, Case, Does};
-use crate::daemon::picture::{AGAIN, LATELY, Looked, Reported};
+use crate::daemon::picture::{
+    AGAIN, LATELY, Looked, NotRead, Reported, Search, Searches, Unread, every_reason,
+};
+use crate::daemon::router::{NoPolicies, Policies};
 use crate::daemon::served::{Handing, Through};
 use crate::daemon::spool::Note;
 use crate::daemon::stamp::{SEED_BYTES, Stamp};
 use crate::daemon::waits::{BOUNDS, Bounds, Input, Kept, Kind, Said, Waits};
+
+/// The checkouts of a node that has none. Those of the daemon are looked for on the disk of the machine, on which no folder of
+/// a case is.
+struct NoCheckout;
+
+impl Checkouts for NoCheckout {
+    fn below(&self, _: &Folder) -> Option<Arc<dyn Declarations>> {
+        None
+    }
+
+    fn policies(&self) -> Arc<dyn Policies> {
+        Arc::new(NoPolicies)
+    }
+}
+
+/// The checkouts of a node that has none, and what its files say, each once it is known.
+struct Known {
+    checkouts: AtomicBool,
+    policies: AtomicBool,
+}
+
+fn or_not(is_known: &AtomicBool, at: &str) -> Result<(), Unread> {
+    let is_known = is_known.load(Ordering::SeqCst);
+    is_known
+        .then_some(())
+        .ok_or_else(|| Unread::waits(at.into(), false))
+}
+
+impl Checkouts for Known {
+    fn below(&self, _: &Folder) -> Option<Arc<dyn Declarations>> {
+        None
+    }
+
+    fn policies(&self) -> Arc<dyn Policies> {
+        Arc::new(NoPolicies)
+    }
+
+    fn known_below(
+        &self,
+        folder: &Reported,
+        _: Option<Timestamp>,
+    ) -> Result<Option<Arc<dyn Declarations>>, NotRead> {
+        let known = or_not(&self.checkouts, folder.folder().as_str());
+        known.map(|()| None).map_err(|unread| unread.not)
+    }
+
+    fn is_known(&self, folder: &Reported, _: Option<Timestamp>) -> Result<(), Unread> {
+        or_not(&self.checkouts, folder.folder().as_str())
+    }
+
+    fn known_policies(&self) -> Result<Arc<dyn Policies>, NotRead> {
+        let known = or_not(&self.policies, "/work");
+        known.map(|()| self.policies()).map_err(|unread| unread.not)
+    }
+}
+
+/// Has the daemon ask for checkouts that are known or not from the start. The policies are.
+fn asks_for_checkouts(started: &Started, are_known: bool) -> Arc<Known> {
+    let checkouts = Arc::new(Known {
+        checkouts: AtomicBool::new(are_known),
+        policies: AtomicBool::new(true),
+    });
+    let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+    hub.watch_checkouts(Arc::clone(&checkouts) as _);
+    checkouts
+}
 
 fn session() -> SessionId {
     "019af463-8f9b-7007-8203-040506070809"
@@ -28,6 +103,7 @@ fn session() -> SessionId {
 fn goes_by(started: &Started, case: &Case, waits: Waits) -> Arc<Mutex<Waits>> {
     let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
     hub.go_by(&case.picture, waits);
+    hub.watch_checkouts(Arc::new(NoCheckout));
     hub.waits().expect("the hub has them")
 }
 
@@ -114,7 +190,7 @@ fn the_picture_of_a_start_knows_the_person_and_each_path_of_the_home() {
 }
 
 /// The start gives the hub its picture, so no job of the writer asks the disk for the folder in a line of a transcript. Nobody
-/// read that folder yet, so the line is left, and it is taken once a reader did.
+/// read that folder yet, nor looked for its checkouts, so the line is left, and it is taken once a reader did both.
 #[test]
 fn a_started_daemon_takes_a_transcript_once_a_reader_knows_its_folder() {
     let home = TestHome::new("start-by-a-picture").expect("a home of the test");
@@ -147,6 +223,9 @@ fn a_started_daemon_takes_a_transcript_once_a_reader_knows_its_folder() {
     drop(hub);
     let folder = Reported::in_a_transcript(folder.clone(), file.clone());
     assert_eq!(picture.look_at(&folder, WAIT), Looked::Now);
+    let not = hands().expect_err("a job asked the disk itself for the checkouts");
+    assert!(not.is_taken_later(), "{not}");
+    assert_eq!(picture.look_all_over(&folder, WAIT), Looked::Now);
     hands().expect("its folder is known");
 }
 
@@ -376,6 +455,10 @@ fn a_session_whose_folder_is_nowhere_has_no_project_after_a_day() {
             let mut events = events_of(&started).into_iter();
             events.any(|event| event["kind"] == "run.started")
         };
+        // One that has no project is filed by no checkout, so it waits for none.
+        if !has_its_folder {
+            asks_for_checkouts(&started, false);
+        }
         for (n, (does, long, is_filed)) in steps.iter().enumerate() {
             case.disk.turns(kept, *does);
             case.passes_by(*long);
@@ -400,6 +483,399 @@ fn a_session_whose_folder_is_nowhere_has_no_project_after_a_day() {
         let told = (said.lines().count(), is_without);
         assert_eq!(told, (1, !has_its_folder), "{name}: {said}");
         case.follows_for_the_search(link);
+    }
+}
+
+/// The checkouts as the picture knows of their search, which asks for the folder alone and finds none.
+struct BySearch(Picture);
+
+impl Searches for BySearch {
+    fn search(&self, of: &Search, files: &dyn Files, _: &dyn Resolve) {
+        let _ = files.canonical(Path::new(of.folder().as_str()));
+    }
+}
+
+impl Checkouts for BySearch {
+    fn below(&self, _: &Folder) -> Option<Arc<dyn Declarations>> {
+        None
+    }
+
+    fn policies(&self) -> Arc<dyn Policies> {
+        Arc::new(NoPolicies)
+    }
+
+    fn known_below(
+        &self,
+        folder: &Reported,
+        since: Option<Timestamp>,
+    ) -> Result<Option<Arc<dyn Declarations>>, NotRead> {
+        let known = self.is_known(folder, since);
+        known.map(|()| None).map_err(|unread| unread.not)
+    }
+
+    fn is_known(&self, folder: &Reported, since: Option<Timestamp>) -> Result<(), Unread> {
+        let search = Search::of_a_session(folder);
+        self.0.searched(&search, since).map(drop)
+    }
+}
+
+/// The daemon read a folder while its link led to a drive. The drive goes, and a session begins there. What the folder said last
+/// stands, as for a drive that hangs, and of its checkouts nobody knows, so the session waits. It waits for a day at most, and has
+/// no project then: what the folder said last is from before it.
+#[test]
+fn a_session_in_a_folder_that_went_since_it_was_read_waits_for_a_day_at_most() {
+    const HOUR: Duration = Duration::from_hours(1);
+    const WHERE: &str = "Drain::waited in listen.rs, and what is placed in through.rs";
+    let (link, kept) = ("/work/now", "/Volumes/Kept/shop");
+    for does in [
+        Does::GivesUp(io::ErrorKind::NotFound),
+        Does::Errs(BROKEN[0]),
+    ] {
+        let home = TestHome::new("drain-went").expect("a home of the test");
+        let started = started(&home);
+        let case = Case::with([kept]);
+        case.disk.leads(link, kept);
+        let (waits, _) = Waits::open(home.folder(), BOUNDS);
+        let waits = goes_by(&started, &case, waits);
+        case.picture
+            .searches_by(Arc::new(BySearch(case.picture.clone())));
+        (started.hub.lock().unwrap_or_else(PoisonError::into_inner))
+            .watch_checkouts(Arc::new(BySearch(case.picture.clone())));
+        let folder = Reported::by_a_hook(Folder::new(link).expect("a folder"));
+        case.picture.look_all_over(&folder, WAIT);
+        case.is_at_rest();
+        let lies = || {
+            let known = case.picture.reported(&folder).expect("it was read");
+            known.given.resolved.expect("it leads there")
+        };
+        assert_eq!(lies().as_str(), kept, "the premise");
+
+        case.disk.turns(kept, Some(does));
+        case.passes_by(AGAIN);
+        case.picture.look_all_over(&folder, WAIT);
+        case.is_at_rest();
+        assert_eq!(lies().as_str(), kept, "the premise: it stands");
+        let hook = hook_of_one(1, link, "SessionStart", &json!({"source": "startup"}));
+        let (status, _) = asked(&started, "POST", "/hooks/claude-code", hook.as_bytes());
+        assert_eq!(status, 200);
+        case.is_at_rest();
+        let clock = SimulatedClock::new(locked(&waits).waiting()[0].since);
+        let (mut drain, said) = drain_saying(&home, &started);
+        drain.clock = Arc::new(clock.clone());
+        for (long, is_over) in [(AGAIN, false), (23 * HOUR, false), (HOUR, true)] {
+            case.passes_by(long);
+            let millis = u64::try_from(long.as_millis()).expect("a small number");
+            clock.advance(hive_core::time::Duration::from_millis(millis).expect("a time"));
+            for _ in 0..3 {
+                drain.pass().expect("a pass of the drain");
+                case.is_at_rest();
+            }
+            let is_begun = !kinds_of(&started).is_empty();
+            let waits_on = !locked(&waits).waiting().is_empty();
+            assert_eq!(
+                (is_begun, waits_on),
+                (is_over, !is_over),
+                "{does:?} {long:?}: {WHERE}"
+            );
+        }
+        let events = events_of(&started);
+        let is_named = events.iter().any(|event| event.to_string().contains(kept));
+        assert!(
+            !is_named,
+            "it is filed by what stood there before: {does:?}: {WHERE}"
+        );
+        let said = said.taken();
+        assert!(said.contains("without a project"), "{said}: {WHERE}");
+        case.follows_for_the_search(link);
+    }
+}
+
+/// The checkouts of a node of which nobody knows, each folder for its reason, until that is taken away.
+struct Refuses(Mutex<BTreeMap<String, Unread>>);
+
+impl Refuses {
+    fn of<'a>(reasons: impl IntoIterator<Item = (&'a str, Unread)>) -> Self {
+        let reasons = reasons.into_iter();
+        let reasons = reasons.map(|(folder, unread)| (folder.to_owned(), unread));
+        Self(Mutex::new(reasons.collect()))
+    }
+}
+
+impl Checkouts for Refuses {
+    fn below(&self, _: &Folder) -> Option<Arc<dyn Declarations>> {
+        None
+    }
+
+    fn policies(&self) -> Arc<dyn Policies> {
+        Arc::new(NoPolicies)
+    }
+
+    fn known_below(
+        &self,
+        folder: &Reported,
+        since: Option<Timestamp>,
+    ) -> Result<Option<Arc<dyn Declarations>>, NotRead> {
+        let known = self.is_known(folder, since);
+        known.map(|()| None).map_err(|unread| unread.not)
+    }
+
+    fn is_known(&self, folder: &Reported, _: Option<Timestamp>) -> Result<(), Unread> {
+        let unread = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let unread = unread.get(folder.folder().as_str()).cloned();
+        unread.map_or(Ok(()), Err)
+    }
+}
+
+/// A folder around that of the session, which declares a project.
+struct Around(ProjectId);
+
+impl Declarations for Around {
+    fn declared(&self, _: NodeId, folder: &Spelling) -> Option<ProjectId> {
+        Path::new(folder.text()).ends_with("work").then_some(self.0)
+    }
+}
+
+/// The projects of the runs of the log.
+fn projects_of(started: &Started) -> Vec<String> {
+    let events = events_of(started).into_iter();
+    let runs = events.filter(|event| event["kind"] == "run.started");
+    runs.map(|run| {
+        run["data"]["project"]
+            .as_str()
+            .expect("a project")
+            .to_owned()
+    })
+    .collect()
+}
+
+/// Whatever the reasons are for which nobody knows where a session belongs, one after another, its wait has an end, and that goes by
+/// the reason of now. Where a drive gives no answer that is the answer, however long it takes, since the project of a session never
+/// changes. Each other reason ends with a day, and the session has no project then: that of a folder around it may be another one than
+/// its own.
+#[test]
+fn each_reason_to_wait_has_an_end() {
+    const HOUR: Duration = Duration::from_hours(1);
+    const WHERE: &str =
+        "Unread::ends in picture.rs, Drain::is_over in listen.rs, and declared_below in hub.rs";
+    let reasons = every_reason(Path::new("/work/shop"));
+    assert_eq!(
+        reasons.len(),
+        32,
+        "each kind and none, silent and not, unheard and not"
+    );
+    let around = ProjectId::new(Timestamp::MIN, [0x44; RANDOM_BYTES]);
+    let folders: Vec<String> = (0..reasons.len()).map(|n| format!("/work/{n}")).collect();
+    let mut silent = BTreeSet::new();
+    for (folder, (_, gives_no_answer)) in folders.iter().zip(&reasons) {
+        silent.extend(gives_no_answer.then_some(folder.clone()));
+    }
+    // Each session waits for all of them, one after another, and in the end for its own. The steps between them are as long as each
+    // number below 32, so over the 32 sessions each reason comes right behind each other one. The last step is `by`: it leads from
+    // each of silent or not, and unheard or not, to each of them.
+    for by in [1, 2, 3, 4] {
+        let home = TestHome::new("drain-reasons").expect("a home of the test");
+        let started = started(&home);
+        let case = Case::with(folders.iter().map(String::as_str));
+        let (waits, _) = Waits::open(home.folder(), BOUNDS);
+        let waits = goes_by(&started, &case, waits);
+        let of_all = |unread: &dyn Fn(usize) -> Unread| {
+            let folders = folders.iter().enumerate();
+            Refuses::of(folders.map(|(n, folder)| (folder.as_str(), unread(n))))
+        };
+        let of_step = |left: usize| {
+            let on = by + left * (left + 1) / 2;
+            of_all(&|n| reasons[(n + on) % reasons.len()].0.clone())
+        };
+        let checkouts = Arc::new(of_step(reasons.len() - 1));
+        let turns = |next: Refuses| {
+            let next = next.0.into_inner().expect("of nobody else");
+            *(checkouts.0.lock()).unwrap_or_else(PoisonError::into_inner) = next;
+        };
+        {
+            let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+            hub.watch_checkouts(Arc::clone(&checkouts) as _);
+            hub.declare(Arc::new(Around(around)));
+        }
+        for (n, folder) in folders.iter().enumerate() {
+            let hook = hook_of_one(n, folder, "SessionStart", &json!({"source": "startup"}));
+            let (status, _) = asked(&started, "POST", "/hooks/claude-code", hook.as_bytes());
+            assert_eq!(status, 200);
+        }
+        let clock = SimulatedClock::new(locked(&waits).waiting()[0].since);
+        let (mut drain, _said) = drain_saying(&home, &started);
+        drain.clock = Arc::new(clock.clone());
+        let waits_on = |long: Duration| {
+            case.passes_by(long);
+            let millis = u64::try_from(long.as_millis()).expect("a small number");
+            clock.advance(hive_core::time::Duration::from_millis(millis).expect("a time"));
+            for _ in 0..2 {
+                drain.pass().expect("a pass of the drain");
+                case.is_at_rest();
+            }
+            let waiting = locked(&waits).waiting().into_iter();
+            let of = waiting.map(|one| one.folder.as_str().to_owned());
+            of.collect::<BTreeSet<_>>()
+        };
+        let all: BTreeSet<_> = folders.iter().cloned().collect();
+        for left in (0..reasons.len() - 1).rev() {
+            turns(of_step(left));
+            assert_eq!(waits_on(HOUR / 2), all, "{by}, {left}: {WHERE}");
+        }
+        turns(of_all(&|n| reasons[n].0.clone()));
+        assert_eq!(waits_on(8 * HOUR), all, "{by}: {WHERE}");
+        assert_eq!(waits_on(HOUR), silent, "{by}: {WHERE}");
+        let of_around = || {
+            let projects = projects_of(&started).into_iter();
+            let (of_it, others): (Vec<_>, Vec<_>) =
+                projects.partition(|project| *project == around.to_string());
+            (of_it.len(), others.len())
+        };
+        let over = all.len() - silent.len();
+        assert_eq!(
+            of_around(),
+            (0, over),
+            "{by}: the folder around it may not be its own: {WHERE}"
+        );
+        assert_eq!(waits_on(72 * HOUR), silent, "{by}: {WHERE}");
+        turns(Refuses::of([]));
+        assert_eq!(waits_on(AGAIN), BTreeSet::new(), "{by}: {WHERE}");
+        assert_eq!(
+            of_around(),
+            (silent.len(), over),
+            "{by}: it is known that no checkout is between: {WHERE}"
+        );
+        let begins = kinds_of(&started);
+        assert_eq!(begins, vec!["session.started"; all.len()], "{by}: {WHERE}");
+    }
+}
+
+/// What a disk may do with the folder of a session, one after another: nothing is where its link leads, it is broken, the system gives
+/// it up, or it says nothing at all. The wait goes by what the disk does now, and not by what it said before: a drive that gives no
+/// answer is waited for as long as it does, and each other word ends the wait a day behind the first hook. It is so whether the
+/// folder was read before or not. One that was read before its drive fell silent, with no other word between, is known, and its session
+/// waits for nothing.
+#[test]
+fn a_wait_goes_by_what_the_disk_says_now() {
+    const HOUR: Duration = Duration::from_hours(1);
+    const WHERE: &str =
+        "Unread::ends in picture.rs, Lasts::takes and State::is_unheard in picture/";
+    let (link, kept) = ("/work/now", "/Volumes/Kept/shop");
+    let gone = Does::GivesUp(io::ErrorKind::NotFound);
+    let all = [
+        (gone, true),
+        (Does::Errs(BROKEN[0]), true),
+        (Does::GivesUp(io::ErrorKind::TimedOut), false),
+        (Does::Hangs, false),
+    ];
+    let both = all.map(|first| all.map(|then| (first, then)));
+    let both = both.as_flattened().iter();
+    let mixes = both.flat_map(|(first, then)| [true, false].map(|before| (*first, *then, before)));
+    for ((first, is_told), (then, ends), was_read) in mixes {
+        let told = format!("{first:?}, then {then:?}, read before: {was_read}: {WHERE}");
+        let home = TestHome::new("drain-mixes").expect("a home of the test");
+        let started = started(&home);
+        let case = Case::with([kept]);
+        case.disk.leads(link, kept);
+        let (waits, _) = Waits::open(home.folder(), BOUNDS);
+        let waits = goes_by(&started, &case, waits);
+        let by_search = || Arc::new(BySearch(case.picture.clone()));
+        case.picture.searches_by(by_search());
+        (started.hub.lock().unwrap_or_else(PoisonError::into_inner)).watch_checkouts(by_search());
+        let folder = Reported::by_a_hook(Folder::new(link).expect("a folder"));
+        if was_read {
+            case.picture.look_all_over(&folder, WAIT);
+            case.is_at_rest();
+        }
+        case.disk.turns(kept, Some(first));
+        case.passes_by(AGAIN);
+        case.picture.look_all_over(&folder, WAIT);
+        case.has_told();
+        let hook = hook_of_one(1, link, "SessionStart", &json!({"source": "startup"}));
+        let (status, _) = asked(&started, "POST", "/hooks/claude-code", hook.as_bytes());
+        assert_eq!(status, 200);
+        let is_known = was_read && !is_told;
+        assert_eq!(locked(&waits).waiting().is_empty(), is_known, "{told}");
+        if is_known {
+            case.follows_for_the_search(link);
+            continue;
+        }
+        let clock = SimulatedClock::new(locked(&waits).waiting()[0].since);
+        let (mut drain, _said) = drain_saying(&home, &started);
+        drain.clock = Arc::new(clock.clone());
+        let waits_on = |long: Duration| {
+            for step in [long, AGAIN, AGAIN, AGAIN] {
+                case.passes_by(step);
+                let millis = u64::try_from(step.as_millis()).expect("a small number");
+                clock.advance(hive_core::time::Duration::from_millis(millis).expect("a time"));
+                drain.pass().expect("a pass of the drain");
+                case.has_told();
+            }
+            !locked(&waits).waiting().is_empty()
+        };
+        assert!(waits_on(AGAIN), "{told}");
+        assert!(waits_on(HOUR), "{told}");
+        // What hung comes back at once, on its own thread.
+        let turns = |next: Does| {
+            case.disk.turns(kept, Some(next));
+            if !matches!(next, Does::Hangs) {
+                case.is_at_rest();
+            }
+        };
+        turns(then);
+        assert!(waits_on(21 * HOUR), "{told}");
+        assert_eq!(waits_on(2 * HOUR), !ends, "{told}");
+        if !ends {
+            assert!(waits_on(48 * HOUR), "{told}");
+            turns(gone);
+            assert!(
+                !waits_on(AGAIN),
+                "it says once more that nothing is there: {told}"
+            );
+        }
+        assert_eq!(kinds_of(&started), ["session.started"], "{told}");
+        if was_read {
+            let events = events_of(&started);
+            let is_named = events.iter().any(|event| event.to_string().contains(kept));
+            assert!(!is_named, "by what stood there before: {told}");
+        }
+        case.follows_for_the_search(link);
+    }
+}
+
+/// A session that waits for a day at most loses none of its inputs for want of room, a hook and telemetry alike and whatever
+/// the reason is, also where the folder answers and its checkouts are not known. One that waits for a drive that gives no
+/// answer keeps its bound.
+#[test]
+fn a_session_loses_nothing_for_want_of_room_where_its_wait_ends_with_a_day() {
+    let away = "/work/shop";
+    for (unread, gives_no_answer) in every_reason(Path::new(away)) {
+        let home = TestHome::new("drain-reasons-room").expect("a home of the test");
+        let started = started(&home);
+        let case = Case::with([away]);
+        let no_room = Bounds {
+            of_one: 1,
+            of_all: 1,
+        };
+        let (waits, _) = Waits::open(home.folder(), no_room);
+        let waits = goes_by(&started, &case, waits);
+        (started.hub.lock().unwrap_or_else(PoisonError::into_inner))
+            .watch_checkouts(Arc::new(Refuses::of([(away, unread.clone())])));
+        let folder = Reported::by_a_hook(Folder::new(away.to_owned()).expect("a folder"));
+        drop(case.picture.reported(&folder));
+        case.is_at_rest();
+        let hook = hook_of_one(1, away, "SessionStart", &json!({"source": "startup"}));
+        let (status, _) = asked(&started, "POST", "/hooks/claude-code", hook.as_bytes());
+        assert_eq!(status, 200);
+        let of: serde_json::Value = serde_json::from_str(&hook).expect("a hook");
+        let of = of["session_id"].as_str().expect("a session");
+        assert_eq!(tells(&started, &telemetry_of(of, "r-1").to_string()), 200);
+        let waits = locked(&waits);
+        let waiting = waits.waiting();
+        assert_eq!(waiting.len(), 1, "{unread:?}: the premise");
+        let lost = waits.lost(waiting[0].session);
+        let what =
+            "Folders::keeps_one and keeps_telemetry in crates/hive/src/daemon/hub/waiting.rs";
+        assert_eq!(lost, 2 * u64::from(gives_no_answer), "{unread:?}: {what}");
     }
 }
 
@@ -448,20 +924,31 @@ fn a_session_waits_for_a_day_though_the_clock_was_ahead_at_first() {
     case.follows_for_the_search(away);
 }
 
-/// The daemon stops where the log holds a part of what waited of a session, and the folder gives no answer to the next one. The rest goes
-/// to the log all the same: nothing of a session waits whose run is there.
+/// The daemon stops where the log holds a part of what waited of a session, and the folder gives no answer to the next one, or it does
+/// and nobody knows its checkouts. The rest goes to the log all the same: nothing of a session waits whose run is there.
 #[test]
 fn what_waits_behind_a_part_in_the_log_goes_there_though_the_folder_is_away() {
+    for is_away in [true, false] {
+        goes_on_behind_a_part(is_away);
+    }
+}
+
+fn goes_on_behind_a_part(is_away: bool) {
     const WHERE: &str = "Drain::waited in crates/hive/src/daemon/listen.rs";
     let away = "/work/shop";
     let gone = Some(Does::GivesUp(io::ErrorKind::TimedOut));
     let home = TestHome::new("drain-in-part").expect("a home of the test");
-    let begins = || {
+    let begins = |is_away: bool| {
         let started = started(&home);
         let case = Case::with([away]);
-        case.disk.turns(away, gone);
+        if is_away {
+            case.disk.turns(away, gone);
+        }
         let (waits, _) = Waits::open(home.folder(), BOUNDS);
         let waits = goes_by(&started, &case, waits);
+        if !is_away {
+            asks_for_checkouts(&started, false);
+        }
         (started, case, waits)
     };
     let posts = |(started, case, _): &(Started, Case, _), n: usize| {
@@ -475,7 +962,7 @@ fn what_waits_behind_a_part_in_the_log_goes_there_though_the_folder_is_away() {
         let kinds = kinds_of(started).into_iter();
         kinds.filter(|kind| kind == "session.ended").count()
     };
-    let first = begins();
+    let first = begins(true);
     posts(&first, 1);
     let (started, case, waits) = &first;
     // The folder answers, and the daemon hands on the first three of them.
@@ -500,7 +987,7 @@ fn what_waits_behind_a_part_in_the_log_goes_there_though_the_folder_is_away() {
     let (started, ..) = first;
     stop(started).expect("it stops");
 
-    let next = begins();
+    let next = begins(is_away);
     // One that comes in this daemon alone waits on.
     posts(&next, 2);
     let (started, _, waits) = &next;
@@ -518,6 +1005,78 @@ fn what_waits_behind_a_part_in_the_log_goes_there_though_the_folder_is_away() {
         said.contains(&format!("held a part of session {}", one.session)),
         "{said}: {WHERE}"
     );
+}
+
+/// The folder of a session answers, and nobody knows its checkouts. Each pass of the drain leaves it, and says nothing. Once they
+/// are known the next one hands it on.
+#[test]
+fn what_waits_for_its_checkouts_goes_on_once_they_are_known() {
+    let folder = "/work/shop";
+    let home = TestHome::new("drain-waits-for-checkouts").expect("a home of the test");
+    let started = started(&home);
+    let case = Case::with([folder]);
+    let (waits, _) = Waits::open(home.folder(), BOUNDS);
+    let waits = goes_by(&started, &case, waits);
+    let checkouts = asks_for_checkouts(&started, false);
+    let hook = hook_of_one(1, folder, "SessionStart", &json!({"source": "startup"}));
+    let (status, _) = asked(&started, "POST", "/hooks/claude-code", hook.as_bytes());
+    assert_eq!(status, 200);
+    let (drain, said) = drain_saying(&home, &started);
+    let passes = || {
+        for _ in 0..3 {
+            case.is_at_rest();
+            drain.pass().expect("a pass of the drain");
+        }
+        (kinds_of(&started).len(), said.taken())
+    };
+    assert_eq!(passes(), (0, String::new()), "nobody knows them");
+    assert_eq!(locked(&waits).waiting().len(), 1);
+    checkouts.checkouts.store(true, Ordering::SeqCst);
+    let (kinds, _) = passes();
+    assert!(kinds > 0, "they are known");
+    assert_eq!(locked(&waits).waiting(), []);
+}
+
+/// The writer of shadow mode met files of which nobody knew. A pass of the drain asks for a pass of it once somebody does, and
+/// none before.
+#[test]
+fn a_pass_of_the_drain_has_shadow_mode_decide_once_the_files_are_known() {
+    let folder = "/work/shop";
+    let home = TestHome::new("drain-wakes-shadow").expect("a home of the test");
+    let started = started(&home);
+    let case = Case::with([folder]);
+    let (waits, _) = Waits::open(home.folder(), BOUNDS);
+    goes_by(&started, &case, waits);
+    let checkouts = asks_for_checkouts(&started, true);
+    checkouts.policies.store(false, Ordering::SeqCst);
+    let hub = || started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+    // The pass behind it is to decide of the session.
+    let hook = hook_of_one(1, folder, "SessionStart", &json!({"source": "startup"}));
+    let (status, _) = asked(&started, "POST", "/hooks/claude-code", hook.as_bytes());
+    assert_eq!(status, 200);
+    let drain = drain_of(&home, &started);
+    drain.pass().expect("a pass of the drain");
+    assert!(!hub().shadow_due(), "nobody knows them yet");
+    checkouts.policies.store(true, Ordering::SeqCst);
+    drain.pass().expect("a pass of the drain");
+    assert!(hub().shadow_due(), "they are known");
+}
+
+/// A call on the hub may run long. A pass of the drain that has nothing to hand does not wait for it.
+#[test]
+fn a_pass_with_nothing_to_hand_waits_for_no_call_on_the_hub() {
+    let home = TestHome::new("drain-asks-no-hub").expect("a home of the test");
+    let started = started(&home);
+    let case = Case::with(["/work/shop"]);
+    let (waits, _) = Waits::open(home.folder(), BOUNDS);
+    goes_by(&started, &case, waits);
+    let drain = drain_of(&home, &started);
+    let held = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+    let pass = thread::spawn(move || drain.pass().map(|passed| passed.taken));
+    let is_over = comes(|| pass.is_finished());
+    drop(held);
+    assert!(is_over, "Drain::waited in crates/hive/src/daemon/listen.rs");
+    assert!(matches!(pass.join(), Ok(Ok(0))));
 }
 
 /// The daemon stops as a pass of the drain hands on what waited. Nothing more goes to the log, and it waits for the next daemon.
@@ -679,6 +1238,47 @@ fn hook_of_one(n: usize, folder: &str, name: &str, more: &serde_json::Value) -> 
     hook.to_string()
 }
 
+/// A body of telemetry of one request of a session, by the names of both.
+fn telemetry_of(of: &str, request: &str) -> serde_json::Value {
+    let said = [
+        ("event.name", "api_request"),
+        ("session.id", of),
+        ("request_id", request),
+        ("query_source", "a side request"),
+        ("model", "m-1"),
+        ("input_tokens", "12"),
+        ("output_tokens", "12"),
+        ("cache_read_tokens", "0"),
+        ("cache_creation_tokens", "0"),
+        ("ttft_ms", "120"),
+        ("duration_ms", "1200"),
+        ("cost_usd_micros", "31"),
+    ];
+    let said = said.map(|(key, text)| json!({"key": key, "value": {"stringValue": text}}));
+    json!({"resourceLogs": [{"scopeLogs": [{"logRecords": [
+        {"timeUnixNano": "1893456000000000000", "attributes": said},
+    ]}]}]})
+}
+
+/// The status of the answer to this body of telemetry.
+fn tells(started: &Started, body: &str) -> u16 {
+    let host = format!("127.0.0.1:{}", started.port);
+    let bearer = format!("Bearer {}", started.token.as_str());
+    let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+    let answer = hub.handle(&Request {
+        method: "POST",
+        path: "/telemetry/claude-code/v1/logs",
+        query: "",
+        headers: &[
+            ("Host", &host),
+            ("Authorization", &bearer),
+            ("Content-Type", "application/json"),
+        ],
+        body: body.as_bytes(),
+    });
+    answer.status
+}
+
 /// The hooks of a session of so many `turns` in `folder`.
 fn hooks_of_one(n: usize, folder: &str, turns: usize) -> Vec<String> {
     let of = |name: &str, more| hook_of_one(n, folder, name, &more);
@@ -727,6 +1327,84 @@ fn answers_again(case: &Case, folder: &str) {
             case.picture.asks_again();
             case.is_at_rest();
         }
+    }
+}
+
+/// The checkouts of a node that are known to whoever says when the session began, by the clock of now: where nobody does, an
+/// answer from before the session would count as well (`Picture::searched`). It counts the questions that do not say it.
+struct KnownSince(Picture, AtomicUsize);
+
+impl KnownSince {
+    fn or_not(&self, folder: &Reported, since: Option<Timestamp>) -> Result<(), Unread> {
+        let says = since.is_some_and(|since| since <= self.0.now());
+        self.1.fetch_add(usize::from(!says), Ordering::SeqCst);
+        or_not(&AtomicBool::new(says), folder.folder().as_str())
+    }
+}
+
+impl Checkouts for KnownSince {
+    fn below(&self, _: &Folder) -> Option<Arc<dyn Declarations>> {
+        None
+    }
+
+    fn policies(&self) -> Arc<dyn Policies> {
+        Arc::new(NoPolicies)
+    }
+
+    fn known_below(
+        &self,
+        folder: &Reported,
+        since: Option<Timestamp>,
+    ) -> Result<Option<Arc<dyn Declarations>>, NotRead> {
+        let known = self.or_not(folder, since);
+        known.map(|()| None).map_err(|unread| unread.not)
+    }
+
+    fn is_known(&self, folder: &Reported, since: Option<Timestamp>) -> Result<(), Unread> {
+        self.or_not(folder, since)
+    }
+
+    fn known_policies(&self) -> Result<Arc<dyn Policies>, NotRead> {
+        Ok(self.policies())
+    }
+}
+
+/// The clock is set back behind the stamp of a session, so the stamp is from after now and says nothing of when it began. The look
+/// at its folder says it, whether its hook comes out of the spool or waited for the folder: no answer from before that counts.
+#[test]
+fn a_session_begins_by_the_clock_of_now_though_its_stamp_is_from_after_it() {
+    const WHERE: &str =
+        "Drain::hand, Drain::waited and Drain::steps in crates/hive/src/daemon/listen.rs";
+    let away = "/work/shop";
+    for waits_first in [false, true] {
+        let home = TestHome::new("drain-set-back").expect("a home of the test");
+        let started = started(&home);
+        let case = Case::with([away]);
+        let (waits, _) = Waits::open(home.folder(), BOUNDS);
+        let waits = goes_by(&started, &case, waits);
+        let checkouts = Arc::new(KnownSince(case.picture.clone(), AtomicUsize::new(0)));
+        (started.hub.lock().unwrap_or_else(PoisonError::into_inner))
+            .watch_checkouts(Arc::clone(&checkouts) as _);
+        let drain = drain_of(&home, &started);
+        assert!(stamp_at(1).at > case.picture.now(), "the premise");
+        if waits_first {
+            case.disk
+                .turns(away, Some(Does::GivesUp(io::ErrorKind::TimedOut)));
+        }
+        let hook = hook_of_one(1, away, "SessionStart", &json!({"source": "startup"}));
+        spooled_at(&home, &stamp_at(1), &hook);
+        drain.pass().expect("a pass of the drain");
+        case.is_at_rest();
+        let waiting = locked(&waits).waiting().len();
+        assert_eq!(waiting, usize::from(waits_first), "{WHERE}");
+        if waits_first {
+            answers_again(&case, away);
+            drain.pass().expect("a pass of the drain");
+        }
+        assert_eq!(locked(&waits).waiting(), [], "{WHERE}");
+        assert_eq!(kinds_of(&started), ["session.started"], "{WHERE}");
+        let not_said = checkouts.1.load(Ordering::SeqCst);
+        assert_eq!(not_said, 0, "waits first: {waits_first}: {WHERE}");
     }
 }
 

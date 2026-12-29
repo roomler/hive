@@ -79,24 +79,7 @@ fn inputs(
     let line = json!({"profile": null, "status": {
         "session_id": id, "cwd": folder, "version": "2.1.300", "model": {"id": "m-1"},
     }});
-    let said = [
-        ("event.name", "api_request".to_owned()),
-        ("session.id", id.clone()),
-        ("request_id", format!("r-{session}")),
-        ("query_source", "a side request".to_owned()),
-        ("model", "m-1".to_owned()),
-        ("input_tokens", "12".to_owned()),
-        ("output_tokens", "12".to_owned()),
-        ("cache_read_tokens", "0".to_owned()),
-        ("cache_creation_tokens", "0".to_owned()),
-        ("ttft_ms", "120".to_owned()),
-        ("duration_ms", "1200".to_owned()),
-        ("cost_usd_micros", "31".to_owned()),
-    ];
-    let said = said.map(|(key, text)| json!({"key": key, "value": {"stringValue": text}}));
-    let telemetry = json!({"resourceLogs": [{"scopeLogs": [{"logRecords": [
-        {"timeUnixNano": "1893456000000000000", "attributes": said},
-    ]}]}]});
+    let telemetry = telemetry_of(&id, &format!("r-{session}"));
     let mut all = vec![
         of("SessionStart", json!({"source": "startup"})),
         of("UserPromptSubmit", json!({"prompt": "go on"})),

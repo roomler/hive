@@ -23,10 +23,12 @@ pub(super) struct State {
     within: Duration,
     pub(super) last: Lasts,
     pub(super) idle: Idle,
+    /// How often a reading ended, or came to be late.
+    pub(super) turns: u64,
     /// The number of the last wait.
     waits: u64,
     /// The number of the last place, wish, reading or answer.
-    count: u64,
+    pub(super) count: u64,
     keys: HashMap<String, u64>,
     places: BTreeMap<u64, Place>,
     /// The folders to which a link leads, and those on the way, by their keys: each with the place of one such link.
@@ -89,6 +91,10 @@ struct Place {
     was_late: bool,
     /// Since when it gives no answer.
     silent: Option<Timestamp>,
+    /// The number of the last word that a reading of it brought, an answer or why there is none.
+    heard: u64,
+    /// The number from which on its readings bring no word at all, as at a drive that hangs.
+    unheard: Option<u64>,
     /// Before when it is not asked again.
     again: Option<Timestamp>,
     /// The number of its last answer.
@@ -160,6 +166,7 @@ impl State {
             within,
             last: Lasts::default(),
             idle: Idle::default(),
+            turns: 0,
             waits: 0,
             count: 0,
             keys: HashMap::new(),
@@ -196,6 +203,8 @@ impl State {
             is_prompt: false,
             was_late: false,
             silent: None,
+            heard: 0,
+            unheard: None,
             again: None,
             answered: None,
             whole: 0,
@@ -335,9 +344,30 @@ impl State {
         self.last.says(question, |place| self.is_silent(place))
     }
 
+    /// Whether no word at all comes of a place now, neither an answer nor why there is none, so that what the disk said before
+    /// counts no more. Below a quiet folder few are asked, and what is so of another one there counts for the place too, until it
+    /// is heard itself.
+    pub(super) fn is_unheard(&self, id: u64) -> bool {
+        let place = &self.places[&id];
+        let is_since = |other: &Place| other.unheard.is_some_and(|since| since > place.heard);
+        let is_beside = |key: &str| {
+            let mut others = self.places.values();
+            others.any(|other| is_since(other) && other.is_below(key))
+        };
+        place.unheard.is_some() || self.quiet_above(id).is_some_and(is_beside)
+    }
+
     /// Whether a place gives no answer now.
     pub(super) fn is_silent(&self, id: u64) -> bool {
         self.places[&id].silent.is_some() || self.quiet_above(id).is_some()
+    }
+
+    /// Whether nothing of a place is another than as `count` was the number of the last thing that happened, when it was silent
+    /// or not as `was_silent` says: it gave no answer since.
+    pub(super) fn is_as_it_was(&self, id: u64, (count, was_silent): (u64, bool)) -> bool {
+        let place = self.places.get(&id);
+        place.is_some_and(|place| place.answered.is_none_or(|answered| answered <= count))
+            && self.is_silent(id) == was_silent
     }
 
     /// The next place to read, with the line whose lane it takes.
@@ -398,6 +428,8 @@ impl State {
 
     /// Takes that nobody waits longer for the reading of a place. It goes on beside the lanes, where there is room.
     pub(super) fn is_late(&mut self, id: u64, now: Timestamp) {
+        self.count += 1;
+        let count = self.count;
         let place = self.of_mut(id);
         let Some(reading) = place.under_way.as_mut().filter(|reading| !reading.is_late) else {
             return;
@@ -407,6 +439,8 @@ impl State {
         place.is_prompt = false;
         place.was_late = true;
         place.silent.get_or_insert(now);
+        place.unheard.get_or_insert(count);
+        self.turns += 1;
         if let Some(line) = lane {
             self.stuck[line] += 1;
             self.leaves_the_lanes();
@@ -567,6 +601,7 @@ impl State {
 
     /// Takes what the reading `number` of a place brought, and says whether that is news to somebody.
     pub(super) fn ended(&mut self, id: u64, number: u64, read: Read, now: Timestamp) -> bool {
+        self.turns += 1;
         if !self.places.contains_key(&id) {
             // It was given up, and then nobody asked for the place any more.
             self.late -= 1;
@@ -602,6 +637,13 @@ impl State {
             place.was_late = own.is_late || between(own.began, now) >= within;
             place.is_prompt = answers && !place.was_late;
         }
+        place.heard = count;
+        // One that was given up says nothing of the one that is out since.
+        let is_out = place
+            .under_way
+            .as_ref()
+            .is_some_and(|reading| reading.is_late);
+        place.unheard = is_out.then_some(count);
         if answers {
             place.silent = None;
             place.again = None;
@@ -910,6 +952,14 @@ impl State {
     pub(super) fn is_out(&self, folder: &Path) -> bool {
         let mut places = self.places.values();
         places.any(|place| place.own.folder() == folder && place.under_way.is_some())
+    }
+
+    /// The places that are read now, each with its folder.
+    #[cfg(test)]
+    pub(super) fn under_way(&self) -> Vec<(u64, PathBuf)> {
+        let read = (self.places.iter()).filter(|(_, place)| place.under_way.is_some());
+        read.map(|(id, place)| (*id, place.own.folder().to_owned()))
+            .collect()
     }
 
     /// Holds the counts against the places that they are of.

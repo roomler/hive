@@ -521,7 +521,7 @@ fn a_folder_that_was_named_before_makes_nothing_behind_a_link_of_a_repository_a_
                     places: asked.as_ref(),
                     came: &Came::default(),
                 };
-                asks.ask(&was);
+                asks.ask(&was).expect("the disk says it");
             }
             let of = format!("confirmed: {is_confirmed}, {is_the_persons}, {refuses}");
             let is_followed = is_the_persons && !refuses;

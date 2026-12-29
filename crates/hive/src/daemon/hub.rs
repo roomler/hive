@@ -309,7 +309,7 @@ use super::open::{Opens, Outstanding, opens};
 use super::opened::Used;
 use super::parts::{Serve, Stands};
 use super::paths::{Own, installation_only};
-use super::picture::{NotRead, Picture};
+use super::picture::{NotRead, Picture, Reported, Unread};
 use super::placing::desk::{Desk, Went};
 use super::placing::files::{self, Grounds};
 use super::placing::item::Met;
@@ -1578,6 +1578,64 @@ pub trait Checkouts: Send + Sync {
     /// far, by which the writer of shadow mode decides (`router.rs`, The policy of a session).
     fn policies(&self) -> Arc<dyn Policies>;
 
+    /// The same as [`Checkouts::below`] for whoever may wait for no disk, and so what a job of the writer asks. What was read
+    /// before `since`, the time at which its session began, does not count.
+    ///
+    /// # Errors
+    ///
+    /// The first thing of which nobody knows, where they go by a picture of the disk. The registry is as it was then.
+    fn known_below(
+        &self,
+        folder: &Reported,
+        _since: Option<Timestamp>,
+    ) -> Result<Option<Arc<dyn Declarations>>, NotRead> {
+        Ok(self.below(folder.folder()))
+    }
+
+    /// Whether [`Checkouts::known_below`] would give an answer now. It changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The first thing of which nobody knows, with what may still come of it.
+    fn is_known(&self, _folder: &Reported, _since: Option<Timestamp>) -> Result<(), Unread> {
+        Ok(())
+    }
+
+    /// Has the checkout that holds `folder`, which the log names, become a root of the registry, where one does. It is asked
+    /// for beside `beside`, on `places` where they go by no picture.
+    ///
+    /// # Errors
+    ///
+    /// As [`Checkouts::known_below`] does.
+    fn of_the_log(
+        &self,
+        folder: &hive_core::place::Folder,
+        beside: &hive_core::place::Folder,
+        places: &dyn Resolve,
+    ) -> Result<(), NotRead> {
+        let folder = places.resolve_named(folder, beside).resolved;
+        let folder = folder.map(Reported::by_a_hook);
+        folder.map_or(Ok(()), |folder| self.known_below(&folder, None).map(drop))
+    }
+
+    /// Whether [`Checkouts::of_the_log`] would do so now.
+    fn knows_of_the_log(
+        &self,
+        _folder: &hive_core::place::Folder,
+        _beside: &hive_core::place::Folder,
+    ) -> bool {
+        true
+    }
+
+    /// The same as [`Checkouts::policies`] for whoever may wait for no disk.
+    ///
+    /// # Errors
+    ///
+    /// The first folder of the files for which nobody asked yet.
+    fn known_policies(&self) -> Result<Arc<dyn Policies>, NotRead> {
+        Ok(self.policies())
+    }
+
     /// Where the projects stood, and what takes the word of the person that one moved or is gone
     /// (`defined/moves.rs`), where the checkouts are those of a registry.
     fn moves(&self) -> Option<Arc<Moves>> {
@@ -1588,32 +1646,75 @@ pub trait Checkouts: Send + Sync {
 /// The folders that declare a project for the job of a hook whose observation starts sessions:
 /// those that `checkouts` gives once the checkout of the folder of each session that the log has
 /// not started, a folder of the node `node`, is a root of the registry, the last that it gives;
-/// `None` where no such session starts below a checkout. A session that the log started has its
+/// `declarations`, those of the last scan, where no such session starts below a checkout. A session that the log started has its
 /// run filed already. Each folder is asked about as `through` knows it: as it came, and where the
 /// sessions come out of a file, as it resolves beside that file, and one that does not resolve there is
 /// not asked about. The workspace of each folder is added to `asked`, so that the writer of shadow mode
 /// does not ask for it again (`router.rs`).
+///
+/// A session whose run the log holds has its project already, so it waits for nothing: where nobody knows its checkouts,
+/// that writer asks for them once somebody does.
+///
+/// # Errors
+///
+/// Where nobody knows the checkouts of a session that the job would file. Its input waits, or comes again.
 fn declared_below(
-    checkouts: &dyn Checkouts,
-    through: &JobDoor,
+    of: &waiting::Of<'_>,
     seen: &[SeenSession],
-    (tree, asked): (&Tree, &mut BTreeSet<WorkspaceId>),
-    node: NodeId,
-) -> Option<Arc<dyn Declarations>> {
-    seen.iter()
-        .filter(|seen| !tree.started(seen.session))
-        .filter_map(|seen| {
-            let (folder, workspace) = seen.folder.as_ref()?;
-            if *workspace != folder.workspace(node) {
-                return None;
+    asked: &mut BTreeSet<WorkspaceId>,
+    declarations: Arc<dyn Declarations>,
+) -> Result<Arc<dyn Declarations>, StoreError> {
+    let Some(checkouts) = of.checkouts else {
+        return Ok(declarations);
+    };
+    let mut declared = None;
+    // Every folder is asked about: the snapshot of the last answer holds every checkout added.
+    for seen in seen.iter().filter(|seen| !of.tree.started(seen.session)) {
+        let Some((folder, workspace)) = seen.folder.as_ref() else {
+            continue;
+        };
+        if *workspace != folder.workspace(of.node) {
+            continue;
+        }
+        let since = of.through.began(folder);
+        let below = of.through.asked(folder).and_then(|folder| {
+            folder.map_or(Ok(None), |folder| checkouts.known_below(&folder, since))
+        });
+        match below {
+            Ok(below) => {
+                asked.insert(*workspace);
+                declared = below.or(declared);
             }
-            asked.insert(*workspace);
-            through.asked(folder)
-        })
-        // Every folder is asked about: the snapshot of the last answer holds every checkout added.
-        .fold(None, |declared, folder| {
-            checkouts.below(&folder).or(declared)
-        })
+            Err(_) if of.is_filed(seen.session) => {}
+            Err(not) => {
+                // It waited long enough for the checkouts, so it has no project: that of a checkout around it, or of a file
+                // that names its folder, may be another one than its own. An input that waited is of one session, so nobody
+                // else has none for this. One whose wait is not over does not come here by any way of today, as it is kept
+                // before. Should one, it comes again.
+                let folder = of.through.asked(folder).map_err(StoreError::new)?;
+                let unread = folder.and_then(|folder| checkouts.is_known(&folder, since).err());
+                if !unread.is_some_and(|unread| of.through.is_past(&unread)) {
+                    return Err(StoreError::new(not));
+                }
+                asked.insert(*workspace);
+                return Ok(Arc::new(OfNoFolder(declarations)));
+            }
+        }
+    }
+    Ok(declared.unwrap_or(declarations))
+}
+
+/// The declarations for a session of which nobody knows the project: no folder declares one.
+struct OfNoFolder(Arc<dyn Declarations>);
+
+impl Declarations for OfNoFolder {
+    fn declared(&self, _: NodeId, _: &hive_core::place::Spelling) -> Option<ProjectId> {
+        None
+    }
+
+    fn defined(&self, project: ProjectId) -> Option<hive_core::event::run::Defined> {
+        self.0.defined(project)
+    }
 }
 
 /// `job`, which fails where it asked through `door` for a folder of which nobody knows, so that the store takes back what
@@ -1919,7 +2020,7 @@ fn inboxed<S: Store>(
     view: Viewing<S>,
     (ingest, node): (Ingest, NodeId),
     around: &Around<'_>,
-    (refusal, seen, by_tick): (Option<&items::Refusal>, SeenBy<'_>, bool),
+    (refusal, seen, by_tick): (Option<&items::Refusal>, SeenBy<'_>, Option<items::Looked>),
 ) -> Result<Vec<Appended>, StoreError> {
     let Some(Switched {
         sanitizer,
@@ -2003,16 +2104,21 @@ fn inboxed<S: Store>(
         );
         viewed.catch_up(writer, view)?;
     }
-    if !by_tick {
+    let Some(looked) = by_tick else {
         return Ok(appended);
-    }
+    };
     // Held to the end, so that a turn off waits for the write and no rule answers after it.
     let withdrawn = lock(withdrawn);
     if *withdrawn {
         return Ok(appended);
     }
-    let taken = items::rule_takes(&viewed.inbox, (standing, &viewed.tree), now, &words)
-        .map_err(unwritten)?;
+    let taken = items::rule_takes(
+        &viewed.inbox,
+        (standing, &viewed.tree),
+        (now, looked),
+        &words,
+    )
+    .map_err(unwritten)?;
     if let Some(sends) = sends {
         (taken.iter()).for_each(|event| sends.recorded(event.id));
     }
@@ -2139,7 +2245,7 @@ fn folder_named((through, seen): SeenBy<'_>, session: SessionId, node: NodeId) -
     if *workspace != folder.workspace(node) {
         return None;
     }
-    let came = through.asked(folder)?;
+    let came = through.leads_to(folder)?;
     Some((*workspace, PathBuf::from(came.as_str())))
 }
 
@@ -2818,6 +2924,7 @@ where
     pub fn go_by(&mut self, picture: &Picture, waits: Waits) {
         let said = self.diagnostics.clone();
         self.folders = Some(Folders::new(picture.clone(), waits, said));
+        self.standing.go_by(picture);
     }
 
     /// What says whether lines of a file that were left before ([`NotWritten::is_taken_later`]) would be left again.
@@ -2825,6 +2932,8 @@ where
         Some(waiting::Leaving {
             folders: self.folders.clone()?,
             viewed: Arc::clone(&self.viewed),
+            checkouts: self.checkouts.clone(),
+            shadow: Arc::clone(&self.routing.shadow),
             node: self.installation.node,
         })
     }
@@ -2845,7 +2954,9 @@ where
     /// first, off the lock of the hub.
     pub fn doors(&self) -> Doors {
         let launches = self.launches.clone();
-        Doors::new(self.guard.clone(), self.says.clone(), launches).seeing(self.picture_and_waits())
+        Doors::new(self.guard.clone(), self.says.clone(), launches)
+            .seeing(self.picture_and_waits())
+            .looking_for(self.checkouts.clone())
     }
 
     /// The sanitizer of the home.
@@ -3626,6 +3737,31 @@ where
     fn want_shadow(&mut self) {
         self.shadow_due = true;
         self.shadow_notice.notify_one();
+    }
+
+    /// Asks for a pass of the writer of shadow mode, since something is known that kept the last one from a decision.
+    pub fn shadow_knows_more(&mut self) {
+        self.want_shadow();
+    }
+
+    /// The folders of which nobody knows now and that say whether a standing rule may answer what falls due
+    /// ([`items::Standing::unread`]), with what reads them. They are looked at before the job of the tick, with no lock held.
+    /// `looked` says since when the tick has it done, and nothing that was read before counts.
+    pub fn looks_ahead(
+        &self,
+        looked: items::Looked,
+    ) -> Option<(Picture, Vec<super::picture::Search>)> {
+        let picture = self.picture()?.clone();
+        let inbox = self.inbox()?;
+        let now = self.clock.now();
+        let followers = self.projections();
+        let (items, tree) = (one_of::<Inbox>(&followers), tree_of(&followers));
+        if !inbox.standing.is_due(items, tree, now) {
+            return None;
+        }
+        let confirmed = items.confirmed(self.installation.node);
+        let unread = (inbox.standing).unread(items, tree, confirmed.as_ref(), (now, looked));
+        (!unread.is_empty()).then_some((picture, unread))
     }
 
     /// The door that asks the disk where the folders lead that hooks named with a value, where one waits for that
@@ -4936,27 +5072,31 @@ where
                 let of = waiting::Of {
                     tree: &viewed.tree,
                     through: &taking.through,
+                    checkouts: checkouts.as_deref(),
                     node,
                     runs: &waiting::runs_of(&observed.events),
                 };
+                // The lines say when each session began.
+                let since = |session| {
+                    let own = |event: &&Event| event.session == Some(session);
+                    let own = observed.events.iter().filter(own);
+                    own.map(|event| event.at).min()
+                };
+                of.begin(&asked_in, since);
                 part.leaves(&bytes, &mut asked_in, &of)?;
             }
             // A session that starts below a checkout has the registry add the checkout before its
             // run is filed, as for a hook (`Checkouts`).
             let declarations = {
                 let viewed = &mut *viewed;
-                checkouts
-                    .as_deref()
-                    .and_then(|checkouts| {
-                        declared_below(
-                            checkouts,
-                            &taking.through,
-                            &asked_in,
-                            (&viewed.tree, &mut viewed.asked),
-                            node,
-                        )
-                    })
-                    .unwrap_or(declarations)
+                let of = waiting::Of {
+                    tree: &viewed.tree,
+                    through: &taking.through,
+                    checkouts: checkouts.as_deref(),
+                    node,
+                    runs: &waiting::runs_of(&observed.events),
+                };
+                declared_below(&of, &asked_in, &mut viewed.asked, declarations)?
             };
             let around = taking.around(declarations.as_ref());
             ingest
@@ -4981,7 +5121,7 @@ where
                 view,
                 (ingest, node),
                 &around,
-                (None, (&taking.through, &asked_in), false),
+                (None, (&taking.through, &asked_in), None),
             )?;
             *lock(&giving) = Some(observed);
             Ok(Took::Written)
@@ -5062,6 +5202,7 @@ where
                 let of = waiting::Of {
                     tree: &viewed.tree,
                     through: &taking.through,
+                    checkouts: checkouts.as_deref(),
                     node,
                     runs: &waiting::runs_of(&observed.events),
                 };
@@ -5069,13 +5210,14 @@ where
             }
             let declarations = {
                 let viewed = &mut *viewed;
-                checkouts
-                    .as_deref()
-                    .and_then(|checkouts| {
-                        let known = (&viewed.tree, &mut viewed.asked);
-                        declared_below(checkouts, &taking.through, &seen, known, node)
-                    })
-                    .unwrap_or(declarations)
+                let of = waiting::Of {
+                    tree: &viewed.tree,
+                    through: &taking.through,
+                    checkouts: checkouts.as_deref(),
+                    node,
+                    runs: &waiting::runs_of(&observed.events),
+                };
+                declared_below(&of, &seen, &mut viewed.asked, declarations)?
             };
             let around = taking.around(declarations.as_ref());
             ingest
@@ -5099,7 +5241,7 @@ where
                 view,
                 (ingest, node),
                 &around,
-                (None, (&taking.through, &seen), false),
+                (None, (&taking.through, &seen), None),
             )?;
             Ok(Took::Written)
         };
@@ -6666,9 +6808,15 @@ where
                 let of = waiting::Of {
                     tree: &viewed.tree,
                     through: &taking.through,
+                    checkouts: checkouts.as_deref(),
                     node,
                     runs: &waiting::runs_of(&events),
                 };
+                // A session whose run is not open began with this input at the latest, or before the look at its folder. Where the
+                // clock was set back since the stamp, that look came first by it.
+                let since = [stamp.map(|stamp| stamp.at), taking.through.came()];
+                let since = since.into_iter().flatten().min();
+                of.begin(&seen, |_| since);
                 let input = |folder| {
                     let own = own.ok_or_else(|| StoreError::new(hive_core::clock::NoEntropy))?;
                     let kind = match source {
@@ -6764,7 +6912,7 @@ where
                         view,
                         (ingest, node),
                         &around,
-                        (refusal.as_ref(), (&taking.through, &[]), false),
+                        (refusal.as_ref(), (&taking.through, &[]), None),
                     )?);
                 }
                 watched();
@@ -6805,18 +6953,16 @@ where
             // its run is filed (`Checkouts`).
             let declarations = {
                 let viewed = &mut *viewed;
-                checkouts
-                    .as_deref()
-                    .and_then(|checkouts| {
-                        declared_below(
-                            checkouts,
-                            &taking.through,
-                            &seen,
-                            (&viewed.tree, &mut viewed.asked),
-                            node,
-                        )
-                    })
-                    .unwrap_or(declarations)
+                let of = waiting::Of {
+                    tree: &viewed.tree,
+                    through: &taking.through,
+                    checkouts: checkouts.as_deref(),
+                    node,
+                    runs: &waiting::runs_of(&events),
+                };
+                let declarations = declared_below(&of, &seen, &mut viewed.asked, declarations)?;
+                of.files(&seen);
+                declarations
             };
             let around = taking.around(declarations.as_ref());
             let ended =
@@ -6886,7 +7032,7 @@ where
                 view,
                 (ingest, node),
                 &around,
-                (refusal.as_ref(), (&taking.through, &asked_in), false),
+                (refusal.as_ref(), (&taking.through, &asked_in), None),
             )?);
             appended.extend(turned(
                 (inbox.as_ref(), &turns),
@@ -7141,24 +7287,20 @@ where
                     note: Note::default(),
                     body: body.clone(),
                 };
-                folders.keeps_telemetry(&harness, &mut events, input)?;
+                folders.keeps_telemetry(&harness, &mut events, input, checkouts.as_deref())?;
             }
             // A session that starts below a checkout has the registry add the checkout before its
             // run is filed, as for a hook (`Checkouts`).
             let declarations = {
                 let viewed = &mut *viewed;
-                checkouts
-                    .as_deref()
-                    .and_then(|checkouts| {
-                        declared_below(
-                            checkouts,
-                            &taking.through,
-                            &seen,
-                            (&viewed.tree, &mut viewed.asked),
-                            node,
-                        )
-                    })
-                    .unwrap_or(declarations)
+                let of = waiting::Of {
+                    tree: &viewed.tree,
+                    through: &taking.through,
+                    checkouts: checkouts.as_deref(),
+                    node,
+                    runs: &waiting::runs_of(&events),
+                };
+                declared_below(&of, &seen, &mut viewed.asked, declarations)?
             };
             ingest
                 .take_given_of(
@@ -7351,7 +7493,7 @@ where
                 view,
                 (ingest, node),
                 &around,
-                (None, (&taking.through, &[]), false),
+                (None, (&taking.through, &[]), None),
             )?;
             turned(
                 (inbox.as_ref(), &lose),
@@ -7613,7 +7755,7 @@ where
                 view,
                 (ingest, node),
                 &around,
-                (None, (&taking.through, &[]), false),
+                (None, (&taking.through, &[]), None),
             )?;
             Ok(Took::Lost)
         };
@@ -7844,8 +7986,13 @@ where
     /// takes no job now, and the next tick looks again; otherwise it is the wait for the job, which
     /// reads the inbox as the writer sees it, and which the caller hands back to [`Hub::fell_due`].
     /// Whether a rule may answer where an item was asked is asked of the disk, so the job asks it and not
-    /// the hub.
+    /// the hub, and goes by what the tick had looked at before ([`Hub::looks_ahead`]). Here it had nothing looked at.
     pub fn fall_due(&mut self) -> Option<Waiting> {
+        self.fall_due_by(items::Looked(None))
+    }
+
+    /// The same, where the tick `looked` at the folders.
+    pub fn fall_due_by(&mut self, looked: items::Looked) -> Option<Waiting> {
         self.give_answers(true);
         if let Some(guard) = &self.guard
             && guard.reads_the_key()
@@ -7941,7 +8088,7 @@ where
                 view,
                 (ingest, node),
                 &around,
-                (None, (&taking.through, &[]), true),
+                (None, (&taking.through, &[]), Some(looked)),
             )?;
             let recorded = yeses.iter().map(|(asking, _)| asking.yes);
             Ok(Took::Fell(recorded.collect(), spent))
@@ -10365,6 +10512,97 @@ mod tests {
         assert!(pass(&mut hub), "new policies ask for a pass");
         assert_eq!(router_kinds(&mut hub, &bearer), ["decided"]);
         assert_eq!(super::lock(&hub.routing.shadow).shadow.waiting().len(), 0);
+    }
+
+    /// Checkouts of a test, with a policy that decides. Nobody knows now what `.0` names.
+    struct Away(std::sync::Mutex<Option<&'static str>>);
+
+    impl Away {
+        fn knows(&self, what: &str) -> Result<(), super::NotRead> {
+            let away = super::lock(&self.0);
+            if away.is_some_and(|away| away == what) {
+                return Err(super::NotRead {
+                    at: "/work/shop".into(),
+                    why: None,
+                });
+            }
+            Ok(())
+        }
+    }
+
+    impl super::Checkouts for Away {
+        fn below(&self, _: &hive_core::place::Folder) -> Option<Arc<dyn super::Declarations>> {
+            None
+        }
+
+        fn policies(&self) -> Arc<dyn super::Policies> {
+            Arc::new(Dialled(true))
+        }
+
+        fn of_the_log(
+            &self,
+            _: &hive_core::place::Folder,
+            _: &hive_core::place::Folder,
+            _: &dyn super::Resolve,
+        ) -> Result<(), super::NotRead> {
+            self.knows("the checkouts")
+        }
+
+        fn knows_of_the_log(
+            &self,
+            _: &hive_core::place::Folder,
+            _: &hive_core::place::Folder,
+        ) -> bool {
+            self.knows("the checkouts").is_ok()
+        }
+
+        fn known_policies(&self) -> Result<Arc<dyn super::Policies>, super::NotRead> {
+            self.knows("the policies")?;
+            Ok(self.policies())
+        }
+    }
+
+    /// While nobody knows the checkouts of the folder of a session, or what the files say of the policies, nothing is decided of
+    /// it, also not that it has no policy. A pass comes for it once that is known, and none before (the module doc of
+    /// `router.rs`).
+    #[test]
+    fn nothing_is_decided_by_files_of_which_nobody_knows() {
+        for what in ["the checkouts", "the policies"] {
+            let start = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
+            let clock = Arc::new(SimulatedClock::new(start));
+            let (mut hub, bearer) = hub(&clock);
+            let case = crate::daemon::picture::tests::Case::with(["/work/shop"]);
+            let home = hive_testkit::runner::home::Home::new("shadow").expect("a home");
+            let bounds = crate::daemon::waits::BOUNDS;
+            let (waits, _) = crate::daemon::waits::Waits::open(home.folder(), bounds);
+            hub.go_by(&case.picture, waits);
+            let shop = hive_core::event::workspace::Folder::new("/work/shop").expect("a folder");
+            let shop = super::Reported::by_a_hook(shop);
+            case.picture.look_at(&shop, std::time::Duration::MAX);
+            let hook = session_start("coordinator");
+            let (status, _) = ask(&mut hub, &bearer, "POST", "/hooks/claude-code", &hook);
+            assert_eq!(status, 200);
+            // The session is in the log, and nobody asked for its checkouts, as in a daemon that starts again.
+            let away = Arc::new(Away(std::sync::Mutex::new(Some(what))));
+            hub.watch_checkouts(Arc::clone(&away) as _);
+            let drains = |hub: &mut Hub<MemoryStore>| {
+                let leaving = hub.leaving().expect("the hub has a picture");
+                if leaving.has_shadow_know_more() {
+                    hub.shadow_knows_more();
+                }
+                pass(hub)
+            };
+            assert!(pass(&mut hub), "the hook asks for a pass");
+            for _ in 0..2 {
+                assert_eq!(shadow_decisions(&mut hub, &bearer).len(), 0, "{what}");
+                assert_ne!(router_kinds(&mut hub, &bearer), ["decided"], "{what}");
+                assert!(!drains(&mut hub), "nothing more is known of {what}");
+            }
+            *super::lock(&away.0) = None;
+            assert!(drains(&mut hub), "{what} are known");
+            assert_eq!(router_kinds(&mut hub, &bearer), ["decided"], "{what}");
+            assert!(!drains(&mut hub), "all of it is decided: {what}");
+        }
     }
 
     /// A source of randomness of a test that gives nothing while `dry`.

@@ -24,8 +24,8 @@ pub(super) fn each_about(at: &Path) -> Vec<Question> {
             Some(Question::Standing(_)) => Question::Resolve(folder),
             Some(Question::Resolve(_)) => Question::Named(folder, named(Path::new("/work/files"))),
             Some(Question::Named(..)) => Question::Stands(folder.as_str().to_owned()),
-            // That of a session is asked for as no other is (`reported`).
-            Some(Question::Stands(_) | Question::Reported(_)) => return None,
+            // That of a session is asked for as no other is (`reported`), and a search asks as whoever makes it.
+            Some(Question::Stands(_) | Question::Reported(_) | Question::Search(_)) => return None,
         })
     };
     std::iter::successors(next(None), |last| next(Some(last))).collect()
@@ -116,7 +116,7 @@ fn whose_a_link_is_says_who_is_asked() {
                 | Question::Standing(_)
                 | Question::Read(_)
                 | Question::ReadHere(_) => in_a_checkout,
-                Question::Reported(_) => true,
+                Question::Reported(_) | Question::Search(_) => true,
             };
             let of_it = format!("{question:?}, {link} leads to {to}, marks {marks:?}: {WORLD}");
             let outcome = answers(&disk, person(), question);

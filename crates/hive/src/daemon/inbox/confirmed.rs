@@ -65,6 +65,7 @@ use hive_orch::inbox::confirm::place::{Given, Said, Stop, moved, stops};
 use hive_orch::inbox::confirm::{Asks as Asking, Comparison, Declared, compare};
 use hive_orch::inbox::record::Inbox;
 use hive_orch::inbox::rules::{Consequence, Form, Pattern, ProjectAt, Reach, Spelled};
+use hive_registry::file::Disk as FilesOnDisk;
 use hive_registry::kinds::inbox::{self, Claim, LiesIn, NotRead};
 use hive_registry::kinds::project;
 use hive_registry::problem::hidden;
@@ -144,7 +145,7 @@ impl Declares {
             if let Some(known) = asked.borrow().get(path) {
                 return known.clone();
             }
-            let found = place::found(places, path);
+            let found = place::found((&FilesOnDisk, places), path);
             asked.borrow_mut().insert(path.to_owned(), found.clone());
             found
         };
@@ -481,8 +482,9 @@ impl Falling {
             from: placed(one.from),
             to: one.to.map(placed),
         };
-        let at = |folder: &Path| self.declares.folders.place_once_made(places, folder);
-        let found = |folder: &Path| place::found(places, folder);
+        let at =
+            |folder: &Path| (self.declares.folders).place_once_made((&FilesOnDisk, places), folder);
+        let found = |folder: &Path| place::found((&FilesOnDisk, places), folder);
         let falls = falls(&self.confirmed, list, &once, &at, &found);
         falls.into_iter().map(told).collect()
     }

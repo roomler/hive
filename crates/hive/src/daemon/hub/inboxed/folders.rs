@@ -17,6 +17,7 @@ use super::confirmed::{ASKS, CONFIRM, RULES, confirms, declared, in_force, resta
 use super::served::{get, send};
 use super::*;
 use crate::daemon::diagnostics::{Diagnostics, Queue};
+use crate::daemon::inbox::Looked;
 use crate::daemon::inbox::confirmed::Declares;
 use crate::daemon::inbox::place;
 
@@ -56,7 +57,7 @@ impl Work {
     }
 
     /// The same of the repository in `common`.
-    fn worktree_of(&self, common: &str, folder: &str) {
+    pub(super) fn worktree_of(&self, common: &str, folder: &str) {
         let name = folder.rsplit('/').next().expect("a name");
         let kept = format!("{common}/worktrees/{name}");
         let link = format!("gitdir: {}\n", self.path(&kept).display());
@@ -162,7 +163,7 @@ impl Case {
     }
 
     /// The hub is given what the files declare now, and what lapsed is written.
-    fn looks(&mut self) {
+    pub(super) fn looks(&mut self) {
         let files = self.files(RULES);
         self.hubbed.hub.define_standing(files);
         settles(&mut self.hubbed);
@@ -1347,7 +1348,8 @@ fn taken_by(case: &Case, standing: &crate::daemon::inbox::Standing) -> usize {
         sanitizer: &Clean,
     };
     let standing = (standing, super::super::tree_of(&followers));
-    let taken = crate::daemon::inbox::rule_takes(inbox, standing, case.clock.now(), &around);
+    let now = (case.clock.now(), Looked(None));
+    let taken = crate::daemon::inbox::rule_takes(inbox, standing, now, &around);
     taken.expect("the rules are asked").len()
 }
 

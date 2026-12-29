@@ -29,6 +29,9 @@
 //!   ([`Reported`]): where nobody can judge the way there, a reader has the ingest search for it by its text, so that the session
 //!   is filed as that search says. The one that stands in its transcript is asked for so too, but beside that file, so that no
 //!   other machine is asked for it than the file's.
+//! - **What many answers decide together is one search** ([`Search`]): which checkouts hold a folder, and what their files
+//!   declare, and by which project a standing rule answers there. A reader makes it as a whole, by the code that asks the disk
+//!   itself elsewhere, and what it asked and was told comes back as one ([`Tape`]).
 //! - **Behind a link that leads nowhere nobody knows what is there.** A volume that goes may leave its empty mount point,
 //!   and what lay on it is not gone while a link still leads there.
 //!
@@ -42,7 +45,8 @@
 //!   disk. What it asked for is brought behind it, so the next one has it, and whoever was told that a folder is
 //!   unknown hears when it answers ([`Picture::on_answer`]).
 //! - **Who files a session** asks the memory too, and an answer of the last minute alone counts for him while the folder
-//!   gives answers ([`LATELY`]), as the session keeps the project that it gets ([`Picture::reported`]).
+//!   gives answers ([`LATELY`]), as the session keeps the project that it gets ([`Picture::reported`]). An answer from before
+//!   the session began counts for him no more, however new it is: its checkout may have been made in between.
 //!
 //! # The readers
 //!
@@ -72,6 +76,7 @@
 //! Whoever uses a picture begins a pass every some seconds, since nobody else sees that a reading is late for which
 //! nobody waits.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -84,9 +89,12 @@ use hive_registry::file::Files;
 use hive_registry::version::VERIFY_EVERY;
 use hive_store::ingest::places::{Resolution, Resolve};
 
+#[cfg(test)]
+pub use asked::every_reason;
 use asked::{Answer, Answers, Question};
-pub use asked::{NotRead, Reported, Unsure, Why};
+pub use asked::{EndsWith, NotRead, Reported, Unsure, Why};
 use places::State;
+pub use tape::{Search, Searches, Tape, What};
 pub use world::Person;
 use world::{By, World};
 
@@ -94,6 +102,7 @@ mod asked;
 mod last;
 mod places;
 mod readers;
+mod tape;
 #[cfg(test)]
 pub(super) mod tests;
 mod world;
@@ -167,6 +176,7 @@ struct Kept {
     /// Rings where a reading ended, or a place is late.
     came: Condvar,
     wakes: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    searches: Mutex<Option<Arc<dyn Searches>>>,
 }
 
 impl std::fmt::Debug for Picture {
@@ -185,6 +195,83 @@ pub struct Known<T> {
     pub brought: Timestamp,
     /// Whether the folder gives no answer now, so that nobody knows whether it is so still.
     pub is_silent: bool,
+}
+
+/// That nobody knows it now, and what may still come of that ([`Picture::searched`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Unread {
+    /// What nobody knows.
+    pub not: NotRead,
+    /// Whether its folder gives no answer now.
+    is_silent: bool,
+    /// Whether whoever was asked says nothing at all to it now, neither an answer nor why there is none: a drive that hangs, or
+    /// a scan that is at work.
+    is_unheard: bool,
+    /// Whether an answer may come without a long wait.
+    may_come: bool,
+}
+
+impl Unread {
+    /// That nobody knows yet what is at `at`, for a reason that no reader of the picture takes away: a scan reads it.
+    /// `is_under_way` says whether one is at work now.
+    pub fn waits(at: PathBuf, is_under_way: bool) -> Self {
+        Self {
+            not: NotRead { at, why: None },
+            is_silent: false,
+            is_unheard: is_under_way,
+            may_come: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn of(not: NotRead, (is_silent, is_unheard): (bool, bool)) -> Self {
+        let may_come = false;
+        Self {
+            not,
+            is_silent,
+            is_unheard,
+            may_come,
+        }
+    }
+
+    /// What ends the wait of a session for it. Each reason has its end here and nowhere else, so none is without one: also
+    /// one that says nothing, as an answer that is too old each time, or a scan that never comes. What the disk said before
+    /// it fell silent is no reason any more.
+    pub fn ends(&self) -> EndsWith {
+        if self.is_unheard {
+            return EndsWith::WithAnAnswer;
+        }
+        let by_its_place = if self.is_silent {
+            EndsWith::WithAnAnswer
+        } else {
+            EndsWith::WithADay
+        };
+        let why = self.not.why.as_ref();
+        why.and_then(Why::ends).unwrap_or(by_its_place)
+    }
+
+    /// Whether nobody asked yet, or an answer is on its way that is not late. It is known after a moment, whatever it is.
+    pub fn is_awaited(&self) -> bool {
+        let is_told = |why: &Why| why.is_of_the_disk() || why.leads_to_silence();
+        !self.is_silent && !self.not.why.as_ref().is_some_and(is_told)
+    }
+}
+
+/// What gave no answer as somebody made something of all that did, for whoever keeps that ([`Picture::is_still`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Silence {
+    pass: u64,
+    /// The number of the last thing that had happened as he began.
+    count: u64,
+    /// The places, each with whether it was silent: the disk may also have said that nobody can know it.
+    places: BTreeMap<u64, bool>,
+}
+
+impl Silence {
+    /// Whether everything gave an answer.
+    pub fn is_none(&self) -> bool {
+        self.places.is_empty()
+    }
 }
 
 /// What came of a look at a folder ([`Picture::look`]).
@@ -246,6 +333,7 @@ impl Picture {
                 bounds,
                 came: Condvar::new(),
                 wakes: Mutex::default(),
+                searches: Mutex::default(),
             }),
         }
     }
@@ -255,6 +343,16 @@ impl Picture {
     /// called on the thread of a reader, which holds nothing meanwhile, and once for all that answers while it runs.
     pub fn on_answer(&self, wakes: impl Fn() + Send + Sync + 'static) {
         *lock(&self.of.wakes) = Some(Arc::new(wakes));
+    }
+
+    /// Has `searches` make the searches that go by more than the disk.
+    pub fn searches_by(&self, searches: Arc<dyn Searches>) {
+        *lock(&self.of.searches) = Some(searches);
+    }
+
+    /// The time, as the clock of the daemon says it.
+    pub fn now(&self) -> Timestamp {
+        self.of.clock.now()
     }
 
     /// Begins a pass (the module doc, Who waits): what it gives is asked by one scan.
@@ -305,7 +403,9 @@ impl Picture {
     ///
     /// Where nobody knows it.
     pub fn placed(&self, folder: &Folder) -> Result<Known<Resolution>, NotRead> {
-        self.of_a_place(&Question::Resolve(folder.clone()))
+        self.of_a_place(&Question::Resolve(folder.clone()), |question| {
+            self.known(question)
+        })
     }
 
     /// Where the folder of a session lies, as [`Picture::placed`] says it, and as the ingest finds it where nobody can judge the
@@ -316,7 +416,150 @@ impl Picture {
     /// Where nobody knows it, as no answer came, or none within the last minute from a folder that gives answers
     /// ([`LATELY`]).
     pub fn reported(&self, folder: &Reported) -> Result<Known<Resolution>, NotRead> {
-        self.lately(&Question::Reported(folder.clone()))
+        self.reported_since(folder, None)
+    }
+
+    /// The same for a session that began at `since`, where that is known: an answer from before is too old, but where its folder
+    /// gives none now.
+    ///
+    /// # Errors
+    ///
+    /// Where nobody knows it.
+    pub fn reported_since(
+        &self,
+        folder: &Reported,
+        since: Option<Timestamp>,
+    ) -> Result<Known<Resolution>, NotRead> {
+        self.of_a_place(&Question::Reported(folder.clone()), |question| {
+            self.lately(question, since)
+        })
+    }
+
+    /// What the search `of` met, for somebody to whom an answer from before `since` says nothing, also where the folder gives
+    /// none now. It asks no disk.
+    ///
+    /// # Errors
+    ///
+    /// Where nobody knows it, or not for the last minute though the folder gives answers ([`LATELY`]).
+    pub fn searched(
+        &self,
+        of: &Search,
+        since: Option<Timestamp>,
+    ) -> Result<Known<Arc<Tape>>, Unread> {
+        let question = Question::Search(of.clone());
+        let not_read = || NotRead {
+            at: question.path().to_owned(),
+            why: None,
+        };
+        let known = self.lately(&question, since).and_then(|known| {
+            let is_before = is_past(since, self.now()).is_some_and(|since| known.brought < since);
+            let given = match known.given {
+                Answer::Tape(tape) if !is_before => tape,
+                _ => return Err(not_read()),
+            };
+            Ok(Known {
+                given,
+                brought: known.brought,
+                is_silent: known.is_silent,
+            })
+        });
+        known.map_err(|not| self.unread(&question, not))
+    }
+
+    /// What the search `of` met last, however long ago that is, for whoever only shows it. It is asked again meanwhile.
+    pub fn remembers(&self, of: &Search) -> Option<Known<Arc<Tape>>> {
+        let known = self.known(&Question::Search(of.clone())).ok()?;
+        let Answer::Tape(given) = known.given else {
+            return None;
+        };
+        Some(Known {
+            given,
+            brought: known.brought,
+            is_silent: known.is_silent,
+        })
+    }
+
+    /// Has the search `of` made anew behind whoever asks, since it asks for something else now than what it met. Nobody knows it
+    /// until then.
+    pub fn again(&self, of: &Search) -> Unread {
+        let question = Question::Search(of.clone());
+        let mut state = lock(&self.of.state);
+        let place = self.of.place(&mut state, &question);
+        state.wants(place, &question, self.now());
+        self.of.start(&mut state);
+        drop(state);
+        let not = NotRead {
+            at: question.path().to_owned(),
+            why: None,
+        };
+        self.unread(&question, not)
+    }
+
+    /// Has all of `of` searched now, each anew, and waits until that is done, as [`Picture::until`] does.
+    pub fn brings(&self, of: &[Search], within: Duration) {
+        let began = self.now();
+        self.until((began, within), || {
+            let unread = (of.iter()).filter_map(|of| self.searched(of, Some(began)).err());
+            unread
+                .max_by_key(|unread| unread.may_come)
+                .map_or(Ok(()), Err)
+        });
+    }
+
+    /// The same as [`Picture::reported_since`], with what may still come where nobody knows it.
+    ///
+    /// # Errors
+    ///
+    /// Where nobody knows it.
+    pub fn reported_or_not(
+        &self,
+        folder: &Reported,
+        since: Option<Timestamp>,
+    ) -> Result<Known<Resolution>, Unread> {
+        let known = self.reported_since(folder, since);
+        known.map_err(|not| self.unread(&Question::Reported(folder.clone()), not))
+    }
+
+    /// What is so now of a question of which nobody knew the answer a moment ago. All of it is of one moment, also why:
+    /// another word may have come since `not`.
+    fn unread(&self, question: &Question, not: NotRead) -> Unread {
+        let mut state = lock(&self.of.state);
+        let place = self.of.place(&mut state, question);
+        state.is_missed(place, question);
+        let why = state.says(question).err().and_then(|now| now.why);
+        let not = NotRead { why, ..not };
+        Unread {
+            not,
+            is_silent: state.is_silent(place),
+            is_unheard: state.is_unheard(place),
+            may_come: state.may_come(place),
+        }
+    }
+
+    /// The silence of now, for whoever begins to make something of many folders. Nothing is in it yet.
+    pub fn silence(&self) -> Silence {
+        let state = lock(&self.of.state);
+        Silence {
+            pass: state.last.pass,
+            count: state.count,
+            places: BTreeMap::new(),
+        }
+    }
+
+    /// Notes in `silence` that the search `of` gave no answer.
+    pub fn is_without(&self, silence: &mut Silence, of: &Search) {
+        let mut state = lock(&self.of.state);
+        let place = self.of.place(&mut state, &Question::Search(of.clone()));
+        silence.places.insert(place, state.is_silent(place));
+    }
+
+    /// Whether nothing of `silence` gave an answer since it began, or may give one now. It is so for one pass at most, as what
+    /// nobody asks for any more is not asked again.
+    pub fn is_still(&self, silence: &Silence) -> bool {
+        let state = lock(&self.of.state);
+        let mut places = silence.places.iter();
+        silence.pass == state.last.pass
+            && places.all(|(id, was_silent)| state.is_as_it_was(*id, (silence.count, *was_silent)))
     }
 
     /// Whether the folder of a session gives no answer now, and not only none yet: itself, a folder over it, or the one to which a
@@ -340,18 +583,26 @@ impl Picture {
         folder: &Folder,
         beside: &Folder,
     ) -> Result<Known<Resolution>, NotRead> {
-        self.lately(&Question::Named(folder.clone(), beside.clone()))
+        let named = Question::Named(folder.clone(), beside.clone());
+        self.of_a_place(&named, |question| self.lately(question, None))
     }
 
     /// What is known of the folder of a session, where that is of now. A session keeps the project that it begins with, and
     /// something else may have come to stand in the folder since somebody asked for it. So an older answer is none and is
     /// asked for anew, but for a folder that gives none now: there the last one stands, until the folder is asked again and
-    /// answers ([`AGAIN`]). One from after now is an older one too, as the clock was set back since.
-    fn lately(&self, question: &Question) -> Result<Known<Resolution>, NotRead> {
-        let known = self.of_a_place(question)?;
+    /// answers ([`AGAIN`]). One from after now is an older one too, as the clock was set back since. So is one from before
+    /// `since`, the time at which the session began. A session that began after now says nothing, for the same reason.
+    fn lately(
+        &self,
+        question: &Question,
+        since: Option<Timestamp>,
+    ) -> Result<Known<Answer>, NotRead> {
+        let known = self.known(question)?;
         let kept = &self.of;
         let now = kept.clock.now();
-        let is_of_now = known.brought <= now && between(known.brought, now) <= LATELY;
+        let is_of_now = known.brought <= now
+            && between(known.brought, now) <= LATELY
+            && is_past(since, now).is_none_or(|since| known.brought >= since);
         if known.is_silent || is_of_now {
             return Ok(known);
         }
@@ -366,8 +617,12 @@ impl Picture {
         })
     }
 
-    fn of_a_place(&self, question: &Question) -> Result<Known<Resolution>, NotRead> {
-        let known = self.known(question)?;
+    fn of_a_place(
+        &self,
+        question: &Question,
+        known: impl FnOnce(&Question) -> Result<Known<Answer>, NotRead>,
+    ) -> Result<Known<Resolution>, NotRead> {
+        let known = known(question)?;
         let given = match known.given {
             Answer::Resolution(given) => given,
             _ => Resolution::default(),
@@ -399,22 +654,71 @@ impl Picture {
     /// Reads the whole folder `folder` now, and waits for it at most `within`, and [`WITHIN`] in any case. Where it is
     /// silent already it waits for nothing.
     pub fn look(&self, folder: &Path, within: Duration) -> Looked {
-        self.looks(folder, None, within)
+        self.looks((folder, By::Given), &[], within)
     }
 
     /// The same for the folder of a session, so that [`Picture::reported`] knows it then.
     pub fn look_at(&self, folder: &Reported, within: Duration) -> Looked {
         let asked = Question::Reported(folder.clone());
-        self.looks(asked.path(), Some(&asked), within)
+        self.looks((asked.path(), By::Given), &[&asked], within)
     }
 
-    fn looks(&self, folder: &Path, asked: Option<&Question>, within: Duration) -> Looked {
+    /// The same, with the search for the checkouts of the session, so that [`Picture::searched`] knows that too.
+    pub fn look_all_over(&self, folder: &Reported, within: Duration) -> Looked {
+        let asked = Question::Reported(folder.clone());
+        let search = Question::Search(Search::of_a_session(folder));
+        let by = self.of.world.by(&asked);
+        self.looks((asked.path(), by), &[&asked, &search], within)
+    }
+
+    /// Makes the search `of` now, as [`Picture::look`] reads a folder.
+    pub fn looks_for(&self, of: &Search, within: Duration) -> Looked {
+        let search = Question::Search(of.clone());
+        self.looks(
+            (search.path(), self.of.world.by(&search)),
+            &[&search],
+            within,
+        )
+    }
+
+    /// Waits until `known` says that all is known, for as long after `began` as `within` says, and [`WITHIN`] in any case, and
+    /// no longer once no answer may come without a long wait. `known` asks the memory, so what it misses is brought.
+    pub fn until(
+        &self,
+        (began, within): (Timestamp, Duration),
+        known: impl Fn() -> Result<(), Unread>,
+    ) {
+        let within = within.min(self.of.bounds.within);
+        loop {
+            let state = lock(&self.of.state);
+            let turns = state.turns;
+            drop(state);
+            let Err(unread) = known() else {
+                return;
+            };
+            let left = within.saturating_sub(between(began, self.now()));
+            let state = lock(&self.of.state);
+            // Where a reading ended since, it may have been the one that was missed.
+            if left.is_zero() || !unread.may_come && state.turns == turns {
+                return;
+            }
+            let waited =
+                (self.of.came).wait_timeout_while(state, left, |state| state.turns == turns);
+            let (state, waited) = waited.unwrap_or_else(PoisonError::into_inner);
+            drop(state);
+            if waited.timed_out() {
+                return;
+            }
+        }
+    }
+
+    fn looks(&self, (folder, by): (&Path, By), asked: &[&Question], within: Duration) -> Looked {
         let now = self.of.clock.now();
         let mut state = lock(&self.of.state);
-        let place = state.place(folder, By::Given);
+        let place = state.place(folder, by);
         state.is_overdue(now);
         state.touches(place);
-        if let Some(asked) = asked {
+        for asked in asked {
             state.wants(place, asked, now);
         }
         let reading = state.wants_whole(place, now);
@@ -469,7 +773,7 @@ impl Kept {
         let known = state.last.place_of(question);
         let place = known.unwrap_or_else(|| {
             let path = question.path();
-            let is_itself = question.is_of_the_ingest();
+            let is_itself = question.is_of_the_path();
             let own = if is_itself { path } else { self.place_of(path) };
             state.place(own, self.world.by(question))
         });
@@ -572,6 +876,11 @@ impl Answers for Memory {
     fn answer(&self, question: Question) -> Result<Answer, NotRead> {
         self.of.known(&question).map(|known| known.given)
     }
+}
+
+/// The time `since`, where it is none after `now`.
+fn is_past(since: Option<Timestamp>, now: Timestamp) -> Option<Timestamp> {
+    since.filter(|since| *since <= now)
 }
 
 /// The time from `earlier` to `now`, and none where the clock was set back meanwhile.

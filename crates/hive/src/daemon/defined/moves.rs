@@ -653,9 +653,18 @@ impl Moves {
         folder: &Folder,
         beside: &Folder,
     ) -> bool {
-        let path = Spelling::of(system, folder);
-        let (files, path) = (self.files.as_ref(), Path::new(path.text()));
-        let reached = kept::reached(files, self, (system, beside), path);
+        self.reaches_by(self.files.as_ref(), (system, beside), folder)
+    }
+
+    /// The same by what `files` say.
+    pub(super) fn reaches_by(
+        &self,
+        files: &dyn Files,
+        by: (System, &Folder),
+        folder: &Folder,
+    ) -> bool {
+        let path = Spelling::of(by.0, folder);
+        let reached = kept::reached(files, self, by, Path::new(path.text()));
         matches!(reached, file::Reached::At(_))
     }
 
