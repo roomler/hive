@@ -33,6 +33,7 @@ fn look(began: u64, grown: &[&str], whole: bool) -> Look {
         began: minute(began),
         ended: minute(began + 1),
         whole,
+        is_cut: false,
         records: Read::default(),
     }
 }

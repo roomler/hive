@@ -488,6 +488,7 @@ fn the_tick_keeps_what_the_records_named() {
         began: minute(0),
         ended: minute(0),
         whole: true,
+        is_cut: false,
         records: hive_claude::sessions::Read {
             records: vec![record(52, 7, "one", minute(0))],
             ..hive_claude::sessions::Read::default()

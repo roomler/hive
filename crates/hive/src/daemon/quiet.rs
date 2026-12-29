@@ -164,6 +164,8 @@ pub struct Look {
     /// its parts, the importer said nothing that went wrong, and the list and each listed folder
     /// that is there read.
     pub whole: bool,
+    /// Whether it ended at a part that the keeper refused, and so before the transcripts behind that one. It is not whole then.
+    pub is_cut: bool,
     /// The records of the live processes of the harness that the part read after the tick, in the
     /// profiles whose transcripts it follows (`watch.rs`, The records).
     pub records: Read,

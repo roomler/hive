@@ -353,6 +353,7 @@ fn tick(importer: &mut Importer, keeper: &mut Keeper) -> importer::Ticked {
         began,
         ended,
         whole,
+        is_cut: keeper.refused,
         records: listed
             .map(|listed| records(&listed, &keeper.names))
             .unwrap_or_default(),

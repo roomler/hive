@@ -2229,6 +2229,7 @@ fn a_look_names_the_sessions_that_it_read_on_in_and_whether_it_was_whole() {
         tick(importer, kept);
         let told = looks.looks.lock().unwrap_or_else(PoisonError::into_inner);
         let look = told.last().expect("a tick tells its look").clone();
+        assert_eq!(look.is_cut, kept.refused, "a part was refused");
         (look.grown.into_iter().collect::<Vec<_>>(), look.whole)
     };
     assert_eq!(
@@ -2286,10 +2287,9 @@ fn a_look_is_whole_only_where_the_list_and_each_listed_folder_read() {
     let whole = |importer: &mut Importer, kept: &mut Keeper| {
         let ticked = tick(importer, kept);
         let told = looks.looks.lock().unwrap_or_else(PoisonError::into_inner);
-        (
-            told.last().expect("a tick tells its look").whole,
-            ticked.said.len(),
-        )
+        let look = told.last().expect("a tick tells its look");
+        assert!(!look.is_cut, "it came to every transcript");
+        (look.whole, ticked.said.len())
     };
     assert_eq!(whole(&mut importer, &mut kept), (true, 0), "the first read");
     // A listed path that is a file and no folder.

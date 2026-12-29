@@ -158,6 +158,103 @@ fn a_session_with_a_worker_is_filed_by_its_own_folder() {
     }
 }
 
+/// The writer of a store that keeps nothing while `is_full` says so.
+struct Full {
+    through: Arc<dyn Write>,
+    is_full: Arc<AtomicBool>,
+}
+
+impl Write for Full {
+    fn write(&self, job: PartJob) -> Result<(), NotWritten> {
+        self.through.write(job)
+    }
+
+    fn hand(&self, handing: Handing) -> Result<Observed, NotWritten> {
+        if self.is_full.load(Ordering::SeqCst) {
+            return Err(NotWritten::Store(StoreError::new("the disk is full")));
+        }
+        self.through.hand(handing)
+    }
+
+    fn leaves(&self, lines: &[u8]) -> bool {
+        self.through.leaves(lines)
+    }
+
+    fn ask_shadow(&self) {
+        self.through.ask_shadow();
+    }
+
+    fn flight(&self) -> Arc<Flight> {
+        self.through.flight()
+    }
+
+    fn looked(&self, look: Look) {
+        self.through.looked(look);
+    }
+}
+
+/// Eight sessions are left for their folder, each with a worker in another one, and their transcripts rest. Then the store keeps
+/// nothing for longer than the daemon remembers a file that is gone, so each tick ends at the transcript of one more session. Once
+/// the store and then the folder are back, each session still has the project of its own folder and not that of its worker.
+#[test]
+fn a_store_that_is_full_for_minutes_files_no_session_by_its_worker() {
+    let of = |name: &str| recording(&format!("release-2.1.347/{name}"));
+    let own = String::from_utf8(all_in(SHOP, &of("i1-sitting"))).expect("a text");
+    let worker = String::from_utf8(all_in(TILL, &of("i1-sitting-worker"))).expect("a text");
+    let (home, path) = listed("import-left-full", own.as_bytes());
+    let recorded = session_of(own.as_bytes());
+    let writes = |session: &str, own: &str| {
+        let path = path.with_file_name(format!("{session}.jsonl"));
+        std::fs::write(path, own.replace(&recorded, session)).expect("it is written");
+    };
+    let named = |n: usize| format!("{}{n:02x}", &recorded[..recorded.len() - 2]);
+    std::fs::remove_file(&path).expect("it is named anew");
+    for n in 1..=8 {
+        let session = named(n);
+        writes(&session, &own);
+        let below = path.with_file_name(&session).join("subagents");
+        std::fs::create_dir_all(&below).expect("the folder is made");
+        let worker = worker.replace(&recorded, &session);
+        std::fs::write(below.join("agent-a0a0000aaa0000c3d.jsonl"), worker).expect("it is written");
+    }
+    let mut daemon = Daemon::of(home, true);
+    let is_full = Arc::new(AtomicBool::new(false));
+    daemon.kept.writer = Arc::new(Full {
+        through: Arc::clone(&daemon.kept.writer),
+        is_full: Arc::clone(&is_full),
+    });
+    daemon.case.disk.turns(SHOP, Some(Does::Hangs));
+    let ticks = |daemon: &mut Daemon, ticks: u64, hangs: bool| {
+        for _ in 0..ticks {
+            let ticked = tick(&mut daemon.importer, &mut daemon.kept);
+            assert_eq!(
+                daemon.kept.refused,
+                is_full.load(Ordering::SeqCst),
+                "{ticked:?}"
+            );
+            daemon.case.is_back(TILL);
+            daemon.passes_by(5_020, hangs);
+        }
+    };
+    ticks(&mut daemon, importer::HEAD_TICKS, true);
+    assert_eq!(logged(&daemon.hub).len(), 0, "each of them waits");
+    // It comes before the others in the walk, so a tick that ends there looks at none of them.
+    writes(&named(0), &own.replace(SHOP, TILL));
+    is_full.store(true, Ordering::SeqCst);
+    ticks(&mut daemon, 8 * importer::HEAD_TICKS, true);
+    is_full.store(false, Ordering::SeqCst);
+    ticks(&mut daemon, 2 * importer::HEAD_TICKS, true);
+    daemon.case.disk.turns(SHOP, None);
+    daemon.case.is_at_rest();
+    ticks(&mut daemon, 3 * importer::HEAD_TICKS, false);
+    let runs = logged(&daemon.hub).into_iter();
+    let runs = runs.filter(|event| event["kind"] == "run.started");
+    let projects: Vec<Value> = runs.map(|event| event["data"]["project"].clone()).collect();
+    let of = |at: u8| json!(format!("019af463-8f9b-7001-8203-04050607080{at}"));
+    let count = |project: &Value| projects.iter().filter(|one| *one == project).count();
+    assert_eq!((count(&of(0)), count(&of(1))), (8, 1), "{projects:?}");
+}
+
 /// The daemon stops while a transcript is left. The tick ends at the next part of lines, as it does at any other one.
 #[test]
 fn a_tick_over_what_was_left_ends_as_the_daemon_stops() {

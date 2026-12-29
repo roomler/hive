@@ -444,6 +444,58 @@ fn a_file_that_is_gone_holds_no_other_one_up() {
     assert!(node.imports_lines(&second), "{RULES}");
 }
 
+/// The transcripts of two sessions begin with the same line, as those of two sessions that go on from one summary. Neither takes
+/// the place of the other, and neither goes with the other one.
+#[test]
+fn files_that_begin_alike_have_a_place_each() {
+    let begins = "{\"type\":\"summary\",\"summary\":\"pears\",\"leafUuid\":\"p-0\"}\n";
+    let line = |session: &str, folder: &str| format!("{}\n", Node::line_of(session, folder));
+    let first = format!("{begins}{}", line(SESSION, AWAY));
+    let other = format!("{begins}{}", line(OTHER, HERE));
+    let worker = Node::line_of_a_worker(HERE);
+    let mut node = Node::new(Some(Does::Hangs));
+    assert!(!node.imports_lines(first.as_bytes()), "{RULES}");
+    assert!(!node.imports_lines(other.as_bytes()), "{RULES}");
+    node.case.is_back(HERE);
+    assert!(!node.imports_lines(&worker), "it goes behind: {RULES}");
+    assert!(node.imports_lines(other.as_bytes()), "{RULES}");
+    assert!(
+        !node.imports_lines(&worker),
+        "it goes behind still: {RULES}"
+    );
+    node.is_back();
+    assert!(node.takes(first.as_bytes()), "{RULES}");
+    assert!(node.takes(&worker), "{RULES}");
+
+    // One that holds what stood in both has the first of the two places, and waits for neither.
+    let mut node = Node::new(None);
+    for lines in [&first, &other] {
+        assert!(!node.imports_lines(lines.as_bytes()), "{RULES}");
+    }
+    node.case.is_at_rest();
+    let both = first + &line(OTHER, HERE);
+    assert!(node.imports_lines(both.as_bytes()), "{RULES}");
+}
+
+/// The store keeps nothing for a while, so each tick ends at the first part that it hands and comes to no file behind that. The files
+/// that are left keep their places meanwhile. A part that is refused for good holds nobody up for good all the same.
+#[test]
+fn a_file_keeps_its_place_while_the_looks_are_cut_short() {
+    let mut node = Node::new(Some(Does::Hangs));
+    let second = Node::line_of_a_worker(HERE);
+    assert!(!node.imports(), "{RULES}");
+    assert!(!node.imports_lines(&second), "{RULES}");
+    node.case.is_back(HERE);
+    looks_as(&mut node, FORGOTTEN_AFTER * (CUT_SHORT - 1), true);
+    assert!(
+        !node.imports_lines(&second),
+        "it goes behind still: {RULES}"
+    );
+    looks_as(&mut node, FORGOTTEN_AFTER, true);
+    assert!(!node.leaves(&second), "{RULES}");
+    assert!(node.imports_lines(&second), "{RULES}");
+}
+
 /// The file of the session is written anew while it is left, with fewer lines than before. It keeps its place, and waits for nothing
 /// of what stood in it.
 #[test]
@@ -905,6 +957,11 @@ fn lines_of_two_sessions_are_left_once() {
 
 /// The importer looks at its transcripts so many times.
 fn looks(node: &mut Node, looks: u64) {
+    looks_as(node, looks, false);
+}
+
+/// The same, each look cut short where `is_cut` says so.
+fn looks_as(node: &mut Node, looks: u64, is_cut: bool) {
     for _ in 0..looks {
         let at = Timestamp::from_unix_millis(START).expect("a time");
         node.hub.hub.looked(Look {
@@ -914,7 +971,8 @@ fn looks(node: &mut Node, looks: u64) {
             left: Default::default(),
             began: at,
             ended: at,
-            whole: true,
+            whole: !is_cut,
+            is_cut,
             records: Default::default(),
         });
     }

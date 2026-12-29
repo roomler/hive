@@ -4642,6 +4642,7 @@ mod tests {
             began: minute(minutes),
             ended: minute(minutes),
             whole: true,
+            is_cut: false,
             records: hive_claude::sessions::Read {
                 records: vec![record(52, 7, "one", minute(5))],
                 ..hive_claude::sessions::Read::default()
@@ -4761,6 +4762,7 @@ mod tests {
             began: minute(minutes),
             ended: minute(minutes),
             whole: true,
+            is_cut: false,
             records: hive_claude::sessions::Read {
                 records,
                 elsewhere: 1,
@@ -5086,6 +5088,7 @@ mod tests {
             began: clock.now(),
             ended: clock.now(),
             whole: true,
+            is_cut: false,
             records: hive_claude::sessions::Read::default(),
         });
         let ended = |hubbed: &Hubbed<Costly>| -> Vec<String> {
@@ -5294,6 +5297,7 @@ mod tests {
             began: minute(minutes),
             ended: minute(minutes),
             whole: true,
+            is_cut: false,
             records: hive_claude::sessions::Read::default(),
         };
         hubbed.hub.looked(look(0, &["one", "two", "three"]));
