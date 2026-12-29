@@ -58,11 +58,17 @@
 //!
 //! The importer reads at most [`PARTS_MOST`] parts of one file on one tick, so that a long history
 //! is read over several ticks while the other files go on. A refusal of the keeper, a busy queue or
-//! a stopping store, ends the tick, and the next one tries again from what the importer holds.
+//! a stopping store, ends the tick, and the next one tries again from what the importer holds. A
+//! keeper may also leave one transcript for later ([`NotNow`]): the tick then reads nothing more of
+//! that file and goes on with the others, and a later tick asks the keeper once more, from the
+//! part that it did not take. To ask is to read that part again, with the head of the file, and for
+//! the choice of a file its first part too. A part is as long as its longest line may be. So each of
+//! the first [`HEAD_TICKS`] ticks asks, and from then on one in [`HEAD_TICKS`], each such transcript on
+//! a tick of its own.
 //!
-//! A file that did not grow costs a tick no read: its head is read on one tick in [`HEAD_TICKS`],
-//! each transcript on a tick of its own among them, so that a file replaced by another of the same
-//! length is read again within a minute.
+//! A file that did not grow, and of which nothing was left so, costs a tick no read: its head is read
+//! on one tick in [`HEAD_TICKS`], each transcript on a tick of its own among them, so that a file
+//! replaced by another of the same length is read again within a minute.
 //!
 //! The judgements keep the answer of their look over the accounts of the user database for
 //! [`PROGRESS_TICKS`] ticks ([`folders::Looks`]), so that a tick makes no look for each folder.
@@ -355,7 +361,8 @@ pub trait Keep {
     /// adapter gave, the body of one event `import.progressed`, in one batch. It calls `progress`
     /// once, after the adapter and before the append. It gives what the adapter gave once the batch
     /// is kept, and an error where it is not, in which case nothing of it is kept. That error is
-    /// [`DaemonStops`] where it takes no part any more since the daemon stops.
+    /// [`DaemonStops`] where it takes no part any more since the daemon stops, and [`NotNow`] where
+    /// it takes this part at a later tick.
     fn take(&mut self, part: Part<'_>, progress: Progressing) -> io::Result<Observed>;
 }
 
@@ -386,6 +393,34 @@ impl DaemonStops {
     }
 }
 
+/// Why a keeper takes one part later while nothing failed: what it needs to know for it is not known
+/// yet. The parts behind it in the same file wait with it, and no other transcript does. This holds
+/// for a part without a line too, which carries a progress alone. Wrapped in another error it is an
+/// error like any other.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NotNow;
+
+impl fmt::Display for NotNow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the part is taken at a later tick")
+    }
+}
+
+impl std::error::Error for NotNow {}
+
+impl From<NotNow> for io::Error {
+    fn from(later: NotNow) -> Self {
+        Self::other(later)
+    }
+}
+
+impl NotNow {
+    /// Whether `error` is this one.
+    pub fn is(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
 /// What a tick did.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Ticked {
@@ -393,6 +428,9 @@ pub struct Ticked {
     pub parts: u64,
     /// The bytes that the tick read of the transcripts, through their handles.
     pub read: u64,
+    /// The transcripts, by their keys, of which the keeper left something for later ([`NotNow`]), also
+    /// where it was not asked on this tick.
+    pub left: BTreeSet<String>,
     /// What the importer has to say, each once, but that the tick ended early for want of open files
     /// or memory, which each such tick says.
     pub said: Vec<String>,
@@ -435,6 +473,9 @@ pub struct Importer {
     /// The files whose first part named no session when a tick tried them for their session, each
     /// with its length then: tried again where the length changed or the head is due.
     nameless: BTreeMap<Identity, u64>,
+    /// The transcripts of which the keeper left something for later, by their keys, each with the tick
+    /// at which it did so first.
+    left: BTreeMap<String, u64>,
     /// The ticks so far.
     ticks: u64,
     /// What was said and has not gone right since.
@@ -511,6 +552,7 @@ impl Importer {
             others: BTreeSet::new(),
             twice: BTreeSet::new(),
             nameless: BTreeMap::new(),
+            left: BTreeMap::new(),
             ticks: 0,
             said: BTreeSet::new(),
             looks: folders::Looks::default(),
@@ -893,6 +935,7 @@ impl Importer {
                     .is_some_and(|binding| binding.identity == found.identity);
             if !(taken || bound)
                 || self.others.contains(&(found.identity, key.clone()))
+                || self.rests(key)
                 || !done.insert(found.identity)
             {
                 continue;
@@ -909,6 +952,7 @@ impl Importer {
                 .get(key)
                 .is_some_and(|left| left.marked)
                 || self.memory.marked.contains(&found.identity);
+            let kept_before = ticked.parts;
             let (through, followed) = if marked {
                 self.take_back(&readers[at], keep, found, key, &mut ticked)
             } else {
@@ -962,7 +1006,13 @@ impl Importer {
             if (refused.is_some() || left_marked) && !self.write_memory(&mut ticked) {
                 stalled = true;
             }
-            if let Err(error) = followed {
+            let is_left = followed.as_ref().is_err_and(NotNow::is);
+            if ticked.parts > kept_before || !is_left {
+                self.left.remove(key);
+            }
+            if is_left {
+                self.left.entry(key.clone()).or_insert(self.ticks);
+            } else if let Err(error) = followed {
                 stopped = Some(error);
                 break;
             }
@@ -970,6 +1020,11 @@ impl Importer {
             if desk.wants() {
                 break;
             }
+        }
+        if !self.left.is_empty() {
+            let there: BTreeSet<&String> = keys.iter().collect();
+            self.left.retain(|key, _| there.contains(key));
+            ticked.left = self.left.keys().cloned().collect();
         }
         let mut findings = self.findings(
             &walks,
@@ -1054,7 +1109,7 @@ impl Importer {
     /// done, of the files `files` that its walks `walks` found, whose keys are `keys` and whose
     /// readers are `readers`. A transcript of which no file is bound, refused or marked is left out,
     /// but one of which a file was found that the tick did not get to, where it ended before the last
-    /// of them, as `short` says, or that another program holds.
+    /// of them, as `short` says, that another program holds, or that the keeper left for later.
     fn findings(
         &self,
         walks: &[(PathBuf, Walked)],
@@ -1074,7 +1129,7 @@ impl Importer {
                 if self.memory.marked.contains(&found.identity) || reader.refused.borrow().is_some()
                 {
                     findings.insert(key.clone(), Finding::Refused);
-                } else if short || reader.held.get() {
+                } else if short || reader.held.get() || self.left.contains_key(key) {
                     findings.entry(key.clone()).or_insert(Finding::NotLooked);
                 }
                 continue;
@@ -1146,7 +1201,8 @@ impl Importer {
     /// judgement rests on nothing that changed since the first folder was listed loses its marks, and goes back to the line after the last that was
     /// handed on; any other keeps them, and is doubted no more. One that is gone waits for a later
     /// tick, and one that does not open or that its judgement refuses is marked by this look, as at
-    /// a read. A refusal of the keeper is the error.
+    /// a read. One whose progress the keeper leaves for later is doubted until then. A refusal of the
+    /// keeper is the error.
     fn settle(
         &mut self,
         first: &BTreeMap<Identity, usize>,
@@ -1189,7 +1245,11 @@ impl Importer {
                     .map(|(key, _)| key.clone())
                     .collect();
                 for key in &keys {
-                    self.go_back(reader, keep, key, ticked)?;
+                    match self.go_back(reader, keep, key, ticked) {
+                        // The doubt stays, and a later tick settles it.
+                        Err(error) if NotNow::is(&error) => continue 'files,
+                        went => went?,
+                    }
                     if reader.desk.wants() {
                         return Ok(());
                     }
@@ -1385,6 +1445,9 @@ impl Importer {
         }
         let mut chosen = BTreeMap::new();
         for key in order {
+            if self.rests(key) {
+                continue;
+            }
             let mut candidates = of.remove(key).unwrap_or_default();
             let hint = self.memory.bindings.get(key).map(|binding| &binding.hint);
             if let Some(hinted) = candidates
@@ -1451,7 +1514,9 @@ impl Importer {
         self.write_memory(&mut ticked);
         let keys: Vec<String> = self.progressed.0.keys().cloned().collect();
         for key in keys {
-            if let Err(error) = self.write_waiting(keep, &key, true) {
+            if let Err(error) = self.write_waiting(keep, &key, true)
+                && !NotNow::is(&error)
+            {
                 let line = format!("the store did not take the progress of an import: {error}");
                 self.say(&mut ticked, "keep", line);
                 break;
@@ -1537,7 +1602,7 @@ impl Importer {
     /// progress where it is due: the transcript of `key` that the session is bound to, or the file
     /// that takes it, where `taken` says so, whose head is held to the head of the file read
     /// before. Whether the read went through, so that the session is bound to the file, and the
-    /// refusal of the keeper as the error.
+    /// refusal of the keeper, or that it left a part for later, as the error.
     fn follow(
         &mut self,
         files: &Reader<'_>,
@@ -1556,9 +1621,10 @@ impl Importer {
         // The progress after the last part kept.
         let mut last_kept = progress.clone();
         let mut kept_parts = 0;
-        let (mut gone, mut failed, mut ended) = (false, false, false);
+        let (mut gone, mut failed, mut ended, mut later) = (false, false, false, false);
         let topic = format!("transcript {key}");
-        let same = if taken || (self.ticks + spread(key)).is_multiple_of(HEAD_TICKS) {
+        let is_left = self.left.contains_key(key);
+        let same = if taken || is_left || (self.ticks + spread(key)).is_multiple_of(HEAD_TICKS) {
             SameLength::ReadHead
         } else {
             SameLength::Trust
@@ -1654,6 +1720,10 @@ impl Importer {
                                 "the keeper kept a part without asking for its progress",
                             ));
                         }
+                        (Err(error), _) if NotNow::is(&error) => {
+                            later = true;
+                            break Ok(());
+                        }
                         (Err(error), _) => break Err(error),
                     }
                 }
@@ -1672,10 +1742,10 @@ impl Importer {
         };
         // A read goes through where it kept a part, or where it ended clean: not where a judgement
         // refused it, its lines named another session, the file went, it could not be read, or the
-        // keeper refused its first part. A read that did not end clean moves the progress no
-        // further than its last part kept.
+        // keeper refused its first part or left it for later. A read that did not end clean moves the
+        // progress no further than its last part kept.
         let passed_over = files.refused.borrow().is_some() || self.others.contains(&other);
-        let clean = !passed_over && kept.is_ok() && !gone && !failed;
+        let clean = !passed_over && !later && kept.is_ok() && !gone && !failed;
         if clean {
             self.progressed.0.insert(key.to_owned(), progress);
         } else if kept_parts > 0 {
@@ -1692,6 +1762,11 @@ impl Importer {
                     self.ended.insert(key.to_owned());
                 }
             });
+        let written = if later {
+            written.and(Err(NotNow.into()))
+        } else {
+            written
+        };
         (through, written)
     }
 
@@ -1708,6 +1783,14 @@ impl Importer {
             &format!("others {}", transcript.path.display()),
             line,
         );
+    }
+
+    /// Whether nothing of the transcript `key` is read on this tick, since the keeper left it a while
+    /// ago (the module doc, how much a tick reads).
+    fn rests(&self, key: &str) -> bool {
+        let is_long = |since: &u64| self.ticks.saturating_sub(*since) >= HEAD_TICKS;
+        self.left.get(key).is_some_and(is_long)
+            && !(self.ticks + spread(key)).is_multiple_of(HEAD_TICKS)
     }
 
     /// Whether the progress of `key` may be written now: it never was by this importer, or the
@@ -2371,6 +2454,337 @@ mod tests {
             let mut kept = Lines::default();
             assert_eq!(start(&mut kept).tick(&mut kept).parts, 1);
             assert_eq!(kept.0, [one]);
+        }
+    }
+
+    /// A keeper that says of each part whether it takes it now, and keeps the lines of those that it took. A part without a
+    /// line carries a progress alone.
+    struct Asked<'a> {
+        says: &'a dyn Fn(&str) -> io::Result<()>,
+        asked: usize,
+        /// How often it was asked for a progress alone.
+        alone: usize,
+        lines: String,
+        bodies: Vec<Value>,
+    }
+
+    impl<'a> Asked<'a> {
+        fn new(says: &'a dyn Fn(&str) -> io::Result<()>) -> Self {
+            Self {
+                says,
+                asked: 0,
+                alone: 0,
+                lines: String::new(),
+                bodies: Vec::new(),
+            }
+        }
+    }
+
+    impl Keep for Asked<'_> {
+        fn stored(&mut self, _: &str) -> io::Result<Vec<Value>> {
+            Ok(self.bodies.clone())
+        }
+
+        fn take(&mut self, part: Part<'_>, progress: Progressing) -> io::Result<Observed> {
+            let lines = String::from_utf8(part.bytes.to_vec()).unwrap();
+            self.asked += usize::from(!lines.is_empty());
+            self.alone += usize::from(lines.is_empty());
+            (self.says)(&lines)?;
+            let observed = Observed::default();
+            let body = progress(&observed);
+            body.as_ref().map_or(Ok(()), taken)?;
+            self.bodies.extend(body);
+            self.lines += &lines;
+            Ok(observed)
+        }
+    }
+
+    /// A home whose importer follows `count` transcripts, and the paths of them in the order of a tick.
+    fn followed(name: &str, count: usize) -> (Home, Vec<PathBuf>) {
+        let home = Home::new(name).unwrap();
+        let project = home.folder().join("projects").join("p-one");
+        std::fs::create_dir_all(&project).unwrap();
+        assert!(folders::add(home.folder(), "claude-code", project.parent().unwrap()).unwrap());
+        let path = |n| project.join(format!("10000000-0000-4000-8000-{n:012}.jsonl"));
+        (home, (0..count).map(path).collect())
+    }
+
+    /// The key of the transcript at `path`, which is one of a session.
+    fn key_of(path: &Path) -> String {
+        path.file_stem().unwrap().to_str().unwrap().to_owned()
+    }
+
+    /// What the readers hear of the transcript `key` in `home`.
+    fn heard(home: &Home, key: &str) -> Finding {
+        let places = super::super::find::of(home.folder(), "claude-code");
+        places.unwrap().find(key)
+    }
+
+    /// Line `n` of the transcript at `path`, so long that no other one goes in a part with it.
+    fn alone(path: &Path, n: usize) -> String {
+        let pad = " ".repeat(BOUNDS.part / 2);
+        String::from_utf8(line(path, &format!(",\"n\":{n},\"pad\":\"{pad}\""))).unwrap()
+    }
+
+    /// The keeper takes the first line of a transcript and leaves the second for later. Every other transcript is read
+    /// on the same tick. Once the keeper takes it, the transcript goes on from there, in its order and with nothing
+    /// twice, also where a daemon started meanwhile and where the file grew.
+    #[test]
+    fn a_transcript_that_waits_for_the_keeper_holds_up_no_other_and_loses_nothing() {
+        let (home, paths) = followed("import-importer-later", 3);
+        let lines = |path: &Path, ns: std::ops::Range<usize>| -> String {
+            ns.map(|n| alone(path, n)).collect()
+        };
+        for (path, first) in paths.iter().zip([1, 1, 2]) {
+            std::fs::write(path, lines(path, first..4)).unwrap();
+        }
+        let waits = std::cell::Cell::new(true);
+        // The second line of the first file, and the first one of the last file.
+        let left = [&paths[0], &paths[2]].map(|path| {
+            let whole = alone(path, 2);
+            whole.split_once(",\"pad").unwrap().0.to_owned()
+        });
+        let says = |lines: &str| {
+            let is_one = left.iter().any(|left| lines.starts_with(left));
+            if waits.get() && is_one {
+                return Err(NotNow.into());
+            }
+            Ok(())
+        };
+        let mut keep = Asked::new(&says);
+        for restarts in 0..3 {
+            let mut importer =
+                Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+            for _ in 0..2 {
+                assert_eq!(importer.tick(&mut keep).said, Vec::<String>::new());
+            }
+            let taken = [lines(&paths[0], 1..2), lines(&paths[1], 1..4)].concat();
+            assert_eq!(keep.lines.len(), taken.len(), "{restarts} starts");
+            assert!(keep.lines == taken, "{restarts} starts");
+            // The session is bound by the first part that was kept of its transcript.
+            let of = [0, 1, 2].map(|at| heard(&home, &key_of(&paths[at])));
+            assert!(
+                matches!(&of, [Finding::At(_), Finding::At(_), Finding::NotLooked]),
+                "{restarts} starts: {of:?}"
+            );
+        }
+        append(&paths[0], alone(&paths[0], 4).as_bytes());
+        waits.set(false);
+        keep.lines.clear();
+        let mut importer =
+            Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+        importer.tick(&mut keep);
+        let rest = [lines(&paths[0], 2..5), lines(&paths[2], 2..4)].concat();
+        assert!(keep.lines == rest, "what was left goes on in its order");
+        let asked = keep.asked;
+        importer.tick(&mut keep);
+        assert_eq!(keep.asked, asked, "nothing is read twice");
+    }
+
+    /// A transcript that the keeper left is there. So who looks for it hears that it was not looked at yet, and not that there
+    /// is none: for a session without a file and for a worker of one that has its own, also on a tick that asks for neither.
+    #[test]
+    fn a_transcript_that_waits_for_the_keeper_is_not_told_as_missing() {
+        let (home, paths) = followed("import-importer-told", 2);
+        let (session, worker) = (key_of(&paths[0]), "a0000000000000001");
+        let subagents = paths[0].with_extension("").join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        let of_the_worker = subagents.join(format!("agent-{worker}.jsonl"));
+        std::fs::write(&paths[0], line(&paths[0], ",\"n\":1")).unwrap();
+        for path in [&paths[1], &of_the_worker] {
+            std::fs::write(path, line(path, ",\"n\":2")).unwrap();
+        }
+        let waits = std::cell::Cell::new(true);
+        let says = |lines: &str| {
+            if waits.get() && lines.contains("\"n\":2") {
+                return Err(NotNow.into());
+            }
+            Ok(())
+        };
+        let mut keep = Asked::new(&says);
+        let mut importer =
+            Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+        let left = [format!("{session}.{worker}"), key_of(&paths[1])];
+        for tick in 0..3 * HEAD_TICKS {
+            let ticked = importer.tick(&mut keep);
+            assert_eq!(ticked.said, Vec::<String>::new());
+            assert!(ticked.left.iter().eq(&left), "{tick}: {:?}", ticked.left);
+            for key in &left {
+                assert_eq!(heard(&home, key), Finding::NotLooked, "{tick}: {key}");
+            }
+            assert!(matches!(heard(&home, &session), Finding::At(_)), "{tick}");
+        }
+        let places = super::super::find::of(home.folder(), "claude-code").unwrap();
+        assert_eq!(places.workers(&session).len(), 1, "the worker is named");
+        // One whose file is gone waits for nothing.
+        std::fs::remove_file(&paths[1]).unwrap();
+        let ticked = importer.tick(&mut keep);
+        assert!(ticked.left.iter().eq(&left[..1]), "{:?}", ticked.left);
+        std::fs::write(&paths[1], line(&paths[1], ",\"n\":2")).unwrap();
+        waits.set(false);
+        let mut ticked = Ticked::default();
+        for _ in 0..HEAD_TICKS {
+            ticked = importer.tick(&mut keep);
+        }
+        assert!(ticked.left.is_empty(), "{:?}", ticked.left);
+        for key in &left {
+            assert!(matches!(heard(&home, key), Finding::At(_)), "{key}");
+        }
+    }
+
+    /// The keeper may leave a part without a line too. The progress that it carries waits then by itself: the tick goes on to
+    /// the other transcripts and says nothing, and so does the stop.
+    #[test]
+    fn a_progress_that_waits_for_the_keeper_holds_up_no_other() {
+        let (home, paths) = followed("import-importer-alone", 2);
+        for path in &paths {
+            std::fs::write(path, [alone(path, 1), alone(path, 2)].concat()).unwrap();
+        }
+        let waits = std::cell::Cell::new(true);
+        let says = |lines: &str| {
+            if waits.get() && lines.is_empty() {
+                return Err(NotNow.into());
+            }
+            Ok(())
+        };
+        let mut keep = Asked::new(&says);
+        let mut importer =
+            Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+        importer.tick(&mut keep);
+        assert_eq!((keep.asked, keep.bodies.len()), (4, 2), "the premise");
+        let last = alone(&paths[1], 3);
+        append(&paths[1], last.as_bytes());
+        let ticked = importer.tick(&mut keep);
+        assert_eq!(ticked.said, Vec::<String>::new());
+        assert!(
+            ticked.left.iter().eq([&key_of(&paths[0])]),
+            "{:?}",
+            ticked.left
+        );
+        assert!(keep.lines.ends_with(&last), "the other one is read");
+        // After a while each is asked for once in a minute.
+        for _ in 0..HEAD_TICKS + 1 {
+            importer.tick(&mut keep);
+        }
+        let before = keep.alone;
+        for _ in 0..HEAD_TICKS {
+            importer.tick(&mut keep);
+        }
+        assert_eq!(keep.alone - before, 2);
+        assert_eq!(importer.stop(&mut keep).said, Vec::<String>::new());
+        assert_eq!(keep.bodies.len(), 2, "each progress waits");
+        waits.set(false);
+        let mut ticked = Ticked::default();
+        for _ in 0..HEAD_TICKS {
+            ticked = importer.tick(&mut keep);
+        }
+        assert!(ticked.left.is_empty(), "{:?}", ticked.left);
+        assert_eq!(keep.bodies.len(), 4, "each is kept");
+    }
+
+    /// A session has its file, and the keeper leaves the rest of it. After a minute it is asked for once in a minute. Once a part
+    /// is kept and the next one is left, that is another wait: each tick asks again.
+    #[test]
+    fn a_transcript_that_goes_on_waits_anew() {
+        let (home, paths) = followed("import-importer-anew", 1);
+        let path = &paths[0];
+        let whole = [1, 2, 3].map(|n| alone(path, n));
+        std::fs::write(path, whole.concat()).unwrap();
+        let kept = std::cell::Cell::new(1);
+        let says = |lines: &str| {
+            if whole[kept.get()..].iter().any(|one| lines == one) {
+                return Err(NotNow.into());
+            }
+            Ok(())
+        };
+        let mut keep = Asked::new(&says);
+        let mut importer =
+            Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+        let mut asks = |keep: &mut Asked<'_>| {
+            let before = keep.asked;
+            importer.tick(keep);
+            keep.asked - before
+        };
+        assert_eq!(asks(&mut keep), 2, "the first is kept");
+        for _ in 1..HEAD_TICKS {
+            assert_eq!(asks(&mut keep), 1);
+        }
+        let of_a_minute: usize = (0..HEAD_TICKS).map(|_| asks(&mut keep)).sum();
+        assert_eq!(of_a_minute, 1);
+        kept.set(2);
+        let ticks = (0..HEAD_TICKS).find(|_| asks(&mut keep) == 2);
+        assert!(ticks.is_some(), "the second is kept");
+        for _ in 1..HEAD_TICKS {
+            assert_eq!(asks(&mut keep), 1);
+        }
+    }
+
+    /// A file that was written again in place with the same length is known by its head alone. Once the keeper left it, each
+    /// tick finds it so and asks for it, as for any other.
+    #[test]
+    fn a_file_written_again_in_place_waits_for_the_keeper_as_any_other() {
+        let (home, paths) = followed("import-importer-in-place", 1);
+        let path = &paths[0];
+        std::fs::write(path, line(path, ",\"n\":1")).unwrap();
+        let says = |lines: &str| {
+            if lines.contains("\"n\":2") {
+                return Err(NotNow.into());
+            }
+            Ok(())
+        };
+        let mut keep = Asked::new(&says);
+        let mut importer =
+            Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+        importer.tick(&mut keep);
+        std::fs::write(path, line(path, ",\"n\":2")).unwrap();
+        for _ in 0..HEAD_TICKS {
+            if keep.asked == 1 {
+                importer.tick(&mut keep);
+            }
+        }
+        assert_eq!(keep.asked, 2, "the premise: its head was read");
+        for asked in 3..6 {
+            assert_eq!(importer.tick(&mut keep).left.len(), 1);
+            assert_eq!(keep.asked, asked);
+        }
+    }
+
+    /// Where the keeper leaves many transcripts, a tick asks it once for each, and after a minute it asks for each on one tick
+    /// in that many. What it reads of each that it asks for is bounded, however long they are, and it reads none of the others.
+    /// An error that is not this one ends the tick at the first, also with the same words.
+    #[test]
+    fn a_tick_asks_once_for_each_transcript_that_waits() {
+        type Why = fn() -> io::Error;
+        let words: Why = || io::Error::other(NotNow.to_string());
+        for (why, most) in [((|| NotNow.into()) as Why, 40), (words, 1)] {
+            let (home, paths) = followed("import-importer-many", 40);
+            for path in &paths {
+                std::fs::write(path, [alone(path, 1), alone(path, 2)].concat()).unwrap();
+            }
+            let says = |_: &str| Err(why());
+            let mut keep = Asked::new(&says);
+            let mut importer =
+                Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+            // The part, and before it the head and what the choice of the file reads.
+            let of_one = u64::try_from(2 * BOUNDS.part + BOUNDS.head).unwrap();
+            let mut tick = || {
+                let before = keep.asked;
+                let read = importer.tick(&mut keep).read;
+                let asked = keep.asked - before;
+                let bound = of_one * u64::try_from(asked).unwrap();
+                // An error ends the tick after it chose the file of each.
+                assert!(read <= bound || most == 1, "{read} for {asked}");
+                asked
+            };
+            for _ in 0..HEAD_TICKS {
+                assert_eq!(tick(), most, "{}", why());
+            }
+            if most > 1 {
+                for _ in 0..2 {
+                    let asked: Vec<usize> = (0..HEAD_TICKS).map(|_| tick()).collect();
+                    assert_eq!(asked.iter().sum::<usize>(), most, "{asked:?}");
+                }
+            }
         }
     }
 
@@ -3629,34 +4043,41 @@ mod tests {
     }
 
     /// The binding moves with a read alone: a copy chosen while the bound file is away, whose read
-    /// a judgement refuses, does not take the session over, so the bound file that comes back is
-    /// read on, and the copy is passed over.
+    /// a judgement refuses or whose lines the keeper leaves for later, does not take the session
+    /// over, so the bound file that comes back is read on, and the copy is passed over.
     #[test]
     fn a_binding_moves_with_a_read_and_not_with_a_choice() {
-        let home = Home::new("import-importer-moves").unwrap();
-        let (projects, session, mut kept, mut importer) = read_once(&home, "p-one");
-        let aside = home.folder().join("aside.jsonl");
-        std::fs::rename(&session, &aside).unwrap();
-        let copy = projects.join("p-two").join(SESSION);
-        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-        std::fs::copy(&aside, &copy).unwrap();
-        append(&copy, &line(&copy, ",\"n\":2"));
-        // The read of its first line passes, and the read of the follower is refused.
-        let judge = Refusing::new(vec![copy.clone()], 3);
-        assert_eq!(
-            told(importer.tick_by(&mut kept, &judge)),
-            (0, vec![refused(&copy, &projects)])
-        );
-        std::fs::rename(&aside, &session).unwrap();
-        append(&session, &line(&session, ",\"n\":2"));
-        assert_eq!(
-            told(importer.tick_by(&mut kept, &judge)),
-            (1, vec![twice(&copy, &session)])
-        );
-        assert_eq!(
-            kept.0,
-            [1, 2].map(|n| line(&session, &format!(",\"n\":{n}")))
-        );
+        for is_left in [false, true] {
+            let home = Home::new("import-importer-moves").unwrap();
+            let (projects, session, mut kept, mut importer) = read_once(&home, "p-one");
+            let aside = home.folder().join("aside.jsonl");
+            std::fs::rename(&session, &aside).unwrap();
+            let copy = projects.join("p-two").join(SESSION);
+            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            std::fs::copy(&aside, &copy).unwrap();
+            append(&copy, &line(&copy, ",\"n\":2"));
+            // The read of its first line passes, and the read of the follower is refused.
+            let judge = Refusing::new(vec![copy.clone()], 3);
+            if is_left {
+                let mut later = TakesNone(|| NotNow.into());
+                assert_eq!(told(importer.tick(&mut later)), (0, vec![]));
+            } else {
+                assert_eq!(
+                    told(importer.tick_by(&mut kept, &judge)),
+                    (0, vec![refused(&copy, &projects)])
+                );
+            }
+            std::fs::rename(&aside, &session).unwrap();
+            append(&session, &line(&session, ",\"n\":2"));
+            assert_eq!(
+                told(importer.tick_by(&mut kept, &judge)),
+                (1, vec![twice(&copy, &session)])
+            );
+            assert_eq!(
+                kept.0,
+                [1, 2].map(|n| line(&session, &format!(",\"n\":{n}")))
+            );
+        }
     }
 
     /// The judgement of the system, which refuses each folder and each file at a path of the grants
@@ -6712,6 +7133,13 @@ mod tests {
         assert_eq!(world.tick().0, 0);
         std::fs::remove_dir(beside).unwrap();
         starts(&mut world, listed);
+        assert_eq!(whole(&mut world, &paths), left_lines(&paths));
+        // A keeper that leaves every part for later: nothing went wrong, and each doubt stays until it takes them.
+        let (mut world, paths, listed) = left_at_the_limit("import-older-waits");
+        let mut later = TakesNone(|| NotNow.into());
+        let ticked = world.importer.tick_by(&mut later, &world.grants);
+        assert_eq!((ticked.parts, ticked.said), (0, Vec::new()));
+        world.importer.first_listed = listed;
         assert_eq!(whole(&mut world, &paths), left_lines(&paths));
         let (mut world, paths, listed) = left_at_the_limit("import-older-killed");
         assert_eq!(world.killed(), cfg!(unix));
