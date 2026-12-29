@@ -58,6 +58,11 @@
 //!   other one gives the project its first place.
 //! - A project whose parent no file declares has no place yet, so none is kept, and a session that takes the
 //!   parent out of its file ends the wait for it.
+//! - A link in the place of a checkout leads to another one whose file does not load, and the registry has the first
+//!   one's file still. The person may be asked by that, and once more when the file that does not load is mended.
+//! - A link in the place of a checkout leads to a clone of it that takes a new id, and the person says that it moved.
+//!   Their word is for that place too ([`Places::names`]). Where the checkout comes back there with the id that it always
+//!   had, its work waits for their word once more.
 //! - Once the person said that a project is gone whose checkout takes another id now, a session that was filed
 //!   under the old project starts no worker any more: its launches wait until it ends. A new session there is
 //!   one of the project that the file names.
@@ -350,7 +355,9 @@ impl Places {
         self.let_go.contains(checkout)
     }
 
-    /// The places once `snapshot` was seen, `unfiled` being the project for unfiled work.
+    /// The places once `snapshot` was seen, `unfiled` being the project for unfiled work. A note of a link may be older than
+    /// the snapshot, as where a session or a call of a worker comes to a checkout that took the place of the link before a
+    /// scan does. Two checkouts that are roots both are two, so neither learns from the file of the other.
     fn after(&self, snapshot: &Snapshot, unfiled: ProjectId) -> Self {
         let says = Says::of(snapshot);
         let taken = self.taken(snapshot);
@@ -370,7 +377,13 @@ impl Places {
         }
         for (checkout, declares) in declaring(snapshot) {
             let Some(declares) = declares else { continue };
-            let names = self.names(&checkout);
+            let is_root = |one: &Path| {
+                let one = Root::Repository(one.to_owned());
+                snapshot.roots().contains(&one)
+            };
+            let mut names = self.names(&checkout);
+            let others = names.iter().skip(1).position(|one| is_root(one));
+            names.truncate(others.map_or(names.len(), |at| at + 1));
             for one in &names {
                 after.let_go.remove(*one);
             }
@@ -663,9 +676,23 @@ impl Moves {
         (changed, is_counted)
     }
 
+    /// Notes again where each link leads of which that is noted. A scan does so before it reads the files, and so does
+    /// whoever reads them between two scans.
+    fn notes_again(&self) {
+        let files = self.files.as_ref();
+        let Some(beside) = kept::beside(files, &self.home) else {
+            return;
+        };
+        for one in self.places().led.keys() {
+            let reached = kept::reached(files, self, (System::here(), &beside), one);
+            self.notes(files, one, &reached);
+        }
+    }
+
     /// Reads the files of every root again now, and has the next scan give the hub what they define. Whether they were
     /// read to the end ([`Moves::scan`]), for which it tries a few times.
     pub(super) fn reads_again(&self) -> bool {
+        self.notes_again();
         (0..TRIES).any(|_| {
             let (changed, is_counted) = self.scan(self.files.as_ref());
             if let Some(changed) = changed {

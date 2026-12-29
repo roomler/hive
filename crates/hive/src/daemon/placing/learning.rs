@@ -26,8 +26,11 @@
 //!   run below it, until something stands there as its files are read for a worker of that run ([`Unlearned::found`]).
 //!   So a place at which nothing stood is looked at once more in the same reading, and so is one whose own checkout is
 //!   no root, as where the main checkout alone stands: one look that failed, as at a mark beside a link of the person
-//!   (`super::near`), leaves nothing. A place that lies on another machine by its text is looked at once, since each look
-//!   at one that is away may wait for that machine. The text does not tell a share that the person mounted.
+//!   (`super::near`), leaves nothing there. One that failed at a project below another one of the same checkout is not
+//!   seen: the run counts in the outer project then, and in the inner one only where it is filed under that or a worker of
+//!   it is placed later. A place that lies on another machine by its text is looked at once, since each look at one that is
+//!   away may wait for that machine. The text does not tell a share that the person mounted, nor that a look asks the
+//!   machine of the person's folder, where that is another one and a link stands on the way: each of these is asked twice.
 //! - **The runs above a launch** are asked once more at each launch into a run below them, where no file of their
 //!   project was read ([`Unlearned::again`]): their folder may be there again by now, or have its file. It says
 //!   whether one of them has a cap, and nobody else reads it, since a folder without a file is no root of the
@@ -445,8 +448,6 @@ mod tests {
         texts.into()
     }
 
-    /// Of two runs that were not asked the one is named whose folder nobody knows, by the log or as the last reading was
-    /// at it, and not the one that only waits. The run of the budget goes before both.
     /// Each look at a place on a machine that is away may wait for it, so such a place is looked at once.
     #[test]
     fn a_place_is_looked_at_again_on_this_node_alone() {
@@ -497,6 +498,8 @@ mod tests {
         }
     }
 
+    /// Of two runs that were not asked the one is named whose folder nobody knows, by the log or as the last reading was
+    /// at it, and not the one that only waits. The run of the budget goes before both.
     #[test]
     fn a_run_whose_folder_nobody_knows_is_named_before_one_that_waits() {
         for (silent, waits) in [((12, 7), (13, 8)), ((13, 8), (12, 7))] {

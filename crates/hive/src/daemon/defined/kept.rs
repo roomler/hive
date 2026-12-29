@@ -1147,7 +1147,7 @@ fn asked_of(recorded: &Mutex<Recorded>) -> MutexGuard<'_, Recorded> {
 }
 
 /// The folder of the home as the system resolves it, or `None` where it is no text.
-fn beside(files: &dyn Files, home: &Path) -> Option<Folder> {
+pub(super) fn beside(files: &dyn Files, home: &Path) -> Option<Folder> {
     let resolved = files.canonical(home);
     folder(resolved.as_deref().unwrap_or(home))
 }
