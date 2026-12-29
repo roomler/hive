@@ -1028,9 +1028,11 @@ fn lies_in(snapshot: &Snapshot, file: &str) -> LiesIn {
 }
 
 /// Whether `problem` says that a file or a folder is not read: a folder that cannot be listed is a
-/// warning, and a file that does not load is an error.
+/// warning, and a file that does not load is an error. An error of a file that loads all the same
+/// ([`Problem::is_of_a_file_that_loads`]) keeps nothing of it from being read.
 fn stops(problem: &Problem) -> bool {
-    problem.severity == Severity::Error || problem.code == Code::Unreadable
+    let is_error = problem.severity == Severity::Error && !problem.is_of_a_file_that_loads();
+    is_error || problem.code == Code::Unreadable
 }
 
 /// The text of a path: its names joined by `/`.

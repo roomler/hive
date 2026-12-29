@@ -1019,6 +1019,19 @@ fn every_file_that_may_declare_a_rule_reads_or_the_whole_does_not() {
     }
 }
 
+/// A file whose limit is wider than one above it loads, so the rules of its project go on answering.
+#[test]
+fn an_error_of_a_file_that_loads_all_the_same_stops_no_rule() {
+    let of = |code| Problem::error("project.toml", 5, 1, code, "x");
+    assert!(!stops(&of(Code::WiderLimit)));
+    for code in [Code::WrongValue, Code::DuplicateId, Code::Unreadable] {
+        assert!(stops(&of(code)), "{code:?}");
+    }
+    let warned = |code| Problem::warning("project.toml", 5, 1, code, "x");
+    assert!(stops(&warned(Code::Unreadable)));
+    assert!(!stops(&warned(Code::Elsewhere)));
+}
+
 /// A file of another kind declares no rule and no project, so it stops none where it does not load.
 #[test]
 fn a_file_of_another_kind_that_does_not_load_is_not_named() {
