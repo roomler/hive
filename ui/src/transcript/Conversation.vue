@@ -240,8 +240,11 @@ const start = computed(() => {
 </template>
 
 <style>
-/* The list keeps the place of the person itself, and the browser does not move the page beside it. */
-:root:has(.conversation) { overflow-anchor: none; scroll-padding: 4em 0 5em; }
+/* The list keeps the place of the person itself, and the browser does not move the page beside it. With the root alone
+ * Chromium and Firefox still move the page near its end, and with every element they do not. WebKit obeys the root. In
+ * a dialog over the page nothing but the browser keeps the place, so it is left out. */
+:root:has(.conversation), :root:has(.conversation) :not(dialog, dialog *) { overflow-anchor: none; }
+:root:has(.conversation) { scroll-padding: 4em 0 5em; }
 .conversation { --top: 2.25em; max-width: 72rem; }
 /* One line that stays in sight: the way back, and whose words these are. */
 .conversation .top { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 0 1em; height: var(--top); background: var(--surface); border-bottom: 1px solid var(--line); white-space: nowrap; }

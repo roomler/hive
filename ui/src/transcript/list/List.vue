@@ -224,10 +224,24 @@ function freed(): void {
   reading.freed();
 }
 
-/** The person used a key, the wheel, a finger or a pointer, which may move the page. */
-function uses(): void {
+/** Where the finger was last, from the top of the window. */
+let finger = 0;
+
+/** Whether the wheel or a finger turns the page down. */
+function turnsDown(event: Event): boolean {
+  if (event.type === "wheel") return !(event as WheelEvent).ctrlKey && (event as WheelEvent).deltaY > 0;
+  if (!("touches" in event)) return false;
+  const was = finger;
+  finger = (event as TouchEvent).touches[0]?.clientY ?? 0;
+  return event.type === "touchmove" && finger < was;
+}
+
+/** The person used a key, the wheel, a finger or a pointer, which may move the page. A turn down where the end is in
+ * sight moves nothing, so no scroll tells of it. A key that would do so is the browser's, and is not read here. */
+function uses(event: Event): void {
   used = clock.now();
   freed();
+  if (list.value !== null && turnsDown(event)) reading.down(port);
 }
 
 /** Goes to the start of the page, or to its end and follows it. */
@@ -245,7 +259,7 @@ const MOVES = ["wheel", "touchstart", "touchmove", "pointerdown", "click"] as co
 
 /** Goes to the start of the page or to its end, where the key says so. */
 function pressed(event: KeyboardEvent): void {
-  uses();
+  uses(event);
   const place = goesTo(event, event.target instanceof Element && event.target.closest(TAKES) !== null);
   if (place === null || list.value === null) return;
   event.preventDefault();
