@@ -38,6 +38,7 @@ use hive_core::id::NodeId;
 use hive_vault::backends::system::{self, SystemPlace};
 use hive_vault::backends::{Backend, BackendError, Interaction};
 use hive_vault::folder::Keys;
+use hive_vault::handles::EntryName;
 use hive_vault::vault::{Opening, Vault, VaultError};
 
 use crate::daemon::home::read_own;
@@ -435,14 +436,29 @@ pub fn said(error: &VaultError) -> String {
             entry,
             removal,
         } => format!(
-            "{}; the store did not remove the entry {entry} ({removal}): no handle names it, and \
-             it may hold the value until it is removed with the store's own tool",
-            said(error)
+            "{}; the store did not remove the entry {entry} ({removal}): {}",
+            said(error),
+            kept_in(entry)
         ),
-        VaultError::Stays { entry, removal } => format!(
-            "the store did not remove the entry {entry} ({removal}): no handle names it, and it \
-             may hold the value until it is removed with the store's own tool"
-        ),
+        VaultError::Stays { entry, removal } | VaultError::KeyStays { entry, removal, .. } => {
+            format!(
+                "the store did not remove the entry {entry} ({removal}): {}",
+                kept_in(entry)
+            )
+        }
+        VaultError::Unread { why, entries } => {
+            let mut words = format!(
+                "the book of the vault did not write ({why}) and does not read now, so it may hold \
+                 this change or not, and nothing was removed from a store"
+            );
+            if !entries.is_empty() {
+                words.push_str(&format!(
+                    "; the book may name the entry {}, so remove none before it reads again",
+                    entries.join(" or the entry ")
+                ));
+            }
+            words
+        }
         VaultError::Stands {
             error,
             before,
@@ -454,9 +470,9 @@ pub fn said(error: &VaultError) -> String {
                 error => said(error),
             };
             let mut words = format!(
-                "the store did not remove the entry {entry} of the key of the matcher that this \
-                 change replaced ({removal}), and the change was not taken back ({why}): it stands \
-                 in the vault, and the log holds no event of it"
+                "the store did not remove the entry {entry} ({removal}): {}; the change was not \
+                 taken back ({why}): it stands in the vault, and the log holds no event of it",
+                kept_in(entry)
             );
             if let Some(before) = before {
                 words.push_str(&format!(
@@ -485,6 +501,20 @@ pub fn said(error: &VaultError) -> String {
         VaultError::NoEntropy => "the system gave no randomness".to_owned(),
         VaultError::Folder(why) => (*why).to_owned(),
         VaultError::Matcher(why) => format!("{why}: run hive secrets check"),
+    }
+}
+
+/// What the entry `entry` that a store did not remove may hold, by its name: a value, or a key of the
+/// matcher, whose name after the id of the vault no handle has ([`EntryName::MATCHER`]).
+fn kept_in(entry: &str) -> &'static str {
+    let account = entry.split('/').nth(2).unwrap_or_default();
+    let of = account.split_once('.').map_or(account, |(of, _)| of);
+    if of == EntryName::MATCHER {
+        "it is a key of the matcher that nothing uses any more, and it holds no value; remove it \
+         with the store's own tool"
+    } else {
+        "no handle names it, and it may hold the value until it is removed with the store's own \
+         tool"
     }
 }
 

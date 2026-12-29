@@ -207,12 +207,22 @@ fn listed(world: &dyn World, streams: &mut Streams<'_>) -> Result<Code, Ended> {
 }
 
 /// `hive secrets check`: reads each guarded value once, takes its prints again, and says what
-/// each read and whether the matcher opens.
+/// each read and whether the matcher opens. A check that stands and left the entry of the key of the
+/// matcher before says all of that first, and then names the entry.
 fn checked(world: &dyn World, streams: &mut Streams<'_>) -> Result<Code, Ended> {
     let Some(vault) = standing(world, By::Person)? else {
         return write_out(streams, MATCHER_WHOLE);
     };
-    let checked = vault.check().map_err(|error| Ended::failed(said(&error)))?;
+    let (checked, stays) = match vault.check() {
+        Ok(checked) => (checked, None),
+        Err(error) => {
+            let words = said(&error);
+            match error {
+                VaultError::KeyStays { checked, .. } => (checked, Some(words)),
+                _ => return Err(Ended::failed(words)),
+            }
+        }
+    };
     let mut text = String::new();
     let mut all = true;
     for one in &checked {
@@ -235,6 +245,9 @@ fn checked(world: &dyn World, streams: &mut Streams<'_>) -> Result<Code, Ended> 
         }
     }
     write_out(streams, &text)?;
+    if let Some(stays) = stays {
+        return Err(Ended::failed(stays));
+    }
     Ok(if all { Code::Done } else { Code::Failed })
 }
 
@@ -520,7 +533,7 @@ fn finished(
         }
         Err(error) => (done.stays.to_owned(), Err(error)),
     };
-    let written = write_out(streams, &format!("{}{became}\n", done.what));
+    let written = write_out(streams, &format!("{}{became}{}\n", done.what, done.last));
     match (finish, unread) {
         (Ok(()), None) => written,
         (Ok(()), Some(unread)) => Err(Ended::failed(unread)),
@@ -531,7 +544,7 @@ fn finished(
 
 /// The value that a rotation or a removal switched away from, and the name of its entry, which no
 /// record names once the change stands.
-struct Left {
+pub(super) struct Left {
     /// The value, in words.
     value: &'static str,
     /// The name of its entry in its store.
@@ -554,9 +567,17 @@ struct Left {
 /// and the store kept the entry of the value that the change stored, the words of the vault name
 /// that entry.
 ///
+/// Where the write of the book failed and the book does not read after it, the words say that the
+/// change may stand, and name each entry that the book may name.
+///
 /// `log` says what the log holds of the change: no event where the daemon answered, and maybe
 /// none where it did not.
-fn not_taken_back(error: &VaultError, left: Option<&Left>, stored: bool, log: &str) -> String {
+pub(super) fn not_taken_back(
+    error: &VaultError,
+    left: Option<&Left>,
+    stored: bool,
+    log: &str,
+) -> String {
     let (overtaken, stays) = match error {
         VaultError::Overtaken(handle) => (handle, None),
         VaultError::Left {
@@ -569,6 +590,13 @@ fn not_taken_back(error: &VaultError, left: Option<&Left>, stored: bool, log: &s
         },
         VaultError::Stays { .. } => {
             return format!("The change was taken back, but not whole: {}", said(error));
+        }
+        VaultError::Unread { .. } => {
+            return format!(
+                "The change may not have been taken back: {}. Where the book holds the change, \
+                 {log} it.",
+                said(error)
+            );
         }
         _ => return stands(error, left, log),
     };
@@ -689,12 +717,17 @@ fn from_a_file(words: &[&str]) -> String {
 
 /// What a change that the daemon took says: `what` was done, and then `left` where the value that it
 /// switched away from left its store, and `stays` where the store did not remove it. A change that
-/// switched away from none says nothing more.
+/// switched away from none says nothing more. `last` ends what is said, whatever became of the entry.
 struct Done {
     what: String,
     left: &'static str,
     stays: &'static str,
+    last: &'static str,
 }
+
+/// What a removal ends with. The vault takes the value away from Hive alone: whoever holds a copy
+/// of it, as a session that got it, can use it until it is revoked where it was issued.
+const REVOKE: &str = " Where the value must no longer work, revoke it at its source.";
 
 /// What a change that the daemon took says.
 fn done_words(change: &Change) -> Done {
@@ -737,7 +770,16 @@ fn done_words(change: &Change) -> Done {
              key.",
         ),
     };
-    Done { what, left, stays }
+    let last = match change {
+        Change::Removed(_) => REVOKE,
+        Change::Added(_) | Change::Rotated { .. } | Change::Scoped { .. } => "",
+    };
+    Done {
+        what,
+        left,
+        stays,
+        last,
+    }
 }
 
 /// The handle as one segment of a path: every byte but a letter, a digit, `-`, `.`, `_` and `~`

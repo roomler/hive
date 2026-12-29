@@ -169,12 +169,31 @@ pub enum VaultError {
         /// Why the store did not remove it.
         removal: BackendError,
     },
-    /// A change finished, or was taken back, or a check took another key of the matcher, and the
-    /// store did not remove the entry that no record names any more ([`Vault::done`],
-    /// [`Vault::undo`], [`Vault::check`]). No delivery reads it, but what it keeps stays there
+    /// A change finished, or was taken back, and the store did not remove the entry that no record
+    /// names any more ([`Vault::done`], [`Vault::undo`]). No delivery reads it, but what it keeps stays there
     /// until the person removes the entry with the store's own tool.
     Stays {
         /// The name of the entry that stays, which holds nothing of what it keeps.
+        entry: String,
+        /// Why the store did not remove it.
+        removal: BackendError,
+    },
+    /// A write of the book failed, and the book did not read after it, so the change that it was
+    /// for may stand or not. No store was asked to remove anything.
+    Unread {
+        /// Why the write failed.
+        why: String,
+        /// The names of the entries of values that the change left, of which the book may name one:
+        /// the new value of an add or a rotation and the value before a rotation, or the value of a
+        /// removed handle.
+        entries: Vec<String>,
+    },
+    /// A check stands that took another key of the matcher, and the store did not remove the entry
+    /// of the one before, which nothing names any more ([`Vault::check`]).
+    KeyStays {
+        /// What the check found of each guarded handle, as it gives it where the entry goes.
+        checked: Vec<Checked>,
+        /// The name of the entry that stays, which holds no value.
         entry: String,
         /// Why the store did not remove it.
         removal: BackendError,
@@ -459,7 +478,8 @@ impl Vault {
     /// [`VaultError::Left`], which names the entry, or [`VaultError::Stands`] where it could not
     /// be taken back. Each other failure after the store was asked to
     /// write removes the entry as well, a write that the store says failed included, as it may
-    /// have failed after its file was in place; where the store does not remove the entry the add
+    /// have failed after its file was in place, but for a write of the book after which the book does
+    /// not read, which removes nothing and says [`VaultError::Unread`]; where the store does not remove the entry the add
     /// says [`VaultError::Left`]. Two adds of one handle therefore never leave the record of one
     /// over the value of the other, and no write of a store races a revoke.
     pub fn add(&self, add: Add, value: Secret) -> Result<Added, VaultError> {
@@ -521,6 +541,10 @@ impl Vault {
                 Ok(()) => Ok(Added { record }),
                 Err(kept) => Err(self.back_for(Change::Added(record), kept)),
             },
+            Err(VaultError::Unread { why, .. }) => Err(VaultError::Unread {
+                why,
+                entries: vec![entry.text()],
+            }),
             Err(error) => Err(taken_back(
                 store,
                 &entry,
@@ -638,7 +662,7 @@ impl Vault {
     /// A key that the store said is missing may be there all the same, where the store answered
     /// wrongly once. So the entry of a key that a new one replaced is removed once `known.json`
     /// records the new one, and where the store does not remove it the check, which stands, says
-    /// [`VaultError::Stays`] with its name.
+    /// [`VaultError::KeyStays`] with its name and with what the check found.
     pub fn check(&self) -> Result<Vec<Checked>, VaultError> {
         let book = self.book()?;
         let before = self.known_if_read()?;
@@ -725,9 +749,17 @@ impl Vault {
             .and_then(Known::key)
             .filter(|key| *key != id)
         {
-            self.backends
-                .forget_replaced_key(&self.id, KeyId::of_bytes(read), made.is_some())
-                .map_err(|(entry, removal)| VaultError::Stays { entry, removal })?;
+            let replaced = KeyId::of_bytes(read);
+            if let Err((entry, removal)) =
+                self.backends
+                    .forget_replaced_key(&self.id, replaced, made.is_some())
+            {
+                return Err(VaultError::KeyStays {
+                    checked,
+                    entry,
+                    removal,
+                });
+            }
         }
         Ok(checked)
     }
@@ -1027,11 +1059,26 @@ impl Vault {
         }
     }
 
-    /// Writes the book, under the lock that `_lock` shows is held.
+    /// Writes the book, under the lock that `_lock` shows is held. A write may fail once the file is
+    /// on its place ([`Files::write`]), and an entry that is then removed as one that no record
+    /// names may be the one in use. So after a write that failed the book is read once more, and
+    /// what stands there decides: the write is done where it is the new book, and is the error where
+    /// it is not. Where it does not read, the answer is [`VaultError::Unread`], and the caller
+    /// removes nothing.
     fn write_book(&self, book: &Book, _lock: &VaultLock) -> Result<(), VaultError> {
-        Ok(self
-            .files
-            .write(&self.folder.book(), &book.to_text(&self.id))?)
+        let (path, text) = (self.folder.book(), book.to_text(&self.id));
+        let Err(error) = self.files.write(&path, &text) else {
+            return Ok(());
+        };
+        match self.files.read(&path) {
+            Ok(there) if there == text => Ok(()),
+            Ok(_) => Err(error.into()),
+            Err(read) if read.kind() == io::ErrorKind::NotFound => Err(error.into()),
+            Err(_) => Err(VaultError::Unread {
+                why: error.to_string(),
+                entries: Vec::new(),
+            }),
+        }
     }
 
     /// The prints as `known.json` holds them now: none where there is no file. A file that does not
@@ -1185,9 +1232,11 @@ impl Vault {
         };
         let error = match self.undo(change) {
             Ok(()) => VaultError::Backend(removal.clone()),
-            // The book was switched back, or holds what another command left in it.
+            // The book was switched back, or holds what another command left in it, or does not
+            // tell whether it was switched back, which the error says.
             Err(
                 error @ (VaultError::Overtaken(_)
+                | VaultError::Unread { .. }
                 | VaultError::Left { .. }
                 | VaultError::Stays { .. }),
             ) => error,
