@@ -97,6 +97,7 @@ use serde_json::Value;
 
 use super::background::{Spawned, program, spawn_detached, started_below};
 use super::holder;
+use super::home::whole;
 use super::hook_key;
 use super::install::{self, ByEntry, Done, Entry, Installed, Locked, Warning};
 use super::kept::read_kept;
@@ -196,7 +197,7 @@ pub struct Run {
     pub detached: bool,
     /// The origin of a dev server of the web UI that the door admits.
     pub dev: Option<String>,
-    /// The home, named in place of `HIVE_HOME`.
+    /// The home, named in place of `HIVE_HOME`, as it was given: [`run`] makes it whole.
     pub home: Option<PathBuf>,
 }
 
@@ -257,11 +258,15 @@ pub fn run(
     };
     match command {
         Command::Run(run) => {
-            let config = Config {
-                home: run.home.unwrap_or_else(|| home.to_path_buf()),
-                until_stdin_ends: run.until_stdin_ends,
-                detached: run.detached,
-                dev: run.dev,
+            let config = match config_of(run, home) {
+                Ok(config) => config,
+                Err(error) => {
+                    let _ = writeln!(
+                        errors,
+                        "hive daemon: --home names a relative path, and the folder of this command is not known: {error}"
+                    );
+                    return ExitCode::FAILURE;
+                }
             };
             match listen::run(&config, Arc::new(SystemClock), Arc::new(SystemEntropy)) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -333,6 +338,16 @@ pub fn run(
             Err(_) => ExitCode::FAILURE,
         },
     }
+}
+
+/// How the daemon of `run` serves: in the home that `run` names, made whole ([`whole`]), or else in `home`.
+fn config_of(run: Run, home: &Path) -> io::Result<Config> {
+    Ok(Config {
+        home: run.home.map_or_else(|| Ok(home.to_path_buf()), whole)?,
+        until_stdin_ends: run.until_stdin_ends,
+        detached: run.detached,
+        dev: run.dev,
+    })
 }
 
 /// Whether the daemon of a home answers `GET /v1/installation` with the proof of its nonce, or says
@@ -2884,6 +2899,20 @@ mod tests {
     fn the_word_keep_names_the_keeper_of_a_session_and_stands_in_no_usage() {
         assert_eq!(Command::parse(&["keep"]), Some(Command::Keep));
         assert!(!USAGE.contains(KEEP));
+    }
+
+    /// The daemon hands its home on to the hooks of the sessions that it launches, which run in other
+    /// folders, so a relative `--home` is made whole before it serves.
+    #[test]
+    fn a_daemon_serves_a_relative_home_by_its_whole_path() {
+        let of = |words: &[&str], home: &Path| match Command::parse(words) {
+            Some(Command::Run(run)) => config_of(run, home).expect("a home").home,
+            other => panic!("no run in the foreground: {other:?}"),
+        };
+        let folder = std::env::current_dir().expect("the folder of the test");
+        let own = folder.join("own");
+        assert_eq!(of(&["--home", "there"], &own), folder.join("there"));
+        assert_eq!(of(&["--detached"], &own), own);
     }
 
     #[test]
