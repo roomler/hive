@@ -47,7 +47,8 @@ pub trait Files: Send + Sync {
     fn folder(&self, path: &Path) -> io::Result<()>;
 
     /// Writes the file whole beside its place, readable by its owner alone, and moves it onto its
-    /// place, so that a reader sees the old file or the new one and never a part.
+    /// place, so that a reader sees the old file or the new one and never a part. An error may come
+    /// after the move, as where the folder is not synced: the new file is then on its place.
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
 
     /// Writes a file that is not there yet, as [`Files::write`] does, and never in place of one:

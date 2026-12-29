@@ -569,6 +569,74 @@ fn a_vault_whose_key_material_another_may_read_reads_no_value() {
     joined.no_value_anywhere(&[("the words", &said)]);
 }
 
+/// A book that did not write and does not read may hold the change or not: the words say "may", name
+/// each entry that the book may name, and tell the person to remove none.
+#[test]
+fn a_change_that_may_stand_is_said_so_and_no_entry_is_called_unused() {
+    let words = |entries: &[&str]| {
+        super::said(&VaultError::Unread {
+            why: "the folder was not synced".to_owned(),
+            entries: entries.iter().map(|&entry| entry.to_owned()).collect(),
+        })
+    };
+    let said = words(&["hive/v/vault:acme/one.1", "hive/v/vault:acme/one.2"]);
+    for part in [
+        "the folder was not synced",
+        "it may hold this change or not",
+        "the entry hive/v/vault:acme/one.1 or the entry hive/v/vault:acme/one.2",
+        "remove none before it reads again",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!said.contains("no handle names it"), "{said}");
+    assert!(!words(&[]).contains("the entry"));
+}
+
+/// An entry that a store did not remove is said by what it holds: a value stays readable there, and
+/// a key of the matcher gives none.
+#[test]
+fn an_entry_that_stays_is_said_by_what_it_holds() {
+    let removal = BackendError::Failed("in use".to_owned());
+    let words = |entry: &str| {
+        let (entry, removal) = (entry.to_owned(), removal.clone());
+        [
+            VaultError::Left {
+                error: Box::new(VaultError::Busy),
+                entry: entry.clone(),
+                removal: removal.clone(),
+            },
+            VaultError::KeyStays {
+                checked: Vec::new(),
+                entry: entry.clone(),
+                removal: removal.clone(),
+            },
+            VaultError::Stays { entry, removal },
+        ]
+        .map(|error| super::said(&error))
+    };
+    for key in ["hive/v/matcher.0123", "hive/v/matcher"] {
+        for said in words(key) {
+            assert!(
+                said.contains(&format!("the entry {key} (the store refused: in use)"))
+                    && said.contains("holds no value")
+                    && !said.contains("may hold the value"),
+                "{said}"
+            );
+        }
+    }
+    for value in [
+        "hive/v/vault:matcher.0123",
+        "hive/v/vault:acme/matcher.0123",
+    ] {
+        for said in words(value) {
+            assert!(
+                said.contains("may hold the value") && !said.contains("holds no value"),
+                "{said}"
+            );
+        }
+    }
+}
+
 /// A change that could not be taken back is said to stand, and the words name what stays in the
 /// store: the entry of the key of the matcher, which holds no value, and the entry of the value
 /// before a rotation. They do not tell the person to run the command again.
@@ -586,15 +654,15 @@ fn a_change_that_stands_is_said_with_the_entries_that_stay() {
     let rotated = stands(Some("hive/v/acme/one.2"));
     for words in [&added, &rotated] {
         for part in [
-            "the entry hive/v/matcher.1 of the key of the matcher",
-            "the store refused: in use",
+            "the entry hive/v/matcher.1 (the store refused: in use)",
+            "it is a key of the matcher that nothing uses any more, and it holds no value; remove it",
             "it stands in the vault, and the log holds no event of it",
         ] {
             assert!(words.contains(part), "{part}: {words}");
         }
         assert!(!words.contains("run this one again"), "{words}");
     }
-    assert!(!added.contains("the value"), "{added}");
+    assert!(!added.contains("the value before"), "{added}");
     assert!(
         rotated.contains("the entry hive/v/acme/one.2 of the value before this change stays"),
         "{rotated}"

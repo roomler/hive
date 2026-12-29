@@ -143,8 +143,9 @@ impl Vault {
     /// switched under it, as the module doc says. The prints of the value before stay beside those
     /// of the new value until [`Vault::done`]. A rotation whose key of the matcher does not read,
     /// or is not the key of the prints, is refused as an add is. Each failure once the store was
-    /// asked to write removes the new entry again, a write that the store says failed included,
-    /// and where the store does not remove it the rotation says [`VaultError::Left`]. A rotation
+    /// asked to write removes the new entry again, a write that the store says failed included, but
+    /// for a write of the book after which the book does not read ([`VaultError::Unread`]), and
+    /// where the store does not remove it the rotation says [`VaultError::Left`]. A rotation
     /// whose new key of the matcher replaced one that the store does not remove is taken back as an
     /// add is, and says [`VaultError::Stands`] where it could not be. Where the
     /// value is in a store of the system that does not answer, the rotation says
@@ -206,6 +207,10 @@ impl Vault {
                     Err(kept) => Err(self.back_for(change, kept)),
                 }
             }
+            Err(VaultError::Unread { why, .. }) => Err(VaultError::Unread {
+                why,
+                entries: vec![entry.text(), self.entry_of(&before)],
+            }),
             Err(error) => Err(taken_back(
                 store,
                 &entry,
@@ -259,7 +264,8 @@ impl Vault {
         let mut book = self.book()?;
         let record = self.of_node(book.get(handle), handle)?;
         book.take(handle);
-        self.write_book(&book, &lock)?;
+        self.write_book(&book, &lock)
+            .map_err(|error| self.naming(error, &[&record]))?;
         Ok(Change::Removed(record))
     }
 
@@ -314,11 +320,14 @@ impl Vault {
     /// switched away from leaves its store: the change took the one record that named it out of
     /// the book under the lock, so no record names it, and none can again, as only the undo of
     /// this change would put that record back. Where the store does not remove it, the answer is
-    /// [`VaultError::Left`], which names it, so that no value stays in a store unnamed.
+    /// [`VaultError::Left`], which names it, so that no value stays in a store unnamed. Where the
+    /// write of the book failed and the book does not read after it, nothing is removed, and the
+    /// answer is [`VaultError::Unread`], which names each entry that the book may name.
     pub fn undo(&self, change: Change) -> Result<(), VaultError> {
         match change {
             Change::Added(record) => {
-                overtaken(self.switch(&record.handle, Some(&record), None, Printing::Take))?;
+                overtaken(self.switch(&record.handle, Some(&record), None, Printing::Take))
+                    .map_err(|error| self.naming(error, &[&record]))?;
                 self.unstore(&record)
             }
             Change::Rotated {
@@ -330,7 +339,7 @@ impl Vault {
                 match self.switch(&after.handle, Some(&after), Some(before.clone()), unjoin) {
                     Ok(()) => self.unstore(&after),
                     Err(VaultError::Raced(handle)) => Err(self.left_behind(handle, &before)),
-                    Err(error) => Err(error),
+                    Err(error) => Err(self.naming(error, &[&after, &before])),
                 }
             }
             Change::Scoped { before, after } => {
@@ -340,7 +349,7 @@ impl Vault {
                 let handle = record.handle.clone();
                 match self.switch(&handle, None, Some(record.clone()), Printing::Keep) {
                     Err(VaultError::Raced(handle)) => Err(self.left_behind(handle, &record)),
-                    switched => switched,
+                    switched => switched.map_err(|error| self.naming(error, &[&record])),
                 }
             }
         }
@@ -363,6 +372,23 @@ impl Vault {
                 entry: entry.text(),
                 removal,
             },
+        }
+    }
+
+    /// The name of the entry of `record`.
+    fn entry_of(&self, record: &Record) -> String {
+        EntryName::new(&self.id, &record.handle, &record.mark).text()
+    }
+
+    /// `error`, and where it is [`VaultError::Unread`], with the entries of `records`, of which the
+    /// book may name one.
+    fn naming(&self, error: VaultError, records: &[&Record]) -> VaultError {
+        match error {
+            VaultError::Unread { why, .. } => VaultError::Unread {
+                why,
+                entries: records.iter().map(|record| self.entry_of(record)).collect(),
+            },
+            error => error,
         }
     }
 

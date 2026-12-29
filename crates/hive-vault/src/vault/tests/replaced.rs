@@ -3,7 +3,9 @@
 //! `known.json` records is never removed, whatever another command does meanwhile, as the matcher
 //! would be closed and the prints of removed handles lost.
 
+use super::unsynced::{BOOK, Fails, FailsAt};
 use super::*;
+use crate::vault::Checked;
 
 /// What a store of a test does at a call, by the name of the call and of the entry, before the
 /// store answers: an error is then the answer.
@@ -211,6 +213,193 @@ fn an_entry_without_an_id_whose_key_is_replaced_goes() {
     }
 }
 
+/// A check whose new key replaced one that the store does not remove stands: it names the entry of
+/// the key, and gives what it found of each handle, those that did not read among them.
+#[test]
+fn a_check_that_leaves_the_key_before_still_says_what_each_handle_read() {
+    let kit = kit("replaced-check-stays");
+    let one = kit.add("acme/one", Delivery::Environment, everything(), 0);
+    let two = kit.add("acme/two", Delivery::Environment, everything(), 1);
+    let key = matcher_keys(&kit.kept).remove(0);
+    let record = kit.vault.record(&two).unwrap().unwrap();
+    let unread = EntryName::new(kit.vault.id(), &two, &record.mark).text();
+    let first = key.clone();
+    let vault = beside(
+        &kit,
+        6,
+        Box::new(move |call, entry| match call {
+            Call::Get if entry == first || entry == unread => Some(BackendError::Missing),
+            Call::Remove if entry == first => Some(stays()),
+            Call::Put | Call::Get | Call::Remove => None,
+        }),
+    );
+    let missing = Err(VaultError::Backend(BackendError::Missing));
+    let expected = VaultError::KeyStays {
+        checked: vec![
+            Checked {
+                handle: one,
+                read: Ok(()),
+            },
+            Checked {
+                handle: two,
+                read: missing,
+            },
+        ],
+        entry: key.clone(),
+        removal: stays(),
+    };
+    assert_eq!(vault.check(), Err(expected));
+    assert_ne!(recorded(&kit), key, "the check stands");
+}
+
+/// The answer to `command` where the store says wrongly that the key is missing and does not remove
+/// its entry, so that the add or the rotation is to be taken back, over `files`. `meanwhile` runs
+/// as the store refuses to remove the entry, and with `keeps` the store removes no value either.
+/// With it the vault and the entry of the key.
+fn to_be_taken_back(
+    command: Command,
+    files: Arc<dyn Files>,
+    keeps: bool,
+    meanwhile: impl FnOnce(&Kit) -> Box<dyn Fn() + Send + Sync>,
+) -> (Kit, String, Result<(), VaultError>) {
+    let (kit, key) = with_a_key("replaced-taken-back", command);
+    let (meanwhile, first) = (meanwhile(&kit), key.clone());
+    let hook: Hook = Box::new(move |call, entry| match call {
+        Call::Remove if entry == first => {
+            meanwhile();
+            Some(stays())
+        }
+        Call::Get if entry == first => Some(BackendError::Missing),
+        Call::Remove if keeps => Some(stays()),
+        Call::Put | Call::Get | Call::Remove => None,
+    });
+    let store = Hooked {
+        kept: Arc::clone(&kit.kept),
+        hook,
+    };
+    let root = kit.scratch.folder().root().to_path_buf();
+    let answer = command.run(&opened(&root, Box::new(store), files, 6), &kit);
+    (kit, key, answer)
+}
+
+/// Why a store of a test does not remove an entry.
+fn stays() -> BackendError {
+    BackendError::Failed("the entry stays".to_owned())
+}
+
+/// The entry of the value that the book of `kit` names for the handle [`own`], or none.
+fn in_the_book(kit: &Kit) -> Option<String> {
+    let record = kit.vault.record(&own()).unwrap()?;
+    Some(EntryName::new(kit.vault.id(), &own(), &record.mark).text())
+}
+
+/// A command that is told wrongly that the key is missing, and then does not record its own, as
+/// another command holds the vault or the disk is full, leaves the one recorded, which is the key
+/// in use.
+#[test]
+fn a_command_that_records_no_key_leaves_the_one_recorded() {
+    for command in [Command::Check, Command::Add, Command::Rotate] {
+        for full in [false, true] {
+            let (kit, key) = with_a_key("replaced-not-recorded", command);
+            let held = Arc::new(Mutex::new(None));
+            let (holds, folder, first) = (Arc::clone(&held), kit.scratch.folder(), key.clone());
+            let hook: Hook = Box::new(move |call, entry| {
+                if call == Call::Put && is_matcher_key(entry) && !full {
+                    *holds.lock().unwrap() = folder.lock().ok();
+                }
+                (call == Call::Get && entry == first).then_some(BackendError::Missing)
+            });
+            let store = Hooked {
+                kept: Arc::clone(&kit.kept),
+                hook,
+            };
+            let root = kit.scratch.folder().root().to_path_buf();
+            let files: Arc<dyn Files> = if full {
+                FailsAt::new("known.json", 0, Fails::Before)
+            } else {
+                Arc::new(PlainFiles)
+            };
+            let vault = opened(&root, Box::new(store), files, 6);
+            let answer = command.run(&vault, &kit);
+            drop(held.lock().unwrap().take());
+            let what = format!("{command:?}, full {full}: {answer:?}");
+            assert!(
+                match &answer {
+                    Err(VaultError::Io(_)) => full,
+                    Err(VaultError::Busy) => !full,
+                    _ => false,
+                },
+                "{what}"
+            );
+            assert_eq!(recorded(&kit), key, "{what}");
+            assert!(matcher_keys(&kit.kept).contains(&key), "{what}");
+        }
+    }
+}
+
+/// Where the change was taken back, or another command changed the handle meanwhile, the answer is
+/// [`VaultError::Left`] and never says that the change stands: the entry of the value before, which
+/// it would name as one to remove, may be the one in use.
+#[test]
+fn no_change_that_was_taken_back_or_overtaken_is_said_to_stand() {
+    for command in [Command::Add, Command::Rotate] {
+        for (keeps, overtaken) in [(true, false), (false, true), (true, true)] {
+            let files = Arc::new(PlainFiles);
+            let (_, _, answer) = to_be_taken_back(command, files, keeps, |kit| {
+                let other = beside(kit, 9, Box::new(|_, _| None));
+                Box::new(move || {
+                    if overtaken {
+                        let _ = other.remove(&own()).unwrap();
+                    }
+                })
+            });
+            assert!(
+                matches!(answer, Err(VaultError::Left { .. })),
+                "{command:?}, {keeps}, {overtaken}: {answer:?}"
+            );
+        }
+    }
+}
+
+/// The book of the undo is on its place and its write says that it failed: the change is taken
+/// back, and the answer names the entry of the key alone. Where the book does not read after it,
+/// the answer says that the change may stand, and names each value that the book may name.
+#[test]
+fn a_change_taken_back_with_a_failed_write_is_not_said_to_stand() {
+    for command in [Command::Add, Command::Rotate] {
+        for fails in [Fails::After, Fails::AfterAndUnread] {
+            let mut before = None;
+            let files = FailsAt::new(BOOK, 1, fails);
+            let (kit, key, answer) = to_be_taken_back(command, files, false, |kit| {
+                before = in_the_book(kit);
+                Box::new(|| ())
+            });
+            let what = format!("{command:?}, {fails:?}");
+            let Err(VaultError::Left { error, entry, .. }) = answer else {
+                panic!("{what}: {answer:?}");
+            };
+            assert_eq!(entry, key, "{what}");
+            assert_eq!(in_the_book(&kit), before, "{what}: the undo was written");
+            let there = entries(&kit.kept).into_keys().collect::<Vec<_>>();
+            match *error {
+                VaultError::Backend(why) if fails == Fails::After => {
+                    assert_eq!(why, stays(), "{what}");
+                    assert_eq!(there, Vec::from_iter(before), "{what}");
+                }
+                VaultError::Unread { mut entries, .. } if fails == Fails::AfterAndUnread => {
+                    entries.sort();
+                    assert_eq!(entries, there, "{what}: nothing was removed");
+                    assert!(
+                        before.is_none_or(|before| there.contains(&before)),
+                        "{what}"
+                    );
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+    }
+}
+
 /// Three faults at once: the store says wrongly that the key is missing, does not remove its entry,
 /// and another command holds the vault as the add or the rotation is taken back. The change then
 /// stands, and the answer says so and names what stays: the entry of the key and, after a rotation,
@@ -218,27 +407,15 @@ fn an_entry_without_an_id_whose_key_is_replaced_goes() {
 #[test]
 fn a_change_that_could_not_be_taken_back_says_that_it_stands_and_names_what_stays() {
     for command in [Command::Add, Command::Rotate] {
-        let (kit, key) = with_a_key("replaced-stands", command);
-        let before = kit.vault.record(&own()).unwrap();
         let held = Arc::new(Mutex::new(None));
-        let (holds, folder, first) = (Arc::clone(&held), kit.scratch.folder(), key.clone());
-        let vault = beside(
-            &kit,
-            6,
-            Box::new(move |call, entry| match call {
-                _ if entry != first => None,
-                Call::Get => Some(BackendError::Missing),
-                Call::Put => None,
-                Call::Remove => {
-                    *holds.lock().unwrap() = folder.lock().ok();
-                    Some(BackendError::Failed("the entry stays".to_owned()))
-                }
-            }),
-        );
-        let answer = command.run(&vault, &kit);
+        let mut before = None;
+        let files = Arc::new(PlainFiles);
+        let (kit, key, answer) = to_be_taken_back(command, files, false, |kit| {
+            before = in_the_book(kit);
+            let (holds, folder) = (Arc::clone(&held), kit.scratch.folder());
+            Box::new(move || *holds.lock().unwrap() = folder.lock().ok())
+        });
         drop(held.lock().unwrap().take());
-        let before =
-            before.map(|record| EntryName::new(kit.vault.id(), &own(), &record.mark).text());
         assert_eq!(before.is_some(), command == Command::Rotate);
         assert_eq!(
             answer,
@@ -246,7 +423,7 @@ fn a_change_that_could_not_be_taken_back_says_that_it_stands_and_names_what_stay
                 error: Box::new(VaultError::Busy),
                 before: before.clone(),
                 entry: key.clone(),
-                removal: BackendError::Failed("the entry stays".to_owned()),
+                removal: stays(),
             }),
             "{command:?}"
         );

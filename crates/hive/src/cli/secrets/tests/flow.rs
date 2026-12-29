@@ -18,11 +18,11 @@ use hive_vault::backends::{Backend, BackendError, BackendKind, MOST, Secret};
 use hive_vault::deliver::GrantToken;
 use hive_vault::handles::EntryName;
 use hive_vault::scope::{Line, Step, Tree, UseOf};
-use hive_vault::vault::{Add, Vault};
+use hive_vault::vault::{Add, Vault, VaultError};
 
 use crate::cli::client::{Answered, Commanded, Unsure};
 use crate::cli::code::Code;
-use crate::cli::secrets::command::{Daemon, World, run, segment};
+use crate::cli::secrets::command::{Daemon, World, not_taken_back, run, segment};
 use crate::cli::secrets::prompt::Input;
 use crate::cli::secrets::value::NoValue;
 use crate::cli::words::Streams;
@@ -401,6 +401,9 @@ fn found(test: &Test, value: &[u8]) -> Vec<Handle> {
         .collect()
 }
 
+/// What the answer of each removal ends with, whatever became of its entry.
+const REVOKE: &str = " Where the value must no longer work, revoke it at its source.\n";
+
 #[test]
 fn each_change_is_recorded_once_the_daemon_took_it_and_nothing_shows_a_value() {
     let mut test = Test::new("secrets-flow", Does::Hub);
@@ -452,6 +455,17 @@ fn each_change_is_recorded_once_the_daemon_took_it_and_nothing_shows_a_value() {
     outputs.push(output);
     let (code, output, errors) = test.run(&["remove", "vault:acme/flow"], b"");
     assert_eq!(code, Code::Done, "{errors}");
+    for (n, before) in outputs.iter().enumerate() {
+        assert!(
+            !String::from_utf8_lossy(before).contains("revoke"),
+            "the command {n}, which removes nothing, speaks of a revoke"
+        );
+    }
+    let said = String::from_utf8(output.clone()).unwrap();
+    assert!(
+        said.contains("Its value left its store") && said.ends_with(REVOKE),
+        "{said}"
+    );
     outputs.push(output);
     assert_eq!(test.joined.events("secret.removed").len(), 1);
     assert_eq!(test.stood(By::Book).records().unwrap(), []);
@@ -1187,6 +1201,47 @@ fn the_check_says_that_the_matcher_is_closed_and_ends_with_1() {
     test.joined.no_value_anywhere(&[("the output", &output)]);
 }
 
+/// A check that takes another key of the matcher and cannot remove the one before stands. It says
+/// what each value read all the same, and then names the entry, which it does not call a value.
+#[test]
+fn a_check_that_leaves_the_key_before_still_says_what_each_value_read() {
+    let test = Test::new("secrets-check-stays", Does::Hub);
+    for (n, path) in ["acme/one", "acme/two"].into_iter().enumerate() {
+        let (code, _, errors) = test.run(
+            &["add", &format!("vault:{path}"), "--everywhere"],
+            &test.value(n),
+        );
+        assert_eq!(code, Code::Done, "{errors}");
+    }
+    let mut before = None;
+    for entry in entries(&test) {
+        if is_matcher(&entry) || entry.contains("acme/one") {
+            test.joined.memory.0.lock().unwrap().remove(&entry);
+        }
+        if is_matcher(&entry) {
+            before = Some(entry);
+        }
+    }
+    let before = before.expect("the vault made a key of the matcher");
+    test.store.set(Stores::RemovesNothing);
+    let (code, output, errors) = test.run(&["check"], b"");
+    let said = String::from_utf8(output.clone()).unwrap();
+    assert_eq!(code, Code::Failed, "{said}{errors}");
+    assert!(
+        said.contains("vault:acme/one  the store holds no such entry")
+            && said.contains("vault:acme/two  read")
+            && said.contains("The matcher is closed"),
+        "{said}"
+    );
+    assert!(
+        errors.contains(&format!("the store did not remove the entry {before}"))
+            && errors.contains("holds no value"),
+        "{errors}"
+    );
+    test.joined
+        .no_value_anywhere(&[("the output", &output), ("the errors", errors.as_bytes())]);
+}
+
 /// A command whose store does not answer names the handles whose values that store keeps and both
 /// ways on: the store reached again, and the store given up, with each step in its order. The steps
 /// lead out, and no value is in any of the words.
@@ -1267,7 +1322,8 @@ fn a_command_without_its_store_names_what_the_store_keeps_and_both_ways_on() {
             )
             && output.contains("remove the entry hive/")
             && !output.contains("left its store")
-            && !output.contains("the matcher"),
+            && !output.contains("the matcher")
+            && output.ends_with(REVOKE),
         "{output}"
     );
     test.store.set(Stores::Away);
@@ -1316,7 +1372,9 @@ fn a_removal_whose_store_keeps_the_entry_does_not_say_that_the_value_left() {
         let output = String::from_utf8(output).unwrap();
         assert_eq!(code, Code::Failed, "{stores:?}: {output}{errors}");
         assert!(
-            output.starts_with("Removed vault:acme/kept.") && !output.contains("left its store"),
+            output.starts_with("Removed vault:acme/kept.")
+                && !output.contains("left its store")
+                && output.ends_with(REVOKE),
             "{stores:?}: {output}"
         );
         assert!(
@@ -1326,6 +1384,24 @@ fn a_removal_whose_store_keeps_the_entry_does_not_say_that_the_value_left() {
             "{stores:?}: {errors}"
         );
     }
+}
+
+/// An undo after which the book does not read says that the change may stand, and calls no entry one
+/// that no handle names: it may be the one in use.
+#[test]
+fn an_undo_that_may_not_have_been_written_calls_no_entry_unused() {
+    let unread = VaultError::Unread {
+        why: "the folder was not synced".to_owned(),
+        entries: vec!["hive/v/vault:acme/one.1".to_owned()],
+    };
+    let words = not_taken_back(&unread, None, true, "the log holds no event of");
+    assert!(
+        words.starts_with("The change may not have been taken back: ")
+            && words.contains("the book may name the entry hive/v/vault:acme/one.1")
+            && words.ends_with("Where the book holds the change, the log holds no event of it."),
+        "{words}"
+    );
+    assert!(!words.contains("no handle names it"), "{words}");
 }
 
 #[test]
