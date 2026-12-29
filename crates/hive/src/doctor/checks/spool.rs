@@ -10,10 +10,11 @@
 //!
 //! A session whose folder gives no answer, as on a drive that is away, waits in the spool and is in no list before the folder
 //! answers (`crate::daemon::waits`). The files there say how many wait, for how long, and how many inputs are kept and lost,
-//! also while no daemon runs, and that is a `warn`. The name of a folder can hold a value of the vault, which the doctor does
-//! not read. So it names the folders that the running daemon names, whose sanitizer passed them, and none where no daemon
-//! answers. A file of such a session that does not read, and a folder of them that does not list, is said with its place in the
-//! home and the error, and has an advice of its own: no drive that comes back helps there.
+//! also while no daemon runs, and that is a `warn`. A session waits since its first input came, also where that one had no
+//! room and is lost, as `hive status` and `GET /v1/installation` say it. The name of a folder can hold a value of the vault,
+//! which the doctor does not read. So it names the folders that the running daemon names, whose sanitizer passed them, and
+//! none where no daemon answers. A file of such a session that does not read, and a folder of them that does not list, is
+//! said with its place in the home and the error, and has an advice of its own: no drive that comes back helps there.
 //!
 //! `spool` skips where `home` failed.
 
@@ -32,9 +33,6 @@ use crate::doctor::report::{Check, Id, State};
 /// How many of the folders for which sessions wait the check names, and how many of the files that do not read.
 const NAMED: usize = 3;
 
-/// The end of a line of [`Waits::read`] for a file that reads.
-const PASSED_OVER: &str = "are passed over";
-
 /// The check `spool`.
 pub fn spool(given: &Given<'_>, done: &[Check]) -> Check {
     if let Some(skip) = needs(done, Id::Spool, Id::Home) {
@@ -52,15 +50,16 @@ fn with_who_waits(
     (home, now): (&Path, Timestamp),
     told: impl FnOnce() -> Option<SessionsThatWait>,
 ) -> Check {
-    let (waits, lines) = Waits::read(home, BOUNDS);
-    let waiting = waits.waiting();
+    // The lines of the read tell of files that read as well, with bytes that no build of now takes. They are no finding.
+    let (waits, _) = Waits::read(home, BOUNDS);
+    let (waiting, unread) = (waits.waiting(), waits.does_not_read());
     let mut says = vec![check.says.clone()];
     let mut advice: Vec<String> = Vec::new();
     advice.extend(check.advice.clone().filter(|_| check.state != State::Pass));
-    if let Some(first) = waiting.first() {
+    if let Some(first) = waiting.iter().map(|one| one.first).min() {
         let kept: usize = waiting.iter().map(|one| one.inputs).sum();
         let lost: u64 = waiting.iter().map(|one| one.lost).sum();
-        let long = words::since(first.since, now);
+        let long = words::since(first, now);
         let who = match waiting.len() {
             1 => format!("1 session stands in no list yet, for {long}: its folder gives no answer"),
             count => {
@@ -75,18 +74,19 @@ fn with_who_waits(
             String::new()
         };
         says.push(format!("{who}, {kept} kept{lost}"));
-        says.extend(told().iter().flat_map(folders_of));
+        let told = told();
+        says.extend(
+            told.iter()
+                .flat_map(|told| folders_of(told, waits.are_listed())),
+        );
         advice.push("bring back the drive or the share on which the folder lies. Once a folder answers, as with its drive back, what is kept is filed".to_owned());
     }
-    if !waits.are_known() {
-        // The lines of the files that read, with bytes that no build of now takes, are no finding of this check.
-        let unread = lines.iter().filter(|line| !line.ends_with(PASSED_OVER));
-        let unread: Vec<&str> = unread.map(String::as_str).collect();
+    if !unread.is_empty() {
         says.push(match unread.len() {
             1 => "1 file or folder of sessions that wait does not read".to_owned(),
             count => format!("{count} files or folders of sessions that wait do not read"),
         });
-        says.extend(unread.iter().take(NAMED).map(|line| (*line).to_owned()));
+        says.extend(unread.iter().take(NAMED).cloned());
         if unread.len() > NAMED {
             says.push(format!("and {} more", unread.len() - NAMED));
         }
@@ -100,7 +100,11 @@ fn with_who_waits(
 
 /// The folders that the daemon names, each once, and of how many sessions it names none. It gives the first sessions alone, and
 /// leaves out a folder that its sanitizer does not pass. So where it names not all, those said to be more are the least.
-fn folders_of(told: &SessionsThatWait) -> Vec<String> {
+///
+/// The daemon counts a session whose file does not read, and the check counts it among the files. So the number is said by
+/// itself and never as one of those that the check counted. It is the least where not `all_listed`: nobody knows of the sessions
+/// in a folder that does not list.
+fn folders_of(told: &SessionsThatWait, all_listed: bool) -> Vec<String> {
     let mut folders: Vec<&str> = Vec::new();
     let named = told.first.iter().filter_map(|one| one.folder.as_ref());
     let mut unnamed = usize::try_from(told.count).unwrap_or(usize::MAX);
@@ -124,7 +128,9 @@ fn folders_of(told: &SessionsThatWait) -> Vec<String> {
         says.push(if folders.is_empty() {
             "the daemon names no folder".to_owned()
         } else {
-            format!("the daemon names no folder for {unnamed} of them")
+            let least = if all_listed { "" } else { "at least " };
+            let sessions = if unnamed == 1 { "session" } else { "sessions" };
+            format!("the daemon names no folder for {least}{unnamed} {sessions}")
         });
     }
     says
@@ -358,28 +364,114 @@ mod tests {
         );
     }
 
+    /// A session waits since its first input came, as the list of the daemon says it: also where that one had no room, and also
+    /// where another session has the oldest input that is kept.
+    #[test]
+    fn a_session_waits_since_its_first_input_also_where_that_one_is_lost() {
+        let home = Home::new("doctor-spool-first").expect("a home of the test");
+        let machine = Fake::in_folder(home.folder());
+        let given = machine.given(home.folder());
+        let found = || with_who_waits(unread(&given), (home.folder(), at(192)), || None).says;
+        let none = Bounds {
+            of_one: 1,
+            of_all: 1,
+        };
+        let (one, other) = (session(1), session(2));
+        assert_eq!(comes(&home, none, one, (0, "/work/shop")), Kept::Lost);
+        assert_eq!(comes(&home, BOUNDS, one, (120, "/work/shop")), Kept::Waits);
+        assert_eq!(
+            found(),
+            "no hook lies aside unread; 1 session stands in no list yet, for 3h12m: its folder gives no answer, 1 kept, 1 lost"
+        );
+        assert_eq!(comes(&home, BOUNDS, other, (60, "/work/shop")), Kept::Waits);
+        assert_eq!(
+            found(),
+            "no hook lies aside unread; 2 sessions stand in no list yet, the first for 3h12m: their folders give no answer, 2 kept, 1 lost"
+        );
+    }
+
+    /// Where the file of a session does not read, the daemon counts one session more than the check does. So the number of those
+    /// without a folder is no part of the number before it, and it is exact. It is the least where a folder of them does not list.
+    #[test]
+    fn the_sessions_without_a_folder_are_counted_as_the_least_where_a_folder_does_not_list() {
+        let home = Home::new("doctor-spool-least").expect("a home of the test");
+        let machine = Fake::in_folder(home.folder());
+        let given = machine.given(home.folder());
+        let found = || {
+            with_who_waits(unread(&given), (home.folder(), at(9)), || {
+                Some(told(2, &[Some("/srv/a")]))
+            })
+            .says
+        };
+        let starts = "no hook lies aside unread; 1 session stands in no list yet, for 9m: its folder gives no answer, 1 kept; no answer from /srv/a; the daemon names no folder for";
+        assert_eq!(
+            comes(&home, BOUNDS, session(1), (0, "/work/shop")),
+            Kept::Waits
+        );
+        assert_eq!(found(), format!("{starts} 1 session"));
+
+        let unread = "1 file or folder of sessions that wait does not read; ";
+        let of = home.folder().join(SPOOL).join(HARNESS).join("waits");
+        let file = of.join(format!("{}.log", session(2)));
+        fs::create_dir(&file).expect("a folder in the place of a file");
+        let one = found();
+        assert!(
+            one.starts_with(&format!("{starts} 1 session; {unread}")),
+            "{one}"
+        );
+        assert!(one.contains(&file.display().to_string()), "{one}");
+        fs::remove_dir(&file).expect("it goes");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            // The folder of another harness, so that the session above is known.
+            let shut = home.folder().join(SPOOL).join("shop").join("waits");
+            fs::create_dir_all(&shut).expect("a folder of sessions that wait");
+            let mode = |mode| fs::set_permissions(&shut, fs::Permissions::from_mode(mode));
+            mode(0o000).expect("it does not list");
+            // The rights hold back no root.
+            let is_shut = fs::read_dir(&shut).is_err();
+            let folder = found();
+            mode(0o700).expect("it lists");
+            if is_shut {
+                let least = format!("{starts} at least 1 session; {unread}");
+                assert!(folder.starts_with(&least), "{folder}");
+                assert!(folder.contains(&shut.display().to_string()), "{folder}");
+            }
+        }
+    }
+
     /// The folders that the daemon names, with "at least" where it does not name all, and a word for those that it does not name.
     #[test]
     fn the_folders_that_the_daemon_names_are_said_and_that_it_names_no_more() {
         let four = ["/srv/a", "/srv/b", "/srv/c", "/srv/d"].map(Some);
         let named = "no answer from /srv/a, /srv/b, /srv/c and";
-        assert_eq!(folders_of(&told(4, &four)), [format!("{named} 1 more")]);
         assert_eq!(
-            folders_of(&told(60, &four)),
+            folders_of(&told(4, &four), true),
+            [format!("{named} 1 more")]
+        );
+        assert_eq!(
+            folders_of(&told(60, &four), true),
             [
                 format!("{named} at least 1 more"),
-                "the daemon names no folder for 56 of them".to_owned()
+                "the daemon names no folder for 56 sessions".to_owned()
             ]
         );
         assert_eq!(
-            folders_of(&told(2, &[Some("/srv/a"), None])),
+            folders_of(&told(2, &[Some("/srv/a"), None]), true),
             [
                 "no answer from /srv/a",
-                "the daemon names no folder for 1 of them"
+                "the daemon names no folder for 1 session"
             ]
         );
         assert_eq!(
-            folders_of(&told(1, &[None])),
+            folders_of(&told(60, &four), false)[1],
+            "the daemon names no folder for at least 56 sessions"
+        );
+        assert_eq!(
+            folders_of(&told(1, &[None]), true),
             ["the daemon names no folder"]
         );
     }
@@ -409,7 +501,10 @@ mod tests {
         );
         assert!(one.says.starts_with(&start), "{one:?}");
         assert!(one.says.len() > start.len(), "the error: {one:?}");
-        assert!(!one.says.contains(PASSED_OVER), "{one:?}");
+        assert!(
+            !one.says.contains(&place(9).display().to_string()),
+            "{one:?}"
+        );
         let advice = one.advice.unwrap_or_default();
         assert!(advice.starts_with("let the user of the home"), "{advice}");
         assert!(!advice.contains("drive"), "{advice}");

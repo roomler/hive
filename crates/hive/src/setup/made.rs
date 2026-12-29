@@ -466,7 +466,7 @@ static SPOOLED: &[Made] = &[
             ),
             all_told(
                 |name| within(unmoved(name), "", ".lost").is_some_and(uuid),
-                |_, bytes| told::object(bytes, &["lost", "folder", "since"]),
+                |_, bytes| told::loss(bytes),
             ),
         ],
     ),
