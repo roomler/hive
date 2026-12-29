@@ -199,6 +199,13 @@ fn answered_none(id: Id, error: &io::Error) -> Check {
     }
 }
 
+/// What the daemon of the home says of its installation, where it answers and this build reads it.
+pub(super) fn installation(given: &Given<'_>) -> Option<Installation> {
+    let answered = ask(given, Id::Daemon, "GET", "/v1/installation", b"").ok()?;
+    let read = || serde_json::from_slice(&answered.body).ok();
+    (answered.status == 200).then(read)?
+}
+
 /// The check `daemon`.
 pub fn daemon(given: &Given<'_>, done: &[Check]) -> Check {
     let _ = done;
@@ -733,11 +740,14 @@ mod tests {
         let given = machine.given(test.folder());
         let daemon = daemon(&given, &[]);
         let web = web(&given, std::slice::from_ref(&daemon));
+        let says = installation(&given);
         let _ = stop.send(());
         let served = end.recv_timeout(Duration::from_secs(30));
         let _ = serving.join();
         assert_ne!(daemon.state, State::Fail, "{daemon:?}");
         assert_eq!(web.state, State::Pass, "{web:?}");
+        assert!(says.is_some(), "it says who waits (`checks/spool.rs`)");
+        assert!(installation(&given).is_none(), "it ended");
         assert!(
             matches!(served, Ok(Ok(()))),
             "the serving ended well: {served:?}"
