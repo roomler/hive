@@ -63,6 +63,9 @@
 //! - A parent path that no project has is `unknown_parent`, also where a file gives it that does not
 //!   stand. Such a project is left out of the tree, and so is everything below it: it is never placed at the top, where it would inherit
 //!   across a seal it should be inside.
+//! - A budget, a landscape or a handle that is wider than a project above allows is `wider_limit`, at its
+//!   place ([`mod@crate::tree::wider`] says what is wider). The message names the nearest file
+//!   above that allows less, and no value. The file loads all the same: the limits of the whole line hold, so nothing widens by it.
 //! - A `[[workspace]]` on the node of the home whose folder lies on another machine than the file is
 //!   `elsewhere`, a warning at its `path`. The daemon asks nothing of that folder, and compares it by
 //!   its spelling. The rest of the file stands.
@@ -145,8 +148,9 @@ use crate::format::Format;
 use crate::kind::{FileOf, Kind, Layout, Pattern};
 use crate::kinds::router::{TIERS, tier_of};
 use crate::place::Places;
-use crate::problem::{Code, Problem, Severity};
+use crate::problem::{Code, MOST_PROBLEMS, Problem, Severity};
 use crate::registry::{Origin, Snapshot};
+use crate::tree::wider::wider;
 use crate::value::{Amount, PlainName};
 
 /// The name of the project file in its folder.
@@ -236,8 +240,40 @@ impl Kind for ProjectKind {
         let (tree, _, listed) = tree_of(snapshot);
         problems.extend(tree.problems);
         problems.extend(listed);
+        problems.extend(wider_limits(snapshot));
         problems.extend(elsewhere(snapshot, System::here()));
     }
+}
+
+/// An error for each value of a project file that is wider than a project above allows. It holds nothing
+/// back, and whoever wrote it learns that it does not count.
+///
+/// Of one file only the first [`MOST_PROBLEMS`] have their words, since no more are said of it
+/// (`crate::problem::bounded`). A file may write thousands, and each of the others is counted alone.
+fn wider_limits(snapshot: &Snapshot) -> impl Iterator<Item = Problem> {
+    let mut of_file = (None, 0);
+    wider(snapshot).into_iter().map(move |one| {
+        // The findings of one file come one after the other.
+        let is_next = of_file.0.is_some_and(|last| std::ptr::eq(last, one.file));
+        of_file = (Some(one.file), if is_next { of_file.1 + 1 } else { 1 });
+        if of_file.1 > MOST_PROBLEMS {
+            let shown = snapshot.shown(&one.file.origin, &one.file.path);
+            return Problem::error(shown.unwrap_or_default(), 1, 1, Code::WiderLimit, "");
+        }
+        let above = snapshot.shown(&one.above.origin, &one.above.path);
+        let above = above.unwrap_or_default();
+        let key = one.key;
+        let message = match one.item {
+            None => format!(
+                "`{key}` is higher than a project above allows, in {above}, and the lowest budget of the line holds: write one that is no higher, or leave the key out"
+            ),
+            Some(_) => format!(
+                "this entry of `{key}` goes beyond the list of a project above, in {above}, and what that list does not allow is not given here: write what it allows, or add the entry to that list"
+            ),
+        };
+        let (file, path) = (&one.file.origin, &one.file.path);
+        snapshot.problem(file, path, &one.at(), Code::WiderLimit, message)
+    })
 }
 
 /// A warning for each `[[workspace]]` of a project file on the node of the home whose folder lies on
@@ -1357,6 +1393,131 @@ mod tests {
             .collect();
         lines.sort_unstable();
         assert_eq!(lines, [4, 5, 6]);
+    }
+
+    /// The home keeps `top` with these limits, and a repository declares `top/shop` with a text of its own.
+    fn below_the_top(shop: &str) -> Snapshot {
+        const TOP: &str = "[limits]\nbudget_per_run_usd = 40\nbudget_per_day_usd = 80\nlandscapes = [\"lab\"]\nhandles = [\"vault:own/*\"]\naccounts = [\"tag:own\"]\n";
+        loaded(
+            &[
+                (
+                    "home/projects/top/project.toml",
+                    &format!("id = \"{A}\"\n{TOP}"),
+                ),
+                (
+                    "shop/.hive/project.toml",
+                    &format!("id = \"{B}\"\nname = \"shop\"\nparent = \"top\"\n{shop}"),
+                ),
+            ],
+            &[home(), repository("shop")],
+        )
+    }
+
+    #[test]
+    fn a_limit_that_is_wider_than_one_above_is_an_error_at_its_value_and_the_file_loads() {
+        let snapshot = below_the_top(
+            "[limits]\nbudget_per_run_usd = 41\nbudget_per_day_usd = 97\nlandscapes = [\"lab\", \"client\"]\nhandles = [\"vault:own/a\", \"vault:else/*\"]\naccounts = [\"tag:other\"]\n",
+        );
+        assert_eq!(
+            said(&snapshot),
+            [
+                (5, 1, Code::WiderLimit),
+                (6, 1, Code::WiderLimit),
+                (7, 22, Code::WiderLimit),
+                (8, 27, Code::WiderLimit),
+            ]
+        );
+        let folders = ["home", "projects", "top", "project.toml"];
+        let above = folders.iter().collect::<PathBuf>().display().to_string();
+        // What counts in its place, and what the person can write.
+        let budget = ["the lowest budget of the line holds", "leave the key out"];
+        let entry = ["is not given here", "add the entry to that list"];
+        let said = [
+            ("budget_per_run_usd", budget),
+            ("budget_per_day_usd", budget),
+            ("landscapes", entry),
+            ("handles", entry),
+        ];
+        for (problem, (key, words)) in snapshot.problems().iter().zip(said) {
+            for words in words {
+                assert!(problem.message.contains(words), "{problem}");
+            }
+            assert!(problem.file.starts_with("shop"), "{problem}");
+            assert_eq!(problem.severity, Severity::Error);
+            assert!(problem.message.contains(&format!("`{key}`")), "{problem}");
+            assert!(problem.message.contains(&above), "{problem}");
+            // No value of either file.
+            for value in ["41", "97", "40", "80", "client", "else", "own"] {
+                assert!(!problem.message.contains(value), "{problem}");
+            }
+        }
+        // The file loads with all that it says, and nothing is left out of the tree.
+        let shop = project(&snapshot, repository("shop"));
+        assert_eq!(shop.limits.budget_per_run, Money::from_dollars("41").ok());
+        assert_eq!(shop.limits.handles.len(), 2);
+        assert_eq!(tree(&snapshot).agreed().count(), 2);
+    }
+
+    #[test]
+    fn a_limit_as_tight_as_those_above_is_no_error_and_a_budget_crosses_a_seal() {
+        let tight = "[limits]\nbudget_per_run_usd = 40\nbudget_per_day_usd = 1\nlandscapes = [\"lab\"]\nhandles = [\"vault:own/a\"]\n";
+        for text in ["", tight] {
+            assert_eq!(below_the_top(text).problems(), &[], "{text}");
+        }
+        // A project that the home seals may list what it needs, and may not raise a budget.
+        let snapshot = loaded(
+            &[
+                (
+                    "home/projects/top/project.toml",
+                    &format!(
+                        "id = \"{A}\"\n[limits]\nbudget_per_day_usd = 80\nhandles = [\"vault:own/*\"]\nlandscapes = [\"lab\"]\n"
+                    ),
+                ),
+                (
+                    "home/projects/top/shut/project.toml",
+                    &format!(
+                        "id = \"{B}\"\nsealed = true\n[limits]\nhandles = [\"vault:shut/*\"]\nlandscapes = [\"client\"]\nbudget_per_day_usd = 81\n"
+                    ),
+                ),
+            ],
+            &[home()],
+        );
+        assert_eq!(said(&snapshot), [(6, 1, Code::WiderLimit)]);
+    }
+
+    /// A file that has more of them than are said takes the words of no other file.
+    #[test]
+    fn each_file_has_the_words_of_its_own_limits_that_are_wider() {
+        let many: Vec<String> = (0..150).map(|n| format!("\"vault:else/n{n}\"")).collect();
+        let shop = |id: &str, handles: &str| {
+            format!(
+                "id = \"{id}\"\nname = \"shop\"\nparent = \"top\"\n[limits]\nhandles = [{handles}]\n"
+            )
+        };
+        let top = format!("id = \"{A}\"\n[limits]\nhandles = [\"vault:own/*\"]\n");
+        let snapshot = loaded(
+            &[
+                ("home/projects/top/project.toml", &top),
+                ("shop/.hive/project.toml", &shop(B, &many.join(", "))),
+                (
+                    "tree/.hive/project.toml",
+                    &shop(B, "\"vault:else/a\", \"vault:else/b\""),
+                ),
+            ],
+            &[home(), repository("shop"), repository("tree")],
+        );
+        let of = |folder: &str| {
+            let problems = snapshot.problems().iter();
+            let of_file = problems.filter(|one| one.file.starts_with(folder));
+            let words = of_file.map(|one| one.message.contains("add the entry to that list"));
+            words.collect::<Vec<_>>()
+        };
+        assert_eq!(of("tree"), [true, true]);
+        let shop = of("shop");
+        assert_eq!(
+            (shop.len(), shop.iter().filter(|has| **has).count()),
+            (101, 100)
+        );
     }
 
     #[test]

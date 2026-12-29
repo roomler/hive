@@ -315,6 +315,39 @@ mod tests {
         }
     }
 
+    /// A file whose only mistake is a limit wider than one above loads, and the check does not hold: the
+    /// code is 1, since the person believes that a value counts which does not.
+    #[test]
+    fn a_wider_limit_alone_ends_the_check_with_1() {
+        let (_made, place) = place("check-wider-limit");
+        let (home, repo) = (place.join("home"), place.join("repo"));
+        let above = home.join("projects").join("top").join("project.toml");
+        write(
+            &above,
+            "id = \"019a3c00-0000-7000-8000-000000000001\"\n[limits]\nbudget_per_run_usd = 80\n",
+        );
+        for (cap, code, problems) in [
+            ("80", ExitCode::SUCCESS, 0),
+            ("97.31", ExitCode::from(1), 1),
+        ] {
+            write(
+                &repo.join(".hive").join("project.toml"),
+                &format!("{PROJECT}parent = \"top\"\n[limits]\nbudget_per_run_usd = {cap}\n"),
+            );
+            let (ended, said, errors) = checked_for(&home, None, &[], Some(&repo));
+            assert_eq!((ended, errors.as_str()), (code, ""), "{said}");
+            let lines: Vec<&str> = said.lines().filter(|line| line.contains("wider")).collect();
+            assert_eq!(lines.len(), problems, "{said}");
+            for line in lines {
+                assert!(line.contains("project.toml:5:1: error: "), "{line}");
+                assert!(line.contains(&above.display().to_string()), "{line}");
+                assert!(line.ends_with("[wider_limit]"), "{line}");
+                // The paths of the test hold numbers of their own, and none with a point.
+                assert!(!line.contains("97.31"), "{line}");
+            }
+        }
+    }
+
     /// Makes a folder, with the folders above it.
     fn folder(folder: &Path) {
         std::fs::create_dir_all(folder).unwrap_or_else(|error| panic!("{error}"));

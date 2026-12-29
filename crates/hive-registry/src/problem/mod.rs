@@ -127,7 +127,8 @@ pub enum Code {
     /// The price table does not hold together: two prices of one key from one time, a lifetime
     /// that is none, or a table that cannot be laid over the shipped one.
     Prices,
-    /// The file has more than [`MOST_PROBLEMS`] problems. The message says how many are left out.
+    /// The file has more than [`MOST_PROBLEMS`] problems. The message says how many are left out. Where each
+    /// error among those is one of a project file that loads, the code is theirs.
     LeftOut,
 }
 
@@ -149,10 +150,13 @@ pub struct Problem {
 }
 
 impl Problem {
-    /// Whether the file loads all the same, though the problem is an error: what it says counts, but for
-    /// the value at which the problem stands. Of any other error the file does not load, or what it says
-    /// is open, so whoever asks whether a file was read asks this and not [`Severity`] alone. A warning
-    /// holds nothing back by itself, and is not asked about here.
+    /// Whether a project file loads all the same, though the problem at it is an error: what it says
+    /// counts, but for the value at which the problem stands. Of any other error at a project file the file
+    /// does not load, or what it says is open, so whoever asks whether one was read asks this and not
+    /// [`Severity`] alone. A warning holds nothing back by itself, and is not asked about here.
+    ///
+    /// It answers for project files alone. A file of another kind may load with an error of its own, as a
+    /// router file with `no_dial` does, and the kind says which.
     pub fn is_of_a_file_that_loads(&self) -> bool {
         self.severity == Severity::Error && self.code == Code::WiderLimit
     }
@@ -191,13 +195,15 @@ impl Problem {
 }
 
 /// The problems as they are said: of each file the first [`MOST_PROBLEMS`], in their order, and after
-/// them all one more for each file that has more, which is an error where one that it leaves out is.
+/// them all one more for each file that has more, which is an error where one that it leaves out is. Where
+/// each error that it leaves out is of a file that loads all the same
+/// ([`Problem::is_of_a_file_that_loads`]), so is that one, by its code.
 pub(crate) fn bounded(problems: Vec<Problem>) -> Vec<Problem> {
     if problems.len() <= MOST_PROBLEMS {
         return problems;
     }
     let mut met: BTreeMap<String, usize> = BTreeMap::new();
-    let mut left: BTreeMap<String, (usize, Severity)> = BTreeMap::new();
+    let mut left: BTreeMap<String, (usize, Severity, Code)> = BTreeMap::new();
     let mut said = Vec::new();
     for problem in problems {
         let of_file = met.entry(problem.file.clone()).or_default();
@@ -205,20 +211,26 @@ pub(crate) fn bounded(problems: Vec<Problem>) -> Vec<Problem> {
         if *of_file <= MOST_PROBLEMS {
             said.push(problem);
         } else {
-            let (count, severity) = left.entry(problem.file).or_insert((0, problem.severity));
+            let is_error = problem.severity == Severity::Error;
+            let loads = problem.is_of_a_file_that_loads();
+            let none = (0, Severity::Warning, Code::LeftOut);
+            let (count, severity, code) = left.entry(problem.file).or_insert(none);
             *count += 1;
-            // An error weighs more, and comes first in the order.
-            *severity = problem.severity.min(*severity);
+            // The first error gives the code, and any other one of a file that does not load takes it back.
+            if is_error && (*severity == Severity::Warning || !loads) {
+                *code = if loads { problem.code } else { Code::LeftOut };
+                *severity = Severity::Error;
+            }
         }
     }
-    said.extend(left.into_iter().map(|(file, (count, severity))| {
+    said.extend(left.into_iter().map(|(file, (count, severity, code))| {
         let message = format!(
             "this file has {} problems, of which the first {MOST_PROBLEMS} are said and {count} left out: mend those, and check it again",
             MOST_PROBLEMS + count
         );
         Problem {
             severity,
-            ..Problem::error(&file, 1, 1, Code::LeftOut, message)
+            ..Problem::error(&file, 1, 1, code, message)
         }
     }));
     said
@@ -414,6 +426,21 @@ mod tests {
             assert_eq!(last, Some((Severity::Error, Code::LeftOut)), "{at}");
             mixed[at].severity = Severity::Warning;
         }
+        // Where the errors that are left out are each of a file that loads, the one for the rest is as well,
+        // whatever warnings stand among them, and one of another code takes that back wherever it stands.
+        let rest = |codes: &[(usize, Code)]| {
+            let mut mixed = mixed.clone();
+            for (at, code) in codes {
+                mixed[MOST_PROBLEMS + at] = Problem::error("a.toml", 1, 1, *code, "x");
+            }
+            let last = bounded(mixed).pop().expect("a problem for the rest");
+            assert_eq!(last.severity, Severity::Error);
+            last.is_of_a_file_that_loads()
+        };
+        let (wider, wrong) = (Code::WiderLimit, Code::WrongValue);
+        assert!(rest(&[(0, wider), (3, wider)]));
+        assert!(!rest(&[(0, wider), (3, wrong)]));
+        assert!(!rest(&[(0, wrong), (3, wider)]));
     }
 
     /// Characters that no printed line holds: controls of C0, C1 and DEL, marks and overrides of
