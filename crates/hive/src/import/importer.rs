@@ -28,7 +28,8 @@
 //! id, carries its progress in its batch whatever the time, so that the progress in the log never
 //! lies before such a part. So a start after a stop goes on from where the import stood, and a start
 //! after a crash reads again at most a minute of lines of each transcript, whose events all have
-//! keyed ids, which the store holds once. The events of the kind grow with the minutes in which a
+//! keyed ids, which the store holds once. So does a start after a stop whose keeper left the progress
+//! of a transcript for later. The events of the kind grow with the minutes in which a
 //! transcript grew, not with its parts.
 //!
 //! # Which file is a transcript's
@@ -62,8 +63,8 @@
 //! keeper may also leave one transcript for later ([`NotNow`]): the tick then reads nothing more of
 //! that file and goes on with the others, and a later tick asks the keeper once more, from the
 //! part that it did not take. To ask is to read that part again, with the head of the file, and for
-//! the choice of a file its first part too. A part is as long as its longest line may be. So each of
-//! the first [`HEAD_TICKS`] ticks asks, and from then on one in [`HEAD_TICKS`], each such transcript on
+//! the choice of a file its first part too. A part is as long as its longest line may be. Of a marked
+//! file it is to count again every line that is passed over, down to its end. So each of the first [`HEAD_TICKS`] ticks asks, and from then on one in [`HEAD_TICKS`], each such transcript on
 //! a tick of its own.
 //!
 //! A file that did not grow, and of which nothing was left so, costs a tick no read: its head is read
@@ -421,6 +422,16 @@ impl NotNow {
     }
 }
 
+/// A transcript of which the keeper left something for later.
+struct Waiting {
+    /// The tick at which it did so first.
+    since: u64,
+    /// The file of which it was, where a walk found it last, and the folders above it.
+    identity: Identity,
+    path: PathBuf,
+    above: Vec<Identity>,
+}
+
 /// What a tick did.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Ticked {
@@ -429,7 +440,12 @@ pub struct Ticked {
     /// The bytes that the tick read of the transcripts, through their handles.
     pub read: u64,
     /// The transcripts, by their keys, of which the keeper left something for later ([`NotNow`]), also
-    /// where it was not asked on this tick.
+    /// where it was not asked on this tick. One is named until what was left is taken, or until a look
+    /// at the place of its file shows that nothing of it is left there: the file is gone, or it holds no
+    /// line for the session any more, or a judgement refuses it. A look that did not come about takes
+    /// none out: another program holds the file or a folder over it, a folder over it was refused or did
+    /// not read, the file was replaced meanwhile, or the tick ended before. After a start none is named
+    /// before the keeper was asked for it.
     pub left: BTreeSet<String>,
     /// What the importer has to say, each once, but that the tick ended early for want of open files
     /// or memory, which each such tick says.
@@ -473,9 +489,8 @@ pub struct Importer {
     /// The files whose first part named no session when a tick tried them for their session, each
     /// with its length then: tried again where the length changed or the head is due.
     nameless: BTreeMap<Identity, u64>,
-    /// The transcripts of which the keeper left something for later, by their keys, each with the tick
-    /// at which it did so first.
-    left: BTreeMap<String, u64>,
+    /// The transcripts of which the keeper left something for later, by their keys ([`Ticked::left`]).
+    left: BTreeMap<String, Waiting>,
     /// The ticks so far.
     ticks: u64,
     /// What was said and has not gone right since.
@@ -603,6 +618,13 @@ impl Importer {
     /// One look at every transcript of the folders on the list, by the judgement that `judge`
     /// gives: every listed folder is walked before any transcript is read.
     pub(super) fn tick_by(&mut self, keep: &mut dyn Keep, judge: &dyn Judge) -> Ticked {
+        let mut ticked = self.look(keep, judge);
+        ticked.left = self.left.keys().cloned().collect();
+        ticked
+    }
+
+    /// The look of [`Importer::tick_by`], which says all that it did but what is left.
+    fn look(&mut self, keep: &mut dyn Keep, judge: &dyn Judge) -> Ticked {
         self.ticks += 1;
         let mut ticked = Ticked::default();
         let listed = match folders::listed(&self.home, self.harness) {
@@ -646,6 +668,8 @@ impl Importer {
         let mut waited: BTreeSet<Identity> = BTreeSet::new();
         // No look comes to what lies under a folder that is off the list.
         self.let_go(|_, holding| !listed.contains(&holding.listed));
+        self.left
+            .retain(|_, left| listed.iter().any(|folder| left.path.starts_with(folder)));
         for folder in listed {
             if wanting.is_some() {
                 break;
@@ -838,6 +862,29 @@ impl Importer {
             })
             .map(|(key, _)| key.clone())
             .collect();
+        // What the keeper left and whose place no walk came to: by the first folder over it that none
+        // entered, which was refused, or is one of a listed folder that was not walked. One that went is
+        // none of these.
+        for (at, (_, there)) in files.iter().enumerate() {
+            if let Some(left) = self.left.get_mut(&keys[at])
+                && left.identity == there.identity
+            {
+                left.path.clone_from(&there.path);
+                left.above.clone_from(&there.above);
+            }
+        }
+        let is_unwalked = |left: &Waiting| {
+            let is_over = |path: &PathBuf| left.path != *path && left.path.starts_with(path);
+            let mut above = left.above.iter().enumerate();
+            let next = above.find(|(_, folder)| !entered.contains(folder));
+            next.is_some_and(|(at, folder)| {
+                found(folder) || at == 0 && !walks.iter().any(|(listed, _)| is_over(listed))
+            }) || refused_at.iter().any(is_over)
+        };
+        let unwalked: BTreeSet<String> = (self.left.iter())
+            .filter(|(_, left)| is_unwalked(left))
+            .map(|(key, _)| key.clone())
+            .collect();
         // The marks of an older build, before any mark is handed on.
         let settled = self.settle(&first, &readers, keep, &mut ticked);
         let under: Vec<(Identity, &[Identity], bool)> = walks
@@ -857,7 +904,7 @@ impl Importer {
                 found.chain(others)
             })
             .collect();
-        for folder in entered {
+        for &folder in &entered {
             if !self.memory.marked.contains(&folder) {
                 continue;
             }
@@ -881,7 +928,9 @@ impl Importer {
         let located: BTreeSet<String> = holders.keys().chain(&hidden).cloned().collect();
         let chosen = if stalled {
             BTreeMap::new()
-        } else if let Some(chosen) = self.choose(&files, &keys, &readers, &located, &mut ticked) {
+        } else if let Some(chosen) =
+            self.choose(&files, &keys, &readers, &located, &unwalked, &mut ticked)
+        {
             chosen
         } else {
             stalled = true;
@@ -892,6 +941,10 @@ impl Importer {
         let mut twice: BTreeSet<PathBuf> = BTreeSet::new();
         for ((_, found), key) in files.iter().zip(&keys) {
             let Some(&holder) = holders.get(key) else {
+                // Nothing was chosen for the session on this tick, and what was said of its files stands.
+                if self.twice.contains(&found.path) {
+                    twice.insert(found.path.clone());
+                }
                 continue;
             };
             let holder = files[holder].1;
@@ -936,6 +989,7 @@ impl Importer {
             if !(taken || bound)
                 || self.others.contains(&(found.identity, key.clone()))
                 || self.rests(key)
+                || self.left.contains_key(key) && self.memory.doubted.contains(&found.identity)
                 || !done.insert(found.identity)
             {
                 continue;
@@ -1007,11 +1061,13 @@ impl Importer {
                 stalled = true;
             }
             let is_left = followed.as_ref().is_err_and(NotNow::is);
-            if ticked.parts > kept_before || !is_left {
+            // It was taken, or looked at: the read came to its end, or a judgement refused it.
+            let is_looked_at = followed.is_ok() && (through || refused.is_some());
+            if ticked.parts > kept_before || is_looked_at {
                 self.left.remove(key);
             }
             if is_left {
-                self.left.entry(key.clone()).or_insert(self.ticks);
+                self.leaves(key, found);
             } else if let Err(error) = followed {
                 stopped = Some(error);
                 break;
@@ -1021,11 +1077,22 @@ impl Importer {
                 break;
             }
         }
-        if !self.left.is_empty() {
-            let there: BTreeSet<&String> = keys.iter().collect();
-            self.left.retain(|key, _| there.contains(key));
-            ticked.left = self.left.keys().cloned().collect();
-        }
+        // Where a walk came to the place, there has to be a file that is read for the session: none whose
+        // lines name another one, and no other than its own where that one was found.
+        let there: BTreeSet<&String> = files
+            .iter()
+            .zip(&keys)
+            .filter(|(_, key)| self.left.contains_key(*key))
+            .filter(|((_, found), key)| {
+                let bound = self.memory.bindings.get(*key).map(|bound| bound.identity);
+                let bound = bound.filter(|bound| first.contains_key(bound));
+                bound.is_none_or(|bound| bound == found.identity)
+                    && !self.others.contains(&(found.identity, (*key).clone()))
+            })
+            .map(|(_, key)| key)
+            .collect();
+        self.left
+            .retain(|key, _| unwalked.contains(key) || there.contains(key));
         let mut findings = self.findings(
             &walks,
             &files,
@@ -1201,8 +1268,9 @@ impl Importer {
     /// judgement rests on nothing that changed since the first folder was listed loses its marks, and goes back to the line after the last that was
     /// handed on; any other keeps them, and is doubted no more. One that is gone waits for a later
     /// tick, and one that does not open or that its judgement refuses is marked by this look, as at
-    /// a read. One whose progress the keeper leaves for later is doubted until then. A refusal of the
-    /// keeper is the error.
+    /// a read. One whose progress the keeper leaves for later is doubted until then, is asked for as any
+    /// other that it left, and nothing of it is read before. Where it grows meanwhile it is one that
+    /// changed. A refusal of the keeper is the error.
     fn settle(
         &mut self,
         first: &BTreeMap<Identity, usize>,
@@ -1244,10 +1312,16 @@ impl Importer {
                     .filter(|(_, binding)| binding.identity == file)
                     .map(|(key, _)| key.clone())
                     .collect();
+                if keys.iter().any(|key| self.rests(key)) {
+                    continue;
+                }
                 for key in &keys {
                     match self.go_back(reader, keep, key, ticked) {
                         // The doubt stays, and a later tick settles it.
-                        Err(error) if NotNow::is(&error) => continue 'files,
+                        Err(error) if NotNow::is(&error) => {
+                            self.leaves(key, reader.found);
+                            continue 'files;
+                        }
                         went => went?,
                     }
                     if reader.desk.wants() {
@@ -1421,7 +1495,9 @@ impl Importer {
     /// a minute, as the head of a file is read. A refused file is marked and passed, one whose line names another
     /// session is passed over and remembered as such, and the first whose line names its own
     /// session is chosen. One that another program holds waits, and the session with it, so that no
-    /// later file is taken for it. A refusal is kept at once, and `None` where it cannot be, or
+    /// later file is taken for it. Where none is chosen after a look at each, nothing of the session waits
+    /// for the keeper any more, but where one may lie in a folder to which no walk came: those of
+    /// `unwalked`. A refusal is kept at once, and `None` where it cannot be, or
     /// where the system has no more open files or memory: the tick reads nothing more.
     fn choose(
         &mut self,
@@ -1429,6 +1505,7 @@ impl Importer {
         keys: &[String],
         readers: &[Reader<'_>],
         found: &BTreeSet<String>,
+        unwalked: &BTreeSet<String>,
         ticked: &mut Ticked,
     ) -> Option<BTreeMap<String, usize>> {
         let mut order: Vec<&String> = Vec::new();
@@ -1458,6 +1535,7 @@ impl Importer {
                 candidates.insert(0, hinted);
             }
             let mut tried: BTreeSet<Identity> = BTreeSet::new();
+            let mut is_unsure = unwalked.contains(key);
             for at in candidates {
                 let file = files[at].1;
                 if file.length == 0
@@ -1484,24 +1562,31 @@ impl Importer {
                         self.nameless.insert(file.identity, file.length);
                     }
                     Err(_) if readers[at].desk.wants() => return None,
-                    // A refusal is said with the folders that the tick passed over, and a file
-                    // that went is passed.
+                    // A refusal is said with the folders that the tick passed over.
                     Err(_) if readers[at].refused.borrow().is_some() => {
                         self.refuse(file.identity, readers[at].own.get().unwrap_or(true));
                         if !self.write_memory(ticked) {
                             return None;
                         }
                     }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(_) if readers[at].held.get() => {
-                        self.say(ticked, &format!("transcript {key}"), waits(key));
-                        break;
-                    }
+                    // No look at it came about. A file that went is passed.
                     Err(error) => {
+                        is_unsure = true;
+                        if error.kind() == io::ErrorKind::NotFound {
+                            continue;
+                        }
+                        let topic = format!("transcript {key}");
+                        if readers[at].held.get() {
+                            self.say(ticked, &topic, waits(key));
+                            break;
+                        }
                         let line = format!("the transcript {key} cannot be followed: {error}");
-                        self.say(ticked, &format!("transcript {key}"), line);
+                        self.say(ticked, &topic, line);
                     }
                 }
+            }
+            if !is_unsure && !chosen.contains_key(key) {
+                self.left.remove(key);
             }
         }
         Some(chosen)
@@ -1785,10 +1870,22 @@ impl Importer {
         );
     }
 
+    /// The keeper left something of the transcript `key`, whose file is `found`, for later.
+    fn leaves(&mut self, key: &str, found: &Found) {
+        let since = self.left.get(key).map_or(self.ticks, |left| left.since);
+        let left = Waiting {
+            since,
+            identity: found.identity,
+            path: found.path.clone(),
+            above: found.above.clone(),
+        };
+        self.left.insert(key.to_owned(), left);
+    }
+
     /// Whether nothing of the transcript `key` is read on this tick, since the keeper left it a while
     /// ago (the module doc, how much a tick reads).
     fn rests(&self, key: &str) -> bool {
-        let is_long = |since: &u64| self.ticks.saturating_sub(*since) >= HEAD_TICKS;
+        let is_long = |left: &Waiting| self.ticks.saturating_sub(left.since) >= HEAD_TICKS;
         self.left.get(key).is_some_and(is_long)
             && !(self.ticks + spread(key)).is_multiple_of(HEAD_TICKS)
     }
@@ -2747,6 +2844,768 @@ mod tests {
             assert_eq!(importer.tick(&mut keep).left.len(), 1);
             assert_eq!(keep.asked, asked);
         }
+    }
+
+    /// A session has two files, and the keeper leaves the one that was chosen. That the other is passed over is said once, also
+    /// after a minute, from which on nothing is chosen on most ticks.
+    #[test]
+    fn a_second_file_of_a_session_that_waits_is_said_once() {
+        let (home, paths) = followed("import-importer-second", 1);
+        let copy = home.folder().join("projects").join("p-two");
+        std::fs::create_dir_all(&copy).unwrap();
+        let copy = copy.join(paths[0].file_name().unwrap());
+        for path in [&paths[0], &copy] {
+            std::fs::write(path, line(path, "")).unwrap();
+        }
+        let says = |_: &str| Err(NotNow.into());
+        let mut keep = Asked::new(&says);
+        let mut importer =
+            Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+        let ticks = 4 * HEAD_TICKS;
+        let said: Vec<String> = (0..ticks)
+            .flat_map(|_| importer.tick(&mut keep).said)
+            .collect();
+        assert_eq!(said, [twice(&copy, &paths[0])]);
+        assert!(keep.asked < usize::try_from(ticks).unwrap(), "the premise");
+        std::fs::remove_file(&copy).unwrap();
+        importer.tick(&mut keep);
+        assert!(importer.twice.is_empty(), "one that went is forgotten");
+    }
+
+    /// The keeper left a transcript, and then its file is one that holds nothing for the session: it was emptied, or written
+    /// again with the lines of another session, or a judgement refuses it. Then nothing is left of it, whether the session
+    /// has a file or not. So it is for one without a file where no line names a session.
+    #[test]
+    fn a_transcript_whose_file_holds_nothing_for_it_any_more_is_not_left() {
+        for (case, is_bound) in [0, 1, 2, 3, 0, 1, 3]
+            .into_iter()
+            .zip([false; 4].into_iter().chain([true; 3]))
+        {
+            let mut world = World::new("import-importer-nothing", &[]);
+            let path = &many(&world.projects, 0..1, &[1])[0];
+            let key = key_of(path);
+            if is_bound {
+                world.tick();
+                append(path, &n(path, 2));
+            }
+            // A progress alone is taken.
+            let says = |lines: &str| {
+                if lines.is_empty() {
+                    return Ok(());
+                }
+                Err(NotNow.into())
+            };
+            let mut keep = Asked::new(&says);
+            let left = world.importer.tick_by(&mut keep, &world.grants).left;
+            assert!(left.contains(&key), "the premise");
+            match case {
+                0 => std::fs::write(path, "").unwrap(),
+                1 => std::fs::write(path, n(&path.with_file_name(OTHER), 1)).unwrap(),
+                2 => std::fs::write(path, "{\"type\":\"mode\"}\n").unwrap(),
+                _ => world.grants.grant(path),
+            }
+            let left = world.importer.tick_by(&mut keep, &world.grants).left;
+            assert!(left.is_empty(), "{case}, {is_bound}: {left:?}");
+            if is_bound {
+                continue;
+            }
+            let found = heard(&world.home, &key);
+            let expected = if case < 3 {
+                Finding::NoneListed
+            } else {
+                Finding::Refused
+            };
+            assert_eq!(found, expected, "{case}");
+        }
+    }
+
+    /// Of a transcript that the keeper left and that another program holds then, what was left still waits.
+    #[cfg(windows)]
+    #[test]
+    fn a_transcript_that_another_program_holds_is_left_still() {
+        let (home, paths) = followed("import-importer-left-held", 1);
+        std::fs::write(&paths[0], line(&paths[0], "")).unwrap();
+        let says = |_: &str| Err(NotNow.into());
+        let mut keep = Asked::new(&says);
+        let mut importer =
+            Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+        importer.tick(&mut keep);
+        for locked in [false, true] {
+            let _held = held_by_another(&paths[0], locked);
+            let asked = keep.asked;
+            assert_eq!(importer.tick(&mut keep).left.len(), 1, "{locked}");
+            assert_eq!(keep.asked, asked, "the premise");
+        }
+    }
+
+    /// Each tick names what is left, also one that ends before it comes there: for want of open files, at a list of folders that
+    /// does not read, or at a store that is busy, at the transcript itself or at one before it.
+    #[test]
+    fn a_tick_that_ends_early_names_what_is_left() {
+        let (home, paths) = followed("import-importer-ends", 2);
+        for path in &paths {
+            std::fs::write(path, line(path, "")).unwrap();
+        }
+        let busy = std::cell::Cell::new(None::<usize>);
+        let says = |lines: &str| match busy.get() {
+            Some(at) if lines.contains(&key_of(&paths[at])) => Err(io::Error::other("busy")),
+            _ => Err(NotNow.into()),
+        };
+        let mut keep = Asked::new(&says);
+        let mut importer =
+            Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+        let left = importer.tick(&mut keep).left;
+        assert_eq!(left.len(), 2, "the premise");
+        for at in 0..2 {
+            busy.set(Some(at));
+            assert_eq!(importer.tick(&mut keep).left, left, "busy at {at}");
+        }
+        busy.set(None);
+        let asked = keep.asked;
+        let (ticked, _) = within(0, || importer.tick(&mut keep));
+        assert!(early(&ticked.said), "the premise: {:?}", ticked.said);
+        assert_eq!(ticked.left, left);
+        let list = folders::list_file(home.folder(), "claude-code");
+        std::fs::write(list, [0xff]).unwrap();
+        let ticked = importer.tick(&mut keep);
+        assert!(
+            ticked.said[0].contains("does not read"),
+            "{:?}",
+            ticked.said
+        );
+        assert_eq!(ticked.left, left);
+        assert_eq!(keep.asked, asked, "none of the two asked");
+    }
+
+    /// The keeper leaves what was not read of a marked transcript. Its mark stays, and so does what the importer knows of it: once
+    /// the keeper takes it, it is said how much was passed over, and a later line is read.
+    #[test]
+    fn a_marked_transcript_that_waits_for_the_keeper_stays_as_it_is() {
+        let mut world = World::new("import-importer-marked", &[]);
+        let path = &many(&world.projects, 0..1, &[1])[0];
+        let key = key_of(path);
+        world.tick();
+        let before = world.importer.progressed().0[&key].clone();
+        world.grants.grant(path);
+        append(path, &lines_of(path, &[2, 3]));
+        world.tick();
+        world.grants.take(path);
+        let says = |_: &str| Err(NotNow.into());
+        let mut keep = Asked::new(&says);
+        for tick in 0..2 * HEAD_TICKS {
+            let ticked = world.importer.tick_by(&mut keep, &world.grants);
+            assert_eq!(ticked.said, Vec::<String>::new(), "{tick}");
+            assert!(ticked.left.contains(&key), "{tick}");
+            assert_eq!(world.importer.progressed().0[&key], before, "{tick}");
+            assert_eq!(heard(&world.home, &key), Finding::Refused, "{tick}");
+        }
+        assert_eq!(
+            (keep.asked, keep.lines.len()),
+            (0, 0),
+            "no line is asked for"
+        );
+        let said: Vec<String> = (0..HEAD_TICKS).flat_map(|_| world.tick().2).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("2 lines, is passed over"), "{said:?}");
+        append(path, &n(path, 4));
+        world.tick();
+        assert_eq!(world.lines(), lines_of(path, &[1, 4]));
+    }
+
+    /// What stands behind each test of what is left.
+    const LEFT: &str = "the doc of Ticked::left";
+
+    /// Another program puts a file of its own at a path of the walk, between the walk and the reads.
+    struct Meanwhile<'a> {
+        looks: folders::Looks,
+        then: RefCell<Option<Box<dyn FnOnce() + 'a>>>,
+    }
+
+    impl Judge for Meanwhile<'_> {
+        fn way(&self, folder: &Path) -> io::Result<()> {
+            self.looks.way(folder)
+        }
+
+        fn judge(&self, handle: &Handle, path: &Path, what: What) -> io::Result<()> {
+            self.looks.judge(handle, path, what)
+        }
+
+        fn walked(&self) {
+            if let Some(then) = self.then.take() {
+                then();
+            }
+        }
+    }
+
+    /// The tick of the importer in which that program puts the file at the path of `from` to `to`.
+    fn replaced_in(importer: &mut Importer, keep: &mut dyn Keep, from: &Path, to: &Path) -> Ticked {
+        let judge = Meanwhile {
+            looks: folders::Looks::default(),
+            then: RefCell::new(Some(Box::new(|| std::fs::rename(from, to).unwrap()))),
+        };
+        importer.tick_by(keep, &judge)
+    }
+
+    /// A session has its file, and the rest of it is left. Then no tick comes to read it: the process has no open file for it,
+    /// the file is replaced by another between the walk and the read, or another program holds it. It is named on each of these
+    /// ticks and on each after them, also where the file was written again in place, which its length does not tell.
+    #[test]
+    fn a_session_with_its_file_is_named_while_no_look_at_it_comes_about() {
+        for in_place in [false, true] {
+            let (home, paths) = followed("import-importer-bound", 1);
+            let path = &paths[0];
+            std::fs::write(path, line(path, ",\"n\":1")).unwrap();
+            let says = |lines: &str| {
+                if lines.contains("\"n\":2") {
+                    return Err(NotNow.into());
+                }
+                Ok(())
+            };
+            let mut keep = Asked::new(&says);
+            let mut importer =
+                Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+            importer.tick(&mut keep);
+            assert!(matches!(heard(&home, &key_of(path)), Finding::At(_)));
+            let rest = line(path, ",\"n\":2");
+            if in_place {
+                std::fs::write(path, &rest).unwrap();
+            } else {
+                append(path, &rest);
+            }
+            let is_left = (0..=HEAD_TICKS).any(|_| !importer.tick(&mut keep).left.is_empty());
+            assert!(is_left, "the premise");
+            let mut short = 0;
+            for opens in 0..12 {
+                let ticked = open::after(opens, || importer.tick(&mut keep));
+                short += usize::from(early(&ticked.said));
+                assert_eq!(ticked.left.len(), 1, "{in_place}, {opens} opens: {LEFT}");
+                assert_eq!(importer.tick(&mut keep).left.len(), 1, "{in_place}: {LEFT}");
+            }
+            assert!(short > 5, "the premise: {short}");
+            #[cfg(windows)]
+            for locked in [false, true] {
+                let held = held_by_another(path, locked);
+                for tick in 0..HEAD_TICKS + 2 {
+                    let left = importer.tick(&mut keep).left.len();
+                    assert_eq!(left, 1, "{in_place}, {locked}, {tick}: {LEFT}");
+                }
+                drop(held);
+                assert_eq!(importer.tick(&mut keep).left.len(), 1, "{in_place}: {LEFT}");
+            }
+            let other = home.folder().join("other.jsonl");
+            for _ in 0..=HEAD_TICKS {
+                std::fs::write(&other, &rest).unwrap();
+                let left = replaced_in(&mut importer, &mut keep, &other, path).left;
+                assert_eq!(left.len(), 1, "{in_place}: {LEFT}");
+            }
+        }
+    }
+
+    /// The same for a session without a file, of which the keeper left the first lines.
+    #[test]
+    fn a_session_without_a_file_is_named_where_its_file_is_replaced_in_a_tick() {
+        let (home, paths) = followed("import-importer-replaced", 1);
+        std::fs::write(&paths[0], line(&paths[0], "")).unwrap();
+        let says = |_: &str| Err(NotNow.into());
+        let mut keep = Asked::new(&says);
+        let mut importer =
+            Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+        importer.tick(&mut keep);
+        let other = home.folder().join("other.jsonl");
+        for _ in 0..=HEAD_TICKS {
+            std::fs::write(&other, line(&paths[0], "")).unwrap();
+            let left = replaced_in(&mut importer, &mut keep, &other, &paths[0]).left;
+            assert_eq!(left.len(), 1, "{LEFT}");
+        }
+        // It goes in the tick. The next walk comes to its place and finds none.
+        for left in [1, 0] {
+            let judge = Meanwhile {
+                looks: folders::Looks::default(),
+                then: RefCell::new(Some(Box::new(|| drop(std::fs::remove_file(&paths[0]))))),
+            };
+            assert_eq!(
+                importer.tick_by(&mut keep, &judge).left.len(),
+                left,
+                "{LEFT}"
+            );
+        }
+    }
+
+    /// The folder of a transcript that is left cannot be walked: it is away with the listed folder, or another program holds
+    /// it. The transcript is named until a walk comes to its place again. Where its folder is gone then, or the listed one is
+    /// off the list, nothing of it is left.
+    #[test]
+    fn a_transcript_under_a_folder_that_is_not_walked_is_named() {
+        for is_bound in [false, true] {
+            for goes in [false, true] {
+                let (home, paths) = followed("import-importer-unwalked", 1);
+                let path = &paths[0];
+                let project = path.parent().unwrap();
+                let projects = project.parent().unwrap();
+                std::fs::write(path, line(path, ",\"n\":1")).unwrap();
+                let says = |lines: &str| {
+                    if !is_bound || lines.contains("\"n\":2") {
+                        return Err(NotNow.into());
+                    }
+                    Ok(())
+                };
+                let mut keep = Asked::new(&says);
+                let mut importer =
+                    Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+                importer.tick(&mut keep);
+                append(path, &line(path, ",\"n\":2"));
+                assert_eq!(importer.tick(&mut keep).left.len(), 1, "the premise");
+                let aside = home.folder().join("aside");
+                std::fs::rename(projects, &aside).unwrap();
+                for _ in 0..3 {
+                    assert_eq!(importer.tick(&mut keep).left.len(), 1, "{is_bound}: {LEFT}");
+                }
+                std::fs::rename(&aside, projects).unwrap();
+                #[cfg(windows)]
+                {
+                    let held = shut(project);
+                    for _ in 0..3 {
+                        assert_eq!(importer.tick(&mut keep).left.len(), 1, "{is_bound}: {LEFT}");
+                    }
+                    drop(held);
+                }
+                assert_eq!(importer.tick(&mut keep).left.len(), 1, "{is_bound}: {LEFT}");
+                if goes {
+                    std::fs::remove_dir_all(project).unwrap();
+                } else {
+                    let list = folders::list_file(home.folder(), "claude-code");
+                    std::fs::remove_file(list).unwrap();
+                }
+                let left = importer.tick(&mut keep).left;
+                assert!(left.is_empty(), "{is_bound}, {goes}: {LEFT}");
+            }
+        }
+    }
+
+    /// A transcript rests, and its file is moved to another folder, which a judgement refuses then. It is named meanwhile, also
+    /// where a file of its name in the folder that it left holds the lines of another session.
+    #[test]
+    fn a_transcript_under_a_refused_folder_is_named() {
+        let mut world = World::new("import-importer-refused-folder", &[]);
+        let path = &many(&world.projects, 0..1, &[1])[0];
+        let key = key_of(path);
+        let says = |_: &str| Err(NotNow.into());
+        let mut keep = Asked::new(&says);
+        for _ in 0..HEAD_TICKS {
+            world.importer.tick_by(&mut keep, &world.grants);
+        }
+        let asked = keep.asked;
+        while keep.asked == asked {
+            world.importer.tick_by(&mut keep, &world.grants);
+        }
+        let asked = keep.asked;
+        let folder = world.projects.join("p-other");
+        std::fs::create_dir_all(&folder).unwrap();
+        let moved = folder.join(path.file_name().unwrap());
+        std::fs::rename(path, &moved).unwrap();
+        let left = world.importer.tick_by(&mut keep, &world.grants).left;
+        assert_eq!((left.len(), keep.asked), (1, asked), "the premise");
+        world.grants.grant(&folder);
+        std::fs::write(path, n(&path.with_file_name(OTHER), 1)).unwrap();
+        for tick in 0..=HEAD_TICKS {
+            let left = world.importer.tick_by(&mut keep, &world.grants).left;
+            assert!(left.contains(&key), "{tick}: {LEFT}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+        let left = world.importer.tick_by(&mut keep, &world.grants).left;
+        assert!(left.is_empty(), "{LEFT}");
+    }
+
+    /// The listed folder lets its names be read and nothing in it be opened, so nobody knows which folder is refused there. What
+    /// was left under it is named. A transcript that does not open so by itself is refused, and nothing is left of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_transcript_under_a_folder_that_opens_nothing_is_named() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (home, paths) = followed("import-importer-opens-nothing", 1);
+        let project = paths[0].parent().unwrap();
+        std::fs::write(&paths[0], line(&paths[0], "")).unwrap();
+        let says = |_: &str| Err(NotNow.into());
+        let mut keep = Asked::new(&says);
+        let mut importer =
+            Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+        assert_eq!(importer.tick(&mut keep).left.len(), 1, "the premise");
+        for (folder, left) in [(project.parent().unwrap(), 1), (project, 0)] {
+            let mode =
+                |mode| std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode));
+            mode(0o600).unwrap();
+            let is_let_past = std::fs::File::open(&paths[0]).is_ok();
+            let named = importer.tick(&mut keep).left.len();
+            mode(0o700).unwrap();
+            if is_let_past {
+                eprintln!("the system lets this process search past the mode");
+                return;
+            }
+            assert_eq!(named, left, "{LEFT}");
+        }
+    }
+
+    /// Two files whose rests are left stand under each other's names. Nothing is read of either then, so neither is named. Once
+    /// the names are put right, each is asked for again.
+    #[test]
+    fn two_files_under_each_others_names_are_not_left() {
+        let (home, paths) = followed("import-importer-left-swapped", 2);
+        for path in &paths {
+            std::fs::write(path, line(path, ",\"n\":1")).unwrap();
+        }
+        let says = |lines: &str| {
+            if lines.contains("\"n\":2") {
+                return Err(NotNow.into());
+            }
+            Ok(())
+        };
+        let mut keep = Asked::new(&says);
+        let mut importer =
+            Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+        importer.tick(&mut keep);
+        for path in &paths {
+            append(path, &line(path, ",\"n\":2"));
+        }
+        assert_eq!(importer.tick(&mut keep).left.len(), 2, "the premise");
+        let aside = home.folder().join("aside.jsonl");
+        for left in [0, 2] {
+            swap(&paths, &aside);
+            assert_eq!(importer.tick(&mut keep).left.len(), left, "{LEFT}");
+        }
+    }
+
+    /// Puts each of the first two files at the path of the other.
+    fn swap(paths: &[PathBuf], aside: &Path) {
+        std::fs::rename(&paths[0], aside).unwrap();
+        std::fs::rename(&paths[1], &paths[0]).unwrap();
+        std::fs::rename(aside, &paths[1]).unwrap();
+    }
+
+    /// The second file of a session that waits is passed over, which is said once. A tick on which nothing is chosen, for want
+    /// of open files or since another program holds the first file, has it said no second time.
+    #[test]
+    fn a_second_file_is_said_once_over_ticks_that_choose_none() {
+        for opens in 4..16 {
+            let (home, paths) = followed("import-importer-second-short", 1);
+            let copy = home.folder().join("projects").join("p-two");
+            std::fs::create_dir_all(&copy).unwrap();
+            let copy = copy.join(paths[0].file_name().unwrap());
+            for path in [&paths[0], &copy] {
+                std::fs::write(path, line(path, "")).unwrap();
+            }
+            let says = |_: &str| Err(NotNow.into());
+            let mut keep = Asked::new(&says);
+            let mut importer =
+                Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+            let mut said = importer.tick(&mut keep).said;
+            said.extend(open::after(opens, || importer.tick(&mut keep)).said);
+            said.extend(importer.tick(&mut keep).said);
+            #[cfg(windows)]
+            {
+                let held = held_by_another(&paths[0], false);
+                said.extend(importer.tick(&mut keep).said);
+                drop(held);
+                said.extend(importer.tick(&mut keep).said);
+            }
+            said.retain(|line| line.contains("passed over"));
+            assert_eq!(said, [twice(&copy, &paths[0])], "{opens} opens");
+        }
+    }
+
+    /// The keeper left the progress of a marked transcript, which then ends in half a line, so that nothing of it is passed over
+    /// yet. Its progress waits still.
+    #[test]
+    fn a_marked_transcript_that_ends_in_half_a_line_is_left_still() {
+        let mut world = World::new("import-importer-half", &[]);
+        let path = &many(&world.projects, 0..1, &[1])[0];
+        world.tick();
+        world.grants.grant(path);
+        append(path, &n(path, 2));
+        world.tick();
+        world.grants.take(path);
+        let says = |_: &str| Err(NotNow.into());
+        let mut keep = Asked::new(&says);
+        let left = world.importer.tick_by(&mut keep, &world.grants).left;
+        assert_eq!(left.len(), 1, "the premise");
+        append(path, b"{\"half\":");
+        let left = world.importer.tick_by(&mut keep, &world.grants).left;
+        assert_eq!(left.len(), 1, "{LEFT}");
+    }
+
+    /// A transcript of the drawn orders: its path, the numbers of the lines that its file holds for the session of its name, and
+    /// whether the file is there and may be written.
+    struct Drawn {
+        path: PathBuf,
+        holds: Vec<usize>,
+        is_there: bool,
+        is_of_another: bool,
+        #[cfg(windows)]
+        held: Option<std::fs::File>,
+    }
+
+    impl Drawn {
+        fn is_plain(&self) -> bool {
+            #[cfg(windows)]
+            if self.held.is_some() {
+                return false;
+            }
+            self.is_there && !self.is_of_another
+        }
+    }
+
+    /// How a step of the drawn orders has the importer tick.
+    type Ticks = Box<dyn FnOnce(&mut Importer, &mut Asked<'_>) -> Ticked>;
+
+    /// In every drawn order of what can happen to a transcript and to a tick, one that was named stays so until lines of it were
+    /// taken, or until its file held nothing more for its session. Whatever the keeper left is named on that tick. After a minute
+    /// in which nothing happens, those are named whose lines wait, and no others. No line is lost or taken twice.
+    #[test]
+    fn in_every_drawn_order_what_is_left_is_named_until_it_is_taken_or_gone() {
+        const FILES: usize = 4;
+        const STEPS: usize = 40;
+        // The number of the first line. Each is as long as any other.
+        const FIRST: usize = 10_000;
+        let (mut stayed, mut went) = (0, 0);
+        for seed in 1..=80_u64 {
+            let mut drawn = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut draw = |below: usize| {
+                drawn ^= drawn << 13;
+                drawn ^= drawn >> 7;
+                drawn ^= drawn << 17;
+                usize::try_from(drawn >> 33).unwrap() % below
+            };
+            let (home, paths) = followed("import-importer-orders", FILES);
+            let projects = home.folder().join("projects");
+            let (aside, other) = (home.folder().join("aside"), home.folder().join("other"));
+            let keys: Vec<String> = paths.iter().map(|path| key_of(path)).collect();
+            let text = |path: &Path, n: usize| line(path, &format!(",\"n\":{n}"));
+            let mut files: Vec<Drawn> = (paths.iter().enumerate())
+                .map(|(at, path)| {
+                    std::fs::write(path, text(path, FIRST + at)).unwrap();
+                    Drawn {
+                        path: path.clone(),
+                        holds: vec![FIRST + at],
+                        is_there: true,
+                        is_of_another: false,
+                        #[cfg(windows)]
+                        held: None,
+                    }
+                })
+                .collect();
+            let mut next = FIRST + FILES;
+            let mut is_swapped = false;
+            // What the keeper does with each: it leaves the first two at first, so that two have a file and two have none.
+            let waits: Vec<Cell<bool>> = (0..FILES).map(|at| Cell::new(at < 2)).collect();
+            let busy = Cell::new(None::<usize>);
+            let (left, taken) = (RefCell::new(BTreeSet::new()), RefCell::new(BTreeSet::new()));
+            let says = |lines: &str| {
+                if lines.is_empty() {
+                    return Ok(());
+                }
+                let at = keys.iter().position(|key| lines.contains(key.as_str()));
+                let at = at.expect("a line of another session");
+                if busy.get() == Some(at) {
+                    return Err(io::Error::other("busy"));
+                }
+                if waits[at].get() {
+                    left.borrow_mut().insert(at);
+                    return Err(NotNow.into());
+                }
+                for line in lines.lines() {
+                    let n: usize = line.split("\"n\":").nth(1).unwrap()[..5].parse().unwrap();
+                    assert!(taken.borrow_mut().insert(n), "{seed}: {n} is taken twice");
+                }
+                Ok(())
+            };
+            let mut keep = Asked::new(&says);
+            let mut importer =
+                Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+            let mut named: BTreeSet<String> = BTreeSet::new();
+            for step in 0..STEPS {
+                let at = draw(FILES);
+                // Its names are those of each other now, so nothing happens to either but that they are put right.
+                let is_free = files[at].is_plain() && !(is_swapped && at < 2);
+                let mut what = "a tick";
+                let mut ticks: Ticks = Box::new(|importer, keep| importer.tick(keep));
+                let anew = |file: &mut Drawn, next: &mut usize| {
+                    file.holds = vec![*next];
+                    (file.is_there, file.is_of_another) = (true, false);
+                    *next += 1;
+                    text(&file.path, *next - 1)
+                };
+                match draw(14) {
+                    0..3 if is_free => {
+                        what = "a line";
+                        append(&files[at].path, &text(&files[at].path, next));
+                        files[at].holds.push(next);
+                        next += 1;
+                    }
+                    3 | 4 => {
+                        what = "the keeper turns";
+                        waits[at].set(!waits[at].get());
+                    }
+                    5 if is_free => {
+                        what = "written again in place";
+                        let lines = anew(&mut files[at], &mut next);
+                        std::fs::write(&files[at].path, lines).unwrap();
+                    }
+                    6 if is_free => {
+                        what = "emptied, or of another session";
+                        files[at].holds.clear();
+                        files[at].is_of_another = draw(2) == 0;
+                        let lines = if files[at].is_of_another {
+                            text(&files[at].path.with_file_name(OTHER), 0)
+                        } else {
+                            Vec::new()
+                        };
+                        std::fs::write(&files[at].path, lines).unwrap();
+                    }
+                    7 if is_free => {
+                        what = "gone";
+                        files[at].holds.clear();
+                        files[at].is_there = false;
+                        std::fs::remove_file(&files[at].path).unwrap();
+                    }
+                    8 | 9 if is_free || !files[at].is_there || files[at].is_of_another => {
+                        what = "another file, in the tick";
+                        let lines = anew(&mut files[at], &mut next);
+                        std::fs::write(&other, lines).unwrap();
+                        let (from, to) = (other.clone(), files[at].path.clone());
+                        ticks =
+                            Box::new(move |importer, keep| replaced_in(importer, keep, &from, &to));
+                    }
+                    10 => {
+                        what = "a want of open files";
+                        let opens = u64::try_from(draw(14)).unwrap();
+                        ticks = Box::new(move |importer, keep| {
+                            open::after(opens, || importer.tick(keep))
+                        });
+                    }
+                    11 => {
+                        what = "a busy store";
+                        busy.set(Some(at));
+                    }
+                    12 if is_swapped || files[..2].iter().all(Drawn::is_plain) => {
+                        what = "two names change";
+                        swap(&paths, &aside);
+                        is_swapped = !is_swapped;
+                    }
+                    #[cfg(windows)]
+                    13 if draw(2) == 0 => {
+                        what = "held, or let go";
+                        let is_held = files[at].held.is_some();
+                        files[at].held = (!is_held && is_free)
+                            .then(|| held_by_another(&files[at].path, draw(2) == 0));
+                    }
+                    13 if files.iter().all(|file| file.is_plain() || !file.is_there) => {
+                        what = "the folder is away";
+                        std::fs::rename(&projects, &aside).unwrap();
+                        let (from, to) = (aside.clone(), projects.clone());
+                        ticks = Box::new(move |importer, keep| {
+                            let ticked = importer.tick(keep);
+                            std::fs::rename(&from, &to).unwrap();
+                            ticked
+                        });
+                    }
+                    _ => {}
+                }
+                left.borrow_mut().clear();
+                let before = taken.borrow().clone();
+                let ticked = ticks(&mut importer, &mut keep);
+                busy.set(None);
+                for at in 0..FILES {
+                    let is_read = files[at].is_there && !(is_swapped && at < 2);
+                    let taken = taken.borrow();
+                    let waits = is_read && files[at].holds.iter().any(|n| !taken.contains(n));
+                    let was_taken =
+                        (files[at].holds.iter()).any(|n| taken.contains(n) && !before.contains(n));
+                    let is_named = ticked.left.contains(&keys[at]);
+                    let says = || format!("{seed}, step {step}, {what}, {at}: {LEFT}");
+                    assert!(is_named || !left.borrow().contains(&at), "{}", says());
+                    if named.contains(&keys[at]) {
+                        assert!(is_named || was_taken || !waits, "{}", says());
+                        let is_unasked = is_named && !left.borrow().contains(&at);
+                        stayed += usize::from(is_unasked && !importer.rests(&keys[at]));
+                        went += usize::from(!is_named);
+                    }
+                }
+                named = ticked.left;
+            }
+            #[cfg(windows)]
+            for file in &mut files {
+                file.held = None;
+            }
+            let of_a_minute = |importer: &mut Importer, keep: &mut Asked<'_>| {
+                (0..=HEAD_TICKS).fold(BTreeSet::new(), |_, _| importer.tick(keep).left)
+            };
+            let waiting = || -> BTreeSet<String> {
+                let taken = taken.borrow();
+                (files.iter().enumerate())
+                    .filter(|(at, file)| {
+                        file.is_there
+                            && !(is_swapped && *at < 2)
+                            && file.holds.iter().any(|n| !taken.contains(n))
+                    })
+                    .map(|(at, _)| keys[at].clone())
+                    .collect()
+            };
+            let named = of_a_minute(&mut importer, &mut keep);
+            assert_eq!(named, waiting(), "{seed}: {LEFT}");
+            waits.iter().for_each(|waits| waits.set(false));
+            let named = of_a_minute(&mut importer, &mut keep);
+            assert_eq!((named, waiting()), Default::default(), "{seed}: {LEFT}");
+        }
+        assert!(stayed > 100 && went > 100, "the premise: {stayed}, {went}");
+    }
+
+    /// The keeper leaves the progress by which a transcript goes back to where an older build passed over its rest. It is asked
+    /// for as any other that is left, and nothing of the transcript is read before, so that its mark stays with the doubt. Once
+    /// the keeper takes it, every line of it is read once.
+    #[cfg(unix)]
+    #[test]
+    fn a_doubted_transcript_that_waits_for_the_keeper_loses_nothing() {
+        struct LeavesEach(Vec<Value>);
+        impl Keep for LeavesEach {
+            fn stored(&mut self, _: &str) -> io::Result<Vec<Value>> {
+                Ok(Vec::new())
+            }
+
+            fn take(&mut self, _: Part<'_>, progress: Progressing) -> io::Result<Observed> {
+                self.0.extend(progress(&Observed::default()));
+                Err(NotNow.into())
+            }
+        }
+        let (mut world, paths, _) = left_at_the_limit("import-older-left");
+        let path = &paths[2];
+        let key = key_of(path);
+        world.importer.memory.marked.insert(identity(path));
+        let mut keep = LeavesEach(Vec::new());
+        let mut asks = |world: &mut World| {
+            keep.0.clear();
+            let ticked = world.importer.tick_by(&mut keep, &world.grants);
+            assert!(ticked.left.contains(&key), "{:?}", ticked.left);
+            let memory = &world.importer.memory;
+            assert!(memory.doubted.contains(&identity(path)));
+            assert!(memory.marked.contains(&identity(path)));
+            keep.0
+                .iter()
+                .filter(|body| body["transcript"] == key.as_str())
+                .count()
+        };
+        for tick in 0..HEAD_TICKS {
+            assert_eq!(asks(&mut world), 1, "{tick}");
+        }
+        let of_a_minute: usize = (0..HEAD_TICKS).map(|_| asks(&mut world)).sum();
+        assert_eq!(of_a_minute, 1);
+        for _ in 0..HEAD_TICKS {
+            world.tick();
+        }
+        append(path, &n(path, 4));
+        world.tick();
+        let taken = taken_and_held(&world, &[], &[]).0;
+        let of = [1, 2, 3, 4].map(|k| taken.iter().filter(|line| **line == n(path, k)).count());
+        assert_eq!(of, [0, 1, 1, 1], "the first was taken by the older build");
     }
 
     /// Where the keeper leaves many transcripts, a tick asks it once for each, and after a minute it asks for each on one tick
