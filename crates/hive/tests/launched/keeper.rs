@@ -329,7 +329,8 @@ impl Started {
 
 /// What a home without a vault hands its keepers.
 fn sought() -> Sought {
-    let sanitizer = HomeSanitizer::of(Path::new("no-home"), Arc::new(SystemClock));
+    let home = Home::new("keeper-sought").expect("a home of the test");
+    let sanitizer = HomeSanitizer::of(home.folder(), Arc::new(SystemClock));
     sanitizer.sought().expect("no vault is one that is read")
 }
 
