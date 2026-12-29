@@ -503,7 +503,7 @@ impl Note {
     /// not know, or a field does not read: it runs past the frame, is empty, is no UTF-8, or holds
     /// a control character, or the wait of the shim or the process of its harness is not what a frame
     /// says it by.
-    fn read(flags: u8, rest: &[u8]) -> Option<(Self, &[u8])> {
+    pub(super) fn read(flags: u8, rest: &[u8]) -> Option<(Self, &[u8])> {
         if flags & !KNOWN_FLAGS != 0 {
             return None;
         }
@@ -651,16 +651,29 @@ pub fn flying() -> io::Error {
 pub fn crc32c(bytes: &[u8]) -> u32 {
     /// The polynomial of CRC-32C, reflected.
     const POLYNOMIAL: u32 = 0x82F6_3B78;
+    /// What the eight bits of a byte come to, for each byte.
+    static OF_A_BYTE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut byte = 0_u32;
+        while byte < 256 {
+            let (mut crc, mut bit) = (byte, 0);
+            while bit < 8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ POLYNOMIAL
+                } else {
+                    crc >> 1
+                };
+                bit += 1;
+            }
+            table[byte as usize] = crc;
+            byte += 1;
+        }
+        table
+    };
     let mut crc = !0_u32;
     for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = if crc & 1 == 1 {
-                (crc >> 1) ^ POLYNOMIAL
-            } else {
-                crc >> 1
-            };
-        }
+        let [lowest, ..] = crc.to_le_bytes();
+        crc = (crc >> 8) ^ OF_A_BYTE[usize::from(lowest ^ byte)];
     }
     !crc
 }
@@ -731,7 +744,7 @@ pub struct Frame {
 
 /// The whole frame at the start of `bytes`: its stamp, its flags, its bytes after the flags, which
 /// are its fields and its body ([`Note::read`]), and its length, where one is there.
-fn frame_at(bytes: &[u8]) -> Option<(Stamp, u8, &[u8], usize)> {
+pub(super) fn frame_at(bytes: &[u8]) -> Option<(Stamp, u8, &[u8], usize)> {
     if bytes.len() < FRAMING || bytes[..MARK.len()] != MARK {
         return None;
     }
@@ -756,6 +769,14 @@ fn frame_at(bytes: &[u8]) -> Option<(Stamp, u8, &[u8], usize)> {
     let stamp = Stamp::parse(text).ok()?;
     let flags = bytes[13 + said];
     Some((stamp, flags, &bytes[14 + said..end], whole))
+}
+
+/// How far it is from the start of `bytes`, where no whole frame begins, to the next mark, or to the end where none
+/// follows.
+pub(super) fn next_mark(bytes: &[u8]) -> usize {
+    let mut windows = bytes.windows(MARK.len()).skip(1);
+    let next = windows.position(|window| window == MARK);
+    next.map_or(bytes.len(), |next| next + 1)
 }
 
 /// The whole frames of the bytes of a file of the spool, in their order, and the ranges of the
@@ -783,13 +804,7 @@ pub fn frames_of(bytes: &[u8]) -> (Vec<Frame>, Vec<(u64, u64)>) {
             continue;
         }
         torn_from.get_or_insert(at);
-        at = match bytes[at + 1..]
-            .windows(MARK.len())
-            .position(|window| window == MARK)
-        {
-            Some(next) => at + 1 + next,
-            None => bytes.len(),
-        };
+        at += next_mark(&bytes[at..]);
     }
     if let Some(from) = torn_from {
         torn.push((from as u64, (bytes.len() - from) as u64));
@@ -1145,7 +1160,7 @@ pub fn there(hook: &Spooled) -> bool {
 }
 
 /// A name of a harness that names one folder of the spool and nothing above it.
-fn plain(harness: &str) -> bool {
+pub(super) fn plain(harness: &str) -> bool {
     !harness.is_empty()
         && harness != "."
         && harness != ".."

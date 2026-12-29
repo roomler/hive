@@ -16,7 +16,7 @@ use hive_registry::file::{Files, Item, NotAFile, Stamp, Standing};
 use hive_store::ingest::places::{Resolution, Resolve};
 
 use super::lock;
-use super::world::{By, End, Here, Known, Steps, Tells, World};
+use super::world::{By, End, Here, Known, NO_WAY, NOWHERE, Steps, Tells, World, is_silence};
 
 /// Nobody knows what is there: nobody read it yet, or it gives no answer. It is no error of the system, and whoever asks
 /// the files gets it as the error by which they say that nobody knows ([`Files`]).
@@ -28,8 +28,95 @@ pub struct NotRead {
     pub why: Option<Why>,
 }
 
-/// The words by which the disk gave no answer.
-pub type Why = Arc<str>;
+/// Why nobody knows what is there.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Why {
+    words: Arc<str>,
+    is_unjudged: bool,
+    /// Whether it is an error of which no rule here knows anything: neither that it is an answer, nor that nobody answered.
+    is_unruled: bool,
+}
+
+impl Why {
+    /// That the disk answers there, and that nobody can judge by it where the way goes on.
+    pub(super) fn unjudged(words: &str) -> Self {
+        Self {
+            words: words.into(),
+            is_unjudged: true,
+            is_unruled: false,
+        }
+    }
+
+    /// What `error` says, by which somebody gave up.
+    pub(super) fn of(error: &io::Error) -> Self {
+        let own = error.get_ref().and_then(|error| error.downcast_ref());
+        own.cloned().unwrap_or_else(|| Self {
+            is_unruled: !is_silence(error),
+            ..error.to_string().as_str().into()
+        })
+    }
+
+    /// Whether the disk answers, and nothing is where the way leads. The drive to which it leads may be out, and come back.
+    pub fn leads_to_nothing(&self) -> bool {
+        [NOWHERE, NO_WAY].contains(&self.words())
+    }
+
+    pub(super) fn is_unruled(&self) -> bool {
+        self.is_unruled
+    }
+
+    /// Whether the disk answers there, so that no waiting makes known what lies behind.
+    pub fn is_unjudged(&self) -> bool {
+        self.is_unjudged
+    }
+
+    pub(super) fn words(&self) -> &str {
+        &self.words
+    }
+}
+
+impl From<&str> for Why {
+    /// That no answer came.
+    fn from(words: &str) -> Self {
+        Self {
+            words: words.into(),
+            is_unjudged: false,
+            is_unruled: false,
+        }
+    }
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
+impl std::error::Error for Why {}
+
+/// The folder that the hook of a running session reports as its own, and no other one: none that a file names or a repository
+/// holds, none out of a transcript, and none below it.
+///
+/// Its program runs there already. So where the picture may not judge the way to it, or a link of a repository leads it to
+/// another machine, the search of the ingest is made for it as the text has it, by a reader and at the end of its reading.
+/// The session has the project, the checkout and the folder of that search then. So it is where the folder is there and its
+/// driver gives no final path of it, and where a file of git in it names something behind a link that leads to nothing: the
+/// disk answered, and says no more later. Where the way to the folder itself leads to nothing, a checkout that this search
+/// finds is there all the same, and without one the drive may be away. That session waits, but not for good
+/// ([`Why::leads_to_nothing`]).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Reported(Folder);
+
+impl Reported {
+    /// `folder`, which stood in the input of a hook as the folder of its session.
+    pub fn by_a_hook(folder: Folder) -> Self {
+        Self(folder)
+    }
+
+    pub(super) fn folder(&self) -> &Folder {
+        &self.0
+    }
+}
 
 impl std::fmt::Display for NotRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -98,6 +185,8 @@ pub(super) enum Question {
     ReadHere(PathBuf),
     /// [`Resolve::resolve`].
     Resolve(Folder),
+    /// The same for a folder that a session reports ([`Reported`]).
+    Reported(Reported),
     /// [`Resolve::resolve_named`], with the folder of the file that names it.
     Named(Folder, Folder),
     /// [`Resolve::stands`].
@@ -115,7 +204,9 @@ impl Question {
             | Self::Canonical(path)
             | Self::Read(path)
             | Self::ReadHere(path) => path,
-            Self::Resolve(folder) | Self::Named(folder, _) => Path::new(folder.as_str()),
+            Self::Resolve(folder) | Self::Reported(Reported(folder)) | Self::Named(folder, _) => {
+                Path::new(folder.as_str())
+            }
             Self::Stands(path) => Path::new(path),
         }
     }
@@ -134,7 +225,10 @@ impl Question {
 
     /// Whether it is one of the ingest, whose file system has no error.
     pub(super) fn is_of_the_ingest(&self) -> bool {
-        matches!(self, Self::Resolve(_) | Self::Named(..) | Self::Stands(_))
+        matches!(
+            self,
+            Self::Resolve(_) | Self::Reported(_) | Self::Named(..) | Self::Stands(_)
+        )
     }
 }
 
@@ -217,7 +311,9 @@ impl Answer {
         match question {
             Question::Items(_) | Question::Entries(_) => Self::Items(Vec::new()),
             Question::Stamp(_) => Self::Stamp(None),
-            Question::Resolve(_) | Question::Named(..) => Self::Resolution(Resolution::default()),
+            Question::Resolve(_) | Question::Reported(_) | Question::Named(..) => {
+                Self::Resolution(Resolution::default())
+            }
             Question::Stands(_) => Self::Stands(Stands::Nothing),
             Question::Standing(_)
             | Question::Canonical(_)
@@ -229,7 +325,9 @@ impl Answer {
     /// The answer to `question` where nobody may ask for it. The file system of the ingest has no error.
     pub(super) fn refused(question: &Question, refused: Refused) -> Self {
         match question {
-            Question::Resolve(_) | Question::Named(..) => Self::Resolution(Resolution::default()),
+            Question::Resolve(_) | Question::Reported(_) | Question::Named(..) => {
+                Self::Resolution(Resolution::default())
+            }
             Question::Stands(_) => Self::Stands(Stands::Other),
             _ => Self::Refused(refused),
         }
@@ -458,7 +556,8 @@ impl<'a> Reading<'a> {
     /// What it brought. The drive or the share may have gone in the middle of the reading. So each folder is asked for once
     /// more in which something is not there, and so is the place itself where a question gave no answer. Where nothing
     /// stands at the place, the link is asked that led there: while that leads nowhere, nobody knows. Where the place gives
-    /// whoever asks so no answer, nothing that he asked in this reading has one.
+    /// whoever asks so no answer, nothing that he asked in this reading has one. And where nobody can judge the way to a folder
+    /// that a session reports, the search of the ingest is made for it ([`Reported`]).
     pub(super) fn ends(self) -> Read {
         let rested = std::mem::take(&mut *lock(&self.brought));
         let mut stood = HashMap::<Here, Result<(), Why>>::new();
@@ -498,11 +597,18 @@ impl<'a> Reading<'a> {
         for one in &mut brought {
             let by = self.steps.by(&one.question);
             if let Some((_, Err(why))) = ends.iter().find(|(of, _)| *of == by) {
-                one.outcome = Err(Arc::clone(why));
-                one.answers = false;
+                one.outcome = Err(why.clone());
+                one.answers = why.is_unjudged;
+            }
+            if let (Question::Reported(folder), Err(why)) = (&one.question, &one.outcome) {
+                let found = self.steps.searched_by_its_text(folder, why);
+                one.answers = found.is_ok();
+                one.outcome = found.map(Answer::Resolution);
             }
         }
-        let answers = ends.iter().all(|(_, end)| end.is_ok());
+        let is_an_end = |end: &Result<End, Why>| end.as_ref().err().is_none_or(Why::is_unjudged);
+        let answers =
+            brought.iter().all(|one| one.answers) && ends.iter().all(|(_, end)| is_an_end(end));
         let ends = ends.into_iter().filter_map(|(_, end)| end.ok());
         // A link of the repository leads one who asked there, and the other not.
         let end = ends.max_by_key(|end| matches!(end, End::At(_, true)));

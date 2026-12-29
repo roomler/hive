@@ -25,6 +25,9 @@
 //!   and nobody hears that the folder answers again. Where a place gives none at the end of its reading, nothing of
 //!   that reading counts. A drive or a volume of which the system said "not found" and that is back within one reading may
 //!   be told as gone until the next.
+//! - **The folder that a session reports is asked for as its program has it already**, wherever that leads
+//!   ([`Reported`]): where nobody can judge the way there, a reader has the ingest search for it by its text, so that the session
+//!   is filed as that search says.
 //! - **Behind a link that leads nowhere nobody knows what is there.** A volume that goes may leave its empty mount point,
 //!   and what lay on it is not gone while a link still leads there.
 //!
@@ -37,6 +40,8 @@
 //! - **Who must not wait**, as a job of the writer of the log, asks the memory ([`Picture::memory`]). It never asks the
 //!   disk. What it asked for is brought behind it, so the next one has it, and whoever was told that a folder is
 //!   unknown hears when it answers ([`Picture::on_answer`]).
+//! - **Who files a session** asks the memory too, and an answer of the last minute alone counts for him while the folder
+//!   gives answers ([`LATELY`]), as the session keeps the project that it gets ([`Picture::reported`]).
 //!
 //! # The readers
 //!
@@ -79,7 +84,7 @@ use hive_registry::version::VERIFY_EVERY;
 use hive_store::ingest::places::{Resolution, Resolve};
 
 use asked::{Answer, Answers, Question};
-pub use asked::{NotRead, Unsure, Why};
+pub use asked::{NotRead, Reported, Unsure, Why};
 use places::State;
 pub use world::Person;
 use world::{By, World};
@@ -89,7 +94,7 @@ mod last;
 mod places;
 mod readers;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 mod world;
 
 /// How long a pass waits for the readers in all, and whoever looks at one folder for that one.
@@ -97,6 +102,9 @@ pub const WITHIN: Duration = Duration::from_secs(2);
 
 /// After how long a place that the system gave up is asked again, and one place of a quiet folder.
 pub const AGAIN: Duration = Duration::from_secs(60);
+
+/// How old an answer may be by which a session is filed, while its folder gives answers.
+pub const LATELY: Duration = Duration::from_secs(60);
 
 /// After how long a question that never came back is given up, and its place asked again beside it.
 pub const GIVEN_UP: Duration = Duration::from_secs(60 * 60);
@@ -210,7 +218,13 @@ impl Picture {
         person: Person,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        Self::within((files, places), reads, person, clock, Bounds::default())
+        // This is the picture of the daemon. Where it runs in a test, it waits for the disk for as long as that takes.
+        let within = if cfg!(test) { WITHIN * 30 } else { WITHIN };
+        let bounds = Bounds {
+            within,
+            ..Bounds::default()
+        };
+        Self::within((files, places), reads, person, clock, bounds)
     }
 
     fn within(
@@ -269,6 +283,16 @@ impl Picture {
         }
     }
 
+    /// Has what was missed asked for again, as a pass does, and waits for none of it.
+    pub fn asks_again(&self) {
+        let now = self.of.clock.now();
+        let mut state = lock(&self.of.state);
+        state.is_overdue(now);
+        state.pass_begins(now);
+        state.awaits_none();
+        self.of.start(&mut state);
+    }
+
     /// What was brought until now, for one who must not wait (the module doc, Who waits).
     pub fn memory(&self) -> Memory {
         Memory { of: self.clone() }
@@ -283,17 +307,51 @@ impl Picture {
         self.of_a_place(&Question::Resolve(folder.clone()))
     }
 
+    /// Where the folder of a session lies, as [`Picture::placed`] says it, and as the ingest finds it where nobody can judge the
+    /// way there.
+    ///
+    /// # Errors
+    ///
+    /// Where nobody knows it, as no answer came, or none within the last minute from a folder that gives answers
+    /// ([`LATELY`]).
+    pub fn reported(&self, folder: &Reported) -> Result<Known<Resolution>, NotRead> {
+        self.lately(&Question::Reported(folder.clone()))
+    }
+
     /// Where the folder lies that a file in `beside` names, as [`Picture::placed`] says it.
     ///
     /// # Errors
     ///
-    /// Where nobody knows it.
+    /// Where nobody knows it, as [`Picture::reported`] says.
     pub fn placed_beside(
         &self,
         folder: &Folder,
         beside: &Folder,
     ) -> Result<Known<Resolution>, NotRead> {
-        self.of_a_place(&Question::Named(folder.clone(), beside.clone()))
+        self.lately(&Question::Named(folder.clone(), beside.clone()))
+    }
+
+    /// What is known of the folder of a session, where that is of now. A session keeps the project that it begins with, and
+    /// something else may have come to stand in the folder since somebody asked for it. So an older answer is none and is
+    /// asked for anew, but for a folder that gives none now: there the last one stands, until the folder is asked again and
+    /// answers ([`AGAIN`]). One from after now is an older one too, as the clock was set back since.
+    fn lately(&self, question: &Question) -> Result<Known<Resolution>, NotRead> {
+        let known = self.of_a_place(question)?;
+        let kept = &self.of;
+        let now = kept.clock.now();
+        let is_of_now = known.brought <= now && between(known.brought, now) <= LATELY;
+        if known.is_silent || is_of_now {
+            return Ok(known);
+        }
+        let mut state = lock(&kept.state);
+        let place = kept.place(&mut state, question);
+        state.wants(place, question, now);
+        state.is_missed(place, question);
+        kept.start(&mut state);
+        Err(NotRead {
+            at: question.path().to_owned(),
+            why: None,
+        })
     }
 
     fn of_a_place(&self, question: &Question) -> Result<Known<Resolution>, NotRead> {
@@ -326,28 +384,42 @@ impl Picture {
         known
     }
 
-    /// Reads the whole folder `folder` now, and waits for it at most [`WITHIN`]. Where it is silent already it waits
-    /// for nothing.
-    pub fn look(&self, folder: &Path) -> Looked {
+    /// Reads the whole folder `folder` now, and waits for it at most `within`, and [`WITHIN`] in any case. Where it is
+    /// silent already it waits for nothing.
+    pub fn look(&self, folder: &Path, within: Duration) -> Looked {
+        self.looks(folder, None, within)
+    }
+
+    /// The same for the folder of a session, so that [`Picture::reported`] knows it then.
+    pub fn look_at(&self, folder: &Reported, within: Duration) -> Looked {
+        let asked = Question::Reported(folder.clone());
+        self.looks(asked.path(), Some(&asked), within)
+    }
+
+    fn looks(&self, folder: &Path, asked: Option<&Question>, within: Duration) -> Looked {
         let now = self.of.clock.now();
         let mut state = lock(&self.of.state);
         let place = state.place(folder, By::Given);
         state.is_overdue(now);
         state.touches(place);
+        if let Some(asked) = asked {
+            state.wants(place, asked, now);
+        }
         let reading = state.wants_whole(place, now);
         self.of.start(&mut state);
         let Some(reading) = reading else {
             return state.looked(place, None);
         };
         let wait = state.wait_begins();
-        let state = self
-            .of
-            .came
-            .wait_timeout_while(state, self.of.bounds.within, |state| {
-                state.may_read(place, reading)
-            });
+        let state =
+            self.of
+                .came
+                .wait_timeout_while(state, within.min(self.of.bounds.within), |state| {
+                    state.may_read(place, reading)
+                });
         let (mut state, waited) = state.unwrap_or_else(PoisonError::into_inner);
-        if waited.timed_out() {
+        // A shorter wait says nothing of what others wait for: that is late once its own time is over.
+        if waited.timed_out() && within >= self.of.bounds.within {
             state.wait_is_over(wait, now);
             self.of.start(&mut state);
         }

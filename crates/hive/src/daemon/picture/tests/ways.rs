@@ -24,7 +24,8 @@ pub(super) fn each_about(at: &Path) -> Vec<Question> {
             Some(Question::Standing(_)) => Question::Resolve(folder),
             Some(Question::Resolve(_)) => Question::Named(folder, named(Path::new("/work/files"))),
             Some(Question::Named(..)) => Question::Stands(folder.as_str().to_owned()),
-            Some(Question::Stands(_)) => return None,
+            // That of a session is asked for as no other is (`reported`).
+            Some(Question::Stands(_) | Question::Reported(_)) => return None,
         })
     };
     std::iter::successors(next(None), |last| next(Some(last))).collect()
@@ -115,6 +116,7 @@ fn whose_a_link_is_says_who_is_asked() {
                 | Question::Standing(_)
                 | Question::Read(_)
                 | Question::ReadHere(_) => in_a_checkout,
+                Question::Reported(_) => true,
             };
             let of_it = format!("{question:?}, {link} leads to {to}, marks {marks:?}: {WORLD}");
             let outcome = answers(&disk, person(), question);
@@ -136,7 +138,7 @@ fn the_folder_of_a_session_behind_a_link_of_a_repository() {
             .files
             .write(Path::new("/work/shop/.git/HEAD"), b"");
         turns_into_a_link(&case.disk, link, to, &files);
-        case.picture.look(Path::new(link));
+        case.picture.look(Path::new(link), WITHIN);
         case.is_at_rest();
         let given = case.picture.placed(&named(Path::new(link))).expect(RULES);
         let at = given.given.resolved.map(|at| at.as_str().to_owned());
@@ -1099,7 +1101,7 @@ fn who_looked_in_vain_hears_of_the_answer() {
     let shop = Path::new("/work/shop");
     case.disk
         .turns("/work/shop", Some(Does::GivesUp(io::ErrorKind::TimedOut)));
-    assert_eq!(case.picture.look(shop), Looked::Unknown, "{RULES}");
+    assert_eq!(case.picture.look(shop, WITHIN), Looked::Unknown, "{RULES}");
     case.passes_by(AGAIN);
     drop(case.picture.pass());
     case.is_at_rest();
@@ -1109,7 +1111,7 @@ fn who_looked_in_vain_hears_of_the_answer() {
     drop(case.picture.pass());
     case.is_at_rest();
     case.hears(1..=1);
-    assert_eq!(case.picture.look(shop), Looked::Now, "{RULES}");
+    assert_eq!(case.picture.look(shop, WITHIN), Looked::Now, "{RULES}");
     drop(case.picture.pass());
     case.is_at_rest();
     case.hears(1..=1);
@@ -1553,7 +1555,7 @@ fn folders_behind_links_of_nobody_make_no_folder_quiet() {
     for _ in 0..3 {
         for folder in &folders {
             assert_eq!(case.placed(folder), None, "{folder}: {WORLD}");
-            let looked = case.picture.look(Path::new(folder));
+            let looked = case.picture.look(Path::new(folder), WITHIN);
             assert_eq!(looked, Looked::Now, "{folder}: {WORLD}");
         }
         drop(case.picture.pass());
@@ -1841,7 +1843,7 @@ fn a_look_through_a_link_of_a_repository_counts_where_it_leads() {
     }
     case.until(|state| state.in_time() == 0);
     assert_eq!(case.silent(), ["/srv/all"], "the premise");
-    let looked = case.picture.look(Path::new("/work/shop/web"));
+    let looked = case.picture.look(Path::new("/work/shop/web"), WITHIN);
     assert_eq!(looked, Looked::Unknown, "{RULES}");
     case.hang_all_at("/srv/all");
     assert_eq!(case.silent(), ["/srv/all"], "{RULES}");

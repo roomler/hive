@@ -358,7 +358,8 @@ impl Steps<'_> {
     fn stands_as_met(&self, met: &Met<'_>) -> io::Result<()> {
         match (&met.what, self.stands_there(met.link)?) {
             (What::Text(text), Stood::Link(to)) if to == *text => Ok(()),
-            // Held twice: a walk that finds nothing below a name that it passed asks for that one too (`walk_to`).
+            // Held twice while it stays away: a walk that finds nothing below a name that it passed asks for that one too
+            // (`walk_to`).
             (What::Refused(_), Stood::Closed(_)) => Ok(()),
             _ => Err(gave_up(NO_WAY.into())),
         }
@@ -509,7 +510,7 @@ fn end_of(error: &io::Error) -> Result<End, Why> {
     match end {
         Some(Ends(end)) => Ok(end.clone()),
         None if is_an_answer(error) => Ok(End::Refused(Refused::of(error))),
-        None => Err(error.to_string().into()),
+        None => Err(Why::of(error)),
     }
 }
 
@@ -589,9 +590,7 @@ impl Files for Names<'_> {
             let at = world.joined(at);
             let here = self.steps.built(&at, &By::Given, &[]);
             let here = here.ok_or_else(|| ends_as(self.steps.barred(&at, &By::Given)))?;
-            let given = self
-                .steps
-                .asks(&here, When::Within, |files, at| files.canonical(at));
+            let given = self.steps.final_path(&here, When::Within);
             given.map_err(gave_up)?
         };
         // A walk came through what it passed and through the folder that a mark lies in. A link that stands there by now is
@@ -633,7 +632,7 @@ impl Files for Names<'_> {
 
 /// An error for the walk of the registry by which nobody knows.
 fn gave_up(why: Why) -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, why.to_string())
+    io::Error::new(io::ErrorKind::TimedOut, why)
 }
 
 /// Whether the walk of the registry takes a path: it is written whole, and begins at a drive or a share where there are such.

@@ -367,6 +367,22 @@ struct Case {
     puts: Option<[(Spot, Is); 2]>,
 }
 
+impl Land {
+    /// What every node of the land holds.
+    fn held_by(&self, node: &Node) -> Holds {
+        let mut holds = Holds::new();
+        for (at, is) in self.holds {
+            let is = match is.strip_prefix('>') {
+                Some(to) => Is::Link(to.into()),
+                None if *is == "*" => Is::File((*is).into()),
+                None => Is::Folder,
+            };
+            holds.insert(node.spot(at), is);
+        }
+        holds
+    }
+}
+
 impl Case {
     /// The node of this number, with a way of so many steps at most.
     fn new(land: &'static Land, number: u64, steps: usize) -> Self {
@@ -376,15 +392,7 @@ impl Case {
         if dice.below(2) == 0 {
             node.homes = vec![node.spot(dice.one(land.homes))];
         }
-        let mut holds = Holds::new();
-        for (at, is) in land.holds {
-            let is = match is.strip_prefix('>') {
-                Some(to) => Is::Link(to.into()),
-                None if *is == "*" => Is::File((*is).into()),
-                None => Is::Folder,
-            };
-            holds.insert(node.spot(at), is);
-        }
+        let mut holds = land.held_by(&node);
         let mut path = dice.one(land.starts).to_owned();
         // In some nodes what is put there are files of git and no links.
         let kinds = dice.one(&[4, 12, 12]);
@@ -443,15 +451,12 @@ impl Case {
         let count = AtomicU64::new(0);
         let own = asked::Own::new(self.land.system, asked.path(), world.by(asked));
         let reading = asked::Reading::new(&world, &count, (&own, None), &|_| true);
-        let given = reading.answer(asked.clone());
+        let _ = reading.answer(asked.clone());
         let ended = reading.ends().brought.pop().expect("one was asked");
-        ended.outcome.map_or_else(
-            |why| {
-                let at = asked.path().to_owned();
-                Err(NotRead { at, why: Some(why) })
-            },
-            |_| given,
-        )
+        ended.outcome.map_err(|why| {
+            let at = asked.path().to_owned();
+            NotRead { at, why: Some(why) }
+        })
     }
 
     /// Each kind of question about the path.
@@ -650,6 +655,8 @@ struct Found {
     unseen: usize,
     /// The questions in the two seconds behind a pull, of the reading in which it came.
     soon: usize,
+    /// How many sessions wait for their folder.
+    waits: usize,
     /// How often each kind of question had an answer.
     answered: BTreeMap<&'static str, usize>,
     /// The faults by their kind, with how often each was met and the shortest example.
@@ -671,6 +678,7 @@ impl Found {
         self.late += other.late;
         self.unseen += other.unseen;
         self.soon += other.soon;
+        self.waits += other.waits;
         for (kind, count) in other.answered {
             *self.answered.entry(kind).or_default() += count;
         }
@@ -692,7 +700,7 @@ impl fmt::Display for Found {
         let Self { nodes, asked, .. } = self;
         write!(f, "{nodes} nodes, {asked} questions to the disk, ")?;
         write!(f, "{} late, {} unseen, ", self.late, self.unseen)?;
-        write!(f, "{} soon, ", self.soon)?;
+        write!(f, "{} soon, {} wait, ", self.soon, self.waits)?;
         writeln!(f, "answered {:?}", self.answered)?;
         for (fault, (count, of_it)) in &self.faults {
             writeln!(f, "{count} x {fault}\n    {of_it}")?;
@@ -711,6 +719,7 @@ fn kind(asked: &Question) -> &'static str {
         Question::Canonical(_) => "Canonical",
         Question::Standing(_) => "Standing",
         Question::Resolve(_) => "Resolve",
+        Question::Reported(_) => "Reported",
         Question::Named(..) => "Named",
         Question::Stands(_) => "Stands",
     }
@@ -759,6 +768,7 @@ impl Case {
             Question::Canonical(_) => node.canonical(path).map(Answer::Path),
             Question::Standing(_) => node.standing(path).map(Answer::Standing),
             Question::Resolve(folder) => Ok(Answer::Resolution(node.resolve(folder))),
+            Question::Reported(folder) => Ok(Answer::Resolution(node.resolve(folder.folder()))),
             Question::Named(folder, beside) => {
                 Ok(Answer::Resolution(node.resolve_named(folder, beside)))
             }
@@ -850,6 +860,13 @@ impl Case {
         };
         let is_windows = self.land.system == System::Windows;
         is_windows && (is_read_twice(&self.path) || way.links.iter().any(misread))
+    }
+
+    /// Whether a folder stands where the way of a session ends, by what every name on it says.
+    fn is_there(&self) -> bool {
+        let way = self.node.goes(&self.holds, &self.path, Goes::Through);
+        let is_a_folder = |end: &Spot| Node::is_something(&self.holds, end);
+        !way.is_nowhere && way.end.as_ref().is_some_and(is_a_folder)
     }
 
     /// Whether nobody may know what a file names: below a distribution of WSL, behind a link that leads nowhere, and by a name that
@@ -1052,6 +1069,11 @@ fn by_one_reading_and_a_return(case: &Case, found: &mut Found) {
             if comes.is_empty() {
                 continue;
             }
+            // What the search of the ingest finds while all of it is there.
+            let itself = match &asked {
+                Question::Resolve(folder) | Question::Named(folder, _) => case.node.resolve(folder),
+                _ => Resolution::default(),
+            };
             let without = says(1..usize::MAX);
             let is_an_error = matches!(how, Away::GivesUp | Away::Server);
             let is_known_so = |given: &Answer| match (&before, given) {
@@ -1062,7 +1084,7 @@ fn by_one_reading_and_a_return(case: &Case, found: &mut Found) {
                     !is_an_error || given.checkout.is_some()
                 }
                 (Err(_), Answer::Resolution(given)) if *how == Away::Server => {
-                    given.checkout.is_some()
+                    given.checkout.is_some() && given.resolved == itself.resolved
                 }
                 _ if is_an_error => false,
                 _ => !is_told(&before) || without.as_ref() == Ok(given) || is_less(given, &before),
@@ -1141,7 +1163,7 @@ fn by_the_picture(case: &Case, found: &mut Found) {
             picture.placed(&folder),
             picture.placed_beside(&folder, &beside),
         );
-        let _ = (picture.look(at), picture.memory().made(asks));
+        let _ = (picture.look(at, WITHIN), picture.memory().made(asks));
         drop(picture.pass());
         rests();
         let more = format!(" at {}", case.node.text(&puts[1].0));
@@ -1151,6 +1173,48 @@ fn by_the_picture(case: &Case, found: &mut Found) {
         }
         case.node.takes(one_of(case.number, &GAPS));
     }
+}
+
+/// The folder of a session has the project, the checkout and the folder that the search of the ingest finds by itself. It waits
+/// where a link on the way leads to nothing alone, as its drive may come back. The search says that there is no folder then.
+fn by_a_session(case: &Case, found: &mut Found) {
+    found.nodes += 1;
+    let folder = named(Path::new(&case.path));
+    let asked = Question::Reported(Reported::by_a_hook(folder.clone()));
+    let given = case.says(&asked);
+    let itself = case.node.resolve(&folder);
+    lock(&case.node.asked).clear();
+    let is_the_same = matches!(&given, Ok(Answer::Resolution(given)) if *given == itself);
+    let of_the_session = found.answered.entry(kind(&asked)).or_default();
+    *of_the_session += usize::from(is_the_same && itself.checkout.is_some());
+    let fault = match &given {
+        _ if is_the_same => return,
+        Ok(_) => "another one than the ingest finds",
+        Err(not) if not.why.as_ref().is_none_or(Why::is_unjudged) => "it waits for good",
+        Err(_) if itself.checkout.is_some() => "it waits for what is there",
+        Err(_) if itself.resolved.is_some() => "it waits for a folder that is there",
+        Err(_) if case.is_there() => "it waits for a name that no driver gives",
+        Err(not) if !not.why.as_ref().is_some_and(Why::leads_to_nothing) => {
+            "nothing is there, and it waits for good"
+        }
+        Err(_) => {
+            found.waits += 1;
+            return;
+        }
+    };
+    found.notes(fault.to_owned(), format!("{case} {itself:?}, {given:?}"));
+}
+
+/// The same where a driver on the way gives no final path: from the drive on, or from a folder above the end of the way on.
+fn by_a_session_without_a_final_path(case: &Case, found: &mut Found) {
+    let way = case.node.goes(&case.holds, &case.path, Goes::Through);
+    let Some(mut end) = way.end else {
+        return;
+    };
+    let names = u64::try_from(end.len()).expect("a small number");
+    end.truncate(1 + usize::try_from(case.number % names).expect("a small number"));
+    case.node.nameless.set(end).expect("it is set once");
+    by_a_session(case, found);
 }
 
 /// A folder of the person has a link that leads to itself and two that lead to each other. The system refuses those three, and
@@ -1245,6 +1309,77 @@ fn no_reading_asks_another_machine_by_a_link_of_a_repository() {
 }
 
 #[test]
+fn a_session_is_filed_by_what_the_ingest_finds() {
+    let mut waits = 0;
+    for land in LANDS {
+        let found = many(by_a_session, land, 0..600, 5, THREADS);
+        found.is_right(land);
+        // Many of them lie in a checkout, and few wait.
+        assert!(found.answered["Reported"] > 10, "{found}");
+        assert!(found.waits < found.nodes / 10, "{found}");
+        waits += found.waits;
+    }
+    assert!(waits > 20, "{waits} of all lands");
+}
+
+#[test]
+fn a_session_waits_for_no_final_path_that_its_driver_never_gives() {
+    for land in LANDS {
+        let found = many(by_a_session_without_a_final_path, land, 0..600, 5, THREADS);
+        found.is_right(land);
+        assert!(found.nodes > 300, "{found}");
+    }
+}
+
+/// The search of the ingest finds a folder of which the walk of the picture can say nothing. The way of the person leads over
+/// two links to a folder whose name is that of a device: the walk says that a link leads nowhere there, and the search finds a
+/// checkout. Or it leads to a name that ends in a space, which the long form of Windows alone names: the search finds the
+/// folder without a checkout. The session is filed so, and does not wait for good.
+#[test]
+fn a_session_does_not_wait_where_the_ingest_finds_its_folder() {
+    let of_a_device = vec![
+        (r"\\birch\own\aux", Is::Link(r"C:\mono\pkg\a".into())),
+        (r"\\birch\c$\mono\pkg\a\aux\a", Is::Folder),
+        (
+            r"\\birch\c$\mono\pkg\a\aux\.git",
+            Is::File(r"gitdir: \??\D:\till".to_owned() + "\n"),
+        ),
+    ];
+    let of_a_space = vec![
+        (r"C:\users\dev\b", Is::Link(r"\\?\C:\work\shop\a ".into())),
+        (r"C:\work\shop\a \.git", Is::Folder),
+        (r"C:\work\shop\a \parts", Is::Folder),
+    ];
+    for (path, puts, in_a_checkout) in [
+        (r"C:\users\dev\far\aux\aux\a", of_a_device, 1),
+        (r"C:\users\dev\b\parts", of_a_space, 0),
+    ] {
+        let mut node = Node::new(System::Windows);
+        node.person = node.spot(WINDOWS.person);
+        node.homes = vec![node.spot(r"C:\users\dev\.hive")];
+        let mut holds = WINDOWS.held_by(&node);
+        for (at, is) in puts {
+            holds.insert(node.spot(at), is);
+        }
+        let case = Case {
+            land: &WINDOWS,
+            number: 0,
+            node: Arc::new(node),
+            holds: Arc::new(holds),
+            path: path.into(),
+            beside: r"C:\work\files",
+            puts: None,
+        };
+        case.node.begins(&case.holds, None);
+        let mut found = Found::default();
+        by_a_session(&case, &mut found);
+        found.is_right(&WINDOWS);
+        let of = (found.waits, found.answered["Reported"]);
+        assert_eq!(of, (0, in_a_checkout), "{found}");
+    }
+}
+
+#[test]
 fn nor_does_one_in_which_a_pull_comes() {
     for land in LANDS {
         many(by_one_reading_and_a_pull, land, 0..60, 3, THREADS).is_right(land);
@@ -1287,8 +1422,14 @@ fn every_way_that_many_nodes_have() {
     let steps = usize::try_from(steps).expect("a small number");
     let mut is_right = true;
     for land in LANDS {
-        let of_a_way: [(&str, Asks, u64); 5] = [
+        let of_a_way: [(&str, Asks, u64); 7] = [
             ("one reading", by_one_reading, nodes),
+            ("a session", by_a_session, nodes),
+            (
+                "a session without a final path",
+                by_a_session_without_a_final_path,
+                nodes,
+            ),
             (
                 "one reading and a pull",
                 by_one_reading_and_a_pull,

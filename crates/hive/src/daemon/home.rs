@@ -612,6 +612,16 @@ pub(crate) fn open_own(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Cuts a file of the home that is there to its first `end` bytes, in its place, which needs no room on the disk. It opens
+/// the file as [`open_own`] does. On Windows that one may append alone, so this asks for the right to write.
+pub(crate) fn cut_own(path: &Path, end: u64) -> io::Result<()> {
+    #[cfg(windows)]
+    let file = rights::opened_to_cut(path)?;
+    #[cfg(not(windows))]
+    let file = open_own(path)?;
+    file.set_len(end)
+}
+
 /// Fails where another program has the file of the home at `path` open or holds it under an oplock,
 /// and waits for neither. On Windows the removal of a file and a move onto it wait for the break of
 /// an oplock that another program holds on it, and no flag of theirs ends that wait. So the file is
@@ -1127,6 +1137,13 @@ mod rights {
             ptr::null(),
             "a segment of the spool",
         )
+    }
+
+    /// Opens the file at `path`, which is there, to read and to write, as [`opened_to_append`] does
+    /// ([`super::cut_own`]).
+    pub(super) fn opened_to_cut(path: &Path) -> io::Result<File> {
+        let access = FILE_GENERIC_READ | FILE_WRITE_DATA;
+        nt_opened(path, access, FILE_OPEN, ptr::null(), "that is cut")
     }
 
     /// Fails where another program has the file at `path` open or holds it under an oplock

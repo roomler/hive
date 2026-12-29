@@ -16,7 +16,10 @@
 //! enough: then what comes meanwhile is followed.
 //!
 //! The ingest alone is asked by a text ([`Steps::resolved`]), as its search for a checkout is its own and makes its own texts,
-//! each beside the file that names it.
+//! each beside the file that names it. For the folder that a session reports, and for no other, it is asked so also where no
+//! walk ends ([`Steps::searched_by_its_text`]): of a name that nobody may look at, or a link that nobody reads, only the system
+//! says where it leads. What it says of a folder that is there counts as well where its driver gives no final path, or where a
+//! file of git in it leads to nothing.
 
 use std::ffi::OsStr;
 use std::io;
@@ -26,13 +29,16 @@ use std::sync::atomic::Ordering;
 
 use hive_core::place::{Folder, Spelling, System};
 use hive_core::time::Timestamp;
-use hive_registry::file::{Files, Standing};
+use hive_registry::file::{Files, MARKS, Standing};
 use hive_store::ingest::places::{Resolution, Resolve};
 
-use super::super::asked::{Refused, Why};
+use super::super::asked::{Refused, Reported, Why};
 use super::super::lock;
 use super::way::{TOO_SLOW, TWICE, WHOSE};
-use super::{By, End, Linked, NO_WAY, Steps, Stood, gave_up, is_an_answer, is_fresh, is_nothing};
+use super::{
+    By, End, Linked, NAMELESS, NO_WAY, NOWHERE, Steps, Stood, gave_up, is_an_answer, is_fresh,
+    is_nothing, is_silence,
+};
 
 /// The names of the server by which Windows reads a distribution of WSL.
 const WSL: [&str; 2] = ["wsl.localhost", "wsl$"];
@@ -99,7 +105,7 @@ impl Steps<'_> {
     ///
     /// # Errors
     ///
-    /// Where no answer came, or the folder above it was looked at too long ago.
+    /// Where no answer came, or the folder above it was looked at too long ago or never.
     pub(super) fn looks(&self, at: &Path, by: &By) -> Result<Option<(Here, Stood)>, Why> {
         let Some(asked) = self.form(at).filter(|_| self.may_be_asked(at, by)) else {
             return Ok(None);
@@ -114,8 +120,16 @@ impl Steps<'_> {
         {
             return looked(stood.clone());
         }
-        if at.parent().is_some_and(|above| !self.was_met(above, now)) {
-            return Err(TOO_SLOW.into());
+        if let Some(above) = at.parent()
+            && !self.was_met(above, now)
+        {
+            // A walk goes name by name. What it never looked at is a part of a name for it, and a name for the path.
+            let is_late = lock(&self.met).contains_key(above);
+            return Err(if is_late {
+                TOO_SLOW.into()
+            } else {
+                Why::unjudged(TWICE)
+            });
         }
         self.looked.fetch_add(1, Ordering::SeqCst);
         let stands = || self.world.disk.files.standing(&asked);
@@ -203,9 +217,27 @@ impl Steps<'_> {
             given = once()?;
         }
         match given {
-            Err(error) if !is_an_answer(&error) => Err(error.to_string().into()),
+            Err(error) if !is_an_answer(&error) => Err(Why::of(&error)),
             given => Ok(given),
         }
+    }
+
+    /// Where the system says that something lies. An error of which no rule knows anything is an answer of the driver, which gives
+    /// no final path for what is there, and nobody can judge by it. A folder that went meanwhile is none of these: the end of a
+    /// reading walks there again.
+    ///
+    /// # Errors
+    ///
+    /// Where nobody knows, or nobody can judge.
+    pub(super) fn final_path(&self, here: &Here, when: When) -> Result<io::Result<PathBuf>, Why> {
+        let given = self.asks(here, when, |files, at| files.canonical(at));
+        given.map_err(|why| {
+            if why.is_unruled() {
+                Why::unjudged(NAMELESS)
+            } else {
+                why
+            }
+        })
     }
 
     /// What stands there now, whatever was met before.
@@ -227,7 +259,7 @@ impl Steps<'_> {
         let spelt = self.world.spelt(&here.at);
         let is_one = |text: &Spelling| self.form(Path::new(text.text())).is_some();
         let folder = spelt.filter(is_one).and_then(|at| at.folder().ok());
-        let folder = folder.ok_or(TWICE)?;
+        let folder = folder.ok_or_else(|| Why::unjudged(TWICE))?;
         // It asks for another text of the folder, where a drive is seen through WSL. That one is walked to as well, and a
         // link on it leads elsewhere.
         let may = |other: &Folder| {
@@ -238,6 +270,56 @@ impl Steps<'_> {
             self.ends_at(here)?;
         }
         Ok(self.world.disk.places.resolve_where(&folder, &may))
+    }
+
+    /// Where the search of the ingest finds a folder that a session reports, whatever lies on the way there, once `why` nobody
+    /// knows it by a walk. It is not made where no answer came. It has no error, so where it finds nothing the files are asked
+    /// why. Where the disk gives up between the folder and its checkout, it gives the folder alone, as it does for the ingest.
+    ///
+    /// # Errors
+    ///
+    /// Where they give no answer, and where the way to the folder leads to nothing and the search finds no checkout either.
+    pub(in super::super) fn searched_by_its_text(
+        &self,
+        folder: &Reported,
+        why: &Why,
+    ) -> Result<Resolution, Why> {
+        let is_nowhere = why.words() == NOWHERE;
+        if !(is_nowhere || why.is_unjudged()) {
+            return Err(why.clone());
+        }
+        let Disk { files, places } = &self.world.disk;
+        let given = places.resolve(folder.folder());
+        if given.resolved.is_some() {
+            return Ok(given);
+        }
+        if is_nowhere {
+            // The drive to which the way leads may come back.
+            let is_there = given.checkout.is_some();
+            return is_there.then_some(given).ok_or_else(|| why.clone());
+        }
+        let spelt = Spelling::of(self.system(), folder.folder());
+        let at = Path::new(spelt.text());
+        // One question more, which the driver of the folder has to answer: for a mark of a repository. Where the text of the
+        // folder says that its name would be that of another machine, as below an automounted folder, nobody is asked. A folder
+        // that leads there by a link has a text of this node, so a machine of that name is asked for behind it.
+        let mark = self.world.spelt(&at.join(MARKS[0]));
+        let mark = mark.filter(|mark| mark.may_be_asked(&spelt));
+        let is_away = |mark: &Spelling| gave_up(&files.standing(Path::new(mark.text())));
+        // Twice, since a driver may fail for a moment.
+        for _ in 0..2 {
+            let error = match files.canonical(at) {
+                Err(error) if is_an_answer(&error) => return Ok(given),
+                Err(error) => error,
+                // It was away for a moment, or it is no folder.
+                Ok(_) => return Ok(places.resolve(folder.folder())),
+            };
+            if is_silence(&error) || mark.as_ref().is_some_and(is_away) {
+                return Err(Why::of(&error));
+            }
+        }
+        // It gives no final path.
+        Ok(given)
     }
 
     /// Holds that the way to a path still ends there.
@@ -285,8 +367,9 @@ impl Steps<'_> {
             Ok(Standing::File(stamp)) => Stood::File(stamp),
             // That a drive or a server is not there comes as "not found" too, and is no answer.
             Err(error) if is_nothing(&error) && is_an_answer(&error) => Stood::Nothing,
-            Err(error) if !is_an_answer(&error) || self.is_below_wsl(at) => {
-                return Err(error.to_string().into());
+            Err(error) if !is_an_answer(&error) => return Err(Why::of(&error)),
+            Err(error) if self.is_below_wsl(at) => {
+                return Err(Why::unjudged(&error.to_string()));
             }
             Err(error) => Stood::Closed(Refused::of(&error)),
         })

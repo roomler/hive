@@ -17,6 +17,7 @@ use hive_testkit::runner::home::Home;
 use super::*;
 
 mod maze;
+mod reported;
 mod ways;
 
 /// Where the rules are stated.
@@ -33,7 +34,7 @@ const ROUND: Duration = Duration::from_millis(16);
 
 /// What the disk does with each question at or below a path.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Does {
+pub(in crate::daemon) enum Does {
     /// It answers it once the test says so.
     Hangs,
     /// The same, and only the clock says that the place is late.
@@ -52,7 +53,7 @@ enum Does {
 
 /// A disk that does what the test says.
 #[derive(Default)]
-struct Played {
+pub(in crate::daemon) struct Played {
     files: Files_,
     does: Mutex<Vec<(PathBuf, Does)>>,
     turned: Condvar,
@@ -60,6 +61,12 @@ struct Played {
     asks: Condvar,
     /// The folders that a link leads to, each under the link.
     links: Mutex<Vec<(PathBuf, PathBuf)>>,
+    /// The folder from which on the driver gives no final path, and the number of the error that it gives.
+    nameless: Mutex<Option<(PathBuf, i32)>>,
+    /// At which of those errors the folder goes away, where that is not 0, and how many are left until then.
+    goes_at: AtomicUsize,
+    /// The same for the driver that gives a final path from then on.
+    names_at: AtomicUsize,
     has_drives: bool,
     /// Each path that was asked for with a link on it, which the system would have followed ([`Case`]).
     followed: Mutex<Vec<PathBuf>>,
@@ -98,8 +105,8 @@ impl Played {
         real.next().unwrap_or_else(|| path.to_owned())
     }
 
-    /// Puts a link to `to` in the place of the folder `link`, which lies there from now on.
-    fn leads(&self, link: &str, to: &str) {
+    /// Puts a link to `to` in the place of the folder `link`, which lies there from now on, or of the link there.
+    pub(in crate::daemon) fn leads(&self, link: &str, to: &str) {
         if let Ok(bytes) = self.files.read(&file(link)) {
             self.files.write(&file(to), &bytes);
             self.files.remove(&file(link));
@@ -107,11 +114,13 @@ impl Played {
         // A folder of these files is there for as long as something lies in it.
         let beside = Path::new(link).with_file_name("beside");
         self.files.write(&beside, b"");
-        lock(&self.links).push((link.into(), to.into()));
+        let mut links = lock(&self.links);
+        links.retain(|(at, _)| at != Path::new(link));
+        links.push((link.into(), to.into()));
     }
 
     /// Has the disk do `next` at `path` from now on, or answer.
-    fn turns(&self, path: &str, next: Option<Does>) {
+    pub(in crate::daemon) fn turns(&self, path: &str, next: Option<Does>) {
         let mut does = lock(&self.does);
         does.retain(|(at, _)| at != Path::new(path));
         does.extend(next.map(|next| (PathBuf::from(path), next)));
@@ -130,7 +139,7 @@ impl Played {
 
     fn asks(&self, path: &Path) -> io::Result<()> {
         self.follows_none(path, false);
-        self.asks_itself(path)
+        self.asks_itself(&self.real(path))
     }
 
     fn asks_itself(&self, path: &Path) -> io::Result<()> {
@@ -219,6 +228,26 @@ impl Files for Played {
         or_nothing(self.asks(folder), || self.files.items(folder))
     }
 
+    /// The items as the disk lists them, each link in the folder as a link.
+    fn entries(&self, folder: &Path) -> io::Result<Vec<Item>> {
+        let mut items = self.items(folder)?;
+        let links = lock(&self.links);
+        let here = links
+            .iter()
+            .filter(|(link, _)| link.parent() == Some(&*plain(folder)));
+        for name in here.filter_map(|(link, _)| link.file_name()?.to_str()) {
+            items.retain(|item| item.name != name);
+            items.push(Item {
+                name: name.into(),
+                lossy: false,
+                link: true,
+                folder: false,
+                stamp: None,
+            });
+        }
+        Ok(items)
+    }
+
     fn stamp(&self, file: &Path) -> io::Result<Option<Stamp>> {
         let file = &plain(file);
         or_nothing(self.asks(file), || self.files.stamp(file))
@@ -233,7 +262,22 @@ impl Files for Played {
     fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
         let path = plain(path);
         self.asks(&path)?;
-        self.files.standing(&path).map(|_| path)
+        let real = self.real(&path);
+        let mut nameless = lock(&self.nameless);
+        match &*nameless {
+            Some((from, raw)) if real.starts_with(from) => {
+                if takes_one(&self.goes_at) && self.goes_at.load(Ordering::SeqCst) == 0 {
+                    let gone = Does::GivesUp(io::ErrorKind::TimedOut);
+                    self.turns(from.to_str().expect("a text"), Some(gone));
+                }
+                let error = Err(io::Error::from_raw_os_error(*raw));
+                if takes_one(&self.names_at) && self.names_at.load(Ordering::SeqCst) == 0 {
+                    *nameless = None;
+                }
+                error
+            }
+            _ => self.files.standing(&real).map(|_| real),
+        }
     }
 
     fn standing(&self, path: &Path) -> io::Result<Standing> {
@@ -248,6 +292,7 @@ impl Files for Played {
             };
         }
         drop(links);
+        let path = &self.real(path);
         self.asks_itself(path)?;
         self.files.standing(path)
     }
@@ -289,7 +334,7 @@ impl Resolve for Played {
         let checkout = above.find(|above| stands(above) != Stands::Nothing);
         let checkout = checkout.filter(|above| stands(above) == Stands::Folder);
         Resolution {
-            resolved: Some(folder.clone()),
+            resolved: Some(named(&there)),
             checkout: checkout.map(named),
             ..Resolution::default()
         }
@@ -308,10 +353,10 @@ impl Resolve for Played {
 
 /// A picture of a played disk, with the clock of its daemon. In the end it holds that no question went out with a link on
 /// its path, so each test that has links holds it.
-struct Case {
-    disk: Arc<Played>,
+pub(in crate::daemon) struct Case {
+    pub(in crate::daemon) disk: Arc<Played>,
     clock: SimulatedClock,
-    picture: Picture,
+    pub(in crate::daemon) picture: Picture,
     /// How often somebody was woken.
     woken: Arc<(Mutex<usize>, Condvar)>,
 }
@@ -327,7 +372,7 @@ impl Drop for Case {
 
 impl Case {
     /// A case with a file in each of `folders`.
-    fn with<'a>(folders: impl IntoIterator<Item = &'a str>) -> Self {
+    pub(in crate::daemon) fn with<'a>(folders: impl IntoIterator<Item = &'a str>) -> Self {
         Self::within(folders, SOON)
     }
 
@@ -387,7 +432,7 @@ impl Case {
     }
 
     /// Waits until nothing at all is read.
-    fn is_at_rest(&self) {
+    pub(in crate::daemon) fn is_at_rest(&self) {
         self.until(|state| state.out() == 0);
     }
 
@@ -455,7 +500,7 @@ impl Case {
         Arc::strong_count(&lock(&self.picture.of.state).idle.threads) - 1
     }
 
-    fn passes_by(&self, by: Duration) {
+    pub(in crate::daemon) fn passes_by(&self, by: Duration) {
         moves(&self.clock, by);
     }
 
@@ -831,7 +876,7 @@ fn a_folder_that_was_given_up_and_never_read_is_unknown() {
     assert_eq!(of(&case.picture.memory(), items), Err(No::Unknown));
     assert_eq!(of(&case.picture.pass(), items), Err(No::Unknown));
     let shop = Path::new("/work/shop");
-    let looks = || (case.picture.look(shop), case.placed("/work/shop"));
+    let looks = || (case.picture.look(shop, WITHIN), case.placed("/work/shop"));
     assert_eq!(looks(), (Looked::Unknown, None), "{RULES}");
     let unsure = case.picture.memory().made(|files, _| items(files).is_ok());
     let met = unsure.expect_err("nobody knows").met;
@@ -1461,7 +1506,7 @@ fn nothing_that_a_repository_holds_has_another_machine_asked() {
     asks(&case.picture.pass());
     is_asked_nothing("by whoever walked the old way");
     for shop in &shops {
-        case.picture.look(Path::new(shop));
+        case.picture.look(Path::new(shop), WITHIN);
     }
     is_asked_nothing("for the whole folder");
     let gives_up = Does::GivesUp(io::ErrorKind::TimedOut);
@@ -1670,6 +1715,9 @@ fn links_to_a_dead_share_hold_up_nothing_that_lies_beside_them() {
             drop(case.picture.pass());
             case.is_at_rest();
         }
+        // What a file names is asked for anew where its answer is old.
+        let _ = all().filter(|folder| asks(folder)).count();
+        case.is_at_rest();
         assert!(all().all(asks), "{does:?}: {RULES}");
     }
 }
@@ -1740,7 +1788,7 @@ fn an_error_by_which_the_system_gives_up_is_no_answer() {
     let case = Case::with(["/work/shop"]);
     assert_eq!(case.pass(["/work/shop"]), [says("1")], "{RULES}");
     assert_eq!(
-        case.picture.look(Path::new("/work/shop")),
+        case.picture.look(Path::new("/work/shop"), WITHIN),
         Looked::Now,
         "{RULES}"
     );
@@ -1755,7 +1803,7 @@ fn an_error_by_which_the_system_gives_up_is_no_answer() {
             assert_eq!(case.pass(["/work/shop"]), [says("1")], "{kind}: {RULES}");
             assert_eq!(case.placed("/work/shop"), known, "{kind}: {RULES}");
             assert_eq!(
-                case.picture.look(Path::new("/work/shop")),
+                case.picture.look(Path::new("/work/shop"), WITHIN),
                 Looked::Before,
                 "{RULES}"
             );
@@ -1778,7 +1826,7 @@ fn an_error_by_which_the_system_gives_up_is_no_answer() {
     let gone = case.pass(["/work/shop"]);
     assert_eq!(gone, [Err(GONE)], "{RULES}");
     assert_eq!(
-        case.picture.look(Path::new("/work/shop")),
+        case.picture.look(Path::new("/work/shop"), WITHIN),
         Looked::Now,
         "{RULES}"
     );
@@ -2027,7 +2075,7 @@ fn any_order(seed: u64) {
         }
         match draws(4) {
             0 => {
-                case.picture.look(Path::new(at));
+                case.picture.look(Path::new(at), WITHIN);
             }
             1 => {
                 case.placed(at);
@@ -2112,7 +2160,7 @@ fn a_late_answer_puts_nothing_newer_back() {
         outcome: Ok(Answer::Bytes(text.as_bytes().into())),
         answers: true,
     };
-    assert_eq!(case.picture.look(shop), Looked::Now, "{RULES}");
+    assert_eq!(case.picture.look(shop, WITHIN), Looked::Now, "{RULES}");
     let mut state = lock(&case.picture.of.state);
     let place = case.picture.of.place(&mut state, &question);
     for (asked, text, stands) in [(7, "7", "7"), (5, "5", "7"), (9, "9", "9"), (8, "8", "9")] {
@@ -2378,7 +2426,7 @@ fn two_who_ask_one_place_wait_for_one_reading() {
     case.disk.turns("/work/shop", Some(Does::Hangs));
     let shop = Path::new("/work/shop");
     std::thread::scope(|threads| {
-        let look = || case.picture.look(shop);
+        let look = || case.picture.look(shop, WITHIN);
         let both = [threads.spawn(look), threads.spawn(look)];
         for one in both {
             assert_eq!(one.join().expect("it ends"), Looked::Unknown, "{RULES}");
@@ -2388,7 +2436,7 @@ fn two_who_ask_one_place_wait_for_one_reading() {
     case.disk.turns("/work/shop", None);
     case.is_back("/work/shop");
     assert_eq!(case.silent().len(), 0, "{RULES}");
-    assert_eq!(case.picture.look(shop), Looked::Now, "{RULES}");
+    assert_eq!(case.picture.look(shop, WITHIN), Looked::Now, "{RULES}");
 }
 
 /// One folder under two spellings is one place, which is waited for once.
@@ -2551,7 +2599,7 @@ fn a_new_folder_beside_dead_ones_is_waited_for() {
             case.pass(all());
         }
         assert_eq!(case.silent(), ["/work"], "{does:?}: {RULES}");
-        let looked = case.picture.look(Path::new("/work/new"));
+        let looked = case.picture.look(Path::new("/work/new"), WITHIN);
         assert_eq!(looked, Looked::Now, "{does:?}: {RULES}");
         for folder in &folders {
             case.disk.turns(folder, None);
