@@ -867,7 +867,7 @@ mod tests {
         assert_eq!(output, "");
         assert_eq!(
             errors,
-            "hive runs: No daemon answers at the port of the api.json of this home: hive daemon starts it.\n"
+            "hive runs: No daemon answers at the port of the api.json of this home: start it with hive daemon start.\n"
         );
     }
 
