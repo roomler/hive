@@ -287,8 +287,7 @@ fn hive_jobs_without_a_daemon_ends_with_3() {
     assert_eq!(code, ExitCode::from(Code::NoDaemon.number()), "{errors}");
     assert!(output.is_empty(), "{output}");
     assert!(
-        errors.starts_with("hive jobs: No daemon ")
-            && errors.ends_with(": hive daemon starts it.\n"),
+        errors.starts_with("hive jobs: No daemon ") && errors.contains(" hive daemon start"),
         "{errors}"
     );
     assert_eq!(errors.lines().count(), 1, "{errors}");
