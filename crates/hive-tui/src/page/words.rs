@@ -29,7 +29,7 @@
 //! A span is cut to the minute, so a figure of time changes once a minute at most, and the
 //! cockpit wakes once a minute when nothing else happens ([`crate::cockpit`]).
 
-use hive_api::contract::views::{CostSum, SanitizerState};
+use hive_api::contract::views::{CostSum, SanitizerState, SecretsToRotate};
 use hive_core::account::{LimitWindow, Share};
 use hive_core::spine::{AgentOutcome, RunOutcome};
 use hive_core::time::{Duration, Timestamp};
@@ -117,11 +117,12 @@ pub fn since(since: Timestamp, now: Timestamp) -> String {
 
 /// What the installation says of its sanitizer, at `now`, a text for each thing: that it is closed, for how
 /// long, what that costs and what the person does, before the reason, so that a cut loses the end of the
-/// reason alone, which `hive doctor` says whole. A state that this build does not show is said as one, and
-/// not taken for an open sanitizer: one of a later revision, and the secrets to rotate, which have no words
-/// of their own yet.
+/// reason alone, which `hive doctor` says whole. A state that this build does not show, as one of a later
+/// revision, is said as one, and not taken for an open sanitizer. The secrets to rotate have words of their
+/// own ([`rotate`]).
 pub fn sanitizer(state: &SanitizerState, now: Timestamp) -> Vec<String> {
     let said = match &state.closed {
+        None if state.rotate.is_some() => return Vec::new(),
         Some(closed) => format!(
             "Sanitizer closed {}, no body stored: make the vault answer (hive doctor). Why: {}",
             since(closed.since, now),
@@ -133,6 +134,30 @@ pub fn sanitizer(state: &SanitizerState, now: Timestamp) -> Vec<String> {
         }
     };
     vec![said]
+}
+
+/// The words of the secrets that a person has to rotate, or `None` where there is none: the first of them as
+/// `named` writes them, how many more there are, what the person runs and when, and that the line goes then.
+/// What the person runs stands before the rest, so that a cut loses that alone.
+///
+/// The daemon says it until the log holds that each was rotated. An item of the inbox says how a model came to
+/// read one, and closes with any answer. So this line says what ends it, which no answer does.
+pub fn rotate(secrets: &SecretsToRotate, named: &[String]) -> Option<String> {
+    let given = usize::try_from(secrets.count).unwrap_or(usize::MAX);
+    let count = given.max(secrets.first.len());
+    let more = count.saturating_sub(named.len());
+    let which = match (named, more) {
+        ([], 0) => return None,
+        ([], 1) => "1 secret".to_owned(),
+        ([], _) => format!("{more} secrets"),
+        ([one], 0) => one.clone(),
+        ([before @ .., last], 0) => format!("{} and {last}", before.join(", ")),
+        (all, _) => format!("{} and {more} more", all.join(", ")),
+    };
+    let goes = if count == 1 { "it is" } else { "they are" };
+    Some(format!(
+        "Rotate {which}: hive secrets rotated <handle>, once the source has a new value. This line goes when {goes} rotated."
+    ))
 }
 
 /// A window of a limit: `5h`, `wk`, or the name that the harness reported.

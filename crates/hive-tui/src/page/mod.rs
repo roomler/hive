@@ -30,7 +30,8 @@ use hive_api::contract::cost::{CostKey, CostTable};
 use hive_api::contract::query::ProjectSet;
 use hive_api::contract::resource::Resource;
 use hive_api::contract::views::{
-    AccountView, AgentView, NodeState, One, RunTree, RunView, SessionState, SessionView,
+    AccountView, AgentView, NodeState, One, RunTree, RunView, SecretsToRotate, SessionState,
+    SessionView,
 };
 use hive_core::account::Share;
 use hive_core::cost::TokenClass;
@@ -64,6 +65,9 @@ pub struct Page {
     /// What the sanitizer cannot do now ([`words::sanitizer`]), a text for each thing, which stands above
     /// the items. It is empty while the sanitizer does all that it is for.
     pub sanitizer: Vec<String>,
+    /// The secrets that the person has to rotate ([`words::rotate`]), which stand between the two, or `None`
+    /// where there is none.
+    pub rotate: Option<SecretsToRotate>,
     /// The runs: the live ones first, newest first, the quiet ones among them after those that
     /// run, then those that ended today.
     pub runs: Vec<RunBlock>,
@@ -388,6 +392,7 @@ impl Page {
             sanitizer: (loaded.installation.sanitizer.as_ref())
                 .map(|state| words::sanitizer(state, now))
                 .unwrap_or_default(),
+            rotate: (loaded.installation.sanitizer.as_ref()).and_then(|state| state.rotate.clone()),
             runs,
             live: u32::try_from(running.len()).unwrap_or(u32::MAX),
             quiet: u32::try_from(quiet_runs.len()).unwrap_or(u32::MAX),
