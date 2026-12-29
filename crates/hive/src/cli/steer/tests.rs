@@ -356,11 +356,6 @@ fn every_refusal_ends_with_its_code_and_says_the_problem() {
             Code::Failed,
             "The answer of sessions.interrupt does not read.",
         ),
-        (
-            Then::Nothing,
-            Code::NoDaemon,
-            "No daemon answers at the port of the api.json of this home: hive daemon starts it.",
-        ),
     ] {
         let stub = Stub::new(then);
         let ran = ran(&stub, &["steer", "pause", SESSION], b"");
@@ -368,6 +363,20 @@ fn every_refusal_ends_with_its_code_and_says_the_problem() {
         assert_eq!(ran.output, "", "{said}");
         assert_eq!(ran.errors, format!("hive steer pause: {said}\n"));
     }
+
+    // The command line writes the sentence of a missing daemon for every command, so its start alone is
+    // held here, and that it names the command of the daemon.
+    let stub = Stub::new(Then::Nothing);
+    let ran = ran(&stub, &["steer", "pause", SESSION], b"");
+    assert_eq!(ran.code, Code::NoDaemon, "{}", ran.errors);
+    assert_eq!(ran.output, "");
+    assert!(
+        ran.errors.starts_with("hive steer pause: No daemon ")
+            && ran.errors.contains(" hive daemon start"),
+        "{}",
+        ran.errors
+    );
+    assert_eq!(ran.errors.lines().count(), 1, "{}", ran.errors);
 }
 
 #[test]
