@@ -585,11 +585,27 @@ fn a_change_that_may_stand_is_said_so_and_no_entry_is_called_unused() {
         "it may hold this change or not",
         "the entry hive/v/vault:acme/one.1 or the entry hive/v/vault:acme/one.2",
         "remove none before it reads again",
+        "ends in the mark that handles.json has for the handle",
     ] {
         assert!(said.contains(part), "{part}: {said}");
     }
     assert!(!said.contains("no handle names it"), "{said}");
     assert!(!words(&[]).contains("the entry"));
+}
+
+/// A key of the matcher that `known.json` may record is not called unused.
+#[test]
+fn a_key_that_may_be_in_use_is_said_so() {
+    let said = super::said(&VaultError::KeyUnread {
+        error: Box::new(VaultError::Busy),
+        entry: "hive/v/matcher.1".to_owned(),
+    });
+    assert!(
+        said.contains("the entry hive/v/matcher.1, a key of the matcher")
+            && said.contains("may be the one in use and was not removed")
+            && !said.contains("nothing uses"),
+        "{said}"
+    );
 }
 
 /// An entry that a store did not remove is said by what it holds: a value stays readable there, and

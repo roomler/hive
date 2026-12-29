@@ -14,6 +14,10 @@ pub(super) enum Fails {
     After,
     /// The file is on its place, and does not read from then on.
     AfterAndUnread,
+    /// Half of the file is on its place.
+    Half,
+    /// The file before is gone, and none is in its place.
+    Gone,
 }
 
 /// The plain files, whose write number `at` of the file `name`, from 0, fails as `fails` says.
@@ -46,8 +50,11 @@ impl Files for FailsAt {
         if !path.ends_with(self.name) || self.writes.fetch_add(1, Ordering::SeqCst) != self.at {
             return PlainFiles.write(path, bytes);
         }
-        if self.fails != Fails::Before {
-            PlainFiles.write(path, bytes)?;
+        match self.fails {
+            Fails::Before => {}
+            Fails::After | Fails::AfterAndUnread => PlainFiles.write(path, bytes)?,
+            Fails::Half => PlainFiles.write(path, &bytes[..bytes.len() / 2])?,
+            Fails::Gone => PlainFiles.remove(path)?,
         }
         self.unread
             .store(self.fails == Fails::AfterAndUnread, Ordering::SeqCst);
@@ -201,6 +208,66 @@ fn a_change_whose_book_is_not_written_is_not_made() {
         );
         holds(&kit, step.value(false), &format!("{step:?}"));
     }
+}
+
+/// The write fails and leaves half a book, or none where one was: nothing tells whether the change
+/// stands, so no entry is removed.
+#[test]
+fn a_change_whose_book_is_broken_or_lost_removes_nothing() {
+    for step in Step::ALL {
+        for undone in [false, true] {
+            for fails in [Fails::Half, Fails::Gone] {
+                let what = format!("{step:?}, undone {undone}, {fails:?}");
+                let (kit, vault) = step.over(FailsAt::new(BOOK, usize::from(undone), fails));
+                let answer = match step.run(&vault, &kit) {
+                    Ok(change) if undone => vault.undo(change),
+                    answer => answer.map(drop),
+                };
+                // The book before held no record, and no file is a book with none: it stands.
+                let none = matches!((step, undone), (Step::Add, false) | (Step::Remove, true));
+                if none && fails == Fails::Gone {
+                    assert!(
+                        matches!(answer, Err(VaultError::Io(_))),
+                        "{what}: {answer:?}"
+                    );
+                    let there = super::entries(&kit.kept).len();
+                    assert_eq!(there, usize::from(step == Step::Remove), "{what}");
+                    continue;
+                }
+                let Err(VaultError::Unread { mut entries, .. }) = answer else {
+                    panic!("{what}: {answer:?}");
+                };
+                entries.sort();
+                let there: Vec<String> = super::entries(&kit.kept).into_keys().collect();
+                let values = if step == Step::Rotate { 2 } else { 1 };
+                assert_eq!(there.len(), values, "{what}");
+                if step != Step::Rescope {
+                    assert_eq!(entries, there, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// The write of `known.json` is on its place and says that it failed, and the file does not read
+/// after it: the key of the matcher that the add made is the one that the file records. It stays,
+/// and the answer names it.
+#[test]
+fn a_key_that_an_unread_file_may_record_stays() {
+    let files = FailsAt::new("known.json", 0, Fails::AfterAndUnread);
+    let (kit, vault) = Step::Add.over(files);
+    let answer = Step::Add.run(&vault, &kit).map(drop);
+    let Err(VaultError::KeyUnread { error, entry }) = answer else {
+        panic!("{answer:?}");
+    };
+    assert!(matches!(*error, VaultError::Io(_)), "{error:?}");
+    let known = std::fs::read(kit.scratch.folder().known()).unwrap();
+    let id = KeyId::of_bytes(Known::from_text(&known).unwrap().key().unwrap());
+    assert_eq!(entry, EntryName::matcher(kit.vault.id(), id).text());
+    assert_eq!(matcher_keys(&kit.kept), [entry]);
+    assert_eq!(entries(&kit.kept), BTreeMap::new(), "the value goes");
+    let _ = kit.add("acme/two", Delivery::Environment, everything(), 2);
+    assert_eq!(kit.vault.matcher().map(drop), Ok(()));
 }
 
 /// The write fails, and the book does not read after it, at a change and at its undo: no entry is

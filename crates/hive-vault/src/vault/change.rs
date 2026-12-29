@@ -144,7 +144,7 @@ impl Vault {
     /// of the new value until [`Vault::done`]. A rotation whose key of the matcher does not read,
     /// or is not the key of the prints, is refused as an add is. Each failure once the store was
     /// asked to write removes the new entry again, a write that the store says failed included, but
-    /// for a write of the book after which the book does not read ([`VaultError::Unread`]), and
+    /// for a write of the book after which nothing tells what it holds ([`VaultError::Unread`]), and
     /// where the store does not remove it the rotation says [`VaultError::Left`]. A rotation
     /// whose new key of the matcher replaced one that the store does not remove is taken back as an
     /// add is, and says [`VaultError::Stands`] where it could not be. Where the
@@ -246,13 +246,14 @@ impl Vault {
         }
         let lock = self.folder.lock()?;
         let mut book = self.book()?;
+        let written = book.clone();
         let before = self.of_node(book.get(handle), handle)?;
         let after = Record {
             scope,
             ..before.clone()
         };
         book.put(after.clone());
-        self.write_book(&book, &lock)?;
+        self.write_book(&book, &written, &lock)?;
         Ok(Change::Scoped { before, after })
     }
 
@@ -263,8 +264,9 @@ impl Vault {
         let lock = self.folder.lock()?;
         let mut book = self.book()?;
         let record = self.of_node(book.get(handle), handle)?;
+        let before = book.clone();
         book.take(handle);
-        self.write_book(&book, &lock)
+        self.write_book(&book, &before, &lock)
             .map_err(|error| self.naming(error, &[&record]))?;
         Ok(Change::Removed(record))
     }
@@ -321,8 +323,8 @@ impl Vault {
     /// the book under the lock, so no record names it, and none can again, as only the undo of
     /// this change would put that record back. Where the store does not remove it, the answer is
     /// [`VaultError::Left`], which names it, so that no value stays in a store unnamed. Where the
-    /// write of the book failed and the book does not read after it, nothing is removed, and the
-    /// answer is [`VaultError::Unread`], which names each entry that the book may name.
+    /// write of the book failed and nothing tells what the book holds after it, nothing is removed,
+    /// and the answer is [`VaultError::Unread`], which names each entry that the book may name.
     pub fn undo(&self, change: Change) -> Result<(), VaultError> {
         match change {
             Change::Added(record) => {
@@ -444,11 +446,12 @@ impl Vault {
                     known
                 }),
         };
+        let before = book.clone();
         match to {
             Some(record) => book.put(record),
             None => drop(book.take(handle)),
         }
-        self.write_book(&book, &lock)?;
+        self.write_book(&book, &before, &lock)?;
         if let Some(known) = narrowed {
             // A write that fails leaves the prints as wide as they were, as the doc says.
             let _wider = self.write_known(&known, &lock);

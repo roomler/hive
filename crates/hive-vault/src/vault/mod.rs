@@ -178,8 +178,8 @@ pub enum VaultError {
         /// Why the store did not remove it.
         removal: BackendError,
     },
-    /// A write of the book failed, and the book did not read after it, so the change that it was
-    /// for may stand or not. No store was asked to remove anything.
+    /// A write of the book failed, and after it the book does not read, or is neither the new one
+    /// nor the one before, so the change that it was for may stand or not. No store was asked to remove anything.
     Unread {
         /// Why the write failed.
         why: String,
@@ -187,6 +187,15 @@ pub enum VaultError {
         /// the new value of an add or a rotation and the value before a rotation, or the value of a
         /// removed handle.
         entries: Vec<String>,
+    },
+    /// An add, a rotation or a check did not finish, and `known.json` does not read after it. The key
+    /// of the matcher that the command made may be the one that the file records, so it was not
+    /// removed.
+    KeyUnread {
+        /// Why the command did not finish.
+        error: Box<VaultError>,
+        /// The name of the entry of the key, which holds no value.
+        entry: String,
     },
     /// A check stands that took another key of the matcher, and the store did not remove the entry
     /// of the one before, which nothing names any more ([`Vault::check`]).
@@ -253,6 +262,29 @@ const UNPRINTED: &str = "a guarded value has no fingerprints";
 
 /// The words of [`VaultError::Matcher`] where `known.json` does not read.
 const UNREAD: &str = "the fingerprints do not read";
+
+/// A key of the matcher that a command made and that stays in its store.
+enum Kept {
+    /// The store did not remove its entry, and why.
+    Stays(String, BackendError),
+    /// Nothing was asked to remove its entry, since `known.json` does not read and may record it.
+    Unread(String),
+}
+
+impl Kept {
+    /// `error`, with the key that stays beside it.
+    fn beside(self, error: VaultError) -> VaultError {
+        let error = Box::new(error);
+        match self {
+            Self::Stays(entry, removal) => VaultError::Left {
+                error,
+                entry,
+                removal,
+            },
+            Self::Unread(entry) => VaultError::KeyUnread { error, entry },
+        }
+    }
+}
 
 /// What [`Vault::check`] found of the value of one guarded handle.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -478,9 +510,9 @@ impl Vault {
     /// [`VaultError::Left`], which names the entry, or [`VaultError::Stands`] where it could not
     /// be taken back. Each other failure after the store was asked to
     /// write removes the entry as well, a write that the store says failed included, as it may
-    /// have failed after its file was in place, but for a write of the book after which the book does
-    /// not read, which removes nothing and says [`VaultError::Unread`]; where the store does not remove the entry the add
-    /// says [`VaultError::Left`]. Two adds of one handle therefore never leave the record of one
+    /// have failed after its file was in place, but for a write of the book after which nothing tells
+    /// what the book holds, which removes nothing and says [`VaultError::Unread`]; where the store
+    /// does not remove the entry the add says [`VaultError::Left`]. Two adds of one handle therefore never leave the record of one
     /// over the value of the other, and no write of a store races a revoke.
     pub fn add(&self, add: Add, value: Secret) -> Result<Added, VaultError> {
         let book = self.book()?;
@@ -601,8 +633,9 @@ impl Vault {
             known.put(&record.handle, printed.prints.clone());
             self.write_known(&known, &lock)?;
         }
+        let before = book.clone();
         book.put(record.clone());
-        self.write_book(&book, &lock)
+        self.write_book(&book, &before, &lock)
     }
 
     /// The matcher of the prints of the folder as they are now ([`crate::matcher`]), for the
@@ -736,13 +769,14 @@ impl Vault {
             }
         };
         self.write_known(&known, &lock)?;
+        let written = current.clone();
         for record in current.records().to_vec() {
             if record.node == self.node && record.guard == Guard::Guarded {
                 let seen = known.sees(&record.handle);
                 current.put(Record { seen, ..record });
             }
         }
-        self.write_book(&current, &lock)?;
+        self.write_book(&current, &written, &lock)?;
         drop(lock);
         if let Some(read) = before
             .as_ref()
@@ -1052,29 +1086,37 @@ impl Vault {
 
     /// The book as its file holds it now: empty where there is no file.
     fn book(&self) -> Result<Book, VaultError> {
-        match self.files.read(&self.folder.book()) {
+        self.book_of(self.files.read(&self.folder.book()))
+    }
+
+    /// The book that the reading `read` of its file gave.
+    fn book_of(&self, read: io::Result<Vec<u8>>) -> Result<Book, VaultError> {
+        match read {
             Ok(bytes) => Ok(Book::from_text(&bytes, &self.id)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Book::default()),
             Err(error) => Err(error.into()),
         }
     }
 
-    /// Writes the book, under the lock that `_lock` shows is held. A write may fail once the file is
+    /// Writes the book, under the lock that `_lock` shows is held, in place of `before`, which the
+    /// caller read under that lock. A write may fail once the file is
     /// on its place ([`Files::write`]), and an entry that is then removed as one that no record
     /// names may be the one in use. So after a write that failed the book is read once more, and
     /// what stands there decides: the write is done where it is the new book, and is the error where
-    /// it is not. Where it does not read, the answer is [`VaultError::Unread`], and the caller
-    /// removes nothing.
-    fn write_book(&self, book: &Book, _lock: &VaultLock) -> Result<(), VaultError> {
+    /// the one before. Where it does not read, or is neither, as half a file, the answer is
+    /// [`VaultError::Unread`], and the caller removes nothing.
+    fn write_book(&self, book: &Book, before: &Book, _lock: &VaultLock) -> Result<(), VaultError> {
         let (path, text) = (self.folder.book(), book.to_text(&self.id));
         let Err(error) = self.files.write(&path, &text) else {
             return Ok(());
         };
-        match self.files.read(&path) {
-            Ok(there) if there == text => Ok(()),
-            Ok(_) => Err(error.into()),
-            Err(read) if read.kind() == io::ErrorKind::NotFound => Err(error.into()),
-            Err(_) => Err(VaultError::Unread {
+        let there = self.files.read(&path);
+        if there.as_ref().is_ok_and(|there| *there == text) {
+            return Ok(());
+        }
+        match self.book_of(there) {
+            Ok(there) if there == *before => Err(error.into()),
+            _ => Err(VaultError::Unread {
                 why: error.to_string(),
                 entries: Vec::new(),
             }),
@@ -1157,12 +1199,8 @@ impl Vault {
         value: &Secret,
         lost: &Taken,
     ) -> Result<Taken, VaultError> {
-        if let Err((entry, removal)) = self.forget(Some(lost)) {
-            return Err(VaultError::Left {
-                error: Box::new(VaultError::Matcher(ANOTHER_KEY)),
-                entry,
-                removal,
-            });
+        if let Err(kept) = self.forget(Some(lost)) {
+            return Err(kept.beside(VaultError::Matcher(ANOTHER_KEY)));
         }
         self.printed(book, handle, value)
     }
@@ -1170,32 +1208,34 @@ impl Vault {
     /// `error`, once the key of the matcher that this call made for `printed` is removed where
     /// `known.json` does not record it: no other writer names it, and no print that the vault
     /// keeps is under it (decision T171). Where the store does not remove it, the answer is
-    /// [`VaultError::Left`] with its entry.
+    /// [`VaultError::Left`] with its entry, and where `known.json` does not read, so that it may
+    /// record the key, [`VaultError::KeyUnread`].
     pub(crate) fn unmade(&self, printed: Option<&Taken>, error: VaultError) -> VaultError {
         match self.forget(printed) {
             Ok(()) => error,
-            Err((entry, removal)) => VaultError::Left {
-                error: Box::new(error),
-                entry,
-                removal,
-            },
+            Err(kept) => kept.beside(error),
         }
     }
 
     /// Removes the key of the matcher that the call that took `printed` made, where
-    /// `known.json` does not record it. Where the store does not remove it, the answer is the
-    /// name of its entry and why.
-    fn forget(&self, printed: Option<&Taken>) -> Result<(), (String, BackendError)> {
+    /// `known.json` does not record it. Where the store does not remove it, or the file does not
+    /// read, the answer is what stays.
+    fn forget(&self, printed: Option<&Taken>) -> Result<(), Kept> {
         let Some(entry) = printed.and_then(|printed| printed.made.as_ref()) else {
             return Ok(());
         };
-        let recorded = self.known().ok().and_then(|known| known.key());
-        if recorded.is_some_and(|key| Some(KeyId::of_bytes(key)) == entry.key_id()) {
+        let Ok(known) = self.known() else {
+            return Err(Kept::Unread(entry.text()));
+        };
+        if known
+            .key()
+            .is_some_and(|key| Some(KeyId::of_bytes(key)) == entry.key_id())
+        {
             return Ok(());
         }
         self.backends
             .forget_matcher_key(entry)
-            .map_err(|removal| (entry.text(), removal))
+            .map_err(|removal| Kept::Stays(entry.text(), removal))
     }
 
     /// Removes the entry of the key of the matcher that `known.json` recorded before the call that
