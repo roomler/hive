@@ -5,6 +5,11 @@
 //!
 //! # The home
 //!
+//! A relative home is one below the folder in which the command runs, and it is made whole where it
+//! is first known ([`here`], [`whole`]). The daemon that a command starts works in its home and not in
+//! the folder of the command, and a hook that it gives a session runs in the folder of that session:
+//! each of them would read a relative path as another home, and make it.
+//!
 //! Where Hive makes its home, it makes it for its user alone: on the systems that have file modes
 //! with the mode `0700`, and on Windows with a protected DACL that gives the user and SYSTEM every
 //! right, hands both down to what is made in the home, and names no other principal. The owner of
@@ -163,9 +168,24 @@ pub fn home(named: Option<OsString>, user_home: Option<PathBuf>) -> Option<PathB
     }
 }
 
-/// The home of this process.
+/// The home of this process, as a whole path ([`whole`]). There is none where it is relative and the
+/// folder of this process is not known.
 pub fn here() -> Option<PathBuf> {
-    home(std::env::var_os(HOME_VAR), std::env::home_dir())
+    home(std::env::var_os(HOME_VAR), std::env::home_dir()).and_then(|home| whole(home).ok())
+}
+
+/// The home `home` as a whole path: a relative one is below the folder in which this process runs,
+/// and a whole one stays as it is written.
+///
+/// # Errors
+///
+/// Where the home is relative and the folder of this process is not known.
+pub fn whole(home: PathBuf) -> io::Result<PathBuf> {
+    if home.is_absolute() {
+        Ok(home)
+    } else {
+        std::path::absolute(home)
+    }
 }
 
 /// Writes `api.json` into the home, which it makes where it is missing (the module doc, The home).
@@ -1889,6 +1909,28 @@ mod tests {
             "an empty variable names no home"
         );
         assert_eq!(home(None, None), None, "with neither there is no home");
+    }
+
+    /// A relative home is below the folder of the process, and a whole one keeps each letter, as the
+    /// separators and the `..` of it.
+    #[test]
+    fn a_relative_home_is_made_whole_and_a_whole_one_stays_as_it_is() {
+        let folder = std::env::current_dir().expect("the folder of the test");
+        for (named, meant) in [
+            ("hive", folder.join("hive")),
+            ("./hive", folder.join("hive")),
+            ("a/hive", folder.join("a").join("hive")),
+        ] {
+            assert_eq!(whole(named.into()).expect("a home"), meant, "{named}");
+        }
+        let above = whole("../hive".into()).expect("a home");
+        assert!(above.is_absolute(), "{}", above.display());
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        for named in ["srv/hive", "srv//./hive/", "srv/a/../hive"] {
+            let named = OsString::from(format!("{root}{named}"));
+            let stays = whole(named.clone().into()).expect("a home");
+            assert_eq!(stays.into_os_string(), named);
+        }
     }
 
     #[test]

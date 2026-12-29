@@ -72,11 +72,16 @@ pub(crate) fn run_below(
     let_through: &str,
     harness: Option<u32>,
 ) -> Ran {
-    run_in(home, words, let_through, harness, &[], None)
+    run_in(home, words, let_through, harness, &[], None, None)
+}
+
+/// [`run`] in the folder `from`, below which a relative `home` is.
+fn run_from(from: &Path, home: &str, words: &[&str]) -> Ran {
+    run_in(Path::new(home), words, "1", None, &[], None, Some(from))
 }
 
 /// [`run_below`] with the variables `more`, which gives `says` each line of the standard output as it
-/// comes.
+/// comes. The command runs in the folder `from` where one is given, and else in that of the test.
 fn run_in(
     home: &Path,
     words: &[&str],
@@ -84,8 +89,12 @@ fn run_in(
     harness: Option<u32>,
     more: &[(&str, &std::ffi::OsStr)],
     says: Option<mpsc::Sender<String>>,
+    from: Option<&Path>,
 ) -> Ran {
     let mut command = Command::new(hive());
+    if let Some(from) = from {
+        command.current_dir(from);
+    }
     if let Some(harness) = harness {
         command.env("CLAUDE_PID", harness.to_string());
     }
@@ -117,7 +126,7 @@ fn run_in(
         let _ = done.send((output, errors));
     });
     let ended = ends.recv_timeout(COMMAND_MOST);
-    note(home);
+    note(&from.map_or_else(|| home.to_owned(), |from| from.join(home)));
     let Ok((output, errors)) = ended else {
         let _ = child.kill();
         let _ = child.wait();
@@ -525,6 +534,7 @@ esac
             Some(harness.id()),
             &more,
             None,
+            None,
         )
     };
     let kept = || {
@@ -708,6 +718,43 @@ fn start_in_a_home_that_is_not_there_yet_makes_it_and_starts_the_daemon() {
     );
 }
 
+/// The daemon works in its home and the command in another folder, and both mean one home by a relative
+/// path: the one below the folder of the command. None is made below the home itself.
+#[test]
+fn start_with_a_relative_home_serves_the_home_below_the_folder_of_the_command() {
+    let place = Home::new("start-relative").expect("a folder of the test");
+    let from = place.folder().to_owned();
+    let home = Started {
+        folder: from.join("home"),
+        _home: place,
+    };
+    // Where the daemon read the path from its own folder: a daemon there ends with the test too.
+    let within = Started {
+        folder: home.folder.join("home"),
+        _home: Home::new("start-within").expect("a folder of the test"),
+    };
+    let started = run_from(&from, "home", &["daemon", "start"]);
+    assert_eq!(started.code(), Some(0), "start is done: {started:?}");
+    assert!(
+        answering(&home.folder).is_some(),
+        "the daemon serves the home that the command meant"
+    );
+    assert!(
+        !within.folder.exists(),
+        "no other home is made below the first"
+    );
+    for (relative, stands) in [("home", true), ("elsewhere", false)] {
+        let status = run_from(&from, relative, &["daemon", "status"]);
+        assert_eq!(status.code() == Some(0), stands, "{relative}: {status:?}");
+    }
+    let stopped = run_from(&from, "./home", &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "stop is done: {stopped:?}");
+    assert!(
+        !held(&home.folder),
+        "no daemon holds the home after the stop"
+    );
+}
+
 #[test]
 fn stop_waits_for_the_lock_of_the_home_and_is_done_where_none_runs() {
     let home = Started::new("stop");
@@ -822,8 +869,17 @@ fn start_waits_for_a_daemon_that_says_that_it_starts_and_starts_none_beside_it()
     );
     let folder = home.folder.clone();
     let (says, said) = mpsc::channel();
-    let start =
-        thread::spawn(move || run_in(&folder, &["daemon", "start"], "1", None, &[], Some(says)));
+    let start = thread::spawn(move || {
+        run_in(
+            &folder,
+            &["daemon", "start"],
+            "1",
+            None,
+            &[],
+            Some(says),
+            None,
+        )
+    });
     // `start` looks at the lock of the home before it waits, and holds it for that instant. A daemon that
     // starts just then takes the process of the test, whose word stands there, for the one that holds the
     // lock, and ends. Once `start` says that it waits it looks at the lock no more.
