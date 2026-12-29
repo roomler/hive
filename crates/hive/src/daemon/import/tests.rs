@@ -31,6 +31,7 @@ use crate::daemon::picture::tests::{Case, Does};
 use crate::daemon::router::{NoPolicies, Policies};
 use crate::daemon::served::{PartJob, QUIET, Through};
 use crate::daemon::sources::pause;
+use crate::daemon::waits::{BOUNDS, Waits};
 use crate::import::folders;
 
 mod left;
@@ -849,7 +850,9 @@ fn a_part_whose_folder_nobody_knows_is_handed_again_at_a_later_tick() {
     let (hub, writer) = hub();
     let mut kept = keeper(&hub, &writer);
     let case = Case::with(["/work/shop"]);
-    lock(&hub).go_by(&case.picture);
+    let home = Home::new("import-waits").expect("a home of the test");
+    let (waits, _) = Waits::open(home.folder(), BOUNDS);
+    lock(&hub).go_by(&case.picture, waits);
     let mut takes = || {
         let lines = importer::Part {
             harness: "claude-code",
@@ -880,7 +883,9 @@ fn the_keeper_gives_way_for_no_part_that_is_left_again() {
         .expect("the keeper starts");
     let case = Case::with(["/work/shop"]);
     case.disk.turns("/work/shop", Some(Does::Hangs));
-    lock(&hub).go_by(&case.picture);
+    let home = Home::new("import-left-again").expect("a home of the test");
+    let (waits, _) = Waits::open(home.folder(), BOUNDS);
+    lock(&hub).go_by(&case.picture, waits);
     let at = lock(&hub).clock().now();
     let clock = Arc::new(SimulatedClock::new(at));
     let mut kept = keeper(&hub, &writer);
@@ -924,7 +929,8 @@ fn a_session_of_which_a_line_is_left_does_not_end_until_it_is_read() {
     let clock = Arc::new(SimulatedClock::new(minute(0)));
     let (hub, through) = hub_at(&clock);
     let case = Case::with(["/work/shop", "/srv/till"]);
-    lock(&hub).go_by(&case.picture);
+    let (waits, _) = Waits::open(home.folder(), BOUNDS);
+    lock(&hub).go_by(&case.picture, waits);
     let looks = Arc::new(Looks {
         through,
         looks: Mutex::new(Vec::new()),

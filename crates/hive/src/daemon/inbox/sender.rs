@@ -33,7 +33,8 @@
 //!   comes from there is found by the climb and refused, and who writes that file by hand gets a page
 //!   by it already. The other is one whose last event lies before the start of the system, and which
 //!   no hook named since the daemon started. Such a command comes after every hook that the spool holds
-//!   (`listen.rs`, The serving), so a session whose start waits there counts.
+//!   (`listen.rs`, The serving), so a session whose start waits there counts. So does one that waits for its folder, for an hour
+//!   after its last hook (`waits.rs`), though the log holds nothing of it.
 //!   An interrupt and a stop are not refused for that, so a session
 //!   that the watch does not know can interrupt and stop one that Hive launched, as every program of
 //!   the person's user can end it without Hive: a stop is the brake of the person. A
@@ -155,7 +156,7 @@
 //! daemon, a page of a program of another user is nobody's too.
 //!
 //! Such a request comes after every hook that the spool holds, a read as well (`listen.rs`, The serving), so a
-//! session whose start waits there counts as one that is not known.
+//! session whose start waits there counts as one that is not known. So does one that waits for its folder (`waits.rs`).
 //!
 //! A name rests on what a refusal rests on, and these limits hold for it:
 //!
@@ -255,6 +256,8 @@
 //! This is a guard against an agent that answers in an ordinary way, and no wall between the
 //! processes of one user. The page of the design names the ways past it (`docs/concepts/needs-you.md`,
 //! Whose an answer is).
+
+use std::path::Path;
 
 use hive_api::contract::budgets::BudgetOf;
 use hive_api::contract::error::{ErrorCode, Problem};
@@ -890,6 +893,26 @@ fn unheld(sessions: &[SessionId], learns: Learns, again: &str) -> (String, &'sta
         ),
     };
     (which, shown, helps)
+}
+
+/// What a refusal says beside its words of the sessions in the way that wait for their folder (`waits.rs`): the folder of each, by
+/// which the person knows it, as the log names it, and the file of each of which nothing reads. Nothing where none waits. A folder is
+/// `None` where nobody can say now whether its name holds a value of the vault.
+pub fn who_waits(folders: &[(SessionId, Option<String>)], files: &[(SessionId, &Path)]) -> String {
+    let folders = folders.iter().map(|(session, folder)| {
+        let folder = folder.as_ref();
+        let folder = folder.map_or_else(|| "a folder".to_owned(), |folder| format!("{folder},"));
+        format!(
+            " The session {session} started in {folder} which gives no answer now, so no list shows it before that folder answers."
+        )
+    });
+    let files = files.iter().map(|(session, file)| {
+        format!(
+            " What Hive keeps of the session {session} does not read now, so it counts as one that runs until this file reads: {}.",
+            file.display()
+        )
+    });
+    folders.chain(files).collect()
 }
 
 /// The refusal of `command`, which starts a session, while the watch knows no process of any of `sessions`,

@@ -1,7 +1,9 @@
-//! The lines of a transcript whose folder gives no answer, on the hub over a disk that the test plays.
+//! A session whose folder gives no answer, from its first hook until the folder answers, on the hub over a disk that the
+//! test plays. The measure is the log of the same hooks in a folder that answers from the start.
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use hive_adapter::{HarnessVersion, Tree};
 use hive_api::server::Answer;
@@ -12,27 +14,39 @@ use hive_core::id::ProjectId;
 use hive_core::name::RunName;
 use hive_core::place::Spelling;
 use hive_core::time::Timestamp;
+use hive_rules::contract::Point;
+use hive_rules::list::defined::Act;
 use hive_store::contract::{
     Appended, BlobError, Blobs, Claim, MemoryReader, MemoryStore, Passed, Reader, Store, StoreId,
     Writer,
 };
 use hive_store::ingest::attribute::Declarations;
 use hive_store::ingest::places::Resolve as _;
+use hive_testkit::runner::home::Home;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::daemon::hub::testing::{Hubbed, hub_over, hub_with};
-use crate::daemon::hub::{Hub, NotWritten, Parts, Took, on_what_is_known};
+use crate::cli::hook::HARNESS_VERSION;
+use crate::daemon::hub::asked::{Launched, WITHIN, no_bash, one_rule};
+use crate::daemon::hub::testing::{
+    COMMITS, Cutting, Hubbed, NOT_COMMITTED, PORT, hub_over, hub_with,
+};
+use crate::daemon::hub::{
+    Hub, InOrder, NotWritten, Parts, Request, Served, Took, on_what_is_known,
+};
 use crate::daemon::keep::{Busy, InMemory, Keeper};
-use crate::daemon::picture::tests::{Case, Does};
+use crate::daemon::picture::tests::{BROKEN, Case, Does};
 use crate::daemon::picture::{AGAIN, LATELY, MISSES, NotRead, Reported};
 use crate::daemon::quiet::Look;
 use crate::daemon::ruled::Launches;
 use crate::daemon::served::Handing;
+use crate::daemon::spool::Note;
 use crate::daemon::stamp::{SEED_BYTES, STAMP, Stamp};
+use crate::daemon::taken::HOLD_TICKS;
+use crate::daemon::waits::{BOUNDS, Bounds};
 
 /// Where the rules are stated.
-const RULES: &str = "the module doc of crates/hive/src/daemon/hub/waiting.rs";
+const RULES: &str = "the module docs of crates/hive/src/daemon/waits.rs and hub/waiting.rs";
 
 const HARNESS: &str = "claude-code";
 
@@ -48,18 +62,39 @@ const NEAR: &str = "/work/near";
 /// The time of the hub of the test.
 const START: i64 = 1_893_484_800_000;
 
-/// A daemon of the test: its hub and its disk.
+/// A daemon of the test: its hub, its disk and its home.
 struct Node {
     hub: Hubbed,
     case: Case,
+    /// Its folder goes with it.
+    home: Home,
 }
 
 impl Node {
     /// One whose folder does as `does` says from the start.
     fn new(does: Option<Does>) -> Self {
+        Self::within(does, BOUNDS)
+    }
+
+    fn within(does: Option<Does>, bounds: Bounds) -> Self {
+        Self::over(Home::new("waiting").expect("a home"), does, bounds)
+    }
+
+    /// The next one over the home of this one, which stopped. The log of the test does not outlive its daemon.
+    fn starts_again(self, does: Option<Does>) -> Self {
+        Self::over(self.home, does, BOUNDS)
+    }
+
+    fn over(home: Home, does: Option<Does>, bounds: Bounds) -> Self {
+        let (waits, lines) = Waits::open(home.folder(), bounds);
+        assert_eq!(lines, [""; 0]);
+        Self::with(home, does, waits)
+    }
+
+    fn with(home: Home, does: Option<Does>, waits: Waits) -> Self {
         let case = Case::with([AWAY, HERE]);
         case.disk.turns(AWAY, does);
-        Self::of(case)
+        Self::by(home, case, waits)
     }
 
     /// One with a folder on [`DRIVE`] and a link to it.
@@ -85,9 +120,16 @@ impl Node {
     }
 
     fn of(case: Case) -> Self {
+        let home = Home::new("waiting").expect("a home");
+        let (waits, lines) = Waits::open(home.folder(), BOUNDS);
+        assert_eq!(lines, [""; 0]);
+        Self::by(home, case, waits)
+    }
+
+    fn by(home: Home, case: Case, waits: Waits) -> Self {
         let mut hub = hub_with(3, |parts: Parts<_>, _| Hub::new(parts));
-        hub.hub.go_by(&case.picture);
-        Self { hub, case }
+        hub.hub.go_by(&case.picture, waits);
+        Self { hub, case, home }
     }
 
     /// Does what a pass of the drain does for the folders of what was left.
@@ -114,6 +156,32 @@ impl Node {
         self.asks(&format!("/hooks/{HARNESS}"), &[(STAMP, &stamp)], body)
     }
 
+    /// The drain brings a hook of the spool.
+    fn spools(&mut self, n: i64, body: &Value) -> Answer {
+        let stamp = stamp(n).text();
+        let host = format!("127.0.0.1:{PORT}");
+        let body = body.to_string();
+        let request = Request {
+            method: "POST",
+            path: &format!("/hooks/{HARNESS}"),
+            query: "",
+            headers: &[
+                ("Host", &host),
+                ("Authorization", &self.hub.token),
+                (STAMP, &stamp),
+            ],
+            body: body.as_bytes(),
+        };
+        let note = Note::default();
+        let served = self.hub.hub.serve_spooled(&request, &note, None, None);
+        let Served::Waits(waiting) = served else {
+            panic!("a hook of the spool is a job of the hub");
+        };
+        let answer = self.hub.hub.answer_kept(waiting.kept_now());
+        self.case.is_at_rest();
+        answer
+    }
+
     fn asks(&mut self, path: &str, headers: &[(&str, &str)], body: &Value) -> Answer {
         let token = self.hub.token.clone();
         let body = body.to_string();
@@ -123,6 +191,42 @@ impl Node {
         answer
     }
 
+    /// Hands what waits to the log where its folder answers, as the drain does, and gives how many inputs went.
+    fn goes_on(&mut self) -> usize {
+        self.hands_on(false)
+    }
+
+    /// The same, or whatever the folder says where the wait `is_over`.
+    fn hands_on(&mut self, is_over: bool) -> usize {
+        let waits = self.hub.hub.waits().expect("the sessions that wait");
+        let mut count = 0;
+        lock(&waits).reads_again();
+        let waiting = lock(&waits).waiting();
+        for one in waiting {
+            let folder = Reported::by_a_hook(one.folder.clone());
+            if !is_over && self.case.picture.reported(&folder).is_err() {
+                continue;
+            }
+            while lock(&waits).holds(one.session) {
+                let step = lock(&waits)
+                    .next(one.session, 2, u64::MAX)
+                    .expect("it reads");
+                for input in &step {
+                    let of = (one.harness.as_str(), one.session);
+                    let served =
+                        self.hub
+                            .hub
+                            .serve_waiting(of, input, None, &InOrder::new(is_over));
+                    assert_eq!(status(&mut self.hub.hub, served), 200, "{RULES}");
+                }
+                let went: Vec<_> = step.iter().map(|input| input.stamp).collect();
+                lock(&waits).went(one.session, &went).expect("it is let go");
+                count += went.len();
+            }
+        }
+        count
+    }
+
     /// The folder answers from now on, and the drain asks for it until that is known.
     fn is_back(&self) {
         self.case.disk.turns(AWAY, None);
@@ -130,6 +234,13 @@ impl Node {
         self.case.is_at_rest();
         self.case.passes_by(AGAIN);
         self.knows(AWAY);
+    }
+
+    /// Has `folder` read, whatever the disk says of it, as the serving does before it hands a hook.
+    fn reads(&self, folder: &str) {
+        let folder = Reported::by_a_hook(Folder::new(folder).expect("a folder"));
+        let _ = self.case.picture.reported(&folder);
+        self.case.is_at_rest();
     }
 
     /// Asks for `folder` as the drain does, once in each pass, until it is known.
@@ -205,9 +316,61 @@ impl Node {
         })
     }
 
+    /// Hands the first line of the stream of the session that Hive launched in `tree`, which names [`AWAY`].
+    fn starts_to_stream(&mut self, tree: &Tree) -> Result<(), String> {
+        use crate::daemon::hub::{KnownSessions, LaunchedOf};
+        use hive_adapter::{Cx, Input};
+        let (tested, _) = hive_claude::versions::TESTED[0];
+        let declaration = hive_claude::adapter::declaration();
+        let id = hive_core::id::ExternalId::from_reported(SESSION).expect("an id");
+        let line = json!({
+            "type": "system", "subtype": "init", "session_id": SESSION, "cwd": AWAY, "model": "claude-opus-4-1",
+            "tools": [], "mcp_servers": [], "permissionMode": "default", "apiKeySource": "none",
+            "claude_code_version": tested,
+        });
+        let line = line.to_string();
+        let launches = Launch(*tree);
+        let clock = hive_core::clock::SimulatedClock::new(stamp(1).at);
+        let entropy = hive_core::clock::SeededEntropy::new(3);
+        let observed = {
+            let viewed = lock(&self.hub.hub.viewed);
+            let known = KnownSessions {
+                tree: &viewed.tree,
+                open: &viewed.open,
+                at: stamp(1).at,
+                hiding: None,
+                beside: None,
+                launched: Some(LaunchedOf::new(&declaration.harness, Some(&launches))),
+            };
+            let cx = Cx::new(self.hub.hub.installation.node, &clock, &entropy, &known);
+            let input = Input::new(&Source::LaunchStream, line.as_bytes());
+            hive_claude::launch::stream::observe(&declaration, input, &id, &cx)
+        };
+        let waiting = self.hub.hub.take(&declaration.harness, observed, None);
+        let kept = waiting.expect("the keeper takes the job").kept_now();
+        let written = self.hub.hub.written(kept);
+        self.case.is_at_rest();
+        written.map_err(|not| not.to_string())
+    }
+
+    /// Hands a line of the stream of `session` that says its folder, [`AWAY`], and nothing more.
+    fn streams(&mut self, session: SessionId) -> Result<(), String> {
+        let folder = Folder::new(AWAY).expect("a folder");
+        let workspace = folder.workspace(self.hub.hub.installation.node);
+        let id = hive_core::id::ExternalId::from_reported(SESSION).expect("an id");
+        let seen = hive_adapter::Seen::new(session, id, Some((folder, workspace)));
+        let observed = hive_adapter::observe::Observed::default().with_seen(vec![seen]);
+        let harness = hive_claude::adapter::declaration().harness;
+        let waiting = self.hub.hub.take(&harness, observed, None);
+        let kept = waiting.expect("the keeper takes the job").kept_now();
+        let written = self.hub.hub.written(kept);
+        self.case.is_at_rest();
+        written.map_err(|not| not.to_string())
+    }
+
     /// Writes that Hive launched the session in [`HERE`], into a run with an id that the launch made, and that it began there
-    /// where `began` says so.
-    fn launches(&mut self, began: bool) {
+    /// where `began` says so. It gives where the session stands.
+    fn launches(&mut self, began: bool) -> Tree {
         let mut other = Self::new(None);
         other.knows(HERE);
         assert_eq!(other.posts(1, &starts(HERE)).status, 200);
@@ -224,11 +387,9 @@ impl Node {
         launched["data"] = json!({});
         let made = "019af463-8f9b-7001-8203-0405060708bb";
         let id = |field: &str| launched[field].as_str().expect("an id").to_owned();
-        let tree = Tree::new(
-            made.parse().expect("an id"),
-            id("agent").parse().expect("an id"),
-            id("session").parse().expect("an id"),
-        );
+        let session: SessionId = id("session").parse().expect("an id");
+        let agent = id("agent").parse().expect("an id");
+        let tree = Tree::new(made.parse().expect("an id"), agent, session);
         let mut events = vec![launched];
         if began {
             self.hub.hub.launched_by(Arc::new(Launch(tree)));
@@ -239,6 +400,7 @@ impl Node {
             .map(|event| event.to_string().replace(&own, made));
         let grown = self.hub.hub.grow(texts.collect());
         grown.expect("the log takes them");
+        tree
     }
 
     fn imports_lines(&mut self, lines: &[u8]) -> bool {
@@ -258,6 +420,22 @@ impl Node {
         recorded
             .filter(|text| text.contains(&format!("\"folder\":\"{AWAY}\"")))
             .count()
+    }
+
+    /// How many inputs wait, and how many were lost.
+    fn waits(&self) -> (usize, u64) {
+        let waits = self.hub.hub.waits().expect("the sessions that wait");
+        let waiting = lock(&waits).waiting();
+        let inputs = waiting.iter().map(|one| one.inputs).sum();
+        (inputs, waiting.iter().map(|one| one.lost).sum())
+    }
+}
+
+fn status(hub: &mut Hub<MemoryStore>, served: Served) -> u16 {
+    match served {
+        Served::Waits(waiting) => hub.answer_kept(waiting.kept_now()).status,
+        Served::Whole(answer) => answer.status,
+        _ => 0,
     }
 }
 
@@ -306,15 +484,44 @@ fn stamp(n: i64) -> Stamp {
     }
 }
 
+/// The hooks of a short session in `folder`: it starts, is asked, reads a file, answers and ends.
+fn hooks(session: &str, folder: &str) -> Vec<Value> {
+    let of = |name: &str, more: Value| {
+        let mut hook = json!({
+            "session_id": session,
+            "transcript_path": format!("/home/ada/.claude/projects/shop/{session}.jsonl"),
+            "cwd": folder,
+            "hook_event_name": name,
+        });
+        let members = more.as_object().expect("an object").clone();
+        hook.as_object_mut().expect("an object").extend(members);
+        hook
+    };
+    let call = json!({
+        "prompt_id": "p-1", "tool_name": "Read", "tool_use_id": "toolu_1",
+        "tool_input": {"file_path": "a.txt"}, "permission_mode": "default",
+    });
+    let mut result = call.clone();
+    result["tool_response"] = json!({"type": "text"});
+    vec![
+        of("SessionStart", json!({"source": "startup"})),
+        of(
+            "UserPromptSubmit",
+            json!({"prompt": "count the pears", "prompt_id": "p-1"}),
+        ),
+        of("PreToolUse", call),
+        of("PostToolUse", result),
+        of(
+            "Stop",
+            json!({"prompt_id": "p-1", "stop_hook_active": false}),
+        ),
+        of("SessionEnd", json!({"reason": "other"})),
+    ]
+}
+
 /// The hook by which the session [`SESSION`] starts in `folder`.
 fn starts(folder: &str) -> Value {
-    json!({
-        "session_id": SESSION,
-        "transcript_path": format!("/home/ada/.claude/projects/shop/{SESSION}.jsonl"),
-        "cwd": folder,
-        "hook_event_name": "SessionStart",
-        "source": "startup",
-    })
+    hooks(SESSION, folder).remove(0)
 }
 
 const SESSION: &str = "7b1c2d3e-0000-4000-8000-000000000001";
@@ -326,6 +533,628 @@ const OTHER: &str = "7b1c2d3e-0000-4000-8000-000000000002";
 const THIRD: &str = "7b1c2d3e-0000-4000-8000-000000000003";
 
 const GIVES_UP: Does = Does::GivesUp(io::ErrorKind::TimedOut);
+
+/// What the log holds of the hooks where the folder answers from the start.
+fn as_ever(hooks: &[Value]) -> Vec<String> {
+    let mut node = Node::new(None);
+    // The folder is read before the first hook, as a hook has it read (`listen.rs`).
+    node.is_back();
+    for (n, hook) in (1..).zip(hooks) {
+        assert_eq!(node.posts(n, hook).status, 200);
+    }
+    assert_eq!(node.waits(), (0, 0), "{RULES}");
+    node.log()
+}
+
+/// The folder answers after any of the hooks. In the end the log holds what it holds of a session whose folder answered
+/// from the start, and nothing in it before that.
+#[test]
+fn a_session_that_waited_is_in_the_log_as_any_other() {
+    let hooks = hooks(SESSION, AWAY);
+    let expected = as_ever(&hooks);
+    assert!(expected.len() > hooks.len(), "the premise");
+    for answers_after in 1..=hooks.len() {
+        let mut node = Node::new(Some(GIVES_UP));
+        for (n, hook) in (1..).zip(&hooks) {
+            let before = usize::try_from(n).expect("a small number") <= answers_after;
+            assert_eq!(node.posts(n, hook).status, 200, "{RULES}");
+            if before {
+                assert_eq!(node.log(), [""; 0], "{answers_after}: {RULES}");
+            }
+            if usize::try_from(n).expect("a small number") == answers_after {
+                assert_eq!(node.waits(), (answers_after, 0), "{RULES}");
+                node.is_back();
+                assert_eq!(node.goes_on(), answers_after, "{RULES}");
+            }
+        }
+        assert_eq!(node.log(), expected, "{answers_after}: {RULES}");
+        assert_eq!(node.waits(), (0, 0), "{RULES}");
+    }
+}
+
+/// The folder of a session answers, and a file of git in it or above it gives an error of the device. The ingest takes such a
+/// file as none, and whoever waited for it would wait for good: the session is in the log at once, as where the ingest asks the disk
+/// itself. Where the system gave up there, the repository may be away, and the session waits.
+#[test]
+fn an_error_of_the_disk_at_a_file_of_git_holds_no_session_up() {
+    let hooks = hooks(SESSION, AWAY);
+    let errs = BROKEN.map(Does::Errs).into_iter();
+    let closed = Does::GivesUp(io::ErrorKind::PermissionDenied);
+    for does in errs.chain([closed]) {
+        for at in ["/work/shop/.git", "/work/.git"] {
+            let case = || {
+                let case = Case::with([AWAY, HERE]);
+                case.disk.turns(at, Some(does));
+                case
+            };
+            let by_itself = {
+                let case = case();
+                let mut hub = hub_with(3, |parts: Parts<_>, _| Hub::new(parts));
+                hub.hub.resolve = case.disk.clone();
+                let token = hub.token.clone();
+                for (n, hook) in (1..).zip(&hooks) {
+                    let (stamp, hook) = (stamp(n).text(), hook.to_string());
+                    let path = format!("/hooks/{HARNESS}");
+                    let answer =
+                        hub.ask("POST", &path, &token, &[(STAMP, &stamp)], hook.as_bytes());
+                    assert_eq!(answer.status, 200, "the premise");
+                }
+                hub.texts()
+            };
+            let mut node = Node::of(case());
+            node.reads(AWAY);
+            for (n, hook) in (1..).zip(&hooks) {
+                assert_eq!(node.posts(n, hook).status, 200, "{RULES}");
+                assert_eq!(node.waits(), (0, 0), "{does:?} at {at}, {n}: {RULES}");
+            }
+            // The disk of the test is one of macOS wherever it runs, and the picture does not say so.
+            let of_any = |mut texts: Vec<String>| {
+                for system in ["linux", "macos", "windows"] {
+                    let says = format!("\"system\":\"{system}\"");
+                    texts
+                        .iter_mut()
+                        .for_each(|text| *text = text.replace(&says, ""));
+                }
+                texts.sort();
+                texts
+            };
+            let (told, by_itself) = (of_any(node.log()), of_any(by_itself));
+            assert_eq!(told, by_itself, "{does:?} at {at}: {RULES}");
+        }
+    }
+    let mut node = Node::new(None);
+    node.case.disk.turns("/work/shop/.git", Some(GIVES_UP));
+    node.reads(AWAY);
+    assert_eq!(node.posts(1, &hooks[0]).status, 200, "{RULES}");
+    assert_eq!(node.waits(), (1, 0), "{RULES}");
+}
+
+/// The daemon stops while a session waits. For the next one it waits still, with what came before the stop, and its folder is
+/// asked for with no hook that names it.
+#[test]
+fn a_session_waits_over_a_stop_of_the_daemon() {
+    let hooks = hooks(SESSION, AWAY);
+    for stops_after in 1..=hooks.len() {
+        let mut node = Node::new(Some(GIVES_UP));
+        for (n, hook) in (1..).zip(&hooks) {
+            assert_eq!(node.posts(n, hook).status, 200, "{RULES}");
+            if usize::try_from(n).expect("a small number") == stops_after {
+                node = node.starts_again(Some(GIVES_UP));
+                assert_eq!(node.waits(), (stops_after, 0), "{RULES}");
+            }
+        }
+        assert_eq!(node.log(), [""; 0], "{stops_after}: {RULES}");
+        let mut node = node.starts_again(None);
+        node.is_back();
+        assert_eq!(node.goes_on(), hooks.len(), "{RULES}");
+        assert_eq!(node.log(), as_ever(&hooks), "{stops_after}: {RULES}");
+        let node = node.starts_again(None);
+        assert_eq!(node.waits(), (0, 0), "nothing is handed again: {RULES}");
+    }
+}
+
+/// A daemon that begins where the first three of `hooks` wait in a file that does not read, as where another program holds it. The
+/// folder answers. It comes with what has the file read again.
+fn with_a_file_that_does_not_read(hooks: &[Value]) -> (Node, impl FnOnce() + use<>) {
+    let mut node = Node::new(Some(GIVES_UP));
+    for (n, hook) in (1..).zip(&hooks[..3]) {
+        node.posts(n, hook);
+    }
+    let waits = node.hub.hub.waits().expect("the sessions that wait");
+    let session = lock(&waits).waiting()[0].session;
+    drop(waits);
+    let folder = node.home.folder().join("spool").join(HARNESS).join("waits");
+    let file = folder.join(format!("{session}.log"));
+    let aside = node.home.folder().join("aside");
+    std::fs::rename(&file, &aside).expect("it is away");
+    std::fs::create_dir(&file).expect("a folder in its place");
+    let (waits, lines) = Waits::open(node.home.folder(), BOUNDS);
+    assert_eq!(lines.len(), 1, "{lines:?}: {RULES}");
+    let node = Node::with(node.home, None, waits);
+    node.is_back();
+    node.knows(HERE);
+    let reads = move || {
+        std::fs::remove_dir(&file).expect("it is removed");
+        std::fs::rename(&aside, &file).expect("it is back");
+    };
+    (node, reads)
+}
+
+/// What went to the log stands in the file of its session until the last input went, and the next daemon hands it once more. So its
+/// stamp is known for as long, whatever time that takes.
+#[test]
+fn the_stamp_of_an_input_is_known_for_as_long_as_its_file_stands() {
+    let hooks = hooks(SESSION, AWAY);
+    let mut node = Node::new(Some(GIVES_UP));
+    for (n, hook) in (1..).zip(&hooks) {
+        assert_eq!(node.posts(n, hook).status, 200, "{RULES}");
+    }
+    node.is_back();
+    let waits = node.hub.hub.waits().expect("the sessions that wait");
+    let one = lock(&waits).waiting().remove(0);
+    let inputs = lock(&waits)
+        .next(one.session, 3, u64::MAX)
+        .expect("they read");
+    let hands = |node: &mut Node| {
+        for input in &inputs {
+            let of = (HARNESS, one.session);
+            let served = (node.hub.hub).serve_waiting(of, input, None, &InOrder::new(false));
+            assert_eq!(status(&mut node.hub.hub, served), 200, "{RULES}");
+        }
+        node.log()
+    };
+    let before = hands(&mut node);
+    assert!(!before.is_empty(), "the premise");
+    for _ in 0..2 * HOLD_TICKS {
+        node.hub.hub.forget_takes().run();
+    }
+    for input in &inputs {
+        let is_known = lock(&node.hub.hub.taken).holds(&input.stamp);
+        assert!(is_known, "Hub::forget_takes: {RULES}");
+    }
+    assert_eq!(hands(&mut node), before, "Hub::forget_takes: {RULES}");
+}
+
+/// The store does not keep the first of what waited, though its job ended well, as where the disk is full. What stands behind it
+/// does not go to the log before it.
+#[test]
+fn what_stands_behind_an_input_that_the_store_did_not_keep_is_not_taken() {
+    let hooks = hooks(SESSION, AWAY);
+    let mut node = Node::new(Some(GIVES_UP));
+    for (n, hook) in (1..).zip(&hooks[..3]) {
+        assert_eq!(node.posts(n, hook).status, 200, "{RULES}");
+    }
+    node.is_back();
+    let waits = node.hub.hub.waits().expect("the sessions that wait");
+    let session = lock(&waits).waiting()[0].session;
+    let inputs = lock(&waits).next(session, 3, u64::MAX).expect("they read");
+    let cut = Arc::new(AtomicU8::new(COMMITS));
+    let cuts = Arc::clone(&cut);
+    let handed = node.hub.hub.hand_over(|store| {
+        let store = Arc::new(Mutex::new(store));
+        Ok((Cutting { store, cut }, ()))
+    });
+    handed.expect("the keeper of the test takes the store");
+    let mut hands = |input: &Input, step: &InOrder| {
+        let hub = &mut node.hub.hub;
+        let served = hub.serve_waiting((HARNESS, session), input, None, step);
+        status(hub, served)
+    };
+    let step = InOrder::new(false);
+    cuts.store(NOT_COMMITTED, Ordering::SeqCst);
+    let said: Vec<_> = inputs.iter().map(|input| hands(input, &step)).collect();
+    assert_eq!(said, [500; 3], "InOrder in crates/hive/src/daemon/hub.rs");
+    let step = InOrder::new(false);
+    let said: Vec<_> = inputs.iter().map(|input| hands(input, &step)).collect();
+    assert_eq!(said, [200; 3], "{RULES}");
+}
+
+/// While the file of a session that waits does not read, nobody knows which inputs may be handed once more, and the hub forgets
+/// none that it took. Once the file reads, those that stand in it are held on, and no other.
+#[test]
+fn no_input_is_forgotten_while_nobody_knows_which_of_them_wait() {
+    let (hooks, other) = (hooks(SESSION, AWAY), hooks(OTHER, HERE));
+    let (mut node, reads) = with_a_file_that_does_not_read(&hooks);
+    assert_eq!(node.posts(100, &other[0]).status, 200, "{RULES}");
+    let holds = |node: &mut Node| {
+        for _ in 0..2 * HOLD_TICKS {
+            node.hub.hub.forget_takes().run();
+        }
+        lock(&node.hub.hub.taken).holds(&stamp(100))
+    };
+    assert!(holds(&mut node), "{RULES}");
+    reads();
+    let waits = node.hub.hub.waits().expect("the sessions that wait");
+    lock(&waits).reads_again();
+    assert!(!holds(&mut node), "{RULES}");
+}
+
+/// What is kept of a session does not read at a start. Nothing of the session goes to the log before what lies there: whoever
+/// brings an input keeps it.
+#[test]
+fn a_session_whose_file_does_not_read_goes_on_once_it_does() {
+    let (hooks, other) = (hooks(SESSION, AWAY), hooks(OTHER, HERE));
+    let (mut node, reads) = with_a_file_that_does_not_read(&hooks);
+    assert_eq!(node.posts(100, &other[0]).status, 200, "{RULES}");
+    let before = node.log();
+    let told = telemetry(&[(SESSION, "r-one")]);
+    let path = format!("/telemetry/{HARNESS}/v1/logs");
+    let head = [("Content-Type", "application/json")];
+    assert_eq!(node.posts(4, &hooks[3]).status, 503, "{RULES}");
+    assert_ne!(node.asks(&path, &head, &told).status, 200, "{RULES}");
+    assert_eq!(node.log(), before, "{RULES}");
+    assert!(node.hub.hub.unfiled_sessions().is_none(), "{RULES}");
+
+    reads();
+    assert_eq!(node.goes_on(), 3, "{RULES}");
+    for (n, hook) in (4..).zip(&hooks[3..]) {
+        assert_eq!(node.posts(n, hook).status, 200, "{RULES}");
+    }
+    let unfiled = node.hub.hub.unfiled_sessions().expect("the hub can say it");
+    assert_eq!(unfiled.len(), 2, "{RULES}");
+    let whole: Vec<_> = node.log().split_off(before.len());
+    assert_eq!(whole.len(), as_ever(&hooks).len(), "{RULES}");
+}
+
+/// The folder answers, and one more hook comes before what waited is in the log. It waits behind the others.
+#[test]
+fn a_hook_that_comes_before_the_others_went_waits_behind_them() {
+    let hooks = hooks(SESSION, AWAY);
+    let mut node = Node::new(Some(GIVES_UP));
+    for (n, hook) in (1..).zip(&hooks[..3]) {
+        node.posts(n, hook);
+    }
+    node.is_back();
+    for (n, hook) in (4..).zip(&hooks[3..]) {
+        assert_eq!(node.posts(n, hook).status, 200, "{RULES}");
+        assert_eq!(node.log(), [""; 0], "{RULES}");
+    }
+    assert_eq!(node.goes_on(), hooks.len(), "{RULES}");
+    assert_eq!(node.log(), as_ever(&hooks), "{RULES}");
+}
+
+/// A rule refuses a call of a session that waits. The harness has the refusal at once, and the log holds what was decided then
+/// once the folder answers. The rules may say something else by that time, and nobody asks them again.
+#[test]
+fn a_call_of_a_session_that_waits_is_decided_as_it_comes() {
+    let home = Home::new("waiting-ruled").expect("a home");
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let mut hooks = hooks(SESSION, AWAY);
+    hooks[2]["tool_name"] = json!("Bash");
+    hooks[2]["tool_input"] = json!({"command": "make"});
+    hooks.truncate(3);
+    let answers = |node: &mut Node| -> Vec<String> {
+        node.hub.hub.ruled_by(no_bash(&home), WITHIN);
+        node.hub.hub.launched_by(Launched::with(SESSION, tested));
+        let mut answers = Vec::new();
+        for (n, hook) in (1..).zip(&hooks) {
+            let stamp = stamp(n).text();
+            let headers = [(STAMP, &*stamp), (HARNESS_VERSION, tested)];
+            let answer = node.asks(&format!("/hooks/{HARNESS}"), &headers, hook);
+            assert_eq!(answer.status, 200, "{RULES}");
+            answers.push(String::from_utf8(answer.body.clone()).expect("a text"));
+        }
+        answers
+    };
+    let mut ever = Node::new(None);
+    ever.is_back();
+    let expected = answers(&mut ever);
+    assert!(
+        expected[2].contains("\"deny\""),
+        "the premise: {expected:?}"
+    );
+    let decided = |texts: &[String]| {
+        let is_one = |text: &&String| text.contains("\"kind\":\"rule.decided\"");
+        texts.iter().filter(is_one).count()
+    };
+    assert_eq!(decided(&ever.log()), 1, "the premise");
+
+    let mut node = Node::new(Some(GIVES_UP));
+    assert_eq!(answers(&mut node), expected, "{RULES}");
+    assert_eq!(node.log(), [""; 0], "{RULES}");
+    let allows = Act::AddContext {
+        text: "a word".to_owned(),
+    };
+    let others = one_rule(&home, "adds", Point::ToolAboutToRun, Some("Bash"), allows);
+    node.hub.hub.ruled_by(others, WITHIN);
+    node.is_back();
+    assert_eq!(node.goes_on(), hooks.len(), "{RULES}");
+    assert_eq!(node.log(), ever.log(), "{RULES}");
+}
+
+/// The body of telemetry of one request for each of these sessions, by the name of the request.
+fn telemetry(of: &[(&str, &str)]) -> Value {
+    let record = |(session, request): &(&str, &str)| {
+        let said = [
+            ("event.name", "api_request"),
+            ("session.id", *session),
+            ("request_id", *request),
+            ("query_source", "a side request"),
+            ("model", "m-1"),
+            ("input_tokens", "12"),
+            ("output_tokens", "12"),
+            ("cache_read_tokens", "0"),
+            ("cache_creation_tokens", "0"),
+        ];
+        let said = said.map(|(key, text)| json!({"key": key, "value": {"stringValue": text}}));
+        json!({"timeUnixNano": "1893484800000000000", "attributes": said})
+    };
+    let records: Vec<_> = of.iter().map(record).collect();
+    json!({"resourceLogs": [{"scopeLogs": [{"logRecords": records}]}]})
+}
+
+/// A status line and telemetry wait with their session. One body of telemetry may tell of more than one: what it says of the
+/// other goes to the log at once, and what it says of this one alone is left of it. Telemetry has no stamp. The clock of the
+/// daemon stands before the hooks here, as one that was set back, and the hook that names the folder opens the run all the same.
+#[test]
+fn a_status_line_and_telemetry_wait_with_their_session() {
+    let tells = |node: &mut Node| {
+        node.knows(HERE);
+        assert_eq!(node.posts(1, &hooks(OTHER, HERE)[0]).status, 200);
+        assert_eq!(node.posts(2, &hooks(SESSION, AWAY)[0]).status, 200);
+        let status = json!({"profile": null, "status": {
+            "session_id": SESSION, "cwd": AWAY, "version": "2.1.300", "model": {"id": "m-1"},
+        }});
+        let stamp = stamp(3).text();
+        let path = format!("/statusline/{HARNESS}");
+        let answer = node.asks(&path, &[(STAMP, &stamp)], &status);
+        assert!(answer.status < 300, "{}: {RULES}", answer.status);
+        let body = telemetry(&[(OTHER, "r-other"), (SESSION, "r-one")]);
+        let path = format!("/telemetry/{HARNESS}/v1/logs");
+        let head = [("Content-Type", "application/json")];
+        let answer = node.asks(&path, &head, &body);
+        assert_eq!(answer.status, 200, "{RULES}");
+    };
+    // What telemetry says has no stamp, so its events get their ids as they are written.
+    let log = |node: &Node| -> Vec<String> {
+        let mut texts: Vec<_> = (node.log().iter())
+            .map(|text| {
+                let mut event: Value = serde_json::from_str(text).expect("an event");
+                event.as_object_mut().expect("an object").remove("id");
+                event.to_string()
+            })
+            .collect();
+        texts.sort();
+        texts
+    };
+    let hold = |node: &Node, word: &str| log(node).iter().filter(|one| one.contains(word)).count();
+    let mut ever = Node::new(None);
+    ever.is_back();
+    tells(&mut ever);
+    let reads = "session.status_read";
+    let all = [
+        hold(&ever, "r-other"),
+        hold(&ever, "r-one"),
+        hold(&ever, reads),
+    ];
+    assert_eq!(all, [1, 1, 1], "the premise");
+
+    let mut node = Node::new(Some(GIVES_UP));
+    tells(&mut node);
+    let some = [
+        hold(&node, "r-other"),
+        hold(&node, "r-one"),
+        hold(&node, reads),
+    ];
+    assert_eq!(some, [1, 0, 0], "{RULES}");
+    assert_eq!(node.waits(), (3, 0), "{RULES}");
+    node.is_back();
+    assert_eq!(node.goes_on(), 3, "{RULES}");
+    assert_eq!(log(&node), log(&ever), "{RULES}");
+}
+
+/// One body of telemetry tells of two sessions that both wait. It waits with each, and once the folder of the one answers
+/// nothing of the other goes to the log: that would open its run with no folder.
+#[test]
+fn telemetry_of_two_sessions_that_wait_goes_with_each() {
+    let mut node = Node::new(Some(GIVES_UP));
+    node.case.disk.turns(HERE, Some(GIVES_UP));
+    assert_eq!(node.posts(1, &hooks(SESSION, AWAY)[0]).status, 200);
+    assert_eq!(node.posts(2, &hooks(OTHER, HERE)[0]).status, 200);
+    let body = telemetry(&[(OTHER, "r-other"), (SESSION, "r-one")]);
+    let path = format!("/telemetry/{HARNESS}/v1/logs");
+    let head = [("Content-Type", "application/json")];
+    assert_eq!(node.asks(&path, &head, &body).status, 200, "{RULES}");
+    assert_eq!(node.waits(), (4, 0), "{RULES}");
+    let hold = |node: &Node| {
+        let log = node.log();
+        let of = |word: &str| log.iter().filter(|text| text.contains(word)).count();
+        (of("r-other"), of("r-one"), of("run.started"))
+    };
+    node.is_back();
+    assert_eq!(node.goes_on(), 2, "{RULES}");
+    assert_eq!(hold(&node), (0, 1, 1), "{RULES}");
+    node.case.disk.turns(HERE, None);
+    node.case.passes_by(AGAIN);
+    node.knows(HERE);
+    assert_eq!(node.goes_on(), 2, "{RULES}");
+    assert_eq!(hold(&node), (1, 1, 2), "{RULES}");
+}
+
+/// While a session waits, another one is served as ever, and its log is the same.
+#[test]
+fn a_session_that_waits_holds_up_no_other() {
+    let (away, here) = (hooks(SESSION, AWAY), hooks(OTHER, HERE));
+    let mut node = Node::new(Some(GIVES_UP));
+    let mut alone = Node::new(None);
+    for node in [&node, &alone] {
+        node.knows(HERE);
+    }
+    for (n, (away, here)) in (1..).zip(away.iter().zip(&here)) {
+        assert_eq!(node.posts(2 * n, away).status, 200, "{RULES}");
+        assert_eq!(node.posts(2 * n + 1, here).status, 200, "{RULES}");
+        assert_eq!(alone.posts(2 * n + 1, here).status, 200);
+    }
+    assert_eq!(node.log(), alone.log(), "{RULES}");
+    assert_eq!(node.waits(), (away.len(), 0), "{RULES}");
+}
+
+/// The shim that got no answer in time brings its hook again, before what waited is in the log and after.
+#[test]
+fn a_hook_that_comes_again_is_in_the_log_once() {
+    let hooks = hooks(SESSION, AWAY);
+    let mut node = Node::new(Some(GIVES_UP));
+    for _ in 0..2 {
+        for (n, hook) in (1..).zip(&hooks) {
+            assert_eq!(node.posts(n, hook).status, 200, "{RULES}");
+        }
+    }
+    assert_eq!(node.waits(), (hooks.len(), 0), "{RULES}");
+    node.is_back();
+    node.goes_on();
+    for (n, hook) in (1..).zip(&hooks) {
+        assert_eq!(node.posts(n, hook).status, 200, "{RULES}");
+    }
+    assert_eq!(node.log(), as_ever(&hooks), "{RULES}");
+}
+
+/// A session of the log whose folder is away later goes on as ever. Only the record of a folder that nobody knows is left
+/// for later.
+#[test]
+fn a_session_that_the_log_holds_waits_for_nothing() {
+    let mut hooks = hooks(SESSION, HERE);
+    for hook in &mut hooks[2..] {
+        hook["cwd"] = json!(AWAY);
+    }
+    let mut node = Node::new(Some(GIVES_UP));
+    node.knows(HERE);
+    for (n, hook) in (1..).zip(&hooks) {
+        assert_eq!(node.posts(n, hook).status, 200, "{RULES}");
+    }
+    assert_eq!(node.waits(), (0, 0), "{RULES}");
+    let of = |kind: &str| {
+        let kinds = node.hub.texts().into_iter();
+        let is_of = |text: &String| text.contains(&format!("\"kind\":\"{kind}\""));
+        kinds.filter(is_of).count()
+    };
+    assert_eq!(
+        (of("session.started"), of("session.ended")),
+        (1, 1),
+        "{RULES}"
+    );
+    let recorded: Vec<_> = (node.hub.texts().into_iter())
+        .filter(|text| text.contains("workspace.recorded"))
+        .collect();
+    assert_eq!(recorded.len(), 1, "{recorded:?}: {RULES}");
+    assert!(recorded[0].contains(HERE), "{RULES}");
+}
+
+/// Something else may stand in a folder than when the last hook came from there, as after somebody made a checkout of it. Each
+/// hook has it read before its job, so a session is filed by what stands there as it begins.
+#[test]
+fn each_hook_has_its_folder_read_before_its_job() {
+    let now = "/work/now";
+    let node = Node::new(None);
+    let folder = Reported::by_a_hook(Folder::new(now).expect("a folder"));
+    let hook = |session| hooks(session, now)[0].clone();
+    // The status line comes in the envelope of the command that posts it. A hook may have a member of that name too.
+    let status = json!({"profile": null, "status": hook(SESSION)});
+    let mut with_a_status = hook(OTHER);
+    with_a_status["status"] = json!("completed");
+    for (input, stands) in [
+        (hook(OTHER), AWAY),
+        (hook(SESSION), HERE),
+        (status, AWAY),
+        (with_a_status, HERE),
+    ] {
+        node.case.disk.leads(now, stands);
+        node.hub.hub.doors().looks(input.to_string().as_bytes());
+        let known = node.case.picture.reported(&folder).expect(RULES);
+        let lies = known.given.resolved.expect("it is there");
+        assert_eq!(lies.as_str(), stands, "{RULES}");
+    }
+}
+
+/// A hook that lay in the spool comes behind later ones. The oldest input opens the run, so the session waits for the folder
+/// of that one, wherever it went from there.
+#[test]
+fn a_session_waits_for_the_folder_of_its_oldest_input() {
+    let start = &hooks(SESSION, AWAY)[0];
+    let prompt = &hooks(SESSION, HERE)[1];
+    let mut node = Node::new(Some(GIVES_UP));
+    node.case.disk.turns(HERE, Some(GIVES_UP));
+    let waits_for = |node: &Node| {
+        let waits = node.hub.hub.waits().expect("the sessions that wait");
+        let waiting = lock(&waits).waiting();
+        assert_eq!(waiting.len(), 1, "{RULES}");
+        waiting[0].folder.as_str().to_owned()
+    };
+    assert_eq!(node.posts(2, prompt).status, 200, "{RULES}");
+    assert_eq!(waits_for(&node), HERE, "{RULES}");
+    // What the shim left in the spool goes before it, by its stamp.
+    assert_eq!(node.spools(1, start).status, 200, "{RULES}");
+    assert_eq!(waits_for(&node), AWAY, "{RULES}");
+
+    node.case.disk.turns(HERE, None);
+    node.case.passes_by(AGAIN);
+    node.knows(HERE);
+    assert_eq!(node.goes_on(), 0, "the oldest waits still: {RULES}");
+    node.is_back();
+    assert_eq!(node.goes_on(), 2, "{RULES}");
+
+    let mut ever = Node::new(None);
+    ever.knows(AWAY);
+    ever.knows(HERE);
+    assert_eq!(ever.posts(1, start).status, 200);
+    assert_eq!(ever.posts(2, prompt).status, 200);
+    assert_eq!(node.log(), ever.log(), "{RULES}");
+}
+
+/// The checkouts whose unfiled sessions still need them are kept by the word of the hub. One that waits is such a session, with
+/// its folder as it came, from its first input until all of it is in the log, also where its end waits too.
+#[test]
+fn a_session_that_waits_is_one_without_a_project() {
+    let away = hooks(SESSION, AWAY);
+    let mut node = Node::new(Some(GIVES_UP));
+    // The hub says nothing of its sessions before its log holds something.
+    node.knows(HERE);
+    assert_eq!(node.posts(100, &hooks(OTHER, HERE)[0]).status, 200);
+    let of_the_hub = |node: &Node| -> Vec<_> {
+        let unfiled = node.hub.hub.unfiled_sessions().expect("the hub can say it");
+        let folders = unfiled.into_iter().map(|one| {
+            let folders = one.folders.expect("it is known");
+            // A folder as the log holds it has the slashes of the system.
+            let folders: Vec<_> = (folders.iter())
+                .map(|one| one.as_str().replace('\\', "/"))
+                .collect();
+            (folders, one.began, one.ended)
+        });
+        folders.filter(|(folders, ..)| folders == &[AWAY]).collect()
+    };
+    for (n, hook) in (1..).zip(&away) {
+        assert_eq!(node.posts(n, hook).status, 200, "{RULES}");
+        let waits = (vec![AWAY.to_owned()], stamp(1).at, None);
+        assert_eq!(of_the_hub(&node), [waits], "after {n}: {RULES}");
+    }
+    node.is_back();
+    node.goes_on();
+    let [(folders, _, ended)] = &of_the_hub(&node)[..] else {
+        panic!("it is one session: {RULES}");
+    };
+    assert_eq!(folders, &[AWAY], "{RULES}");
+    assert!(ended.is_some(), "the log holds its end: {RULES}");
+}
+
+/// The transcript of a session that waits is left, also once its folder answers, until what waits is in the log: taken before the
+/// hooks, its lines would open the run.
+#[test]
+fn a_transcript_is_left_for_as_long_as_its_session_waits() {
+    let mut node = Node::new(Some(GIVES_UP));
+    node.posts(1, &hooks(SESSION, AWAY)[0]);
+    let is_taken = |node: &mut Node| {
+        let is_taken = node.imports();
+        node.case.is_at_rest();
+        is_taken
+    };
+    for _ in 0..3 {
+        assert!(!is_taken(&mut node), "{RULES}");
+        assert_eq!(node.log(), [""; 0], "{RULES}");
+    }
+    node.is_back();
+    assert!(!is_taken(&mut node), "not before the session: {RULES}");
+    node.goes_on();
+    assert!(is_taken(&mut node), "{RULES}");
+}
 
 /// Each line of a transcript names the folder of its session. It is left while no answer came for that folder. A folder that the
 /// system gave up is told by its text, since the search of the ingest finds nothing there either.
@@ -374,7 +1203,7 @@ fn a_transcript_of_a_session_that_goes_on_waits_for_no_dead_folder() {
     let goes_on_in_away = |does: Option<Does>| {
         let mut node = Node::new(does);
         node.knows(HERE);
-        assert_eq!(node.posts(1, &starts(HERE)).status, 200);
+        assert_eq!(node.posts(1, &hooks(SESSION, HERE)[0]).status, 200);
         node
     };
     let mut node = goes_on_in_away(None);
@@ -686,15 +1515,17 @@ impl Keeper for TakesBack {
     }
 }
 
-/// A daemon whose store breaks where `breaks` says so.
-fn breaking(case: &Case, breaks: &Breaks) -> Hub<Breaking> {
+/// A daemon in `home` whose store breaks where `breaks` says so.
+fn breaking(home: &Home, case: &Case, breaks: &Breaks) -> Hub<Breaking> {
     let over = |store| Breaking {
         store,
         breaks: Arc::clone(breaks),
         wrote: Vec::new(),
     };
     let mut hub = hub_over(3, over, |parts, _| Hub::new(parts)).hub;
-    hub.go_by(&case.picture);
+    let (waits, lines) = Waits::open(home.folder(), BOUNDS);
+    assert_eq!(lines, [""; 0], "{RULES}");
+    hub.go_by(&case.picture, waits);
     let keeps = |store| Ok((TakesBack(Arc::new(Mutex::new(store))), ()));
     hub.hand_over(keeps).expect("it starts");
     hub
@@ -721,7 +1552,8 @@ fn a_file_goes_first_still_wherever_the_store_breaks_in_its_job() {
         let mut well = 0;
         loop {
             let (case, breaks) = (Case::with([AWAY, HERE]), Breaks::default());
-            let mut hub = breaking(&case, &breaks);
+            let home = Home::new("waiting-breaks").expect("a home");
+            let mut hub = breaking(&home, &case, &breaks);
             let mut takes = |lines: &[u8]| is_taken(&mut hub, &case, lines);
             for lines in [&own, &worker] {
                 let took = takes(lines).expect("the store is well");
@@ -784,7 +1616,8 @@ fn the_first_file_opens_the_run_whatever_folder_or_store_breaks() {
             }
         }
         let (case, breaks) = (Case::with([AWAY, HERE]), Breaks::default());
-        let mut hub = breaking(&case, &breaks);
+        let home = Home::new("waiting-breaks").expect("a home");
+        let mut hub = breaking(&home, &case, &breaks);
         let (mut first, mut opened) = (BTreeMap::new(), BTreeMap::new());
         let mut left: Vec<usize> = (0..files.len()).collect();
         for tick in 0..60 {
@@ -1079,7 +1912,7 @@ fn a_session_that_goes_on_waits_for_nothing_on_a_drive_that_hangs() {
     for folder in [KEPT, NEAR] {
         let mut node = Node::with_a_drive();
         node.knows(HERE);
-        assert_eq!(node.posts(1, &starts(HERE)).status, 200);
+        assert_eq!(node.posts(1, &hooks(SESSION, HERE)[0]).status, 200);
         node.loses_its_drive();
         let lines = format!("{}\n", Node::line_in(folder));
         for turn in [
@@ -1248,6 +2081,135 @@ fn nobody_waits_for_a_folder_of_another_node() {
         let left = part.leaves(b"", &mut [seen], &of).is_err();
         assert_eq!(left, is_left, "{at}: {RULES}");
     }
+}
+
+/// The run of a session that Hive launched has an id of the launch. The log holds it, so neither the hooks of the session nor the
+/// first line of its stream wait for a folder that gives no answer, and none is refused where nobody asked for the folder yet.
+#[test]
+fn a_launched_session_waits_for_nothing() {
+    for does in [None, Some(GIVES_UP)] {
+        for streams_first in [true, false] {
+            let mut node = Node::new(does);
+            let tree = node.launches(true);
+            let before = node.log().len();
+            let case = format!("{does:?}, its stream first: {streams_first}: {RULES}");
+            if streams_first {
+                let taken = node.starts_to_stream(&tree);
+                assert!(taken.is_ok(), "{case}: {taken:?}");
+            }
+            for (n, hook) in (2..).zip(&hooks(SESSION, AWAY)[1..]) {
+                assert_eq!(node.posts(n, hook).status, 200, "{case}");
+                assert_eq!(node.waits(), (0, 0), "{case}");
+            }
+            let taken = node.starts_to_stream(&tree);
+            assert!(taken.is_ok(), "{case}: {taken:?}");
+            let log = node.log();
+            assert!(
+                log.len() > before && log.iter().any(|text| text.contains("session.ended")),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// Hive started the harness, and the first line of its stream names its folder. The launch opened the run, so nothing of the
+/// stream waits and nothing of it is refused. The folder is recorded once somebody knows it.
+#[test]
+fn the_stream_of_a_launched_session_waits_for_nothing() {
+    let mut node = Node::new(Some(GIVES_UP));
+    node.knows(HERE);
+    assert_eq!(node.posts(1, &hooks(SESSION, HERE)[0]).status, 200);
+    let mut texts = node.log().into_iter();
+    let started = texts.find(|text| text.contains("\"kind\":\"session.started\""));
+    let started: Value = serde_json::from_str(&started.expect("it started")).expect("JSON");
+    let session = started["session"].as_str().expect("a session").parse();
+    let session: SessionId = session.expect("an id");
+    let takes = |node: &mut Node| node.streams(session).expect(RULES);
+    takes(&mut node);
+    assert_eq!(
+        (node.records_of_away(), node.waits()),
+        (0, (0, 0)),
+        "{RULES}"
+    );
+    node.is_back();
+    takes(&mut node);
+    assert_eq!(node.records_of_away(), 1, "{RULES}");
+}
+
+/// What has no room is lost and counted, the harness is answered all the same, and the rest goes to the log.
+#[test]
+fn what_has_no_room_is_lost_and_the_rest_is_not() {
+    let hooks = hooks(SESSION, AWAY);
+    let bounds = Bounds {
+        of_one: 1_500,
+        of_all: 1_500,
+    };
+    let mut node = Node::within(Some(GIVES_UP), bounds);
+    for (n, hook) in (1..).zip(&hooks) {
+        assert_eq!(node.posts(n, hook).status, 200, "{RULES}");
+    }
+    let (inputs, lost) = node.waits();
+    assert!(inputs > 0 && lost > 0, "the premise: {inputs} and {lost}");
+    assert_eq!(
+        inputs + usize::try_from(lost).expect("a small number"),
+        hooks.len(),
+        "{RULES}"
+    );
+    node.is_back();
+    assert_eq!(node.goes_on(), inputs, "{RULES}");
+    assert_eq!(node.log(), as_ever(&hooks[..inputs]), "{RULES}");
+}
+
+/// The folder of a session is a link, and nothing is where that leads or its disk is broken. More comes of the session than one may
+/// keep: its wait is over by that and nothing is lost. The log says of it what it says of one whose folder is gone. Where the folder gives no answer, a wait
+/// that is over changes nothing.
+#[test]
+fn a_session_whose_folder_is_nowhere_loses_nothing_past_the_bound() {
+    let hooks = hooks(SESSION, AWAY);
+    let small = Bounds {
+        of_one: 1_000,
+        of_all: 10_000,
+    };
+    let of_one_that_is_gone = {
+        let mut node = Node::new(Some(Does::GivesUp(io::ErrorKind::NotFound)));
+        node.reads(AWAY);
+        for (n, hook) in (1..).zip(&hooks) {
+            assert_eq!(node.posts(n, hook).status, 200, "{RULES}");
+        }
+        assert_eq!(node.waits(), (0, 0), "the premise");
+        node.log()
+    };
+    let kept = "/Volumes/Kept/shop";
+    let errs = BROKEN.map(Does::Errs).into_iter();
+    for does in errs.chain([Does::GivesUp(io::ErrorKind::NotFound)]) {
+        let mut node = Node::within(None, small);
+        node.case.disk.leads(AWAY, kept);
+        node.case.disk.turns(kept, Some(does));
+        node.reads(AWAY);
+        for (n, hook) in (1..).zip(&hooks) {
+            assert_eq!(node.posts(n, hook).status, 200, "{does:?}: {RULES}");
+        }
+        assert_eq!(node.waits(), (hooks.len(), 0), "{does:?}: {RULES}");
+        let waits = node.hub.hub.waits().expect("the sessions that wait");
+        let one = lock(&waits).waiting().remove(0);
+        assert!(lock(&waits).is_over(one.session, one.since), "{RULES}");
+        assert_eq!(node.hands_on(true), hooks.len(), "{does:?}: {RULES}");
+        assert_eq!(node.log(), of_one_that_is_gone, "{does:?}: {RULES}");
+        node.case.follows_for_the_search(AWAY);
+    }
+
+    let mut node = Node::new(Some(GIVES_UP));
+    node.posts(1, &hooks[0]);
+    let waits = node.hub.hub.waits().expect("the sessions that wait");
+    let one = lock(&waits).waiting().remove(0);
+    let step = lock(&waits).next(one.session, 1, u64::MAX);
+    let of = (HARNESS, one.session);
+    let input = &step.expect("it reads")[0];
+    let served = node
+        .hub
+        .hub
+        .serve_waiting(of, input, None, &InOrder::new(true));
+    assert_eq!(status(&mut node.hub.hub, served), 500, "{RULES}");
 }
 
 /// What was known of a folder can be a minute old by the time that the ingest asks for it. The job fails then, so that the store

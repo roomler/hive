@@ -94,7 +94,7 @@ impl Spool {
             asides,
             refused,
             |(), ()| Ok(()),
-            |_| {},
+            |_, _| {},
         )
         .expect("the pass drains")
     }
@@ -722,7 +722,7 @@ fn a_segment_that_another_program_holds_is_left_with_no_copy_of_it() {
             asides,
             take,
             |(), ()| Ok(()),
-            |_| {},
+            |_, _| {},
         )
         .expect_err("the pass ends early")
     };
@@ -765,7 +765,7 @@ fn a_segment_of_which_a_hook_cannot_be_set_aside_leaves_no_copy() {
             (Taking::<()>::Now(Err(why)), ())
         };
         let home = spool.home.folder();
-        drain_batched(home, 4, asides, refused, |(), ()| Ok(()), |_| {})
+        drain_batched(home, 4, asides, refused, |(), ()| Ok(()), |_, _| {})
     };
     let set_aside = || {
         let files = fs::read_dir(spool.folder.join(UNREAD)).expect("it lists");

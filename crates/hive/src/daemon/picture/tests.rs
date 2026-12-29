@@ -44,6 +44,8 @@ pub(in crate::daemon) enum Does {
     Dawdles,
     /// It ends it with an error.
     GivesUp(io::ErrorKind),
+    /// It ends it with this error of the system.
+    Errs(i32),
     /// It answers as often as [`Played::left`] says, and then ends each with an error.
     Goes(io::ErrorKind),
     /// It ends one alone with an error, the last of as many as [`Played::left`] says.
@@ -53,6 +55,13 @@ pub(in crate::daemon) enum Does {
     /// It ends the thread that asked.
     Panics,
 }
+
+/// The errors of the system at a disk that is broken or at a file that somebody holds, of which no rule knows whether they are an
+/// answer.
+#[cfg(windows)]
+pub(in crate::daemon) const BROKEN: [i32; 4] = [1117, 1920, 21, 32];
+#[cfg(unix)]
+pub(in crate::daemon) const BROKEN: [i32; 4] = [libc::EIO, libc::ENXIO, libc::ENODEV, libc::EMFILE];
 
 /// A disk that does what the test says.
 #[derive(Default)]
@@ -156,6 +165,7 @@ impl Played {
         let does = does(&held.unwrap_or_else(PoisonError::into_inner), path);
         match does {
             Some(Does::GivesUp(kind)) => Err(io::Error::from(kind)),
+            Some(Does::Errs(raw)) => Err(io::Error::from_raw_os_error(raw)),
             Some(Does::Goes(kind)) => takes_one(&self.left)
                 .then_some(())
                 .ok_or_else(|| kind.into()),

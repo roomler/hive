@@ -54,6 +54,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use hive_adapter::{HarnessVersion, Observed, Seen, Skipped};
 use hive_core::actor::Actor;
@@ -78,6 +79,7 @@ use super::picture::{NotRead, Picture, Reported};
 use super::placing::came::Came;
 use super::ruled::{self, LaunchesNow};
 use super::stamp::Stamp;
+use super::waits::Waits;
 use crate::sanitizer::guards::{SeenBefore, subject_of};
 use crate::sanitizer::noticed::Found;
 use crate::sanitizer::{HomeSanitizer, Known, Reading, Searched, Values};
@@ -105,6 +107,10 @@ pub(crate) struct JobDoor {
     picture: Option<Picture>,
     /// The first folder of which the picture knew nothing as the job asked for it.
     unknown: Arc<OnceLock<NotRead>>,
+    /// Whether the input is what a running session says of itself, so that the folder in it is its own.
+    is_of_a_session: bool,
+    /// Whether the session waited long enough for a folder of which the disk says that nothing is there.
+    is_over: bool,
     /// The folder of the file out of which the input comes: a folder that the input names is asked for
     /// beside it alone. `None` for what a session says that runs on this node.
     file: Option<Folder>,
@@ -330,6 +336,8 @@ impl JobDoor {
             places: Arc::new(Disk),
             picture: None,
             unknown: Arc::default(),
+            is_of_a_session: false,
+            is_over: false,
             file: None,
             said: None,
             unchecked: OnceLock::new(),
@@ -353,6 +361,19 @@ impl JobDoor {
     pub(crate) fn seeing(mut self, picture: Option<&Picture>) -> Self {
         self.picture = picture.cloned();
         self.unknown = Arc::default();
+        self
+    }
+
+    /// This door for what a running session says of itself, as by a hook. The one folder that it names is the one in which its
+    /// program works, and is asked for as such ([`Reported`]).
+    pub(crate) fn of_a_session(mut self) -> Self {
+        self.is_of_a_session = true;
+        self
+    }
+
+    /// This door for a session that waits no more where the disk says that nothing is at its folder (`Drain::waited`).
+    pub(crate) fn past_its_wait(mut self, is_over: bool) -> Self {
+        self.is_over = is_over;
         self
     }
 
@@ -385,6 +406,17 @@ impl JobDoor {
                     Ok(known) => known.given,
                     // The search of the ingest has no error: of such a folder it says that none is there.
                     Err(NotRead { why: Some(why), .. }) if why.is_of_the_disk() => {
+                        Resolution::default()
+                    }
+                    Err(not) => return Err(not),
+                }
+            }
+            (Some(picture), None) if self.is_of_a_session => {
+                let folder = Reported::by_a_hook(folder.clone());
+                match picture.reported(&folder) {
+                    Ok(known) => known.given,
+                    // The search of the ingest finds nothing there either.
+                    Err(NotRead { why: Some(why), .. }) if self.is_over && why.has_an_end() => {
                         Resolution::default()
                     }
                     Err(not) => return Err(not),
@@ -545,15 +577,29 @@ impl JobDoor {
         }
     }
 
+    /// `folder` as the log names it, with each value masked. It is `None` while a vault stands that cannot be asked, and where the
+    /// name cannot be searched to its end.
+    pub(crate) fn named(&self, folder: &Folder) -> Option<String> {
+        if self.is_closed() {
+            return None;
+        }
+        self.said(folder.as_str().to_owned())
+    }
+
     /// `text` with each value masked, or `or` where it cannot be searched to its end.
     fn said_or(&self, text: String, or: &str) -> String {
+        self.said(text).unwrap_or_else(|| or.to_owned())
+    }
+
+    /// `text` with each value masked, or `None` where it cannot be searched to its end.
+    fn said(&self, text: String) -> Option<String> {
         let Some(values) = self.of_the_job() else {
-            return text;
+            return Some(text);
         };
         match sanitizer::mask(text.as_bytes(), &**values) {
-            Masked::Clean => text,
-            Masked::Rewritten(masked) => String::from_utf8_lossy(masked.text()).into_owned(),
-            Masked::Held(_) => or.to_owned(),
+            Masked::Clean => Some(text),
+            Masked::Rewritten(masked) => Some(String::from_utf8_lossy(masked.text()).into_owned()),
+            Masked::Held(_) => None,
         }
     }
 
@@ -873,7 +919,17 @@ pub struct Doors {
     said: Says,
     /// The sessions of which the rules are asked.
     launches: LaunchesNow,
+    /// What is known of the disk, with the sessions that wait for it.
+    folders: Option<(Picture, Arc<Mutex<Waits>>)>,
 }
+
+/// How long a hook waits for its folder. In a test it is as long as its own disk takes, so that no test
+/// goes by how busy the machine is ([`Picture::new`]).
+const LOOK: Duration = if cfg!(test) {
+    Duration::from_mins(1)
+} else {
+    Duration::from_millis(250)
+};
 
 impl Doors {
     pub(crate) fn new(sanitizer: Option<HomeSanitizer>, said: Says, launches: LaunchesNow) -> Self {
@@ -881,6 +937,43 @@ impl Doors {
             sanitizer,
             said,
             launches,
+            folders: None,
+        }
+    }
+
+    /// These doors, of a daemon whose jobs go by what the picture knows of the disk.
+    pub(crate) fn seeing(mut self, folders: Option<(Picture, Arc<Mutex<Waits>>)>) -> Self {
+        self.folders = folders;
+        self
+    }
+
+    pub(crate) fn folders(&self) -> Option<&(Picture, Arc<Mutex<Waits>>)> {
+        self.folders.as_ref()
+    }
+
+    /// Has the folder that `input` names read, that of a hook or of a status line: a session that begins in a folder that
+    /// answers goes to the log at once, by what stands there now and not by what an earlier hook found. A harness waits
+    /// meanwhile, so it is waited for [`LOOK`] at most, and not at all where the folder is known to give no answer. No lock
+    /// is held.
+    pub(crate) fn looks(&self, input: &[u8]) {
+        #[derive(Deserialize)]
+        struct Names {
+            cwd: Option<Folder>,
+            /// What the harness gave its status line, in the envelope of the command that posts it. In a hook it may be anything.
+            #[serde(default)]
+            status: serde_json::Value,
+        }
+
+        let Some((picture, _)) = &self.folders else {
+            return;
+        };
+        let names = serde_json::from_slice(input).ok();
+        let folder = names.and_then(|names: Names| {
+            let of_the_status = || Folder::new(names.status["cwd"].as_str()?).ok();
+            names.cwd.or_else(of_the_status)
+        });
+        if let Some(folder) = folder.map(Reported::by_a_hook) {
+            picture.look_at(&folder, LOOK);
         }
     }
 

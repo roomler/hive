@@ -498,7 +498,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::Duration;
@@ -519,6 +519,7 @@ use hive_api::server::{self, Answer, InstallationFacts};
 use hive_claude::adapter::{ClaudeCode, HARNESS};
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy, draw};
+use hive_core::id::SessionId;
 use hive_core::time::Timestamp;
 use hive_orch::timers::drive::{Answer as JobAnswer, Outside};
 use hive_orch::timers::plan::LOOK_EVERY;
@@ -543,9 +544,9 @@ use super::home::{
 };
 use super::hook_key::{self, Keys};
 use super::hub::{
-    DoorOfHooks, Given, HOOK_MOST, Hub, Keeps, Kept as JobKept, Looking, NotWritten, Parts, Ready,
-    Rebuild, Request, Served, StopDoor, Telemetering, Waiting, Wanted, lend, not_written,
-    step_apart, with_the_log_followed, with_the_turn,
+    DoorOfHooks, Given, HOOK_MOST, Hub, InOrder, Keeps, Kept as JobKept, Leaving, Looking,
+    NotWritten, Parts, Ready, Rebuild, Request, Served, StopDoor, Telemetering, Waiting, Wanted,
+    lend, not_written, step_apart, with_the_log_followed, with_the_turn,
 };
 use super::ids;
 use super::inbox::confirmed::Declares;
@@ -559,7 +560,7 @@ use super::logs::{Rotating, Rotation, Stamped, says};
 use super::memory::GivesBack;
 use super::parts::{self, Part, Stands, With};
 use super::paths::Own;
-use super::picture::{Person, Picture};
+use super::picture::{self, NotRead, Person, Picture, Reported, Why};
 use super::placing::desk::Desk;
 use super::placing::laid::{self, Call, Laid, SoFar};
 use super::placing::step::holds_from;
@@ -576,6 +577,7 @@ use super::taken::Taken;
 use super::telemetry::{GIVES_WAY_MOST, TELEMETRY_MOST};
 use super::through::{AsRead, Doors};
 use super::ui;
+use super::waits::{self, BOUNDS, Waits};
 use crate::enforce::Spawns;
 use crate::rules::daemon::Rules;
 use crate::rules::file::Unread;
@@ -1091,8 +1093,13 @@ fn start_from(
     hub.keep_watch(&config.home);
     // The scheduler, over the book that the projections read (the module doc, The serving).
     hub.schedule(&config.home, started_at, Arc::new(NotJoined));
-    // What a part reads in a file goes by what readers of their own read of the disk (`picture.rs`).
-    hub.go_by(&picture);
+    // The jobs of the writer go by what readers of their own read of the disk, and a session whose folder gives no answer
+    // waits for it (`picture.rs`, `waits.rs`).
+    let (waits, lines) = Waits::open(&config.home, BOUNDS);
+    for line in lines {
+        said.say(format!("hive daemon: {line}"));
+    }
+    hub.go_by(&picture, waits);
     // A session that starts below a checkout has the registry add the checkout before its run is
     // filed (`defined.rs`, A checkout that a session starts in).
     if let Some(watching) = &watching {
@@ -1581,12 +1588,14 @@ pub fn serve_within(
         token,
         diagnostics: diagnostics.clone(),
         doors,
+        waiting: of_the_waiting(&hub),
         clock: Arc::clone(&clock),
         stopping: Arc::clone(&stopping),
         flight: Arc::default(),
         sessions: Mutex::default(),
         missed: Mutex::default(),
         cut: Arc::default(),
+        nowhere: Mutex::default(),
         stands,
     });
     let before: Before = Some({
@@ -1601,6 +1610,9 @@ pub fn serve_within(
     });
     // The ticks of the drain: one waits at most, and the stop sends one more to end the thread.
     let (tick, ticks) = mpsc::sync_channel::<()>(1);
+    if let Some((picture, _)) = drain.doors.folders() {
+        ticks_on_answer(picture, &tick);
+    }
     // The end of the thread of the drain, which it says as it ends, or as it panics, and which the
     // stop waits for within its grace alone.
     let (drain_ends, drain_ended) = oneshot::channel::<()>();
@@ -1876,6 +1888,8 @@ struct Drain {
     /// What reads a hook before the hub is asked, taken from the hub once, so that a pass waits for no
     /// call on the hub before it hands one.
     doors: Doors,
+    /// What a pass asks of the sessions that wait for their folder ([`Drain::waited`]), taken from the hub once for the same reason.
+    waiting: Option<OfTheWaiting>,
     /// The clock of the daemon, by which what lies aside in the spool goes.
     clock: Arc<dyn Clock>,
     stopping: Arc<Stopping>,
@@ -1894,8 +1908,20 @@ struct Drain {
     /// The last line of a handing that ended before its last hook, for each that asks for one
     /// ([`End::what`]), so that it is said once until it changes ([`handed_line`]).
     cut: Arc<Mutex<HashMap<&'static str, String>>>,
+    /// The sessions that wait of whose folder each pass heard that nothing is there, with the time of the first of these passes
+    /// ([`Drain::waited`]).
+    nowhere: Mutex<BTreeMap<SessionId, Timestamp>>,
     /// Whether the home at the path is still the one of the daemon (`listen/standing.rs`).
     stands: Stands,
+}
+
+/// What was left for a folder, what is known of the disk, and the sessions that wait for theirs.
+type OfTheWaiting = (Leaving, (Picture, Arc<Mutex<Waits>>));
+
+/// The same, of `hub`, which has none where it goes by no picture.
+fn of_the_waiting(hub: &Mutex<Hub<SqliteStore>>) -> Option<OfTheWaiting> {
+    let hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
+    hub.leaving().zip(hub.picture_and_waits())
 }
 
 /// What became of the hook of a file in flight once its job ended, as one that waits for it learns
@@ -1956,6 +1982,36 @@ impl Drop for Flying {
             flight.remove(file);
         }
     }
+}
+
+/// The same for the hooks of the spool with `stamps`, some of which may have been taken to wait for the folder of their session, in a
+/// file of their own (`waits.rs`). One of which the disk may not hold that stays in the spool, as a hook that another hands, and
+/// holds up none of another session.
+fn once_held<S>(
+    hub: &Mutex<Hub<S>>,
+    stamps: &[Stamp],
+    taken: &mut [io::Result<()>],
+    diagnostics: &Diagnostics,
+) where
+    S: Store,
+    S::Reader: Reader + Send + Sync,
+{
+    if taken.iter().any(Result::is_ok) {
+        let waits = hub.lock().unwrap_or_else(PoisonError::into_inner).waits();
+        let unsynced = waits.map(|waits| locked(&waits).sync()).unwrap_or_default();
+        for line in &unsynced.says {
+            diagnostics.say(format!("hive daemon: {line}"));
+        }
+        for (stamp, taken) in stamps.iter().zip(taken.iter_mut()) {
+            if taken.is_ok() && unsynced.holds(stamp) {
+                *taken = Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "the disk may not hold it where it waits",
+                ));
+            }
+        }
+    }
+    once_synced(hub, taken);
 }
 
 /// Waits on this thread, which may block, until the store of `hub` is synced to the disk through
@@ -2035,7 +2091,7 @@ impl Drain {
     }
 
     /// One pass of the drain: takes what the spool holds ([`Drain::give`], [`Drain::kept`]), whose
-    /// batches it settles once the store is synced through them ([`once_synced`]), and then reads
+    /// batches it settles once the store is synced through them ([`once_held`]), and then reads
     /// once the session of each hook of Claude Code that it left and the drain does not know yet
     /// ([`Drain::learn`]). A pass that ended before the last hook gives what it did with its error.
     /// A pass over the spool of a home that is not the daemon's any more touches nothing.
@@ -2057,13 +2113,193 @@ impl Drain {
             },
             |hook, body| self.give(hook, body),
             |waiting, flying| self.kept(waiting, flying),
-            |taken| once_synced(&self.hub, taken),
+            |stamps, taken| once_held(&self.hub, stamps, taken, &self.diagnostics),
         );
         self.learn();
-        if let Some(leaving) = with_the_turn(&self.hub, |_| false, |hub| hub.leaving()) {
-            leaving.asks_again();
-        }
+        self.waited();
         drained
+    }
+
+    /// Hands the inputs of each session that waited for its folder to the keeper, where the folder answers now, where the log holds
+    /// the run of the session already, or where nothing is there and the wait is over (`waits.rs`). The question for it is asked
+    /// again in each pass of the picture, so it is read again until it does. No scan goes by the picture, so its pass is begun
+    /// here, also while nobody waits: what the last one was asked is read anew, and what nobody asks for any more is forgotten.
+    fn waited(&self) {
+        let Some((leaving, (picture, waits))) = &self.waiting else {
+            return;
+        };
+        let waits = &**waits;
+        leaving.asks_again();
+        for line in locked(waits).reads_again() {
+            self.diagnostics.say(format!("hive daemon: {line}"));
+        }
+        let waiting = locked(waits).waiting();
+        let heard =
+            std::mem::take(&mut *self.nowhere.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut filed = None;
+        for one in &waiting {
+            let folder = Reported::by_a_hook(one.folder.clone());
+            let known = picture.reported(&folder).or_else(|not| {
+                // Where the last pass is longer ago than an answer counts, the one that it had brought is too old, and so would be
+                // the one of each pass behind it. One that gives no answer is waited for by nobody.
+                if not.why.is_none() {
+                    picture.look_at(&folder, picture::WITHIN);
+                }
+                picture.reported(&folder)
+            });
+            let mut is_filed = |session: SessionId| {
+                let filed = filed.get_or_insert_with(|| {
+                    let sessions = waiting.iter().map(|one| one.session);
+                    with_the_turn(&self.hub, |_| true, |hub| hub.filed(sessions))
+                });
+                filed.contains(&session)
+            };
+            let ends = match known {
+                Ok(_) => EndsBy::Answered,
+                // A part of what waited went there before a stop.
+                Err(_) if is_filed(one.session) => EndsBy::Filed,
+                Err(not) if self.is_over(waits, one.session, &not, &heard) => EndsBy::Over,
+                Err(_) => continue,
+            };
+            if let Err(error) = self.goes_on(waits, one, ends) {
+                self.diagnostics.say(format!(
+                    "hive daemon: session {} waits no more for its folder, and what waited does not go to the log now: {error}",
+                    one.session
+                ));
+            }
+        }
+    }
+
+    /// Whether a session waits no more for a folder of which nobody knows. The disk says then that nothing is there, or gives an
+    /// error that may stay ([`Why::has_an_end`]), and did so in each pass for as long as two questions take that go out one after
+    /// the other: a drive that comes back may say it for a moment. `heard` is what the pass before noted.
+    fn is_over(
+        &self,
+        waits: &Mutex<Waits>,
+        session: SessionId,
+        not: &NotRead,
+        heard: &BTreeMap<SessionId, Timestamp>,
+    ) -> bool {
+        if !not.why.as_ref().is_some_and(Why::has_an_end) {
+            return false;
+        }
+        let now = self.clock.now();
+        // One of a clock that was ahead then tells nothing.
+        let first = heard.get(&session).copied().filter(|first| *first <= now);
+        let first = first.unwrap_or(now);
+        let mut nowhere = self.nowhere.lock().unwrap_or_else(PoisonError::into_inner);
+        nowhere.insert(session, first);
+        drop(nowhere);
+        let long = now
+            .since(first)
+            .is_some_and(|gone| u128::from(gone.as_millis()) >= NOWHERE_FOR.as_millis());
+        long && locked(waits).is_over(session, now)
+    }
+
+    /// Hands what waited of one session to the keeper, a step at a time, until nothing of it is left. What comes of the
+    /// session meanwhile waits behind it. Where the log does not take an input, none behind it goes there either ([`InOrder`]), and
+    /// it is handed once more. One that is refused for what it holds would be so each time. It is set aside, as a hook of the spool is.
+    ///
+    /// # Errors
+    ///
+    /// Where a step took nothing. All that did not go waits on.
+    fn goes_on(&self, waits: &Mutex<Waits>, of: &waits::Waiting, ends: EndsBy) -> io::Result<()> {
+        let mut aside = 0;
+        let ended = self.steps(waits, of, ends == EndsBy::Over, &mut aside);
+        if let Ok(Some(lost)) = ended {
+            self.diagnostics.say(waited_line(of, (lost, aside), ends));
+        } else if aside > 0 {
+            let session = of.session;
+            self.diagnostics.say(format!(
+                "hive daemon: {aside} inputs of session {session} were refused for what they hold, and lie in {UNREAD}/ of the spool"
+            ));
+        }
+        ended.map(|_| ())
+    }
+
+    /// Hands the inputs of the session, a step after another, and counts those that it sets aside. It gives how many had no room
+    /// once none is left, and none where the daemon stops before that.
+    ///
+    /// # Errors
+    ///
+    /// Where the first input of a step is not taken now, or the disk fails.
+    fn steps(
+        &self,
+        waits: &Mutex<Waits>,
+        of: &waits::Waiting,
+        is_over: bool,
+        aside: &mut u64,
+    ) -> io::Result<Option<u64>> {
+        loop {
+            if self.stopping.stops() {
+                return Ok(None);
+            }
+            let inputs = locked(waits).next(of.session, BATCH_MOST, STEP_MOST)?;
+            let step = InOrder::new(is_over);
+            let given = until_no_room(&inputs, |input| {
+                // The sanitizer reads it with no lock held, as every hook (`through.rs`).
+                let reading = self.doors.read(&input.body);
+                let mut hub = self.hub.lock().unwrap_or_else(PoisonError::into_inner);
+                let of = (of.harness.as_str(), of.session);
+                let served = hub.serve_waiting(of, input, Some(&reading), &step);
+                let_go(hub);
+                served
+            });
+            let taken = given.into_iter().map(|served| match served {
+                Served::Waits(waiting) => {
+                    let kept = waiting.kept_now();
+                    taken(&with_the_log_followed(&self.hub, kept, Hub::answer_kept))
+                }
+                Served::Whole(answer) => taken(&answer),
+                _ => Err(io::Error::other("the hub answered with no job")),
+            });
+            let mut taken: Vec<_> = taken.collect();
+            once_synced(&self.hub, &mut taken);
+            let (mut went, mut stays) = (Vec::new(), None);
+            for (input, taken) in inputs.iter().zip(taken) {
+                let settled = match taken {
+                    Err(refused) if refused.kind() == io::ErrorKind::InvalidData => {
+                        self.sets_aside(&of.harness, input, refused).map(|()| 1)
+                    }
+                    taken => taken.map(|()| 0),
+                };
+                match settled {
+                    Ok(more) => *aside += more,
+                    Err(error) => {
+                        stays = Some(error);
+                        break;
+                    }
+                }
+                went.push(input.stamp);
+            }
+            let ended = locked(waits).went(of.session, &went)?;
+            if ended.is_some() {
+                return Ok(ended);
+            }
+            if let Some(error) = stays.filter(|_| went.is_empty()) {
+                return Err(error);
+            }
+        }
+    }
+
+    /// Sets an input aside that waited and that the hub `refused` for what it holds.
+    ///
+    /// # Errors
+    ///
+    /// Where nothing can search it now, or it is not written. It waits on then, and so does what stands behind it.
+    fn sets_aside(
+        &self,
+        harness: &str,
+        input: &waits::Input,
+        refused: io::Error,
+    ) -> io::Result<()> {
+        let asides = Asides {
+            masks: &|bytes| self.doors.searched(bytes),
+            now: Some(self.clock.now()),
+        };
+        let hook = (&input.stamp, &input.note, &input.body[..]);
+        let aside = spool::set_aside(&self.home, harness, hook, &asides)?;
+        aside.map(|_| ()).ok_or(refused)
     }
 
     /// Reads once the session of each hook of Claude Code in the spool that the drain does not know
@@ -2145,6 +2381,7 @@ impl Drain {
         let stamp = hook.stamp.text();
         let path = format!("/hooks/{}", hook.harness);
         let laid = self.reads_ahead(hook, body);
+        self.doors.looks(body);
         #[cfg(test)]
         seam::hands(&self.home);
         // The sanitizer reads the hook with no lock held (`through.rs`).
@@ -2275,7 +2512,16 @@ impl Drain {
     /// that wait for its file through `flying`.
     fn kept(&self, waiting: Waiting, flying: &mut Flying) -> io::Result<()> {
         let answer = with_the_log_followed(&self.hub, waiting.kept_now(), Hub::answer_kept);
-        let taken = taken(&answer);
+        // What a session could not keep that waits for its folder is left where it is, as a hook that another hands: it holds up
+        // no other session (`hub/waiting.rs`).
+        let taken = if answer.status == 503 {
+            Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "it is not kept now",
+            ))
+        } else {
+            taken(&answer)
+        };
         flying.tell([settles(&taken)]);
         taken
     }
@@ -2293,6 +2539,9 @@ impl Drain {
     /// session from before the hook is `None`, and so is one that does not read, but for what comes
     /// after every hook, which is told that it is cut. It runs on a thread of the runtime that may block.
     fn ahead(&self, end: &End, within: &mut Deadline) -> Option<Ahead> {
+        if end.whose == Whose::Every && !self.knows_who_waits(end) {
+            return Some(self.cut_ahead());
+        }
         let mut hands = HandsAhead {
             drain: self,
             end,
@@ -2324,7 +2573,7 @@ impl Drain {
                     waits,
                     flying,
                     settle: Box::new(move |mut taken| {
-                        once_synced(&hub, &mut taken);
+                        once_held(&hub, &handed.stamps(), &mut taken, &diagnostics);
                         let asides = Asides {
                             masks: &|bytes| doors.searched(bytes),
                             now: Some(clock.now()),
@@ -2342,15 +2591,46 @@ impl Drain {
                 if let Some(line) = handed_line(&self.cut, end.what(), line, true) {
                     self.diagnostics.say(line);
                 }
-                (end.whose == Whose::Every).then(|| Ahead {
-                    given: Vec::new(),
-                    cut: true,
-                    waits: Vec::new(),
-                    flying: Flying::of(&self.flight),
-                    settle: Box::new(|_| {}),
-                })
+                (end.whose == Whose::Every).then(|| self.cut_ahead())
             }
         }
+    }
+
+    /// A handing that handed nothing, and that is cut.
+    fn cut_ahead(&self) -> Ahead {
+        Ahead {
+            given: Vec::new(),
+            cut: true,
+            waits: Vec::new(),
+            flying: Flying::of(&self.flight),
+            settle: Box::new(|_| {}),
+        }
+    }
+
+    /// Whether the daemon knows of each session that waits for its folder (`waits.rs`), so that what comes after every hook is
+    /// judged with all of them. A folder of theirs that does not list now may hold any session, and is said with its place. What did
+    /// not read before is read again for it.
+    fn knows_who_waits(&self, end: &End) -> bool {
+        let hub = self.hub.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(waits) = hub.waits() else {
+            return true;
+        };
+        drop(hub);
+        let mut waits = locked(&waits);
+        let read = waits.reads_again();
+        let unlisted = (!waits.are_listed()).then(|| waits.does_not_read().join(", "));
+        drop(waits);
+        for line in read {
+            self.diagnostics.say(format!("hive daemon: {line}"));
+        }
+        let Some(unlisted) = unlisted else {
+            return true;
+        };
+        let line = Some(format!("hive daemon: {unlisted}"));
+        if let Some(line) = handed_line(&self.cut, end.what(), line, true) {
+            self.diagnostics.say(line);
+        }
+        false
     }
 }
 
@@ -2554,6 +2834,70 @@ async fn paused(within: &mut Deadline, pause: Duration) -> bool {
         () = &mut *within => false,
         () = Deadline::after(pause) => true,
     }
+}
+
+/// What the daemon says once all that waited of a session is in the log, but for those that were `lost` and those that were set
+/// `aside`.
+fn waited_line(of: &waits::Waiting, (lost, aside): (u64, u64), ends: EndsBy) -> String {
+    let session = of.session;
+    let mut but_for = Vec::new();
+    if lost > 0 {
+        but_for.push(format!("{lost} inputs that had no room"));
+    }
+    if aside > 0 {
+        but_for.push(format!(
+            "{aside} inputs that it refused for what they hold, which lie in {UNREAD}/ of the spool"
+        ));
+    }
+    let lost = if but_for.is_empty() {
+        String::new()
+    } else {
+        format!(", but for {}", but_for.join(" and "))
+    };
+    match ends {
+        EndsBy::Answered => format!(
+            "hive daemon: the folder of session {session} answers, and what waited for it is in the log{lost}"
+        ),
+        EndsBy::Filed => format!(
+            "hive daemon: the log held a part of session {session} already, and what waited of it is there too{lost}"
+        ),
+        EndsBy::Over => format!(
+            "hive daemon: the folder of session {session} did not come back, and its wait is over, so what came of it is in the log without a project{lost}"
+        ),
+    }
+}
+
+/// How a session ends to wait for its folder.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EndsBy {
+    /// The folder answers.
+    Answered,
+    /// The log holds its run, and with it its project, whatever the folder does.
+    Filed,
+    /// The disk said for long enough that nothing is there ([`Drain::is_over`]).
+    Over,
+}
+
+/// What came of `inputs`, which `hands` gives to the hub one behind the other, until one has its answer at once: as a rule, since
+/// the queue of the keeper has no room for it. One behind it might find some, and would go to the log before it.
+fn until_no_room(
+    inputs: &[waits::Input],
+    mut hands: impl FnMut(&waits::Input) -> Served,
+) -> Vec<Served> {
+    let mut given = Vec::new();
+    for input in inputs {
+        let served = hands(input);
+        let is_whole = matches!(served, Served::Whole(_));
+        given.push(served);
+        if is_whole {
+            break;
+        }
+    }
+    given
+}
+
+fn locked(waits: &Mutex<Waits>) -> MutexGuard<'_, Waits> {
+    waits.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What the answer of the hub to a hook of the spool says of it: taken, refused for what it holds
@@ -2974,6 +3318,20 @@ fn passes(
 /// room for the next hook of a batch, the pass waits for the hooks that it handed, and hands that
 /// hook again.
 const BATCH_MOST: usize = 32;
+
+/// Has the drain pass at once where a folder answers for which a session waited.
+fn ticks_on_answer(picture: &Picture, tick: &mpsc::SyncSender<()>) {
+    let tick = tick.clone();
+    picture.on_answer(move || {
+        let _ = tick.try_send(());
+    });
+}
+
+/// How long each pass has to hear that nothing is at the folder of a session before it waits no more: two questions for it.
+const NOWHERE_FOR: Duration = Duration::from_secs(2 * picture::AGAIN.as_secs());
+
+/// The most bytes that a step of the inputs that waited for a folder hands to the keeper, but for one input alone.
+const STEP_MOST: u64 = 4 * 1024 * 1024;
 const _: () = assert!(
     BATCH_MOST <= GROUP_MOST,
     "a batch fits one group of the writer"
@@ -4724,12 +5082,13 @@ const INPUTS: [&str; 2] = ["/hooks/", "/statusline/"];
 
 /// Has the sanitizer behind `doors` know the values before the lock of the hub is taken for
 /// `asking`, a request with this body that can bring a text, and gives the reading of the body where
-/// it is the input of a harness.
+/// it is the input of a harness, whose folder is read then too.
 fn before_the_lock(doors: &Doors, asking: &Owned, body: &[u8]) -> Option<AsRead> {
     if asking.method == "GET" {
         return None;
     }
     if let Some(harness) = (INPUTS.iter()).find_map(|path| asking.path.strip_prefix(path)) {
+        doors.looks(body);
         return Some(doors.read_posted(harness, body));
     }
     doors.ready();
@@ -6212,8 +6571,12 @@ mod tests {
         };
         let home = TestHome::new("searched-before").expect("a home of the test");
         let started = started(&home);
+        let folders = || {
+            let hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+            hub.picture_and_waits()
+        };
         let ruled = Ruling {
-            doors: doors(Some(&sanitizer)),
+            doors: doors(Some(&sanitizer)).seeing(folders()),
             ..ruling()
         };
         let runtime = runtime_of_the_test();
@@ -6225,7 +6588,7 @@ mod tests {
         spooled_at(&home, &stamp_at(2), &hook("spooled"));
         let drain = Arc::into_inner(drain_of(&home, &started));
         let mut drain = drain.expect("nobody else holds the drain");
-        drain.doors = doors(Some(&sanitizer));
+        drain.doors = doors(Some(&sanitizer)).seeing(folders());
         drain.pass().expect("a pass of the drain");
         let events = events_of(&started);
         let folders: Vec<&str> = (events.iter())
@@ -6315,12 +6678,14 @@ mod tests {
     /// The status and the body of the answer of the hub of a started daemon to `method target`,
     /// with the host of the daemon and the token of its `api.json`, as a client asks over its
     /// socket, and then the pass of shadow mode that the answer asked for, as the task of the
-    /// serving runs it (`decide_on_notice`).
+    /// serving runs it (`decide_on_notice`). The folder of a hook is read first, as the serving
+    /// has it read.
     fn asked(started: &Started, method: &str, target: &str, body: &[u8]) -> (u16, Vec<u8>) {
         let host = format!("127.0.0.1:{}", started.port);
         let bearer = format!("Bearer {}", started.token.as_str());
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+        hub.doors().looks(body);
         let answer = hub.handle(&Request {
             method,
             path,
@@ -6394,6 +6759,7 @@ mod tests {
         let bearer = format!("Bearer {}", started.token.as_str());
         let text = stamp.text();
         let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+        hub.doors().looks(hook.as_bytes());
         let status = hub
             .handle(&Request {
                 method: "POST",
@@ -11566,12 +11932,14 @@ mod tests {
             token: token.clone(),
             diagnostics: Diagnostics::new().0,
             doors,
+            waiting: of_the_waiting(hub),
             clock,
             stopping: Arc::default(),
             flight: Arc::default(),
             sessions: Mutex::default(),
             missed: Mutex::default(),
             cut: Arc::default(),
+            nowhere: Mutex::default(),
             stands: Arc::new(|| true),
         })
     }
@@ -14651,6 +15019,7 @@ mod tests {
             started.token.clone(),
         );
         let key = key_of_the_hooks(&started);
+        let doors = hub.lock().unwrap_or_else(PoisonError::into_inner).doors();
         let known = with_places(&hub, 1);
         let places = known.places.clone();
         let proof = ProofKey::from_bytes([1; 32]);
@@ -14673,7 +15042,10 @@ mod tests {
                 &proof,
                 &known,
                 &None,
-                ruling(),
+                Ruling {
+                    doors: doors.clone(),
+                    ..ruling()
+                },
                 posted(port, bearer, path, body),
             ));
             // The request is polled until it waits for the hub: at the door after the first poll, and

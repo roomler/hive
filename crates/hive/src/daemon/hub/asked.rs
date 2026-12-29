@@ -141,6 +141,103 @@ pub(crate) fn one_rule(
     )
 }
 
+/// The rules of a home of their own that ask its vault, in which [`VALUE`] stands: what of a launched session holds that value goes
+/// by them. Beside them `no-bash` refuses the call of `Bash`, and of the requests for a permission `no-glob` refuses that of `Glob`
+/// and `asks` holds that of `Grep`.
+pub(crate) fn rules_and_vault(home: &Home) -> (Arc<Rules>, HomeSanitizer, Arc<HomeGuards>) {
+    let (sanitizer, told, _) = guarding();
+    told.guards(&[(HANDLE, VALUE)]);
+    sanitizer.ready();
+    let guards = Arc::new(HomeGuards::new(sanitizer.clone()));
+    let reason = || WHY.to_owned();
+    let deny = || Act::Deny { reason: reason() };
+    let hold = Act::Hold { reason: reason() };
+    let (called, asked) = (Point::ToolAboutToRun, Point::PermissionRequested);
+    let definitions = Definitions {
+        rules: vec![
+            definition("no-bash", called, Some("Bash"), deny()),
+            definition("no-glob", asked, Some("Glob"), deny()),
+            definition("asks", asked, Some("Grep"), hold),
+        ],
+        ..Definitions::default()
+    };
+    let (rules, said) = Rules::start_guarded(
+        home.folder(),
+        Ok(definitions),
+        Arc::new(NoProfiles),
+        false,
+        Arc::new(crate::enforce::NoSpawns),
+        Some(Arc::clone(&guards) as _),
+    )
+    .expect("the asker starts");
+    assert_eq!(said, [""; 0]);
+    (Arc::new(rules), sanitizer, guards)
+}
+
+/// What a session does with that value and with what those rules close: the point of each hook, what it says beside its session,
+/// and the rule by which its shim closes the point where it reaches no daemon.
+pub(crate) fn acts_on_them() -> Vec<(&'static str, serde_json::Value, &'static str)> {
+    use hive_rules::sanitizer::rules::{CALL, PROMPT, RESULT};
+    use serde_json::json;
+    let call =
+        |tool: &str, input| json!({"tool_name": tool, "tool_use_id": "t1", "tool_input": input});
+    let mut shown = call("Read", json!({"file_path": "notes.txt"}));
+    shown["tool_response"] = json!({"stdout": format!("it is {VALUE}"), "stderr": ""});
+    let asks = |tool: &str| json!({"tool_name": tool, "tool_input": {"command": "just test"}});
+    let with = format!("psql -p {VALUE}");
+    vec![
+        (
+            "UserPromptSubmit",
+            json!({"prompt": format!("connect with {VALUE}")}),
+            PROMPT,
+        ),
+        (
+            "UserPromptSubmit",
+            json!({"prompt": "count the pears"}),
+            PROMPT,
+        ),
+        ("PreToolUse", call("Write", json!({"content": VALUE})), CALL),
+        (
+            "PreToolUse",
+            call("Bash", json!({"command": "make"})),
+            "no-bash",
+        ),
+        (
+            "PreToolUse",
+            call("Bash", json!({"command": with})),
+            "no-bash",
+        ),
+        ("PostToolUse", shown, RESULT),
+        ("PermissionRequest", asks("Glob"), "no-glob"),
+        ("PermissionRequest", asks("Grep"), "asks"),
+        ("PermissionRequest", asks("Bash"), "asks"),
+    ]
+}
+
+/// Events of a log, each id in them by the place at which it stands first: what a daemon draws for itself differs from that of
+/// another.
+pub(crate) fn by_place(texts: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut named = |part: &str| {
+        let is_id = part.len() == 36 && part.matches('-').count() == 4;
+        if !is_id {
+            return part.to_owned();
+        }
+        let at = ids.iter().position(|id| id == part).unwrap_or_else(|| {
+            ids.push(part.to_owned());
+            ids.len() - 1
+        });
+        format!("id {at}")
+    };
+    let mut of = |text: String| {
+        text.split('"')
+            .map(&mut named)
+            .collect::<Vec<_>>()
+            .join("\"")
+    };
+    texts.into_iter().map(&mut of).collect()
+}
+
 /// The rules of [`no_bash`], and one that adds [`ADDED`] to the call of the tool `Read`.
 pub(crate) fn no_bash_and_context_to_read(home: &Home) -> Arc<Rules> {
     let at = Point::ToolAboutToRun;

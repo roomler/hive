@@ -372,7 +372,7 @@ fn ticked(taken: &mut Taken, until: i64) -> Vec<String> {
     let mut said = Vec::new();
     while taken.ticks < until {
         let now = at((taken.ticks + 1) * TICK_MS);
-        said.extend(taken.forget(now));
+        said.extend(taken.forget(now, Some(HashSet::new())));
     }
     said
 }
@@ -573,6 +573,25 @@ fn the_record_forgets_a_generation_a_hold_after_its_end_but_what_the_spool_holds
     assert!(!memory.holds(&stamp(1)));
 }
 
+/// So it keeps the stamp of an input that waits for its folder outside the spool, since it may be handed once more.
+#[test]
+fn the_record_keeps_the_stamp_of_an_input_that_waits() {
+    let mut taken = Taken::in_memory(at(0));
+    for n in [1, 2] {
+        keep(&mut taken, n, at(0));
+    }
+    // Where nobody knows which wait, any of them may.
+    let mut tick = 0;
+    for (waits, holds) in [(None, true), (Some(HashSet::from([stamp(2)])), false)] {
+        for _ in 0..2 * HOLD_TICKS {
+            tick += 1;
+            assert_eq!(taken.forget(at(tick * TICK_MS), waits.clone()), NOTHING);
+        }
+        assert_eq!(taken.holds(&stamp(1)), holds);
+        assert!(taken.holds(&stamp(2)));
+    }
+}
+
 /// A record whose home is no folder that can be made is kept in memory, and the start says so.
 #[test]
 fn a_record_that_does_not_open_is_kept_in_memory_and_said() {
@@ -638,7 +657,7 @@ fn a_step_of_the_clock_back_and_forward_moves_no_forgetting() {
     let ticks = |taken: &mut Taken, until: i64| {
         while taken.ticks < until {
             clock.advance(tick);
-            assert_eq!(taken.forget(clock.now()), NOTHING);
+            assert_eq!(taken.forget(clock.now(), Some(HashSet::new())), NOTHING);
         }
     };
     ticks(&mut taken, HOLD_TICKS - 1);
@@ -650,9 +669,9 @@ fn a_step_of_the_clock_back_and_forward_moves_no_forgetting() {
         "the tick ends the generation of the take"
     );
     clock.set(at(HOLD_MS - 10 * HOLD_MS));
-    assert_eq!(taken.forget(clock.now()), NOTHING);
+    assert_eq!(taken.forget(clock.now(), Some(HashSet::new())), NOTHING);
     clock.set(at(HOLD_MS + 2_000));
-    assert_eq!(taken.forget(clock.now()), NOTHING);
+    assert_eq!(taken.forget(clock.now(), Some(HashSet::new())), NOTHING);
     assert!(
         taken.holds(&stamp(1)),
         "a step of the clock back and forward forgets no take: {:?}",
@@ -859,7 +878,7 @@ fn a_generation_goes_a_hold_of_the_hooks_own_time_after_its_stamps() {
     let ticks = |taken: &mut Taken, times: i64| {
         for _ in 0..times {
             clock.advance(tick);
-            assert_eq!(taken.forget(clock.now()), NOTHING);
+            assert_eq!(taken.forget(clock.now(), Some(HashSet::new())), NOTHING);
         }
     };
     let first = [stamp(1), stamped_at(2, TURN_MS + 10)];
@@ -910,7 +929,7 @@ fn a_shim_held_across_a_sleep_keeps_its_input_before_the_hooks_own_time_lets_it_
     assert!(said.is_empty(), "{said:?}");
     let one_tick = |taken: &mut Taken| {
         clock.advance(tick);
-        assert_eq!(taken.forget(clock.now()), NOTHING);
+        assert_eq!(taken.forget(clock.now(), Some(HashSet::new())), NOTHING);
     };
     let (other, slept) = (stamp(1), stamped_at(2, TURN_MS + 10));
     for stamp in [other, slept] {
@@ -973,7 +992,7 @@ fn the_last_generation_of_a_stopped_daemon_goes_a_hold_of_ticks_after_the_next_s
     let forgets = |taken: &mut Taken, until: i64| {
         while taken.ticks < until {
             let now = at(start + (taken.ticks + 1) * TICK_MS);
-            assert_eq!(taken.forget(now), NOTHING);
+            assert_eq!(taken.forget(now, Some(HashSet::new())), NOTHING);
         }
     };
     forgets(&mut taken, SETTLE_TICKS);
@@ -1006,7 +1025,7 @@ fn a_take_whose_batch_is_not_kept_yet_passes_on_with_its_generation() {
     let ticks = |taken: &mut Taken, times: i64| {
         for _ in 0..times {
             clock.advance(tick);
-            assert_eq!(taken.forget(clock.now()), NOTHING);
+            assert_eq!(taken.forget(clock.now(), Some(HashSet::new())), NOTHING);
         }
     };
     let (waiting, early, turn) = (stamp(1), stamped_at(4, 0), stamped_at(2, TURN_MS + 10));
@@ -1061,7 +1080,7 @@ fn a_simulated_week_of_hooks_leaves_about_a_day_of_takes() {
         }
         if (step + 1) % steps_a_tick == 0 {
             clock.advance(tick);
-            assert_eq!(taken.forget(clock.now()), NOTHING);
+            assert_eq!(taken.forget(clock.now(), Some(HashSet::new())), NOTHING);
         }
     }
     let day = usize::try_from(HOLD_MS / STEP_MS).expect("steps") * usize::from(HOOKS);

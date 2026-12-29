@@ -42,6 +42,7 @@ use crate::daemon::spool::Note;
 use crate::daemon::stamp::STAMP;
 use crate::daemon::through::tests::event;
 use crate::daemon::through::{AsRead, JobDoor};
+use crate::daemon::waits::{BOUNDS, Waits};
 use crate::sanitizer::HomeSanitizer;
 use crate::sanitizer::tests::{Counted, HANDLE, Told, VALUE, guarding};
 
@@ -351,7 +352,9 @@ fn what_is_withheld_of_a_part_that_is_left_is_said_once() {
     let (tested, _) = hive_claude::versions::TESTED[0];
     let mut hubbed = hubbed(Vec::new(), Some(guard()));
     let case = Case::with(["/srv/shop"]);
-    hubbed.hub.go_by(&case.picture);
+    let home = Home::new("masked-left").expect("a home of the test");
+    let (waits, _) = Waits::open(home.folder(), BOUNDS);
+    hubbed.hub.go_by(&case.picture, waits);
     let queue = hubbed.hub.own_queue();
     let line = json!({
         "type": "user",

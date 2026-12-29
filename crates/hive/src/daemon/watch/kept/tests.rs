@@ -1896,6 +1896,8 @@ fn posted(started: &Started, input: &str, id: Option<u32>) -> u16 {
     let mut headers = vec![("Host", host.as_str()), ("Authorization", bearer.as_str())];
     headers.extend(id.as_deref().map(|id| (HARNESS_PROCESS, id)));
     let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+    // As the serving does before it hands a hook.
+    hub.doors().looks(input.as_bytes());
     hub.handle(&Request {
         method: "POST",
         path: "/hooks/claude-code",
@@ -1927,6 +1929,7 @@ fn spooled(started: &Started, input: &str) -> u16 {
         body: input.as_bytes(),
     };
     let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+    hub.doors().looks(input.as_bytes());
     let Served::Waits(waiting) = hub.serve_spooled(&request, &Note::default(), None, None) else {
         panic!("a hook of the spool is a job of the hub");
     };

@@ -38,7 +38,7 @@ impl Case {
     }
 
     /// Holds that the system followed the link `link` alone, for the search of the ingest, and forgets it.
-    fn follows_for_the_search(&self, link: &str) {
+    pub(in crate::daemon) fn follows_for_the_search(&self, link: &str) {
         let followed = std::mem::take(&mut *lock(&self.disk.followed));
         let is_of_the_search = |at: &PathBuf| at.starts_with(link);
         assert!(!followed.is_empty(), "the premise");

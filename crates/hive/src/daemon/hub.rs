@@ -191,11 +191,11 @@
 //! that a store that keeps refusing is not asked again on every turn.
 
 use core::num::NonZeroU64;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_adapter::{
@@ -278,6 +278,7 @@ pub use self::turn::while_a_job_has_them;
 pub use self::turn::with_the_turn;
 use self::turn::{Apart, Turn};
 use self::waiting::Folders;
+pub use self::waiting::Leaving;
 use super::ahead::{Ahead, Pages};
 use super::defined::Unfiled;
 use super::defined::moves::Moves;
@@ -341,6 +342,7 @@ use super::telemetry::{
 use super::through::{Appends, AsRead, Doors, JobDoor, LineRead, Says, where_logged};
 use super::twins::{Door as HookDoor, Name, Twins};
 use super::unseen::{Fate, UNSEEN_FOR_MS, Unended, Unseen, held_past};
+use super::waits::{self, Kind, Life, Said, Waits};
 use super::watch::{self, HARNESS_PROCESS, Held, Lost, Start, Watched, harness_process};
 use super::{parts, ui};
 use crate::cli::hook::Dropped;
@@ -464,8 +466,12 @@ pub struct Hub<S: Store> {
     /// The file system of the node, which the jobs of the ingest ask for the folder of a session: as it is
     /// for a hook, and beside its file for what a part read out of one ([`Hub::resolve_on`]).
     resolve: Arc<dyn Resolve>,
-    /// What the jobs know of the disk in the place of asking it ([`Hub::go_by`]).
+    /// What the jobs know of the disk in the place of asking it, and the sessions that wait for their folder
+    /// ([`Hub::go_by`]).
     folders: Option<Folders>,
+    /// The sessions that wait for their folder and whose harness the ticks found gone, as the watch held each then, and when it
+    /// was heard last. In the log it would have ended as lost.
+    gone: BTreeMap<SessionId, (Held, Timestamp)>,
     /// The enforcement of the router (`hub/spawned.rs`), or `None` where the hub has none
     /// ([`Hub::place_workers`]): the rule of the router then has nothing to say.
     placing: Option<Placing>,
@@ -1245,13 +1251,19 @@ enum Origin<'a> {
     /// The drain handed it from the spool, with what its frame says of it, and with its input and the files of
     /// its place as they stand beside a hook that was posted.
     Spooled(&'a Note, Option<&'a AsRead>, Option<&'a Arc<Laid>>),
+    /// It waited for the folder of its session (`waits.rs`), with what its shim said of it, what became of it when it
+    /// came, its input as the sanitizer read it now, and the step in which it is handed. The rules, the watch
+    /// and the desk of the workers were told of it then, and are told nothing more.
+    Waited(&'a Note, &'a Said, Option<&'a AsRead>, &'a InOrder),
 }
 
 impl<'a> Origin<'a> {
     /// Its input as the sanitizer read it, where that was done before the hub was asked.
     fn reading(self) -> Option<&'a AsRead> {
         match self {
-            Self::Posted(_, reading, ..) | Self::Spooled(_, reading, _) => reading,
+            Self::Posted(_, reading, ..)
+            | Self::Spooled(_, reading, _)
+            | Self::Waited(_, _, reading, _) => reading,
         }
     }
 
@@ -1259,6 +1271,7 @@ impl<'a> Origin<'a> {
     fn laid(self) -> Option<&'a Arc<Laid>> {
         match self {
             Self::Posted(_, _, laid, ..) | Self::Spooled(_, _, laid) => laid,
+            Self::Waited(..) => None,
         }
     }
 }
@@ -1614,6 +1627,105 @@ fn on_what_is_known<S: Store>(
         door.is_known()?;
         Ok(took)
     }
+}
+
+/// A stamp of the time `at` that the daemon draws, for an input that came with none, or `None` where the source of
+/// randomness gives nothing.
+fn stamp_of(at: Timestamp, entropy: &dyn Entropy) -> Option<Stamp> {
+    let bytes = draw_32(entropy)?;
+    let seed = bytes[..SEED_BYTES].try_into().ok()?;
+    Some(Stamp { at, seed })
+}
+
+/// What the daemon answers with `go` to a hook that asks as `ask`: the harness asks the person about a call only where it takes
+/// a hold.
+fn answered_by(go: &Go, ask: Option<&Ask>) -> waits::Answered {
+    match go {
+        Go::Refused { .. } => waits::Answered::Refused,
+        Go::Held { by, reason, .. } if ask.is_some_and(|ask| ask.can.hold) => {
+            waits::Answered::Held {
+                by: by.clone(),
+                reason: reason.clone(),
+            }
+        }
+        _ => waits::Answered::On,
+    }
+}
+
+/// The inputs of one session that waited, as the drain hands them one behind the other (`Drain::goes_on`).
+#[derive(Clone)]
+pub struct InOrder {
+    is_over: bool,
+    /// How many were handed.
+    handed: Arc<AtomicUsize>,
+    /// The place of the first of them that was not taken. Those before it may still be on their way.
+    first: Arc<AtomicUsize>,
+}
+
+impl InOrder {
+    /// The next ones of a session. Where `is_over`, it waited long enough for a folder at which nothing is, and has no project
+    /// then.
+    pub fn new(is_over: bool) -> Self {
+        Self {
+            is_over,
+            handed: Arc::default(),
+            first: Arc::new(AtomicUsize::new(usize::MAX)),
+        }
+    }
+
+    /// The place of the one that is handed now.
+    fn next(&self) -> PlaceInOrder {
+        PlaceInOrder {
+            at: self.handed.fetch_add(1, Ordering::SeqCst),
+            first: Arc::clone(&self.first),
+        }
+    }
+}
+
+/// The place of one input among those of [`InOrder`]. Its job takes nothing where one before it was not taken, by its own job or as
+/// the store did not keep that, so that the log holds them in their order.
+struct PlaceInOrder {
+    at: usize,
+    /// [`InOrder::first`].
+    first: Arc<AtomicUsize>,
+}
+
+impl PlaceInOrder {
+    /// The job of the input.
+    fn job<S: Store>(
+        &self,
+        job: impl FnOnce(&mut S, Viewing<S>) -> Result<Took, StoreError> + Send + 'static,
+    ) -> impl FnOnce(&mut S, Viewing<S>) -> Result<Took, StoreError> + Send + 'static {
+        let (at, first) = (self.at, Arc::clone(&self.first));
+        move |writer, view| {
+            if first.load(Ordering::SeqCst) < at {
+                return Err(StoreError::new(waiting::Later));
+            }
+            let took = job(writer, view);
+            if took.is_err() {
+                first.fetch_min(at, Ordering::SeqCst);
+            }
+            took
+        }
+    }
+
+    /// The settling of that job.
+    fn settle(
+        self,
+        settle: impl FnOnce(bool) + Send + 'static,
+    ) -> impl FnOnce(bool) + Send + 'static {
+        move |kept| {
+            if !kept {
+                self.first.fetch_min(self.at, Ordering::SeqCst);
+            }
+            settle(kept);
+        }
+    }
+}
+
+/// The text of an event as it waits beside the input of which it was decided (`waits.rs`).
+fn text_of(event: &Event) -> String {
+    serde_json::to_string(event).unwrap_or_default()
 }
 
 /// The error of a job of the ingest whose batch was not taken: that of the store, or that of the
@@ -2193,7 +2305,7 @@ pub enum NotWritten {
 }
 
 impl NotWritten {
-    /// Whether it is taken once a folder answers (`hub/waiting.rs`).
+    /// Whether it is taken once a folder answers, or a session waits no more for one (`hub/waiting.rs`).
     pub fn is_taken_later(&self) -> bool {
         use std::error::Error;
         let is_later =
@@ -2410,6 +2522,7 @@ where
             checkouts: None,
             resolve: Arc::new(Disk),
             folders: None,
+            gone: BTreeMap::new(),
             placing: None,
             dev: given.dev,
             stand_in: given.stand_in,
@@ -2558,7 +2671,16 @@ where
     /// ([`ForgetEnds`]).
     pub fn forget_takes(&mut self) -> ForgetEnds {
         let now = self.clock.now();
-        let said = lock(&self.taken).forget(now);
+        // An input that waits may be handed once more, as after a stop in the middle of handing them.
+        let waiting = self.waits().map_or_else(
+            || Some(HashSet::new()),
+            |waits| {
+                let waits = lock(&waits);
+                // One whose file does not read now may be any of them.
+                waits.are_known().then(|| waits.stamps().collect())
+            },
+        );
+        let said = lock(&self.taken).forget(now, waiting);
         for line in said {
             self.diagnostics.say(line);
         }
@@ -2681,7 +2803,8 @@ where
 
     /// The sources and the door of a job: those of `stamp`, or the daemon's own.
     fn taking(&self, stamp: Option<Stamp>) -> Taking {
-        Taking::of(stamp, (&self.clock, &self.entropy), self.through())
+        let through = self.through().seeing(self.picture());
+        Taking::of(stamp, (&self.clock, &self.entropy), through)
     }
 
     /// What was read of the disk last, where the jobs go by it (`hub/waiting.rs`).
@@ -2689,9 +2812,11 @@ where
         self.folders.as_ref().map(|folders| &folders.picture)
     }
 
-    /// Has the jobs that take what a part read in a file go by what `picture` says of the disk.
-    pub fn go_by(&mut self, picture: &Picture) {
-        self.folders = Some(Folders::new(picture.clone()));
+    /// Has the jobs of the writer go by what `picture` says of the disk, and the sessions whose folder it does not know wait
+    /// in `waits` (`waits.rs`).
+    pub fn go_by(&mut self, picture: &Picture, waits: Waits) {
+        let said = self.diagnostics.clone();
+        self.folders = Some(Folders::new(picture.clone(), waits, said));
     }
 
     /// What says whether lines of a file that were left before ([`NotWritten::is_taken_later`]) would be left again.
@@ -2703,11 +2828,23 @@ where
         })
     }
 
+    /// The sessions that wait for their folder, with what is known of the disk.
+    pub fn picture_and_waits(&self) -> Option<(Picture, Arc<Mutex<Waits>>)> {
+        let picture = self.picture()?.clone();
+        Some((picture, self.waits()?))
+    }
+
+    /// The sessions that wait for their folder.
+    pub fn waits(&self) -> Option<Arc<Mutex<Waits>>> {
+        let folders = self.folders.as_ref();
+        folders.map(|folders| Arc::clone(&folders.waits))
+    }
+
     /// What reads an input before the hub is asked. Whoever hands the hub a text has it make its matcher
     /// first, off the lock of the hub.
     pub fn doors(&self) -> Doors {
         let launches = self.launches.clone();
-        Doors::new(self.guard.clone(), self.says.clone(), launches)
+        Doors::new(self.guard.clone(), self.says.clone(), launches).seeing(self.picture_and_waits())
     }
 
     /// The sanitizer of the home.
@@ -3293,7 +3430,9 @@ where
 
     /// The sessions of this node that the tree holds and that are filed under no project, the ended ones among them
     /// until they fold, or `None` where the hub cannot say it now: its projections took nothing of the log yet, or
-    /// start again after a failure (`defined/kept.rs`, A checkout whose folder is gone).
+    /// start again after a failure (`defined/kept.rs`, A checkout whose folder is gone), or what is kept of a session that
+    /// waits does not read. A session that waits for its folder is one of them (`waits.rs`): nobody knows its project yet, and
+    /// the checkout that holds it is needed once somebody does.
     pub fn unfiled_sessions(&self) -> Option<Vec<Unfiled>> {
         let followers = self.projections();
         followers.at()?;
@@ -3317,7 +3456,21 @@ where
                 ended: session.end.as_ref().map(|end| end.at),
             }
         });
-        Some(unfiled.collect())
+        let mut unfiled: Vec<_> = unfiled.collect();
+        let waiting = match self.waits() {
+            Some(waits) => {
+                let waits = lock(&waits);
+                waits.are_known().then(|| waits.waiting())?
+            }
+            None => Vec::new(),
+        };
+        unfiled.extend(waiting.into_iter().map(|one| Unfiled {
+            folders: Some(vec![one.folder]),
+            began: one.since,
+            // Also where its end waits: it is filed only behind that.
+            ended: None,
+        }));
+        Some(unfiled)
     }
 
     /// The confirmed folders that do not load, for the registry to read them before its next scan, or
@@ -4068,6 +4221,53 @@ where
         self.serve_from(request, Origin::Spooled(note, reading, laid), None)
     }
 
+    /// Takes `input`, one of `session` that waited for its folder, as the hook of the spool or the telemetry that it is.
+    /// `reading` is what the sanitizer read of it, and `step` holds it behind those before it.
+    pub fn serve_waiting(
+        &mut self,
+        (harness, session): (&str, SessionId),
+        input: &waits::Input,
+        reading: Option<&AsRead>,
+        step: &InOrder,
+    ) -> Served {
+        let source = match &input.said.kind {
+            Kind::Hook => Source::Hook,
+            Kind::StatusLine => Source::StatusLine,
+            Kind::Telemetry(content_type) => {
+                let receiver = self
+                    .receivers
+                    .iter()
+                    .find(|receiver| receiver.harness() == harness);
+                let Some(receiver) = receiver.cloned() else {
+                    let why = "No receiver takes the telemetry of a harness of this name.";
+                    return Served::Whole(refused(ErrorCode::NotFound, why));
+                };
+                let telemetering = Telemetering {
+                    receiver,
+                    body: Vec::new(),
+                    content_type: content_type.clone(),
+                    harness: harness.to_owned(),
+                };
+                let body = input.body.clone();
+                return match self.telemetry_of(&telemetering, body, true, Some((session, step))) {
+                    Ok(waiting) => Served::Waits(waiting),
+                    Err(answer) => Served::Whole(answer),
+                };
+            }
+        };
+        let stamp = input.stamp.text();
+        let request = Request {
+            method: "POST",
+            path: "",
+            query: "",
+            headers: &[(STAMP, &stamp)],
+            body: &input.body,
+        };
+        let drawn = input.said.by_key.then_some(Some(input.stamp));
+        let origin = Origin::Waited(&input.note, &input.said, reading, step);
+        self.hook("POST", harness, &source, &request, drawn, origin)
+    }
+
     /// Serves `request`, a hook of the spool where `spooled` is what its frame says. What it gives is
     /// no answer where `call` wants rows of the folded groups that were not read before it.
     fn serve_from(
@@ -4193,7 +4393,7 @@ where
                     actor,
                     sender: match origin {
                         Origin::Posted(.., sender) => sender,
-                        Origin::Spooled(..) => &UNASKED,
+                        Origin::Spooled(..) | Origin::Waited(..) => &UNASKED,
                     },
                     tasks: projected.tasks,
                     moves: self
@@ -4809,7 +5009,12 @@ where
             self.diagnostics
                 .say(withheld_line(harness.as_str(), &withheld));
         }
-        let through = through.resolving(&self.resolve);
+        // The harness that Hive started says its own folder, as a hook does.
+        let through = through
+            .resolving(&self.resolve)
+            .seeing(self.picture())
+            .of_a_session();
+        let (asks, goes_by) = (through.clone(), self.folders.is_some());
         let taking = Taking::of(None, (&self.clock, &self.entropy), through);
         let declarations = Arc::clone(&self.declarations);
         let checkouts = self.checkouts.clone();
@@ -4840,13 +5045,22 @@ where
                 searched,
                 writer,
             )?;
-            let seen: Vec<SeenSession> = observed.seen.iter().cloned().map(seen_of).collect();
+            let mut seen: Vec<SeenSession> = observed.seen.iter().cloned().map(seen_of).collect();
+            if goes_by {
+                // The launch opened its run, so nothing of it waits.
+                let of = waiting::Of {
+                    tree: &viewed.tree,
+                    through: &taking.through,
+                    node,
+                    runs: &waiting::runs_of(&observed.events),
+                };
+                waiting::goes_on(&mut seen, &of);
+            }
             let declarations = {
                 let viewed = &mut *viewed;
                 checkouts
                     .as_deref()
                     .and_then(|checkouts| {
-                        // The harness that Hive started says its own folder, as a hook does.
                         let known = (&viewed.tree, &mut viewed.asked);
                         declared_below(checkouts, &taking.through, &seen, known, node)
                     })
@@ -4878,6 +5092,7 @@ where
             )?;
             Ok(Took::Written)
         };
+        let job = on_what_is_known(&asks, job);
         self.hand_off_counted(job, settle, Durability::Written, false)
     }
 
@@ -5064,7 +5279,7 @@ where
                 NotThePersons::HeldUnheld(_) => sender::budget_unheld(&unheld, self.learns()),
                 not => not.refuses(),
             };
-            server::problem(&refusal, &[])
+            server::problem(&self.says_who_waits(refusal, &unheld), &[])
         })
     }
 
@@ -5137,6 +5352,13 @@ where
     /// named: where it is the only one there is none, and beside another it leaves both, so that the other is not
     /// named in its place.
     fn live_in(&self, process: u32) -> Vec<SessionId> {
+        // One that waits and whose end is among what is kept is over, though the log says nothing of it yet.
+        let ended: BTreeSet<SessionId> = self.waits().map_or_else(BTreeSet::new, |waits| {
+            let waits = lock(&waits);
+            let unended = waits.unended();
+            let waiting = waits.waiting().into_iter().map(|one| one.session);
+            waiting.filter(|one| !unended.contains(one)).collect()
+        });
         let (run_by, known): (Vec<_>, Vec<_>) = {
             let watch = lock(&self.watch);
             let run_by = watch.run_by(process);
@@ -5148,7 +5370,7 @@ where
         let followers = self.projections();
         let tree = tree_of(&followers);
         let runs: Vec<_> = (run_by.into_iter())
-            .filter(|session| end_of(tree, *session).is_none())
+            .filter(|session| end_of(tree, *session).is_none() && !ended.contains(session))
             .collect();
         match *runs.as_slice() {
             [one] if done(tree, one) || !known.contains(&one) => Vec::new(),
@@ -5193,9 +5415,69 @@ where
         Some(live.into_iter().collect())
     }
 
-    /// Every live session.
+    /// Every live session, also one that waits for its folder, of which the log holds nothing ([`Hub::waiting_live`]).
     fn live(&self) -> Vec<SessionId> {
-        one_of::<Unended>(&self.projections()).between(None, NonZeroU64::MAX)
+        // They are asked for first: what goes to the log meanwhile is in the projections by the next line.
+        let waiting = self.waiting_live();
+        let mut live = one_of::<Unended>(&self.projections()).between(None, NonZeroU64::MAX);
+        let held: BTreeSet<SessionId> = live.iter().copied().collect();
+        live.extend(waiting.into_keys().filter(|one| !held.contains(one)));
+        live
+    }
+
+    /// The sessions that wait for their folder and may run now, each with the time at which it was heard last, or with none where
+    /// what is kept of it does not read (`waits.rs`). One whose harness the ticks found gone is none of them, unless it was heard
+    /// since: the log would hold its end.
+    fn waiting_live(&self) -> BTreeMap<SessionId, Option<Timestamp>> {
+        let Some(waits) = self.waits() else {
+            return BTreeMap::new();
+        };
+        let mut waits = lock(&waits);
+        let running = waits.running(self.clock.now());
+        let unread: Vec<SessionId> = waits.unread().map(|(session, _)| session).collect();
+        drop(waits);
+        let watch = lock(&self.watch);
+        let is_gone = |session: &SessionId, heard: Timestamp| {
+            (self.gone.get(session))
+                .is_some_and(|(held, last)| heard <= *last && watch.still(*session, *held))
+        };
+        let running = running
+            .into_iter()
+            .filter(|(one, heard)| !is_gone(one, *heard));
+        let running = running.map(|(session, heard)| (session, Some(heard)));
+        running
+            .chain(unread.into_iter().map(|one| (one, None)))
+            .collect()
+    }
+
+    /// Those of `sessions` which the log holds, so that nothing of them has to wait for their folder (`hub/waiting.rs`).
+    pub fn filed(&self, sessions: impl IntoIterator<Item = SessionId>) -> BTreeSet<SessionId> {
+        let followers = self.projections();
+        let tree = tree_of(&followers);
+        let is_filed = |session: &SessionId| tree.run_and_agent(*session).is_some();
+        sessions.into_iter().filter(is_filed).collect()
+    }
+
+    /// `refusal`, with what the person can see of those among `sessions` that wait for their folder: no list shows them.
+    pub fn says_who_waits(&self, mut refusal: Problem, sessions: &[SessionId]) -> Problem {
+        let Some(waits) = self.waits() else {
+            return refusal;
+        };
+        let waits = lock(&waits);
+        let through = self.through();
+        let folders = waits.waiting().into_iter();
+        let folders: Vec<_> = folders
+            .filter(|one| sessions.contains(&one.session))
+            .map(|one| (one.session, through.named(&one.folder)))
+            .collect();
+        let files: Vec<_> = waits
+            .unread()
+            .filter(|(one, _)| sessions.contains(one))
+            .collect();
+        refusal
+            .message
+            .push_str(&sender::who_waits(&folders, &files));
+        refusal
     }
 
     /// The live sessions but those that ended with the system: whose last event lies before its start,
@@ -5203,11 +5485,15 @@ where
     /// paused or its clock set forward before the daemon started, a session that runs counts as one of
     /// those until its next hook ([`Watched::system_started`]).
     fn may_have_sent_it(&self) -> Vec<SessionId> {
+        let waiting = self.waiting_live();
         let live = self.live();
         let last: Vec<Option<Timestamp>> = {
             let followers = self.projections();
             let tree = tree_of(&followers);
-            live.iter().map(|session| tree.lost_at(*session)).collect()
+            let heard = |session| waiting.get(session).copied().flatten();
+            (live.iter())
+                .map(|session| tree.lost_at(*session).max(heard(session)))
+                .collect()
         };
         let mut watch = lock(&self.watch);
         let started = watch.system_started(self.clock.now());
@@ -5230,6 +5516,7 @@ where
         if !setting::stands(place, runs_of(&self.projections()), projects, accounts) {
             return None;
         }
+        let waiting = self.waiting_live();
         let mut sessions = self.may_have_sent_it();
         let placing = self.placing.as_ref();
         let stands = placing.map(|placing| placing.grounds.stands(None));
@@ -5246,7 +5533,8 @@ where
         };
         let held = held.as_ref().map(|(held, _)| (&**held, &is_asked as _));
         sessions.retain(|session| {
-            !done(runs.tree, *session) && setting::may_hold(place, *session, runs, held, accounts)
+            (waiting.contains_key(session) || !done(runs.tree, *session))
+                && setting::may_hold(place, *session, runs, held, accounts)
         });
         Some(sessions)
     }
@@ -5428,15 +5716,9 @@ where
         // the hub (`listen.rs`, The serving).
         let at = match origin {
             Origin::Posted(since, ..) => since.at,
-            Origin::Spooled(..) => self.clock.now(),
+            Origin::Spooled(..) | Origin::Waited(..) => self.clock.now(),
         };
-        let stamp = draw_32(self.entropy.as_ref()).and_then(|bytes| {
-            Some(Stamp {
-                at,
-                seed: bytes[..SEED_BYTES].try_into().ok()?,
-            })
-        });
-        let drawn = Some(stamp);
+        let drawn = Some(stamp_of(at, self.entropy.as_ref()));
         match self.hook("POST", harness, &Source::Hook, request, drawn, origin) {
             Served::Waits(waiting) => Served::Waits(Waiting {
                 by_key: Some(harness.to_owned()),
@@ -5740,11 +6022,19 @@ where
         if let Some(withheld) = masked.as_ref().and_then(|masked| masked.withheld.as_ref()) {
             self.diagnostics.say(withheld_line(harness, withheld));
         }
-        let through = through.resolving(&self.resolve);
-        let taking = Taking::of(stamp, (&self.clock, &self.entropy), through);
+        let through = through
+            .resolving(&self.resolve)
+            .seeing(self.picture())
+            .of_a_session()
+            .past_its_wait(matches!(origin, Origin::Waited(.., step) if step.is_over));
+        // What waits is known by a stamp, so an input that came with none has one of its own here, of which its ids are drawn: they
+        // are the same once it goes to the log, and what is decided of it names them.
+        let drawn_for_it = || stamp_of(self.clock.now(), self.entropy.as_ref());
+        let own = stamp.or_else(|| self.folders.as_ref().and_then(|_| drawn_for_it()));
+        let taking = Taking::of(own, (&self.clock, &self.entropy), through);
         // When the harness fired the hook, by which the watch orders the hooks of a session where
         // the system does not (`watch.rs`): the time of its stamp, or now for a hook with none.
-        let fired = stamp.map_or_else(|| self.clock.now(), |stamp| stamp.at);
+        let fired = own.map_or_else(|| self.clock.now(), |stamp| stamp.at);
         let declarations = Arc::clone(&self.declarations);
         let checkouts = self.checkouts.clone();
         let (source, body) = (source.clone(), Arc::new(request.body.to_vec()));
@@ -5796,7 +6086,9 @@ where
         let inbox = self.inbox();
         let watch = Arc::clone(&self.watch);
         let (framed, since, before) = match origin {
-            Origin::Spooled(note, ..) => (Some(ruled::stated_in(note)), None, None),
+            Origin::Spooled(note, ..) | Origin::Waited(note, ..) => {
+                (Some(ruled::stated_in(note)), None, None)
+            }
             Origin::Posted(since, _, _, before, _) => (None, Some(since), before),
         };
         let laid = origin.laid().cloned();
@@ -5805,6 +6097,8 @@ where
         // comes live says so where a command of Hive posts it and names no process, and neither the status line
         // nor what the harness posts itself does (`watch.rs`, An act that names no harness).
         let (process, names_none) = match origin {
+            // The watch was told as it came.
+            Origin::Waited(..) => (None, false),
             Origin::Spooled(Note { process: said, .. }, ..) => match said {
                 Some(spool::Named::One(process, boot)) => {
                     (Some(watch::Called::framed(*process, *boot)), false)
@@ -5827,8 +6121,24 @@ where
         let guards = self.guards.clone();
         let shim = match origin {
             Origin::Spooled(note, ..) => Some(ruled::Shim::of(note)),
+            Origin::Waited(note, said, ..) => {
+                (said.answered.is_none()).then(|| ruled::Shim::of(note))
+            }
             Origin::Posted(..) => None,
         };
+        // What an input says of itself where it is to wait for the folder of its session (`hub/waiting.rs`), and what was
+        // said of one that did.
+        let folders = self.folders.clone();
+        let (noted, waited) = match origin {
+            Origin::Posted(..) => (None, None),
+            Origin::Spooled(note, ..) => (Some(note.clone()), None),
+            Origin::Waited(_, said, ..) => (None, Some(said.clone())),
+        };
+        // The launch of its session may be forgotten by now, so its version is the one of when it came.
+        let stated_then = waited.as_ref().map(|said| {
+            let stated = said.stated.as_deref()?;
+            HarnessVersion::from_reported(stated).ok()
+        });
         let projections = self.projections_apart();
         let asks_within = self.asks_within;
         #[cfg(test)]
@@ -5840,6 +6150,7 @@ where
             let (harness, body) = (harness.clone(), Arc::clone(&body));
             let launches = launches.clone();
             move || match &framed {
+                _ if stated_then.is_some() => stated_then.clone().flatten(),
                 Some(_) => ruled::known(&harness, &body, framed.as_ref(), launches.as_deref()),
                 None => launched.clone(),
             }
@@ -5877,13 +6188,23 @@ where
             viewed.catch_up(writer, view)?;
             // An input that the hub took is observed for its answer alone, and so is one whose twin it
             // took, from the other hook of the same firing (`twins.rs`).
-            let held = stamp.is_some_and(|stamp| lock(&taken).holds(&stamp));
+            let is_taken = stamp.is_some_and(|stamp| lock(&taken).holds(&stamp));
+            // One that waits is taken as well, though not in the log.
+            let is_waiting = waited.is_none()
+                && !is_taken
+                && (stamp.as_ref().zip(folders.as_ref()))
+                    .is_some_and(|(stamp, folders)| folders.has(stamp));
+            let held = is_taken || is_waiting;
             let named_by = stamp
                 .filter(|_| !held)
                 .and_then(|stamp| Some((stamp, Name::of(&harness, &body)?)));
-            let twin = named_by
-                .as_ref()
-                .and_then(|(stamp, name)| lock(&twins).found(name, door, stamp));
+            let twin = named_by.as_ref().and_then(|(stamp, name)| {
+                let mut twins = lock(&twins);
+                match &waited {
+                    Some(_) => twins.found_in_the_log(name, door, stamp),
+                    None => twins.found(name, door, stamp),
+                }
+            });
             let again = held || twin.is_some();
             let kept_ends = lock(&ends);
             // A stamped input is not told the ends after it whose inputs the hub keeps (the module
@@ -5972,6 +6293,8 @@ where
                 asked: calls,
                 ..
             } = observed;
+            // Of one that waited everything was told and decided as it came.
+            let is_new_here = waited.is_none();
             if let (Some(spawned), Some((rules, _)), Some(version)) = (&spawned, &rules, &stated) {
                 if tested.is_none() {
                     spawned.untested(rules, (&harness, version), &events);
@@ -6030,13 +6353,18 @@ where
             let mut unasked = match &shim {
                 Some(shim) => {
                     let is_new = !again || held && step::called(&events).is_some();
-                    is_new && shim.closed.is_none() && step::holds_from(fired, hub_clock.now())
+                    is_new_here
+                        && is_new
+                        && shim.closed.is_none()
+                        && step::holds_from(fired, hub_clock.now())
                 }
                 None => rules.is_some() && known.is_none(),
             };
-            if let (Some(spawned), Some(Some(_))) =
-                (&spawned, shim.as_ref().map(|shim| &shim.closed))
-            {
+            if let (Some(spawned), Some(Some(_)), true) = (
+                &spawned,
+                shim.as_ref().map(|shim| &shim.closed),
+                is_new_here,
+            ) {
                 spawned.refused_by_its_shim(&events);
             }
             let asks = rules
@@ -6159,21 +6487,23 @@ where
             // The decisions stand after the events of the input, in its batch. An input whose stamp
             // the hub took and whose answer it knows no more is asked again, and decides nothing:
             // its first take wrote what was decided then.
-            let of_the_stamp = stamp.map(|stamp| RuleEntropy::of(stamp.seed));
+            let of_the_stamp = own.map(|stamp| RuleEntropy::of(stamp.seed));
             let ids = match &of_the_stamp {
                 Some(ids) => ids as &dyn Entropy,
                 None => hub_entropy.as_ref(),
             };
-            let mut decisions = match decided.as_ref().filter(|_| !held) {
-                Some(decided) => way_back::events(decided, &events, taking.sources().0, ids)
+            let mut decisions = match (decided.as_ref(), &waited) {
+                _ if held => Vec::new(),
+                (Some(decided), _) => way_back::events(decided, &events, taking.sources().0, ids)
                     .map_err(StoreError::new)?,
-                None => Vec::new(),
+                (None, Some(said)) => said.decided()?,
+                (None, None) => Vec::new(),
             };
             let decides = !decisions.is_empty();
             // What became of the worker that the call spawns, and the worker that a result names
             // (`hub/spawned.rs`). No answer waits for the sync of either: a refusal holds back what
             // passes, and a result only says what ran.
-            if let Some(spawned) = &spawned {
+            if let Some(spawned) = spawned.as_ref().filter(|_| is_new_here) {
                 let made = (taking.sources().0, ids);
                 let runs = Runs {
                     tree: &viewed.tree,
@@ -6197,8 +6527,14 @@ where
                 decides,
             });
             // The harness asks the person about a call only where it takes a hold.
-            if ask.as_ref().is_some_and(|ask| ask.can.hold) {
-                viewed.holds.take(&events, &ruled.answer.go);
+            let went = match waited.as_ref().and_then(|said| said.answered.clone()) {
+                Some(answered) => answered,
+                None => answered_by(&ruled.answer.go, ask.as_ref()),
+            };
+            if let waits::Answered::Held { by, reason } = &went {
+                let (by, reason) = (by.clone(), reason.clone());
+                let item = None;
+                viewed.holds.take(&events, &Go::Held { by, reason, item });
             }
             // Also of an input that came again, which may be another hook of the same call.
             let seen: Vec<SeenSession> = seen.into_iter().map(seen_of).collect();
@@ -6260,6 +6596,9 @@ where
                 .filter(|_| names_none)
                 .partition(|session| ended.iter().any(|(one, _)| one == session));
             let watched = || {
+                if !is_new_here {
+                    return;
+                }
                 let mut watch = lock(&watch);
                 watch.hears(&came_from, (fired, is_live), hub_clock.now());
                 // An input that was taken before was told to the watch then, with the process that it names,
@@ -6284,6 +6623,93 @@ where
                     }
                 }
             };
+            // What is told of the secrets in its text, and with it the person of those that have no event. Of an input that came
+            // again it is told where it went on without the answer of the take before, which was to keep it back.
+            let tells = |ids: Option<Stamp>| {
+                // An input that waited says what is told, also where it comes again. Of two hooks of one firing the one that came
+                // first does, and it may go to the log behind the other, whose stamp is older. What one that is handed twice says
+                // has the same ids, so the log takes it once.
+                if let Some(said) = &waited {
+                    let told = said.secrets()?.into_iter();
+                    // Those that a decision of a daemon names which the log holds have its event.
+                    let has_its_event = |event: &Event| match &event.data {
+                        Data::SecretCaught(one) => caught.contains(&one.secret),
+                        _ => false,
+                    };
+                    return Ok(told.filter(|event| !has_its_event(event)).collect());
+                }
+                let went_on = became == noticed::Became::WentOn;
+                if again && !(held && kept_by.is_some() && went_on) {
+                    return Ok(Vec::new());
+                }
+                let made = (taking.sources().0, hub_entropy.as_ref(), ids);
+                let told = secrets_told(found.as_ref(), &events, (became, &caught), made)?;
+                taking.through.untold(told.untold, stamp);
+                if went_on {
+                    taking.through.unread(unplaced, stamp);
+                }
+                Ok::<_, StoreError>(told.events)
+            };
+            let mut seen = seen;
+            if let Some(folders) = folders.as_ref().filter(|_| !is_taken) {
+                let of = waiting::Of {
+                    tree: &viewed.tree,
+                    through: &taking.through,
+                    node,
+                    runs: &waiting::runs_of(&events),
+                };
+                let input = |folder| {
+                    let own = own.ok_or_else(|| StoreError::new(hive_core::clock::NoEntropy))?;
+                    let kind = match source {
+                        Source::StatusLine => Kind::StatusLine,
+                        _ => Kind::Hook,
+                    };
+                    let secrets = tells(Some(own))?;
+                    Ok(waits::Input {
+                        stamp: own,
+                        said: Said {
+                            by_key: door == HookDoor::Key,
+                            decided: decisions.iter().map(text_of).collect(),
+                            secrets: secrets.iter().map(text_of).collect(),
+                            answered: kept_by.is_none().then(|| went.clone()),
+                            stated: stated.as_ref().map(|version| version.as_str().to_owned()),
+                            life: Life::of(&events),
+                            order: is_live.then_some(own.at),
+                            ..Said::of(kind, folder)
+                        },
+                        note: noted.clone().unwrap_or_default(),
+                        body: body.to_vec(),
+                    })
+                };
+                if waited.is_some() {
+                    waiting::goes_on(&mut seen, &of);
+                } else if let Some(kept) = folders.keeps(&harness, &mut seen, &of, input)? {
+                    watched();
+                    match (&twin, named_by) {
+                        // Nothing of it comes to the log, so what its twin says counts by itself.
+                        _ if kept == waits::Kept::Lost => {}
+                        (Some(twin), _) => lock(&twins).back(&twin.stamp),
+                        (None, Some((stamp, name))) => lock(&twins).waits(name, door, stamp),
+                        (None, None) => {}
+                    }
+                    if let Some((stamp, ruled)) = answered.filter(|_| !held) {
+                        lock(&answers).keep(stamp, ruled);
+                    }
+                    return Ok(Took::Hook {
+                        adapter,
+                        harness,
+                        observed: Ok(Box::new(Read {
+                            skipped: if again { Vec::new() } else { skipped },
+                            ask,
+                            ruled,
+                            not_reached,
+                            due,
+                            nothing,
+                            tested,
+                        })),
+                    });
+                }
+            }
             if again {
                 // What was decided of the input is all that its batch holds: the take before it, of
                 // this input or of the other hook of its firing, wrote what the harness did.
@@ -6291,14 +6717,9 @@ where
                 let mut corrected = !by_the_shim.is_empty();
                 decided.extend(by_the_shim);
                 // A text that went on without the answer of the take before, which was to keep it back.
-                if held && kept_by.is_some() && became == noticed::Became::WentOn {
-                    let made = (taking.sources().0, hub_entropy.as_ref(), stamp);
-                    let told = secrets_told(found.as_ref(), &events, (became, &caught), made)?;
-                    corrected |= !told.events.is_empty();
-                    decided.extend(told.events);
-                    taking.through.untold(told.untold, stamp);
-                    taking.through.unread(unplaced, stamp);
-                }
+                let told = tells(stamp)?;
+                corrected |= !told.is_empty();
+                decided.extend(told);
                 let mut decided = if decided.is_empty() {
                     Vec::new()
                 } else {
@@ -6363,15 +6784,10 @@ where
                     })),
                 });
             }
-            let is_refused = refusal.is_some() || matches!(ruled.answer.go, Go::Refused { .. });
+            let is_refused = refusal.is_some() || went == waits::Answered::Refused;
             viewed.settled.take(&events, is_refused);
-            let made = (taking.sources().0, hub_entropy.as_ref(), stamp);
-            let told = secrets_told(found.as_ref(), &events, (became, &caught), made)?;
-            events.extend(told.events);
-            taking.through.untold(told.untold, stamp);
-            if became == noticed::Became::WentOn {
-                taking.through.unread(unplaced, stamp);
-            }
+            let told = tells(own)?;
+            events.extend(told);
             events.extend(decisions);
             events.extend(by_the_shim);
             // A session that starts below a checkout has the registry add the checkout before
@@ -6471,6 +6887,8 @@ where
             )?);
             drop(hiding);
             drop(kept_ends);
+            // Before anything is noted that is not of the store, which takes back what it wrote.
+            taking.through.is_known()?;
             if let Some(ended) = ended {
                 let mut kept = lock(&ends);
                 for (session, end) in ended {
@@ -6499,7 +6917,12 @@ where
                 adapter,
                 harness,
                 observed: Ok(Box::new(Read {
-                    skipped,
+                    // Of one that waited it was said as it came.
+                    skipped: if waited.is_some() {
+                        Vec::new()
+                    } else {
+                        skipped
+                    },
                     ask,
                     ruled,
                     not_reached,
@@ -6513,6 +6936,12 @@ where
         // and waits for no sync of the disk. Whether a rule decides is known in the job alone, so
         // the wait for the sync of a decision comes after it ([`Kept::ruled`], the module doc,
         // The rules).
+        let step = match origin {
+            Origin::Waited(.., step) => step.clone(),
+            _ => InOrder::new(false),
+        };
+        let place = step.next();
+        let (job, settle) = (place.job(job), place.settle(settle));
         match self.hand_off_looked(look, job, settle, Durability::Written, true) {
             Ok(waiting) => Served::Waits(waiting),
             Err(not) => {
@@ -6606,13 +7035,29 @@ where
         body: Vec<u8>,
         last: bool,
     ) -> Result<Waiting, Answer> {
+        self.telemetry_of(telemetering, body, last, None)
+    }
+
+    /// [`Hub::telemetry_part`], of the session `only` alone where one is given, which waited for its folder, in its step.
+    fn telemetry_of(
+        &mut self,
+        telemetering: &Telemetering,
+        body: Vec<u8>,
+        last: bool,
+        only: Option<(SessionId, &InOrder)>,
+    ) -> Result<Waiting, Answer> {
+        let step = only.map_or_else(|| InOrder::new(false), |(_, step)| step.clone());
+        let only = only.map(|(session, _)| session);
         let receiver = Arc::clone(&telemetering.receiver);
         let content_type = telemetering.content_type.clone();
         let harness = telemetering.harness.clone();
         // The harness of the receiver that reads the body, which a session that telemetry alone
         // names is met under (`session.met`). A name that is not one of a harness meets nobody.
         let named: Option<HarnessName> = harness.parse().ok();
+        let folders = self.folders.clone();
+        let (hub_clock, hub_entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
         let taking = self.taking(None);
+        let asks = taking.through.clone();
         let declarations = Arc::clone(&self.declarations);
         let checkouts = self.checkouts.clone();
         let (node, person) = (self.installation.node, self.installation.person);
@@ -6663,12 +7108,30 @@ where
                 break (observed, said, said_once);
             };
             let Observed {
-                events,
+                mut events,
                 skipped,
                 seen,
                 ..
             } = observed;
             let seen: Vec<SeenSession> = seen.into_iter().map(seen_of).collect();
+            if let Some(session) = only {
+                events.retain(|event| event.session == Some(session));
+            } else if let Some(folders) = &folders {
+                let at = hub_clock.now();
+                let stamp = stamp_of(at, hub_entropy.as_ref());
+                let stamp = stamp.ok_or_else(|| StoreError::new(hive_core::clock::NoEntropy))?;
+                let input = |folder, life| waits::Input {
+                    stamp,
+                    said: Said {
+                        life,
+                        order: Some(stamp.at),
+                        ..Said::of(Kind::Telemetry(content_type.clone()), folder)
+                    },
+                    note: Note::default(),
+                    body: body.clone(),
+                };
+                folders.keeps_telemetry(&harness, &mut events, input)?;
+            }
             // A session that starts below a checkout has the registry add the checkout before its
             // run is filed, as for a hook (`Checkouts`).
             let declarations = {
@@ -6710,6 +7173,9 @@ where
         } else {
             Durability::Written
         };
+        let place = step.next();
+        let job = place.job(on_what_is_known(&asks, job));
+        let settle = place.settle(settle);
         match self.hand_off_counted(job, settle, durability, false) {
             Ok(waiting) => Ok(waiting),
             Err(NotWritten::Busy(busy)) => Err(telemetry::busy(busy)),
@@ -6795,19 +7261,24 @@ where
     /// it watches the process of each record of a live process that the last look of the importer
     /// handed (`watch.rs`, The records).
     pub fn lose_gone(&mut self) -> Option<Waiting> {
-        self.watch_records();
+        // Before the trees are asked: what goes to the log meanwhile is in them by then.
+        let waits = self.waits();
+        let waiting = waits.as_ref().map(|waits| lock(waits).unended());
+        let waiting = waiting.unwrap_or_default();
+        self.watch_records(&waiting);
         self.records_taken.extend(self.records.keys().cloned());
-        let looked = {
+        let mut looked = {
             let followers = self.projections();
             let tree = tree_of(&followers);
             let mut watch = lock(&self.watch);
-            let looked = watch.look(|session| done(tree, session));
-            watch.forget_starts(|session| {
-                let held = tree.run_and_agent(session);
-                held.map(|_| end_of(tree, session))
+            let looked = watch.look(|session| !waiting.contains(&session) && done(tree, session));
+            watch.forget_starts(|session| match tree.run_and_agent(session) {
+                Some(_) => Some(end_of(tree, session)),
+                None => waiting.contains(&session).then_some(None),
             });
             looked
         };
+        self.waiting_gone(&waiting, &mut looked);
         if looked.is_empty() {
             return None;
         }
@@ -6821,8 +7292,12 @@ where
         let ending: Arc<Mutex<Vec<Lost>>> = Arc::default();
         let ended = Arc::clone(&ending);
         let job = move |writer: &mut S, view: Viewing<S>| {
+            let waiting = waits
+                .map(|waits| lock(&waits).unended())
+                .unwrap_or_default();
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
+            let done = |tree: &Tree, session| !waiting.contains(&session) && done(tree, session);
             let lose: Vec<SessionId> = {
                 let mut watch = lock(&watch);
                 for session in looked.done {
@@ -6888,6 +7363,26 @@ where
         self.hand_off_settled(job, settle, Durability::Synced).ok()
     }
 
+    /// Takes those of `waiting`, the sessions that wait for their folder, out of what the tick found gone, and keeps them: the log
+    /// holds no start of such a one that could end, and it counts as live no more (`Hub::waiting_live`). The watch holds it on, so
+    /// that a tick ends it once it is in the log.
+    fn waiting_gone(&mut self, waiting: &BTreeSet<SessionId>, looked: &mut watch::Looked) {
+        let gone = (looked.gone).extract_if(.., |(session, _)| waiting.contains(session));
+        let gone: Vec<_> = gone.collect();
+        if gone.is_empty() && self.gone.is_empty() {
+            return;
+        }
+        let now = self.clock.now();
+        let heard = self.waits().map(|waits| lock(&waits).running(now));
+        let heard = heard.unwrap_or_default();
+        let watch = lock(&self.watch);
+        (self.gone).retain(|one, (held, _)| waiting.contains(one) && watch.still(*one, *held));
+        for (session, held) in gone {
+            let last = heard.get(&session).copied().unwrap_or(now);
+            self.gone.entry(session).or_insert((held, last));
+        }
+    }
+
     /// Brings the projections up to the ends of the sessions whose harness is gone that the tick
     /// asked for, once their job is kept, and says why where it was not: the next tick asks again.
     pub fn lost(&mut self, kept: Kept) {
@@ -6933,8 +7428,9 @@ where
     /// handed, whose session the tree of the projections holds the start of and no end of, and
     /// that Hive did not launch, unless the watch ended that session under that process before; and
     /// lets go of each other session that the watch holds under that process (`watch.rs`, The
-    /// records). The tick of the ends does so before it looks at the watch.
-    fn watch_records(&self) {
+    /// records). One of `waiting`, those that wait for their folder, is watched as well. The tick of the ends does so before it
+    /// looks at the watch.
+    fn watch_records(&self, waiting: &BTreeSet<SessionId>) {
         if self.records.values().all(Vec::is_empty) {
             return;
         }
@@ -6949,7 +7445,11 @@ where
             for record in records {
                 let session = tree
                     .session_of(&named, &record.session)
-                    .map(|(_, _, session)| session);
+                    .map(|(_, _, session)| session)
+                    .or_else(|| {
+                        let session = SessionId::derived(&named, None, &record.session);
+                        waiting.contains(&session).then_some(session)
+                    });
                 // Its process runs the session that it names now, and no other.
                 watch.moved_on(record, session);
                 let Some(session) = session else {
@@ -6959,7 +7459,8 @@ where
                     .updated_ms
                     .and_then(|millis| Timestamp::from_unix_millis(millis).ok())
                     .unwrap_or(now);
-                if done(tree, session) || tree.launched(session) {
+                let is_done = !waiting.contains(&session) && done(tree, session);
+                if is_done || tree.launched(session) {
                     // The watch does not follow it by this record, and its process is a session's
                     // all the same while it runs.
                     watch.name_record(session, record, written);
@@ -8373,6 +8874,10 @@ pub(super) fn not_written(not: &NotWritten) -> Answer {
                 Busy::Full => "The writer of the log has too many jobs waiting.",
                 Busy::Stopped => "The writer of the log stopped.",
             },
+        ),
+        NotWritten::Store(error) if waiting::is_not_kept(error) => refused(
+            ErrorCode::Busy,
+            "What comes of a session that waits for its folder is not kept now.",
         ),
         NotWritten::Store(error) => match Refused::of(error) {
             Some(Refused::Event) => refused(

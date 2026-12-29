@@ -46,12 +46,7 @@ fn stamp(at: i64) -> Stamp {
 fn input(at: i64, more: usize) -> Input {
     Input {
         stamp: stamp(at),
-        said: Said {
-            kind: Kind::Hook,
-            folder: "/work/shop".to_owned(),
-            by_key: false,
-            decided: Vec::new(),
-        },
+        said: Said::of(Kind::Hook, "/work/shop".to_owned()),
         note: Note::default(),
         body: format!("{at}{}", " ".repeat(more)).into_bytes(),
     }
@@ -102,7 +97,7 @@ fn what_waits_comes_back_whole_and_in_the_order_of_time() {
     let mut told = input(30, 0);
     told.said.kind = Kind::Telemetry("application/x-protobuf".to_owned());
     told.said.decided = vec![DECIDED[0].to_owned(); 2];
-    assert_eq!(told.said.events().expect("they read").len(), 2);
+    assert_eq!(told.said.decided().expect("they read").len(), 2);
     told.said.by_key = true;
     told.note.closed = Some("caps".to_owned());
     told.note.process = Some(super::super::spool::Named::None);
@@ -167,12 +162,9 @@ fn what_went_is_let_go_and_the_file_goes_with_the_last() {
         .expect("it is written");
     assert_eq!(times(&all(&mut waits, session(1))), [3, 4, 5, 6], "{RULES}");
     // The file holds those that went too, and a start hands them once more.
-    let known: BTreeSet<_> = waits.stamps().map(|one| key_of(&one)).collect();
-    assert_eq!(
-        known,
-        (1..=6).map(|at| key_of(&stamp(at))).collect(),
-        "{RULES}"
-    );
+    let mut known: Vec<_> = waits.stamps().map(|one| one.at.unix_millis()).collect();
+    known.sort_unstable();
+    assert_eq!(known, [1, 2, 3, 4, 5, 6], "{RULES}");
     let mut next = opened(&home, BOUNDS);
     assert_eq!(
         times(&all(&mut next, session(1))),
@@ -199,6 +191,19 @@ fn what_went_is_let_go_and_the_file_goes_with_the_last() {
     assert!(!waits.holds(session(1)), "{RULES}");
     assert!(!file(&home, session(1)).exists(), "{RULES}");
     assert!(!opened(&home, BOUNDS).holds(session(1)), "{RULES}");
+}
+
+/// An input with no stamp of its own goes behind all that waits of its session, whatever its seed is.
+#[test]
+fn what_has_no_stamp_goes_behind_the_last_input() {
+    let home = Home::new("waits").expect("a home");
+    let mut waits = opened(&home, BOUNDS);
+    assert_eq!(waits.behind(session(1)), None, "nothing waits");
+    for at in [5, 9, 7] {
+        let kept = waits.keep((HARNESS, session(1)), &input(at, 0));
+        kept.expect("it is written");
+    }
+    assert_eq!(waits.behind(session(1)), Some(stamp(10).at), "{RULES}");
 }
 
 /// How much is read at once has a bound in bytes too, and a large input goes alone.
@@ -396,7 +401,11 @@ fn a_count_goes_after_its_file() {
     let count = file.with_extension(LOST);
     fs::create_dir(&count).expect("a folder in its place");
     assert!(waits.went(session(1), &[stamp(3)]).is_err(), "{RULES}");
-    waits.sync().expect("the daemon removed it");
+    // What comes meanwhile opens a run of its own.
+    waits.keep(of, &input(5, 0)).expect("it is written");
+    assert_eq!(waits.waiting()[0].since, stamp(5).at, "{RULES}");
+    assert!(waits.went(session(1), &[stamp(5)]).is_err(), "{RULES}");
+    is_held(&mut waits);
     assert_eq!(waits.waiting().len(), 1, "{RULES}");
     fs::remove_dir(&count).expect("it is removed");
     let went = waits.went(session(1), &[]);
@@ -426,7 +435,7 @@ fn a_file_that_somebody_removes_once_all_of_it_went_is_no_loss() {
         assert!(waits.went(session(1), &[stamp(1)]).is_err(), "the premise");
         fs::remove_dir(&file).expect("it is removed");
         if is_asked {
-            waits.sync().expect("nothing was lost");
+            is_held(&mut waits);
             assert_eq!(names(&home), [""; 0], "nothing was lost: {RULES}");
         }
         waits.keep(of, &input(5, 0)).expect("it is written");
@@ -536,7 +545,10 @@ fn what_a_write_left_goes_at_the_next_start() {
     for n in [5, 6] {
         adds(&home, session(n), part);
     }
-    Waits::open(home.folder(), BOUNDS);
+    let (_, lines) = Waits::open(home.folder(), BOUNDS);
+    let cut = format!("the last {} bytes", part.len());
+    let cut = lines.iter().filter(|line| line.starts_with(&cut));
+    assert_eq!(cut.count(), 2, "{lines:?}: {RULES}");
     let after = files
         .each_ref()
         .map(|file| fs::read(file).expect("it reads"));
@@ -706,8 +718,8 @@ fn a_write_that_was_cut_at_any_byte_takes_nothing_else_with_it() {
             let held = &whole[..if starts { cut } else { first }];
             fs::write(&file, held).expect("it is cut");
             let (mut waits, lines) = Waits::open(home.folder(), BOUNDS);
-            // With no whole input before it the file goes, and that is a line more.
-            let said = if held.len() > first { 2 - before } else { 0 };
+            // How many bytes are passed over, and that they or their file go.
+            let said = 2 * usize::from(held.len() > first);
             assert_eq!(lines.len(), said, "{lines:?}: {case}");
             assert_eq!(all(&mut waits, session(1)), expected[..before], "{case}");
             if !starts {
@@ -811,6 +823,13 @@ fn each_folder_on_the_way_is_for_the_user_alone() {
     }
 }
 
+/// The disk holds all that waits, and nobody has anything to say of it.
+fn is_held(waits: &mut Waits) {
+    let unsynced = waits.sync();
+    assert_eq!(unsynced.says, [""; 0], "{RULES}");
+    assert_eq!(unsynced.of, BTreeSet::new(), "{RULES}");
+}
+
 /// Whoever removes the place where an input stood before asks for a sync first, and is told where the disk does not hold what
 /// came since the last one. What it holds already is not asked for again.
 #[test]
@@ -822,10 +841,10 @@ fn a_sync_says_whether_the_disk_holds_what_came_since_the_last_one() {
         assert_eq!(kept.expect("it is written"), Kept::Waits);
     };
     keeps(&mut waits, 1);
-    waits.sync().expect("the disk holds it");
+    is_held(&mut waits);
     let aside = home.folder().join("aside");
     std::fs::rename(file(&home, session(1)), &aside).expect("it is away");
-    waits.sync().expect("nothing came since");
+    is_held(&mut waits);
     std::fs::rename(&aside, file(&home, session(1))).expect("it is back");
     keeps(&mut waits, 2);
     std::fs::rename(file(&home, session(1)), &aside).expect("it is away");
@@ -833,24 +852,38 @@ fn a_sync_says_whether_the_disk_holds_what_came_since_the_last_one() {
     // Another one is held all the same.
     let other = waits.keep((HARNESS, session(2)), &input(1, 0));
     other.expect("it is written");
-    assert!(waits.sync().is_err(), "it does not open: {RULES}");
+    for is_first in [true, false] {
+        let unsynced = waits.sync();
+        assert!(unsynced.holds(&input(1, 0).stamp), "{RULES}");
+        assert!(unsynced.holds(&input(2, 0).stamp), "{RULES}");
+        assert_eq!(unsynced.says.len(), usize::from(is_first), "{RULES}");
+    }
     let away = home.folder().join("away");
     std::fs::rename(file(&home, session(2)), &away).expect("it is away");
     // Somebody removed it. That is said once, and what comes again is kept.
     std::fs::remove_dir(file(&home, session(1))).expect("it is removed");
-    let gone = waits.sync().expect_err(RULES).kind();
-    assert_eq!(gone, io::ErrorKind::NotFound, "{RULES}");
+    let gone = waits.sync();
+    assert_eq!(gone.says.len(), 1, "{RULES}");
+    assert!(gone.holds(&input(2, 0).stamp), "{RULES}");
     assert_eq!(waits.lost(session(1)), 2, "{RULES}");
-    waits.sync().expect("it was said");
+    is_held(&mut waits);
     assert_eq!(waits.lost(session(2)), 0, "the other was held: {RULES}");
     std::fs::rename(&away, file(&home, session(2))).expect("it is back");
     keeps(&mut waits, 2);
     assert_eq!(waits.lost(session(1)), 2, "it counts on: {RULES}");
-    waits.sync().expect("the disk holds it");
+    is_held(&mut waits);
+    // It did since, so it is said once more.
+    keeps(&mut waits, 3);
+    std::fs::rename(file(&home, session(1)), &away).expect("it is away");
+    std::fs::create_dir(file(&home, session(1))).expect("a folder in its place");
+    assert_eq!(waits.sync().says.len(), 1, "it does not open: {RULES}");
+    std::fs::remove_dir(file(&home, session(1))).expect("it is removed");
+    std::fs::rename(&away, file(&home, session(1))).expect("it is back");
+    is_held(&mut waits);
     // The daemon before may have ended ahead of its sync.
     let mut waits = opened(&home, BOUNDS);
     std::fs::rename(file(&home, session(1)), &aside).expect("it is away");
-    assert!(waits.sync().is_err(), "a start: {RULES}");
+    assert_eq!(waits.sync().says.len(), 1, "a start: {RULES}");
 }
 
 /// Somebody removed the file of a session, and another call finds that ahead of the sync. Whoever asks for the sync hears of it all
@@ -862,16 +895,18 @@ fn a_sync_says_what_another_call_found_to_be_gone() {
         let mut waits = opened(&home, BOUNDS);
         let of = (HARNESS, session(1));
         waits.keep(of, &input(1, 0)).expect("it is written");
-        waits.sync().expect("the disk holds it");
+        is_held(&mut waits);
         fs::remove_file(file(&home, session(1))).expect("it is removed");
         if is_kept {
             waits.keep(of, &input(2, 0)).expect("it is written");
         } else {
             assert_eq!(all(&mut waits, session(1)), [], "{RULES}");
         }
-        let gone = waits.sync().expect_err(RULES).kind();
-        assert_eq!(gone, io::ErrorKind::NotFound, "{RULES}");
-        waits.sync().expect("it was said");
+        let gone = waits.sync();
+        assert_eq!(gone.says.len(), 1, "{RULES}");
+        assert!(gone.holds(&input(1, 0).stamp), "{RULES}");
+        assert!(!gone.holds(&input(2, 0).stamp), "{RULES}");
+        is_held(&mut waits);
         assert_eq!(waits.lost(session(1)), 1, "{RULES}");
     }
 }
@@ -1011,13 +1046,19 @@ fn an_input_of_a_later_build_is_found_where_it_moved() {
 }
 
 /// The disk does not say that it holds the move of the file which has no more than the input of a later build. The file is the new
-/// one all the same, so what goes then and what comes next leaves that input whole.
+/// one all the same. Or it takes no new file, and the old one stands. What goes then and what comes next leaves that input whole
+/// in both.
 #[cfg(unix)]
 #[test]
 fn an_input_of_a_later_build_is_whole_where_a_folder_is_not_synced() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    for is_kept in [false, true] {
+    // A file in the folder opens and moves, and the folder itself does not open; or no file is made in it.
+    let modes = [(0o300, true), (0o500, false)];
+    for ((rights, is_moved), is_kept) in modes
+        .into_iter()
+        .flat_map(|one| [(one, false), (one, true)])
+    {
         let home = Home::new("waits").expect("a home");
         let of = (HARNESS, session(1));
         opened(&home, BOUNDS)
@@ -1029,16 +1070,17 @@ fn an_input_of_a_later_build_is_whole_where_a_folder_is_not_synced() {
         let file = file(&home, session(1));
         let folder = file.parent().expect("its folder");
         let mode = |mode| fs::set_permissions(folder, fs::Permissions::from_mode(mode));
-        // A file in it opens and moves, and the folder itself does not open.
-        mode(0o300).expect("it does not list");
+        mode(rights).expect("its rights are set");
         let went = waits.went(session(1), &[stamp(1)]);
-        mode(0o700).expect("it lists");
+        mode(0o700).expect("its rights are set");
         assert!(went.is_err(), "the premise");
-        assert_eq!(fs::read(&file).expect("it reads"), later, "the premise");
+        let there = fs::read(&file).expect("it reads");
+        assert_eq!(there == later, is_moved, "the premise");
+        assert!(there.ends_with(&later), "{RULES}");
         if is_kept {
             waits.keep(of, &input(5, 0)).expect("it is written");
             let whole = fs::read(&file).expect("it reads");
-            assert!(whole.starts_with(&later), "{RULES}");
+            assert!(whole.starts_with(&there), "{RULES}");
             assert_eq!(times(&all(&mut waits, session(1))), [5], "{RULES}");
         }
         let went = waits.went(session(1), &[stamp(5)]);
@@ -1139,4 +1181,249 @@ fn the_spool_beside_them_knows_nothing_of_what_waits() {
 
 fn spool_bound(bytes: u64) -> super::super::spool::Bound {
     super::super::spool::Bound { bytes }
+}
+
+/// A line for a file that does not read says which file, also where that is the one that counts what was lost. Beside the lines of
+/// a start, which tell of files that read as well, those of what does not read now can be had alone.
+#[test]
+fn what_does_not_read_is_named_and_told_apart() {
+    let home = Home::new("waits").expect("a home");
+    let mut waits = opened(&home, BOUNDS);
+    for n in 1..=3 {
+        let kept = waits.keep((HARNESS, session(n)), &input(i64::from(n), 0));
+        kept.expect("it is written");
+    }
+    drop(waits);
+    let log = file(&home, session(1));
+    fs::rename(&log, home.folder().join("aside")).expect("it is away");
+    fs::create_dir(&log).expect("a folder in its place");
+    let count = file(&home, session(2)).with_extension(LOST);
+    fs::create_dir(&count).expect("a folder in its place");
+    adds(&home, session(3), &of_later());
+    let (mut waits, lines) = Waits::open(home.folder(), BOUNDS);
+    let unread = waits.does_not_read();
+    assert_eq!((lines.len(), unread.len()), (3, 2), "{lines:?}: {RULES}");
+    for (line, place) in unread.iter().zip([&log, &count]) {
+        assert!(
+            line.contains(&place.display().to_string()),
+            "{line}: {RULES}"
+        );
+        assert!(lines.contains(line), "{line}: {RULES}");
+    }
+    let places: Vec<_> = waits
+        .unread()
+        .map(|(of, place)| (of, place.to_owned()))
+        .collect();
+    assert_eq!(
+        places,
+        [(session(1), log), (session(2), count.clone())],
+        "{RULES}"
+    );
+    fs::remove_dir(&count).expect("it is removed");
+    assert_eq!(waits.reads_again(), [""; 0], "{RULES}");
+    assert_eq!(waits.does_not_read(), unread[..1], "{RULES}");
+}
+
+/// One with no stamp of its own is behind all that waited as it came, also where the clock of the daemon was set back since, and
+/// where one behind it was given such a time as well. So it is for the next daemon.
+#[test]
+fn what_is_posted_keeps_its_place_though_the_clock_goes_back() {
+    let home = Home::new("waits").expect("a home");
+    let mut waits = opened(&home, BOUNDS);
+    let mut keeps = |at: i64, is_posted: bool| {
+        let mut one = input(at, 0);
+        let behind = waits.behind(session(1));
+        one.said.order =
+            is_posted.then(|| behind.map_or(one.stamp.at, |behind| behind.max(one.stamp.at)));
+        let kept = waits.keep((HARNESS, session(1)), &one);
+        assert_eq!(kept.expect("it is written"), Kept::Waits, "{RULES}");
+    };
+    // The clock says 50, then 20 and 10.
+    for (at, is_posted) in [(30, false), (50, true), (20, true), (10, true), (40, false)] {
+        keeps(at, is_posted);
+    }
+    for mut waits in [waits, opened(&home, BOUNDS)] {
+        assert_eq!(
+            times(&all(&mut waits, session(1))),
+            [30, 40, 50, 20, 10],
+            "{RULES}"
+        );
+        // Each is known by its stamp, also where it goes behind one of a later time.
+        let has = |at| waits.has(&stamp(at));
+        assert_eq!([10, 20, 30, 40, 50].map(has), [true; 5], "{RULES}");
+        assert_eq!([9, 21, 31, 51].map(has), [false; 4], "{RULES}");
+        let order = |at| {
+            let order = waits.order_of(session(1), &stamp(at));
+            order.expect("it waits").unix_millis() - stamp(at).at.unix_millis()
+        };
+        assert_eq!(
+            [10, 20, 30, 40, 50].map(order),
+            [42, 31, 0, 0, 0],
+            "{RULES}"
+        );
+        assert_eq!(waits.order_of(session(2), &stamp(30)), None, "{RULES}");
+        // Each is let go by its own stamp.
+        let went = waits.went(session(1), &[30, 40, 50, 20].map(stamp));
+        assert_eq!(went.expect("it is let go"), None, "{RULES}");
+        assert_eq!(times(&all(&mut waits, session(1))), [10], "{RULES}");
+    }
+}
+
+/// A hook that the daemon answered comes once more from its shim, which had the answer too late. It is kept behind the first, once,
+/// and each of the two is let go by the same stamp. Of one that its shim answered no second one is kept.
+#[test]
+fn a_hook_that_was_answered_too_late_is_kept_with_what_its_shim_did() {
+    let posted = || {
+        let mut one = input(1, 0);
+        one.said.answered = Some(Answered::Refused);
+        one
+    };
+    let brought = || {
+        let mut one = input(1, 0);
+        one.note.closed = Some("caps".to_owned());
+        one
+    };
+    let cases = [
+        (
+            vec![posted(), brought(), brought(), posted()],
+            vec![posted(), brought()],
+        ),
+        (vec![brought(), posted(), brought()], vec![brought()]),
+    ];
+    for (keeps, expected) in cases {
+        let home = Home::new("waits").expect("a home");
+        let mut waits = opened(&home, BOUNDS);
+        for one in keeps {
+            let kept = waits.keep((HARNESS, session(1)), &one);
+            assert_eq!(kept.expect("it is written"), Kept::Waits, "{RULES}");
+        }
+        for mut waits in [waits, opened(&home, BOUNDS)] {
+            assert_eq!(all(&mut waits, session(1)), expected, "{RULES}");
+        }
+        let mut waits = opened(&home, BOUNDS);
+        for left in (0..expected.len()).rev() {
+            let went = waits.went(session(1), &[stamp(1)]).expect("it is let go");
+            assert_eq!(went.is_none(), left > 0, "{RULES}");
+            assert_eq!(all(&mut waits, session(1)).len(), left, "{RULES}");
+        }
+    }
+}
+
+/// An input of a build that said less of it, for which the module doc says how it reads.
+#[test]
+fn an_input_that_says_less_reads_as_one_that_its_shim_answered() {
+    let home = Home::new("waits").expect("a home");
+    let said = br#"{"kind":"hook","folder":"/work/shop"}"#;
+    let frames = [&said[..], b"2"].map(|body| noted(&stamp(2), &Note::default(), body));
+    adds(
+        &home,
+        session(1),
+        &frames.map(|frame| frame.expect("a frame")).concat(),
+    );
+    let mut waits = opened(&home, BOUNDS);
+    assert_eq!(all(&mut waits, session(1)), [input(2, 0)], "{RULES}");
+    let running: Vec<_> = waits.running(stamp(3).at).into_iter().collect();
+    assert_eq!(running, [(session(1), stamp(2).at)], "{RULES}");
+}
+
+/// Whether a session runs goes by what each input said of it, kept or lost, in the order of their times: an end stands where it
+/// did not go on after that. A start and a reading of its status say neither.
+#[test]
+fn a_session_runs_until_its_end_is_among_what_came() {
+    use Life::{Ended, GoesOn, Unsaid};
+    let none = Bounds {
+        of_one: 0,
+        of_all: 0,
+    };
+    let cases: [(&[(i64, Life)], bool); 6] = [
+        (&[(1, Unsaid)], true),
+        (&[(1, Unsaid), (2, GoesOn), (3, Ended)], false),
+        // The end came first, as out of the spool.
+        (&[(3, Ended), (2, GoesOn), (1, Unsaid)], false),
+        (&[(1, Ended), (2, Unsaid)], false),
+        (&[(1, Ended), (2, GoesOn)], true),
+        (&[(2, Ended), (2, GoesOn)], false),
+    ];
+    for (n, (inputs, runs)) in (0..).zip(cases) {
+        for bounds in [BOUNDS, none] {
+            let home = Home::new("waits").expect("a home");
+            let mut waits = opened(&home, bounds);
+            for (seed, (at, life)) in (0..).zip(inputs) {
+                let mut one = input(*at, 0);
+                one.stamp.seed = [seed; SEED_BYTES];
+                one.said.life = *life;
+                waits
+                    .keep((HARNESS, session(1)), &one)
+                    .expect("it is written");
+            }
+            for mut waits in [waits, opened(&home, bounds)] {
+                let running = !waits.running(stamp(9).at).is_empty();
+                let unended = !waits.unended().is_empty();
+                assert_eq!((running, unended), (runs, runs), "{n}, {bounds:?}: {RULES}");
+            }
+        }
+    }
+}
+
+/// A session of which nothing was heard for an hour runs no more, though nobody knows its end. An input from after now, as of a
+/// clock that was ahead, counts from when it was seen first, and no longer than another.
+#[test]
+fn a_session_runs_for_an_hour_after_it_was_heard() {
+    let hour = i64::try_from(QUIET_FOR_MS).expect("a small number");
+    let of = |waits: &mut Waits, at: i64| {
+        waits
+            .running(Timestamp::from_unix_millis(at).expect("a time"))
+            .len()
+    };
+    let home = Home::new("waits").expect("a home");
+    let mut waits = opened(&home, BOUNDS);
+    waits
+        .keep((HARNESS, session(1)), &input(500, 0))
+        .expect("it is written");
+    waits
+        .keep((HARNESS, session(1)), &input(100, 0))
+        .expect("it is written");
+    for (at, runs) in [(500, 1), (499 + hour, 1), (500 + hour, 0), (9 * hour, 0)] {
+        assert_eq!(of(&mut waits, at), runs, "{at}: {RULES}");
+        assert_eq!(waits.unended().len(), 1, "nobody knows its end: {RULES}");
+    }
+    waits
+        .keep((HARNESS, session(1)), &input(20 * hour, 0))
+        .expect("it is written");
+    for (at, runs) in [(9 * hour, 1), (10 * hour - 1, 1), (10 * hour, 0)] {
+        assert_eq!(of(&mut waits, at), runs, "{at}, ahead: {RULES}");
+    }
+
+    // So it is with one of which nothing had room, whatever the order in which that came.
+    let home = Home::new("waits").expect("a home");
+    let no_room = Bounds {
+        of_one: 1,
+        of_all: 1,
+    };
+    let mut waits = opened(&home, no_room);
+    for at in [500, 100] {
+        let kept = waits.keep((HARNESS, session(1)), &input(at, 0));
+        assert_eq!(kept.expect("it is counted"), Kept::Lost, "{RULES}");
+    }
+    for (at, runs) in [(500, 1), (499 + hour, 1), (500 + hour, 0)] {
+        assert_eq!(of(&mut waits, at), runs, "{at}, lost: {RULES}");
+    }
+}
+
+/// Some of a session went to the log. Where nothing that is left says that it goes on, the log says whether it runs.
+#[test]
+fn what_is_left_of_a_session_that_ended_in_the_log_says_not_that_it_runs() {
+    let home = Home::new("waits").expect("a home");
+    let mut waits = opened(&home, BOUNDS);
+    for (at, life) in [(1, Life::GoesOn), (2, Life::Ended), (3, Life::Unsaid)] {
+        let mut one = input(at, 0);
+        one.said.life = life;
+        waits
+            .keep((HARNESS, session(1)), &one)
+            .expect("it is written");
+    }
+    assert!(waits.running(stamp(9).at).is_empty(), "{RULES}");
+    let went = waits.went(session(1), &[stamp(1), stamp(2)]);
+    assert_eq!(went.expect("it is let go"), None, "{RULES}");
+    assert!(waits.running(stamp(9).at).is_empty(), "{RULES}");
 }

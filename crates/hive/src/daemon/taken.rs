@@ -482,10 +482,12 @@ impl Taken {
     /// which pass to the generation that stands; begins a new generation, named after `now`, where
     /// the one that stands is [`HOLD_TICKS`] ticks old or the hooks' own time moved [`TURN_MS`]
     /// past it; and gives the lines that say a write of the record that failed and a file that was
-    /// not removed, since the last such lines (the module doc, How long). A spool that does not
-    /// read forgets nothing until a later tick, and a generation whose file was not removed is
-    /// kept, with its stamps, until a later tick removes it.
-    pub fn forget(&mut self, now: Timestamp) -> Vec<String> {
+    /// not removed, since the last such lines (the module doc, How long). The stamps in
+    /// `waiting`, of the inputs that wait for their folder (`waits.rs`), pass on too. A spool that does
+    /// not read forgets nothing until a later tick, and so does a `waiting` of `None`, where nobody
+    /// knows them now. A generation whose file was not removed is kept, with its stamps, until a later
+    /// tick removes it.
+    pub fn forget(&mut self, now: Timestamp, waiting: Option<HashSet<Stamp>>) -> Vec<String> {
         let now = now.unix_millis();
         self.ticks = self.ticks.saturating_add(1);
         let ticks = self.ticks;
@@ -510,7 +512,8 @@ impl Taken {
                 .map(|hooks| hooks.into_iter().map(|hook| hook.stamp).collect()),
             None => Some(HashSet::new()),
         };
-        if let Some(spooled) = spooled {
+        if let (Some(mut spooled), Some(waiting)) = (spooled, waiting) {
+            spooled.extend(waiting);
             // Written to the generation that stands before the files of their own go.
             let passed: Vec<(Stamp, Option<Position>)> = self
                 .held
