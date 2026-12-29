@@ -234,7 +234,7 @@ mod tests {
     use super::*;
     use crate::daemon::spool::{Note, SPOOL, UNREAD};
     use crate::daemon::stamp::{SEED_BYTES, Stamp};
-    use crate::daemon::waits::{Bounds, Input, Kept, Kind, Said};
+    use crate::daemon::waits::{Bounds, Input, Kept, Said};
     use crate::doctor::testing::Fake;
 
     const HARNESS: &str = "claude-code";
@@ -250,6 +250,12 @@ mod tests {
             .expect("a session")
     }
 
+    /// What is said of a hook whose session waits for `folder`, and nothing more, as its file holds it.
+    fn said(folder: &str) -> Said {
+        let said = serde_json::json!({"kind": "hook", "folder": folder});
+        serde_json::from_value(said).expect("it reads")
+    }
+
     /// Input `n` of a session comes at that minute, for a folder of that name.
     fn comes(home: &Home, bounds: Bounds, of: SessionId, (n, folder): (i64, &str)) -> Kept {
         let (mut waits, _) = Waits::open(home.folder(), bounds);
@@ -258,12 +264,7 @@ mod tests {
                 at: at(n),
                 seed: [u8::try_from(n).expect("a small number"); SEED_BYTES],
             },
-            said: Said {
-                kind: Kind::Hook,
-                folder: folder.to_owned(),
-                by_key: false,
-                decided: Vec::new(),
-            },
+            said: said(folder),
             note: Note::default(),
             body: b"{}".to_vec(),
         };
@@ -383,8 +384,8 @@ mod tests {
         );
     }
 
-    /// Where the files of sessions that wait do not read, each is said with its place and the error, a few of them by name. No
-    /// drive helps there, so the advice speaks of none, and nobody asks the daemon.
+    /// Where the files of sessions that wait do not read, each is said with its place and the error, a few of them by name. So
+    /// is their folder where it does not list. No drive helps there, so the advice speaks of none, and nobody asks the daemon.
     #[test]
     fn a_file_of_a_session_that_waits_and_does_not_read_is_named() {
         let home = Home::new("doctor-spool-unread").expect("a home of the test");
@@ -424,6 +425,28 @@ mod tests {
         assert!(five.contains(&place(3).display().to_string()), "{five}");
         assert!(!five.contains(&place(4).display().to_string()), "{five}");
         assert!(five.ends_with("; and 2 more"), "{five}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let mode = |mode| fs::set_permissions(&of, fs::Permissions::from_mode(mode));
+            mode(0o000).expect("it does not list");
+            let refused = fs::read_dir(&of).err();
+            let folder = found();
+            mode(0o700).expect("it lists");
+            // The rights hold back no root.
+            if let Some(error) = refused {
+                assert_eq!(folder.state, State::Warn);
+                assert_eq!(
+                    folder.says,
+                    format!(
+                        "no hook lies aside unread; 1 file or folder of sessions that wait does not read; the sessions that wait for their folder do not list now, {}: {error}",
+                        of.display()
+                    )
+                );
+            }
+        }
     }
 
     /// The check asks the daemon of the home for the folders: one that answers with sessions that wait has them named.
