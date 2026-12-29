@@ -3428,9 +3428,9 @@ fn an_ask_from_before_that_comes_back_late_takes_nothing_from_the_next_one() {
 }
 
 /// A vault that counts how often its files are looked at.
-struct Looked {
-    vault: Arc<Told>,
-    looks: Arc<AtomicUsize>,
+pub(super) struct Looked {
+    pub(super) vault: Arc<Told>,
+    pub(super) looks: Arc<AtomicUsize>,
 }
 
 impl Guarded for Looked {

@@ -3,9 +3,10 @@
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use hive_adapter::{HarnessVersion, Tree};
+use hive_api::contract::views::{Installation, SessionThatWaits, SessionsThatWait, WAIT_MOST};
 use hive_api::server::Answer;
 use hive_core::body::BodyRef;
 use hive_core::event::Source;
@@ -27,7 +28,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::cli::hook::HARNESS_VERSION;
-use crate::daemon::hub::asked::{Launched, WITHIN, no_bash, one_rule};
+use crate::daemon::hub::asked::{Launched, Looked, WITHIN, no_bash, one_rule};
 use crate::daemon::hub::testing::{
     COMMITS, Cutting, Hubbed, NOT_COMMITTED, PORT, hub_over, hub_with,
 };
@@ -44,6 +45,8 @@ use crate::daemon::spool::Note;
 use crate::daemon::stamp::{SEED_BYTES, STAMP, Stamp};
 use crate::daemon::taken::HOLD_TICKS;
 use crate::daemon::waits::{BOUNDS, Bounds};
+use crate::sanitizer::guards::HomeGuards;
+use crate::sanitizer::tests::{HANDLE, Told, VALUE, guarding};
 
 /// Where the rules are stated.
 const RULES: &str = "the module docs of crates/hive/src/daemon/waits.rs and hub/waiting.rs";
@@ -189,6 +192,27 @@ impl Node {
         // What a reader brings stands before the next one comes.
         self.case.is_at_rest();
         answer
+    }
+
+    /// The sessions that wait, as the daemon tells the person of them.
+    fn told(&mut self) -> Option<SessionsThatWait> {
+        let token = self.hub.token.clone();
+        let answer = self.hub.ask("GET", "/v1/installation", &token, &[], b"");
+        let installation: Installation =
+            serde_json::from_slice(&answer.body).expect("the installation");
+        installation.waits
+    }
+
+    /// The vault of the home guards [`VALUE`] from now on.
+    fn has_a_vault(&mut self) {
+        let (sanitizer, ..) = guarding();
+        self.is_guarded_by(sanitizer);
+    }
+
+    fn is_guarded_by(&mut self, sanitizer: HomeSanitizer) {
+        sanitizer.ready();
+        let guards = Arc::new(HomeGuards::new(sanitizer.clone()));
+        self.hub.hub.guarded_by(sanitizer, guards);
     }
 
     /// Hands what waits to the log where its folder answers, as the drain does, and gives how many inputs went.
@@ -2255,4 +2279,189 @@ fn a_part_whose_folder_is_known_no_more_by_the_end_of_its_job_is_left() {
     assert!(slow.was(), "the premise");
     node.case.is_at_rest();
     assert!(node.imports(), "{RULES}");
+}
+
+/// The person hears of each session that waits, of the one that waits longest first, until it is in the log. No list shows it
+/// before that.
+#[test]
+fn the_installation_names_the_sessions_that_wait() {
+    let bounds = Bounds {
+        of_one: 1_500,
+        of_all: 3_000,
+    };
+    let mut node = Node::within(Some(GIVES_UP), bounds);
+    node.has_a_vault();
+    assert_eq!(node.told(), None, "{RULES}");
+    let (first, second) = (hooks(OTHER, AWAY), hooks(SESSION, AWAY));
+    node.posts(1, &first[0]);
+    for (n, hook) in (2..).zip(&second) {
+        node.posts(n, hook);
+    }
+    let (kept, lost) = node.waits();
+    let waits = node.hub.hub.waits().expect("the sessions that wait");
+    let waiting = lock(&waits).waiting();
+    drop(waits);
+    let of = |at: usize, n: i64, (kept, lost): (usize, u64)| SessionThatWaits {
+        session: waiting[at].session,
+        harness: HARNESS.to_owned().try_into().expect("a name"),
+        folder: Some(Folder::new(AWAY).expect("a folder")),
+        since: stamp(n).at,
+        kept: u32::try_from(kept).expect("a small number"),
+        lost: (lost > 0).then(|| u32::try_from(lost).expect("a small number")),
+    };
+    assert!(lost > 0, "the premise");
+    let both = SessionsThatWait {
+        count: 2,
+        first: vec![of(0, 1, (1, 0)), of(1, 2, (kept - 1, lost))],
+    };
+    assert_eq!(node.told(), Some(both), "{RULES}");
+    node.is_back();
+    node.goes_on();
+    assert_eq!(node.told(), None, "{RULES}");
+}
+
+/// A folder is named to the person where the sanitizer passes its name. One that holds a value of the vault or looks like a
+/// secret is not, also where the vault came to hold it after the session began to wait, and none is while nobody can say it. The
+/// session is told of all the same. What looks like a secret in a hook is read as no folder, so that one waits only where its
+/// pattern came later.
+#[test]
+fn a_folder_that_waits_is_named_where_the_sanitizer_passes_it() {
+    let looks_like_a_token = format!("ghp_{}", "aB3dE6".repeat(6));
+    // Nobody takes so many layers off a name, so it is not searched to its end.
+    let in_layers = format!("%{}", "25".repeat(24));
+    // Whether a vault stands before the hook and after it.
+    let cases = [
+        ("till", [true, true], true),
+        ("till", [false, true], true),
+        ("till", [false, false], false),
+        (VALUE, [true, true], false),
+        (VALUE, [false, true], false),
+        (&looks_like_a_token, [false, true], false),
+        (&in_layers, [false, true], false),
+    ];
+    for (name, [before, after], is_named) in cases {
+        let folder = format!("{AWAY}/{name}");
+        let mut node = Node::new(Some(GIVES_UP));
+        node.case.disk.turns(&folder, Some(GIVES_UP));
+        if before {
+            node.has_a_vault();
+        }
+        node.posts(1, &hooks(SESSION, &folder)[0]);
+        if after && !before {
+            node.has_a_vault();
+        }
+        let told = node.told();
+        let told = told.unwrap_or_else(|| panic!("the session waits, {before}, {after}"));
+        assert_eq!((told.count, told.first.len()), (1, 1), "{RULES}");
+        let named = told.first[0].folder.as_ref().map(Folder::as_str);
+        assert_eq!(named, is_named.then_some(&*folder), "{RULES}");
+    }
+}
+
+/// While the vault gives no values, and while one that changed is not read yet, nobody can say of a name that it holds none of
+/// them. So no folder is named then, and the session is told of all the same.
+#[test]
+fn no_folder_is_named_while_nobody_knows_the_values_of_the_vault() {
+    let mut node = Node::new(Some(GIVES_UP));
+    let (sanitizer, vault, _) = guarding();
+    node.is_guarded_by(sanitizer.clone());
+    node.posts(1, &hooks(SESSION, AWAY)[0]);
+    let mut named = || {
+        let told = node.told().expect("the session waits");
+        assert_eq!((told.count, told.first.len()), (1, 1), "{RULES}");
+        told.first[0].folder.is_some()
+    };
+    assert!(named(), "the premise");
+    vault.closes(Some("the store of the system is locked"));
+    vault.guards(&[(HANDLE, VALUE)]);
+    assert!(!named(), "it changed and is not read yet: {RULES}");
+    sanitizer.ready();
+    assert!(!named(), "it is closed: {RULES}");
+    vault.closes(None);
+    vault.guards(&[(HANDLE, VALUE)]);
+    sanitizer.ready();
+    assert!(named(), "{RULES}");
+}
+
+/// The person asks often, and under the lock of the hub. So the files of the vault are looked at once for all the names.
+#[test]
+fn the_vault_is_looked_at_once_for_all_the_folders() {
+    let looks = Arc::new(AtomicUsize::new(0));
+    let vault = Arc::new(Told::default());
+    vault.guards(&[(HANDLE, VALUE)]);
+    let looked = Looked {
+        vault,
+        looks: Arc::clone(&looks),
+    };
+    let mut node = Node::new(Some(GIVES_UP));
+    let clock = node.case.own_clock();
+    node.is_guarded_by(HomeSanitizer::over(Box::new(looked), Arc::new(clock)));
+    let mut of_one_question = |waiting: usize| {
+        let before = looks.load(Ordering::SeqCst);
+        let told = node.told().map_or(0, |told| {
+            assert!(told.first.iter().all(|one| one.folder.is_some()), "{RULES}");
+            told.first.len()
+        });
+        let after = looks.load(Ordering::SeqCst);
+        assert_eq!(told, waiting, "the premise");
+        for n in told..told + 3 {
+            let session = format!("7b1c2d3e-0000-4000-8000-{n:012}");
+            let n = i64::try_from(n).expect("a small number");
+            node.posts(n + 1, &hooks(&session, AWAY)[0]);
+        }
+        after - before
+    };
+    let without = of_one_question(0);
+    assert_eq!(
+        [3, 6].map(&mut of_one_question),
+        [without + 1; 2],
+        "{RULES}"
+    );
+}
+
+/// The first input of a session has no room, and one behind it does. The person is told since when the session waits, and not
+/// since when something of it is kept. The order goes by the same time.
+#[test]
+fn a_session_waits_since_its_first_input_also_where_that_one_is_lost() {
+    let bounds = Bounds {
+        of_one: 1_500,
+        of_all: 3_000,
+    };
+    let mut node = Node::within(Some(GIVES_UP), bounds);
+    let mut start = hooks(SESSION, AWAY).swap_remove(0);
+    let small = start.clone();
+    start["more"] = "a".repeat(2_000).into();
+    node.posts(1, &start);
+    node.posts(2, &hooks(OTHER, AWAY)[0]);
+    node.posts(3, &small);
+    let told = node.told().expect("both wait");
+    let told = told.first.iter().map(|one| (one.since, one.kept, one.lost));
+    let expected = [(stamp(1).at, 1, Some(1)), (stamp(2).at, 1, None)];
+    assert_eq!(told.collect::<Vec<_>>(), expected, "{RULES}");
+}
+
+/// The list has a bound and the count has none. A session whose file does not read is counted, since it waits, and nobody
+/// knows more of it.
+#[test]
+fn every_session_that_waits_is_counted() {
+    let mut node = Node::new(Some(GIVES_UP));
+    let count = WAIT_MOST + 2;
+    for n in 0..count {
+        let session = format!("7b1c2d3e-0000-4000-8000-{n:012}");
+        let n = i64::try_from(n).expect("a small number");
+        node.posts(n + 1, &hooks(&session, AWAY)[0]);
+    }
+    let waits = node.hub.hub.waits().expect("the sessions that wait");
+    let last = lock(&waits).waiting()[0].session;
+    drop(waits);
+    let folder = node.home.folder().join("spool").join(HARNESS).join("waits");
+    let file = folder.join(format!("{last}.log"));
+    std::fs::remove_file(&file).expect("it is removed");
+    std::fs::create_dir(&file).expect("a folder in its place");
+    let (waits, _) = Waits::open(node.home.folder(), BOUNDS);
+    let mut node = Node::with(node.home, Some(GIVES_UP), waits);
+    let told = node.told().expect("some wait");
+    let counted = (told.count as usize, told.first.len());
+    assert_eq!(counted, (count, WAIT_MOST), "{RULES}");
+    assert!(told.first.iter().all(|one| one.session != last), "{RULES}");
 }
