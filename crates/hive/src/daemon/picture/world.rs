@@ -41,7 +41,7 @@ use hive_core::time::Timestamp;
 use hive_registry::file::{Files, Item, MARKS, NotAFile, Stamp, Standing, Whose};
 use hive_store::ingest::places::{Resolution, Resolve};
 
-use super::asked::{Answer, Question, Refused, Why};
+use super::asked::{Answer, Question, Refused, Way, Why};
 use super::{WITHIN, lock};
 pub(super) use disk::Here;
 use disk::{Disk, When};
@@ -119,13 +119,13 @@ pub(super) fn is_silence(error: &io::Error) -> bool {
 }
 
 /// Why nobody knows of something that is not there.
-pub(super) const NO_WAY: &str = "the way to it is not there";
+pub(super) const NO_WAY: Way = Way::IsNotThere;
 
 /// Why nobody knows where a folder lies that is there, and of which the driver gives no final path. No waiting brings one.
 const NAMELESS: &str = "it is there, and its driver gives no final path for it";
 
 /// Why nobody knows what lies behind a link whose end is not there.
-pub(super) const NOWHERE: &str = "a link leads there, and nothing is there";
+pub(super) const NOWHERE: Way = Way::LeadsToNothing;
 
 /// What the files say of a path to which a link leads that is not followed.
 const ELSEWHERE: &str = "a link that lies in a repository leads the way to it elsewhere";
@@ -219,7 +219,10 @@ impl World {
             Question::Named(_, beside) => By::File(beside.clone()),
             // Whoever walks by himself judged it beside the file. From there on it is asked for beside itself.
             Question::Stands(path) => Folder::new(path).map_or(By::Checkout, By::File),
-            Question::Resolve(_) | Question::Reported(_) | Question::Canonical(_) => By::Given,
+            Question::Reported(folder) => {
+                (folder.file()).map_or(By::Given, |file| By::File(file.clone()))
+            }
+            Question::Resolve(_) | Question::Canonical(_) => By::Given,
             Question::Items(_)
             | Question::Entries(_)
             | Question::Stamp(_)
@@ -521,7 +524,7 @@ impl<'a> Steps<'a> {
                     Stood::Nothing
                 }
                 // Nothing is known of what it leads to but that nothing is there now.
-                Err(why) if why.words() != NOWHERE => return Err(why),
+                Err(why) if !why.is_behind_a_link() => return Err(why),
                 _ => Stood::Nothing,
             };
             is_lost |= stood == Stood::Nothing;

@@ -522,10 +522,10 @@ use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::time::Timestamp;
 use hive_orch::timers::drive::{Answer as JobAnswer, Outside};
 use hive_orch::timers::plan::LOOK_EVERY;
-use hive_registry::file::Disk as FilesOnDisk;
+use hive_registry::file::{Disk as FilesOnDisk, Files, Whose as WhoseLinks};
 use hive_store::contract::{Reader, Store, StoreError};
 use hive_store::ingest::Ingest;
-use hive_store::ingest::places::Disk;
+use hive_store::ingest::places::{Disk, Resolve};
 use hive_store::log::writer::{GROUP_MOST, Log, Running};
 use hive_store::sqlite::local::Roots;
 use hive_store::sqlite::{OpenError, Opened, SqliteStore};
@@ -559,6 +559,7 @@ use super::logs::{Rotating, Rotation, Stamped, says};
 use super::memory::GivesBack;
 use super::parts::{self, Part, Stands, With};
 use super::paths::Own;
+use super::picture::{Person, Picture};
 use super::placing::desk::Desk;
 use super::placing::laid::{self, Call, Laid, SoFar};
 use super::placing::step::holds_from;
@@ -1052,6 +1053,7 @@ fn start_from(
         .store
         .take()
         .ok_or_else(|| io::Error::other("the store of the start is gone"))?;
+    let picture = picture_of(person_of(&config.home, watching.as_ref()), &clock);
     let mut hub = Hub::folding(
         Parts {
             store,
@@ -1089,6 +1091,8 @@ fn start_from(
     hub.keep_watch(&config.home);
     // The scheduler, over the book that the projections read (the module doc, The serving).
     hub.schedule(&config.home, started_at, Arc::new(NotJoined));
+    // What a part reads in a file goes by what readers of their own read of the disk (`picture.rs`).
+    hub.go_by(&picture);
     // A session that starts below a checkout has the registry add the checkout before its run is
     // filed (`defined.rs`, A checkout that a session starts in).
     if let Some(watching) = &watching {
@@ -2056,6 +2060,9 @@ impl Drain {
             |taken| once_synced(&self.hub, taken),
         );
         self.learn();
+        if let Some(leaving) = with_the_turn(&self.hub, |_| false, |hub| hub.leaving()) {
+            leaving.asks_again();
+        }
         drained
     }
 
@@ -4505,6 +4512,30 @@ enum Again {
     Room(Box<(Option<Ahead>, Option<Deadline>, Answer)>),
 }
 
+/// Whose the node of the daemon of `home` is, by the word of the registry where the start loaded one: the picture and the ingest
+/// then judge one link alike.
+fn person_of(home: &Path, watching: Option<&Watching>) -> Person {
+    let mut homes = vec![home.to_owned()];
+    homes.extend(home.canonicalize());
+    homes.dedup();
+    let whose = watching.map_or_else(|| WhoseLinks::at_home(home, None), Watching::whose);
+    Person { homes, whose }
+}
+
+/// The picture of the disk of this node, which is that of `person`.
+fn picture_of(person: Person, clock: &Arc<dyn Clock>) -> Picture {
+    let files = Arc::new(hive_registry::file::Disk);
+    // Of the folder of a session nothing is needed but where it lies, which whoever looks asks for himself.
+    let nothing_else = Arc::new(|_: &Path, _: &dyn Files, _: &dyn Resolve| ());
+    Picture::new(
+        files,
+        Arc::new(Disk),
+        nothing_else,
+        person,
+        Arc::clone(clock),
+    )
+}
+
 /// What the files of the place say for the hook `body` to `path`, where it is of a call of a worker about
 /// which the rules ask the router: read before the hub takes the hook, on a thread that may block and
 /// with no lock held (`placing/laid.rs`). What is not read in the time that the hook has, which came at `since`,
@@ -6136,6 +6167,7 @@ mod tests {
     mod scans;
     mod turned;
     mod unread;
+    mod waited;
 
     /// The wait of each step of a request of a test, a socket timeout: far past what a step takes.
     const WAIT: Duration = Duration::from_secs(30);

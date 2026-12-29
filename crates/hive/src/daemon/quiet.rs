@@ -59,6 +59,9 @@
 //!   grew while no daemon ran is read at that first look, which saw no growth, and is read whole at
 //!   the next whole look, where its last event alone says whether it is quiet. A folder put on the
 //!   list while the daemon runs is so too: the look that first reads its transcripts saw no growth.
+//! - **A transcript that waits.** Lines that name a folder which gives no answer are read once it does
+//!   (`hub/waiting.rs`), and the look that leaves them is whole for every other session. One of which
+//!   such lines stand unread is never read whole ([`Look::left`]), however long that lasts.
 //! - **A look that is not whole.** A tick whose part the keeper refused, as at a stop, ended before
 //!   it read every transcript, and one whose list of folders did not read, or that found a listed
 //!   folder refused or unreadable, did not look at the transcripts under it: so it says nothing of
@@ -150,6 +153,9 @@ pub struct Look {
     /// no line: at a whole look, read to their end. The first tick after a start finds so every
     /// session whose transcripts did not grow while no daemon ran.
     pub found: BTreeSet<String>,
+    /// The harness's ids of the sessions of which a transcript, or the rest of one, stands unread since the folder of a session
+    /// in it gives no answer (`hub/waiting.rs`). The look may be whole all the same.
+    pub left: BTreeSet<String>,
     /// When the tick began, on the clock of the daemon.
     pub began: Timestamp,
     /// When it ended.
@@ -225,6 +231,8 @@ pub struct Quiet {
     /// the importer followed since the start, as the importer holds the progress of each of their
     /// transcripts.
     followed: BTreeSet<(String, String)>,
+    /// The sessions of which the last look of their harness left a transcript unread ([`Look::left`]).
+    left: BTreeSet<(String, String)>,
 }
 
 impl Quiet {
@@ -232,6 +240,10 @@ impl Quiet {
     pub fn take(&mut self, look: Look) {
         self.looks = self.looks.saturating_add(1);
         let count = self.looks;
+        self.left.retain(|(harness, _)| *harness != look.harness);
+        let left = look.left.into_iter();
+        self.left
+            .extend(left.map(|session| (look.harness.clone(), session)));
         for session in look.grown {
             let key = (look.harness.clone(), session);
             // The first look that reads a session sees no growth.
@@ -280,8 +292,9 @@ impl Quiet {
             .iter()
             .filter_map(|((harness, session), held)| {
                 let whole = self.whole.get(harness)?;
-                if whole.count < held.whole_from {
-                    // Not read whole: no whole look came after the last that read on in it.
+                let is_left = self.left.contains(&(harness.clone(), session.clone()));
+                if is_left || whole.count < held.whole_from {
+                    // Not read whole: a line of it waits, or no whole look came after the last that read on in it.
                     return None;
                 }
                 // The hour runs from the later of its last event and the last growth seen.
@@ -306,11 +319,12 @@ impl Quiet {
     /// Whether a look of the importer read on in the transcripts of a session, by its harness and
     /// the harness's id of it, or first found them, after `since` (`Held::grew`): whether its
     /// transcripts moved since then, as far as the importer sees them (`unseen.rs`). The first look
-    /// after a start counts, as what it reads grew while no daemon ran.
+    /// after a start counts, as what it reads grew while no daemon ran. One of which a transcript stands
+    /// unread may have moved at any time.
     pub fn moved_since(&self, harness: &str, session: &str, since: Timestamp) -> bool {
-        self.held
-            .get(&(harness.to_owned(), session.to_owned()))
-            .is_some_and(|held| held.grew > since)
+        let of = (harness.to_owned(), session.to_owned());
+        let grew = self.held.get(&of).map(|held| held.grew);
+        self.left.contains(&of) || grew.is_some_and(|grew| grew > since)
     }
 
     /// Whether a whole look of the importer of `harness` came since the start (`unseen.rs`, The

@@ -74,6 +74,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::diagnostics::Diagnostics;
+use super::picture::{NotRead, Picture, Reported};
 use super::placing::came::Came;
 use super::ruled::{self, LaunchesNow};
 use super::stamp::Stamp;
@@ -100,6 +101,10 @@ pub(crate) struct JobDoor {
     folders: BTreeMap<Folder, Folder>,
     /// The file system of the node, which is asked about the folders as they came.
     places: Arc<dyn Resolve>,
+    /// What was read of it last, by which a job goes in its place where the daemon keeps it (`hub/waiting.rs`).
+    picture: Option<Picture>,
+    /// The first folder of which the picture knew nothing as the job asked for it.
+    unknown: Arc<OnceLock<NotRead>>,
     /// The folder of the file out of which the input comes: a folder that the input names is asked for
     /// beside it alone. `None` for what a session says that runs on this node.
     file: Option<Folder>,
@@ -323,6 +328,8 @@ impl JobDoor {
             whole: false,
             folders: BTreeMap::new(),
             places: Arc::new(Disk),
+            picture: None,
+            unknown: Arc::default(),
             file: None,
             said: None,
             unchecked: OnceLock::new(),
@@ -340,6 +347,66 @@ impl JobDoor {
     pub(crate) fn resolving(mut self, places: &Arc<dyn Resolve>) -> Self {
         self.places = Arc::clone(places);
         self
+    }
+
+    /// This door for a job of the writer, which asks no disk where there is a `picture` of it.
+    pub(crate) fn seeing(mut self, picture: Option<&Picture>) -> Self {
+        self.picture = picture.cloned();
+        self.unknown = Arc::default();
+        self
+    }
+
+    /// Whether everything is known that the job asked for through this door or a copy of it. What it made of the rest is
+    /// not to be kept.
+    ///
+    /// # Errors
+    ///
+    /// The first folder of which nobody knows.
+    pub(crate) fn is_known(&self) -> Result<(), StoreError> {
+        match self.unknown.get() {
+            Some(not) => Err(StoreError::new(not.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// What the disk says of `folder`, the folder of a session as the log holds it.
+    ///
+    /// # Errors
+    ///
+    /// Where nobody knows. Of a folder out of a file that is where no answer came yet, also since nobody asked: the file is
+    /// there still when one comes. A folder that the system gave up, or where nothing is, is placed by its text, as an input of
+    /// that kind has nobody who waits for it.
+    pub(crate) fn placed(&self, folder: &Folder) -> Result<Resolution, NotRead> {
+        let folder = self.real(folder);
+        let said = match (&self.picture, &self.file) {
+            (Some(picture), Some(file)) => {
+                let folder = Reported::in_a_transcript(folder.clone(), file.clone());
+                match picture.reported(&folder) {
+                    Ok(known) => known.given,
+                    // The search of the ingest has no error: of such a folder it says that none is there.
+                    Err(NotRead { why: Some(why), .. }) if why.is_of_the_disk() => {
+                        Resolution::default()
+                    }
+                    Err(not) => return Err(not),
+                }
+            }
+            (Some(picture), None) => picture.placed(folder)?.given,
+            (None, Some(file)) => self.places.resolve_named(folder, file),
+            (None, None) => self.places.resolve(folder),
+        };
+        self.keeps_all(&said);
+        Ok(said)
+    }
+
+    /// Whether `folder`, of which [`JobDoor::placed`] knows nothing, gives no answer now, and not only none yet.
+    pub(crate) fn is_silent(&self, folder: &Folder) -> bool {
+        let folder = self.real(folder).clone();
+        self.picture.as_ref().is_some_and(|picture| {
+            picture.is_silent(&match &self.file {
+                Some(file) => Reported::in_a_transcript(folder, file.clone()),
+                None => Reported::by_a_hook(folder),
+            })
+        })
     }
 
     /// This door for an input out of a file in the folder `file`, where it is given.
@@ -1018,13 +1085,11 @@ impl Resolve for JobDoor {
     }
 
     fn resolve(&self, folder: &Folder) -> Resolution {
-        let folder = self.real(folder);
-        let said = match &self.file {
-            Some(file) => self.places.resolve_named(folder, file),
-            None => self.places.resolve(folder),
-        };
-        self.keeps_all(&said);
-        said
+        self.placed(folder).unwrap_or_else(|not| {
+            // The job fails for it at its end ([`JobDoor::is_known`]).
+            let _ = self.unknown.set(not);
+            Resolution::default()
+        })
     }
 }
 

@@ -34,6 +34,7 @@ use super::{
 use crate::cli::hook::HARNESS_VERSION;
 use crate::daemon::ends::Ends;
 use crate::daemon::keep::testing::Holding;
+use crate::daemon::picture::tests::Case;
 use crate::daemon::placing::came::Came;
 use crate::daemon::router::{NoPolicies, Policies};
 use crate::daemon::served::{Command, Decided, Handing, Through, Write as _, Writing};
@@ -342,6 +343,38 @@ fn what_a_transcript_a_status_line_and_telemetry_bring_is_masked() {
             assert_eq!(held, (!guarded, guarded), "{way}: {texts:?}");
         }
     }
+}
+
+/// A part whose folder nobody knows yet is handed again (`hub/waiting.rs`). What was withheld of it is said once, as it is taken.
+#[test]
+fn what_is_withheld_of_a_part_that_is_left_is_said_once() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let mut hubbed = hubbed(Vec::new(), Some(guard()));
+    let case = Case::with(["/srv/shop"]);
+    hubbed.hub.go_by(&case.picture);
+    let queue = hubbed.hub.own_queue();
+    let line = json!({
+        "type": "user",
+        "uuid": "019af463-8f9b-7001-8203-040506070801",
+        "parentUuid": null,
+        "isSidechain": false,
+        "sessionId": "019af463-8f9b-7001-8203-040506070802",
+        "timestamp": "2029-12-31T00:00:00.000Z",
+        "cwd": "/srv/shop",
+        "version": tested,
+        "message": { "role": "user", "content": format!("\\{}", "x5c".repeat(40)) },
+    });
+    let (_, said) = as_a_part(hubbed, |through| {
+        [false, true].map(|is_taken| {
+            let mut handing = handing(Source::TranscriptImport, format!("{line}\n"));
+            handing.file =
+                Some(hive_core::event::workspace::Folder::new("/home/ada").expect("one"));
+            assert_eq!(through.hand(handing).is_ok(), is_taken);
+            case.is_at_rest();
+            queue.taken().contains("was read in part")
+        })
+    });
+    assert_eq!(said, [false, true]);
 }
 
 /// A standing rule answers in the folder in which its item was asked, and the disk is asked about that one. So the

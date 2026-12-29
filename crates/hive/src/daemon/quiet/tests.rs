@@ -29,6 +29,7 @@ fn look(began: u64, grown: &[&str], whole: bool) -> Look {
         harness: HARNESS.to_owned(),
         grown: grown.iter().map(|session| (*session).to_owned()).collect(),
         found: BTreeSet::new(),
+        left: BTreeSet::new(),
         began: minute(began),
         ended: minute(began + 1),
         whole,
@@ -120,6 +121,34 @@ fn only_a_whole_look_of_its_harness_counts() {
     );
     quiet.take(look(91, &[], true));
     assert_eq!(due(&quiet), ["one"]);
+}
+
+/// A session of which a transcript stands unread is due for no look, however long that lasts and whatever is known of its last
+/// event, and nobody knows that it did not move. The looks of another harness say nothing of it, and the first look that leaves
+/// nothing of it ends that.
+#[test]
+fn a_session_with_a_transcript_that_is_left_is_not_read_whole() {
+    let left = |began: u64, left: &[&str]| Look {
+        left: left.iter().map(|session| (*session).to_owned()).collect(),
+        ..look(began, &[], true)
+    };
+    let moved = |quiet: &Quiet| quiet.moved_since(HARNESS, "one", minute(5_000));
+    let mut quiet = Quiet::default();
+    quiet.take(look(0, &["one", "two"], true));
+    quiet.take(left(90, &["one"]));
+    quiet.take(left(6_000, &["one"]));
+    assert_eq!(due(&quiet), ["two"]);
+    let last = due_at(&quiet, minute(10_000), Some(minute(1)));
+    assert_eq!(last.len(), 1, "by the last event: {last:?}");
+    assert!(moved(&quiet), "nobody read what stands there");
+    quiet.take(Look {
+        harness: "another".to_owned(),
+        ..left(6_001, &[])
+    });
+    assert_eq!(due(&quiet), ["two"], "a look of another harness");
+    quiet.take(left(6_002, &[]));
+    assert_eq!(due(&quiet), ["one", "two"]);
+    assert!(!moved(&quiet), "it did not grow");
 }
 
 /// A session forgotten is due no more, and a look that finds it grown takes it up again.

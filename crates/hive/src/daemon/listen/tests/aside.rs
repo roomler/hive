@@ -1051,6 +1051,7 @@ fn looks(hubbed: &mut Hubbed, session: &str, pid: u32) {
         harness: "claude-code".to_owned(),
         grown: std::collections::BTreeSet::new(),
         found: std::collections::BTreeSet::new(),
+        left: std::collections::BTreeSet::new(),
         began: Timestamp::MIN,
         ended: Timestamp::MIN,
         whole: true,

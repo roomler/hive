@@ -484,6 +484,7 @@ fn the_tick_keeps_what_the_records_named() {
         harness: "claude-code".to_owned(),
         grown: std::collections::BTreeSet::new(),
         found: std::collections::BTreeSet::new(),
+        left: std::collections::BTreeSet::new(),
         began: minute(0),
         ended: minute(0),
         whole: true,

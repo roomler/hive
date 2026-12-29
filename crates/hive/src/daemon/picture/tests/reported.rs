@@ -1,6 +1,8 @@
 //! The folder that a session reports of itself, for which the search of the ingest has the last word. The generated nodes hold
 //! that it finds the same (`maze.rs`). Here stands who asks for it, when, and that nothing else is asked for so.
 
+use hive_registry::file::Reached;
+
 use super::*;
 
 /// Where the rule is stated.
@@ -143,6 +145,29 @@ fn a_drive_without_an_answer_is_asked_by_no_search() {
     assert_eq!(looked, Looked::Unknown, "{REPORTED}");
     let why = case.lies(all).expect_err(REPORTED).why.expect("a reason");
     assert!(!why.is_unjudged(), "{why}: {REPORTED}");
+}
+
+/// The drive of a session gives up, and so does the search that is made for its transcript. The folder is one without an answer
+/// then, and it is asked for again.
+#[test]
+fn a_folder_of_a_transcript_that_the_system_gave_up_is_asked_for_again() {
+    let there = "/Volumes/Kept/all";
+    let case = Case::with([there]);
+    let gives_up = Does::GivesUp(io::ErrorKind::TimedOut);
+    case.disk.turns("/Volumes/Kept", Some(gives_up));
+    let folder =
+        Reported::in_a_transcript(named(Path::new(there)), named(Path::new("/work/files")));
+    let looked = case.picture.look_at(&folder, WITHIN);
+    assert_eq!(looked, Looked::Unknown, "{REPORTED}");
+    let not = case.picture.reported(&folder).expect_err(REPORTED);
+    assert!(not.why.expect("a reason").is_of_the_disk(), "{REPORTED}");
+    assert_eq!(case.silent(), [there], "{REPORTED}");
+    case.disk.turns("/Volumes/Kept", None);
+    case.passes_by(AGAIN);
+    case.picture.asks_again();
+    case.is_at_rest();
+    let known = case.picture.reported(&folder).expect(REPORTED);
+    assert!(known.given.resolved.is_some(), "{REPORTED}");
 }
 
 /// The disk gave no answer to one question of the search alone. So the search found nothing where a folder stands, and it is made
@@ -306,6 +331,31 @@ fn no_machine_is_asked_for_a_mark() {
         let of_marks = case.disk.count(&format!("{folder}/.git"));
         assert_eq!(of_marks.min(1), asked, "{folder}: {REPORTED}");
     }
+}
+
+/// The registry has an error of its own for a way that is not there and whose drive may be out. It says no more than that, though
+/// it is of the kind by which the system gives up.
+#[test]
+fn a_way_that_the_registry_finds_away_leads_to_nothing() {
+    let (link, end) = if cfg!(windows) {
+        (r"C:\work\all", r"D:\all")
+    } else {
+        ("/work/all", "/Volumes/Kept/all")
+    };
+    let case = Case::with([if cfg!(windows) {
+        r"C:\work\till"
+    } else {
+        "/work/till"
+    }]);
+    case.disk.leads(link, end);
+    let reached = Whose::of(None).checkout_at(&*case.disk, Path::new(link));
+    let Reached::Unknown(error) = reached else {
+        panic!("the premise: {reached:?}");
+    };
+    let why = Why::of(&error);
+    assert!(why.leads_to_nothing(), "{why}: {REPORTED}");
+    let why = Why::of(&error.kind().into());
+    assert!(!why.leads_to_nothing(), "the system gave up: {REPORTED}");
 }
 
 /// The drive of a session is out, so not even the top of it is there. Nothing says whether the folder is gone with it, so the

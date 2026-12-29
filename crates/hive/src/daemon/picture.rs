@@ -27,7 +27,8 @@
 //!   be told as gone until the next.
 //! - **The folder that a session reports is asked for as its program has it already**, wherever that leads
 //!   ([`Reported`]): where nobody can judge the way there, a reader has the ingest search for it by its text, so that the session
-//!   is filed as that search says.
+//!   is filed as that search says. The one that stands in its transcript is asked for so too, but beside that file, so that no
+//!   other machine is asked for it than the file's.
 //! - **Behind a link that leads nowhere nobody knows what is there.** A volume that goes may leave its empty mount point,
 //!   and what lay on it is not gone while a link still leads there.
 //!
@@ -318,11 +319,22 @@ impl Picture {
         self.lately(&Question::Reported(folder.clone()))
     }
 
+    /// Whether the folder of a session gives no answer now, and not only none yet: itself, a folder over it, or the one to which a
+    /// link leads it.
+    pub fn is_silent(&self, folder: &Reported) -> bool {
+        let mut state = lock(&self.of.state);
+        let place = self
+            .of
+            .place(&mut state, &Question::Reported(folder.clone()));
+        state.is_silent(place)
+    }
+
     /// Where the folder lies that a file in `beside` names, as [`Picture::placed`] says it.
     ///
     /// # Errors
     ///
     /// Where nobody knows it, as [`Picture::reported`] says.
+    #[cfg(test)]
     pub fn placed_beside(
         &self,
         folder: &Folder,

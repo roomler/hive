@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use hive_core::clock::SimulatedClock;
 use hive_core::place::Spelling;
@@ -11,10 +11,13 @@ use hive_core::place::links::Stands;
 use hive_registry::file::{Disk, Item, Memory as Files_, Stamp, Standing, Whose};
 use hive_registry::kinds::every;
 use hive_registry::registry::Registry;
+use hive_store::ingest::attribute::Declarations;
 use hive_store::ingest::places::Disk as Folders;
 use hive_testkit::runner::home::Home;
 
 use super::*;
+use crate::daemon::hub::Checkouts;
+use crate::daemon::router::{NoPolicies, Policies};
 
 mod maze;
 mod reported;
@@ -452,7 +455,7 @@ impl Case {
     }
 
     /// Waits until nothing of `folder` is read.
-    fn is_back(&self, folder: &str) {
+    pub(in crate::daemon) fn is_back(&self, folder: &str) {
         self.until(|state| !state.is_out(Path::new(folder)));
     }
 
@@ -500,6 +503,29 @@ impl Case {
         Arc::strong_count(&lock(&self.picture.of.state).idle.threads) - 1
     }
 
+    pub(in crate::daemon) fn writes(&self, path: &str, text: &str) {
+        self.disk.files.write(Path::new(path), text.as_bytes());
+    }
+
+    /// Whether the disk was asked for something in `folder` since the last time that this was asked.
+    pub(in crate::daemon) fn was_asked(&self, folder: &str) -> bool {
+        let asked = std::mem::take(&mut *lock(&self.disk.asked));
+        asked.iter().any(|one| one.starts_with(folder))
+    }
+
+    /// The clock by which the picture goes.
+    pub(in crate::daemon) fn own_clock(&self) -> SimulatedClock {
+        self.clock.clone()
+    }
+
+    /// Checkouts of a registry that takes so long to add the first one that each answer of the disk is too old by then.
+    pub(in crate::daemon) fn is_slow_to_add_a_checkout(&self) -> Arc<SlowOnce> {
+        Arc::new(SlowOnce {
+            clock: self.own_clock(),
+            was: AtomicBool::new(false),
+        })
+    }
+
     pub(in crate::daemon) fn passes_by(&self, by: Duration) {
         moves(&self.clock, by);
     }
@@ -508,6 +534,31 @@ impl Case {
     fn silent(&self) -> Vec<String> {
         let silent = self.picture.silent().into_iter();
         silent.map(|one| one.at.display().to_string()).collect()
+    }
+}
+
+/// What [`Case::is_slow_to_add_a_checkout`] gives.
+pub(in crate::daemon) struct SlowOnce {
+    clock: SimulatedClock,
+    was: AtomicBool,
+}
+
+impl SlowOnce {
+    pub(in crate::daemon) fn was(&self) -> bool {
+        self.was.load(Ordering::SeqCst)
+    }
+}
+
+impl Checkouts for SlowOnce {
+    fn below(&self, _: &hive_core::place::Folder) -> Option<Arc<dyn Declarations>> {
+        if !self.was.swap(true, Ordering::SeqCst) {
+            moves(&self.clock, 2 * LATELY);
+        }
+        None
+    }
+
+    fn policies(&self) -> Arc<dyn Policies> {
+        Arc::new(NoPolicies)
     }
 }
 

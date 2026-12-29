@@ -277,6 +277,7 @@ pub(crate) use self::turn::has_the_turn;
 pub use self::turn::while_a_job_has_them;
 pub use self::turn::with_the_turn;
 use self::turn::{Apart, Turn};
+use self::waiting::Folders;
 use super::ahead::{Ahead, Pages};
 use super::defined::Unfiled;
 use super::defined::moves::Moves;
@@ -306,6 +307,7 @@ use super::open::{Opens, Outstanding, opens};
 use super::opened::Used;
 use super::parts::{Serve, Stands};
 use super::paths::{Own, installation_only};
+use super::picture::{NotRead, Picture};
 use super::placing::desk::{Desk, Went};
 use super::placing::files::{self, Grounds};
 use super::placing::item::Met;
@@ -462,6 +464,8 @@ pub struct Hub<S: Store> {
     /// The file system of the node, which the jobs of the ingest ask for the folder of a session: as it is
     /// for a hook, and beside its file for what a part read out of one ([`Hub::resolve_on`]).
     resolve: Arc<dyn Resolve>,
+    /// What the jobs know of the disk in the place of asking it ([`Hub::go_by`]).
+    folders: Option<Folders>,
     /// The enforcement of the router (`hub/spawned.rs`), or `None` where the hub has none
     /// ([`Hub::place_workers`]): the rule of the router then has nothing to say.
     placing: Option<Placing>,
@@ -1598,6 +1602,20 @@ fn declared_below(
         })
 }
 
+/// `job`, which fails where it asked through `door` for a folder of which nobody knows, so that the store takes back what
+/// it wrote (`hub/waiting.rs`).
+fn on_what_is_known<S: Store>(
+    door: &JobDoor,
+    job: impl FnOnce(&mut S, Viewing<S>) -> Result<Took, StoreError> + Send + 'static,
+) -> impl FnOnce(&mut S, Viewing<S>) -> Result<Took, StoreError> + Send + 'static {
+    let door = door.clone();
+    move |writer: &mut S, view: Viewing<S>| {
+        let took = job(writer, view)?;
+        door.is_known()?;
+        Ok(took)
+    }
+}
+
 /// The error of a job of the ingest whose batch was not taken: that of the store, or that of the
 /// ingest, said as one of the store, since nothing of the batch was appended either way. A refusal
 /// that the same input always gives keeps its kind as the cause ([`Refused`]), so that the request
@@ -2174,6 +2192,16 @@ pub enum NotWritten {
     Lost,
 }
 
+impl NotWritten {
+    /// Whether it is taken once a folder answers (`hub/waiting.rs`).
+    pub fn is_taken_later(&self) -> bool {
+        use std::error::Error;
+        let is_later =
+            |why: &(dyn Error + 'static)| why.is::<waiting::Later>() || why.is::<NotRead>();
+        matches!(self, Self::Store(error) if error.source().is_some_and(is_later))
+    }
+}
+
 impl std::fmt::Display for NotWritten {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -2381,6 +2409,7 @@ where
                 .unwrap_or_else(|| Arc::new(NoDeclarations)),
             checkouts: None,
             resolve: Arc::new(Disk),
+            folders: None,
             placing: None,
             dev: given.dev,
             stand_in: given.stand_in,
@@ -2653,6 +2682,25 @@ where
     /// The sources and the door of a job: those of `stamp`, or the daemon's own.
     fn taking(&self, stamp: Option<Stamp>) -> Taking {
         Taking::of(stamp, (&self.clock, &self.entropy), self.through())
+    }
+
+    /// What was read of the disk last, where the jobs go by it (`hub/waiting.rs`).
+    pub(super) fn picture(&self) -> Option<&Picture> {
+        self.folders.as_ref().map(|folders| &folders.picture)
+    }
+
+    /// Has the jobs that take what a part read in a file go by what `picture` says of the disk.
+    pub fn go_by(&mut self, picture: &Picture) {
+        self.folders = Some(Folders::new(picture.clone()));
+    }
+
+    /// What says whether lines of a file that were left before ([`NotWritten::is_taken_later`]) would be left again.
+    pub fn leaving(&self) -> Option<waiting::Leaving> {
+        Some(waiting::Leaving {
+            folders: self.folders.clone()?,
+            viewed: Arc::clone(&self.viewed),
+            node: self.installation.node,
+        })
     }
 
     /// What reads an input before the hub is asked. Whoever hands the hub a text has it make its matcher
@@ -4563,10 +4611,15 @@ where
             ))));
         };
         let (through, masked) = reading.into_parts();
-        if let Some(withheld) = masked.as_ref().and_then(|masked| masked.withheld.as_ref()) {
-            self.diagnostics.say(withheld_line(&harness, withheld));
-        }
-        let through = through.resolving(&self.resolve).beside(file);
+        let withheld = masked.as_ref().and_then(|masked| masked.withheld.as_ref());
+        let withheld = withheld.map(|withheld| withheld_line(&harness, withheld));
+        let through = through
+            .resolving(&self.resolve)
+            .beside(file)
+            .seeing(self.picture());
+        let asks = through.clone();
+        let part = self.folders.clone().map(waiting::InItsJob::new);
+        let taken = part.clone();
         let taking = Taking::of(None, (&self.clock, &self.entropy), through);
         let declarations = Arc::clone(&self.declarations);
         let checkouts = self.checkouts.clone();
@@ -4576,7 +4629,16 @@ where
         let gave: Gave = Arc::default();
         let giving = Arc::clone(&gave);
         let back = self.back();
-        let settle = fold::Back::settle(back.as_ref(), |_| {});
+        let diagnostics = self.diagnostics.clone();
+        // A part that is left comes again, so it is said of the one that was taken.
+        let settle = fold::Back::settle(back.as_ref(), move |is_taken| {
+            if let Some(line) = withheld.filter(|_| is_taken) {
+                diagnostics.say(line);
+            }
+            if let Some(part) = taken.filter(|_| is_taken) {
+                part.is_taken();
+            }
+        });
         let (hub_clock, hub_entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
         let launches = self.launches.now();
         let job = move |writer: &mut S, view: Viewing<S>| {
@@ -4657,7 +4719,17 @@ where
                 .map_err(StoreError::new)?;
                 events.push(event);
             }
-            let asked_in: Vec<SeenSession> = observed.seen.iter().cloned().map(seen_of).collect();
+            let mut asked_in: Vec<SeenSession> =
+                observed.seen.iter().cloned().map(seen_of).collect();
+            if let Some(part) = &part {
+                let of = waiting::Of {
+                    tree: &viewed.tree,
+                    through: &taking.through,
+                    node,
+                    runs: &waiting::runs_of(&observed.events),
+                };
+                part.leaves(&bytes, &mut asked_in, &of)?;
+            }
             // A session that starts below a checkout has the registry add the checkout before its
             // run is filed, as for a hook (`Checkouts`).
             let declarations = {
@@ -4703,6 +4775,7 @@ where
             *lock(&giving) = Some(observed);
             Ok(Took::Written)
         };
+        let job = on_what_is_known(&asks, job);
         Ok((self.hand_off_counted(job, settle, durability, false)?, gave))
     }
 
@@ -6833,6 +6906,9 @@ where
 
     /// Takes in what a look of the importer of transcripts found (`quiet.rs`).
     pub fn looked(&mut self, mut look: Look) {
+        if let Some(folders) = &self.folders {
+            folders.looked();
+        }
         let read = std::mem::take(&mut look.records);
         if !read.skipped.keys().eq(self.records_skipped.iter()) {
             if !read.skipped.is_empty() {
@@ -9249,6 +9325,7 @@ mod fold;
 mod follow;
 mod spawned;
 mod turn;
+mod waiting;
 
 #[cfg(test)]
 pub(crate) mod asked;
