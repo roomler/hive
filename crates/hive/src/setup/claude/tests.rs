@@ -1291,7 +1291,10 @@ fn undo_without_a_home_takes_out_the_hooks_and_asks_for_no_daemon() {
     assert!(!place.home.exists(), "undo makes no home");
     let (code, _, errors) = without(&[]);
     assert_eq!(code, ExitCode::FAILURE);
-    assert!(errors.contains("start the daemon once"), "{errors}");
+    assert!(
+        errors.ends_with(" has no node yet: start the daemon once with hive daemon start\n"),
+        "{errors}"
+    );
 }
 
 /// The status line names the binary by its absolute path, as the hooks do, also where the `PATH`
