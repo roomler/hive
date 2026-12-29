@@ -1217,6 +1217,64 @@ fn by_a_session_without_a_final_path(case: &Case, found: &mut Found) {
     by_a_session(case, found);
 }
 
+/// The folder that a session has in its transcript is that which the ingest finds by itself for a folder that a file names, also
+/// where something on the way gives no answer. The ingest says nothing at all of one that it does not find, and neither does whoever
+/// goes by the picture. No machine is asked for it but those that the ingest asks by itself, and that of the file.
+fn by_a_transcript(case: &Case, found: &mut Found) {
+    found.nodes += 1;
+    let (folder, file) = (named(Path::new(&case.path)), named(Path::new(case.beside)));
+    let asked = Question::Reported(Reported::in_a_transcript(folder.clone(), file.clone()));
+    let machines = || -> BTreeSet<String> {
+        let each = std::mem::take(&mut *lock(&case.node.asked));
+        each.into_iter().flat_map(|asked| asked.machines).collect()
+    };
+    let mut away: Vec<Option<(Spot, Away)>> = case.may_go().into_iter().map(Some).collect();
+    away.push(None);
+    for away in away {
+        let out = away.as_ref().map(|(at, how)| Out {
+            at: at.clone(),
+            how: *how,
+            from: 1,
+            until: usize::MAX,
+            takes: [0, 0],
+        });
+        let begins = || {
+            lock(&case.node.out).clone_from(&out);
+            case.node.begins(&case.holds, None);
+        };
+        begins();
+        let itself = case.node.resolve_named(&folder, &file);
+        let mut may = machines();
+        may.extend(case.node.machine(&case.node.spot(case.beside)));
+        begins();
+        let given = case.says(&asked);
+        let more = machines().difference(&may).count();
+        let fault = match &given {
+            _ if more > 0 => "a machine is asked that the ingest does not ask",
+            Ok(Answer::Resolution(given)) if *given == itself => {
+                let of_it = found.answered.entry(kind(&asked)).or_default();
+                *of_it += usize::from(itself.checkout.is_some());
+                continue;
+            }
+            Err(NotRead { why: Some(why), .. }) if !why.is_of_the_disk() || why.is_unjudged() => {
+                "it waits for good"
+            }
+            Err(NotRead { why: Some(_), .. }) if itself == Resolution::default() => continue,
+            _ => "another one than the ingest finds",
+        };
+        let fault = format!(
+            "{fault}{}",
+            if away.is_some() {
+                ", and a part is away"
+            } else {
+                ""
+            }
+        );
+        found.notes(fault, format!("{case} {away:?}: {itself:?}, {given:?}"));
+    }
+    *lock(&case.node.out) = None;
+}
+
 /// A folder of the person has a link that leads to itself and two that lead to each other. The system refuses those three, and
 /// that is no word on the others beside them.
 #[test]
@@ -1320,6 +1378,15 @@ fn a_session_is_filed_by_what_the_ingest_finds() {
         waits += found.waits;
     }
     assert!(waits > 20, "{waits} of all lands");
+}
+
+#[test]
+fn a_session_of_a_transcript_is_filed_by_what_the_ingest_finds() {
+    for land in LANDS {
+        let found = many(by_a_transcript, land, 0..600, 5, THREADS);
+        found.is_right(land);
+        assert!(found.answered["Reported"] > 10, "{found}");
+    }
 }
 
 #[test]

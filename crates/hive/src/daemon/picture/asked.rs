@@ -16,7 +16,7 @@ use hive_registry::file::{Files, Item, NotAFile, Stamp, Standing};
 use hive_store::ingest::places::{Resolution, Resolve};
 
 use super::lock;
-use super::world::{By, End, Here, Known, NO_WAY, NOWHERE, Steps, Tells, World, is_silence};
+use super::world::{By, End, Here, Known, Steps, Tells, World, is_silence};
 
 /// Nobody knows what is there: nobody read it yet, or it gives no answer. It is no error of the system, and whoever asks
 /// the files gets it as the error by which they say that nobody knows ([`Files`]).
@@ -32,9 +32,33 @@ pub struct NotRead {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Why {
     words: Arc<str>,
-    is_unjudged: bool,
-    /// Whether it is an error of which no rule here knows anything: neither that it is an answer, nor that nobody answered.
-    is_unruled: bool,
+    kind: Kind,
+}
+
+/// What a [`Why`] is. Whoever goes by it asks for this, and never for the words.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    /// Nobody asked the disk, or what it said on the way counts no more. An answer may come.
+    NotAsked,
+    /// The system gave up.
+    GaveUp,
+    /// It gave an error of which no rule here knows anything: neither that it is an answer, nor that nobody answered.
+    Unruled,
+    /// The disk answers there, and nobody can judge by it where the way goes on.
+    Unjudged,
+    /// What the way itself says.
+    Of(Way),
+}
+
+/// A reason that the way to a folder gives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Way {
+    /// The disk answers, and something on the way is not there.
+    IsNotThere,
+    /// The disk answers, and nothing is at the end of a link.
+    LeadsToNothing,
+    /// A link leads to where nobody asks now, as nothing gave an answer there.
+    LeadsToSilence,
 }
 
 impl Why {
@@ -42,8 +66,7 @@ impl Why {
     pub(super) fn unjudged(words: &str) -> Self {
         Self {
             words: words.into(),
-            is_unjudged: true,
-            is_unruled: false,
+            kind: Kind::Unjudged,
         }
     }
 
@@ -51,37 +74,74 @@ impl Why {
     pub(super) fn of(error: &io::Error) -> Self {
         let own = error.get_ref().and_then(|error| error.downcast_ref());
         own.cloned().unwrap_or_else(|| Self {
-            is_unruled: !is_silence(error),
-            ..error.to_string().as_str().into()
+            words: error.to_string().into(),
+            kind: if is_away(error) {
+                Kind::Of(Way::IsNotThere)
+            } else if is_silence(error) {
+                Kind::GaveUp
+            } else {
+                Kind::Unruled
+            },
         })
     }
 
     /// Whether the disk answers, and nothing is where the way leads. The drive to which it leads may be out, and come back.
     pub fn leads_to_nothing(&self) -> bool {
-        [NOWHERE, NO_WAY].contains(&self.words())
+        matches!(self.kind, Kind::Of(Way::IsNotThere | Way::LeadsToNothing))
+    }
+
+    /// Whether that is so at the end of a link.
+    pub(super) fn is_behind_a_link(&self) -> bool {
+        self.kind == Kind::Of(Way::LeadsToNothing)
+    }
+
+    /// Whether nobody asked since nothing answers there now.
+    pub fn leads_to_silence(&self) -> bool {
+        self.kind == Kind::Of(Way::LeadsToSilence)
     }
 
     pub(super) fn is_unruled(&self) -> bool {
-        self.is_unruled
+        self.kind == Kind::Unruled
     }
 
     /// Whether the disk answers there, so that no waiting makes known what lies behind.
     pub fn is_unjudged(&self) -> bool {
-        self.is_unjudged
+        self.kind == Kind::Unjudged
     }
 
-    pub(super) fn words(&self) -> &str {
-        &self.words
+    /// Whether the disk was asked and this is what came of it, be it that the system gave up. Otherwise no answer came yet.
+    pub fn is_of_the_disk(&self) -> bool {
+        self.kind != Kind::NotAsked && !self.leads_to_silence()
     }
 }
 
+/// Whether the registry says by `error` that the way is not there and that its drive may be out: that of Windows has no top then
+/// ([`hive_registry::file::Whose`]). It has the kind of an error by which the system gives up, and words of its own, which
+/// that of the system has not.
+fn is_away(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotConnected && error.get_ref().is_some()
+}
+
 impl From<&str> for Why {
-    /// That no answer came.
+    /// That no answer came yet.
     fn from(words: &str) -> Self {
         Self {
             words: words.into(),
-            is_unjudged: false,
-            is_unruled: false,
+            kind: Kind::NotAsked,
+        }
+    }
+}
+
+impl From<Way> for Why {
+    fn from(way: Way) -> Self {
+        let words = match way {
+            Way::IsNotThere => "the way to it is not there",
+            Way::LeadsToNothing => "a link leads there, and nothing is there",
+            Way::LeadsToSilence => "nothing answers where the link leads",
+        };
+        Self {
+            words: words.into(),
+            kind: Kind::Of(way),
         }
     }
 }
@@ -94,27 +154,50 @@ impl std::fmt::Display for Why {
 
 impl std::error::Error for Why {}
 
-/// The folder that the hook of a running session reports as its own, and no other one: none that a file names or a repository
-/// holds, none out of a transcript, and none below it.
+/// The folder that a session reports as its own, by its hook or in its transcript, and no other one: none that a file names for
+/// anything else or a repository holds, and none below it.
 ///
-/// Its program runs there already. So where the picture may not judge the way to it, or a link of a repository leads it to
-/// another machine, the search of the ingest is made for it as the text has it, by a reader and at the end of its reading.
-/// The session has the project, the checkout and the folder of that search then. So it is where the folder is there and its
-/// driver gives no final path of it, and where a file of git in it names something behind a link that leads to nothing: the
-/// disk answered, and says no more later. Where the way to the folder itself leads to nothing, a checkout that this search
-/// finds is there all the same, and without one the drive may be away. That session waits, but not for good
-/// ([`Why::leads_to_nothing`]).
+/// Its program runs there already, or ran there. So where the picture may not judge the way to it, or a link of a repository
+/// leads it to another machine, the search of the ingest is made for it as the text has it, by a reader and at the end of its
+/// reading. The session has the project, the checkout and the folder of that search then. So it is where the folder is there and
+/// its driver gives no final path of it, and where a file of git in it names something behind a link that leads to nothing: the
+/// disk answered, and says no more later.
+///
+/// **By a hook,** where the way to the folder itself leads to nothing, a checkout that this search finds is there all the same,
+/// and without one the drive may be away. That session waits, but not for good ([`Why::leads_to_nothing`]).
+///
+/// **In a transcript,** somebody else may have written the file. So the search is the one of the ingest for a folder that a file
+/// names (`Resolve::resolve_named`), which asks no other machine for it than that of the file. It is made as well where the
+/// system gave up on the way, as where the folder is there and the share of its repository is not, since the ingest makes it at
+/// that moment too. It is not made where the disk was not asked at all: an answer may still come
+/// ([`Why::is_of_the_disk`]).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct Reported(Folder);
+pub struct Reported {
+    folder: Folder,
+    /// The folder of the transcript.
+    file: Option<Folder>,
+}
 
 impl Reported {
     /// `folder`, which stood in the input of a hook as the folder of its session.
     pub fn by_a_hook(folder: Folder) -> Self {
-        Self(folder)
+        Self { folder, file: None }
+    }
+
+    /// `folder`, which stood as the folder of its session in a line of its transcript, a file in the folder `file`.
+    pub fn in_a_transcript(folder: Folder, file: Folder) -> Self {
+        Self {
+            folder,
+            file: Some(file),
+        }
     }
 
     pub(super) fn folder(&self) -> &Folder {
-        &self.0
+        &self.folder
+    }
+
+    pub(super) fn file(&self) -> Option<&Folder> {
+        self.file.as_ref()
     }
 }
 
@@ -204,9 +287,9 @@ impl Question {
             | Self::Canonical(path)
             | Self::Read(path)
             | Self::ReadHere(path) => path,
-            Self::Resolve(folder) | Self::Reported(Reported(folder)) | Self::Named(folder, _) => {
-                Path::new(folder.as_str())
-            }
+            Self::Resolve(folder)
+            | Self::Reported(Reported { folder, .. })
+            | Self::Named(folder, _) => Path::new(folder.as_str()),
             Self::Stands(path) => Path::new(path),
         }
     }
@@ -598,7 +681,7 @@ impl<'a> Reading<'a> {
             let by = self.steps.by(&one.question);
             if let Some((_, Err(why))) = ends.iter().find(|(of, _)| *of == by) {
                 one.outcome = Err(why.clone());
-                one.answers = why.is_unjudged;
+                one.answers = why.is_unjudged();
             }
             if let (Question::Reported(folder), Err(why)) = (&one.question, &one.outcome) {
                 let found = self.steps.searched_by_its_text(folder, why);

@@ -64,8 +64,9 @@
 //! whose transcripts the tick read on, the transcripts of their workers among them, by the progress
 //! that the importer holds of each transcript before the tick and after it; the sessions whose
 //! transcripts the importer held a progress of before the tick and the part did not know yet, and
-//! in none of which the tick read on; and whether the tick looked at every transcript: a whole
-//! look. A look is whole where the keeper refused none of its parts, the importer said nothing that
+//! in none of which the tick read on; the sessions of which the keeper left a transcript for later,
+//! which keep no look from being whole and are not read to their end by one; and whether the tick
+//! looked at every transcript: a whole look. A look is whole where the keeper refused none of its parts, the importer said nothing that
 //! went wrong at the tick, the list of folders read, and each listed folder that is there opens,
 //! passes the judgement of a listed folder and lists its names, as the walk of the importer asks of
 //! it. The importer says a trouble once until it goes right, so the part asks the list and each
@@ -128,7 +129,7 @@ use super::served::QUIET;
 use super::served::{Flight, Handing, Write};
 use super::sources::Deadline;
 use crate::import::handle::Handle;
-use crate::import::importer::{self, DaemonStops, Importer, Keep, Progressing};
+use crate::import::importer::{self, DaemonStops, Importer, Keep, NotNow, Progressing};
 use crate::import::{folders, progress};
 
 /// The entries of one page of the read of the log at the start.
@@ -343,10 +344,12 @@ fn tick(importer: &mut Importer, keeper: &mut Keeper) -> importer::Ticked {
         .into_iter()
         .filter(|session| !grown.contains(session))
         .collect();
+    let left = ticked.left.iter().map(|key| session_of(key).to_owned());
     let look = Look {
         harness: hive_claude::adapter::HARNESS.to_owned(),
         grown,
         found,
+        left: left.collect(),
         began,
         ended,
         whole,
@@ -554,12 +557,14 @@ impl Keep for Keeper {
 
     fn take(&mut self, part: importer::Part<'_>, progress: Progressing) -> io::Result<Observed> {
         if !part.bytes.is_empty() {
+            self.goes_on()?;
+            // Many may be left at once, so none of them waits until the hub is quiet.
+            if self.writer.leaves(part.bytes) {
+                return Err(NotNow.into());
+            }
             // The jobs of the hub come first (the module doc, The pace).
             self.give_way();
-            if self.stopping.load(Ordering::SeqCst) {
-                self.refused = true;
-                return Err(DaemonStops.into());
-            }
+            self.goes_on()?;
         }
         let lines = !part.bytes.is_empty();
         let stopping = Arc::clone(&self.stopping);
@@ -582,6 +587,9 @@ impl Keep for Keeper {
             }),
         };
         let observed = self.writer.hand(handing).map_err(|not| {
+            if not.is_taken_later() {
+                return NotNow.into();
+            }
             self.refused = true;
             if dropped.load(Ordering::SeqCst) {
                 DaemonStops.into()
@@ -611,6 +619,15 @@ impl Keeper {
             looks: folders::Looks::default(),
             ticks: 0,
         }
+    }
+
+    /// Refuses the part where the daemon stops, which ends the tick.
+    fn goes_on(&mut self) -> io::Result<()> {
+        if self.stopping.load(Ordering::SeqCst) {
+            self.refused = true;
+            return Err(DaemonStops.into());
+        }
+        Ok(())
     }
 
     /// Waits until the writer holds no job of the hub and the hub has handed it none for [`QUIET`]

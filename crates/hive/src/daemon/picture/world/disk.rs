@@ -20,6 +20,10 @@
 //! walk ends ([`Steps::searched_by_its_text`]): of a name that nobody may look at, or a link that nobody reads, only the system
 //! says where it leads. What it says of a folder that is there counts as well where its driver gives no final path, or where a
 //! file of git in it leads to nothing.
+//!
+//! The folder that a session has in its transcript is one of those, and no other path in that file is. The ingest asks for it
+//! beside the file, and also where the system gave up on the way, as for a worktree whose repository lies on a share that is
+//! away. It asks so today for each line of a transcript, so nobody is asked who was not asked before.
 
 use std::ffi::OsStr;
 use std::io;
@@ -36,8 +40,8 @@ use super::super::asked::{Refused, Reported, Why};
 use super::super::lock;
 use super::way::{TOO_SLOW, TWICE, WHOSE};
 use super::{
-    By, End, Linked, NAMELESS, NO_WAY, NOWHERE, Steps, Stood, gave_up, is_an_answer, is_fresh,
-    is_nothing, is_silence,
+    By, End, Linked, NAMELESS, NO_WAY, Steps, Stood, gave_up, is_an_answer, is_fresh, is_nothing,
+    is_silence,
 };
 
 /// The names of the server by which Windows reads a distribution of WSL.
@@ -273,7 +277,8 @@ impl Steps<'_> {
     }
 
     /// Where the search of the ingest finds a folder that a session reports, whatever lies on the way there, once `why` nobody
-    /// knows it by a walk. It is not made where no answer came. It has no error, so where it finds nothing the files are asked
+    /// knows it by a walk. It is not made where no answer came, but for a folder out of a transcript of which the system gave up
+    /// something ([`Reported`]). It has no error, so where it finds nothing the files are asked
     /// why. Where the disk gives up between the folder and its checkout, it gives the folder alone, as it does for the ingest.
     ///
     /// # Errors
@@ -284,11 +289,20 @@ impl Steps<'_> {
         folder: &Reported,
         why: &Why,
     ) -> Result<Resolution, Why> {
-        let is_nowhere = why.words() == NOWHERE;
+        let Disk { files, places } = &self.world.disk;
+        if let Some(file) = folder.file() {
+            // Nobody asks why it finds nothing: so it is for the ingest at this moment too.
+            let given = why.is_of_the_disk().then(|| {
+                let given = places.resolve_named(folder.folder(), file);
+                let is_found = given != Resolution::default();
+                (is_found || why.is_unjudged()).then_some(given)
+            });
+            return given.flatten().ok_or_else(|| why.clone());
+        }
+        let is_nowhere = why.is_behind_a_link();
         if !(is_nowhere || why.is_unjudged()) {
             return Err(why.clone());
         }
-        let Disk { files, places } = &self.world.disk;
         let given = places.resolve(folder.folder());
         if given.resolved.is_some() {
             return Ok(given);

@@ -668,6 +668,14 @@ pub trait Write: Send + Sync {
     /// that takes no job, or a job that panicked.
     fn hand(&self, handing: Handing) -> Result<Observed, NotWritten>;
 
+    /// Whether `lines`, the next ones of a file, were left for later before
+    /// ([`NotWritten::is_taken_later`]) and would be left again: a part looks here before it gives way for
+    /// them. A writer that serves no hub leaves nothing.
+    fn leaves(&self, lines: &[u8]) -> bool {
+        let _ = lines;
+        false
+    }
+
     /// Takes `observed`, what the control of a part made of one line of a session of `harness`
     /// (the module doc, A part that controls sessions), and returns once the batch is kept and the
     /// projections of the hub reflect it. `read` is how [`Write::reading`] read the line; without it the
@@ -1029,6 +1037,11 @@ where
         with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)?;
         let observed = gave.lock().unwrap_or_else(PoisonError::into_inner).take();
         observed.ok_or(NotWritten::Lost)
+    }
+
+    fn leaves(&self, lines: &[u8]) -> bool {
+        let leaving = with_the_turn(&self.0, |_| false, |hub| hub.leaving());
+        leaving.is_some_and(|leaving| leaving.leaves(lines))
     }
 
     fn ask_shadow(&self) {

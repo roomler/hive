@@ -59,13 +59,13 @@ use hive_core::place::links::{Stands, Way as Named};
 use hive_core::place::{Folder, Spelling, System};
 use hive_registry::file::{End as Ended, Files, Item, Met, Says, Stamp, Standing, What, walk_to};
 
-use super::super::asked::{Refused, Why};
+use super::super::asked::{Refused, Way, Why};
 use super::super::lock;
 use super::disk::{Here, When};
 use super::{By, End, Linked, NO_WAY, NOWHERE, Steps, Stood, has_a_drive, is_an_answer, is_fresh};
 
 /// Why a link is not followed whose text leads to where no answer comes from.
-const DEAD: &str = "nothing answers where the link leads";
+const DEAD: Way = Way::LeadsToSilence;
 
 /// Why nobody knows where a way leads whose names come one by one, and other ones each time.
 pub(super) const TOO_SLOW: &str = "the way to it changes, and its names come too slowly";

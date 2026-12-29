@@ -27,10 +27,13 @@ use crate::daemon::hub::{Checkouts, Hub, NotWritten};
 use crate::daemon::keep::{InMemory, QUEUE_OF_JOBS};
 use crate::daemon::live::Watch;
 use crate::daemon::parts::{self, Log as _};
+use crate::daemon::picture::tests::{Case, Does};
 use crate::daemon::router::{NoPolicies, Policies};
 use crate::daemon::served::{PartJob, QUIET, Through};
 use crate::daemon::sources::pause;
 use crate::import::folders;
+
+mod left;
 
 /// The port of the daemon of a test, which no part of these tests serves on.
 const PORT: u16 = 9;
@@ -141,13 +144,18 @@ impl Reader for HeldReader {
 
 /// The recorded transcript of the fixtures of the adapter of Claude Code.
 fn recorded() -> Vec<u8> {
+    recording("first-session")
+}
+
+/// The transcript that the recording `name` holds.
+fn recording(name: &str) -> Vec<u8> {
     std::fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("hive-claude")
             .join("fixtures")
             .join("transcripts")
-            .join("first-session")
+            .join(name)
             .join("transcript.jsonl"),
     )
     .expect("the recorded transcript reads")
@@ -488,7 +496,11 @@ impl Checkouts for NoCheckouts {
 
 /// The recorded transcript with the folder `folder` in the place of each that it names.
 fn recorded_in(folder: &str) -> Vec<u8> {
-    let recorded = recorded();
+    all_in(folder, &recorded())
+}
+
+/// The lines of `recorded`, all in `folder`.
+fn all_in(folder: &str, recorded: &[u8]) -> Vec<u8> {
     let lines = recorded
         .split(|&byte| byte == b'\n')
         .filter(|line| !line.is_empty());
@@ -827,6 +839,127 @@ fn through_the_keeper_a_part_and_its_progress_are_one_batch() {
         .expect_err("a progress that does not read drops the batch");
     assert!(!DaemonStops::is(&refused), "{refused}");
     assert!(logged(&hub).is_empty(), "nothing of the part is appended");
+}
+
+/// Nobody knows the folder of the session yet, so the hub takes its part later. The keeper tells the importer so by a word of
+/// its own, and the look of the tick is no less whole for it. The next tick hands the same part, and it is kept.
+#[test]
+fn a_part_whose_folder_nobody_knows_is_handed_again_at_a_later_tick() {
+    let recorded = recorded();
+    let (hub, writer) = hub();
+    let mut kept = keeper(&hub, &writer);
+    let case = Case::with(["/work/shop"]);
+    lock(&hub).go_by(&case.picture);
+    let mut takes = || {
+        let lines = importer::Part {
+            harness: "claude-code",
+            bytes: &recorded,
+            resume: None,
+        };
+        let taken = kept.take(lines, Box::new(|_| None));
+        case.is_at_rest();
+        (taken.map(drop), kept.refused)
+    };
+    let (taken, is_refused) = takes();
+    let not = taken.expect_err("nobody knows the folder");
+    assert!(NotNow::is(&not) && !is_refused, "{not}");
+    assert!(logged(&hub).is_empty(), "nothing of the part is appended");
+    let (taken, is_refused) = takes();
+    taken.expect("the folder is known");
+    assert!(!logged(&hub).is_empty() && !is_refused);
+}
+
+/// Many transcripts may be left at once, and a keeper that gave way to the hub before it asked for each would come to the last
+/// one minutes later. So it gives way for none that would be left again.
+#[test]
+fn the_keeper_gives_way_for_no_part_that_is_left_again() {
+    let recorded = recorded_in("/work/shop");
+    let (hub, writer) = hub();
+    let running = lock(&hub)
+        .hand_over(|store| InMemory::start(store, QUEUE_OF_JOBS))
+        .expect("the keeper starts");
+    let case = Case::with(["/work/shop"]);
+    case.disk.turns("/work/shop", Some(Does::Hangs));
+    lock(&hub).go_by(&case.picture);
+    let at = lock(&hub).clock().now();
+    let clock = Arc::new(SimulatedClock::new(at));
+    let mut kept = keeper(&hub, &writer);
+    kept.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+    let takes = |kept: &mut Keeper| {
+        let lines = importer::Part {
+            harness: "claude-code",
+            bytes: &recorded,
+            resume: None,
+        };
+        let not = kept.take(lines, Box::new(|_| None)).map(drop);
+        assert!(NotNow::is(&not.expect_err("nobody knows the folder")));
+    };
+    takes(&mut kept);
+    // The hub handed a job just now, and the clock stands still.
+    let write = lock(&hub).write(Box::new(|_| Ok(())));
+    let answered = write.expect("the hub takes the write").kept_now();
+    lock(&hub).written(answered).expect("the write is kept");
+    let flight = writer.flight();
+    assert!(flight.holds(clock.now()), "the premise");
+    thread::scope(|scope| {
+        let taking = scope.spawn(|| takes(&mut kept));
+        let bound = Bound::after(WAIT);
+        while !taking.is_finished() {
+            if flight.watching() > 0 || bound.passed() {
+                let _ = clock.advance(hive_core::time::Duration::from_millis(60_000).expect("one"));
+                panic!("the keeper gives way for a part that is left again");
+            }
+            pause(Duration::from_millis(5));
+        }
+    });
+    running.stop().expect("the keeper stops");
+}
+
+/// A session of which a line stands unread, since nobody knows the folder in it yet, is not read to its end. The look that leaves
+/// the line is whole, and does not end the session. Once the line is read the session ends as any other.
+#[test]
+fn a_session_of_which_a_line_is_left_does_not_end_until_it_is_read() {
+    let recorded = recorded_in("/work/shop");
+    let (home, path) = listed("import-left-line", &recorded);
+    let clock = Arc::new(SimulatedClock::new(minute(0)));
+    let (hub, through) = hub_at(&clock);
+    let case = Case::with(["/work/shop", "/srv/till"]);
+    lock(&hub).go_by(&case.picture);
+    let looks = Arc::new(Looks {
+        through,
+        looks: Mutex::new(Vec::new()),
+    });
+    let writer: Arc<dyn Write> = Arc::clone(&looks) as Arc<dyn Write>;
+    let mut kept = keeper(&hub, &writer);
+    let mut importer =
+        Importer::claude_code(home.folder(), &mut kept).expect("the importer starts");
+    // The parts that a tick read, how many sessions its look left, and how many ended after it.
+    let mut ticks = |minutes: u64| {
+        clock.set(minute(minutes));
+        let parts = tick(&mut importer, &mut kept).parts;
+        case.is_at_rest();
+        let told = looks.looks.lock().unwrap_or_else(PoisonError::into_inner);
+        let look = told.last().expect("a tick tells its look").clone();
+        drop(told);
+        assert!(look.whole, "at {minutes}");
+        (parts > 0, look.left.len(), lose_quiet(&hub))
+    };
+    assert_eq!(ticks(0), (false, 1, 0), "nobody read its folder yet");
+    assert_eq!(ticks(1), (true, 0, 0), "it is read");
+    // A line in one more folder, two hours before the daemon reads it.
+    let line = later_line(&recorded, "2030-01-10T06:00:00.000Z");
+    let mut line: Value = serde_json::from_slice(&line).expect("a line is JSON");
+    line["cwd"] = json!("/srv/till");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("the transcript opens");
+    std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).expect("a line");
+    drop(file);
+    assert_eq!(ticks(2), (false, 1, 0), "the line is left");
+    assert_eq!(ticks(3), (true, 0, 0), "the line is read");
+    assert_eq!(ticks(62), (false, 0, 0), "not an hour since it was read");
+    assert_eq!(ticks(63), (false, 0, 1), "it is read to its end");
 }
 
 /// The keeper gives way to the jobs of the hub: it hands a part of lines only once the writer holds

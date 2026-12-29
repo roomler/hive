@@ -146,7 +146,7 @@ use hive_core::place::Folder;
 use hive_core::place::{Spelling, System, links};
 use hive_core::placement::DialSetting;
 use hive_core::time::Timestamp;
-use hive_registry::file::{Disk as FilesOnDisk, Files, Root, Standing, repository_of};
+use hive_registry::file::{Disk as FilesOnDisk, Files, Root, Standing, Whose, repository_of};
 use hive_registry::kinds::sanitizer::{self, InForce};
 use hive_registry::kinds::{self, accounts, prices, project, role, router};
 use hive_registry::problem::printable;
@@ -1395,6 +1395,11 @@ impl Watching {
         self.moves.stands = Arc::clone(&stands);
         self.stands = stands;
         self
+    }
+
+    /// Whose the links on the way to a checkout are, by the rule of the registry.
+    pub fn whose(&self) -> Whose {
+        self.registry().whose()
     }
 
     /// The registry, its lock taken. A scan or a checkout that panicked leaves the registry as

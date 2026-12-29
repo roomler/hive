@@ -2092,6 +2092,7 @@ fn a_refused_launch_says_whether_the_daemon_still_learns_which_sessions_run() {
             harness: "claude-code".to_owned(),
             grown: std::collections::BTreeSet::new(),
             found: std::collections::BTreeSet::new(),
+            left: std::collections::BTreeSet::new(),
             began: now,
             ended: now,
             whole: true,
@@ -2889,6 +2890,7 @@ fn a_session_taken_up_again_by_a_process_that_no_hook_knows_answers_nothing_as_t
                 harness: "claude-code".to_owned(),
                 grown: BTreeSet::new(),
                 found: BTreeSet::new(),
+                left: BTreeSet::new(),
                 began: clock.now(),
                 ended: clock.now(),
                 whole: true,
@@ -3108,6 +3110,7 @@ fn an_hour_without_a_word_withdraws_no_item_of_a_harness_that_runs() {
         assert_eq!(of_kind(&hubbed, "needs_you.raised").len(), 1, "{process}");
         let look = |grown: &[&str], clock: &SimulatedClock| crate::daemon::quiet::Look {
             harness: "claude-code".to_owned(),
+            left: BTreeSet::new(),
             grown: grown.iter().map(|id| (*id).to_owned()).collect(),
             found: BTreeSet::new(),
             began: clock.now(),

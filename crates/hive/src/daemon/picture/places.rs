@@ -335,7 +335,8 @@ impl State {
         self.last.says(question, |place| self.is_silent(place))
     }
 
-    fn is_silent(&self, id: u64) -> bool {
+    /// Whether a place gives no answer now.
+    pub(super) fn is_silent(&self, id: u64) -> bool {
         self.places[&id].silent.is_some() || self.quiet_above(id).is_some()
     }
 
