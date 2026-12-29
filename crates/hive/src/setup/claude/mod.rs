@@ -638,7 +638,7 @@ pub fn run(
         }
         let _ = writeln!(
             errors,
-            "hive setup claude: the home {} has no node yet: start the daemon once (hive daemon)",
+            "hive setup claude: the home {} has no node yet: start the daemon once with hive daemon start",
             cx.home.display()
         );
         return ExitCode::FAILURE;
