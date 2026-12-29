@@ -799,3 +799,105 @@ fn the_word_on_a_checkout_behind_a_link_holds_once_that_is_back_in_its_old_place
         }
     }
 }
+
+/// Who comes first to a checkout that took the place of a link, before a scan sees it.
+#[derive(Clone, Copy, Debug)]
+enum Comes {
+    /// A session starts there.
+    Session,
+    /// A session that is there already calls a worker.
+    Worker,
+    /// Nobody. The person gives their word on another project, and the files are read for that.
+    Word,
+}
+
+/// The checkout behind the link was let go, and the person puts another one in the place of the link. The file of that one
+/// is not a file of the first, whoever comes to it before a scan does. So the first one stays let go and work there waits
+/// for no file, over a start as well.
+fn assert_nothing_is_learnt_from_the_next_checkout_in_the_old_place(by: Comes) {
+    for is_first in [true, false] {
+        let of = format!("{by:?}, by the old name: {is_first}");
+        let (mut shop, left) = moved("kept-own-next", is_first);
+        std::fs::remove_dir_all(&shop.clone).expect("the other checkout goes");
+        for one in ["zoo", "farm"] {
+            let one = shop.world.declare(one, (CLIENTS, "clients"), None);
+            let _ = shop.watching().checkouts(None).below(&text(&one));
+        }
+        std::fs::remove_file(project_file(&left)).expect("the file goes");
+        shop.scan();
+        shop.says(SaidOfMove::Gone);
+        shop.scan();
+        if matches!(by, Comes::Word) {
+            shop.world.declare("farm", (3, "mine"), None);
+            shop.scan();
+        }
+        unlink(&shop.shop);
+        let next = shop.world.declare("shop", (5, "next"), None);
+        match by {
+            Comes::Session => drop(shop.watching().checkouts(None).below(&text(&next))),
+            Comes::Worker => drop(shop.watching().grounds(None).stands(Some(&place(&next)))),
+            Comes::Word => shop.says(SaidOfMove::Moved),
+        }
+        for start in [false, true] {
+            if start {
+                shop.starts_again();
+            }
+            for _ in 0..2 {
+                shop.scan();
+                let waits = [(CLIENTS, &left), (5, &next)]
+                    .map(|(project, one)| waits_in(&shop, project, one));
+                assert_eq!(waits, [false; 2], "{of}, a start: {start}: {RULE}");
+                let asked = asked_of_the_person(shop.watching());
+                assert_eq!(asked, [], "{of}, a start: {start}: {RULE}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_session_in_the_place_of_a_link_teaches_nothing_of_the_checkout_that_was_behind_it() {
+    assert_nothing_is_learnt_from_the_next_checkout_in_the_old_place(Comes::Session);
+}
+
+#[test]
+fn a_call_of_a_worker_in_the_place_of_a_link_teaches_nothing_of_the_checkout_that_was_behind_it() {
+    assert_nothing_is_learnt_from_the_next_checkout_in_the_old_place(Comes::Worker);
+}
+
+#[test]
+fn a_word_on_another_project_teaches_nothing_of_the_checkout_that_was_behind_a_link() {
+    assert_nothing_is_learnt_from_the_next_checkout_in_the_old_place(Comes::Word);
+}
+
+/// The link leads to a checkout of a project that has no place yet, since no file declares its parent. The shop comes back
+/// in its own place, and a session starts there before a scan does or after it. The checkout that was behind the link is one
+/// of its own project still: once that has a place, work there goes on and nobody is asked of it.
+#[test]
+fn a_checkout_that_comes_back_in_the_place_of_a_link_takes_no_other_one_for_its_project() {
+    for (is_first, is_quick) in EACH_ORDER {
+        let of = format!("by the old name: {is_first}, at once: {is_quick}");
+        let mut shop = Shop::new("kept-own-no-place");
+        let mine = shop.world.declare("mine", (3, "mine"), Some("office"));
+        let _ = shop.watching().checkouts(None).below(&text(&mine));
+        shop.scan();
+        shop.goes(Goes::Deleted);
+        link_to_folder(&mine, &shop.shop);
+        is_met_behind_the_link(&mut shop, &mine, is_first);
+        unlink(&shop.shop);
+        shop.world.declare("shop", (SHOP, "shop"), None);
+        if !is_quick {
+            shop.scan();
+        }
+        let own = text(&shop.shop);
+        let _ = shop.watching().checkouts(None).below(&own);
+        shop.scan();
+        assert!(waits_in(&shop, 3, &mine), "no parent, {of}: {RULE}");
+        let office = shop.world.declare("office", (4, "office"), None);
+        let _ = shop.watching().checkouts(None).below(&text(&office));
+        for _ in 0..2 {
+            shop.scan();
+            assert_eq!(asked_of_the_person(shop.watching()), [], "{of}: {RULE}");
+            assert!(!waits_in(&shop, 3, &mine), "{of}: {RULE}");
+        }
+    }
+}

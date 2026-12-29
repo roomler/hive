@@ -154,9 +154,12 @@ impl Shop {
             shown: page.items[0].shown.clone(),
             said,
         };
-        let command = "019af463-8f9b-7009-8203-04050607080a"
-            .parse()
-            .expect("an id");
+        // Each word is a command of its own.
+        let before = self.watching().moves.held.lock().expect("the places");
+        let nth = before.answers.len();
+        drop(before);
+        let command = format!("019af463-8f9b-7009-8203-{nth:012x}");
+        let command = command.parse().expect("an id");
         let answer = self.watching().moves.confirm(command, sent);
         answer.expect("the person's word");
     }
