@@ -279,6 +279,42 @@ mod tests {
         std::fs::write(file, text).unwrap_or_else(|error| panic!("{error}"));
     }
 
+    /// A project file with an empty list under `[limits]` does not load, which stops every launch in its
+    /// project. So the command says at the line of each what to write instead.
+    #[test]
+    fn an_empty_list_of_the_limits_is_said_with_what_to_write_instead() {
+        let (_made, place) = place("check-empty-lists");
+        let (home, repo) = (place.join("home"), place.join("repo"));
+        folder(&home);
+        let file = repo.join(".hive").join("project.toml");
+        let lists = "[limits]\nlandscapes = []\nhandles = []\naccounts = []\n";
+        write(&file, &format!("{PROJECT}{lists}"));
+        let (code, said, errors) = checked_for(&home, None, &[], Some(&repo));
+        assert_eq!((code, errors.as_str()), (ExitCode::from(1), ""), "{said}");
+        for (line, key, some) in [
+            (4, "landscapes", "name the landscapes allowed"),
+            (5, "handles", "name the handles allowed"),
+            (6, "accounts", "name the tags of the accounts allowed"),
+        ] {
+            let wanted = format!(
+                "project.toml:{line}:1: error: an empty list of `{key}` restricts nothing, as no list does: leave the key out, {some}, or seal the project (`sealed = true` at the top of the file) to allow none [wrong_value]\n"
+            );
+            assert!(said.contains(&wanted), "{said}");
+        }
+        // Each way out that it names holds.
+        for text in [
+            PROJECT.to_owned(),
+            format!(
+                "{PROJECT}[limits]\nlandscapes = [\"lab\"]\nhandles = [\"vault:shop/*\"]\naccounts = [\"tag:work\"]\n"
+            ),
+            format!("sealed = true\n{PROJECT}{lists}"),
+        ] {
+            write(&file, &text);
+            let (code, said, _) = checked_for(&home, None, &[], Some(&repo));
+            assert_eq!(code, ExitCode::SUCCESS, "{text}{said}");
+        }
+    }
+
     /// Makes a folder, with the folders above it.
     fn folder(folder: &Path) {
         std::fs::create_dir_all(folder).unwrap_or_else(|error| panic!("{error}"));
