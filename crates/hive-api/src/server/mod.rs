@@ -589,6 +589,7 @@ fn installation(facts: &InstallationFacts, beside: &[Resource]) -> Installation 
             .filter(|resource| resource.reserved())
             .collect(),
         sanitizer: None,
+        waits: None,
     }
 }
 

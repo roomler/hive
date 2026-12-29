@@ -104,6 +104,7 @@ use hive_core::cost::{CostError, Count, Money, TokenCounts};
 use hive_core::event::EventId;
 use hive_core::event::placement::Decided;
 use hive_core::event::tool::ToolClass;
+use hive_core::event::workspace::Folder;
 use hive_core::handle::Handle;
 use hive_core::id::{AgentId, ExternalId, NodeId, PersonId, ProjectId, RunId, SessionId};
 use hive_core::name::{HarnessName, LandscapeName};
@@ -217,6 +218,47 @@ pub struct Installation {
     /// What a person has to know of the sanitizer now, and left out where that is nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sanitizer: Option<SanitizerState>,
+    /// The sessions that wait for their folder, and left out where none does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<SessionsThatWait>,
+}
+
+/// The most sessions that [`SessionsThatWait::first`] names.
+pub const WAIT_MOST: usize = 50;
+
+/// The sessions of which the daemon keeps the inputs until their folder answers. The project of a session
+/// is that of the folder in which it began, and the disk gives no answer for that folder yet. Once it does,
+/// the daemon files what it kept.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SessionsThatWait {
+    /// How many sessions these are.
+    pub count: u32,
+    /// The first of them, the one that waits longest before the others, 50 at most
+    /// ([`WAIT_MOST`]).
+    pub first: Vec<SessionThatWaits>,
+}
+
+/// One session that waits for its folder. Serialised as `{"session":"<id>","harness":"claude-code",
+/// "folder":"/work/shop","since":"2026-12-23T17:00:00.000Z","kept":12}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SessionThatWaits {
+    /// The session.
+    pub session: SessionId,
+    /// Its harness.
+    pub harness: HarnessName,
+    /// The folder for which it waits, as the harness named it. It is given only where the sanitizer of the
+    /// server passes it as it is, by its values and its patterns. It is left out where the sanitizer does
+    /// not, and where the server has none that passes a text. It may hold a sign that a screen does not
+    /// show, and a client looks through it itself before it shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<Folder>,
+    /// Since when it waits: when its first input came, also where nothing of it is kept.
+    pub since: Timestamp,
+    /// How many of its inputs are kept.
+    pub kept: u32,
+    /// How many of its inputs had no room and are lost, and left out where none is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<u32>,
 }
 
 /// What a person has to know now of the sanitizer of an installation (`docs/concepts/sanitizer.md`, the

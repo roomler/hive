@@ -1210,6 +1210,7 @@ impl Shared {
                             .filter(|resource| resource.reserved())
                             .collect(),
                         sanitizer: None,
+                        waits: None,
                     },
                 )
             }
