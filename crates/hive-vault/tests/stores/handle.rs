@@ -31,7 +31,8 @@ use hive_core::time::Timestamp;
 use hive_vault::backends::{Backend, BackendError, BackendKind, Secret};
 use hive_vault::deliver::{Ask, VariableName};
 use hive_vault::folder::{Folder, Keys};
-use hive_vault::handles::EntryName;
+use hive_vault::handles::{EntryName, KeyId};
+use hive_vault::matcher::Known;
 use hive_vault::scope::{Line, Tree, UseOf};
 use hive_vault::vault::{Add, Opening, Vault};
 
@@ -310,6 +311,12 @@ pub fn added_used_and_removed(
 
     // The vault, which holds no record now, is unmade, with the key of its matcher, and leaves
     // no entry in the store of the system.
+    let recorded = std::fs::read(Folder::at(folder.clone()).known())
+        .ok()
+        .and_then(|bytes| Known::from_text(&bytes))
+        .and_then(|known| known.key())
+        .map(|id| EntryName::matcher(vault.id(), KeyId::of_bytes(id)));
+    assert!(recorded.is_some(), "`known.json` records a key");
     assert_eq!(vault.unmake(), Ok(true));
     assert!(!folder.exists(), "the folder of the vault is gone");
     if let Some(store) = apart {
@@ -322,11 +329,13 @@ pub fn added_used_and_removed(
             assert_eq!(
                 store.get(&name).err(),
                 Some(BackendError::Missing),
-                "the vault left {} in the store",
+                "the vault said that it is unmade, and left {} in the store",
                 if name == kept {
-                    "the value"
+                    "the value of the handle"
+                } else if Some(&name) == recorded.as_ref() {
+                    "the entry of the matcher that `known.json` recorded"
                 } else {
-                    "the key of its matcher"
+                    "an entry of the matcher that `known.json` did not record"
                 }
             );
         }

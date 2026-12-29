@@ -1163,6 +1163,49 @@ fn the_key_of_the_matcher_is_kept_as_a_value_in_an_entry_that_no_handle_names() 
     );
 }
 
+/// The encrypted file is asked as well as the store of the system: a key that was made while no store
+/// of the system answered is in the file. The entry without an id goes only where the caller says so.
+#[test]
+fn a_key_that_another_replaced_leaves_each_store_that_answers() {
+    let scratch = Scratch::new("matcher-replaced");
+    let backends = Backends {
+        system: Ok(Box::new(MemoryStore::new(MOST))),
+        file: Box::new(file_store(&scratch, Arc::new(PlainFiles))),
+    };
+    let id = KeyId::of_bytes([1; KeyId::BYTES]);
+    let entries = [
+        EntryName::matcher(&vault(), id),
+        EntryName::matcher_without_id(&vault()),
+    ];
+    let kinds = [BackendKind::System, BackendKind::File];
+    for kind in kinds {
+        for entry in &entries {
+            let store = backends.of(kind).unwrap();
+            store.put(entry, &invented(MATCHER_KEY)).unwrap();
+        }
+    }
+    let there = |entry: &EntryName| {
+        kinds.map(|kind| match backends.of(kind).unwrap().get(entry) {
+            Ok(_) => true,
+            Err(BackendError::Missing) => false,
+            Err(error) => panic!("{kind:?}: {error}"),
+        })
+    };
+    assert_eq!(entries.each_ref().map(there), [[true, true], [true, true]]);
+    let answer = backends.forget_replaced_key(&vault(), id, false);
+    assert_eq!(answer, Ok(()));
+    assert_eq!(
+        entries.each_ref().map(there),
+        [[false, false], [true, true]]
+    );
+    let answer = backends.forget_replaced_key(&vault(), id, true);
+    assert_eq!(answer, Ok(()));
+    assert_eq!(
+        entries.each_ref().map(there),
+        [[false, false], [false, false]]
+    );
+}
+
 #[test]
 fn a_key_of_the_matcher_that_is_not_read_is_said_and_none_is_made() {
     let keys = SeededKeys::new(60);

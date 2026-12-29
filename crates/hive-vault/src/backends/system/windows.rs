@@ -12,6 +12,24 @@
 //! credentials. The opening reads one target that no entry has, `hive/`, to learn whether the user
 //! has a store. The bytes that `CredReadW` hands over are copied into the value and wiped in the
 //! buffer of the system before `CredFree`. The store never asks the person.
+//!
+//! The answer of `CredDeleteW` is not the end of an entry. Measured on hosted runners, an entry
+//! that was deleted, and that a read right after did not find, was there again some 50 to 200 ms
+//! later, in rare cases later still, where another thread or another process wrote to the store
+//! meanwhile, also under another name: that write takes the deleted entry back along. Nothing in
+//! the vault names an entry once it is removed, so it would stay with the person for good. So:
+//!
+//! - the calls of this process go one after another ([`CALLS`]), reads as well, as entries came
+//!   back where the writes and the deletes alone did;
+//! - a removal looks for the entry at once and after a pause, deletes it again where it is there,
+//!   and is an error where it stays ([`TRIES`]).
+//!
+//! That leaves a gap which no call closes: a write of another program at the moment of the delete
+//! can bring the entry back after the second look. In 110 deletes with no other call beside them
+//! none came back.
+
+use core::time::Duration;
+use std::sync::{Mutex, PoisonError};
 
 use crate::backends::{Backend, BackendError, BackendKind, Interaction, Secret};
 use crate::handles::EntryName;
@@ -20,6 +38,15 @@ use super::SystemPlace;
 
 /// The largest value that one credential keeps, `CRED_MAX_CREDENTIAL_BLOB_SIZE`.
 pub const MOST: usize = 2560;
+
+/// Held for each call of this process to the store, whichever opening makes it.
+static CALLS: Mutex<()> = Mutex::new(());
+
+/// How often a removal deletes an entry that can still be read, before it says that the entry stays.
+const TRIES: usize = 5;
+
+/// How long a removal waits between its two looks at an entry that it deleted.
+const PAUSE: Duration = Duration::from_millis(40);
 
 /// No credential of that target, `ERROR_NOT_FOUND`.
 const NOT_FOUND: u32 = 1168;
@@ -36,6 +63,8 @@ pub(crate) trait Calls: Send + Sync {
     fn read(&self, target: &str) -> Result<Secret, u32>;
     /// Deletes the generic credential `target`.
     fn delete(&self, target: &str) -> Result<(), u32>;
+    /// Waits for `pause`. A stand-in waits for nothing.
+    fn wait(&self, pause: Duration);
 }
 
 /// The credential store of the user.
@@ -71,8 +100,24 @@ impl CredentialStore {
 
     /// The store over `calls`, opened by reading the target `hive/`, which no entry has.
     pub(crate) fn with_calls(calls: Box<dyn Calls>) -> Result<Self, BackendError> {
-        match calls.read(EntryName::PREFIX) {
-            Ok(_) | Err(NOT_FOUND) => Ok(Self { calls }),
+        let store = Self { calls };
+        match store.alone(|calls| calls.read(EntryName::PREFIX)) {
+            Ok(_) | Err(NOT_FOUND) => Ok(store),
+            Err(code) => Err(answered(code)),
+        }
+    }
+
+    /// One call to the store, with no other call of this process beside it.
+    fn alone<T>(&self, call: impl FnOnce(&dyn Calls) -> T) -> T {
+        let _alone = CALLS.lock().unwrap_or_else(PoisonError::into_inner);
+        call(self.calls.as_ref())
+    }
+
+    /// Whether a read finds no credential `target`. The value of one that it finds is wiped.
+    fn gone(&self, target: &str) -> Result<bool, BackendError> {
+        match self.alone(|calls| calls.read(target)) {
+            Ok(_) => Ok(false),
+            Err(NOT_FOUND) => Ok(true),
             Err(code) => Err(answered(code)),
         }
     }
@@ -92,19 +137,31 @@ impl Backend for CredentialStore {
             return Err(BackendError::TooLarge { most: MOST });
         }
         value
-            .expose(|bytes| self.calls.write(&entry.text(), bytes))
+            .expose(|bytes| self.alone(|calls| calls.write(&entry.text(), bytes)))
             .map_err(answered)
     }
 
     fn get(&self, entry: &EntryName) -> Result<Secret, BackendError> {
-        self.calls.read(&entry.text()).map_err(answered)
+        self.alone(|calls| calls.read(&entry.text()))
+            .map_err(answered)
     }
 
     fn remove(&self, entry: &EntryName) -> Result<(), BackendError> {
-        match self.calls.delete(&entry.text()) {
-            Err(NOT_FOUND) => Ok(()),
-            answer => answer.map_err(answered),
+        let target = entry.text();
+        for _ in 0..TRIES {
+            match self.alone(|calls| calls.delete(&target)) {
+                Ok(()) | Err(NOT_FOUND) => {}
+                Err(code) => return Err(answered(code)),
+            }
+            let gone = self.gone(&target)?;
+            self.calls.wait(PAUSE);
+            if gone && self.gone(&target)? {
+                return Ok(());
+            }
         }
+        Err(BackendError::Failed(
+            "the credential store kept an entry that it was to delete".to_owned(),
+        ))
     }
 }
 
@@ -127,6 +184,8 @@ fn answered(code: u32) -> BackendError {
 )]
 mod calls {
     use core::ptr;
+    use core::time::Duration;
+    use std::sync::mpsc;
 
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Security::Credentials::{
@@ -221,6 +280,13 @@ mod calls {
             } else {
                 Err(last_error())
             }
+        }
+
+        fn wait(&self, pause: Duration) {
+            // Nothing signals that the store is done, so this is the timeout of a channel on which
+            // nothing comes: real time, which no test over a stand-in waits for.
+            let (_quiet, nothing) = mpsc::channel::<()>();
+            let _ = nothing.recv_timeout(pause);
         }
     }
 

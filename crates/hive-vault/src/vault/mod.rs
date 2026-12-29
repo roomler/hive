@@ -155,7 +155,8 @@ pub enum VaultError {
     Overtaken(Handle),
     /// The store did not remove an entry that no record names: the entry that an add, a rotation
     /// or a check had made, where it did not finish, which holds the value of the add or the
-    /// rotation, or a key of the matcher that no `known.json` records (decision T171); or the
+    /// rotation, or a key of the matcher that no `known.json` records (decision T171); the entry
+    /// of a key of the matcher that the one of an add or a rotation replaced; or the
     /// entry that a change had switched away from, where another command overtook its undo
     /// ([`VaultError::Overtaken`]). No record names that entry, so no delivery reads it, but what
     /// it keeps stays there until the person removes the entry with the store's own tool.
@@ -168,13 +169,30 @@ pub enum VaultError {
         /// Why the store did not remove it.
         removal: BackendError,
     },
-    /// A change finished, or was taken back, and the store did not remove the entry that no
-    /// record names any more ([`Vault::done`], [`Vault::undo`]). No delivery reads it, but the
-    /// value stays there until the person removes the entry with the store's own tool.
+    /// A change finished, or was taken back, or a check took another key of the matcher, and the
+    /// store did not remove the entry that no record names any more ([`Vault::done`],
+    /// [`Vault::undo`], [`Vault::check`]). No delivery reads it, but what it keeps stays there
+    /// until the person removes the entry with the store's own tool.
     Stays {
-        /// The name of the entry that stays, which holds nothing of the value.
+        /// The name of the entry that stays, which holds nothing of what it keeps.
         entry: String,
         /// Why the store did not remove it.
+        removal: BackendError,
+    },
+    /// An add or a rotation was to be taken back, as the store did not remove the entry of a key of
+    /// the matcher that its own replaced, and it was not, as another command held the vault or a
+    /// file of it did not read or write. So the change stands in the book, and its caller has none
+    /// to take back or to finish: the entries named here are what the person removes with the
+    /// store's own tool.
+    Stands {
+        /// Why the change was not taken back.
+        error: Box<VaultError>,
+        /// The name of the entry of the value before a rotation, which no record names any more and
+        /// which stays in its store. An add has none.
+        before: Option<String>,
+        /// The name of the entry of the key, which holds no value.
+        entry: String,
+        /// Why the store did not remove that entry.
         removal: BackendError,
     },
     /// The value is empty, larger than [`MOST`], or holds what its delivery cannot carry, as a NUL
@@ -370,7 +388,10 @@ impl Vault {
 
     /// Removes the vault whole where its book holds no record and no grant stands, as after the
     /// first add of the person, which made it, was refused and taken back, and answers whether it
-    /// did. The key of the matcher that `known.json` records leaves its store. All of it goes under
+    /// did. The key of the matcher that `known.json` records leaves its store, and where that key may
+    /// be in a store of the system that does not answer, the vault stays, with the error
+    /// ([`Backends::forget_recorded_key`]): after `Ok(true)` every value and recorded key of this
+    /// vault is removed, as far as the store holds to its answer ([`Backend::remove`]). All of it goes under
     /// the lock, which is let go only once the folder is gone, so a writer that waits for the lock
     /// finds no vault and fails, and none writes into a vault that is going. A vault that holds a
     /// record or a grant is kept, `Ok(false)`, and so is one whose key or folder does not go,
@@ -382,13 +403,8 @@ impl Vault {
             return Ok(false);
         }
         if let Some(key) = self.known()?.key() {
-            match self
-                .backends
-                .forget_matcher_key(&EntryName::matcher(&self.id, KeyId::of_bytes(key)))
-            {
-                Ok(()) | Err(BackendError::Missing) => {}
-                Err(error) => return Err(error.into()),
-            }
+            self.backends
+                .forget_recorded_key(&self.id, KeyId::of_bytes(key))?;
         }
         std::fs::remove_dir_all(self.folder.root())?;
         drop(lock);
@@ -438,7 +454,10 @@ impl Vault {
     /// taken under the key, read from its store the same way, and only then is the lock taken, the
     /// handle found still free, and the prints and the record written. An add that finds the
     /// handle taken by then lost the race to another: it removes its own entry, after the lock is
-    /// let go, and says [`VaultError::Raced`]. Each other failure after the store was asked to
+    /// let go, and says [`VaultError::Raced`]. An add whose new key of the matcher took the place of
+    /// one that the store did not find, and does not remove either, is taken back and says
+    /// [`VaultError::Left`], which names the entry, or [`VaultError::Stands`] where it could not
+    /// be taken back. Each other failure after the store was asked to
     /// write removes the entry as well, a write that the store says failed included, as it may
     /// have failed after its file was in place; where the store does not remove the entry the add
     /// says [`VaultError::Left`]. Two adds of one handle therefore never leave the record of one
@@ -498,7 +517,10 @@ impl Vault {
         }
         drop(value);
         match written {
-            Ok(()) => Ok(Added { record }),
+            Ok(()) => match self.replaced(printed.as_ref()) {
+                Ok(()) => Ok(Added { record }),
+                Err(kept) => Err(self.back_for(Change::Added(record), kept)),
+            },
             Err(error) => Err(taken_back(
                 store,
                 &entry,
@@ -612,6 +634,11 @@ impl Vault {
     /// which switches one to another entry, or an add, whose prints a new key would drop, nothing
     /// is written, and the check says [`VaultError::Busy`]; a key that it made is then removed
     /// again, as no other writer names it (decision T171).
+    ///
+    /// A key that the store said is missing may be there all the same, where the store answered
+    /// wrongly once. So the entry of a key that a new one replaced is removed once `known.json`
+    /// records the new one, and where the store does not remove it the check, which stands, says
+    /// [`VaultError::Stays`] with its name.
     pub fn check(&self) -> Result<Vec<Checked>, VaultError> {
         let book = self.book()?;
         let before = self.known_if_read()?;
@@ -692,6 +719,16 @@ impl Vault {
             }
         }
         self.write_book(&current, &lock)?;
+        drop(lock);
+        if let Some(read) = before
+            .as_ref()
+            .and_then(Known::key)
+            .filter(|key| *key != id)
+        {
+            self.backends
+                .forget_replaced_key(&self.id, KeyId::of_bytes(read), made.is_some())
+                .map_err(|(entry, removal)| VaultError::Stays { entry, removal })?;
+        }
         Ok(checked)
     }
 
@@ -1112,6 +1149,62 @@ impl Vault {
         self.backends
             .forget_matcher_key(entry)
             .map_err(|removal| (entry.text(), removal))
+    }
+
+    /// Removes the entry of the key of the matcher that `known.json` recorded before the call that
+    /// took `printed` made another and recorded it. The store said that it holds no such entry, and
+    /// a store that said so wrongly would keep it for good, as nothing names it any more. Where the
+    /// store does not remove it, the answer is its entry and why.
+    pub(crate) fn replaced(&self, printed: Option<&Taken>) -> Result<(), (String, BackendError)> {
+        match printed {
+            Some(Taken {
+                key,
+                read: Some(read),
+                made: Some(_),
+                ..
+            }) if read != key => {
+                self.backends
+                    .forget_replaced_key(&self.id, KeyId::of_bytes(*read), true)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The error of an add or a rotation, `change`, that is taken back since the store did not
+    /// remove `kept`, the entry of a key of the matcher that its own replaced
+    /// ([`Vault::replaced`]). Where the undo did not switch the book back, the change stands, and
+    /// the answer is [`VaultError::Stands`], which names the entry of the value before a rotation
+    /// as well: nothing else names it.
+    pub(crate) fn back_for(&self, change: Change, kept: (String, BackendError)) -> VaultError {
+        let (entry, removal) = kept;
+        let before = match &change {
+            Change::Rotated { before, .. } => {
+                Some(EntryName::new(&self.id, &before.handle, &before.mark).text())
+            }
+            Change::Added(_) | Change::Scoped { .. } | Change::Removed(_) => None,
+        };
+        let error = match self.undo(change) {
+            Ok(()) => VaultError::Backend(removal.clone()),
+            // The book was switched back, or holds what another command left in it.
+            Err(
+                error @ (VaultError::Overtaken(_)
+                | VaultError::Left { .. }
+                | VaultError::Stays { .. }),
+            ) => error,
+            Err(error) => {
+                return VaultError::Stands {
+                    error: Box::new(error),
+                    before,
+                    entry,
+                    removal,
+                };
+            }
+        };
+        VaultError::Left {
+            error: Box::new(error),
+            entry,
+            removal,
+        }
     }
 
     /// The key of the matcher from its store ([`Backends::matcher_key`]): the one that `known`,

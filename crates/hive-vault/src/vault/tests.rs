@@ -2679,4 +2679,6 @@ fn a_check_writes_nothing_where_another_command_changed_the_prints_meanwhile() {
 }
 
 mod changes;
+mod left;
 mod race;
+mod replaced;
