@@ -2969,13 +2969,21 @@ fn the_control_reads_the_local_settings_at_the_root_of_the_repository() {
         System::Linux => "/proc/self",
     };
     fs::write(away.join(".git"), format!("gitdir: {device}\n")).unwrap();
-    assert!(
-        matches!(
-            settings(&outside, &away.join("below")),
-            Err(Refused::Elsewhere)
-        ),
+    let refused = settings(&outside, &away.join("below")).unwrap_err();
+    assert_eq!(
+        refused,
+        Refused::Elsewhere,
         "a .git file that leads to a device lets the launch through: look at settings in crates/hive-claude/src/launch/control.rs"
     );
+    // The folder may also be one that the person may not look at, so the words name that and what helps.
+    let said = refused.to_string();
+    for words in [
+        "another machine",
+        "you may not look at",
+        "the right to look at",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
 
     // So does a workspace whose own path can be read in more than one way.
     let unsure = match System::here() {

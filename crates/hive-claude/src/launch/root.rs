@@ -207,7 +207,8 @@ pub(super) fn is_unsure(at: &Spelling) -> bool {
 }
 
 /// The root of the main checkout of the worktree at `top`, whose `.git` file holds the text `named`,
-/// or `None` where its files of git name none.
+/// or `None` where its files of git name none. Where the disk gives no answer for a folder that they name,
+/// nobody knows whether a link stands there, and so not where they lead ([`NoRoot::Elsewhere`]).
 fn main_checkout(
     files: &dyn Files,
     top: &Spelling,
@@ -219,8 +220,8 @@ fn main_checkout(
     let own = top.from_here(named.trim()).ok_or(NoRoot::Elsewhere)?;
     let own = match way(files, &own, top) {
         Way::To(own, Stands::Folder) => own,
+        Way::To(_, Stands::Other) | Way::Elsewhere => return Err(NoRoot::Elsewhere),
         Way::To(..) | Way::Nothing => return Ok(None),
-        Way::Elsewhere => return Err(NoRoot::Elsewhere),
     };
     let Some(file) = own.from_here("commondir") else {
         return Ok(None);
@@ -234,12 +235,12 @@ fn main_checkout(
     let common = text(files, &file).map_err(NoRoot::Unread)?;
     let common = own.from_here(common.trim()).ok_or(NoRoot::Elsewhere)?;
     match way(files, &common, &own) {
+        Way::To(_, Stands::Other) | Way::Elsewhere => Err(NoRoot::Elsewhere),
         Way::To(common, _) => {
             let above = common.ancestors().into_iter().nth(1);
             Ok(above.map(|root| PathBuf::from(root.text())))
         }
         Way::Nothing => Ok(None),
-        Way::Elsewhere => Err(NoRoot::Elsewhere),
     }
 }
 
@@ -250,7 +251,7 @@ pub(super) fn way(files: &dyn Files, path: &Spelling, beside: &Spelling) -> Way 
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
     use super::super::profile::PROJECT;
@@ -278,6 +279,10 @@ mod tests {
         resolves: bool,
         put: BTreeMap<&'static str, Put>,
         asked: RefCell<Vec<String>>,
+        /// How many times it was asked what stands at a path.
+        looks: Cell<usize>,
+        /// Which of those questions gets no answer, where one does not.
+        unanswered: Option<usize>,
     }
 
     impl Noted {
@@ -308,7 +313,9 @@ mod tests {
         }
 
         fn stands(&self, path: &str) -> Stands {
+            let look = self.looks.replace(self.looks.get() + 1);
             match self.at(path) {
+                _ if self.unanswered == Some(look) => Stands::Other,
                 Some(Put::Folder) => Stands::Folder,
                 Some(Put::File(_) | Put::Unread) => Stands::File,
                 Some(Put::Link(text)) => Stands::Link(text.to_owned()),
@@ -356,6 +363,8 @@ mod tests {
                 resolves,
                 put: whole.iter().chain(other).cloned().collect(),
                 asked: RefCell::default(),
+                looks: Cell::default(),
+                unanswered: None,
             };
             let root = match root_on(&files, Path::new(top)) {
                 Ok(root) => root.map(|root| root.to_str().expect("a text").to_owned()),
@@ -506,6 +515,80 @@ mod tests {
         }
     }
 
+    /// Whichever question of the search the disk leaves without an answer, no other folder is said to be the
+    /// root, whose local settings would then be read in place of the true ones: the search says that nobody
+    /// knows it. Nothing is asked of another machine either.
+    #[test]
+    fn a_name_for_which_the_disk_gives_no_answer_leaves_the_root_unknown() {
+        let (git, common) = (
+            r"C:\src\wt\.git",
+            r"C:\src\main\.git\worktrees\wt\commondir",
+        );
+        let bare = "gitdir: C:/src/shop.git/worktrees/wt";
+        for (other, whole) in [
+            (vec![], Some(r"C:\src\main")),
+            (vec![(common, Put::File("D:/main/.git"))], Some(r"D:\main")),
+            (
+                vec![
+                    (common, Put::File("C:/near/git")),
+                    (r"C:\near\git", Put::Link(r"D:\main\.git")),
+                ],
+                Some(r"D:\main"),
+            ),
+            (
+                vec![
+                    (common, Put::File("C:/near/git")),
+                    (r"C:\near\git", Put::Link(r"\\cedar\work\main\.git")),
+                ],
+                None,
+            ),
+            // The folder of git is that of a bare repository.
+            (
+                vec![
+                    (git, Put::File(bare)),
+                    (
+                        r"C:\src\shop.git\worktrees\wt\commondir",
+                        Put::File("../..\n"),
+                    ),
+                ],
+                Some(r"C:\src"),
+            ),
+        ] {
+            let search = |unanswered| {
+                let base = [
+                    (git, Put::File("gitdir: C:/src/main/.git/worktrees/wt")),
+                    (common, Put::File("../..\n")),
+                    (r"D:\main\.git\config", Put::File("")),
+                    (r"\\cedar\work\main\.git\config", Put::File("")),
+                ];
+                let files = Noted {
+                    system: System::Windows,
+                    resolves: true,
+                    put: base.into_iter().chain(other.iter().cloned()).collect(),
+                    asked: RefCell::default(),
+                    looks: Cell::default(),
+                    unanswered,
+                };
+                let root = root_on(&files, Path::new(r"C:\src\wt"));
+                let asked = files.asked.borrow();
+                let away = asked.iter().find(|path| path.starts_with(r"\\"));
+                assert_eq!(away, None, "{unanswered:?} of {other:?}: {SEARCH}");
+                (root, files.looks.get())
+            };
+            let (root, looks) = search(None);
+            let root = root.ok().flatten();
+            assert_eq!(root.as_deref(), whole.map(Path::new), "{other:?}: {SEARCH}");
+            assert!(looks > 0, "the premise");
+            for look in 0..looks {
+                let (root, _) = search(Some(look));
+                assert!(
+                    root.is_err(),
+                    "question {look} of {other:?} gives {root:?}: {SEARCH}"
+                );
+            }
+        }
+    }
+
     /// Below a name that Windows reads in two ways, or as a device, nothing is asked for, and the repository of a folder
     /// above is not taken for that of the workspace. On macOS and Linux it is a name like any other.
     #[test]
@@ -625,6 +708,8 @@ mod tests {
                         resolves,
                         put: kept.into_iter().chain(put.clone()).collect(),
                         asked: RefCell::default(),
+                        looks: Cell::default(),
+                        unanswered: None,
                     };
                     let bytes = settings_on(&files, Path::new(top), PROJECT, at);
                     assert_eq!(bytes, said, "{put:?}: {SETTINGS}");
@@ -658,6 +743,8 @@ mod tests {
                     put("/src/foo /shop/.claude/settings.json"),
                 ]),
                 asked: RefCell::default(),
+                looks: Cell::default(),
+                unanswered: None,
             };
             let bytes = settings_on(&files, Path::new(top), PROJECT, Where::Project);
             let look = "settings_on in crates/hive-claude/src/launch/root.rs";
@@ -758,6 +845,8 @@ mod tests {
             resolves: true,
             put: whole.into_iter().collect(),
             asked: RefCell::default(),
+            looks: Cell::default(),
+            unanswered: None,
         };
         let root = root_on(&files, Path::new("/net/cedar/plain/src"));
         assert!(matches!(root, Ok(None)), "{root:?}: {SEARCH}");
