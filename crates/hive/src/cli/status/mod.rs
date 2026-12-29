@@ -22,6 +22,24 @@
 //! stand after those that run and say when each went quiet and when it closes. While the sanitizer is
 //! closed, a text of its own above the items says for how long and why, whole.
 //!
+//! A session whose folder gives no answer, as on a drive that is away, waits in the daemon and stands in no
+//! list. Where any does, a part above the items says how many they are, and of the first of them the
+//! folder, the harness, since when it waits, how many of its inputs are kept, and how many had no room and
+//! are lost. The line behind them says how many more there are and what those lost, as far as the daemon
+//! says it:
+//!
+//! ```text
+//!  waits      2 sessions stand in no list yet: their folders give no answer
+//!             Once a folder answers, as with its drive back, what is kept is filed
+//!             Z:\clients\oa<...>op-backend\web  claude-code  3h12m  3 kept, 4 lost
+//!             a folder not named                claude-code    12m  12 kept
+//! ```
+//!
+//! A long folder keeps its start, which names the drive, or begins the name of the share, and its end,
+//! around [`FOLDER_CUT`]. It is cut to what the other columns leave, so that the harness stays beside it.
+//! Where they leave less than [`FOLDER_LEAST`] columns, as with a long name of a harness, the harness gives
+//! way to it. A folder that the daemon does not name is said to be such a one.
+//!
 //! Where the lists of the runs left out empty runs, in which nothing was asked, the line of the
 //! runs says how many and the command that lists them, `281 empty left out: hive runs --empty`. That
 //! stands on a line of its own where the line of the runs has no room for it, so that the command is
@@ -33,8 +51,10 @@
 
 use std::collections::BTreeMap;
 
+use hive_api::contract::views::{SessionThatWaits, SessionsThatWait};
+use hive_tui::draw::layout::{end_of, start_of};
 use hive_tui::load::{self, Loaded, Stale};
-use hive_tui::page::Page;
+use hive_tui::page::{Page, words};
 use serde_json::Value;
 
 use super::code::Code;
@@ -99,6 +119,10 @@ fn render_counting(status: &Status, left_out: u64, style: Style) -> String {
         for line in wrap(&printable(said), WIDTH - 1) {
             text.push_str(&format!(" {}\n", style.marked(Mark::Alarm, &line)));
         }
+    }
+    if let Some(waits) = waits(status) {
+        text.push_str(&labelled("waits", &waits, style));
+        text.push_str(&more_wait(status, style));
     }
     text.push_str(&labelled("needs you", &needs_you(&page), style));
     text.push_str(&labelled("runs", &runs(status, &page, left_out), style));
@@ -191,6 +215,134 @@ const NUMBER: Column = Column {
     align: Align::Right,
     shrinks: false,
 };
+
+/// How many of the sessions that wait for their folder the text names.
+const WAIT_NAMED: usize = 5;
+
+/// The most columns of a folder for which a session waits.
+const FOLDER_MOST: usize = 36;
+
+/// The fewest columns that such a folder is cut to for the harness beside it. That is enough for a name as
+/// long as `claude-code` with numbers of the inputs of up to six digits each. Past that the harness gives
+/// way, and the folder has its room.
+const FOLDER_LEAST: usize = 20;
+
+/// What stands for the middle of a folder that was cut. Windows allows `<` and `>` in no name, and a
+/// folder of Linux or macOS with this name is one that nobody makes, so what is shown is not taken for
+/// the path of another folder, as `~` before a separator would be.
+const FOLDER_CUT: &str = "<...>";
+
+/// How many sessions wait for their folder: what the daemon counts, and no fewer than it gives.
+fn waiting(waits: &SessionsThatWait) -> usize {
+    let count = usize::try_from(waits.count).unwrap_or(usize::MAX);
+    count.max(waits.first.len())
+}
+
+/// How many inputs of a session had no room, where any had none.
+fn lost(one: &SessionThatWaits) -> Option<u32> {
+    one.lost.filter(|lost| *lost > 0)
+}
+
+/// The sessions that wait for their folder, where any does: how many, what becomes of them, and the first
+/// of them.
+fn waits(status: &Status) -> Option<Part> {
+    let waits = status.installation.waits.as_ref()?;
+    let who = match waiting(waits) {
+        0 => return None,
+        1 => "1 session stands in no list yet: its folder gives no answer".to_owned(),
+        count => format!("{count} sessions stand in no list yet: their folders give no answer"),
+    };
+    let first = || waits.first.iter().take(WAIT_NAMED);
+    let rest: Vec<[String; 3]> = first()
+        .map(|one| {
+            let kept = format!("{} kept", one.kept);
+            [
+                printable(one.harness.as_str()).into_owned(),
+                words::since(one.since, status.at),
+                match lost(one) {
+                    Some(lost) => format!("{kept}, {lost} lost"),
+                    None => kept,
+                },
+            ]
+        })
+        .collect();
+    let widest = |at: usize| rest.iter().map(|cells| width_of(&cells[at])).max();
+    // The columns that the others leave the folder, from the harness on or from the time on.
+    let left_from = |from: usize| {
+        let others: usize = (from..3).filter_map(widest).map(|wide| wide + 2).sum();
+        ROOM.saturating_sub(others)
+    };
+    let beside = left_from(0);
+    let room = if beside < FOLDER_LEAST {
+        left_from(1)
+    } else {
+        beside
+    };
+    let room = room.min(FOLDER_MOST);
+    let mut table = Table::new(&[NAME, NAME, NUMBER, FIGURE]);
+    table.give_way(&[1]);
+    for (one, cells) in first().zip(&rest) {
+        let folder = one.folder.as_ref().map_or_else(
+            || "a folder not named".to_owned(),
+            |folder| cut_folder(&printable(folder.as_str()), room),
+        );
+        let mut row = vec![folder];
+        row.extend_from_slice(cells);
+        table.row(row);
+        if lost(one).is_some() {
+            table.mark(3, Mark::Warn);
+        }
+    }
+    Some(Part {
+        line: Some(format!(
+            "{who}\nOnce a folder answers, as with its drive back, what is kept is filed"
+        )),
+        table: Some(table),
+    })
+}
+
+/// The line behind the sessions that [`waits`] names: how many more wait, and how many inputs those lost.
+/// Where the daemon gave only some of them, the sum is said to be the least that it can be, and where it
+/// gave no loss, nothing is said of one. Empty where no session is named or no more wait.
+fn more_wait(status: &Status, style: Style) -> String {
+    let Some(waits) = &status.installation.waits else {
+        return String::new();
+    };
+    let named = waits.first.len().min(WAIT_NAMED);
+    let more = waiting(waits) - named;
+    if more == 0 || named == 0 {
+        return String::new();
+    }
+    let rest = waits.first.iter().skip(WAIT_NAMED);
+    let gone: u64 = rest.filter_map(lost).map(u64::from).sum();
+    let least = if waiting(waits) > waits.first.len() {
+        "at least "
+    } else {
+        ""
+    };
+    let inputs = if gone == 1 { "input" } else { "inputs" };
+    let said = match gone {
+        0 => String::new(),
+        _ => {
+            let said = format!("{least}{gone} {inputs} lost");
+            format!(", {}", style.marked(Mark::Warn, &said))
+        }
+    };
+    format!("{} and {more} more{said}\n", " ".repeat(LABEL))
+}
+
+/// A folder within `width` columns: whole where it fits, else its start and its end around
+/// [`FOLDER_CUT`]. The end has half of the columns, and the start what the end leaves.
+fn cut_folder(folder: &str, width: usize) -> String {
+    if width_of(folder) <= width {
+        return folder.to_owned();
+    }
+    let columns = |wide: usize| u16::try_from(wide).unwrap_or(u16::MAX);
+    let room = width.saturating_sub(width_of(FOLDER_CUT));
+    let end = end_of(folder, columns(room.div_ceil(2)));
+    let start = start_of(folder, columns(room.saturating_sub(width_of(end))));
+    format!("{start}{FOLDER_CUT}{end}")
+}
 
 /// The items that need the person, numbered as in the cockpit.
 fn needs_you(page: &Page) -> Part {
@@ -401,7 +553,10 @@ mod tests {
 
     use super::MEMBERS;
     use crate::cli::code::Code;
+    use crate::cli::look::cockpit;
     use crate::cli::look::fake::{self, Fake, ran};
+    use crate::cli::out::text::width_of;
+    use crate::cli::out::{Mark, Style};
 
     /// The time of the lists of the tests: 20:00 in UTC, 05:00 of the next day in Tokyo.
     const EVENING: &str = "2030-01-07T20:00:00.000Z";
@@ -498,6 +653,219 @@ mod tests {
         assert_eq!(value["installation"], installation);
         let (_, open, _) = ran(&self::daemon("UTC"), &["status"]);
         assert!(!open.contains("anitizer"), "{open}");
+    }
+
+    /// A session that waits for its folder since this time of the day of [`EVENING`].
+    fn waits_since(
+        time: &str,
+        folder: Option<&str>,
+        kept: u32,
+        lost: Option<u32>,
+    ) -> serde_json::Value {
+        let mut one = json!({"session": "019af463-8f9b-7007-8203-040506070809", "harness": "claude-code",
+            "since": format!("2030-01-07T{time}:00.000Z"), "kept": kept});
+        if let Some(folder) = folder {
+            one["folder"] = json!(folder);
+        }
+        if let Some(lost) = lost {
+            one["lost"] = json!(lost);
+        }
+        one
+    }
+
+    /// The lines of the part of the sessions that wait, where the daemon counts and gives these. The
+    /// JSON gives them as the daemon gave them.
+    fn said_of(count: u32, first: &[serde_json::Value]) -> Vec<String> {
+        let mut installation = fake::installation("UTC");
+        installation["waits"] = json!({"count": count, "first": first});
+        let daemon = || daemon("UTC").with("/v1/installation", installation.clone());
+        let (code, output, errors) = ran(&daemon(), &["status"]);
+        assert_eq!((code, errors.as_str()), (Code::Done, ""));
+        let (_, json, _) = ran(&daemon(), &["status", "--json"]);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("JSON");
+        assert_eq!(value["installation"], installation);
+        for line in output.lines() {
+            assert!(width_of(line) <= 80, "{line:?}");
+        }
+        let lines = output.lines().skip(1);
+        let lines = lines.take_while(|line| !line.starts_with(" needs you"));
+        lines.map(str::to_owned).collect()
+    }
+
+    /// The line that says what becomes of the sessions that wait.
+    const FILED: &str =
+        "            Once a folder answers, as with its drive back, what is kept is filed";
+
+    /// A session that waits for its folder stands in no list, so the text says above the items how many
+    /// wait, for which folder and since when, and what had no room.
+    #[test]
+    fn status_says_which_sessions_wait_for_their_folder() {
+        assert_eq!(
+            said_of(1, &[waits_since("19:48", Some("/work/shop"), 12, None)]),
+            [
+                " waits      1 session stands in no list yet: its folder gives no answer",
+                FILED,
+                "            /work/shop  claude-code  12m  12 kept",
+            ]
+        );
+        let long = r"Z:\clients\oak\that-year\harbour\shop-backend\web";
+        let two = [
+            waits_since("16:48", Some(long), 3, Some(4)),
+            waits_since("19:48", None, 12, Some(0)),
+        ];
+        assert_eq!(
+            said_of(2, &two),
+            [
+                " waits      2 sessions stand in no list yet: their folders give no answer",
+                FILED,
+                r"            Z:\clients\oa<...>op-backend\web  claude-code  3h12m  3 kept, 4 lost",
+                "            a folder not named                claude-code    12m  12 kept",
+            ]
+        );
+        let hidden = said_of(1, &[waits_since("20:00", Some("/work/\u{1b}[2J"), 1, None)]);
+        assert!(
+            hidden[2].starts_with(r"            /work/\u{1b}[2J  "),
+            "{hidden:?}"
+        );
+        let (_, none, _) = ran(&daemon("UTC"), &["status"]);
+        assert!(!none.contains("waits"), "{none}");
+        assert_eq!(said_of(0, &[]), [""; 0], "none waits");
+    }
+
+    /// The harness stays beside a long folder while that keeps its least columns, and gives way past that,
+    /// where the folder has its room. A folder has no more than its most columns.
+    #[test]
+    fn a_folder_that_waits_leaves_room_for_the_harness() {
+        let long = "/srv/share/clients/that-year/harbour/shop-backend/web";
+        let harness = "  claude-code";
+        for (kept, lost, shown, beside) in [
+            (1, None, "/srv/share/clie<...>shop-backend/web", harness),
+            (1_000, Some(700), "/srv/share<...>backend/web", harness),
+            (999_999, Some(999_999), "/srv/sha<...>kend/web", harness),
+            // The least columns, and one less.
+            (1_000_000, Some(999_999), "/srv/sh<...>kend/web", harness),
+            (
+                1_000_000,
+                Some(1_000_000),
+                "/srv/share/cl<...>op-backend/web",
+                "",
+            ),
+            (u32::MAX, Some(u32::MAX), "/srv/share<...>backend/web", ""),
+        ] {
+            let said = said_of(1, &[waits_since("08:00", Some(long), kept, lost)]);
+            assert!(
+                said[2].starts_with(&format!("            {shown}{beside}  12h00m  {kept} kept")),
+                "{said:?}"
+            );
+        }
+        let exact = "/srv/share/clients/of-that-year/shop";
+        assert_eq!(width_of(exact), 36);
+        let said = said_of(1, &[waits_since("08:00", Some(exact), 1, None)]);
+        assert!(said[2].contains(exact), "{said:?}");
+    }
+
+    /// Of the sessions past those that are named the text says how many they are and what they lost. It
+    /// claims no more than the daemon gave, and counts no fewer.
+    #[test]
+    fn status_says_what_the_sessions_that_it_does_not_name_lost() {
+        let of = |lost: Option<u32>| waits_since("19:48", Some("/work/shop"), 1, lost);
+        let named = vec![of(None); 5];
+        let and = |lost: &[Option<u32>]| {
+            let mut all = named.clone();
+            all.extend(lost.iter().map(|lost| of(*lost)));
+            all
+        };
+        let last = |count: u32, first: &[serde_json::Value]| {
+            let said = said_of(count, first);
+            assert_eq!(said.len(), 8, "{said:?}");
+            said[7].trim_start().to_owned()
+        };
+        assert_eq!(said_of(5, &named).len(), 7, "all are named");
+        assert_eq!(last(6, &and(&[Some(700)])), "and 1 more, 700 inputs lost");
+        assert_eq!(last(7, &and(&[None, Some(1)])), "and 2 more, 1 input lost");
+        assert_eq!(last(6, &and(&[Some(0)])), "and 1 more");
+        assert_eq!(
+            last(1_052, &and(&[Some(300), Some(400)])),
+            "and 1047 more, at least 700 inputs lost"
+        );
+        assert_eq!(last(1_052, &and(&[None])), "and 1047 more");
+        // A daemon with a fault counts fewer than it gives, or gives none of those that it counts.
+        let fewer = and(&[Some(700)]);
+        assert_eq!(last(1, &fewer), "and 1 more, 700 inputs lost");
+        assert!(
+            said_of(1, &fewer)[0].contains("6 sessions stand"),
+            "it counts those that it is given"
+        );
+        assert_eq!(said_of(1, &named[..3]).len(), 5);
+        let three = said_of(5, &named[..3]);
+        assert_eq!(three.len(), 6, "{three:?}");
+        assert_eq!(three[5], "            and 2 more", "past those that stand");
+        assert_eq!(
+            said_of(9, &[]),
+            [
+                " waits      9 sessions stand in no list yet: their folders give no answer",
+                FILED
+            ]
+        );
+    }
+
+    /// A loss is a warning, of a session that is named and of those behind them, and nothing else of the
+    /// part is coloured.
+    #[test]
+    fn a_loss_of_a_session_that_waits_is_marked() {
+        let mut first = vec![waits_since("19:48", Some("/work/shop"), 1, None); 6];
+        first[0]["lost"] = json!(4);
+        first[1]["lost"] = json!(0);
+        first[5]["lost"] = json!(700);
+        let mut installation = fake::installation("UTC");
+        installation["waits"] = json!({"count": 6, "first": first});
+        let installation = serde_json::from_value(installation).expect("an installation");
+        let cursor = serde_json::from_value(fake::page_at(json!([]), EVENING)["cursor"].clone());
+        let status = cockpit::answered(
+            &installation,
+            &cursor.expect("a cursor"),
+            EVENING.parse().expect("a time"),
+        );
+        let style = Style {
+            terminal: true,
+            colour: true,
+        };
+        let text = super::render_in(&status, style);
+        let part = text.split(" needs you").next().expect("the part");
+        for lost in ["1 kept, 4 lost", "700 inputs lost"] {
+            assert!(part.contains(&style.marked(Mark::Warn, lost)), "{part:?}");
+        }
+        assert_eq!(part.matches('\u{1b}').count(), 4, "{part:?}");
+    }
+
+    /// A folder that is cut keeps its start and its end around a mark that is no part of a path, within
+    /// the columns, and one that fits stays whole.
+    #[test]
+    fn a_folder_keeps_its_start_and_its_end() {
+        for (folder, width, shown) in [
+            // Exactly the width, and one column less.
+            ("/work/shop-backend/web", 22, "/work/shop-backend/web"),
+            ("/work/shop-backend/web", 21, "/work/sh<...>kend/web"),
+            // The start ends with a separator, the end begins with one, and both.
+            ("/work/of-that-year/harbour/web", 17, "/work/<...>ur/web"),
+            ("/work/of-that-year/harbour/web", 13, "/wor<...>/web"),
+            (r"Z:\clients\harbour\web", 12, r"Z:\<...>\web"),
+            // A share keeps its server.
+            (
+                r"\\server\share\clients\harbour\web",
+                25,
+                r"\\server\s<...>arbour\web",
+            ),
+            // A wide character that has no room is left out whole.
+            ("/work/会議室/会議室/web", 20, "/work/<...>議室/web"),
+            ("/会議室/会議室/会議室", 15, "/会議<...>議室"),
+            // The start has what such an end leaves.
+            ("/work/shop/会議室/会議室", 15, "/work/<...>議室"),
+        ] {
+            let cut = super::cut_folder(folder, width);
+            assert_eq!(cut, shown, "{folder} in {width}");
+            assert!(width_of(&cut) <= width, "{cut} in {width}");
+        }
     }
 
     /// A live run whose sessions all ended is counted apart as quiet, stands after the run that
