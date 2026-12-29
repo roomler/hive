@@ -622,7 +622,7 @@ impl Dialect for Stream {
     }
 
     fn replies(&self, line: &[u8]) -> Option<Vec<u8>> {
-        input::replies(line)
+        input::replies(line, &self.open, self.started.replay)
     }
 }
 

@@ -20,7 +20,11 @@
 //!   as the harness's decision, and where no step waits for it, as where the plan of the scenario
 //!   places the decision (the doc of [`crate::fake::script::Step::Permission`]), it is kept and
 //!   changes nothing. A `success` to a question, and an `error`, are taken as nothing. The
-//!   answer closes its request either way.
+//!   answer closes its request either way. With `--replay-user-messages` the session writes a `success`
+//!   back on its standard output at once, as it came, under the `request_id` of its own request. Claude
+//!   Code 2.1.354 was seen to write a yes back. What it does with a no, with an `error` and without the flag
+//!   was not seen: the session writes a no back, and neither of the others. A request stays open here after
+//!   an interrupt, so a yes that comes after that is written back too, where Claude Code wrote no line.
 //! - a stop or the end of the workers in the kit's own form ([`crate::fake::native`]): it takes
 //!   it, as the dialect of Claude Code does. The kit stops a session and ends its workers so. A
 //!   follow-up or an interrupt of the kit's own form is refused: Hive writes them in the stream.
@@ -102,13 +106,19 @@ pub fn refuses(line: &[u8], open: &Open) -> Option<String> {
 }
 
 /// The line that the session writes at once on its standard output for one line on its standard
-/// input, with its line feed, or `None`: the answer to a request.
-pub fn replies(line: &[u8]) -> Option<Vec<u8>> {
+/// input, with its line feed, or `None`: the answer to a request and, where the session was started to
+/// `replay`, a `success` to a request in `open` as it came. It leaves that request open, as [`refuses`] does.
+pub fn replies(line: &[u8], open: &Open, replay: bool) -> Option<Vec<u8>> {
     let object = object(line)?;
-    if object.get("type").and_then(Value::as_str) != Some("control_request") {
-        return None;
+    match object.get("type").and_then(Value::as_str) {
+        Some("control_request") => request(&object).ok()?,
+        Some("control_response") if replay => {
+            let (_, verdict) = answer(&object, open).ok()?;
+            verdict?;
+            return Some([line.trim_ascii(), b"\n"].concat());
+        }
+        _ => return None,
     }
-    request(&object).ok()?;
     let id = request_id(&object)?;
     let response = match subtype(&object) {
         Some(INTERRUPT) => json!({ "subtype": "success", "request_id": id, "response": {} }),
@@ -286,7 +296,7 @@ mod tests {
 
     /// The line that answers `line`, read as JSON.
     fn reply(line: &[u8]) -> Value {
-        let bytes = replies(line)
+        let bytes = replies(line, &none_open(), true)
             .unwrap_or_else(|| panic!("{} is answered by no line", String::from_utf8_lossy(line)));
         let text = String::from_utf8(bytes).expect("an answer is text");
         let one = text
@@ -310,7 +320,7 @@ mod tests {
             "{shown} is refused as {why:?}, which does not say {says:?}"
         );
         assert_eq!(
-            (takes(line, open), replies(line)),
+            (takes(line, open), replies(line, open, true)),
             (None, None),
             "{shown} is taken or answered"
         );
@@ -419,6 +429,7 @@ mod tests {
         );
     }
 
+    /// A `success` comes back as it came, where the session was started to replay, and an `error` never does.
     #[test]
     fn an_answer_to_a_permission_is_taken_under_its_call_once_and_another_answer_as_nothing() {
         let open = Mutex::new(BTreeMap::from([
@@ -458,17 +469,25 @@ mod tests {
                 verdict,
             })
         };
-        for (line, came) in [
-            (&allowed, answered("toolu_1", Decision::Allow)),
-            (&denied, answered("toolu_2", Decision::Deny)),
-            (&to_question, None),
-            (&failed, None),
+        for (line, came, comes_back) in [
+            (&allowed, answered("toolu_1", Decision::Allow), true),
+            (&denied, answered("toolu_2", Decision::Deny), true),
+            (&to_question, None, true),
+            (&failed, None, false),
         ] {
+            let shown = String::from_utf8_lossy(line);
+            let with_its_end = |end: &[u8]| [line.as_slice(), end].concat();
+            for (end, replay) in [("", true), ("\n", true), ("\r\n", true), ("\n", false)] {
+                assert_eq!(
+                    replies(&with_its_end(end.as_bytes()), &open, replay),
+                    (comes_back && replay).then(|| with_its_end(b"\n")),
+                    "{shown} comes back otherwise, {replay}: look at replies in crates/hive-testkit/src/fake/claude/stream/input.rs"
+                );
+            }
             assert_eq!(
-                (refuses(line, &open), takes(line, &open), replies(line)),
-                (None, came, None),
-                "{} is not taken as its answer: look at takes in crates/hive-testkit/src/fake/claude/stream/input.rs",
-                String::from_utf8_lossy(line)
+                (refuses(line, &open), takes(line, &open)),
+                (None, came),
+                "{shown} is not taken as its answer: look at takes in crates/hive-testkit/src/fake/claude/stream/input.rs"
             );
         }
         assert!(
@@ -559,7 +578,7 @@ mod tests {
                 (
                     refuses(line.as_bytes(), &open),
                     takes(line.as_bytes(), &open),
-                    replies(line.as_bytes())
+                    replies(line.as_bytes(), &open, true)
                 ),
                 (None, Some(came), None),
                 "a line of the kit's own form is no longer taken: look at kits in crates/hive-testkit/src/fake/claude/stream/input.rs"

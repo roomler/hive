@@ -84,7 +84,8 @@ pub struct Started {
     pub output_format: Option<String>,
     /// Whether the stream of output says everything: `--verbose`.
     pub verbose: bool,
-    /// Whether each prompt comes back on the stream of output: `--replay-user-messages`.
+    /// Whether each prompt, and each answer to a request of the session, comes back on the stream of output:
+    /// `--replay-user-messages`.
     pub replay: bool,
     /// The tool that answers a call that asks, where a flag named one.
     pub prompt_tool: Option<String>,
@@ -159,8 +160,9 @@ pub trait Dialect: Send + Sync {
     }
 
     /// What the harness writes on its standard output at once for one line on its standard
-    /// input, before the session takes the line, with its line feed: the answer to a request. A
-    /// dialect whose harness answers no line on its standard input keeps the default, `None`.
+    /// input, before the session takes the line, with its line feed: the answer to a request, or the line
+    /// itself where the harness writes it back. A dialect whose harness answers no line on its standard
+    /// input keeps the default, `None`.
     fn replies(&self, _line: &[u8]) -> Option<Vec<u8>> {
         None
     }

@@ -764,8 +764,8 @@ fn the_program_takes_the_stream_of_input_and_answers_a_request_at_once() {
             "result/success"
         ]
     );
-    // An answer to the request of the session is taken, and changes nothing where no step waits
-    // for it, and a request that the harness does not know is answered with an error at once.
+    // An answer to the request of the session is taken and written back, and changes nothing where no
+    // step waits for it, and a request that the harness does not know is answered with an error at once.
     let asked = first[3]["request_id"]
         .as_str()
         .unwrap_or_else(|| panic!("the request has no id: {}", first[3]));
@@ -778,6 +778,11 @@ fn the_program_takes_the_stream_of_input_and_answers_a_request_at_once() {
         },
     });
     process.send(&allowed.to_string());
+    assert_eq!(
+        read(&process),
+        allowed,
+        "the answer did not come back: look at replies in crates/hive-testkit/src/fake/claude/stream/input.rs"
+    );
     process.send(r#"{"type":"control_request","request_id":"req-invented-2","request":{"subtype":"set_model"}}"#);
     let error = read(&process);
     assert_eq!(
@@ -824,6 +829,8 @@ fn the_program_takes_the_stream_of_input_and_answers_a_request_at_once() {
     );
 }
 
+/// The answer comes back before anything that the session does by it, where the session was started with
+/// `--replay-user-messages`, and does not come back without that flag.
 #[test]
 fn the_program_takes_the_answer_to_a_permission_that_its_session_waits_for() {
     let script = of_claude(vec![
@@ -859,46 +866,49 @@ fn the_program_takes_the_answer_to_a_permission_that_its_session_waits_for() {
         (2500, Step::Stop),
         (3000, Step::End { exit: 0 }),
     ]);
-    for (behavior, rest_kinds, error) in [
-        ("allow", vec!["assistant", "user", "result/success"], false),
-        (
-            "deny",
-            vec![
-                "system/permission_denied",
-                "assistant",
-                "user",
-                "result/success",
-            ],
-            true,
-        ),
+    let ran = vec!["assistant", "user", "result/success"];
+    let refused = [vec!["system/permission_denied"], ran.clone()].concat();
+    for (behavior, rest_kinds, error, replay) in [
+        ("allow", ran.clone(), false, true),
+        ("deny", refused, true, true),
+        ("allow", ran, false, false),
     ] {
+        let mut flags = HEADLESS.to_vec();
+        flags.retain(|flag| replay || *flag != "--replay-user-messages");
         let scratch = Scratch::new();
         let folder = harness(&scratch, &script);
         let home = folder.installed().folder().as_os_str().to_owned();
         let vars: Vec<(&str, OsString)> = vec![(HOME, home), (DIALECT, HARNESS.into())];
-        let mut process = Process::start(HEADLESS, &vars);
-        let first: Vec<Value> = (0..3)
+        let mut process = Process::start(&flags, &vars);
+        // A prompt comes back by the same flag.
+        let before = if replay { 3 } else { 2 };
+        let first: Vec<Value> = (0..before)
             .map(|_| {
                 let line = process.line();
                 serde_json::from_str(&line)
                     .unwrap_or_else(|error| panic!("{line:?} is no JSON: {error}"))
             })
             .collect();
-        assert_eq!(kinds(&first), ["system/init", "user", "control_request"]);
+        let mut said = vec!["system/init", "user", "control_request"];
+        said.retain(|kind| replay || *kind != "user");
+        assert_eq!(kinds(&first), said);
         let answer = json!({
             "type": "control_response",
             "response": {
                 "subtype": "success",
-                "request_id": first[2]["request_id"],
+                "request_id": first[before - 1]["request_id"],
                 "response": { "behavior": behavior, "updatedInput": {} },
             },
         });
         process.send(&answer.to_string());
         let (rest, code) = process.rest();
-        let rest: Vec<Value> = rest
+        let mut rest: Vec<Value> = rest
             .iter()
             .map(|line| serde_json::from_str(line).expect("a line of the stream is JSON"))
             .collect();
+        if replay {
+            assert_eq!(rest.remove(0), answer, "the answer comes back first");
+        }
         let result = rest
             .iter()
             .find(|line| line["type"] == "user")
