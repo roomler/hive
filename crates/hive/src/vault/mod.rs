@@ -396,7 +396,11 @@ pub fn standing_over(
 
 /// The opening of the vault of `home` on `node` over the store `system`, with the files of the
 /// home, the clock and the randomness of the system.
-fn opening(home: &Path, node: NodeId, system: Result<Box<dyn Backend>, BackendError>) -> Opening {
+pub(crate) fn opening(
+    home: &Path,
+    node: NodeId,
+    system: Result<Box<dyn Backend>, BackendError>,
+) -> Opening {
     Opening {
         folder: folder(home),
         node,
@@ -448,17 +452,25 @@ pub fn said(error: &VaultError) -> String {
         }
         VaultError::Unread { why, entries } => {
             let mut words = format!(
-                "the book of the vault did not write ({why}) and does not read now, so it may hold \
-                 this change or not, and nothing was removed from a store"
+                "the book of the vault did not write ({why}), and it does not read now, or is \
+                 neither the new one nor the one before, so it may hold this change or not, and \
+                 nothing was removed from a store"
             );
             if !entries.is_empty() {
                 words.push_str(&format!(
-                    "; the book may name the entry {}, so remove none before it reads again",
+                    "; the book may name the entry {}, so remove none before it reads again: the one \
+                     in use then ends in the mark that handles.json has for the handle",
                     entries.join(" or the entry ")
                 ));
             }
             words
         }
+        VaultError::KeyUnread { error, entry } => format!(
+            "{}; the fingerprints do not read now, so the entry {entry}, a key of the matcher that \
+             this command made, may be the one in use and was not removed: it holds no value, and it \
+             can go once known.json reads and does not record its id",
+            said(error)
+        ),
         VaultError::Stands {
             error,
             before,

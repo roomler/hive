@@ -8,6 +8,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use hive_api::contract::command::Accepted;
 use hive_api::contract::error::{ErrorCode, Problem};
@@ -16,18 +19,20 @@ use hive_core::id::{AgentId, ProjectId, RunId, SessionId};
 use hive_core::time::Timestamp;
 use hive_vault::backends::{Backend, BackendError, BackendKind, MOST, Secret};
 use hive_vault::deliver::GrantToken;
+use hive_vault::folder::Files;
 use hive_vault::handles::EntryName;
 use hive_vault::scope::{Line, Step, Tree, UseOf};
-use hive_vault::vault::{Add, Vault, VaultError};
+use hive_vault::vault::{Add, Opening, Vault, VaultError};
 
 use crate::cli::client::{Answered, Commanded, Unsure};
 use crate::cli::code::Code;
-use crate::cli::secrets::command::{Daemon, World, not_taken_back, run, segment};
+use crate::cli::secrets::command::{Daemon, World, not_added, not_taken_back, run, segment};
 use crate::cli::secrets::prompt::Input;
 use crate::cli::secrets::value::NoValue;
 use crate::cli::words::Streams;
+use crate::vault::files::HomeFiles;
 use crate::vault::tests::{Joined, Store, everywhere, handle};
-use crate::vault::{By, NotOpened, open_over, standing_over};
+use crate::vault::{By, NotOpened, opening};
 
 /// What a daemon of a test does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,6 +75,8 @@ struct Test {
     typed: Option<Result<Vec<u8>, NoValue>>,
     no_console: bool,
     store: Cell<Stores>,
+    /// The file of the vault whose next write fails, and the one reading after it.
+    fails: Cell<Option<&'static str>>,
     grant: RefCell<Option<GrantToken>>,
     held: RefCell<Option<std::fs::File>>,
     asked: Cell<usize>,
@@ -94,6 +101,7 @@ impl Test {
             typed: None,
             no_console: false,
             store: Cell::new(Stores::All),
+            fails: Cell::new(None),
             grant: RefCell::new(None),
             held: RefCell::new(None),
             asked: Cell::new(0),
@@ -177,6 +185,49 @@ impl Backend for TestStore {
     }
 }
 
+/// The files of the home, of which the first write of the file `name` fails with nothing written, and
+/// so does the one reading of it that comes next.
+struct FailsOnce {
+    name: &'static str,
+    wrote: AtomicBool,
+    read: AtomicBool,
+}
+
+impl Files for FailsOnce {
+    fn folder(&self, path: &Path) -> io::Result<()> {
+        HomeFiles.folder(path)
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if path.ends_with(self.name) && !self.wrote.swap(true, Ordering::SeqCst) {
+            return Err(io::Error::other("the write of the test failed"));
+        }
+        HomeFiles.write(path, bytes)
+    }
+
+    fn create(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        HomeFiles.create(path, bytes)
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        if path.ends_with(self.name)
+            && self.wrote.load(Ordering::SeqCst)
+            && !self.read.swap(true, Ordering::SeqCst)
+        {
+            return Err(io::Error::other("the reading of the test failed"));
+        }
+        HomeFiles.read(path)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        HomeFiles.remove(path)
+    }
+
+    fn list(&self, folder: &Path) -> io::Result<Vec<PathBuf>> {
+        HomeFiles.list(folder)
+    }
+}
+
 /// An input that counts its reads.
 struct Counted<'a>(&'a [u8], &'a Cell<usize>);
 
@@ -195,18 +246,12 @@ impl World for Test {
 
     fn vault(&self, by: By) -> Result<Option<Vault>, NotOpened> {
         self.opened.set(self.opened.get() + 1);
-        standing_over(self.joined.home.folder(), self.joined.node, self.system(by))
-            .map_err(NotOpened::Vault)
+        Vault::standing(self.opening(by)).map_err(NotOpened::Vault)
     }
 
     fn made(&self) -> Result<Vault, NotOpened> {
         self.opened.set(self.opened.get() + 1);
-        open_over(
-            self.joined.home.folder(),
-            self.joined.node,
-            self.system(By::Person),
-        )
-        .map_err(NotOpened::Vault)
+        Vault::open(self.opening(By::Person)).map_err(NotOpened::Vault)
     }
 
     fn input(&self) -> Input {
@@ -234,6 +279,22 @@ impl Test {
     /// The vault of the home, opened `by`, which stands.
     fn stood(&self, by: By) -> Vault {
         self.vault(by).unwrap().expect("the vault stands")
+    }
+
+    /// The opening of the vault of the home `by`, over files of which one fails where the test says so.
+    fn opening(&self, by: By) -> Opening {
+        let opening = opening(self.joined.home.folder(), self.joined.node, self.system(by));
+        match self.fails.get() {
+            Some(name) => Opening {
+                files: Arc::new(FailsOnce {
+                    name,
+                    wrote: AtomicBool::new(false),
+                    read: AtomicBool::new(false),
+                }),
+                ..opening
+            },
+            None => opening,
+        }
     }
 
     /// The store of the system of the test, as a vault opened `by` has it.
@@ -1240,6 +1301,155 @@ fn a_check_that_leaves_the_key_before_still_says_what_each_value_read() {
     );
     test.joined
         .no_value_anywhere(&[("the output", &output), ("the errors", errors.as_bytes())]);
+}
+
+/// An output that does not write, as a closed pipe.
+struct Closed;
+
+impl io::Write for Closed {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Test {
+    /// `hive secrets check` over an output that does not write: its code and its errors.
+    fn checked_over_a_closed_pipe(&self) -> (Code, String) {
+        let mut errors = Vec::new();
+        let code = run(
+            &["check"],
+            self,
+            &mut Streams {
+                input: &mut io::empty(),
+                output: &mut Closed,
+                errors: &mut errors,
+            },
+        );
+        (code, String::from_utf8(errors).unwrap())
+    }
+}
+
+/// A check that leaves no entry fails where its output does not write.
+#[test]
+fn a_check_whose_output_does_not_write_fails() {
+    let test = Test::new("secrets-check-unwritten", Does::Hub);
+    let (code, _, errors) = test.run(&["add", "vault:acme/one", "--everywhere"], &test.value(0));
+    assert_eq!(code, Code::Done, "{errors}");
+    let (code, errors) = test.checked_over_a_closed_pipe();
+    assert_eq!(code, Code::Failed, "{errors}");
+    assert!(errors.contains("the output did not write"), "{errors}");
+}
+
+/// The entry that a check leaves is named also where its list has no reader, as no later command
+/// names it.
+#[test]
+fn a_check_whose_output_does_not_write_still_names_the_entry_that_stays() {
+    let test = Test::new("secrets-check-closed-pipe", Does::Hub);
+    let (code, _, errors) = test.run(&["add", "vault:acme/one", "--everywhere"], &test.value(0));
+    assert_eq!(code, Code::Done, "{errors}");
+    let key = entries(&test).into_iter().find(|entry| is_matcher(entry));
+    let key = key.expect("the vault made a key of the matcher");
+    test.joined.memory.0.lock().unwrap().remove(&key);
+    test.store.set(Stores::RemovesNothing);
+    let (code, errors) = test.checked_over_a_closed_pipe();
+    assert_eq!(code, Code::Failed, "{errors}");
+    assert!(errors.contains(&key), "{errors}");
+}
+
+/// Each command whose write of the book failed, and the reading after it, says that the change may
+/// stand and that the log holds no event of it, removes no entry, and leaves the vault that an add
+/// made.
+#[test]
+fn a_command_whose_book_does_not_write_or_read_says_that_the_log_holds_nothing() {
+    let commands: [&[&str]; 4] = [
+        &["add", "vault:acme/one", "--everywhere"],
+        &["rotated", "vault:acme/one"],
+        &["scope", "vault:acme/one", "--role", "reviewer"],
+        &["remove", "vault:acme/one"],
+    ];
+    for words in commands {
+        let first = words[0] == "add";
+        let test = if first {
+            Test::fresh("secrets-unread-book", Does::Hub)
+        } else {
+            Test::new("secrets-unread-book", Does::Hub)
+        };
+        if !first {
+            let (code, _, errors) = test.run(commands[0], &test.value(0));
+            assert_eq!(code, Code::Done, "{errors}");
+        }
+        let before = entries(&test);
+        test.fails.set(Some("handles.json"));
+        let (code, _, errors) = test.run(words, &test.value(1));
+        assert_eq!(code, Code::Failed, "{words:?}: {errors}");
+        assert!(
+            errors.contains("it may hold this change or not")
+                && errors.contains("The log holds no event of this change"),
+            "{words:?}: {errors}"
+        );
+        assert!(!errors.contains("was taken away again"), "{errors}");
+        let after = entries(&test);
+        assert!(
+            before.iter().all(|entry| after.contains(entry)),
+            "{words:?}: {after:?}"
+        );
+        test.fails.set(None);
+        assert!(test.vault(By::Person).unwrap().is_some(), "{words:?}");
+    }
+}
+
+/// The first add of a home whose write of `known.json` failed, and the reading after it, leaves the
+/// key of the matcher that it made and names it, and the vault stays with it. The add can be made
+/// again.
+#[test]
+fn a_first_add_whose_key_may_be_recorded_leaves_the_vault() {
+    let test = Test::fresh("secrets-unread-prints", Does::Hub);
+    let words = ["add", "vault:acme/one", "--everywhere"];
+    test.fails.set(Some("known.json"));
+    let (code, _, errors) = test.run(&words, &test.value(0));
+    assert_eq!(code, Code::Failed, "{errors}");
+    let left: Vec<String> = entries(&test).into_iter().collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(
+        is_matcher(&left[0]) && errors.contains(&left[0]),
+        "{errors}"
+    );
+    assert!(!errors.contains("was taken away again"), "{errors}");
+    test.fails.set(None);
+    assert!(test.vault(By::Person).unwrap().is_some());
+    let (code, _, errors) = test.run(&words, &test.value(0));
+    assert_eq!(code, Code::Done, "{errors}");
+}
+
+/// The vault that an add made stays where its book may hold the add, and goes after any other
+/// failure. The words say then that the log does not hold it.
+#[test]
+fn a_vault_whose_book_may_hold_its_first_add_stays() {
+    let unread = || VaultError::Unread {
+        why: "the folder was not synced".to_owned(),
+        entries: vec!["hive/v/vault:acme/one.1".to_owned()],
+    };
+    let around = VaultError::Left {
+        error: Box::new(unread()),
+        entry: "hive/v/matcher.1".to_owned(),
+        removal: BackendError::Missing,
+    };
+    for (error, stays) in [(unread(), true), (around, true), (VaultError::Busy, false)] {
+        let test = Test::fresh("secrets-first-add", Does::Hub);
+        let folder = crate::vault::folder(test.joined.home.folder());
+        let words = not_added(test.made().unwrap(), true, &error);
+        assert_eq!(folder.exists(), stays, "{words}");
+        assert_eq!(
+            words.ends_with("The log holds no event of this change"),
+            stays,
+            "{words}"
+        );
+        assert_eq!(words.contains("was taken away again"), !stays, "{words}");
+    }
 }
 
 /// A command whose store does not answer names the handles whose values that store keeps and both

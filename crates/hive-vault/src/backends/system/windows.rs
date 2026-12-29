@@ -27,6 +27,17 @@
 //! That leaves a gap which no call closes: a write of another program at the moment of the delete
 //! can bring the entry back after the second look. In 110 deletes with no other call beside them
 //! none came back.
+//!
+//! The answer of `CredWriteW` is taken no more at its word. On hosted runners, where another thread
+//! or another process wrote another name within 5 ms of each write, a read right after 8 of 8,000
+//! writes found no entry or the value before, and each read after 40 ms found the value written. So
+//! a write waits, reads the entry once, and writes again where it is missing or holds other bytes
+//! ([`TRIES`]); one that is still not there is an error, and the vault takes its change back. It
+//! does not look at once, since that look can be wrong where nothing is.
+//!
+//! A write can wait for as long as another program writes to the store without a pause, and no
+//! limit of time stands here: beside a thread that wrote every 5 ms, one had not come back after
+//! 690 seconds.
 
 use core::time::Duration;
 use std::sync::{Mutex, PoisonError};
@@ -42,10 +53,12 @@ pub const MOST: usize = 2560;
 /// Held for each call of this process to the store, whichever opening makes it.
 static CALLS: Mutex<()> = Mutex::new(());
 
-/// How often a removal deletes an entry that can still be read, before it says that the entry stays.
+/// How often a removal deletes an entry that can still be read, and a write writes one that is not
+/// read as it was written, before each is an error.
 const TRIES: usize = 5;
 
-/// How long a removal waits between its two looks at an entry that it deleted.
+/// How long a removal waits between its two looks at an entry that it deleted, and a write before
+/// its look.
 const PAUSE: Duration = Duration::from_millis(40);
 
 /// No credential of that target, `ERROR_NOT_FOUND`.
@@ -113,6 +126,16 @@ impl CredentialStore {
         call(self.calls.as_ref())
     }
 
+    /// Whether a read finds the credential `target` with the bytes of `value`. What it finds is wiped,
+    /// and nothing of either is said.
+    fn keeps(&self, target: &str, value: &Secret) -> Result<bool, BackendError> {
+        match self.alone(|calls| calls.read(target)) {
+            Ok(found) => Ok(found.expose(|found| value.expose(|bytes| found == bytes))),
+            Err(NOT_FOUND) => Ok(false),
+            Err(code) => Err(answered(code)),
+        }
+    }
+
     /// Whether a read finds no credential `target`. The value of one that it finds is wiped.
     fn gone(&self, target: &str) -> Result<bool, BackendError> {
         match self.alone(|calls| calls.read(target)) {
@@ -136,9 +159,19 @@ impl Backend for CredentialStore {
         if value.len() > MOST {
             return Err(BackendError::TooLarge { most: MOST });
         }
-        value
-            .expose(|bytes| self.alone(|calls| calls.write(&entry.text(), bytes)))
-            .map_err(answered)
+        let target = entry.text();
+        for _ in 0..TRIES {
+            value
+                .expose(|bytes| self.alone(|calls| calls.write(&target, bytes)))
+                .map_err(answered)?;
+            self.calls.wait(PAUSE);
+            if self.keeps(&target, value)? {
+                return Ok(());
+            }
+        }
+        Err(BackendError::Failed(
+            "the credential store did not keep an entry that it was to write".to_owned(),
+        ))
     }
 
     fn get(&self, entry: &EntryName) -> Result<Secret, BackendError> {

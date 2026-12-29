@@ -244,10 +244,12 @@ fn checked(world: &dyn World, streams: &mut Streams<'_>) -> Result<Code, Ended> 
             ));
         }
     }
-    write_out(streams, &text)?;
+    let written = write_out(streams, &text);
+    // Said also where the output did not write, as no later command names that entry.
     if let Some(stays) = stays {
         return Err(Ended::failed(stays));
     }
+    written?;
     Ok(if all { Code::Done } else { Code::Failed })
 }
 
@@ -334,13 +336,7 @@ fn changed(
             };
             let added = match vault.add(add, value) {
                 Ok(added) => added,
-                Err(error) => {
-                    let words = said(&error);
-                    return Err(Ended::failed(match unmade(vault, made) {
-                        Some(also) => format!("{words}; {also}"),
-                        None => words,
-                    }));
-                }
+                Err(error) => return Err(Ended::failed(not_added(vault, made, &error))),
             };
             let record = &added.record;
             let body = StoreBody {
@@ -363,7 +359,7 @@ fn changed(
             let value = valued(world, &handle, words, streams)?;
             let change = vault
                 .rotate(&handle, value)
-                .map_err(|error| Ended::failed(said(&error)))?;
+                .map_err(|error| Ended::failed(unsent(&error)))?;
             let guard = match &change {
                 Change::Rotated { after, .. } => after.guard,
                 _ => Guard::Guarded,
@@ -375,7 +371,7 @@ fn changed(
             let vault = holding(world, By::Person, &handle)?;
             let change = vault
                 .rescope(&handle, scope.clone())
-                .map_err(|error| Ended::failed(said(&error)))?;
+                .map_err(|error| Ended::failed(unsent(&error)))?;
             let target = format!("{SECRETS}/{}/scope", segment(&handle));
             (vault, false, change, target, json(&ScopeBody { scope }))
         }
@@ -383,7 +379,7 @@ fn changed(
             let vault = holding(world, By::Person, &handle)?;
             let change = vault
                 .remove(&handle)
-                .map_err(|error| Ended::failed(said(&error)))?;
+                .map_err(|error| Ended::failed(unsent(&error)))?;
             let target = format!("{SECRETS}/{}/remove", segment(&handle));
             (vault, false, change, target, Vec::new())
         }
@@ -464,6 +460,50 @@ fn changed(
             "{refusal}. {}",
             not_taken_back(&error, left.as_ref(), stored, log)
         ))),
+    }
+}
+
+/// Whether `error` says that the book may hold the change or not.
+fn may_stand(error: &VaultError) -> bool {
+    match error {
+        VaultError::Unread { .. } => true,
+        VaultError::Left { error, .. } => may_stand(error),
+        _ => false,
+    }
+}
+
+/// Whether the vault that an add made stays after `error`: its book may hold the add, or its
+/// `known.json` may record the key of the matcher that the add left in its store. The vault would go
+/// with the one file that tells whether that entry is in use.
+fn vault_stays(error: &VaultError) -> bool {
+    match error {
+        VaultError::Unread { .. } | VaultError::KeyUnread { .. } => true,
+        VaultError::Left { error, .. } => vault_stays(error),
+        _ => false,
+    }
+}
+
+/// The words of a change that failed before its command went to the daemon: where it may stand all
+/// the same, they say that the log does not hold it.
+fn unsent(error: &VaultError) -> String {
+    let words = said(error);
+    if may_stand(error) {
+        format!("{words}. The log holds no event of this change")
+    } else {
+        words
+    }
+}
+
+/// The words of an add that failed, once the vault that it `made` is taken away again, where it does
+/// not stay ([`vault_stays`]).
+pub(super) fn not_added(vault: Vault, made: bool, error: &VaultError) -> String {
+    let words = unsent(error);
+    if vault_stays(error) {
+        return words;
+    }
+    match unmade(vault, made) {
+        Some(also) => format!("{words}; {also}"),
+        None => words,
     }
 }
 
@@ -567,7 +607,7 @@ pub(super) struct Left {
 /// and the store kept the entry of the value that the change stored, the words of the vault name
 /// that entry.
 ///
-/// Where the write of the book failed and the book does not read after it, the words say that the
+/// Where the write of the book failed and nothing tells what it holds after it, the words say that the
 /// change may stand, and name each entry that the book may name.
 ///
 /// `log` says what the log holds of the change: no event where the daemon answered, and maybe

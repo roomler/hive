@@ -5,7 +5,7 @@
 
 use super::unsynced::{BOOK, Fails, FailsAt};
 use super::*;
-use crate::vault::Checked;
+use crate::vault::{ANOTHER_KEY, Checked};
 
 /// What a store of a test does at a call, by the name of the call and of the entry, before the
 /// store answers: an error is then the answer.
@@ -172,6 +172,46 @@ fn a_key_that_another_command_uses_before_the_new_one_is_recorded_stays() {
     }
 }
 
+/// The key that a command made and another was faster than stays in a store that does not remove it:
+/// the command does not go on under the key of the other in silence, and its answer names the entry.
+#[test]
+fn a_key_that_was_made_too_late_and_stays_is_named() {
+    for command in [Command::Add, Command::Rotate] {
+        let (kit, key) = with_a_key("replaced-too-late", command);
+        let other = beside(&kit, 7, Box::new(|_, _| None));
+        let used = kit.canary.values()[1].clone();
+        let (misread, stored) = (AtomicBool::new(false), AtomicBool::new(false));
+        let first = key.clone();
+        let vault = beside(
+            &kit,
+            6,
+            Box::new(move |call, entry| match call {
+                Call::Get if entry == first && !misread.swap(true, Ordering::SeqCst) => {
+                    Some(BackendError::Missing)
+                }
+                Call::Put if is_matcher_key(entry) && !stored.swap(true, Ordering::SeqCst) => {
+                    let add = adding(&handle("acme/other"));
+                    let _ = other.add(add, Secret::new(used.clone())).unwrap();
+                    None
+                }
+                Call::Remove if is_matcher_key(entry) => {
+                    Some(BackendError::Failed("removes no key".to_owned()))
+                }
+                _ => None,
+            }),
+        );
+        let answer = command.run(&vault, &kit);
+        let Err(VaultError::Left { error, entry, .. }) = answer else {
+            panic!("{command:?}: {answer:?}");
+        };
+        assert_eq!(*error, VaultError::Matcher(ANOTHER_KEY), "{command:?}");
+        assert_eq!(recorded(&kit), key, "{command:?}");
+        let mut stays = [key, entry];
+        stays.sort();
+        assert_eq!(matcher_keys(&kit.kept), stays, "{command:?}");
+    }
+}
+
 /// A check whose recorded key is gone takes the one in the entry without an id, and records it: that
 /// entry holds the key in use from then on, and stays.
 #[test]
@@ -334,6 +374,28 @@ fn a_command_that_records_no_key_leaves_the_one_recorded() {
             assert_eq!(recorded(&kit), key, "{what}");
             assert!(matcher_keys(&kit.kept).contains(&key), "{what}");
         }
+    }
+}
+
+/// The book is on its place and its write says that it failed: a check, an add and a rotation are
+/// done, and the key before goes as after any other.
+#[test]
+fn a_key_that_is_replaced_goes_though_the_write_of_the_book_failed() {
+    for command in [Command::Check, Command::Add, Command::Rotate] {
+        let (kit, key) = with_a_key("replaced-unsynced", command);
+        let first = key.clone();
+        let store = Hooked {
+            kept: Arc::clone(&kit.kept),
+            hook: Box::new(move |call, entry| {
+                (call == Call::Get && entry == first).then_some(BackendError::Missing)
+            }),
+        };
+        let root = kit.scratch.folder().root().to_path_buf();
+        let files = FailsAt::new(BOOK, 0, Fails::After);
+        let vault = opened(&root, Box::new(store), files, 6);
+        assert_eq!(command.run(&vault, &kit), Ok(()), "{command:?}");
+        assert_ne!(recorded(&kit), key, "{command:?}");
+        assert_eq!(matcher_keys(&kit.kept), [recorded(&kit)], "{command:?}");
     }
 }
 
