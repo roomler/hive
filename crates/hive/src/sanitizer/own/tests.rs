@@ -15,6 +15,7 @@ use hive_vault::matcher::Form;
 
 use super::*;
 use crate::daemon::home::write_own_file;
+use crate::sanitizer::keeping::Vaults;
 use crate::sanitizer::{Closed, HomeSanitizer, Known as Knows, OfVault, SentIn, Values, WithOwn};
 
 const TOKEN: &str = "Qm7-xT2_vLk9RzA4bNc8WdE1fGh3JpS5uYt6oKi0MaX";
@@ -482,7 +483,11 @@ fn the_values_of_hive_count_for_the_length_and_not_for_the_vault() {
     known.put(&handle, prints);
     let vault = OfVault(Arc::new(Matcher::of(key, known)));
     assert!(vault.longest() > 0 && vault.longest() < own.longest());
-    let both = WithOwn { vault, own };
+    let both = WithOwn {
+        vault,
+        since: Vaults::default(),
+        own,
+    };
     assert_eq!(both.longest(), both.own.longest());
 
     let why = Closed("the vault does not open".to_owned());

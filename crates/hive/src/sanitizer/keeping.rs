@@ -263,7 +263,7 @@ impl HomeSanitizer {
             return None;
         }
         let held = lock(&self.0.held);
-        held.as_ref()?.values.as_ref().ok().cloned()
+        held.as_ref()?.values.as_ref()?.as_ref().ok().cloned()
     }
 }
 
@@ -326,7 +326,7 @@ impl Finder for Searched {
 
 /// The values of each vault that a keeper was given, one for each key, in the order in which they came.
 #[derive(Clone, Default, Debug)]
-struct Vaults(Vec<OfVault>);
+pub(super) struct Vaults(pub(super) Vec<OfVault>);
 
 impl Finder for Vaults {
     fn find(&self, text: &[u8]) -> Vec<Hit> {
@@ -339,9 +339,21 @@ impl Finder for Vaults {
 }
 
 impl Vaults {
+    /// The values of `vault`, and none where it guards none.
+    pub(super) fn of(vault: OfVault) -> Self {
+        let guards = vault.longest() > 0;
+        Self(guards.then_some(vault).into_iter().collect())
+    }
+
+    /// Whether these are the very matchers of `others`.
+    pub(super) fn are(&self, others: &Self) -> bool {
+        let same = |(one, other): (&OfVault, &OfVault)| Arc::ptr_eq(&one.0, &other.0);
+        self.0.len() == others.0.len() && self.0.iter().zip(&others.0).all(same)
+    }
+
     /// These and `newer`, and whether one had to give way. It is the one that came last before, since a vault
     /// that takes another key keeps what stands in it, so that the newest holds most of that one.
-    fn and(&self, newer: &Self) -> (Self, bool) {
+    pub(super) fn and(&self, newer: &Self) -> (Self, bool) {
         let mut all = self.0.clone();
         let mut gave_way = false;
         for vault in &newer.0 {
@@ -420,9 +432,7 @@ impl Keeping {
         let added = added.collect::<Result<Vec<_>, _>>()?;
         let allowed = file.and_then(|file| file.allowed.as_ref());
         let allowed = allowed.map(OfAllowed::read).transpose()?;
-        let known = OfVault(Arc::new(known));
-        let guards = known.longest() > 0;
-        let vaults = Vaults(guards.then_some(known).into_iter().collect());
+        let vaults = Vaults::of(OfVault(Arc::new(known)));
         let searched = Searched::of(vaults, added, allowed, file.is_some());
         Ok(Self(Arc::new(searched)))
     }
