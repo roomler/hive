@@ -4424,6 +4424,13 @@
         ],
         "type": "object"
       },
+      "Folder": {
+        "description": "A folder of a node, as text: the folder that a harness reported, or a folder that the node's\nfile system resolved, spelled as the system of the node spells it.\n\nIt holds any text of 1 to [`Folder::MOST`] characters, as the exported schema counts them,\nwithout a zero byte, so the long paths of Windows and folders in any script fit. It is a place\nof a machine, so it goes into one kind of event alone, the record of a workspace, and never into\na brief, a body or a resume. Serialised as the text.",
+        "maxLength": 32768,
+        "minLength": 1,
+        "pattern": "^[^\\u{0}]+$",
+        "type": "string"
+      },
       "Generation": {
         "description": "The ordinal of a session within its agent: g1, then g2 after the first rotation.\n\nA generation is never zero. It is an ordinal and not an id: the session has an id of its own.\nSerialised as a whole number, `1` for g1.",
         "maximum": 4294967295,
@@ -5047,6 +5054,17 @@
               "$ref": "#/components/schemas/Resource"
             },
             "type": "array"
+          },
+          "waits": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionsThatWait"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The sessions that wait for their folder, and left out where none does."
           },
           "zone": {
             "description": "The time zone in which a day of the cost is counted: an IANA name such as `Europe/Vienna`,\nor `UTC`.",
@@ -9927,6 +9945,56 @@
           }
         ]
       },
+      "SessionThatWaits": {
+        "description": "One session that waits for its folder. Serialised as `{\"session\":\"<id>\",\"harness\":\"claude-code\",\n\"folder\":\"/work/shop\",\"since\":\"2026-12-23T17:00:00.000Z\",\"kept\":12}`.",
+        "properties": {
+          "folder": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Folder"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The folder for which it waits, as the harness named it. It is given only where the sanitizer of the\nserver passes it as it is, by its values and its patterns. It is left out where the sanitizer does\nnot, and where the server has none that passes a text. It may hold a sign that a screen does not\nshow, and a client looks through it itself before it shows it."
+          },
+          "harness": {
+            "$ref": "#/components/schemas/HarnessName",
+            "description": "Its harness."
+          },
+          "kept": {
+            "description": "How many of its inputs are kept.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lost": {
+            "description": "How many of its inputs had no room and are lost, and left out where none is.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "session": {
+            "$ref": "#/components/schemas/SessionId",
+            "description": "The session."
+          },
+          "since": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Since when it waits: when its first input came, also where nothing of it is kept."
+          }
+        },
+        "required": [
+          "session",
+          "harness",
+          "since",
+          "kept"
+        ],
+        "type": "object"
+      },
       "SessionTitle": {
         "description": "The title of a session, as its harness keeps it in the transcript.",
         "properties": {
@@ -10114,6 +10182,29 @@
           "cursor",
           "at",
           "items"
+        ],
+        "type": "object"
+      },
+      "SessionsThatWait": {
+        "description": "The sessions of which the daemon keeps the inputs until their folder answers. The project of a session\nis that of the folder in which it began, and the disk gives no answer for that folder yet. Once it does,\nthe daemon files what it kept.",
+        "properties": {
+          "count": {
+            "description": "How many sessions these are.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "first": {
+            "description": "The first of them, the one that waits longest before the others, 50 at most\n([`WAIT_MOST`]).",
+            "items": {
+              "$ref": "#/components/schemas/SessionThatWaits"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "count",
+          "first"
         ],
         "type": "object"
       },
@@ -12581,7 +12672,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.42.0"
+    "version": "1.43.0"
   },
   "openapi": "3.1.1",
   "paths": {

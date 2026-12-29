@@ -561,6 +561,35 @@ fn an_installation_says_what_its_sanitizer_cannot_do() {
     assert_eq!(later, Some((None, None)));
 }
 
+/// The member is left out where no session waits. One that waits says for which folder, where that
+/// may be named, and how much was lost, where something was.
+#[test]
+fn an_installation_says_which_sessions_wait_for_their_folder() {
+    let with = |waits: &str| {
+        let text = format!(
+            r#"{{"api":{{"major":1,"revision":43}},"build":"0.1.0","node":"019af463-8f9b-7005-8203-040506070809","person":"019af463-8f9b-7003-8203-040506070809","zone":"UTC","serves":[],"reserved":[]{waits}}}"#
+        );
+        let read: Installation =
+            serde_json::from_str(&text).expect("the JSON of the test reads as its type");
+        let written = serde_json::to_string(&read).expect("an answer is JSON");
+        assert_eq!(written, text);
+        read.waits
+    };
+    assert_eq!(with(""), None);
+    let two = with(
+        r#","waits":{"count":2,"first":[{"session":"019af463-8f9b-7007-8203-040506070809","harness":"claude-code","folder":"/work/shop","since":"2026-12-23T17:00:00.000Z","kept":12},{"session":"019af463-8f9b-7008-8203-040506070809","harness":"claude-code","since":"2026-12-23T17:00:01.000Z","kept":3,"lost":4}]}"#,
+    );
+    let two = two.expect("two wait");
+    let says: Vec<_> = (two.first.iter())
+        .map(|one| {
+            let folder = one.folder.as_ref().map(|folder| folder.as_str());
+            (folder, one.kept, one.lost)
+        })
+        .collect();
+    assert_eq!(two.count, 2);
+    assert_eq!(says, [(Some("/work/shop"), 12, None), (None, 3, Some(4))]);
+}
+
 #[test]
 fn an_answer_reads_a_field_and_a_value_of_a_later_revision() {
     let text = r#"{"api":{"major":1,"revision":9,"later":true},"build":"0.9.0","node":"019af463-8f9b-7005-8203-040506070809","person":"019af463-8f9b-7003-8203-040506070809","zone":"UTC","serves":["runs","timelines"],"reserved":["search"],"later":[1,2]}"#;
