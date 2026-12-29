@@ -442,10 +442,17 @@ pub struct Ticked {
     /// The transcripts, by their keys, of which the keeper left something for later ([`NotNow`]), also
     /// where it was not asked on this tick. One is named until what was left is taken, or until a look
     /// at the place of its file shows that nothing of it is left there: the file is gone, or it holds no
-    /// line for the session any more, or a judgement refuses it. A look that did not come about takes
-    /// none out: another program holds the file or a folder over it, a folder over it was refused or did
-    /// not read, the file was replaced meanwhile, or the tick ended before. After a start none is named
-    /// before the keeper was asked for it.
+    /// line for the session any more, or it is refused, or a folder over it is. A look that did not come
+    /// about takes none out: another program holds the file or a folder over it, its listed folder is away
+    /// or did not read, also where that one lies in a listed folder that is refused, the file was replaced
+    /// meanwhile, or the tick ended before. A file that moved into a folder that is not walked counts as
+    /// gone, since nobody sees it there. It is named again once the keeper leaves something of it again.
+    /// After a start none is named before the keeper was asked for it.
+    ///
+    /// That a transcript is not named says nothing of its lines. What stood under a refused folder that the user or
+    /// the system owns is passed over once the folder passes, as the folder was marked. A folder of another
+    /// account, and one whose identity did not read, mark no transcript that has no file yet: its lines are
+    /// read then.
     pub left: BTreeSet<String>,
     /// What the importer has to say, each once, but that the tick ended early for want of open files
     /// or memory, which each such tick says.
@@ -666,10 +673,12 @@ impl Importer {
         let mut unsure = false;
         // The folders that another program holds and that the tick waits for.
         let mut waited: BTreeSet<Identity> = BTreeSet::new();
+        // Their paths, since another folder may stand there than the one that the importer knows.
+        let mut waited_at: Vec<PathBuf> = Vec::new();
+        // The listed folders that are away or did not read.
+        let mut away: Vec<PathBuf> = Vec::new();
         // No look comes to what lies under a folder that is off the list.
         self.let_go(|_, holding| !listed.contains(&holding.listed));
-        self.left
-            .retain(|_, left| listed.iter().any(|folder| left.path.starts_with(folder)));
         for folder in listed {
             if wanting.is_some() {
                 break;
@@ -692,6 +701,7 @@ impl Importer {
                                 &mut ticked,
                             ) {
                                 waited.insert(identity);
+                                waited_at.push(under.path);
                                 // A marked folder over it keeps its mark.
                                 refused_under.push(under.above);
                                 continue;
@@ -735,6 +745,7 @@ impl Importer {
                     if let Some(identity) = identity.filter(|_| held) {
                         if self.waits_for(identity, (&folder, &folder), &[], &mut ticked) {
                             waited.insert(identity);
+                            waited_at.push(folder);
                             continue;
                         }
                         error = held_too_long(&error);
@@ -763,6 +774,7 @@ impl Importer {
                         folder.display()
                     );
                     self.say(&mut ticked, &topic, line);
+                    away.push(folder);
                 }
             }
         }
@@ -862,9 +874,7 @@ impl Importer {
             })
             .map(|(key, _)| key.clone())
             .collect();
-        // What the keeper left and whose place no walk came to: by the first folder over it that none
-        // entered, which was refused, or is one of a listed folder that was not walked. One that went is
-        // none of these.
+        // What the keeper left, by where its file lies now.
         for (at, (_, there)) in files.iter().enumerate() {
             if let Some(left) = self.left.get_mut(&keys[at])
                 && left.identity == there.identity
@@ -873,14 +883,31 @@ impl Importer {
                 left.above.clone_from(&there.above);
             }
         }
-        let is_unwalked = |left: &Waiting| {
-            let is_over = |path: &PathBuf| left.path != *path && left.path.starts_with(path);
-            let mut above = left.above.iter().enumerate();
-            let next = above.find(|(_, folder)| !entered.contains(folder));
-            next.is_some_and(|(at, folder)| {
-                found(folder) || at == 0 && !walks.iter().any(|(listed, _)| is_over(listed))
-            }) || refused_at.iter().any(is_over)
+        // A folder that another program holds counts by its identity, as it may have another name by now, and
+        // by its path, as another one may stand there.
+        let is_waited = |left: &Waiting| {
+            left.above.iter().any(|folder| waited.contains(folder))
+                || waited_at.iter().any(|path| left.path.starts_with(path))
         };
+        let is_refused = |left: &Waiting| left.above.iter().any(|folder| refused.contains(folder));
+        // A listed folder that is away may lie in another one, which tells of the place only where the walk of it
+        // was let down to there.
+        let is_walked = |left: &Waiting| {
+            walks.iter().any(|(listed, walked)| {
+                let mut stops = walked.refused.iter().map(|under| &under.path);
+                left.path.starts_with(listed) && !stops.any(|path| left.path.starts_with(path))
+            })
+        };
+        // Those to whose place no look came.
+        let is_unwalked = |left: &Waiting| {
+            let is_away = away.iter().any(|listed| left.path.starts_with(listed));
+            is_waited(left) || (is_away && !is_walked(left))
+        };
+        // No tick reads what lies under a refused folder, as it reads no refused file, so nothing is left of it,
+        // also where another file of its name stands elsewhere.
+        self.left
+            .retain(|_, left| !is_refused(left) || is_unwalked(left));
+        // The others are left where a file is there to be read (below).
         let unwalked: BTreeSet<String> = (self.left.iter())
             .filter(|(_, left)| is_unwalked(left))
             .map(|(key, _)| key.clone())
@@ -3170,6 +3197,33 @@ mod tests {
                     drop(held);
                 }
                 assert_eq!(importer.tick(&mut keep).left.len(), 1, "{is_bound}: {LEFT}");
+                // It has another name, and is held before any look saw it there.
+                #[cfg(windows)]
+                {
+                    let renamed = project.with_file_name("p-renamed");
+                    std::fs::rename(project, &renamed).unwrap();
+                    let held = shut(&renamed);
+                    for _ in 0..3 {
+                        assert_eq!(importer.tick(&mut keep).left.len(), 1, "{is_bound}: {LEFT}");
+                    }
+                    drop(held);
+                    std::fs::rename(&renamed, project).unwrap();
+                    assert_eq!(importer.tick(&mut keep).left.len(), 1, "{is_bound}: {LEFT}");
+                }
+                // Another folder stands at its path, and is held before any look saw it.
+                let before = home.folder().join("before");
+                std::fs::rename(project, &before).unwrap();
+                std::fs::create_dir(project).unwrap();
+                std::fs::copy(before.join(path.file_name().unwrap()), path).unwrap();
+                #[cfg(windows)]
+                {
+                    let held = shut(project);
+                    for _ in 0..3 {
+                        assert_eq!(importer.tick(&mut keep).left.len(), 1, "{is_bound}: {LEFT}");
+                    }
+                    drop(held);
+                }
+                assert_eq!(importer.tick(&mut keep).left.len(), 1, "{is_bound}: {LEFT}");
                 if goes {
                     std::fs::remove_dir_all(project).unwrap();
                 } else {
@@ -3182,45 +3236,184 @@ mod tests {
         }
     }
 
-    /// A transcript rests, and its file is moved to another folder, which a judgement refuses then. It is named meanwhile, also
-    /// where a file of its name in the folder that it left holds the lines of another session.
+    /// A transcript is left, and its file is moved below another listed folder, which goes away then. The transcript is named by
+    /// where its file was seen last, also where a file of its name in the folder that it left holds the lines of another session.
     #[test]
-    fn a_transcript_under_a_refused_folder_is_named() {
-        let mut world = World::new("import-importer-refused-folder", &[]);
-        let path = &many(&world.projects, 0..1, &[1])[0];
-        let key = key_of(path);
+    fn a_transcript_that_moved_to_a_folder_that_is_away_is_named() {
+        let (home, paths) = followed("import-importer-moved-away", 1);
+        let (path, drive) = (&paths[0], home.folder().join("drive"));
+        std::fs::create_dir_all(drive.join("p-two")).unwrap();
+        assert!(folders::add(home.folder(), "claude-code", &drive).unwrap());
+        std::fs::write(path, line(path, ",\"n\":1")).unwrap();
         let says = |_: &str| Err(NotNow.into());
         let mut keep = Asked::new(&says);
-        for _ in 0..HEAD_TICKS {
-            world.importer.tick_by(&mut keep, &world.grants);
+        let mut importer =
+            Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+        // It rests, and the next tick is none of its own.
+        while importer.ticks <= HEAD_TICKS
+            || (importer.ticks + 1 + spread(&key_of(path))).is_multiple_of(HEAD_TICKS)
+        {
+            assert_eq!(importer.tick(&mut keep).left.len(), 1, "the premise");
         }
-        let asked = keep.asked;
-        while keep.asked == asked {
-            world.importer.tick_by(&mut keep, &world.grants);
-        }
-        let asked = keep.asked;
-        let folder = world.projects.join("p-other");
-        std::fs::create_dir_all(&folder).unwrap();
-        let moved = folder.join(path.file_name().unwrap());
+        let moved = drive.join("p-two").join(path.file_name().unwrap());
         std::fs::rename(path, &moved).unwrap();
-        let left = world.importer.tick_by(&mut keep, &world.grants).left;
-        assert_eq!((left.len(), keep.asked), (1, asked), "the premise");
-        world.grants.grant(&folder);
-        std::fs::write(path, n(&path.with_file_name(OTHER), 1)).unwrap();
-        for tick in 0..=HEAD_TICKS {
-            let left = world.importer.tick_by(&mut keep, &world.grants).left;
-            assert!(left.contains(&key), "{tick}: {LEFT}");
+        assert_eq!(importer.tick(&mut keep).left.len(), 1, "{LEFT}");
+        std::fs::rename(&drive, home.folder().join("aside")).unwrap();
+        for tick in 0..=2 * HEAD_TICKS {
+            assert_eq!(importer.tick(&mut keep).left.len(), 1, "{tick}: {LEFT}");
+            if tick == 1 {
+                std::fs::write(path, line(&path.with_file_name(OTHER), ",\"n\":1")).unwrap();
+            }
         }
-        std::fs::remove_dir_all(&folder).unwrap();
-        let left = world.importer.tick_by(&mut keep, &world.grants).left;
-        assert!(left.is_empty(), "{LEFT}");
     }
 
-    /// The listed folder lets its names be read and nothing in it be opened, so nobody knows which folder is refused there. What
-    /// was left under it is named. A transcript that does not open so by itself is refused, and nothing is left of it.
+    /// A transcript rests, and its file is moved to another folder, which a judgement refuses then, or the one over it. Nothing is
+    /// left of it, as no tick reads those lines. A file of its name in the folder that it left, with the lines of another session,
+    /// changes nothing in that. The refusal marked the folder, so once it passes the keeper is asked for a progress alone, which
+    /// says that those lines are passed over, and the transcript is named until that is taken.
+    #[test]
+    fn nothing_is_left_of_a_transcript_under_a_refused_folder() {
+        for is_over in [false, true] {
+            let mut world = World::new("import-importer-refused-folder", &[]);
+            let path = &many(&world.projects, 0..1, &[1])[0];
+            let key = key_of(path);
+            let is_taken = Cell::new(false);
+            let says = |_: &str| {
+                if is_taken.get() {
+                    return Ok(());
+                }
+                Err(NotNow.into())
+            };
+            let mut keep = Asked::new(&says);
+            for _ in 0..HEAD_TICKS {
+                world.importer.tick_by(&mut keep, &world.grants);
+            }
+            let asked = keep.asked;
+            while keep.asked == asked {
+                world.importer.tick_by(&mut keep, &world.grants);
+            }
+            let asked = keep.asked;
+            let folder = world.projects.join("p-other");
+            let below = folder.join("below");
+            std::fs::create_dir_all(&below).unwrap();
+            let moved = below.join(path.file_name().unwrap());
+            std::fs::rename(path, &moved).unwrap();
+            let left = world.importer.tick_by(&mut keep, &world.grants).left;
+            assert_eq!((left.len(), keep.asked), (1, asked), "the premise");
+            let refused = if is_over { &folder } else { &below };
+            world.grants.grant(refused);
+            std::fs::write(path, n(&path.with_file_name(OTHER), 1)).unwrap();
+            for tick in 0..HEAD_TICKS {
+                let left = world.importer.tick_by(&mut keep, &world.grants).left;
+                assert!(!left.contains(&key), "{is_over}, {tick}: {LEFT}");
+            }
+            world.grants.take(refused);
+            let (asked, alone) = (keep.asked, keep.alone);
+            let left = world.importer.tick_by(&mut keep, &world.grants).left;
+            assert!(left.contains(&key), "{is_over}: {LEFT}");
+            assert_eq!((keep.asked - asked, keep.alone - alone), (0, 1));
+            is_taken.set(true);
+            let ticked = world.importer.tick_by(&mut keep, &world.grants);
+            assert!(!ticked.left.contains(&key), "{is_over}: {LEFT}");
+            assert_eq!((read_on(&ticked.said), &*keep.lines), (1, ""));
+        }
+    }
+
+    /// A listed folder lies in another one, and is away or held while that one, or a folder between them, is refused. What is
+    /// left under it is named, also where the walk of the other one saw it last, since it is read once its own folder is back.
+    /// With that one off the list nothing of it is left, nor once the other one passes, as its walk finds nothing there.
+    #[test]
+    fn a_transcript_whose_own_listed_folder_is_away_in_a_refused_one_is_named() {
+        for (is_new, passes) in [(false, false), (false, true), (true, false), (true, true)] {
+            for is_between in [false, true] {
+                let mut world = World::new("import-importer-nested", &[]);
+                let home = world.home.folder().to_owned();
+                let between = world.projects.join("between");
+                let own = between.join("drive");
+                let path = &many(&own, 0..1, &[1])[0];
+                let lists = || assert!(folders::add(&home, "claude-code", &own).unwrap());
+                if !is_new {
+                    lists();
+                }
+                let refused = if is_between {
+                    between.clone()
+                } else {
+                    world.projects.clone()
+                };
+                let says = |_: &str| Err(NotNow.into());
+                let mut keep = Asked::new(&says);
+                let mut tick = || {
+                    let left = world.importer.tick_by(&mut keep, &world.grants).left;
+                    (left.contains(&key_of(path)), keep.asked)
+                };
+                assert_eq!(tick(), (true, 1), "the premise");
+                if is_new {
+                    lists();
+                }
+                world.grants.grant(&refused);
+                #[cfg(windows)]
+                {
+                    let held = shut(&own);
+                    for _ in 0..3 {
+                        assert_eq!(tick(), (true, 1), "{is_new}, {is_between}: {LEFT}");
+                    }
+                    drop(held);
+                }
+                let aside = home.join("aside");
+                std::fs::rename(&own, &aside).unwrap();
+                for _ in 0..3 {
+                    assert_eq!(tick(), (true, 1), "{is_new}, {is_between}: {LEFT}");
+                }
+                std::fs::rename(&aside, &own).unwrap();
+                assert_eq!(tick(), (true, 2), "its lines are read");
+                std::fs::rename(&own, &aside).unwrap();
+                if passes {
+                    world.grants.take(&refused);
+                } else {
+                    assert!(folders::remove(&home, "claude-code", &own).unwrap());
+                }
+                assert!(!tick().0, "{is_new}, {is_between}, {passes}: {LEFT}");
+            }
+        }
+    }
+
+    /// Another folder stands at the place of one over a transcript that is left, as where a copy was put back, and a judgement
+    /// refuses it before any look saw it pass. It is the listed one, or one below it. That one more listed folder is away says
+    /// nothing of it.
+    #[test]
+    fn a_refused_folder_counts_at_its_path_too() {
+        for is_listed in [false, true] {
+            let mut world = World::new("import-importer-refused-anew", &[]);
+            let away = world.projects.with_file_name("away");
+            std::fs::create_dir(&away).unwrap();
+            assert!(folders::add(world.home.folder(), "claude-code", &away).unwrap());
+            std::fs::remove_dir(&away).unwrap();
+            let path = &many(&world.projects, 0..1, &[1])[0];
+            let project = path.parent().unwrap();
+            let says = |_: &str| Err(NotNow.into());
+            let mut keep = Asked::new(&says);
+            let left = world.importer.tick_by(&mut keep, &world.grants).left;
+            assert_eq!(left.len(), 1, "the premise");
+            let refused = if is_listed { &*world.projects } else { project };
+            let text = std::fs::read(path).unwrap();
+            let aside = world.projects.with_file_name("aside");
+            std::fs::rename(refused, &aside).unwrap();
+            std::fs::create_dir_all(project).unwrap();
+            std::fs::write(path, text).unwrap();
+            world.grants.grant(refused);
+            for _ in 0..3 {
+                let left = world.importer.tick_by(&mut keep, &world.grants).left;
+                assert!(left.is_empty(), "{is_listed}: {LEFT}");
+            }
+        }
+    }
+
+    /// The listed folder lets its names be read and nothing in it be opened, so nobody knows which folder is refused there. Nothing
+    /// is left of what lies under it, nor of a transcript that does not open so by itself. Neither is marked, so the keeper is
+    /// asked for its lines again once the folder opens.
     #[cfg(unix)]
     #[test]
-    fn a_transcript_under_a_folder_that_opens_nothing_is_named() {
+    fn a_transcript_under_a_folder_that_opens_nothing_is_named_once_it_does() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let (home, paths) = followed("import-importer-opens-nothing", 1);
@@ -3231,7 +3424,7 @@ mod tests {
         let mut importer =
             Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
         assert_eq!(importer.tick(&mut keep).left.len(), 1, "the premise");
-        for (folder, left) in [(project.parent().unwrap(), 1), (project, 0)] {
+        for folder in [project.parent().unwrap(), project] {
             let mode =
                 |mode| std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode));
             mode(0o600).unwrap();
@@ -3242,7 +3435,8 @@ mod tests {
                 eprintln!("the system lets this process search past the mode");
                 return;
             }
-            assert_eq!(named, left, "{LEFT}");
+            assert_eq!(named, 0, "{LEFT}");
+            assert_eq!(importer.tick(&mut keep).left.len(), 1, "{LEFT}");
         }
     }
 
