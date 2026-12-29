@@ -309,8 +309,22 @@ export const INBOX_UNREAD = "The inbox could not be read, so what waits may be m
 /** What Needs you says of a closed sanitizer above its rows: for how long, what that costs, what the person
  * does, and why. The terminal cockpit says the same. */
 export const sanitizerClosed = (lasts: string, why: string): string => `Sanitizer closed ${lasts}, no body stored: make the vault answer (hive doctor). Why: ${why}`;
-/** What it says of a state that this page does not show, which is not taken for an open sanitizer: one of a later
- * revision, and the secrets to rotate, which have no words of their own yet. */
+/** How many of the secrets to rotate Needs you names. The daemon names 50 at the most, and says how many there are. */
+const ROTATE_NAMED = 5;
+/** What it says of the secrets that the person has to rotate, by their handles, how many more there are, what the person
+ * runs and when, and what ends the line, which no answer to an item of the inbox does. It is `null` where there is none.
+ * The terminal cockpit says the same. */
+export function secretsToRotate(handles: string[], given: number): string | null {
+  const count = Math.max(given, handles.length);
+  if (count === 0) return null;
+  const named = handles.slice(0, ROTATE_NAMED);
+  const more = count - named.length;
+  const last = more > 0 && named.length > 0 ? `${more} more` : named.length > 0 ? named.pop()! : count === 1 ? "1 secret" : `${count} secrets`;
+  const which = named.length === 0 ? last : `${named.join(", ")} and ${last}`;
+  return `Rotate ${which}: hive secrets rotated <handle>, once the source has a new value. This line goes when ${count === 1 ? "it is" : "they are"} rotated.`;
+}
+/** What it says of a state that this page does not show, as one of a later revision, which is not taken for an open
+ * sanitizer. */
 export const SANITIZER_OTHER = "The daemon says something of the sanitizer that this page does not show: a newer hive shows it.";
 /** What the foot of Runs says where the API cut the list of live runs. */
 export const MORE_LIVE = "More runs are live than are shown here.";

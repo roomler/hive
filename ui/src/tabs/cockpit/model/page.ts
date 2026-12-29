@@ -50,6 +50,7 @@ import {
   type RunBlock,
   SANITIZER_OTHER,
   sanitizerClosed,
+  secretsToRotate,
   type SpendPanel,
   type SpendRow,
   type TodayCache,
@@ -95,8 +96,13 @@ export function pageOf(loaded: Loaded, seen: Seen): CockpitPage {
 /** What Needs you says of the sanitizer above its rows, a line for each thing, and none where it does all that it is for. */
 export function sanitizerOf(loaded: Pick<Loaded, "sanitizer">, seen: Pick<Seen, "now">): string[] {
   if (loaded.sanitizer === null) return [];
-  const closed = loaded.sanitizer.closed;
-  return [closed == null ? SANITIZER_OTHER : sanitizerClosed(since(Date.parse(closed.since), seen.now), visible(closed.why))];
+  const { closed, rotate } = loaded.sanitizer;
+  const said = closed == null ? [] : [sanitizerClosed(since(Date.parse(closed.since), seen.now), visible(closed.why))];
+  if (rotate != null) {
+    const secrets = secretsToRotate(rotate.first.map(({ handle }) => visible(handle)), rotate.count);
+    return secrets === null ? said : [...said, secrets];
+  }
+  return closed == null ? [SANITIZER_OTHER] : said;
 }
 
 /** Whether nothing has run on the installation and no account is known (D49): the load holds no

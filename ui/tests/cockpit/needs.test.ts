@@ -552,16 +552,35 @@ test("a closed sanitizer stands above the rows and keeps the panels where nothin
   assert.match(title, /Needs you/);
   assert.ok(said.includes('class="alarm sanitizer"') && !said.includes("role=") && said.includes("does not answer &lt;b&gt;"), html);
   assert.ok(list.startsWith("<ol"), html);
-  assert.match(await draw([], false, [], sanitizer), /no body stored[^]*Nothing needs you/);
+  assert.match(await draw([], false, [], sanitizer), /no body stored[^]*Nothing else needs you/);
   assert.doesNotMatch(await draw(needs, false), /sanitizer/i);
   const none = { ...loaded.live, items: [] };
   const bare: Loaded = { ...shut, live: none, ended: none, needs: { ...loaded.needs, items: [] }, accounts: { ...loaded.accounts, items: [] }, trees: new Map(), everEnded: none };
   assert.equal(pageOf(bare, seen(bare)).nothing, false);
   assert.equal(pageOf({ ...bare, sanitizer: null }, seen(bare)).nothing, true);
-  const rotate: SanitizerState = { rotate: { count: 1, first: [{ handle: "vault:acme/reports-db" }] } };
-  for (const other of [{ later: { n: 1 } } as SanitizerState, rotate]) {
-    assert.deepEqual(pageOf({ ...loaded, sanitizer: other }, seen(loaded)).sanitizer, [SANITIZER_OTHER]);
-  }
+  assert.deepEqual(pageOf({ ...loaded, sanitizer: { later: { n: 1 } } as SanitizerState }, seen(loaded)).sanitizer, [SANITIZER_OTHER]);
+});
+
+test("the secrets to rotate stand above the rows by their handles, with how many more, what the person runs and what ends the line", async () => {
+  const loaded = await holding({ read: "not_served" });
+  const said = (sanitizer: SanitizerState): string[] => pageOf({ ...loaded, sanitizer }, seen(loaded)).sanitizer;
+  const rotate = (count: number, ...handles: string[]): SanitizerState => ({ rotate: { count, first: handles.map((handle) => ({ handle })) } });
+  const does = "hive secrets rotated <handle>, once the source has a new value. This line goes when";
+  const [db, till] = ["vault:acme/reports-db", "vault:acme/till"];
+  assert.deepEqual(said(rotate(1, till)), [`Rotate ${till}: ${does} it is rotated.`]);
+  assert.deepEqual(said(rotate(2, db, till)), [`Rotate ${db} and ${till}: ${does} they are rotated.`]);
+  const seven = ["a", "b", "c", "d", "e", "f", "g"].map((one) => `vault:acme/${one}`);
+  assert.deepEqual(said(rotate(7, ...seven)), [`Rotate ${seven.slice(0, 5).join(", ")} and 2 more: ${does} they are rotated.`]);
+  assert.deepEqual(said(rotate(71, ...seven)), [`Rotate ${seven.slice(0, 5).join(", ")} and 66 more: ${does} they are rotated.`]);
+  assert.deepEqual(said(rotate(3)), [`Rotate 3 secrets: ${does} they are rotated.`]);
+  assert.deepEqual(said(rotate(0)), [], "nothing is said where nothing is to rotate");
+  const why = "the folder of the vault is gone";
+  const both = said({ closed: { since: later(loaded, -12), why }, ...rotate(1, till) });
+  assert.deepEqual([both.length, both[0]?.startsWith("Sanitizer closed 12m"), both[1]?.startsWith(`Rotate ${till}:`)], [2, true, true]);
+  // A handle holds no such character by its rule. Where one came all the same it turns nothing around on the page.
+  assert.match(said(rotate(1, "vault:acme/\u202etill"))[0]!, /^Rotate vault:acme\/\\u\{202e\}till:/);
+  const html = await draw([], false, [], said(rotate(1, till)));
+  assert.match(html, /class="alarm sanitizer">Rotate vault:acme\/till: hive secrets rotated &lt;handle&gt;,[^]*Nothing else needs you/);
 });
 
 test("a panel whose inbox was not read says so, and never that nothing needs the person", async () => {
