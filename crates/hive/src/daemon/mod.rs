@@ -145,4 +145,5 @@ pub(crate) mod through;
 pub mod twins;
 pub mod ui;
 pub mod unseen;
+pub mod waits;
 pub mod watch;

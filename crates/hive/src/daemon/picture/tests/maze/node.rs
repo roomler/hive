@@ -5,6 +5,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::OnceLock;
 
 use hive_core::place::links::Way;
 use hive_core::time::Timestamp;
@@ -143,6 +144,8 @@ pub(super) struct Node {
     pub(super) holds: Mutex<Arc<Holds>>,
     pub(super) person: Spot,
     pub(super) homes: Vec<Spot>,
+    /// The place from which on the driver gives no final path.
+    pub(super) nameless: OnceLock<Spot>,
     pub(super) asked: Mutex<Vec<Asked>>,
     pub(super) clock: SimulatedClock,
     pub(super) pull: Mutex<Option<Pull>>,
@@ -154,6 +157,9 @@ pub(super) struct Node {
     searches: AtomicUsize,
     pulled_in: AtomicUsize,
 }
+
+/// The number of an error by which a driver says that it does not know what it was asked for: 1 on Windows, and ENOTTY elsewhere.
+const NO_FUNCTION: i32 = if cfg!(windows) { 1 } else { 25 };
 
 thread_local! {
     /// The search of the ingest that runs on this thread, or 0, and whether it went through what nobody else sees.
@@ -167,6 +173,7 @@ impl Node {
             holds: Mutex::default(),
             person: Vec::new(),
             homes: Vec::new(),
+            nameless: OnceLock::new(),
             asked: Mutex::default(),
             clock: SimulatedClock::new("2026-03-01T09:00:00.000Z".parse().expect("a time")),
             pull: Mutex::default(),
@@ -176,6 +183,19 @@ impl Node {
             searches: AtomicUsize::new(0),
             pulled_in: AtomicUsize::new(0),
         }
+    }
+
+    /// The final path of what stands at `spot`.
+    fn final_path(&self, spot: &Spot) -> io::Result<String> {
+        if self
+            .nameless
+            .get()
+            .is_some_and(|from| spot.starts_with(from))
+        {
+            // The error of a driver that knows no such function, of which no rule knows anything.
+            return Err(io::Error::from_raw_os_error(NO_FUNCTION));
+        }
+        Ok(self.text(spot))
     }
 
     fn is_windows(&self) -> bool {
@@ -680,7 +700,10 @@ impl Files for Node {
             {
                 Err(error)
             }
-            _ => Ok(self.text(&went.end.expect("something stands there")).into()),
+            _ => {
+                let end = went.end.expect("something stands there");
+                Ok(self.final_path(&end)?.into())
+            }
         }
     }
 
@@ -747,7 +770,7 @@ impl Node {
         let (Ok(Standing::Folder), went, _) = asked.ok()? else {
             return None;
         };
-        let folder = Folder::new(self.text(&went.end?)).ok()?;
+        let folder = Folder::new(self.final_path(&went.end?).ok()?).ok()?;
         Spelling::of(self.system, &folder).folder().ok()
     }
 

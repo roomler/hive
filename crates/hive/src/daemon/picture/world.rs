@@ -109,11 +109,23 @@ pub(super) fn is_an_answer(error: &io::Error) -> bool {
     ANSWERS.contains(&error.kind())
 }
 
+/// Whether an error says that nobody answered. One of which no rule here knows anything says neither that nor an answer.
+pub(super) fn is_silence(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    if error.raw_os_error().is_some_and(|raw| AWAY.contains(&raw)) {
+        return true;
+    }
+    NO_ANSWERS.contains(&error.kind())
+}
+
 /// Why nobody knows of something that is not there.
-const NO_WAY: &str = "the way to it is not there";
+pub(super) const NO_WAY: &str = "the way to it is not there";
+
+/// Why nobody knows where a folder lies that is there, and of which the driver gives no final path. No waiting brings one.
+const NAMELESS: &str = "it is there, and its driver gives no final path for it";
 
 /// Why nobody knows what lies behind a link whose end is not there.
-const NOWHERE: &str = "a link leads there, and nothing is there";
+pub(super) const NOWHERE: &str = "a link leads there, and nothing is there";
 
 /// What the files say of a path to which a link leads that is not followed.
 const ELSEWHERE: &str = "a link that lies in a repository leads the way to it elsewhere";
@@ -207,7 +219,7 @@ impl World {
             Question::Named(_, beside) => By::File(beside.clone()),
             // Whoever walks by himself judged it beside the file. From there on it is asked for beside itself.
             Question::Stands(path) => Folder::new(path).map_or(By::Checkout, By::File),
-            Question::Resolve(_) | Question::Canonical(_) => By::Given,
+            Question::Resolve(_) | Question::Reported(_) | Question::Canonical(_) => By::Given,
             Question::Items(_)
             | Question::Entries(_)
             | Question::Stamp(_)
@@ -376,6 +388,7 @@ impl<'a> Steps<'a> {
         let said = |answer| Came::Said(answer, None);
         match question {
             Question::Resolve(folder) | Question::Named(folder, _) => self.resolves(folder, by),
+            Question::Reported(folder) => self.resolves(folder.folder(), by),
             Question::Stands(path) => Ok(match self.itself(Path::new(path), by)? {
                 Itself::Not(end) => Came::Ended(end),
                 Itself::Is(at, stood) => said(Answer::Stands(self.as_the_ingest(
@@ -508,7 +521,7 @@ impl<'a> Steps<'a> {
                     Stood::Nothing
                 }
                 // Nothing is known of what it leads to but that nothing is there now.
-                Err(why) if &*why != NOWHERE => return Err(why),
+                Err(why) if why.words() != NOWHERE => return Err(why),
                 _ => Stood::Nothing,
             };
             is_lost |= stood == Stood::Nothing;
@@ -579,7 +592,7 @@ impl<'a> Steps<'a> {
         }
         let Some(resolved) = &given.resolved else {
             // The files are asked why it gave nothing.
-            let _ = anew.asks(here, When::Behind, |files, at| files.canonical(at))?;
+            let _ = anew.final_path(here, When::Behind)?;
             return Ok(Came::Said(Answer::Resolution(given), Some(here.clone())));
         };
         // Another program could be asked in another way for a folder that a file names, by what it resolves to.
@@ -611,7 +624,7 @@ impl<'a> Steps<'a> {
         for above in here.at().ancestors() {
             match marks.standing(&above.join(MARKS[0])) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) if !is_an_answer(&error) => return Err(error.to_string().into()),
+                Err(error) if !is_an_answer(&error) => return Err(Why::of(&error)),
                 _ => {
                     top = self.world.spelt(above);
                     break;
@@ -635,7 +648,7 @@ impl<'a> Steps<'a> {
             };
             let line = match self.line_of(&at)? {
                 Ok(line) => line,
-                // Held twice: it lay in the last folder or above it, and that one must stand still too.
+                // Held twice: what this file named was asked for before, and the last folder must stand still too.
                 Err(end) => return Ok(end),
             };
             last = at;

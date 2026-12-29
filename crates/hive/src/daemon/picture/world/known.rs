@@ -11,13 +11,15 @@
 //! | a folder without a checkout | the folder | that walk went on by the files of git, to one of the ends above |
 //! | what the system alone goes through, or whose keeper nobody can see ([`End::Unseen`]) | nothing: nobody knows | |
 //!
-//! Where no answer comes at all, a walk and a question have no end but an error, and nobody knows either.
+//! Where no answer comes at all, a walk and a question have no end but an error, and nobody knows either. [`Why`] says which of
+//! the two it is. Of a folder that a session reports it is not known either where a link leads elsewhere, as nobody follows it
+//! by this rule: the search of the ingest says where that one lies ([`Reported`](super::super::asked::Reported)).
 
 use hive_store::ingest::places::Resolution;
 
 use super::super::asked::{Answer, Question, Refused, Why};
 use super::disk::Here;
-use super::elsewhere;
+use super::{ELSEWHERE, elsewhere};
 
 /// Where a walk ended. Where no answer came, it has no end.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -44,7 +46,7 @@ impl End {
         match self {
             Self::At(here, _) | Self::Nothing(here) => Ok(Some(here)),
             Self::Refused(_) | Self::Elsewhere => Ok(None),
-            Self::Unseen(why) => Err(why.into()),
+            Self::Unseen(why) => Err(Why::unjudged(why)),
         }
     }
 }
@@ -76,6 +78,9 @@ impl Known {
         let (answer, rests) = match came {
             Came::Said(answer, rests) => (answer, rests),
             Came::Without(given, end) => (Answer::Resolution(given), end.rests()?),
+            Came::Ended(End::Elsewhere) if matches!(question, Question::Reported(_)) => {
+                return Err(Why::unjudged(ELSEWHERE));
+            }
             Came::Ended(end) => {
                 let answer = match &end {
                     End::Refused(refused) => Answer::refused(question, refused.clone()),
