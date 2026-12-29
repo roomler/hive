@@ -715,6 +715,7 @@ fn what_was_read_of_a_vault_that_does_not_rest_masks_beside_what_was_found_last(
 fn a_first_vault_that_does_not_rest_masks_and_its_readings_do_not_pile_up() {
     let (sanitizer, told, _) = guarding();
     told.restless.store(true, Ordering::Relaxed);
+    told.guards(&[]);
     let held = || {
         sanitizer.ready();
         read_by(&sanitizer, 0);
@@ -723,6 +724,8 @@ fn a_first_vault_that_does_not_rest_masks_and_its_readings_do_not_pile_up() {
         let bytes = since.0.iter().map(|one| one.0.handed().as_bytes().len());
         bytes.collect::<Vec<_>>()
     };
+    assert!(held().is_empty(), "a vault without a value takes no room");
+    told.guards(&[(HANDLE, VALUE)]);
     let first = held();
     assert_eq!(first.len(), 1);
     assert_eq!(stored(&sanitizer, VALUE), folder_event(IN_A_PATH));
@@ -811,14 +814,126 @@ fn a_later_reading_without_rest_takes_the_place_of_an_earlier_one_at_rest() {
     told.is_read_after(1);
     // The vault is again as the first one saw it.
     told.mark.fetch_sub(1, Ordering::Relaxed);
+    let is_of_rest = || {
+        lock(&sanitizer.0.held)
+            .as_ref()
+            .is_some_and(|held| held.values.is_some())
+    };
     drop(first);
     read_by(&sanitizer, 1);
-    assert_eq!((sanitizer.closed(), told.made()), (None, 2));
+    assert!(is_of_rest());
     drop(second);
     read_by(&sanitizer, 0);
+    assert!(!is_of_rest());
     *lock(&told.values) = vec![(HANDLE, VALUE)];
     assert_eq!(passes(&sanitizer, VALUE), Ok(HANDLE.to_owned()));
     assert_eq!(told.made(), 3);
+}
+
+/// A home goes and is back within a reading, which missed what it holds, and a look saw it away. The sanitizer is closed
+/// once that reading ends, although the vault is as before it: also where the look at the home that is back came first,
+/// so that the last reading that was begun reads by the same mark.
+#[test]
+fn a_reading_that_ends_after_a_look_saw_another_vault_opens_nothing() {
+    for is_seen_back in [false, true] {
+        let (sanitizer, told, _) = guarding();
+        let (first, others) = (lock(&told.answers), lock(&told.of_two));
+        let reading = Some(Closed(READING.to_owned()));
+        told.guards(&[(HANDLE, "what the reading missed")]);
+        assert_eq!(sanitizer.closed(), reading);
+        told.is_read_after(0);
+        told.guards(&[(HANDLE, VALUE), ("vault:b/c", "another planted one")]);
+        assert_eq!(sanitizer.closed(), reading);
+        told.is_read_after(1);
+        told.mark.fetch_sub(1, Ordering::Relaxed);
+        if is_seen_back {
+            assert_eq!(sanitizer.closed(), reading);
+            told.is_read_after(2);
+        }
+        drop(first);
+        read_by(&sanitizer, if is_seen_back { 2 } else { 1 });
+        assert_eq!(sanitizer.closed(), reading, "seen back: {is_seen_back}");
+        drop(others);
+        read_by(&sanitizer, 0);
+        assert_eq!(passes(&sanitizer, VALUE), Ok(HANDLE.to_owned()));
+        assert_eq!(told.made(), 3);
+    }
+}
+
+/// A look that saw another vault counts until the vault was read again, however many looks find it as before meanwhile.
+#[test]
+fn a_second_look_at_a_vault_that_is_as_before_opens_nothing_either() {
+    let (sanitizer, told, _) = guarding();
+    told.guards(&[(HANDLE, "what the reading missed")]);
+    assert_eq!(closed(&sanitizer), None);
+    let silent = lock(&told.of_two);
+    told.guards(&[(HANDLE, VALUE), ("vault:b/c", "another planted one")]);
+    assert!(sanitizer.closed().is_some());
+    told.is_read_after(1);
+    told.mark.fetch_sub(1, Ordering::Relaxed);
+    for look in 1..=3 {
+        let reading = Some(Closed(READING.to_owned()));
+        assert_eq!(sanitizer.closed(), reading, "look {look}");
+    }
+    drop(silent);
+    read_by(&sanitizer, 0);
+    assert_eq!(passes(&sanitizer, VALUE), Ok(HANDLE.to_owned()));
+    assert_eq!(told.made(), 3);
+}
+
+/// What a reading found of a vault that did not rest is joined with what was found before while no lock is held that a
+/// hook waits for. Where one that was begun earlier was taken meanwhile, what that one found masks as well.
+#[test]
+fn what_was_read_without_rest_is_joined_before_the_locks_and_loses_nothing() {
+    let (sanitizer, told, _) = guarding();
+    told.restless.store(true, Ordering::Relaxed);
+    assert!(sanitizer.closed().is_some());
+    read_by(&sanitizer, 0);
+    let since = || {
+        let held = lock(&sanitizer.0.held);
+        held.as_ref().expect("it was read").since.clone()
+    };
+    let is_known = |since| lock(&sanitizer.0.held).as_mut().expect("it was read").since = since;
+    let under = |key: [u8; 32], name: &str, value: &str| {
+        let key = MatchKey::from_bytes(key);
+        let mut known = Known::under(key.id());
+        let prints = Known::prints_of(&key, &handle(name), value.as_bytes());
+        known.put(&handle(name), prints.expect("a long value"));
+        super::Vaults::of(super::OfVault(Arc::new(Matcher::of(key, known))))
+    };
+    // They stand under another key than that of the vault, so what is joined holds their very matcher.
+    let before = under([8; 32], HANDLE, VALUE);
+    is_known(before.clone());
+    let silent = lock(&told.answers);
+    told.guards(&[("vault:b/c", "another planted one")]);
+    assert!(sanitizer.closed().is_some());
+    told.is_read_after(1);
+    let making = lock(&sanitizer.0.making);
+    let first = Arc::clone(&before.0[0].0);
+    let holders = Arc::strong_count(&first);
+    drop(silent);
+    // Both what the reading knew and what it joined hold the matcher.
+    within("the reading waits for the locks first", move || {
+        while Arc::strong_count(&first) < holders + 2 {
+            std::thread::yield_now();
+        }
+    });
+    // One that was begun earlier is taken before this one is.
+    let third = under([7; 32], "vault:d/e", "a third planted one");
+    is_known(before.and(&third).0);
+    drop(making);
+    read_by(&sanitizer, 0);
+    for (word, name) in [
+        (VALUE, IN_A_PATH),
+        ("another planted one", "[vault:b/c]"),
+        ("a third planted one", "[vault:d/e]"),
+    ] {
+        assert_eq!(
+            super::Finder::find(&since(), word.as_bytes()).len(),
+            1,
+            "{name}"
+        );
+    }
 }
 
 /// A vault that changes under each reading holds nobody up for good: a body is then withheld, and passes

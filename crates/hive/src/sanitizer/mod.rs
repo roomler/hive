@@ -16,9 +16,9 @@
 //! What was read of a vault counts as the vault only where this is the same behind the reading as before it. One that
 //! goes away meanwhile reads as one that guards nothing. So the sanitizer is closed after such a reading, whatever the
 //! vault looks like by then, and the next look has it read again. The values that were read mask all the same, beside
-//! those that were found last, until a reading over a vault at rest takes the place of both. They are the values that the
-//! vault held meanwhile, each once however often it was read, under eight keys at the most ([`keeping`]). A home that
-//! goes and is back within one reading is not seen, unless somebody looks while it is away.
+//! those that were found last, until the vault is read at rest. They are the values that the vault held meanwhile, each
+//! once however often it was read, under eight keys at the most ([`keeping`]). A home that goes and is back within one
+//! reading is not seen, unless somebody looks while it is away.
 //!
 //! **No job waits for the vault.** The matcher needs its key, which a store of the system holds,
 //! and such a store can take long or not answer at all. So the matcher is made on a thread apart.
@@ -212,7 +212,7 @@ impl Finder for Values {
 #[derive(Clone, Debug)]
 struct WithOwn {
     vault: OfVault,
-    /// What [`Held::since`] holds, and none where the vault rests.
+    /// What [`Held::since`] holds, and none where the sanitizer is open.
     since: Vaults,
     own: OfHive,
 }
@@ -554,7 +554,8 @@ fn id(found: &Metadata) -> u64 {
 /// What the last making gave.
 struct Held {
     mark: Mark,
-    /// Whether the vault is read since by another mark: one that is as before then changed twice, and is read again.
+    /// Whether a look had the vault read by another mark since this reading began: one that is as before then changed
+    /// twice, and is read again.
     passed: bool,
     at: Timestamp,
     /// `None` where the vault did not rest while it was read: it is then read again, whatever its mark is.
@@ -758,6 +759,15 @@ impl HomeSanitizer {
         // The time of the answer: a store can take longer to say no than a closed one waits.
         let at = self.0.clock.now();
         let rested = self.0.guarded.mark() == mark;
+        let found = match &values {
+            Ok(made) if !rested => Vaults::of(made.clone()),
+            _ => Vaults::default(),
+        };
+        // Each hook waits for the locks, so what was found is joined with what was found before without them, and once
+        // more under them only where one that was begun earlier was taken meanwhile.
+        let known = lock(&self.0.held).as_ref().map(|held| held.since.clone());
+        let known = known.unwrap_or_default();
+        let joined = known.and(&found).0;
         let mut making = lock(&self.0.making);
         making.runs -= 1;
         if making.begun == number {
@@ -770,12 +780,13 @@ impl HomeSanitizer {
             let (last, since) = before.unwrap_or_default();
             let (last, since) = match &values {
                 Ok(made) if rested => (Some(made.clone()), Vaults::default()),
-                Ok(made) => (last, since.and(&Vaults::of(made.clone())).0),
-                Err(_) => (last, since),
+                _ if since.are(&known) => (last, joined),
+                _ => (last, since.and(&found).0),
             };
             *held = Some(Held {
                 mark,
-                passed: false,
+                // One is begun beside this one only where a look saw the vault by another mark.
+                passed: making.begun != number,
                 at,
                 values: rested.then_some(values),
                 last,
