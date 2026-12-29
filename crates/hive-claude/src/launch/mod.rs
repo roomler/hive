@@ -248,7 +248,7 @@ impl fmt::Display for Refused {
                 "a file of git in the workspace, its `.git` or the `commondir` to which that leads, does not read, so the local settings of its repository are not known: make the worktree again, or launch in another checkout",
             ),
             Self::Elsewhere => f.write_str(
-                "the files of git in the workspace, its `.git` or the `commondir` to which that leads, lead to another machine, or to where nobody can tell, so the local settings of its repository are not known: launch in a checkout that lies on one machine with its repository, or make the worktree again where both name that machine alike",
+                "the files of git in the workspace, its `.git` or the `commondir` to which that leads, lead to another machine, or to a folder that does not say what it is, as one that you may not look at, or to where nobody can tell, so the local settings of its repository are not known: launch in a checkout that lies on one machine with its repository, make the worktree again where both name that machine alike, or give yourself the right to look at the folders of the repository",
             ),
             Self::Unsure => f.write_str(
                 "the path of the workspace can be read in more than one way, as with a folder whose name ends in a blank or is that of a device, so the settings that the session would read are not known: launch in a folder with a plain path",
