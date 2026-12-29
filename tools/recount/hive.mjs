@@ -17,7 +17,15 @@
 //     page before, for each request that Hive holds, with its source, its agent, its model, its
 //     tokens and its billing. An item is kept by the id of its event: a later item of one id takes
 //     the place of the earlier, a `left` drops it, and an `unread` or `other` item is counted;
-//   - `GET /v1/installation` for the version of the build that answers.
+//   - `GET /v1/installation` for the version of the build that answers;
+//   - for `measure`: `GET /v1/projects` for the projects that the caller names,
+//     `GET /v1/runs?project=&empty=false` for their runs, the tree of each, and
+//     `GET /v1/cost?run=&by=agent,tier,model` for what each agent used, one request after the other
+//     with a pause before each; `GET /v1/events?kind=workspace.recorded` for the folders of the
+//     workspaces; `GET /v1/events?run=&kind=model_request.completed` for the times of the requests
+//     of each agent; `GET /v1/events?run=&kind=agent.started` for the harness's ids of the workers,
+//     only where the caller gives matches; and `GET /v1/titles?session=` only where the caller asks for
+//     titles, which the daemon refuses to a process of a session.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -345,6 +353,202 @@ export async function sideOf(get, run) {
     node: typeof installation?.node === "string" ? installation.node : null,
     person: typeof installation?.person === "string" ? installation.person : null,
   };
+}
+
+/** The runs of one page. */
+const RUNS = 100;
+
+/** The most sessions that one request for titles may name. */
+const TITLES = 100;
+
+/** The kind of the record of a workspace, and that of the start of an agent. */
+const RECORDED = "workspace.recorded";
+const STARTED = "agent.started";
+
+/**
+ * Every item of the log that a narrowing keeps, each id at its last change.
+ * @param {Get} get
+ * @param {Record<string, string>} narrowing
+ * @returns {Promise<{ events: any[], unread: number }>} and how many items did not read
+ */
+async function eventsOf(get, narrowing) {
+  /** @type {Map<string, any>} */
+  const kept = new Map();
+  let unread = 0;
+  /** @type {string | null} */
+  let after = null;
+  for (;;) {
+    /** @type {any} */
+    const page = await get("/v1/events", { ...narrowing, limit: String(PAGE), ...(after === null ? {} : { after }) });
+    if (!Array.isArray(page?.items)) throw new NotAnswered("/v1/events", 200, "the page holds no items");
+    unread += keep(page.items, kept);
+    if (typeof page.next !== "string") return { events: [...kept.values()], unread };
+    // What stands behind a cursor that comes again would be missing unsaid.
+    if (page.next === after) throw new NotAnswered("/v1/events", 200, "the page repeats its cursor");
+    after = page.next;
+  }
+}
+
+/** The last name of a folder, spelled by the rules of any system. */
+const lastName = (/** @type {string} */ folder) => folder.split(/[\\/]/).filter((name) => name !== "").at(-1) ?? "";
+
+/** A folder as two spellings of it are compared: the repository by its folder and not by its `.git`. */
+const placeOf = (/** @type {string} */ folder) => folder.replaceAll("\\", "/").replace(/\/+$/, "").replace(/\/\.git$/, "").toLowerCase();
+
+/** @param {unknown} value @returns {string | null} */
+const textOf = (value) => (typeof value === "string" ? value : null);
+
+/** A count of the API, or a refusal of the answer. */
+const countOf = (/** @type {unknown} */ value, /** @type {string} */ route) => {
+  if (!isCount(value)) throw new NotAnswered(route, 200, "a count that is no whole number");
+  return /** @type {number} */ (value);
+};
+
+/**
+ * The runs of the named projects with their agents, for `measure`. It reads alone, one request after
+ * the other, with `pause` before each but the first, so that the hooks of the sessions that work
+ * beside it are answered in between.
+ * @param {Get} asked
+ * @param {{ projects: string[], repository?: string | null, from?: string | null, titles?: boolean, ids?: boolean, pause?: () => Promise<void> }} how
+ *   the projects by path or id, the folder of the repository in which a session of a run that is
+ *   read has to have been, the first day on which a run that is read started, whether titles are
+ *   asked for, and whether the harness's ids of the workers are
+ * @returns {Promise<import("./measure.mjs").Missed & { runs: import("./measure.mjs").History[] }>}
+ */
+export async function historyOf(asked, how) {
+  let first = true;
+  let unread = 0;
+  const events = async (/** @type {Record<string, string>} */ narrowing) => {
+    const page = await eventsOf(get, narrowing);
+    unread += page.unread;
+    return page.events;
+  };
+  /** @type {Get} */
+  const get = async (route, query) => {
+    if (!first) await how.pause?.();
+    first = false;
+    return asked(route, query);
+  };
+  const projects = (await get("/v1/projects"))?.items;
+  if (!Array.isArray(projects)) throw new NotAnswered("/v1/projects", 200, "the page holds no items");
+  const chosen = how.projects.map((name) => projects.find((view) => view?.path === name || view?.project?.id === name)?.project?.id);
+  if (chosen.some((id) => typeof id !== "string")) throw new NotAnswered("/v1/projects", 200, "no project has a name that was given");
+  /** @type {Map<string, any>} */
+  const views = new Map();
+  /** @type {string | null} */
+  let next = null;
+  /** @type {string | null} */
+  let before;
+  do {
+    if (next !== null && next === before) throw new NotAnswered("/v1/runs", 200, "the page repeats its cursor");
+    before = next;
+    /** @type {any} */
+    const page = await get("/v1/runs", { project: [...new Set(chosen)].join(","), empty: "false", limit: String(RUNS), ...(next === null ? {} : { next }) });
+    if (!Array.isArray(page?.items)) throw new NotAnswered("/v1/runs", 200, "the page holds no items");
+    for (const view of page.items) views.set(view.run.id, view);
+    next = textOf(page.next);
+    // The runs come newest first, so the first that is too old ends the list.
+  } while (next !== null && !(how.from && [...views.values()].at(-1)?.run.started_at < how.from));
+  const runs = [...views.values()].filter((view) => !how.from || view.run.started_at >= how.from);
+  /** @type {Map<string, string>} */
+  const folders = new Map();
+  /** The workspaces of the repository, and those of another. */
+  const inside = new Set();
+  const outside = new Set();
+  for (const event of await events({ kind: RECORDED })) {
+    const folder = textOf(event.data?.checkout) ?? textOf(event.data?.folder);
+    if (typeof event.data?.workspace === "string" && folder !== null) folders.set(event.data.workspace, lastName(folder));
+    if (how.repository && typeof event.data?.repository === "string") (placeOf(event.data.repository) === placeOf(how.repository) ? inside : outside).add(event.data.workspace);
+  }
+  /** @type {import("./measure.mjs").History[]} */
+  const history = [];
+  let elsewhere = 0;
+  for (const view of runs) {
+    const id = view.run.id;
+    const route = `/v1/runs/${encodeURIComponent(id)}/tree`;
+    const tree = (await get(route))?.item;
+    if (!Array.isArray(tree?.agents) || !Array.isArray(tree?.sessions)) throw new NotAnswered(route, 200, "the tree holds no agents");
+    const spaces = tree.sessions.map((/** @type {any} */ one) => one?.session?.placement?.workspace);
+    const placed = !how.repository || spaces.some((/** @type {unknown} */ one) => inside.has(one));
+    // A folder that was gone when Hive recorded it has no repository there, which is not another one.
+    if (!placed && spaces.length > 0 && spaces.every((/** @type {unknown} */ one) => outside.has(one))) {
+      elsewhere += 1;
+      continue;
+    }
+    const cost = await get("/v1/cost", { run: id, by: "agent,tier,model" });
+    if (!Array.isArray(cost?.rows)) throw new NotAnswered("/v1/cost", 200, "the table holds no rows");
+    /** @type {Map<string, import("./measure.mjs").Used[]>} */
+    const used = new Map();
+    for (const row of cost.rows) {
+      const key = Object.assign({}, ...(Array.isArray(row?.key) ? row.key : []));
+      if (typeof key.agent !== "string") continue;
+      const list = used.get(key.agent) ?? [];
+      list.push({ tier: textOf(key.tier), model: textOf(key.model), micros: BigInt(countOf(row.amounts?.cost?.money, "/v1/cost")), unpriced: countOf(row.amounts?.cost?.unpriced, "/v1/cost"), requests: countOf(row.amounts?.requests, "/v1/cost") });
+      used.set(key.agent, list);
+    }
+    // A worker of which Hive holds no start is no agent of the tree, and its requests count there
+    // under the agent of their session. Its times are kept apart, since it worked beside that agent.
+    const agents = new Set(tree.agents.map((/** @type {any} */ one) => one.agent.id));
+    const ofSession = new Map(tree.sessions.map((/** @type {any} */ one) => [one?.session?.id, one?.session?.agent]));
+    /** @type {Map<string, Map<string, number[]>>} */
+    const times = new Map();
+    for (const event of await events({ run: id, kind: COMPLETED })) {
+      const when = typeof event.at === "string" ? Date.parse(event.at) : Number.NaN;
+      if (typeof event.agent !== "string" || !Number.isFinite(when)) continue;
+      const under = agents.has(event.agent) ? event.agent : ofSession.get(event.session);
+      if (under === undefined) continue;
+      const lists = times.get(under) ?? new Map();
+      times.set(under, lists);
+      const list = lists.get(event.agent) ?? [];
+      list.push(when);
+      lists.set(event.agent, list);
+    }
+    /** @type {Map<string, string[]>} */
+    const ids = new Map();
+    if (how.ids) {
+      for (const event of await events({ run: id, kind: STARTED })) {
+        const worker = textOf(event.data?.worker?.harness_id);
+        if (typeof event.agent === "string" && worker !== null) ids.set(event.agent, [...(ids.get(event.agent) ?? []), worker]);
+      }
+    }
+    /** @type {Map<string, string>} */
+    const titles = new Map();
+    if (how.titles) {
+      const sessions = tree.sessions.map((/** @type {any} */ one) => one?.session?.id).filter((/** @type {unknown} */ one) => typeof one === "string");
+      for (let at = 0; at < sessions.length; at += TITLES) {
+        const page = await get("/v1/titles", { session: sessions.slice(at, at + TITLES).join(",") });
+        for (const item of Array.isArray(page?.items) ? page.items : []) if (typeof item?.session === "string" && typeof item.title === "string") titles.set(item.session, item.title);
+      }
+    }
+    history.push({
+      name: textOf(view.run.name) ?? "",
+      unplaced: !placed,
+      ticket: textOf(view.run.ticket)?.replace(/^#/, "") ?? null,
+      workers: tree.agents.map((/** @type {any} */ one) => {
+        const its = tree.sessions.map((/** @type {any} */ s) => s?.session).filter((/** @type {any} */ s) => s?.agent === one.agent.id);
+        return {
+          id: one.agent.id,
+          parent: textOf(one.agent.parent),
+          name: textOf(one.agent.name) ?? "",
+          role: textOf(one.agent.role?.role) ?? textOf(one.agent.role?.name),
+          started: textOf(one.started_at),
+          going: !one.agent.end,
+          model: countOf(one.time?.model ?? 0, route),
+          tools: countOf(one.time?.tools ?? 0, route),
+          times: (times.get(one.agent.id)?.get(one.agent.id) ?? []).sort((a, b) => a - b),
+          strays: [...(times.get(one.agent.id) ?? [])].filter(([id]) => id !== one.agent.id).map(([, list]) => list.sort((a, b) => a - b)),
+          micros: BigInt(countOf(one.cost?.money, route)),
+          unpriced: countOf(one.cost?.unpriced, route),
+          requests: countOf(one.requests, route),
+          ids: [...(ids.get(one.agent.id) ?? []), ...its.map((/** @type {any} */ s) => textOf(s.harness_id)).filter((/** @type {string | null} */ s) => s !== null)],
+          folders: its.map((/** @type {any} */ s) => folders.get(s.placement?.workspace)).filter((/** @type {unknown} */ s) => s !== undefined),
+          titles: its.map((/** @type {any} */ s) => titles.get(s.id)).filter((/** @type {unknown} */ s) => s !== undefined),
+          used: used.get(one.agent.id) ?? [],
+        };
+      }),
+    });
+  }
+  return { runs: history, unread, older: runs.length < views.size, elsewhere };
 }
 
 /**

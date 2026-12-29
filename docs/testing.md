@@ -617,4 +617,4 @@ A phase is finished when it is in daily use, not when its tests pass. Its last b
 
 Phase 3 is accepted after phase 2, also where [their days of use overlap](plan.md#days-of-use-that-overlap). Phases 4 and 5 are [postponed](plan.md#postponed-phases), and so are their acceptances.
 
-After each acceptance the plan is re-based: the measured agent-hours and cost of the blocks so far replace the planning constants, and the tickets still open are rendered again. See [the build plan](plan.md#re-basing).
+After each acceptance the plan is re-based: the measured agent-hours and cost of the blocks so far replace the planning constants, and the tickets still open are rendered again. See [the build plan](plan.md#re-basing). `node tools/recount/main.mjs measure` gives the figures from the runs that Hive holds. It shows what it can match to no block beside the blocks. It proposes the agent-hours of a unit and the ranges of the classes only on three finished blocks or more, and where their hours are at least 80 % of themselves and of what is matched to no block together, and the price of a tier only from ten hours of it. It changes nothing of the plan.

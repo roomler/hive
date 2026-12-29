@@ -13,6 +13,26 @@
 //   compare  --run <id or name> [--projects <dir>] [--prices <toml>]... [--out <dir>]
 //            The recount and Hive's side of the run, compared. The root sessions are those of the
 //            run's tree whose transcripts lie under the folder of projects.
+//   measure  --project <path or id> [--project ...]... [--repository <folder>] [--from <day>]
+//            [--matches <json>] [--titles yes] [--finished <Bnn,Bnn>] [--plan <page>]
+//            [--pause <ms>] [--format text|json]
+//            The agent-hours and the cost of each block of the build, from the runs that Hive holds of
+//            the projects, and the constants of the plan that would follow (`measure.mjs`). It reads
+//            no transcript and writes no file, and it changes nothing of the plan: what it says goes to
+//            the terminal, and holds numbers, days, the numbers of blocks and the names of tiers and
+//            models. `--matches` is an object of JSON that gives a block for the harness's id of a
+//            worker or a session, or for Hive's id of an agent, each id once and each block one of the
+//            plan's: any other file is refused. `--finished` names the blocks that are
+//            finished, without which no agent-hours of a unit are proposed; they are proposed where the
+//            hours of those blocks are at least 80 % of themselves and of what is of no block.
+//            `--titles yes` reads the titles of the sessions too; the daemon refuses them to an
+//            agent, so a person calls it. `--from` leaves out the runs that started before the day,
+//            and where it leaves out any, no agent-hours of a unit are proposed, since each block may
+//            have begun in one. `--repository` leaves out the runs that were in checkouts of other
+//            repositories alone, where a project holds such too; a run for a folder of which Hive
+//            recorded no repository stays, as of no block but where a match names it.
+//            `--pause` is the time before each request, 500 ms without it, so that the daemon answers
+//            its hooks in between.
 //
 // `--projects` is the folder `projects/` of the harness: by default that of `CLAUDE_CONFIG_DIR`, or
 // of `.claude` in the user's home folder. Without `--prices` the table that the checkout ships is
@@ -31,7 +51,9 @@
 // not read by its kind and its line, never by its text. What it may still repeat is the caller's
 // own: the names of an `--out` folder under the home, which the caller typed.
 //
-// Exits 0 where the verdict is `within`, 1 where it is `outside`, `unexplained` or
+// `measure` exits 0 where a block was matched, 1 where none was, and 2 and 3 as the others.
+//
+// The others exit 0 where the verdict is `within`, 1 where it is `outside`, `unexplained` or
 // `nothing_compared`, 2 on a wrong call, 3 where a side could not be read: no daemon of the user's
 // own, a session whose transcript is missing or found twice, a file or a table that does not read,
 // results that could not be written, and 4 where the gate refused the published table, which is
@@ -43,7 +65,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { NotTable, laidOver, readTable } from "./prices.mjs";
 import { filesOf, findSessions, projectsOf, readText } from "./files.mjs";
 import { recount } from "./recount.mjs";
-import { NotAnswered, client, doorOf, homeOf, sideOf, whoAmI } from "./hive.mjs";
+import { NotAnswered, client, doorOf, historyOf, homeOf, sideOf, whoAmI } from "./hive.mjs";
+import { NotPlan, measure, planOf, proposal, says } from "./measure.mjs";
 import { compare } from "./compare.mjs";
 import { hold, namesOf, table } from "./publish.mjs";
 
@@ -54,13 +77,20 @@ export const EXIT = { within: 0, outside: 1, usage: 2, unread: 3, refused: 4 };
 export const COMMANDS = {
   recount: { takes: ["session", "projects", "prices", "out"], needs: ["session"] },
   compare: { takes: ["run", "projects", "prices", "out"], needs: ["run"] },
+  measure: { takes: ["project", "repository", "from", "matches", "titles", "finished", "plan", "pause", "format"], needs: ["project"] },
 };
 
 /** The table that the checkout ships (decision D10 of #26). */
 export const SHIPPED = new URL("../../crates/hive-registry/src/kinds/prices/shipped.toml", import.meta.url);
 
+/** The plan's page, which holds the size of each block and the constants of now. */
+export const PLAN = new URL("../../docs/plan.md", import.meta.url);
+
+/** The pause before each request of `measure`, in milliseconds. */
+export const PAUSE_MS = 500;
+
 /** The usage, for a wrong call. */
-const USAGE = "Usage: node tools/recount/main.mjs recount --session <id>... | compare --run <id or name>, with [--projects <dir>] [--prices <toml>]... [--out <dir>]\n";
+const USAGE = "Usage: node tools/recount/main.mjs recount --session <id>... | compare --run <id or name>, with [--projects <dir>] [--prices <toml>]... [--out <dir>] | measure --project <path or id>... [--repository <folder>] [--from <day>] [--matches <json>] [--titles yes] [--finished <Bnn,Bnn>] [--plan <page>] [--pause <ms>] [--format text|json]\n";
 
 /**
  * The flags of a call, as `--name value` pairs, a flag that is given twice kept in order.
@@ -207,13 +237,103 @@ function underHome(home, folder) {
   return rel !== "" && !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`) ? real : null;
 }
 
+/** What is said where the home holds no door of the user's own. */
+const NO_DOOR = "there is no daemon of the user's own: no api.json of the user's own in Hive's home\n";
+
+/** Why Hive's side does not read, without a name, a path or an id. */
+const notRead = (/** @type {unknown} */ error) =>
+  error instanceof NotAnswered ? `${routeOf(error.route)}: ${error.why}` : `an answer of another shape than the API document gives (${error instanceof Error ? error.name : typeof error})`;
+
 /** A route of the API as the terminal may say it: the run by its template. */
 const routeOf = (/** @type {string} */ route) => route.replace(/^\/v1\/runs\/[^/?]+/, "/v1/runs/{run}");
 
 /**
+ * What a caller's matches say, by id, or null where they do not read as such or name an id twice.
+ * @param {string} text
+ * @returns {Record<string, string> | null}
+ */
+function matchesIn(text) {
+  try {
+    const given = JSON.parse(text);
+    const fits = typeof given === "object" && given !== null && !Array.isArray(given) && Object.values(given).every((block) => typeof block === "string" && /^B\d{2}$/.test(block));
+    // Of an id that stands twice the last would win unsaid, so the keys of the text are counted: each
+    // string of it, taken whole, behind which a colon stands.
+    const keys = [...text.matchAll(/"(?:[^"\\]|\\.)*"(\s*:)?/g)].filter((one) => one[1] !== undefined);
+    return fits && keys.length === Object.keys(given).length ? given : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The command `measure`: reads Hive's history and says what it measured. It writes no file.
+ * @param {Record<string, string[]>} flags
+ * @param {Io} io
+ * @returns {Promise<number>}
+ */
+async function measured(flags, io) {
+  const one = (/** @type {string} */ name) => flags[name]?.[0];
+  const finished = one("finished")?.split(",") ?? null;
+  const pause = one("pause") ?? String(PAUSE_MS);
+  const wrong = [
+    one("from") !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(one("from") ?? "") && "--from",
+    one("titles") !== undefined && one("titles") !== "yes" && "--titles",
+    finished !== null && !finished.every((id) => /^B\d{2}$/.test(id)) && "--finished",
+    !/^\d{1,5}$/.test(pause) && "--pause",
+    !["text", "json"].includes(one("format") ?? "text") && "--format",
+  ].filter((flag) => flag !== false);
+  if (wrong.length > 0) {
+    io.err(`${wrong.join(", ")} does not read\n${USAGE}`);
+    return EXIT.usage;
+  }
+  let plan;
+  /** @type {Record<string, string> | null} */
+  let given = {};
+  try {
+    plan = planOf(fs.readFileSync(one("plan") ?? PLAN, "utf8"));
+    const matches = one("matches");
+    if (matches !== undefined) given = matchesIn(fs.readFileSync(matches, "utf8"));
+  } catch (error) {
+    io.err(`the plan's page or the file of matches does not read: ${error instanceof NotPlan ? error.message : kindOf(error)}\n`);
+    return EXIT.unread;
+  }
+  if (given === null) {
+    io.err("the file of matches is no object that gives each id, once, a block such as B08\n");
+    return EXIT.unread;
+  }
+  const strange = (/** @type {string[]} */ blocks) => blocks.filter((block) => !Object.hasOwn(plan.blocks, block)).length;
+  if (strange(Object.values(given)) > 0) {
+    io.err(`${strange(Object.values(given))} of the given matches name a block that the plan does not hold\n`);
+    return EXIT.unread;
+  }
+  if (strange(finished ?? []) > 0) {
+    io.err(`--finished names ${strange(finished ?? [])} blocks that the plan does not hold\n`);
+    return EXIT.usage;
+  }
+  const door = doorOf(homeOf(io.env, io.userHome), io.uid === undefined ? undefined : { uid: io.uid });
+  if (door === null) {
+    io.err(NO_DOOR);
+    return EXIT.unread;
+  }
+  let history;
+  try {
+    history = await historyOf(client(door), { projects: flags.project, repository: one("repository") ?? null, from: one("from") ?? null, titles: one("titles") === "yes", ids: one("matches") !== undefined, pause: () => new Promise((done) => setTimeout(done, Number(pause))) });
+  } catch (error) {
+    io.err(`Hive's side does not read: ${notRead(error)}\n`);
+    return EXIT.unread;
+  }
+  const result = measure(history.runs, plan, given, history);
+  const proposed = proposal(result, plan, finished);
+  io.out(one("format") === "json" ? json({ measured: result, proposal: proposed }) + "\n" : says(result, proposed, plan));
+  return Object.keys(result.blocks).length > 0 ? EXIT.within : EXIT.outside;
+}
+
+/** @typedef {{ env: Record<string, string | undefined>, userHome: string, out: (s: string) => void, err: (s: string) => void, uid?: number | null }} Io */
+
+/**
  * Runs one call and gives its exit code.
  * @param {string[]} argv
- * @param {{ env: Record<string, string | undefined>, userHome: string, out: (s: string) => void, err: (s: string) => void, uid?: number | null }} io
+ * @param {Io} io
  * @returns {Promise<number>}
  */
 export async function main(argv, io) {
@@ -222,6 +342,7 @@ export async function main(argv, io) {
     io.err(USAGE);
     return EXIT.usage;
   }
+  if (call.command === "measure") return measured(call.flags, io);
   const home = homeOf(io.env, io.userHome);
   const given = call.flags.out === undefined ? null : underHome(home, call.flags.out[0]);
   if (call.flags.out !== undefined && given === null) {
@@ -246,14 +367,13 @@ export async function main(argv, io) {
   if (call.command === "compare") {
     const door = doorOf(home, io.uid === undefined ? undefined : { uid: io.uid });
     if (door === null) {
-      io.err("there is no daemon of the user's own: no api.json of the user's own in Hive's home\n");
+      io.err(NO_DOOR);
       return EXIT.unread;
     }
     try {
       side = await sideOf(client(door), call.flags.run[0]);
     } catch (error) {
-      const why = error instanceof NotAnswered ? `${routeOf(error.route)}: ${error.why}` : `an answer of another shape than the API document gives (${error instanceof Error ? error.name : typeof error})`;
-      io.err(`Hive's side does not read: ${why}\n`);
+      io.err(`Hive's side does not read: ${notRead(error)}\n`);
       return EXIT.unread;
     }
     sessions = side.sessions.map((view) => view?.session?.harness_id).filter((id) => typeof id === "string");

@@ -16,6 +16,7 @@ export const TOKEN = "invented-token";
 /**
  * @typedef {object} Asked
  * @property {string} route
+ * @property {string | undefined} method
  * @property {Record<string, string>} query
  * @property {Record<string, string | string[] | undefined>} headers
  */
@@ -33,7 +34,7 @@ export async function standIn(answer, how = {}) {
   const server = http.createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
     const query = Object.fromEntries(url.searchParams);
-    asked.push({ route: url.pathname, query, headers: request.headers });
+    asked.push({ route: url.pathname, method: request.method, query, headers: request.headers });
     const nonce = request.headers["hive-nonce"];
     if (typeof nonce === "string" && /^[0-9A-Fa-f]{32}$/.test(nonce)) {
       response.setHeader("hive-proof", crypto.createHmac("sha256", Buffer.from(key, "hex")).update(Buffer.from(nonce, "hex")).digest("hex"));
