@@ -13,6 +13,13 @@
 //! A home whose person made no vault has a matcher that finds nothing, and no store of the system
 //! is opened for it.
 //!
+//! What was read of a vault counts as the vault only where this is the same behind the reading as before it. One that
+//! goes away meanwhile reads as one that guards nothing. So the sanitizer is closed after such a reading, whatever the
+//! vault looks like by then, and the next look has it read again. The values that were read mask all the same, beside
+//! those that were found last, until a reading over a vault at rest takes the place of both. They are the values that the
+//! vault held meanwhile, each once however often it was read, under eight keys at the most ([`keeping`]). A home that
+//! goes and is back within one reading is not seen, unless somebody looks while it is away.
+//!
 //! **No job waits for the vault.** The matcher needs its key, which a store of the system holds,
 //! and such a store can take long or not answer at all. So the matcher is made on a thread apart.
 //! Whoever takes a text in calls [`HomeSanitizer::ready`] first, on a thread of its own and with no
@@ -89,6 +96,7 @@ pub(crate) mod tests;
 
 use allowed::{AllowKey, Allowed};
 use consent::{Asking, End, Spent, Yes};
+use keeping::Vaults;
 use own::{OfHive, Own};
 pub use searched::{Reading, Searched};
 
@@ -161,7 +169,7 @@ pub struct Values {
 impl Values {
     /// Whether the vault guards a value among them.
     fn guards(&self) -> bool {
-        self.known.vault.longest() > 0
+        self.known.vault.longest().max(self.known.since.longest()) > 0
     }
 
     /// What the patterns find in `text` at the byte `at`, and the person did not allow: the name of each pattern and
@@ -204,18 +212,22 @@ impl Finder for Values {
 #[derive(Clone, Debug)]
 struct WithOwn {
     vault: OfVault,
+    /// What [`Held::since`] holds, and none where the vault rests.
+    since: Vaults,
     own: OfHive,
 }
 
 impl Finder for WithOwn {
     fn find(&self, text: &[u8]) -> Vec<Hit> {
         let mut hits = self.vault.find(text);
+        hits.extend(self.since.find(text));
         hits.extend(self.own.find(text));
         hits
     }
 
     fn longest(&self) -> usize {
-        self.vault.longest().max(self.own.longest())
+        let vault = self.vault.longest().max(self.since.longest());
+        vault.max(self.own.longest())
     }
 }
 
@@ -542,10 +554,15 @@ fn id(found: &Metadata) -> u64 {
 /// What the last making gave.
 struct Held {
     mark: Mark,
+    /// Whether the vault is read since by another mark: one that is as before then changed twice, and is read again.
+    passed: bool,
     at: Timestamp,
-    values: Result<OfVault, Closed>,
-    /// The values of the last matcher that was made, which is that of `values` where it is open.
+    /// `None` where the vault did not rest while it was read: it is then read again, whatever its mark is.
+    values: Option<Result<OfVault, Closed>>,
+    /// The values of the last matcher that was made of a vault at rest, which is that of `values` where it is open.
     last: Option<OfVault>,
+    /// The values that were read since then of a vault that did not rest, each once.
+    since: Vaults,
 }
 
 /// The sanitizer of a home. A clone of it is the same one.
@@ -589,8 +606,7 @@ struct Of {
 struct Making {
     /// How many were begun, which is the number of the last one.
     begun: u64,
-    /// The number of the last one whose matcher was taken: one that was begun before it and ends
-    /// after it read an older vault.
+    /// The number of the last one that ended: one that was begun before it and ends after it read an older vault.
     taken: u64,
     /// The vault as the last one saw it, while it runs.
     reads: Option<Mark>,
@@ -719,6 +735,9 @@ impl HomeSanitizer {
         making.began = Some(self.0.clock.now());
         making.runs += 1;
         making.reads = Some(mark.clone());
+        if let Some(held) = lock(&self.0.held).as_mut() {
+            held.passed |= held.mark != *mark;
+        }
         let (of, mark, number) = (self.clone(), mark.clone(), making.begun);
         let apart = thread::Builder::new().name("matcher".to_owned());
         if apart.spawn(move || of.takes(mark, number)).is_err() {
@@ -729,7 +748,8 @@ impl HomeSanitizer {
     }
 
     /// Makes the matcher of the vault as `mark` says that it is, the `number`th that was begun, and
-    /// takes it, unless one that was begun later was taken before.
+    /// takes it, unless one that was begun later was taken before. Where the vault is another once it was read, what was
+    /// made only masks beside what was found last, and the next look has the vault read again.
     fn takes(&self, mark: Mark, number: u64) {
         // A fault is held as any reason is, or each look would run into it again at once.
         let values = panic::catch_unwind(AssertUnwindSafe(|| self.0.guarded.matcher()))
@@ -737,6 +757,7 @@ impl HomeSanitizer {
             .map(|made| OfVault(Arc::new(made)));
         // The time of the answer: a store can take longer to say no than a closed one waits.
         let at = self.0.clock.now();
+        let rested = self.0.guarded.mark() == mark;
         let mut making = lock(&self.0.making);
         making.runs -= 1;
         if making.begun == number {
@@ -745,12 +766,20 @@ impl HomeSanitizer {
         if making.taken < number {
             making.taken = number;
             let mut held = lock(&self.0.held);
-            let before = held.take().and_then(|held| held.last);
+            let before = held.take().map(|held| (held.last, held.since));
+            let (last, since) = before.unwrap_or_default();
+            let (last, since) = match &values {
+                Ok(made) if rested => (Some(made.clone()), Vaults::default()),
+                Ok(made) => (last, since.and(&Vaults::of(made.clone())).0),
+                Err(_) => (last, since),
+            };
             *held = Some(Held {
                 mark,
+                passed: false,
                 at,
-                last: values.as_ref().ok().cloned().or(before),
-                values,
+                values: rested.then_some(values),
+                last,
+                since,
             });
         }
         drop(making);
@@ -782,13 +811,13 @@ impl HomeSanitizer {
             (added.of.unread, Arc::clone(&added.patterns))
         };
         let unread = unread.map(does_not_read);
-        let of = |known: OfVault| self.0.joined(known, patterns);
+        let of = |known: OfVault, since: Vaults| self.0.joined(known, since, patterns);
         let behind = self.behind();
         let held = lock(&self.0.held);
-        let why = match held.as_ref().map(|held| &held.values) {
+        let why = match held.as_ref().and_then(|held| held.values.as_ref()) {
             Some(Err(why)) => why.clone(),
             Some(Ok(values)) => match behind.or(unread) {
-                None => return Known::Now(of(values.clone())),
+                None => return Known::Now(of(values.clone(), Vaults::default())),
                 Some(why) => why,
             },
             None => behind.unwrap_or_else(|| Closed(READING.to_owned())),
@@ -796,8 +825,9 @@ impl HomeSanitizer {
         // Where no matcher was made yet, the patterns are left.
         let last = held.as_ref().and_then(|held| held.last.clone());
         let last = last.unwrap_or_else(|| self.0.empty.clone());
+        let since = held.as_ref().map(|held| held.since.clone());
         Known::Before {
-            values: Some(of(last)),
+            values: Some(of(last, since.unwrap_or_default())),
             why,
         }
     }
@@ -1118,24 +1148,31 @@ impl HomeSanitizer {
 
 impl Of {
     /// The files of the vault as they are now, where the matcher has to be made: nothing was made
-    /// yet, one of them changed, or a closed one waited long enough.
+    /// yet of a vault at rest, one of them changed, or a closed one waited long enough.
     fn stale(&self) -> Option<Mark> {
         let mark = self.guarded.mark();
         let now = self.clock.now();
         let fresh = lock(&self.held).as_ref().is_some_and(|held| {
-            held.mark == mark && (held.values.is_ok() || !waited(held.at, now))
+            let made = held.values.as_ref();
+            let made = made.filter(|_| held.mark == mark && !held.passed);
+            made.is_some_and(|made| made.is_ok() || !waited(held.at, now))
         });
         (!fresh).then_some(mark)
     }
 
-    /// The values `known` with the patterns. They are the same ones for as long as the vault and the files
+    /// The values `known` and `since` with the patterns. They are the same ones for as long as the vault and the files
     /// are, so that whoever looks twice sees that nothing changed and searches nothing again.
-    fn joined(&self, known: OfVault, patterns: Arc<Patterns>) -> Arc<Values> {
+    fn joined(&self, known: OfVault, since: Vaults, patterns: Arc<Patterns>) -> Arc<Values> {
         let mut joined = lock(&self.joined);
         let own = OfHive(self.own.matcher());
-        let known = WithOwn { vault: known, own };
+        let known = WithOwn {
+            vault: known,
+            since,
+            own,
+        };
         let is_same = |last: &&Arc<Values>| {
             Arc::ptr_eq(&last.known.vault.0, &known.vault.0)
+                && last.known.since.are(&known.since)
                 && Arc::ptr_eq(&last.known.own.0, &known.own.0)
                 && Arc::ptr_eq(&last.patterns, &patterns)
         };

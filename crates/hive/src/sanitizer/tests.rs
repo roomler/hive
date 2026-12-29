@@ -32,7 +32,7 @@ use super::{
 };
 use crate::vault::files::HomeFiles;
 use crate::vault::tests::away::{LINKS, unlink};
-use crate::vault::{self, By};
+use crate::vault::{self, By, Gone, Place};
 
 mod fields;
 
@@ -71,6 +71,8 @@ pub(crate) struct Told {
     /// The same for a vault of two values.
     of_two: Mutex<()>,
     mark: AtomicUsize,
+    /// At which place of the mark the vault changes.
+    nth: AtomicUsize,
     made: AtomicUsize,
     /// Whether each reading finds the vault changed when it ends.
     restless: AtomicBool,
@@ -116,7 +118,9 @@ impl Told {
 impl Guarded for Arc<Told> {
     fn mark(&self) -> Mark {
         let mark = self.mark.load(Ordering::Relaxed) as u64;
-        Mark(vec![Some((mark, None, 0))])
+        let mut all = vec![None; 1 + FILES.len() + FOLDERS.len()];
+        all[self.nth.load(Ordering::Relaxed)] = Some((mark, None, 0));
+        Mark(all)
     }
 
     fn matcher(&self) -> Result<Matcher, Closed> {
@@ -655,6 +659,166 @@ fn a_change_during_the_reading_has_it_read_again() {
         passes(&sanitizer, "another planted one"),
         Ok(HANDLE.to_owned())
     );
+}
+
+/// The values that were read of a vault that does not rest mask beside those that were found last, and no reading takes
+/// one of them away: none that lost its values, and none that gives no answer, however long that lasts. Only a reading over
+/// a vault at rest takes the place of them all.
+#[test]
+fn what_was_read_of_a_vault_that_does_not_rest_masks_beside_what_was_found_last() {
+    const ADDED: &str = "another planted one";
+    let (sanitizer, told, _) = guarding();
+    sanitizer.ready();
+    let reads = |values: &[(&'static str, &'static str)]| {
+        told.guards(values);
+        sanitizer.ready();
+        // A look has it read once more, and what that reading gives counts as well.
+        let why = sanitizer.closed();
+        read_by(&sanitizer, 0);
+        assert_eq!(stored(&sanitizer, VALUE), folder_event(IN_A_PATH));
+        read_by(&sanitizer, 0);
+        why
+    };
+    let reading = Some(Closed(READING.to_owned()));
+    let is_masked = || stored(&sanitizer, ADDED) == folder_event("[vault:b/c]");
+    told.restless.store(true, Ordering::Relaxed);
+    // A job that comes while it is read goes by what was found last alone, and the next one by both.
+    let silent = lock(&told.of_two);
+    told.guards(&[(HANDLE, VALUE), ("vault:b/c", ADDED)]);
+    assert!(!is_masked());
+    drop(silent);
+    read_by(&sanitizer, 0);
+    assert!(is_masked());
+    assert_eq!(reads(&[(HANDLE, VALUE), ("vault:b/c", ADDED)]), reading);
+    assert!(is_masked());
+    assert_eq!(known(&sanitizer), (true, reading.clone().map(|why| why.0)));
+    assert!(sanitizer.sought().is_err(), "no keeper goes by them");
+    assert_eq!(reads(&[]), reading);
+    assert!(is_masked());
+    told.closes(Some("locked"));
+    assert_eq!(reads(&[]), reading);
+    assert!(is_masked());
+    read_by(&sanitizer, 0);
+    told.restless.store(false, Ordering::Relaxed);
+    assert_eq!(reads(&[]), Some(Closed("locked".to_owned())));
+    assert!(is_masked());
+    told.closes(None);
+    assert_eq!(reads(&[(HANDLE, VALUE)]), None);
+    told.closes(Some("locked"));
+    assert_eq!(reads(&[]), Some(Closed("locked".to_owned())));
+    assert!(!is_masked(), "it left the vault");
+}
+
+/// Where no reading found the vault at rest yet, the values of one that did not are all that a job has. What is held of
+/// them is as much after many readings as after one.
+#[test]
+fn a_first_vault_that_does_not_rest_masks_and_its_readings_do_not_pile_up() {
+    let (sanitizer, told, _) = guarding();
+    told.restless.store(true, Ordering::Relaxed);
+    let held = || {
+        sanitizer.ready();
+        read_by(&sanitizer, 0);
+        let held = lock(&sanitizer.0.held);
+        let since = &held.as_ref().expect("it was read").since;
+        let bytes = since.0.iter().map(|one| one.0.handed().as_bytes().len());
+        bytes.collect::<Vec<_>>()
+    };
+    let first = held();
+    assert_eq!(first.len(), 1);
+    assert_eq!(stored(&sanitizer, VALUE), folder_event(IN_A_PATH));
+    assert_eq!(known(&sanitizer), (true, Some(READING.to_owned())));
+    let super::Known::Before { values, .. } = sanitizer.known() else {
+        panic!("the vault does not rest");
+    };
+    let values = values.expect("the patterns at the least");
+    assert!(
+        super::Finder::longest(&values.known) > 0,
+        "a text in parts is held back"
+    );
+    for _ in 0..20 {
+        assert_eq!(held(), first);
+    }
+}
+
+/// A change of any file or folder of the vault while it is read counts, and not that of its id alone.
+#[test]
+fn a_change_at_each_place_of_the_mark_has_the_vault_read_again() {
+    for nth in 0..=FILES.len() + FOLDERS.len() {
+        let (sanitizer, told, _) = guarding();
+        told.nth.store(nth, Ordering::Relaxed);
+        told.restless.store(true, Ordering::Relaxed);
+        assert_eq!(sanitizer.closed(), Some(Closed(READING.to_owned())));
+        read_by(&sanitizer, 0);
+        // It is as it was before that reading.
+        told.restless.store(false, Ordering::Relaxed);
+        told.mark.fetch_sub(1, Ordering::Relaxed);
+        assert_eq!(passes(&sanitizer, VALUE), Ok(HANDLE.to_owned()), "{nth}");
+        assert_eq!(told.made(), 2, "{nth}");
+    }
+}
+
+/// A home that was away, came back and goes again while it is read is away as before, and that is a change all the same:
+/// what is read meanwhile is not taken for the vault once the home is back.
+#[test]
+fn a_vault_that_is_as_before_while_it_is_read_changed_twice() {
+    let (sanitizer, told, _) = guarding();
+    told.closes(Some("it is away"));
+    assert!(closed(&sanitizer).is_some());
+    told.closes(None);
+    let silent = lock(&told.answers);
+    told.guards(&[(HANDLE, "what the reading missed")]);
+    assert!(sanitizer.closed().is_some());
+    told.is_read_after(1);
+    // It is away again for one look, and back before the reading ends.
+    told.mark.fetch_sub(1, Ordering::Relaxed);
+    assert!(sanitizer.closed().is_some());
+    told.is_read_after(2);
+    told.mark.fetch_add(1, Ordering::Relaxed);
+    *lock(&told.values) = vec![(HANDLE, VALUE)];
+    drop(silent);
+    read_by(&sanitizer, 0);
+    assert_eq!(passes(&sanitizer, VALUE), Ok(HANDLE.to_owned()));
+}
+
+/// The reason that a reading gives over a vault that did not rest is none of the vault as it is now: nobody waits
+/// [`AGAIN_MS`] for the next one, although each file is as before.
+#[test]
+fn an_error_over_a_vault_that_did_not_rest_is_not_kept() {
+    let (sanitizer, told, _) = guarding();
+    told.closes(Some("locked"));
+    told.restless.store(true, Ordering::Relaxed);
+    assert!(sanitizer.closed().is_some());
+    read_by(&sanitizer, 0);
+    told.restless.store(false, Ordering::Relaxed);
+    told.mark.fetch_sub(1, Ordering::Relaxed);
+    told.closes(None);
+    assert_eq!(passes(&sanitizer, VALUE), Ok(HANDLE.to_owned()));
+}
+
+/// Two readings, of which the first one missed what the vault holds and found it at rest, and the second one, begun later,
+/// did not. The second takes the place of the first: the next look has the vault read again, although it is as the first
+/// one saw it.
+#[test]
+fn a_later_reading_without_rest_takes_the_place_of_an_earlier_one_at_rest() {
+    let (sanitizer, told, _) = guarding();
+    let missed = [(HANDLE, "another planted one")];
+    let (first, second) = (lock(&told.answers), lock(&told.of_two));
+    told.guards(&missed);
+    assert!(sanitizer.closed().is_some());
+    told.is_read_after(0);
+    told.guards(&[missed[0], ("vault:b/c", "a third planted one")]);
+    assert!(sanitizer.closed().is_some());
+    told.is_read_after(1);
+    // The vault is again as the first one saw it.
+    told.mark.fetch_sub(1, Ordering::Relaxed);
+    drop(first);
+    read_by(&sanitizer, 1);
+    assert_eq!((sanitizer.closed(), told.made()), (None, 2));
+    drop(second);
+    read_by(&sanitizer, 0);
+    *lock(&told.values) = vec![(HANDLE, VALUE)];
+    assert_eq!(passes(&sanitizer, VALUE), Ok(HANDLE.to_owned()));
+    assert_eq!(told.made(), 3);
 }
 
 /// A vault that changes under each reading holds nobody up for good: a body is then withheld, and passes
@@ -1343,9 +1507,10 @@ fn each_file_of_the_vault_is_looked_at_and_nobody_is_asked() {
     assert_eq!((made.is_err(), asked), (true, Some(By::Matcher)));
 }
 
-/// Each hook looks at the vault three times. In a home without one the disk is asked four times for a look, twice
-/// of them for what stands in the place of the folder, and not for each file and folder that is not there, and the mark is the one that asking for each gives. In a folder that lost
-/// the file with the id, and in a vault that stands, each is asked for.
+/// Each hook looks at the vault three times. In a home without one the disk is asked for the settings, for the file
+/// with the id and for what stands in the place of the folder, and not for each file and folder that is not there. The
+/// mark is the one that asking for each gives. What `vault::place` asks of the disk itself, two questions there, is
+/// not counted here. In a folder that lost the file with the id, and in a vault that stands, each is asked for.
 #[test]
 fn a_look_at_a_vault_that_is_not_there_asks_the_disk_for_nothing_in_it() {
     let home = Home::new("sanitizer-no-vault").expect("a home of the test");
@@ -1540,12 +1705,119 @@ fn a_home_that_is_away_with_its_vault_closes_it() {
             assert_eq!(passes(&sanitizer, VALUE), whole, "{kind}");
         }
     }
+    // The same with no link, as where a drive is mounted in a folder and that folder goes with it.
+    let place = Home::new("sanitizer-home-gone").expect("a folder of the test");
+    let (home, taken) = (place.folder().join("home"), place.folder().join("taken"));
+    std::fs::create_dir(&home).expect("the home");
+    write_the_ids(&home);
+    let sanitizer = HomeSanitizer::of(&home, Arc::new(SimulatedClock::new(at(0))));
+    assert_eq!(passes(&sanitizer, VALUE), Ok(VALUE.to_owned()));
+    std::fs::rename(&home, &taken).expect("the home goes");
+    let why = closed(&sanitizer).expect("it is closed");
+    assert!(why.0.contains("no home of Hive stands there"), "{why:?}");
+    assert_eq!(passes(&sanitizer, VALUE), Err(NotPassed::Unchecked));
+    std::fs::rename(&taken, &home).expect("the home is back");
+    assert_eq!(passes(&sanitizer, VALUE), Ok(VALUE.to_owned()));
+
     let home = Home::new("sanitizer-file").expect("a home of the test");
     write_the_ids(home.folder());
     let sanitizer = HomeSanitizer::of(home.folder(), Arc::new(SimulatedClock::new(at(0))));
     assert_eq!(passes(&sanitizer, VALUE), Ok(VALUE.to_owned()));
     std::fs::write(vault::folder(home.folder()), "").expect("a file");
     assert_eq!(passes(&sanitizer, VALUE), Err(NotPassed::Unchecked));
+}
+
+/// Each way to be away has a mark of its own, as has a place that cannot be looked at, so the words change with it.
+#[test]
+fn each_way_to_be_away_has_a_mark_of_its_own() {
+    let home = Home::new("sanitizer-ways").expect("a home of the test");
+    let vault_of = VaultOf(home.folder().to_owned());
+    let mut marks = vec![vault_of.mark()];
+    for away in [
+        Some(Gone::Vault),
+        Some(Gone::Home),
+        Some(Gone::NoHome),
+        None,
+    ] {
+        let mark = vault_of.marked(&seen, &|_| {
+            away.map(Place::Away)
+                .ok_or_else(|| io::Error::other("it cannot be looked at"))
+        });
+        assert!(!marks.contains(&mark), "{away:?}");
+        marks.push(mark);
+    }
+}
+
+/// The vault of a home that goes away once the vault was opened, before its other files are read. It is away for the
+/// look that the reading itself takes at its end, and back for the look of anybody else.
+struct GoesWhileRead {
+    vault: VaultOf,
+    taken: PathBuf,
+    /// Whether the next reading runs into it.
+    goes: AtomicBool,
+    /// How many readings ran.
+    read: AtomicUsize,
+}
+
+impl GoesWhileRead {
+    fn is_back(&self) {
+        if self.taken.exists() {
+            std::fs::rename(&self.taken, &self.vault.0).expect("the home is back");
+        }
+    }
+}
+
+impl Guarded for Arc<GoesWhileRead> {
+    fn mark(&self) -> Mark {
+        if std::thread::current().name() != Some("matcher") {
+            self.is_back();
+        }
+        let mark = self.vault.mark();
+        self.is_back();
+        mark
+    }
+
+    fn matcher(&self) -> Result<Matcher, Closed> {
+        self.read.fetch_add(1, Ordering::Relaxed);
+        self.vault.matcher_of(|home, by| {
+            let standing = vault::standing(home, by);
+            if self.goes.swap(false, Ordering::Relaxed) {
+                std::fs::rename(home, &self.taken).expect("the home goes");
+            }
+            standing
+        })
+    }
+
+    fn keeps_a_short_one(&self) -> Result<bool, Closed> {
+        self.vault.keeps_a_short_one()
+    }
+
+    fn allow_key(&self) -> io::Result<Option<AllowKey>> {
+        self.vault.allow_key()
+    }
+}
+
+/// A home that goes while its vault is read leaves a vault without a file, which reads as one that guards nothing. What
+/// was made of it is not taken, although the home is back at the next look and each file in it is as before.
+#[test]
+fn what_was_made_while_the_vault_changed_is_not_taken() {
+    let place = Home::new("sanitizer-while-read").expect("a folder of the test");
+    let (home, taken) = (place.folder().join("home"), place.folder().join("taken"));
+    std::fs::create_dir(&home).expect("the home");
+    write_the_ids(&home);
+    guards_the_value(&home);
+    let vault = Arc::new(GoesWhileRead {
+        vault: VaultOf(home),
+        taken,
+        goes: AtomicBool::new(true),
+        read: AtomicUsize::new(0),
+    });
+    let clock = Arc::new(SimulatedClock::new(at(0)));
+    let sanitizer = HomeSanitizer::over(Box::new(Arc::clone(&vault)), clock);
+    assert_eq!(passes(&sanitizer, VALUE), Ok(HANDLE.to_owned()));
+    assert_eq!(vault.read.load(Ordering::Relaxed), 2, "it is read again");
+    assert_eq!(passes(&sanitizer, VALUE), Ok(HANDLE.to_owned()));
+    assert_eq!(vault.read.load(Ordering::Relaxed), 2, "and not once more");
 }
 
 /// A vault whose folder is a link that leads to nothing, as to a drive that was taken out, is no home without one: the
