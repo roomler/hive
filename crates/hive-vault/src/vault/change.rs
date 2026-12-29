@@ -144,7 +144,9 @@ impl Vault {
     /// of the new value until [`Vault::done`]. A rotation whose key of the matcher does not read,
     /// or is not the key of the prints, is refused as an add is. Each failure once the store was
     /// asked to write removes the new entry again, a write that the store says failed included,
-    /// and where the store does not remove it the rotation says [`VaultError::Left`]. Where the
+    /// and where the store does not remove it the rotation says [`VaultError::Left`]. A rotation
+    /// whose new key of the matcher replaced one that the store does not remove is taken back as an
+    /// add is, and says [`VaultError::Stands`] where it could not be. Where the
     /// value is in a store of the system that does not answer, the rotation says
     /// [`VaultError::Away`], which names the handle among those that are out of reach. The entry of
     /// the value before stays until [`Vault::done`].
@@ -189,14 +191,21 @@ impl Vault {
         }
         drop(value);
         match switched {
-            Ok(()) => Ok(Change::Rotated {
-                before,
-                after,
-                printed: taken.map(|taken| Printed {
-                    key: taken.key,
-                    prints: taken.prints,
-                }),
-            }),
+            Ok(()) => {
+                let replaced = self.replaced(taken.as_ref());
+                let change = Change::Rotated {
+                    before,
+                    after,
+                    printed: taken.map(|taken| Printed {
+                        key: taken.key,
+                        prints: taken.prints,
+                    }),
+                };
+                match replaced {
+                    Ok(()) => Ok(change),
+                    Err(kept) => Err(self.back_for(change, kept)),
+                }
+            }
             Err(error) => Err(taken_back(
                 store,
                 &entry,

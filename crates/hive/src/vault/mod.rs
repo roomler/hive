@@ -443,6 +443,30 @@ pub fn said(error: &VaultError) -> String {
             "the store did not remove the entry {entry} ({removal}): no handle names it, and it \
              may hold the value until it is removed with the store's own tool"
         ),
+        VaultError::Stands {
+            error,
+            before,
+            entry,
+            removal,
+        } => {
+            let why = match error.as_ref() {
+                VaultError::Busy => "another command held the vault".to_owned(),
+                error => said(error),
+            };
+            let mut words = format!(
+                "the store did not remove the entry {entry} of the key of the matcher that this \
+                 change replaced ({removal}), and the change was not taken back ({why}): it stands \
+                 in the vault, and the log holds no event of it"
+            );
+            if let Some(before) = before {
+                words.push_str(&format!(
+                    "; the entry {before} of the value before this change stays in its store: no \
+                     handle names it, and it holds the value until it is removed with the store's \
+                     own tool"
+                ));
+            }
+            words
+        }
         VaultError::Value(why) => (*why).to_owned(),
         VaultError::TooShort => "the value is too short to be guarded, so it is delivered \
                                  brokered alone: add it with --delivery brokered"

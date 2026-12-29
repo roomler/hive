@@ -133,7 +133,11 @@ pub trait Backend: Send + Sync {
     /// The value under `entry`.
     fn get(&self, entry: &EntryName) -> Result<Secret, BackendError>;
 
-    /// Removes the entry. An entry that is missing is no error.
+    /// Removes the entry. An entry that is missing is no error. `Ok` says that the store holds no
+    /// such entry any more: a store that may say so of an entry that it keeps is read again before
+    /// the answer, as nothing in the vault names the entry after it. On Windows a write of another
+    /// program at the same moment can bring the entry back later all the same, as the module of
+    /// that store says.
     fn remove(&self, entry: &EntryName) -> Result<(), BackendError>;
 }
 
@@ -357,6 +361,53 @@ impl Backends {
     /// `known.json` records another key: no fingerprint that the vault keeps is taken under it.
     pub fn forget_matcher_key(&self, entry: &EntryName) -> Result<(), BackendError> {
         self.of(self.default_kind())?.remove(entry)
+    }
+
+    /// Removes the key of the matcher of the vault `vault` that `known.json` records as `id`, for a
+    /// vault that goes: its entry, and the entry without an id that a build before the ids made.
+    /// Where the store of the system does not answer and the encrypted file does not hold the key,
+    /// that store may hold it, and the answer is why it does not answer, with nothing removed.
+    pub fn forget_recorded_key(&self, vault: &VaultId, id: KeyId) -> Result<(), BackendError> {
+        if let Err(error) = &self.system {
+            let missing =
+                |entry: &EntryName| matches!(self.file.get(entry), Err(BackendError::Missing));
+            if missing(&EntryName::matcher(vault, id))
+                && missing(&EntryName::matcher_without_id(vault))
+            {
+                return Err(error.clone());
+            }
+        }
+        self.forget_replaced_key(vault, id, true)
+            .map_err(|(_, error)| error)
+    }
+
+    /// Removes the key of the matcher that `known.json` recorded as `id` from every store that
+    /// answers, once it records another or the vault goes: its entry, and, where `without_id` says
+    /// that the key recorded now is not there, the entry without an id. A store of the system that
+    /// does not answer is passed over, as it is where the key is read
+    /// ([`Backends::matcher_key`]). The answer names the first entry that a store does not remove.
+    pub fn forget_replaced_key(
+        &self,
+        vault: &VaultId,
+        id: KeyId,
+        without_id: bool,
+    ) -> Result<(), (String, BackendError)> {
+        let entry = EntryName::matcher(vault, id);
+        let system = match &self.system {
+            Ok(store) => Some(store.as_ref()),
+            Err(error) if error.leaves_the_file() => None,
+            Err(error) => return Err((entry.text(), error.clone())),
+        };
+        let before_ids = without_id.then(|| EntryName::matcher_without_id(vault));
+        for entry in core::iter::once(entry).chain(before_ids) {
+            for store in system.into_iter().chain([self.file.as_ref()]) {
+                match store.remove(&entry) {
+                    Ok(()) | Err(BackendError::Missing) => {}
+                    Err(error) => return Err((entry.text(), error)),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The backend of a new handle where the person names none: the store of the system, and the

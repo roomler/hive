@@ -569,6 +569,38 @@ fn a_vault_whose_key_material_another_may_read_reads_no_value() {
     joined.no_value_anywhere(&[("the words", &said)]);
 }
 
+/// A change that could not be taken back is said to stand, and the words name what stays in the
+/// store: the entry of the key of the matcher, which holds no value, and the entry of the value
+/// before a rotation. They do not tell the person to run the command again.
+#[test]
+fn a_change_that_stands_is_said_with_the_entries_that_stay() {
+    let stands = |before: Option<&str>| {
+        super::said(&VaultError::Stands {
+            error: Box::new(VaultError::Busy),
+            before: before.map(str::to_owned),
+            entry: "hive/v/matcher.1".to_owned(),
+            removal: BackendError::Failed("in use".to_owned()),
+        })
+    };
+    let added = stands(None);
+    let rotated = stands(Some("hive/v/acme/one.2"));
+    for words in [&added, &rotated] {
+        for part in [
+            "the entry hive/v/matcher.1 of the key of the matcher",
+            "the store refused: in use",
+            "it stands in the vault, and the log holds no event of it",
+        ] {
+            assert!(words.contains(part), "{part}: {words}");
+        }
+        assert!(!words.contains("run this one again"), "{words}");
+    }
+    assert!(!added.contains("the value"), "{added}");
+    assert!(
+        rotated.contains("the entry hive/v/acme/one.2 of the value before this change stays"),
+        "{rotated}"
+    );
+}
+
 /// A store asks at a terminal alone: what the daemon opens for its sanitizer, and what a harness
 /// starts, never puts a question on the person's desktop.
 #[test]
