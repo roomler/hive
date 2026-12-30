@@ -33,6 +33,10 @@
 //! follower at each file, within the bounds of a look, as the importer does, and it keeps how far
 //! its looks scanned a line with no end yet ([`Looked`]), so that such a line is scanned on from
 //! where the last look stopped and is read once, never whole at every look.
+//!
+//! The daemon may refuse the events to whoever runs the command, as what only the person reads. The
+//! folder is on the list by then and the daemon imports it, so the command says that, and that the
+//! progress is the person's to read, in the words of the daemon ([`Unasked::ThePersons`]).
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -41,11 +45,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use hive_adapter::Resume;
+use hive_api::contract::error::{ErrorCode, Problem};
 use serde_json::{Value, json};
 
 use super::follow::{self, BOUNDS, Bounds, Files, Followed, Head, Look};
 use super::{folders, walk};
-use crate::cli::client::Client;
+use crate::cli::client::{Answered, Client};
 use crate::cli::out::text::printable;
 use crate::daemon::sources::Deadline;
 use crate::setup::shell::quoted;
@@ -306,7 +311,9 @@ impl Summary {
 /// false. The folder is held to the rule of a listed folder, the folders above it with it
 /// ([`folders::own_listed`]). It names once, at its start, each folder and each transcript under it
 /// that the walk passes over as not the user's own, with why, and its summary counts them at each
-/// look.
+/// look. Where the daemon refuses the progress as the person's to read, it says so, and ends as where
+/// no daemon answers: with 0 where `wait` is false, since the folder is on the list, and else with 1,
+/// since it cannot say that the import ended.
 pub fn transcripts(
     home: &Path,
     harness: &str,
@@ -381,20 +388,33 @@ pub fn transcripts(
     let mut last: Option<Summary> = None;
     loop {
         let summary = asked.on(&client, harness).and_then(|()| {
-            let listed = folders::listed(home, harness).map_err(|error| error.to_string())?;
-            Summary::looked(
-                &listed,
-                folder,
-                &asked.progressed,
-                &follow::System,
-                BOUNDS,
-                &mut looked,
-            )
-            .map_err(|error| error.to_string())
+            folders::listed(home, harness)
+                .and_then(|listed| {
+                    Summary::looked(
+                        &listed,
+                        folder,
+                        &asked.progressed,
+                        &follow::System,
+                        BOUNDS,
+                        &mut looked,
+                    )
+                })
+                .map_err(|error| Unasked::Failed(error.to_string()))
         });
         let summary = match summary {
             Ok(summary) => summary,
-            Err(why) => {
+            Err(Unasked::ThePersons(why)) => {
+                let _ = writeln!(
+                    output,
+                    "the daemon imports it by itself, and how far it is, is the person's to read: {why}"
+                );
+                return if wait {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                };
+            }
+            Err(Unasked::Failed(why)) => {
                 let _ = writeln!(errors, "hive import: {why}");
                 return ExitCode::FAILURE;
             }
@@ -474,6 +494,34 @@ fn read_to_its_end(files: &dyn Files, path: &Path, bounds: Bounds, now: &mut Fol
     }
 }
 
+/// Why `hive import transcripts` does not know where an import stands.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Unasked {
+    /// The daemon says, in these words, that only the person reads it.
+    ThePersons(String),
+    /// Nobody could say it, for this reason.
+    Failed(String),
+}
+
+impl Unasked {
+    /// What `answered`, which is no page of events, says: the message of its problem, or its body where that
+    /// is none.
+    fn of(answered: &Answered) -> Self {
+        let problem = serde_json::from_slice::<Problem>(&answered.body);
+        let says = match &problem {
+            Ok(problem) => printable(&problem.message).into_owned(),
+            Err(_) => printable(&String::from_utf8_lossy(&answered.body)).into_owned(),
+        };
+        if problem.is_ok_and(|problem| problem.error == ErrorCode::OriginRefused) {
+            return Self::ThePersons(says);
+        }
+        Self::Failed(format!(
+            "the daemon answered {} to the events of the import: {says}",
+            answered.status
+        ))
+    }
+}
+
 /// What `hive import transcripts` read of the events `import.progressed`: the progress of every
 /// transcript of the harness, and the cursor up to which it read, after which the next look reads.
 #[derive(Clone, Debug, Default)]
@@ -488,7 +536,7 @@ impl Asked {
     /// Reads the pages after the cursor that the daemon gives, and folds their events into the
     /// progress held. A cursor that the daemon no longer knows (`410`), as after a compaction of
     /// its log, is let go once, and the events are read again from the start.
-    pub fn on(&mut self, client: &Client, harness: &str) -> Result<(), String> {
+    pub fn on(&mut self, client: &Client, harness: &str) -> Result<(), Unasked> {
         let mut again = true;
         loop {
             let target = match &self.after {
@@ -500,21 +548,18 @@ impl Asked {
             };
             let answer = client
                 .ask("GET", &target, b"", ASK_WAIT)
-                .map_err(|error| format!("the daemon: {error}"))?;
+                .map_err(|error| Unasked::Failed(format!("the daemon: {error}")))?;
             if answer.status == 410 && self.after.is_some() && again {
                 again = false;
                 *self = Self::default();
                 continue;
             }
             if answer.status != 200 {
-                return Err(format!(
-                    "the daemon answered {} to the events of the import: {}",
-                    answer.status,
-                    String::from_utf8_lossy(&answer.body)
-                ));
+                return Err(Unasked::of(&answer));
             }
-            let page: Value = serde_json::from_slice(&answer.body)
-                .map_err(|error| format!("the page of events does not read: {error}"))?;
+            let page: Value = serde_json::from_slice(&answer.body).map_err(|error| {
+                Unasked::Failed(format!("the page of events does not read: {error}"))
+            })?;
             if self.take(harness, &page) {
                 return Ok(());
             }
@@ -611,7 +656,133 @@ pub(super) fn taken(body: &Value) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read as _;
+    use std::net::{Ipv4Addr, TcpListener};
+
+    use hive_api::contract::MAJOR;
+    use hive_api::contract::door::{ApiFile, Token};
+    use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
+    use hive_testkit::runner::home::Home;
+
     use super::*;
+    use crate::daemon::home::write_api_file;
+
+    /// `hive import transcripts` of an empty folder with the words `more` after it, before a daemon that
+    /// answers every request with `status` and `body`: its code, what it wrote on each output, the folder as
+    /// it names it, and whether the folder is on the list.
+    fn answered(status: u16, body: String, more: &[&str]) -> (ExitCode, [String; 3], bool) {
+        let home = Home::new("import-answered").expect("a home of the test");
+        let folder = home.folder().join("projects");
+        std::fs::create_dir(&folder).expect("a folder of transcripts");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        let key = [8; 32];
+        let file = ApiFile {
+            api: MAJOR,
+            port: listener.local_addr().expect("an address").port(),
+            token: Token::from_bytes([7; 32]),
+            proof: ProofKey::from_bytes(key),
+        };
+        write_api_file(home.folder(), &file).expect("api.json is written");
+        // It serves until the process of the test ends.
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let (mut head, mut byte) = (Vec::new(), [0; 1]);
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let nonce = (head.lines().filter_map(|line| line.split_once(": ")))
+                    .filter(|(name, _)| name.eq_ignore_ascii_case(NONCE))
+                    .find_map(|(_, nonce)| Nonce::read(nonce));
+                // A client that only looks whether something listens asks nothing.
+                let Some(nonce) = nonce else { continue };
+                let proof = ProofKey::from_bytes(key).prove(&nonce);
+                let length = body.len();
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\n{PROOF}: {proof}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                );
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let word = folder.to_str().expect("the folder of a test is UTF-8");
+        let words: Vec<&str> = ["transcripts", word].iter().chain(more).copied().collect();
+        let code = crate::import::command::run(home.folder(), &words, &mut output, &mut errors);
+        let listed = folders::listed(home.folder(), hive_claude::adapter::HARNESS);
+        let is_listed = !listed.expect("the list reads").is_empty();
+        let text = |bytes| String::from_utf8(bytes).expect("a text");
+        (
+            code,
+            [text(output), text(errors), word.to_owned()],
+            is_listed,
+        )
+    }
+
+    /// The body of a refusal with `error` and this message, as the daemon writes it.
+    fn problem(error: ErrorCode, message: &str) -> String {
+        serde_json::to_string(&Problem::new(error, message)).expect("a problem is JSON")
+    }
+
+    /// A refusal of the progress is no failure of the import: the command says that the folder is on the list and
+    /// that the daemon imports it, and why it does not say how far, in words. Who does not wait has all that was
+    /// asked for, and who waits did not see the end.
+    #[test]
+    fn a_progress_that_is_the_persons_is_said_and_the_folder_is_on_the_list() {
+        const WHY: &str = "Only the person reads the events. Read them in another terminal.";
+        for (more, ends) in [
+            (&["--no-wait"][..], ExitCode::SUCCESS),
+            (&[], ExitCode::FAILURE),
+        ] {
+            let body = problem(ErrorCode::OriginRefused, WHY);
+            let (code, [output, errors, folder], is_listed) = answered(403, body, more);
+            assert_eq!(code, ends, "{more:?}: {output}{errors}");
+            assert_eq!(
+                output,
+                format!(
+                    "{folder} is on the list of folders that the daemon imports\n\
+                     the daemon imports it by itself, and how far it is, is the person's to read: {WHY}\n"
+                )
+            );
+            assert_eq!(errors, "", "{more:?}");
+            assert!(is_listed, "{more:?}");
+        }
+    }
+
+    /// Any other refusal says nothing of whose the progress is, and ends the command with 1 whether it waits or
+    /// not. It is said by its message, and what is no problem as it came, with nothing that moves the terminal.
+    #[test]
+    fn another_refusal_of_the_progress_is_said_by_its_message_and_fails() {
+        for (status, body, says) in [
+            (
+                500,
+                problem(ErrorCode::Internal, "The log does not read."),
+                "500 to the events of the import: The log does not read.",
+            ),
+            (
+                403,
+                problem(ErrorCode::HostRefused, "Not this host."),
+                "403 to the events of the import: Not this host.",
+            ),
+            (
+                403,
+                "no\u{1b}[2J problem".to_owned(),
+                "403 to the events of the import: no",
+            ),
+        ] {
+            for more in [&["--no-wait"][..], &[]] {
+                let (code, [output, errors, _], is_listed) = answered(status, body.clone(), more);
+                assert_eq!(code, ExitCode::FAILURE, "{output}{errors}");
+                assert!(
+                    errors.starts_with(&format!("hive import: the daemon answered {says}")),
+                    "{errors}"
+                );
+                let is_json = errors.contains("\"error\"");
+                assert!(!is_json && !errors.contains('\u{1b}'), "{errors:?}");
+                assert_eq!(output.lines().count(), 1, "{output}");
+                assert!(is_listed);
+            }
+        }
+    }
 
     /// The pause of `hive import transcripts` between two looks makes its timer in its own
     /// runtime: the command line runs in none, and a timer made outside one panics.
