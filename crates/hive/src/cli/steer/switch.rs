@@ -8,12 +8,16 @@
 //! `hive steer on`, in this order, each step that fails being the last:
 //!
 //! 1. The daemon says how steer stands. Where it is on already, the command says so.
-//! 2. It says what steer does and what it does not, and how long the last start of the daemon took.
-//! 3. It asks for four digits that are drawn for the question, on a terminal (`rules/ask.rs`). A script
+//! 2. It asks the daemon whether the turn would be taken now (`GET /daemon/steer/on`), which turns nothing. Where it would
+//!    not, as while a session counts as running of which Hive knows no process, the person reads the daemon's words, what is
+//!    in the way and what helps, before they are asked for anything. A daemon of an older build does not say it, and is
+//!    asked for the turn itself.
+//! 3. It says what steer does and what it does not, and how long the last start of the daemon took.
+//! 4. It asks for four digits that are drawn for the question, on a terminal (`rules/ask.rs`). A script
 //!    has none and is refused: no word of the command stands for the person's yes.
-//! 4. Where Hive was not shown on this system to tell a session's processes from the person's, it says
+//! 5. Where Hive was not shown on this system to tell a session's processes from the person's, it says
 //!    that and asks once more, for other digits.
-//! 5. It turns steer on, starts the daemon again and says what that one holds.
+//! 6. It turns steer on, starts the daemon again and says what that one holds.
 //!
 //! `hive steer off` asks nothing, since it takes a right away. But a session that Hive launched has no
 //! terminal of its own: with steer off nothing reaches it, and a call of it that asks waits. So the
@@ -340,7 +344,7 @@ pub fn turn(call: &mut Call<'_, '_>, daemon: &dyn Switch, here: &Here<'_>, on: b
     }
     if stands.next != on || !(on || turned_off(&stands)) {
         let asks = if on {
-            consents(call, here, &stands)
+            would_be_taken(call, daemon).and_then(|()| consents(call, here, &stands))
         } else {
             leaves(call, &stands)
         };
@@ -405,6 +409,24 @@ fn turned_off(stands: &Said) -> bool {
 /// Prints how steer stands now.
 fn shows(call: &mut Call<'_, '_>, on: bool, text: &str) -> Code {
     call.show(&serde_json::json!({ "on": on }), |_| text.to_owned())
+}
+
+/// What the command says beside the daemon's words where the turn on would not be taken.
+pub const NOT_ASKED: &str = "Steer was not turned on, and you were asked nothing yet.";
+
+/// Whether the daemon would take a turn on now, and the code of the command where it says that it would not. A daemon that
+/// does not know the question, as one of an older build, or that does not answer it, is asked for the turn after the yes.
+fn would_be_taken(call: &mut Call<'_, '_>, daemon: &dyn Switch) -> Result<(), Code> {
+    let Ok(answered) = daemon.ask("GET", STEER_ON) else {
+        return Ok(());
+    };
+    match serde_json::from_slice::<Problem>(&answered.body) {
+        Ok(problem) if !matches!(answered.status, 200 | 404 | 405) => {
+            let code = call.fault(&refused(answered.status, problem));
+            Err(said(call, code, NOT_ASKED))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The person's yes to steer, and the code of the command where it does not come.
