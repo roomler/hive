@@ -46,7 +46,7 @@ use super::super::through::JobDoor;
 use super::super::waits::{Input, Kept, Life, Waits};
 use super::{Viewed, lock};
 use crate::import::importer::HEAD_TICKS;
-use crate::sanitizer::{HomeSanitizer, Known};
+use crate::sanitizer::Known;
 
 /// After how many looks of the importer nothing is known any more of lines to which none of them came. It comes to each
 /// transcript of which something is left once in [`HEAD_TICKS`], and may miss it three times in a row, as where another program
@@ -429,23 +429,21 @@ pub(super) fn is_not_kept(error: &StoreError) -> bool {
 impl Folders {
     /// The sessions that wait, as the person is told of them, and `None` where none does. Where the folder of what is
     /// kept does not list, nobody knows whether one waits, and it is `None` too: the log of the daemon and the doctor
-    /// say that. A folder is named where `guard` passes its name as it is, by the values of the vault and by the
-    /// patterns. It is asked under a lock of the hub, and waits for no vault: where it cannot say so now, the name is
-    /// left out.
-    pub(super) fn to_the_person(&self, guard: Option<&HomeSanitizer>) -> Option<SessionsThatWait> {
+    /// say that. A folder is named where its name passes as it is, by the values of the vault and by the patterns that are
+    /// `known` now. Where nobody can say so, as while the sanitizer is closed, the name is left out.
+    pub(super) fn to_the_person(&self, known: Option<&Known>) -> Option<SessionsThatWait> {
         let waits = lock(&self.waits);
         let (count, mut waiting) = (waits.count(), waits.waiting());
         drop(waits);
         if count == 0 {
             return None;
         }
-        // Taken once: a look at the files of the vault costs more than the search of all the names.
-        let values = guard.and_then(|guard| match guard.known() {
+        let values = known.and_then(|known| match known {
             Known::Now(values) => Some(values),
             Known::Before { .. } => None,
         });
         let passes = |folder: &Folder| {
-            values.as_ref().is_some_and(|values| {
+            values.is_some_and(|values| {
                 let seen = seen_in(folder.as_str(), &**values);
                 seen.unsearched().is_none() && seen.stands().is_none()
             })

@@ -1069,6 +1069,8 @@ fn start_from(
         },
         given,
     );
+    // A sanitizer that is closed from the start on is told since then.
+    hub.doors().asks();
     // The projections follow the log before a client can find the daemon (the module doc, The
     // start). A start that fails here closes its store as a stop does.
     if let Err(error) = followed(&mut hub, &config.home, || pause(FOLD_PAUSE)) {
@@ -3505,7 +3507,8 @@ async fn tick_in_the_home(hub: &Arc<Mutex<Hub<SqliteStore>>>, stands: &Stands) -
 
 /// One tick of the ends: the hub rebuilds its projections apart where they do not follow the log or
 /// price by another table than the registry gave last (`Hub::refold`), closes the runs that are
-/// due, ends the sessions whose harness is gone, where the tick counts (`Hub::tick`), and those
+/// due, ends the sessions whose harness is gone, where the tick counts (`Hub::tick`), looks whether the
+/// sanitizer is closed, so that the person is told since when (`Doors::asks`), ends the sessions
 /// whose transcripts stay quiet, settles the standing rules with the store (`Hub::settle_rules`), and
 /// then writes what falls due in the inbox where its setting is on (`Hub::fall_due`), folds the
 /// groups that ended past the hold, and the job of each is waited for outside its lock, and then, where
@@ -3528,6 +3531,10 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
     }
     if counts && let Some(Some(waiting)) = on_the_hub(hub, Hub::lose_gone).await {
         once_kept(hub, waiting, Hub::lost).await;
+    }
+    // Where no hook comes and nobody asks, nobody else finds that the vault went away.
+    if let Some(doors) = on_the_hub(hub, |hub| hub.doors()).await {
+        let _ = tokio::task::spawn_blocking(move || doors.asks()).await;
     }
     if let Some(Some(waiting)) = on_the_hub(hub, Hub::lose_quiet).await {
         once_kept(hub, waiting, Hub::lost_quiet).await;
@@ -5080,11 +5087,20 @@ where
 /// The paths below which the inputs of the harnesses are posted, their hooks and their status lines.
 const INPUTS: [&str; 2] = ["/hooks/", "/statusline/"];
 
+/// The path of what the daemon says of its installation.
+const INSTALLATION: &str = "/v1/installation";
+
 /// Has the sanitizer behind `doors` know the values before the lock of the hub is taken for
 /// `asking`, a request with this body that can bring a text, and gives the reading of the body where
 /// it is the input of a harness, whose folder is read then too.
+///
+/// The one read that waits for the vault, for a second at the most, is that of the installation, which says whether the
+/// sanitizer is closed: a vault that the person mended a moment ago is read first, and the answer says what is so now.
 fn before_the_lock(doors: &Doors, asking: &Owned, body: &[u8]) -> Option<AsRead> {
     if asking.method == "GET" {
+        if asking.path == INSTALLATION {
+            doors.asks();
+        }
         return None;
     }
     if let Some(harness) = (INPUTS.iter()).find_map(|path| asking.path.strip_prefix(path)) {
@@ -6524,6 +6540,7 @@ mod tests {
     mod keyed;
     mod once;
     mod scans;
+    mod shut;
     mod turned;
     mod unread;
     mod waited;
@@ -6612,8 +6629,8 @@ mod tests {
         assert_eq!(guard.input(VALUE.as_bytes()), Some(HANDLE.into()));
     }
 
-    /// The first request after a start that can bring a text finds the values known, and one that only
-    /// reads does not wait for them.
+    /// The first request after a start that can bring a text finds the values known, and so does the one that asks whether the
+    /// sanitizer is closed. Any other that only reads does not wait for them.
     #[test]
     fn a_request_that_can_bring_a_text_waits_for_the_values() {
         use crate::sanitizer::tests::{VALUE, guarding};
@@ -6632,7 +6649,8 @@ mod tests {
         assert_eq!(asked("POST", "/hooks/claude-code"), (true, true));
         assert_eq!(asked("POST", "/statusline/claude-code"), (true, true));
         assert_eq!(asked("POST", "/api/v1/runs"), (false, true));
-        assert_eq!(asked("GET", "/api/v1/runs"), (false, false));
+        assert_eq!(asked("GET", "/v1/installation"), (false, true));
+        assert_eq!(asked("GET", "/v1/runs"), (false, false));
     }
 
     /// A daemon started in a home of a test, on a simulated clock and seeded randomness. What it

@@ -57,6 +57,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use hive_adapter::{HarnessVersion, Observed, Seen, Skipped};
+use hive_api::contract::views::SanitizerClosed;
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::event::secret::{OpenDoor, Unchecked};
@@ -65,6 +66,7 @@ use hive_core::handle::SecretRef;
 use hive_core::id::{NodeId, ProjectId, RunId};
 use hive_core::name::RunName;
 use hive_core::place::{Folder, System};
+use hive_core::time::Timestamp;
 use hive_rules::contract::Ask;
 use hive_rules::sanitizer::{self, Finder as _, Masked, MaskedEvent, Stay, Stood};
 use hive_store::contract::{Appended, Claim, Sanitizer, StoreError, Writer};
@@ -83,7 +85,9 @@ use super::waits::Waits;
 use crate::sanitizer::guards::{SeenBefore, subject_of};
 use crate::sanitizer::noticed::Found;
 use crate::sanitizer::{HomeSanitizer, Known, Reading, Searched, Values};
+use seen::Look;
 
+pub(crate) mod seen;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -135,6 +139,8 @@ pub(crate) struct Says {
     /// The last hooks of which it was said that no event tells their secrets, so that one that comes again out of the
     /// spool is said once.
     untold: Arc<Mutex<VecDeque<Stamp>>>,
+    /// The looks for the person.
+    look: Look,
 }
 
 /// How many of these hooks are kept.
@@ -148,6 +154,22 @@ struct Unasked {
     /// Whether a door found the sanitizer open since. An input that was read before can still come after
     /// that, and belongs to this time, so the event stays until a door finds the sanitizer closed again.
     over: bool,
+    /// Since when the sanitizer is closed and why, as the last look of a door or of the person found it.
+    closed: Option<SanitizerClosed>,
+}
+
+impl Unasked {
+    /// Takes what a look at `now` found. The time stays that of the first look which found the sanitizer
+    /// closed, whatever the reason became since.
+    fn takes(&mut self, known: &Known, now: Timestamp) {
+        self.closed = match known {
+            Known::Now(_) => None,
+            Known::Before { why, .. } => Some(SanitizerClosed {
+                since: self.closed.as_ref().map_or(now, |closed| closed.since),
+                why: why.0.clone(),
+            }),
+        };
+    }
 }
 
 impl Says {
@@ -165,6 +187,7 @@ impl Says {
             unchecked: Arc::default(),
             came: Arc::default(),
             untold: Arc::default(),
+            look: Look::default(),
         }
     }
 
@@ -196,12 +219,30 @@ impl Says {
         if matches!(known, Known::Now(_)) {
             unasked.over = true;
         } else if unasked.over {
-            *unasked = Unasked::default();
+            unasked.event = None;
+            unasked.over = false;
         }
+        unasked.takes(&known, self.clock.now());
         if let Some(news) = sanitizer.news(&known) {
             self.person.say(format!("hive daemon: {news}"));
         }
         known
+    }
+
+    /// What the last look for the person found ([`Doors::asks`]): the values that are known, and since when the sanitizer
+    /// is closed and why.
+    pub(crate) fn found(&self) -> (Option<Known>, Option<SanitizerClosed>) {
+        self.look.found()
+    }
+
+    /// Looks at what `sanitizer` knows for the person, who asks whether it is closed, and gives with it since when
+    /// it is and why. It is one look at the files of the vault, which can hang, so it goes under no lock ([`Look`]).
+    /// No text passes by it, so it begins and ends no time of which the log of the events tells.
+    fn sees(&self, sanitizer: &HomeSanitizer) -> (Known, Option<SanitizerClosed>) {
+        let known = sanitizer.known();
+        let mut unasked = (self.unchecked.lock()).unwrap_or_else(PoisonError::into_inner);
+        unasked.takes(&known, self.clock.now());
+        (known, unasked.closed.clone())
     }
 
     /// The event `secret.passed` for a job whose texts pass by older values alone: from it on texts pass
@@ -982,6 +1023,20 @@ impl Doors {
     pub(crate) fn ready(&self) {
         if let Some(sanitizer) = &self.sanitizer {
             sanitizer.ready();
+        }
+    }
+
+    /// Has the person wait for a look no longer than `most`.
+    #[cfg(test)]
+    pub(crate) fn asks_for(&self, most: Duration) {
+        self.said.look.waits_for(most);
+    }
+
+    /// Has a look taken for the person, who asks whether the sanitizer is closed, so that the hub can say what it found
+    /// ([`Says::found`]). It waits for a bounded time, and no lock is held.
+    pub(crate) fn asks(&self) {
+        if let Some(sanitizer) = &self.sanitizer {
+            self.said.look.asks(&self.said, sanitizer);
         }
     }
 

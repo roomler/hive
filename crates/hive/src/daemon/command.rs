@@ -153,7 +153,7 @@ const WHOLE_MOST: Duration = Duration::from_secs(60 * 60);
 
 /// How long one request of a command waits for its answer. Beside a home that is held and silent it
 /// takes the whole of that, which counts as so many looks ([`Asked::Late`]).
-const ASK_WAIT: Duration = Duration::from_secs(5);
+pub(super) const ASK_WAIT: Duration = Duration::from_secs(5);
 
 /// How many lines of the log of the home a command shows where the daemon that it started ended
 /// before it answered.

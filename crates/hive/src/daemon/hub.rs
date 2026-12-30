@@ -215,6 +215,7 @@ use hive_api::contract::live::{CONTENT_TYPE, Frame};
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::RouterSessionView;
 use hive_api::contract::routes::{Method, ROUTES, Route, Takes, path_value};
+use hive_api::contract::views::SanitizerState;
 use hive_api::server::events::Listing;
 use hive_api::server::read::{Made, Projected, Rows, Views, World};
 use hive_api::server::rows::Named;
@@ -4511,8 +4512,10 @@ where
 
     /// `GET /v1/installation`, once the server answered it `200`, names beside the resources of
     /// the server of phase 1 the resource of every `Serve` (`parts::serves`), so that a block that
-    /// adds its line there is named with no other change. It names the sessions that wait for their folder
-    /// too (`waits.rs`), which are in no list before that answers. Any other answer is the server's.
+    /// adds its line there is named with no other change. It says since when the sanitizer of the home is
+    /// closed, where it is (`through.rs`), and names the sessions that wait for their folder (`waits.rs`),
+    /// which are in no list before that answers. One look at the vault, taken before the
+    /// lock of the hub, serves both (`Doors::asks`). Any other answer is the server's.
     fn naming_the_served(&self, reached: &Reached<'_>, answer: Answer) -> Answer {
         let installation =
             matches!(reached, Reached::Credential { route, .. } if route.id == "installation.get");
@@ -4525,9 +4528,14 @@ where
             .filter(|serve| serve.stands(self.door.steer))
             .flat_map(|serve| serve.resources().iter().copied())
             .collect();
+        let (known, closed) = self.says.found();
         let waits = self.folders.as_ref();
-        let waits = waits.and_then(|folders| folders.to_the_person(self.guard.as_ref()));
-        server::installation_beside(&self.installation, &beside, waits)
+        let waits = waits.and_then(|folders| folders.to_the_person(known.as_ref()));
+        let sanitizer = closed.map(|closed| SanitizerState {
+            closed: Some(closed),
+            rotate: None,
+        });
+        server::installation_beside(&self.installation, &beside, sanitizer, waits)
     }
 
     /// Hands the job of `command` to the writer of the store, judged first by the ledger of the
