@@ -2,9 +2,14 @@
 //!
 //! Hive sees the end of a session by the process of its harness, or by the hook with which the harness says it. Of a
 //! session that ran without the hooks of Hive it knows neither, nor of one that ended while no daemon ran and whose
-//! hooks named no process. Such a session counts as one that runs until its transcript was silent for an hour, at the
-//! latest for a day (`quiet.rs`, `unseen.rs`). Until then any request may come from it, so nothing starts a session, sets
-//! a budget that may hold it or turns steer on (`inbox/sender.rs`). The person knows better, and says so.
+//! hooks named no process. Such a session counts as one that runs until its transcript was silent for an hour
+//! (`quiet.rs`). Where the importer reads no transcript of it, that is a day after its last event and after the last start
+//! of the daemon, whichever is later (`unseen.rs`): so one stands for longer where the daemon starts again within each
+//! day. Until then any request may come from it, so nothing starts a session, sets a budget that may hold it or turns
+//! steer on (`inbox/sender.rs`). The person knows better, and says so.
+//!
+//! One whose last sign of life lies before the start of the machine holds up no launch and no budget, as nothing of it
+//! runs, and the turn of steer on all the same. The list names beside its sessions those that hold up a launch ([`Listed`]).
 //!
 //! # What is written
 //!
@@ -54,6 +59,8 @@
 //! start the daemon may not have read yet what the harness keeps of its processes, and then it says so beside the list
 //! ([`Silents::learns`]): each of them may be one whose process it knows a moment later. The word is taken of them all the same,
 //! since a daemon whose importer reads nothing would else take it of none.
+
+use std::collections::BTreeSet;
 
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::routes::Method;
@@ -116,6 +123,18 @@ pub struct Silents {
     pub learns: bool,
     /// The sessions that the person may say it of, the one that is silent for the longest time first.
     pub sessions: Vec<Silent>,
+}
+
+/// The answer to `GET /daemon/over` whole: the sessions, and which of them hold up a launch.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Listed {
+    /// The sessions that the person may say it of.
+    #[serde(flatten)]
+    pub silents: Silents,
+    /// Those of them for which a launch is refused, and not the turn of steer on alone. `None` of a daemon of an older
+    /// build, which does not say it.
+    #[serde(default)]
+    pub hold_a_launch: Option<Vec<SessionId>>,
 }
 
 /// Why the word is not taken of a session.
@@ -211,7 +230,7 @@ where
             if !body.is_empty() {
                 return refused(ErrorCode::BadBody, "The list takes no body.");
             }
-            return Served::Whole(server::json(200, &self.silent()));
+            return Served::Whole(server::json(200, &self.listed()));
         }
         let Ok(Over { session }) = serde_json::from_slice(body) else {
             let says = "The session is named with {\"session\":\"<id>\"}.";
@@ -300,8 +319,20 @@ where
         }
     }
 
+    /// The sessions that the person may say it of, and which of them hold up a launch.
+    fn listed(&self) -> Listed {
+        let may_have_sent: BTreeSet<SessionId> = self.may_have_sent_it().into_iter().collect();
+        let silents = self.silent();
+        let named = silents.sessions.iter().map(|one| one.session);
+        let hold_a_launch = named.filter(|one| may_have_sent.contains(one)).collect();
+        Listed {
+            silents,
+            hold_a_launch: Some(hold_a_launch),
+        }
+    }
+
     /// The sessions that the person may say it of.
-    fn silent(&self) -> Silents {
+    pub(super) fn silent(&self) -> Silents {
         let waiting = self.waiting_live();
         let (live, through) = (self.live(), self.through());
         let followers = self.projections();

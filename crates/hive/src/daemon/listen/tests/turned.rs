@@ -147,7 +147,9 @@ fn a_path_of_the_setting_takes_its_method_and_nothing_beside_it() {
     let started = started(&home);
     for (method, target, body, status) in [
         ("POST", STEER, &b""[..], 405),
-        ("GET", STEER_ON, b"", 405),
+        ("PUT", STEER_ON, b"", 405),
+        ("GET", STEER_ON, b"", 200),
+        ("GET", "/daemon/steer/on?now=1", b"", 400),
         ("GET", STEER_OFF, b"", 405),
         ("POST", "/daemon/steer/on?now=1", b"", 400),
         ("POST", STEER_ON, b"{\"on\":true}", 400),

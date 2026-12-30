@@ -2300,7 +2300,8 @@ fn refused_to_nobody(hubbed: &Hubbed) -> (bool, bool) {
 /// A session whose last event lies before the start of the system runs no more, so it holds up no
 /// launch, whatever nobody knows of its process. One of a later event does, and so does each where
 /// the system does not say when it started. A prompt into that session is refused in each case, as
-/// before.
+/// before. The list of the sessions of which the person can say that they are over names it in each case, since it is in
+/// the way of steer, and says whether it is in that of a launch.
 #[test]
 fn a_session_of_before_the_start_of_the_system_holds_up_no_launch() {
     let (mut hubbed, clock) = hubbed(true, None);
@@ -2310,7 +2311,15 @@ fn a_session_of_before_the_start_of_the_system_holds_up_no_launch() {
     // The daemon started a moment ago, so its watch heard of no session yet.
     let mut started = |ago: Option<u64>| {
         hubbed.hub.watch_with(StartedAgo::of(ago));
-        refused_to_nobody(&hubbed)
+        let refused = refused_to_nobody(&hubbed);
+        let token = hubbed.token.clone();
+        let answer = hubbed.ask("GET", crate::daemon::paths::OVER, &token, &[], b"");
+        let list: crate::daemon::hub::over::Listed =
+            serde_json::from_slice(&answer.body).expect("a list");
+        let held = list.hold_a_launch.map(|held| held.len());
+        let said = (list.silents.sessions.len(), held);
+        assert_eq!(said, (1, Some(refused.0.into())), "{ago:?}");
+        refused
     };
     assert_eq!(started(None), (true, true), "the system does not say");
     assert_eq!(

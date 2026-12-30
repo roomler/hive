@@ -165,6 +165,53 @@ fn steer_is_turned_off_and_not_on_while_the_process_of_a_live_session_is_not_kno
     );
 }
 
+/// To ask whether steer could be turned on is judged as the turn itself, in the same words, and turns nothing. So the person
+/// reads what is in the way before they are asked for a yes.
+#[test]
+fn whether_steer_could_be_turned_on_is_said_without_a_turn() {
+    let (mut hubbed, _) = hubbed(false, None);
+    let home = Home::new("steer-look").expect("a home of the test");
+    hubbed.hub.home = Some(home.folder().to_owned());
+    let harness = Arc::new(Harness(AtomicBool::new(false)));
+    hubbed.hub.watch_with(harness as Arc<dyn Processes>);
+    let looks = |hubbed: &Hubbed, whose| {
+        let host = format!("127.0.0.1:{}", super::super::testing::PORT);
+        let headers = [
+            ("Host", host.as_str()),
+            ("Authorization", hubbed.token.as_str()),
+        ];
+        let asked = Asked {
+            method: "GET",
+            path: STEER_ON,
+            headers: &headers,
+        };
+        assert!(hubbed.hub.asks_whose(&asked, b"").is_some());
+        let answer = hubbed.hub.not_the_persons(&asked, b"", whose)?;
+        let words = String::from_utf8_lossy(&answer.body).into_owned();
+        Some((answer.status, words))
+    };
+    assert_eq!(
+        looks(&hubbed, Whose::NoSession),
+        None,
+        "nothing is in the way"
+    );
+    let start = r#","source":"startup""#;
+    post_of("s1", &mut hubbed, 0, 1, "SessionStart", start, None);
+    for whose in [Whose::NoSession, Whose::Untold(Untold::Gone)] {
+        let said = looks(&hubbed, whose).expect("a refusal");
+        assert_eq!(Some(said), refused(&hubbed, STEER_ON, whose), "{whose:?}");
+    }
+    let token = hubbed.token.clone();
+    let answer = hubbed.ask("GET", STEER_ON, &token, &[], b"");
+    let said: Value = serde_json::from_slice(&answer.body).expect("how steer stands");
+    assert_eq!((answer.status, &said["next"]), (200, &json!(false)));
+    assert!(of_kind(&hubbed, "steer.switched").is_empty());
+    for (method, path) in [("GET", STEER_OFF), ("PUT", STEER_ON), ("POST", STEER)] {
+        let answer = hubbed.ask(method, path, &token, &[], b"");
+        assert_eq!(answer.status, 405, "{method} {path}");
+    }
+}
+
 /// A sender that shows nothing of what started it may be that of a session with more rights.
 #[test]
 fn a_turn_that_may_come_from_a_session_with_more_rights_is_refused() {
