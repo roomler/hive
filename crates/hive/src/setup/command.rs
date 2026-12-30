@@ -782,6 +782,14 @@ fn found(
             harness::standing(profile, &layout.home, user, &call).map(|why| (profile.clone(), why))
         })
         .collect();
+    let no_limit = (profiles.iter())
+        .map(|(profile, _)| profile)
+        .filter(|profile| {
+            let known = harness::Known::of(&layout.home, profile, &layout.program());
+            harness::ends_with_no_limit(profile, &known)
+        })
+        .cloned()
+        .collect();
     let unnamed = if options.undo {
         let of_record = recorded.iter().map(|(profile, _)| profile);
         let known: Vec<PathBuf> = looked
@@ -922,6 +930,7 @@ fn found(
         profiles,
         recorded,
         standing,
+        no_limit,
         unnamed,
         away,
         entry,

@@ -14,8 +14,9 @@
 //!   written, and what an earlier setup left beside it is removed where nothing holds it;
 //! - on macOS and Linux the new file is moved onto it, which a program that runs it lets happen:
 //!   that program keeps the old file, which goes when it ends;
-//! - on Windows it is moved aside to `<bin>/<name>.old` first, which Windows allows while a hook
-//!   still runs it, where it does not allow the move onto it. The new file takes its name, and the
+//! - on Windows the new file is moved onto it as well, where nothing runs it: so there is no moment in which the hooks
+//!   of the sessions find no program at the name that they call. Where Windows refuses that one move, as while a hook
+//!   still runs it, it is moved aside to `<bin>/<name>.old` first, which Windows allows then. The new file takes its name, and the
 //!   old one is removed. A removal that the system refuses, because a hook still runs it, is tried
 //!   again [`REMOVE_TRIES`] times, with the pause that the caller gives between two tries
 //!   ([`REMOVE_PAUSE`] on `crate::daemon::sources::pause`). An old file that is still held then is
@@ -117,6 +118,17 @@ fn place_by(
     }
     if cfg!(windows) {
         let old = beside(target, OLD);
+        match rename(&new, target) {
+            Ok(()) => {
+                let left = (!removed(&old, pause)).then_some(old);
+                return Ok(Placed::Replaced { left });
+            }
+            Err(error) if !may_be_held(&error) => {
+                return Err(not_moved(&error, &new, "the program in place is as it was"));
+            }
+            // A program runs the one in place, or holds either of them.
+            Err(_) => {}
+        }
         remove_if_there(&old).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -531,7 +543,8 @@ mod tests {
         }
 
         /// Places the new program while each file of `holds` is held from the first move of it on, and
-        /// let go after so many pauses in all. The answer, and the pauses.
+        /// let go after so many pauses in all, and where a hook runs the program in place, onto which Windows moves none.
+        /// The answer, and the pauses.
         fn placed(
             source: &Path,
             target: &Path,
@@ -553,6 +566,10 @@ mod tests {
                     }
                 },
                 &|from, to| {
+                    if to == target && target.exists() {
+                        let refused = windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+                        return Err(io::Error::from_raw_os_error(refused.cast_signed()));
+                    }
                     for (((path, _), held), met) in holds.iter().zip(&held).zip(&met) {
                         if from == path && !met.replace(true) {
                             held.replace(Some(hold(path)));
@@ -562,6 +579,50 @@ mod tests {
                 },
             );
             (done, paused.get())
+        }
+
+        /// Where nothing holds the program in place, the new one takes its name in one move, and the name is never without
+        /// a program: a hook that starts in between finds one.
+        #[test]
+        fn a_program_that_nothing_runs_is_replaced_in_one_move() {
+            let (_folder, source, target) = older("setup-binary-one-move");
+            let moves = RefCell::new(Vec::new());
+            let done = place_by(&source, &target, &no_pause, &|from, to| {
+                moves.borrow_mut().push((from.to_owned(), to.to_owned()));
+                fs::rename(from, to)
+            });
+            assert_eq!(
+                done.expect("the program is replaced"),
+                Placed::Replaced { left: None }
+            );
+            assert_eq!(moves.take(), [(beside(&target, NEW), target.clone())]);
+            assert_eq!(fs::read(&target).expect("the program reads"), PROGRAM);
+        }
+
+        /// A program that runs is replaced all the same, in two moves: Windows refuses the one onto it.
+        #[test]
+        fn a_program_that_runs_is_moved_aside() {
+            let (_folder, source, target) = older("setup-binary-runs");
+            let system = std::env::var_os("SystemRoot").expect("the folder of the system");
+            let sort = Path::new(&system).join("System32").join("sort.exe");
+            fs::write(&target, fs::read(sort).expect("a program of the system"))
+                .expect("the program is in place");
+            // It reads its input, which stays open, and so runs until the end of the test.
+            let mut runs = std::process::Command::new(&target)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("the program in place runs");
+            let done = place(&source, &target, &no_pause);
+            let old = beside(&target, OLD);
+            let read = fs::read(&target).expect("the program reads");
+            drop(runs.stdin.take());
+            runs.wait().expect("the program ends");
+            assert_eq!(
+                done.expect("the program is replaced"),
+                Placed::Replaced { left: Some(old) }
+            );
+            assert_eq!(read, PROGRAM);
         }
 
         #[test]
