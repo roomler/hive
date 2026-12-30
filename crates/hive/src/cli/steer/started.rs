@@ -7,14 +7,18 @@
 //! 1. **What it runs on.** The decision of the router, `placement.decided`, is written in one append with
 //!    `session.launched` where the router is on (`docs/concepts/router.md`, Three levels of control). So the
 //!    first look holds it, or holds the launch alone: then the router works in shadow, where no budget is asked,
-//!    and the session runs on what the question showed. A decision in shadow comes later and changes nothing, so
-//!    it is not read. One line says what the session runs on where that differs from what the question showed.
+//!    and the session runs on what the files give. That is what the question showed, unless a file changed while
+//!    the question waited: the daemon reads the files anew, and nothing says it then. A decision in shadow comes
+//!    later and changes nothing, so it is not read. One line says what the session runs on where a decision gives
+//!    it another than the question showed. It names the whole id of the session: `hive why` finds a session by the
+//!    end of its id only once that has started, and the start may fail.
 //! 2. **Whether it starts.** `session.started` says that it did. An end of the session before any start says that
 //!    it did not. The daemon's log says why, and the words name its file.
 //!
 //! The command looks again after each pause of [`PAUSE_MS`], [`STARTS_WITHIN`] times at the most, and says it where
-//! neither came by then. It reads no clock. Where a look fails it ends the wait and says what is not known. The
-//! launch stands in both cases, so the command ends with 0, and with 1 where the session did not start.
+//! neither came by then. It reads no clock and counts the pauses alone, so a daemon that is slow to answer makes the
+//! wait longer. Where a look fails it ends the wait and says what is not known. The launch stands in both cases, so
+//! the command ends with 0, and with 1 where the session did not start.
 //!
 //! With `--json` the answer of the daemon is printed alone, and nothing is waited for.
 
@@ -39,7 +43,7 @@ use crate::daemon::logs::{LOG_FILE, LOGS};
 /// The pause between two looks at the events of the session.
 pub const PAUSE_MS: u64 = 500;
 
-/// How many pauses a session has to start: 20 seconds.
+/// How many pauses a session has to start: 20 seconds, and beside them what the looks take.
 pub const STARTS_WITHIN: usize = 40;
 
 /// The kinds of the events that are read.
@@ -115,14 +119,13 @@ fn differs(session: SessionId, chosen: &Chosen, shown: Option<&str>) -> Option<S
     }
     let not = shown.filter(|shown| *shown != runs);
     let not = not.map_or_else(String::new, |shown| format!(", and not on {shown}"));
-    let id = named::shown(session);
     Some(match lowered {
         Some(from) => format!(
-            "A budget lowered it from {} to {}: it runs on {runs}{not}. hive why {id} names the budget.\n",
+            "A budget lowered it from {} to {}: it runs on {runs}{not}. hive why {session} names the budget.\n",
             tier_name(from),
             tier_name(chosen.tier)
         ),
-        None => format!("It runs on {runs}{not}. hive why {id} says why.\n"),
+        None => format!("It runs on {runs}{not}. hive why {session} says why.\n"),
     })
 }
 
@@ -217,8 +220,7 @@ pub fn not_known(session: SessionId, home: &Path) -> String {
 /// What it says where the daemon did not say what the router decided.
 pub fn not_told(session: SessionId) -> String {
     format!(
-        "It is not known whether a budget lowered the tier. hive why {} says what the session runs on.",
-        named::shown(session)
+        "It is not known whether a budget lowered the tier. hive why {session} says what the session runs on."
     )
 }
 

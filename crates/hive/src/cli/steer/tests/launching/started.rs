@@ -20,7 +20,7 @@ const LOOK: &str = "/v1/events?session=";
 const LOWERED: &str = "A budget lowered it from ";
 
 /// A daemon that takes a launch, and whose looks at the events of the session give `looks`, the last one again and
-/// again. `None` is a look that gets no answer.
+/// again, each with the events of the kinds that were asked for alone. `None` is a look that gets no answer.
 struct Follows {
     stub: Stub,
     looks: RefCell<Vec<Option<Value>>>,
@@ -49,7 +49,16 @@ impl Api for Follows {
         } else {
             looks[0].clone()
         };
-        let page = look.ok_or_else(nothing)?;
+        let mut page = look.ok_or_else(nothing)?;
+        let kinds = target
+            .split(['?', '&'])
+            .find_map(|one| one.strip_prefix("kind="));
+        let kinds: Vec<&str> = kinds.unwrap_or_default().split(',').collect();
+        let items = page["items"].as_array_mut().expect("the items of a page");
+        items.retain(|item| {
+            let kind = item["event"]["kind"].as_str();
+            kind.is_some_and(|kind| kinds.contains(&kind))
+        });
         Ok(Answered {
             status: 200,
             body: page.to_string().into_bytes(),
@@ -166,26 +175,43 @@ fn launches(at: &At, looks: Vec<Option<Value>>) -> (Ran, usize) {
     (ran, daemon.asked.get())
 }
 
-/// The question said the model of the tier `deep`. With 19 dollars left of the budget the session gets the tier
-/// `standard`, and with 9 the tier `fast`: the answer says it, with the model of the question beside it. The same
-/// line comes at both levels of a router that is on.
+/// The question said the model of the tier `deep`, the model `large` at the effort `high`. With 19 dollars left of the
+/// budget the session gets the tier `standard`, and with 9 the tier `fast`: the answer says it, with the model of the
+/// question beside it where that is another. The same line comes at both levels of a router that is on.
 #[test]
 fn a_tier_that_a_budget_lowered_is_said_after_the_yes_with_the_model_that_it_is_not() {
     let at = At::new("steer-launch-lowered");
-    let id = &SESSION[28..];
-    for (gets, says) in [
+    let and_not = ", and not on the model large at the effort high";
+    for (gets, says, not) in [
         (
             ("standard", "middle", Some("medium")),
             "standard: it runs on the model middle at the effort medium",
+            and_not,
         ),
-        (("fast", "small", None), "fast: it runs on the model small"),
+        (
+            ("fast", "small", None),
+            "fast: it runs on the model small",
+            and_not,
+        ),
+        // Two tiers may have the same model at the same effort. The budget lowered the tier all the same.
+        (
+            ("standard", "large", Some("high")),
+            "standard: it runs on the model large at the effort high",
+            "",
+        ),
+        // A name that a terminal would take for an order is shown as its escape.
+        (
+            ("fast", "sm%1B[2Jall", Some("lo%07w")),
+            "fast: it runs on the model sm\\u{1b}[2Jall at the effort lo\\u{7}w",
+            and_not,
+        ),
     ] {
         for level in ["advise", "enforce"] {
             let now = [decided(level, gets, Some("deep")), launched(), started()];
             let (ran, looks) = launches(&at, vec![Some(page(&now))]);
             assert_eq!((ran.code, looks), (Code::Done, 1), "{}", ran.errors);
             let line = format!(
-                "\n{LOWERED}deep to {says}, and not on the model large at the effort high. hive why {id} names the budget.\n{STARTED}"
+                "\n{LOWERED}deep to {says}{not}. hive why {SESSION} names the budget.\n{STARTED}"
             );
             assert!(ran.output.ends_with(&line), "{}", ran.output);
         }
@@ -244,16 +270,18 @@ fn a_session_that_takes_a_moment_to_start_is_waited_for() {
 }
 
 /// An end before any start is a start that failed: the window says so and names the log, and the command ends with 1.
-/// A stop that came first is no failure of the start. A session that ended after its start had one.
+/// A stop that came first is no failure of the start. A session that ended after its start had one. No session is
+/// listed before it started, so `hive why` finds one whose start failed by its whole id alone, and the words name that.
 #[test]
 fn a_start_that_failed_is_said_with_where_the_reason_stands() {
     let at = At::new("steer-launch-fails");
     let log = at.hive().join("logs").join("daemon.log");
     let log = log.display().to_string();
+    let lowered = decided("advise", ("fast", "small", None), Some("deep"));
     for cause in ["lost", "crashed"] {
         let looks = vec![
-            Some(page(&[launched()])),
-            Some(page(&[launched(), ended(cause)])),
+            Some(page(&[lowered.clone(), launched()])),
+            Some(page(&[lowered.clone(), launched(), ended(cause)])),
         ];
         let (ran, looks) = launches(&at, looks);
         assert_eq!((ran.code, looks), (Code::Failed, 2), "{}", ran.errors);
@@ -261,6 +289,8 @@ fn a_start_that_failed_is_said_with_where_the_reason_stands() {
         assert!(ran.errors.contains(says), "{}", ran.errors);
         assert!(ran.errors.contains(&log), "{}", ran.errors);
         assert!(!ran.output.contains(STARTED), "{}", ran.output);
+        let names = format!(" hive why {SESSION} names the budget.\n");
+        assert!(ran.output.ends_with(&names), "{}", ran.output);
     }
     let (ran, _) = launches(&at, vec![Some(page(&[launched(), ended("stopped")]))]);
     assert_eq!(ran.code, Code::Failed);
@@ -286,8 +316,10 @@ fn a_session_that_says_nothing_in_time_is_said_to_have_said_nothing() {
     assert!(!ran.output.contains(STARTED), "{}", ran.output);
     // Not even the record of the launch: then nobody knows what the router decided either.
     let (ran, _) = launches(&at, vec![Some(page(&[]))]);
-    let unknown = "It is not known whether a budget lowered the tier. hive why ";
-    assert!(ran.errors.contains(unknown), "{}", ran.errors);
+    let unknown = format!(
+        "It is not known whether a budget lowered the tier. hive why {SESSION} says what the session runs on."
+    );
+    assert!(ran.errors.contains(&unknown), "{}", ran.errors);
     assert!(ran.errors.contains(says), "{}", ran.errors);
 }
 
