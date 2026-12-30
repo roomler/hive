@@ -768,6 +768,7 @@ mod tests {
             run: run_id(101),
             opens: true,
             cap: None,
+            knows: None,
             agent: agent_id(101),
             session: session_id(101),
         };

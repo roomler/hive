@@ -48,6 +48,7 @@
 //!   ([`Uncapped`]), since it is the answer to a command.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use hive_adapter::Declaration;
@@ -133,6 +134,8 @@ pub struct ToPlace {
     /// beside the start of the run, so the log does not hold it yet. It holds the launch as if it did, beside the
     /// cap for each run of the project's files.
     pub cap: Option<Money>,
+    /// How many events of the log are lost as the person was shown it, where they said yes to that (`super::lost`).
+    pub knows: Option<NonZeroU32>,
     /// The agent.
     pub agent: AgentId,
     /// Hive's id of the session.
@@ -571,6 +574,8 @@ impl Facts {
 /// not be, since nobody can say whether a value of the vault stands in them (`crate::daemon::through`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
+    /// Events of the log are lost, and the person did not say yes to that (`super::lost`).
+    Lost,
     /// There is no folder to launch in ([`folder`]).
     Folder,
     /// Nobody could judge it ([`unjudged`]).
@@ -603,6 +608,9 @@ impl Kind {
     /// The kind in words, which name nothing of the launch, of a file or of a person.
     pub const fn says(self) -> &'static str {
         match self {
+            Self::Lost => {
+                "Hive launched nothing, since what some events of its log said is lost. The command hive db check names them."
+            }
             Self::Folder => {
                 "Hive launched nothing, since its project has no folder here to launch in, or more than one."
             }

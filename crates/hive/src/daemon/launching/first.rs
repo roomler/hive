@@ -187,6 +187,9 @@ impl Placing for ByTheRouter {
             (Some(_), _) => return not("Only a person names the tier of a session."),
             (None, _) => None,
         };
+        // The yes is one of the person, and no agent gives it.
+        let is_of_a_person = matches!(&asked.actor, Some(Actor::Person { .. }));
+        let knows = asked.body.unknown_events.filter(|_| is_of_a_person);
         let became = deciding
             .places(&launch::ToPlace {
                 project: asked.body.project,
@@ -196,6 +199,7 @@ impl Placing for ByTheRouter {
                 run: asked.run,
                 opens: asked.opens,
                 cap: None,
+                knows,
                 agent: asked.agent,
                 session: asked.session,
             })

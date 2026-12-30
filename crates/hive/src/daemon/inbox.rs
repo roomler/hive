@@ -114,6 +114,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -154,6 +155,7 @@ use hive_store::projections::tree::Tree;
 use self::held::{Hold, Holds};
 use self::place::Folders;
 use super::picture::{Picture, Search};
+use super::placing::lost::Lost;
 
 pub mod allowed;
 pub mod called;
@@ -337,6 +339,8 @@ pub struct Standing {
     raised: Arc<Mutex<BTreeMap<NeedsYouId, Raised>>>,
     /// What was read of the disk, where the rules go by that.
     picture: Arc<OnceLock<Picture>>,
+    /// How many events of the log are lost, where somebody counts them.
+    lost: Arc<OnceLock<Lost>>,
 }
 
 /// Whether a standing rule stands behind what it answered before ([`Standing::behind`]).
@@ -388,7 +392,24 @@ impl Standing {
             now: Arc::new(Mutex::new(stands)),
             raised: Arc::default(),
             picture: Arc::default(),
+            lost: Arc::default(),
         }
+    }
+
+    /// Has no rule take anything while `lost` says that events of the log are lost, for every clone: one of them
+    /// may have been a word of the person that no rule goes past.
+    pub fn counts_lost(&self, lost: Lost) {
+        let _ = self.lost.set(lost);
+    }
+
+    /// What counts the lost events, where somebody does.
+    pub fn lost(&self) -> Option<&Lost> {
+        self.lost.get()
+    }
+
+    /// How many events of the log are lost that something waits for, as the installation says it.
+    pub fn unknown_events(&self) -> Option<NonZeroU32> {
+        self.lost()?.shown()
     }
 
     /// Has the rules ask `picture` for every folder, and no disk, for every clone.
@@ -694,6 +715,9 @@ impl Known<'_> {
     /// the rule passed from when that clock saw the item raised, where it did. `None` where no rule with a
     /// wait takes it.
     fn by_the_clock(&self, take: &Take) -> Option<(Timestamp, Duration)> {
+        if (self.standing.lost()).is_some_and(|lost| lost.events().is_some()) {
+            return None;
+        }
         let wait = self.stands.rules.rules.wait(take)?;
         let first = Duration::from_millis(SEEN_FIRST).map_or(wait, |first| wait.min(first));
         let seen = self.stands.since.checked_add(first)?;
