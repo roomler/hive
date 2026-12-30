@@ -152,6 +152,8 @@ pub struct KeeperSpawn {
     policy_key: String,
     /// How far each stream was given from its first byte, by the folder of its session.
     given: Arc<Mutex<BTreeMap<String, Given>>>,
+    /// The exit code that the keeper of each session that ended told, if it told one, by the folder of the session.
+    codes: Arc<Mutex<BTreeMap<String, Option<i32>>>>,
     /// The byte after the last line that was given of each stream, by the folder of its session.
     read: Arc<Mutex<BTreeMap<String, u64>>>,
     /// Who is told of each session that ended while a follower gave its stream, if anybody.
@@ -189,6 +191,7 @@ impl KeeperSpawn {
             answer_wait: ANSWER_WAIT,
             policy_key: POLICY.to_owned(),
             given: Arc::default(),
+            codes: Arc::default(),
             read: Arc::default(),
             ends: None,
             keeps: None,
@@ -240,6 +243,10 @@ impl KeeperSpawn {
 
     /// Tells of the end of the session in the folder `process`, whose stream was given to it.
     fn ended(&self, process: &str, code: Option<i32>) {
+        self.codes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(process.to_owned(), code);
         if let Some(ends) = &self.ends {
             ends(process, code);
         }
@@ -272,6 +279,16 @@ impl KeeperSpawn {
     /// `None` where this spawn never gave it so.
     pub fn given(&self, process: &str) -> Option<Given> {
         self.given
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(process)
+            .copied()
+    }
+
+    /// How the harness of the session in the folder `process` ended, once a follower was told of its end: by the exit
+    /// code that its keeper told, if it told one.
+    pub fn code_of(&self, process: &str) -> Option<Option<i32>> {
+        self.codes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(process)
@@ -1074,7 +1091,13 @@ impl Spawn for KeeperSpawn {
             use std::os::windows::process::CommandExt as _;
             command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         }
-        let answer = answer_of(command, self.answer_wait)?;
+        // The system does not say which program it did not find.
+        let answer = answer_of(command, self.answer_wait).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{} --version: {error}", program.display()),
+            )
+        })?;
         let text = String::from_utf8_lossy(&answer);
         // The word of the answer that reads as a version, wherever the program puts its name.
         Ok(text

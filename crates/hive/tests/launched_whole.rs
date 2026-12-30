@@ -984,6 +984,91 @@ fn is_prompt(line: &Value, text: &str) -> bool {
     line["type"] == "user" && line["message"]["content"].to_string().contains(text)
 }
 
+/// A harness that ends before its session started, as one that refuses an option: the command says so, the log of the
+/// daemon says how it ended and in which file its words stand, and no list shows its run as one that runs, also after a
+/// restart of the daemon. A session that starts after it is none of these, however soon it ends.
+#[test]
+fn a_session_that_ends_before_it_started_leaves_no_run_that_runs() {
+    let mut whole = Whole::steered("launched-whole-never");
+    let shop = whole.shop().display().to_string();
+    let launches = |whole: &Whole, brief: &str| {
+        let ran = whole.hive(&["steer", "launch", &shop, "--brief", brief, "--yes"]);
+        let text = [ran.stdout, ran.stderr].concat();
+        (
+            ran.status.code(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    };
+    let events = |whole: &Whole, kind: &str| -> Vec<Value> {
+        let page = whole.asked(&format!("/v1/events?kind={kind}&limit=100"));
+        let page = page.unwrap_or_default();
+        let items = page["items"].as_array().into_iter().flatten();
+        items.map(|item| item["event"].clone()).collect()
+    };
+    // The fake harness has no script for it, says so on its standard error, and ends with 3.
+    let (code, words) = launches(&whole, "Count the apples.");
+    assert_eq!(code, Some(1), "{words}\n{}", whole.said());
+    assert!(words.contains("The session did not start."), "{words}");
+    let never = events(&whole, "session.launched").remove(0);
+    let session = never["session"].as_str().expect("its session").to_owned();
+    let run = never["run"].as_str().expect("its run").to_owned();
+    whole.scripts(vec![Step::End { exit: 3 }]);
+    let (code, words) = launches(&whole, "Count the pears.");
+    assert_eq!(code, Some(0), "{words}\n{}", whole.said());
+
+    for restarted in [false, true] {
+        if restarted {
+            whole.stops();
+            whole.starts();
+        }
+        let of_it = |whole: &Whole| -> Vec<Value> {
+            let mut all = events(whole, "run.ended");
+            all.retain(|ended| ended["run"] == run.as_str());
+            all
+        };
+        whole.within("its run ends", || !of_it(&whole).is_empty());
+        let ended = of_it(&whole);
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0]["data"]["outcome"], "not_started");
+        let is_said = |line: &&str| line.contains("ended before it started");
+        whole.within("the log says it", || {
+            whole.said().lines().any(|line| is_said(&line))
+        });
+        let said = whole.said();
+        let lines: Vec<&str> = said.lines().filter(is_said).collect();
+        let [line] = lines[..] else {
+            panic!("it is said once, of one session: {said}");
+        };
+        let how = format!(
+            "the session {session} ended before it started: its harness ended with the exit code 3. "
+        );
+        assert!(line.contains(&how), "{line}");
+        assert!(line.contains(ERRORS), "it names the file: {line}");
+        // Its folder has the name that the harness was given for it, which no event of the log says.
+        let folders = std::fs::read_dir(whole.home().join(SESSIONS)).expect("the sessions");
+        let names = |folder: &PathBuf| {
+            let name = folder.file_name().and_then(|name| name.to_str());
+            name.is_some_and(|name| line.contains(name))
+        };
+        let folder = (folders.flatten().map(|folder| folder.path())).find(names);
+        let folder = folder.expect("the line names the folder of the session");
+        let words = std::fs::read_to_string(folder.join(ERRORS)).expect("the words of the harness");
+        assert!(
+            !words.trim().is_empty() && !said.contains(words.trim()),
+            "{said}"
+        );
+        let shown = whole.asked(&format!("/v1/runs/{run}")).expect("the run");
+        assert!(shown.to_string().contains("not_started"), "{shown}");
+        let listed = whole.asked("/v1/sessions?limit=100").expect("the sessions");
+        assert!(!listed.to_string().contains(&session), "{listed}");
+        let waits = whole.asked("/v1/inbox?limit=100").expect("the inbox");
+        assert!(
+            !waits.to_string().contains(&run),
+            "nothing of it waits: {waits}"
+        );
+    }
+}
+
 /// A turn that ends, after which the session waits for a prompt.
 fn turn() -> [Step; 2] {
     [Step::Stop, Step::Await(Awaited::FollowUp)]

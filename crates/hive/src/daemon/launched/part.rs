@@ -47,6 +47,10 @@
 //! session that somebody resumed by hand in a terminal runs in a process that no keeper holds: the part writes
 //! no loss of it, and the daemon's watch of the processes that the hooks name says when it ends.
 //!
+//! Of a session that ended before it started, as one whose harness refused an option, the log holds no start, and the
+//! run that its launch opened would stand as one that runs for ever. The part records the end `not_started` of that run
+//! and says in the daemon's log how the harness ended ([`super::unstarted`]).
+//!
 //! A launch keeps what reaches its session in the session's folder before the keeper starts, so
 //! that a daemon killed at any step of the launch leaves the session to its next start, and the
 //! part holds the session from then on. The context of observation that the part hands the
@@ -269,6 +273,7 @@ use super::keeper::boot;
 use super::keeper::{REACH, Record, STREAM, TREE, arrived, once, start_of, the_prompt};
 use super::seeking::{HandedOver, Seeker};
 use super::spawn::{AGAIN_MOST, AGAIN_PACE, Ends, Given as Gave, KeeperSpawn, Keeps};
+use super::unstarted::{Ended as EndedUnstarted, Unstarted};
 use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::inbox::uninterrupted::{Became, NotInterrupted};
 use crate::daemon::inbox::unstopped::{Harness, NotStopped};
@@ -384,6 +389,11 @@ pub const ACT_MOST: u64 = 600_000;
 /// stream of a session that it stopped was given to its end. Each pause after it is twice as long,
 /// up to [`AGAIN_FIRST`].
 const LOOK_FIRST: u64 = 20;
+
+/// How often the part looks whether the follower of a session whose launch failed was told of the end of its harness,
+/// with [`LOOK_FIRST`] between two of these looks: about ten seconds. The keeper tells it at once, and a machine at its
+/// limit takes a while to pass it on. Only the thread of that session waits.
+const TELLS_MOST: u32 = 500;
 
 /// How often the follower of a stream looks at what is kept of a limit that does not read, as while
 /// another program holds the file, before it goes on without it. A session of which that happened is
@@ -690,6 +700,9 @@ pub(super) struct Running {
     /// Where the followers tell of a session that ended, and the stop of the part ends the thread that writes
     /// their ends ([`Ender`]): the followers run on after it.
     finished: Sender<Option<Finished>>,
+    /// Where the ends of the sessions that never started are told, and the stop of the part ends the thread that
+    /// settles them ([`Unstarted`]).
+    unstarted: Sender<Option<EndedUnstarted>>,
     /// Open while the part runs: the intake takes nothing once it is shut.
     open: Arc<AtomicBool>,
     /// The thread that gives the commands to the threads of their sessions, and what is dropped as
@@ -1204,6 +1217,7 @@ impl Launched {
         if let Some(mut running) = running {
             let _ = running.acts.send(Word::Shut);
             let _ = running.finished.send(None);
+            let _ = running.unstarted.send(None);
             if let Some((worker, ended)) = running.worker.take() {
                 if ended.recv_timeout(running.grace) == Err(RecvTimeoutError::Timeout) {
                     running.diagnostics.say(format!(
@@ -1839,7 +1853,19 @@ impl Part for Launched {
         }
         let before = by_session(before);
         let_go_with(&sessions, with.diagnostics);
+        let (tells_unstarted, unstarted) = mpsc::channel();
+        let settles = Unstarted {
+            shared: Arc::clone(&self.shared),
+            writer: Arc::clone(with.writer),
+            reader: with.log.reader()?,
+            clock: Arc::clone(with.clock),
+            diagnostics: with.diagnostics.clone(),
+            open: Arc::clone(&open),
+            home: with.home.to_owned(),
+            sessions: sessions.clone(),
+        };
         let ender = Ender {
+            unstarted: tells_unstarted.clone(),
             shared: Arc::clone(&self.shared),
             writer: Arc::clone(with.writer),
             clock: Arc::clone(with.clock),
@@ -1918,6 +1944,7 @@ impl Part for Launched {
             acts,
             unheard,
             finished: ends_told,
+            unstarted: tells_unstarted,
             open: Arc::clone(&open),
             worker: Some((thread, ended)),
             grace: with.grace,
@@ -1949,6 +1976,11 @@ impl Part for Launched {
                 std::thread::Builder::new()
                     .name("hive-launched-cut".into())
                     .spawn(move || cut.run(&waits))
+            })
+            .and_then(|_| {
+                std::thread::Builder::new()
+                    .name("hive-launched-unstarted".into())
+                    .spawn(move || settles.run(&unstarted))
             })
         {
             self.shut();
@@ -2250,7 +2282,7 @@ fn reads(reach: &str) -> bool {
 
 /// Whether nothing is at `path`, as the system says it: a path that it cannot look at is no path
 /// known to be gone.
-fn absent(path: &Path) -> bool {
+pub(super) fn absent(path: &Path) -> bool {
     matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
 }
 
@@ -2347,7 +2379,7 @@ fn is_of_an_earlier_start(path: &Path, clock: &dyn Clock) -> bool {
 
 /// What the system says of the process of a harness.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Found {
+pub(super) enum Found {
     /// It runs, as the process of this id.
     Runs(u32),
     /// Nothing tells whether it runs. It was the process of this id, where the record of its keeper names one.
@@ -2360,7 +2392,7 @@ enum Found {
 /// does not read, nobody knows. A folder without the record is that of a session whose harness never ran or
 /// ended with its whole tree, unless its keeper still holds its reach. A folder that is gone as a whole says nothing: no
 /// keeper removes it.
-fn harness_in(folder: &Path) -> Found {
+pub(super) fn harness_in(folder: &Path) -> Found {
     if absent(&folder.join(TREE)) {
         return if !absent(folder) && (absent(&folder.join(REACH)) || keeper_is_gone(folder)) {
             Found::Gone
@@ -3763,6 +3795,10 @@ impl Worker {
     /// end already, and its run ends all the same. A run that another launch joined meanwhile goes on, since the
     /// end of a run that Hive made stands for good, whatever its sessions do. The job that writes the ends looks
     /// for both, so that nothing is recorded between the look and the ends.
+    ///
+    /// Where a keeper made the stream of the session, its harness may have run, and a hook of it that still waits may say
+    /// that the session started. So the end of the run is then left to the thread that looks for that ([`Unstarted`]),
+    /// which says as well where the words of the harness stand.
     fn not_begun(&self, session: SessionId, act: &Act) -> Tried {
         let not_yet = |why: String| {
             Tried::Unanswered(format!(
@@ -3776,9 +3812,27 @@ impl Worker {
             Ok(launching) => launching,
             Err(why) => return not_yet(why),
         };
+        let ran = (launching.harness_id.as_ref())
+            .map(|harness_id| hive_claude::launch::folder(&self.sessions, harness_id))
+            .filter(|folder| !absent(&folder.join(STREAM)));
+        let run_end = launching.run_end.filter(|_| ran.is_none());
+        let unstarted = |folder: &Path, wrote| {
+            let _ = self.ender.unstarted.send(Some(EndedUnstarted {
+                session,
+                folder: folder.to_owned(),
+                code: None,
+                wrote,
+                failed: true,
+            }));
+        };
         // The last that is written. An earlier daemon recorded it, and was killed before it removed the file.
-        match self.kept(launching.run_end.unwrap_or(launching.end)) {
-            Some(true) => return Tried::Done,
+        match self.kept(run_end.unwrap_or(launching.end)) {
+            Some(true) => {
+                if let Some(folder) = &ran {
+                    unstarted(folder, false);
+                }
+                return Tried::Done;
+            }
             Some(false) => {}
             None => return not_yet("whether the log holds it is not known".into()),
         }
@@ -3797,7 +3851,7 @@ impl Worker {
                 harness_id: None,
             }),
         };
-        let run_ended = launching.run_end.map(|id| EventFields {
+        let run_ended = run_end.map(|id| EventFields {
             id,
             agent: None,
             session: None,
@@ -3807,24 +3861,29 @@ impl Worker {
             ..session_ended.clone()
         });
         let (run, agent) = (launching.run, launching.agent);
+        let wrote = Arc::new(AtomicBool::new(false));
+        let writes = Arc::clone(&wrote);
         let written = self.writer.write(Box::new(move |writing| {
-            let (mut stopped, mut joined) = (false, false);
+            let (mut ended, mut over) = (false, false);
             let mut read = Ok(());
             writing.view(&mut |reader| {
                 read = each_event(reader, &Scope::Session(session), &mut |event| {
-                    stopped |= matches!(event.data, Data::SessionEnded(_));
+                    ended |= matches!(event.data, Data::SessionEnded(_));
                 })
                 .and_then(|()| {
+                    // Another agent joined it, or it has its end already, as after a stop.
                     each_event(reader, &Scope::Run(run), &mut |event| {
-                        joined |= matches!(event.data, Data::AgentStarted(_))
-                            && event.agent != Some(agent);
+                        over |= matches!(event.data, Data::RunEnded(_))
+                            || matches!(event.data, Data::AgentStarted(_))
+                                && event.agent != Some(agent);
                     })
                 });
             });
             read.map_err(|error| StoreError::new(format!("the log does not read: {error}")))?;
+            writes.store(!ended, Ordering::SeqCst);
             let texts = [
-                (!stopped).then_some(session_ended),
-                run_ended.filter(|_| !joined),
+                (!ended).then_some(session_ended),
+                run_ended.filter(|_| !over),
             ]
             .into_iter()
             .flatten()
@@ -3837,9 +3896,13 @@ impl Worker {
         }));
         match written {
             Ok(()) => {
-                self.diagnostics.say(format!(
-                    "launched: the session {session} was recorded as launched and never began; its end is recorded"
-                ));
+                if let Some(folder) = &ran {
+                    unstarted(folder, wrote.load(Ordering::SeqCst));
+                } else {
+                    self.diagnostics.say(format!(
+                        "launched: the session {session} was recorded as launched and never began; its end is recorded"
+                    ));
+                }
                 Tried::Done
             }
             Err(error) => not_yet(error.to_string()),
@@ -4000,6 +4063,7 @@ impl Worker {
             }
             Err(error) => {
                 failed(error.to_string());
+                self.ends_by_itself(&holding);
                 // Held on where a keeper or a tree of it may be left: its hooks are still those of a session
                 // that Hive launched, and a stop has to reach it.
                 let let_go = self.unkeep(session, &holding.folder);
@@ -4012,6 +4076,26 @@ impl Worker {
                 }
                 !let_go
             }
+        }
+    }
+
+    /// Writes how the harness of the session of `holding` ended, whose launch failed since it did, as one that ends
+    /// within a moment does. Its follower tells that by what the part holds, which lets go of the session next.
+    fn ends_by_itself(&self, holding: &Holding) {
+        let Some(process) = holding.folder.to_str() else {
+            return;
+        };
+        let (_open, pause) = mpsc::channel::<()>();
+        for _ in 0..TELLS_MOST {
+            let is_open = self.open.load(Ordering::SeqCst);
+            if !is_open || self.spawn.given(process) != Some(Gave::Following) {
+                break;
+            }
+            let _ = pause.recv_timeout(std::time::Duration::from_millis(LOOK_FIRST));
+        }
+        if let Some(code) = self.spawn.code_of(process) {
+            // Where the log does not take it, the thread that writes the ends tries on, and so does `not_begun`.
+            let _ = self.ender.end(&holding.kept, code, self.clock.now());
         }
     }
 
@@ -4913,9 +4997,63 @@ struct Finished {
     seen: Timestamp,
 }
 
+/// Has `done` do what is to be done for each of `before` and for each that `told` gives, until that gives none as the
+/// part shuts. One that is not done yet, or not for the reason that `done` gives as its error, is tried again after a
+/// pause that grows, while the others go on. The first such reason of each is handed to `says`.
+pub(super) fn until_done<T>(
+    told: &Receiver<Option<T>>,
+    before: Vec<T>,
+    clock: &dyn Clock,
+    done: impl Fn(&T) -> Result<bool, String>,
+    says: impl Fn(&T, String),
+) {
+    let mut counted = Counted::new(clock);
+    let begins = |at| Again {
+        at,
+        ..Again::default()
+    };
+    let mut waiting: Vec<(T, Again, bool)> = (before.into_iter())
+        .map(|one| (one, begins(0), false))
+        .collect();
+    loop {
+        let next = waiting.iter().map(|(_, again, _)| again.at).min();
+        let told = match next {
+            None => told.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(next) => {
+                let left = AGAIN_PACE.min(next.saturating_sub(counted.now()));
+                told.recv_timeout(std::time::Duration::from_millis(left))
+            }
+        };
+        let now = counted.now();
+        match told {
+            Ok(Some(one)) => waiting.push((one, begins(now), false)),
+            Ok(None) | Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        waiting.retain_mut(|(one, again, said)| {
+            if again.at > now {
+                return true;
+            }
+            match done(one) {
+                Ok(true) => return false,
+                Ok(false) => {}
+                Err(why) => {
+                    if !std::mem::replace(said, true) {
+                        says(one, why);
+                    }
+                }
+            }
+            again.after(now, AGAIN_LONGEST);
+            true
+        });
+    }
+}
+
 /// What writes the end of a session that ended by itself, and of a stopped one whose recorded end stands no more.
 #[derive(Clone)]
 struct Ender {
+    /// Where the end of a session that never started is told ([`Unstarted`]).
+    unstarted: Sender<Option<EndedUnstarted>>,
     shared: Arc<Shared>,
     writer: Arc<dyn Write>,
     clock: Arc<dyn Clock>,
@@ -4928,47 +5066,16 @@ impl Ender {
     /// not take is tried again after a pause, while the others go on, and is left to the next start of the part
     /// where this one shuts first.
     fn run(&self, told: &Receiver<Option<Finished>>) {
-        let mut counted = Counted::new(&*self.clock);
-        let mut waiting: Vec<(Finished, Again, bool)> = Vec::new();
-        loop {
-            let next = waiting.iter().map(|(_, again, _)| again.at).min();
-            let told = match next {
-                None => told.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                Some(next) => {
-                    let left = AGAIN_PACE.min(next.saturating_sub(counted.now()));
-                    told.recv_timeout(std::time::Duration::from_millis(left))
-                }
-            };
-            let now = counted.now();
-            match told {
-                Ok(Some(finished)) => {
-                    let first = Again {
-                        at: now,
-                        ..Again::default()
-                    };
-                    waiting.push((finished, first, false));
-                }
-                Ok(None) | Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-            waiting.retain_mut(|(finished, again, said)| {
-                if again.at > now {
-                    return true;
-                }
-                let Err(error) = self.end(&finished.kept, finished.code, finished.seen) else {
-                    return false;
-                };
-                if !*said {
-                    self.diagnostics.say(format!(
-                        "launched: the end of the session {} is not recorded yet ({error}); it is tried again",
-                        finished.kept.session
-                    ));
-                    *said = true;
-                }
-                again.after(now, AGAIN_LONGEST);
-                true
-            });
-        }
+        let ended = |finished: &Finished| {
+            self.end(&finished.kept, finished.code, finished.seen)
+                .map(|()| true)
+        };
+        until_done(told, Vec::new(), &*self.clock, ended, |finished, why| {
+            self.diagnostics.say(format!(
+                "launched: the end of the session {} is not recorded yet ({why}); it is tried again",
+                finished.kept.session
+            ));
+        });
     }
 
     /// Writes the end of the session of `kept`, whose harness ended with this exit code, where it gave one. It
@@ -5077,6 +5184,9 @@ impl Ender {
         let (session, run, agent) = (kept.session, kept.run, kept.agent);
         let stands = Arc::new(OnceLock::new());
         let found = Arc::clone(&stands);
+        // Whether this call wrote the end of a session that never started, or found it.
+        let unstarted = Arc::new(OnceLock::new());
+        let never = Arc::clone(&unstarted);
         let written = self.writer.write(Box::new(move |writing| {
             let (mut launch, mut ended, mut read) = (None, false, Ok(()));
             let mut last = None;
@@ -5132,6 +5242,10 @@ impl Ender {
             if let Some(last) = last.filter(|_| stands) {
                 let _ = found.set(last);
             }
+            let started = record.is_some();
+            if stands && !started {
+                let _ = never.set(false);
+            }
             // A session whose launch the log does not hold has no node to name, and no end to get.
             let (Some((node, launched)), false) = (launch, stands) else {
                 return Ok(());
@@ -5171,9 +5285,23 @@ impl Ender {
             };
             writing.writer().append(vec![text_of(end)?])?;
             let _ = found.set(id);
+            if !started {
+                let _ = never.set(true);
+            }
             Ok(())
         }));
         written.map_err(|error| error.to_string())?;
+        if let Some(wrote) = unstarted.get().copied()
+            && let Ok(held) = serde_json::from_str::<Held>(&kept.reach)
+        {
+            let _ = self.unstarted.send(Some(EndedUnstarted {
+                session,
+                folder: held.process.into(),
+                code,
+                wrote,
+                failed: false,
+            }));
+        }
         Ok(stands.get().copied())
     }
 }
@@ -6111,6 +6239,7 @@ mod tests {
         };
         let writer = Arc::new(KeepsNone::default());
         let ender = Ender {
+            unstarted: mpsc::channel().0,
             shared: Arc::clone(&launched.shared),
             writer: Arc::clone(&writer) as Arc<dyn Write>,
             clock: Arc::new(Hurries(1_790_000_000_000.into())),

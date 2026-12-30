@@ -16,6 +16,7 @@
 //! - [`said`]: the launches that the person said yes to, with the print of what their folder and their profile
 //!   bring.
 //! - [`seeking`]: hands what the vault guards to the keepers of the sessions that run, as it changes.
+//! - [`unstarted`]: settles the end of a session that never started, and of the run that its launch opened.
 //! - [`conversation`]: where the harness keeps the conversation of each session, so that the daemon follows it.
 //! - [`commands`]: the commands of the sessions, launch, prompt, interrupt and stop, answered over
 //!   what the part holds, and the seams through which a launch goes.
@@ -31,6 +32,7 @@ pub mod seeking;
 pub mod spawn;
 pub mod start;
 pub mod tree;
+mod unstarted;
 
 /// Where a text in JSON does not read, as words: its line and its column. The error's own words can
 /// quote a value of the text, as a prompt, a token or a variable, and what is said of it stands in
