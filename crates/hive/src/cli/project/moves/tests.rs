@@ -13,6 +13,7 @@ use serde_json::json;
 use super::*;
 use crate::cli::client::{Answered, Api};
 use crate::cli::look::fake::{AT, Fake};
+use crate::cli::look::starts;
 use crate::cli::out::{Out, Style};
 use crate::cli::words::{Asked, engine};
 
@@ -521,6 +522,25 @@ fn nothing_but_the_digits_confirms() {
         assert!(errors.contains(says), "{says}: {errors}");
     }
     assert_eq!(stub.sent(), Vec::<Value>::new());
+}
+
+/// The command waits for a daemon that starts before it shows a project, and the confirmation goes out once after that.
+#[test]
+fn the_moves_wait_for_a_daemon_that_starts_and_are_confirmed_once() {
+    let one = moved();
+    let shown = hash(&one).to_owned();
+    let daemon = || Fake::new().with(MOVES, json!({"at": AT, "items": [one.clone()]}));
+    let sent = |words: &[&str]| {
+        let ran = starts::waits(daemon, words, Code::NoDaemon);
+        let sent = ran.asked.iter().filter(|line| line.starts_with("POST "));
+        (sent.cloned().collect::<Vec<_>>(), ran)
+    };
+    let (posts, ran) = sent(&["project", "moves"]);
+    assert_eq!((posts.len(), ran.code), (0, Code::Done.into()), "{ran:?}");
+    assert!(ran.output.contains("clients/shop"), "{ran:?}");
+    let script = ["clients/shop", "--confirm", "--shown", &shown];
+    let (posts, _) = sent(&[&["project", "moves"], &script[..]].concat());
+    assert_eq!(posts, [format!("POST {MOVES}")]);
 }
 
 /// What this build did not read whole is not confirmed by anyone: a hash that is not that of what it shows, as
