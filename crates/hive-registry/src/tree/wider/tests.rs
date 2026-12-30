@@ -1,7 +1,9 @@
 //! Tests of the limits that are wider than those of a project above.
 
+use super::super::seal::is_within;
 use super::super::tests::{id, world};
-use super::wider;
+use super::{Lists, wider};
+use crate::kinds::project::{HandlePattern, LimitsDefinition};
 
 /// Each finding as its project, its place and the project whose file holds.
 fn found(files: &[(&str, usize, &str)]) -> Vec<(usize, String, usize)> {
@@ -145,4 +147,71 @@ fn a_sealed_project_may_list_what_it_needs_and_may_not_raise_a_budget() {
     // The seal of a project that the home does not keep leaves nothing aside.
     let claimed = found(&[("projects/top", 1, TOP), ("shop", 2, sealed)]);
     assert_eq!(claimed, of_one);
+}
+
+/// The look-up says of an entry and a list what [`is_within`] says of the entry and each of the list.
+#[test]
+fn a_handle_is_covered_by_a_list_where_it_is_within_an_entry_of_it() {
+    let texts = [
+        "vault:a",
+        "vault:a/*",
+        "vault:a/b",
+        "vault:a/b/*",
+        "vault:a/b/c",
+        "vault:a/b/c/*",
+        "vault:ab",
+        "vault:ab/*",
+        "vault:ab/c",
+        "vault:b/*",
+    ];
+    let all = texts.map(|text| HandlePattern::new(text).expect("a pattern of a test"));
+    let mut covered = 0;
+    for (n, one) in all.iter().enumerate() {
+        for other in &all[n..] {
+            let limits = LimitsDefinition {
+                handles: vec![one.clone(), other.clone()],
+                ..LimitsDefinition::default()
+            };
+            let lists = Lists::of(&limits);
+            for inner in &all {
+                let is_covered = is_within(inner, one) || is_within(inner, other);
+                assert_eq!(
+                    !lists.lacks_handle(inner),
+                    is_covered,
+                    "{inner:?} by {limits:?}"
+                );
+                covered += u32::from(is_covered);
+            }
+        }
+    }
+    assert!(
+        (100..500).contains(&covered),
+        "both answers stand: {covered}"
+    );
+    let none = LimitsDefinition::default();
+    assert!(
+        !Lists::of(&none).lacks_handle(&all[0]),
+        "no list allows each"
+    );
+}
+
+/// The lists of one file reach a project below it and not another one that the home seals, whichever of the
+/// two is judged first. So a file whose lists were made for the one still says nothing of the other.
+#[test]
+fn the_lists_of_a_file_are_asked_for_the_projects_that_they_reach_alone() {
+    let own = "[limits]\nlandscapes = [\"own\"]\nhandles = [\"vault:own/*\"]\n";
+    let sealed = format!("sealed = true\n{own}");
+    for (first, last, open) in [(sealed.as_str(), own, 3), (own, sealed.as_str(), 2)] {
+        assert_eq!(
+            found(&[
+                ("projects/top", 1, TOP),
+                ("projects/top/a", 2, first),
+                ("projects/top/b", 3, last),
+            ]),
+            [
+                (open, "limits.landscapes[0]".to_owned(), 1),
+                (open, "limits.handles[0]".to_owned(), 1),
+            ]
+        );
+    }
 }
