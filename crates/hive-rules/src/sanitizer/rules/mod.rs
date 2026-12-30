@@ -34,7 +34,7 @@ use std::sync::Arc;
 use hive_core::event::tool::ToolClass;
 use hive_core::name::RuleName;
 
-use super::denied::{Judged, Refused};
+use super::denied::{GIVEN, Judged, Refused};
 use crate::contract::{
     Action, Answer, Answered, Ask, Done, Go, Matched, Point, Rule, Runner, Subject, Unreachable,
     Verdict,
@@ -383,6 +383,11 @@ fn is_judged(ask: &Ask) -> bool {
     matches!(ask.subject, Subject::ToolCall { class: Some(_), .. }) && ask.can.refuse
 }
 
+/// How one works with a file that holds secrets.
+const UNSEEN: &str = "without showing it, as `source` and `--env-file` do, \
+                      and in PowerShell `Get-Content` in a pipe to `ForEach-Object` with `SetEnvironmentVariable`, or ask \
+                      the person";
+
 /// Refuses a call that would show a file with secrets or the environment, or of which nobody looked whether it
 /// does.
 fn files(guards: &dyn Guards, ask: &Ask) -> Option<Action> {
@@ -402,15 +407,24 @@ fn files(guards: &dyn Guards, ask: &Ask) -> Option<Action> {
             path.as_str()
         ),
         Judged::Refused(Refused::Reads(path)) => format!(
-            "it reads a file that holds secrets, by the rule `{}` of the sanitizer. Work with the \
-             file without showing it, as `source` and `--env-file` do, and in PowerShell `Get-Content` in a \
-             pipe to `ForEach-Object` with `SetEnvironmentVariable`, or ask the person",
+            "it reads a file that holds secrets, by the rule `{}` of the sanitizer. Work with the file {UNSEEN}",
             path.as_str()
         ),
+        Judged::Refused(Refused::ReadsBeside(path)) => format!(
+            "it reads a file that holds secrets, by the rule `{}` of the sanitizer. The person allowed one file that \
+             this rule names in the checkout in which this session runs, and that one is read with {} of the harness, by \
+             its whole path, letter for letter as the system spells it. A command, a sign for several files and a tool of \
+             a connector are refused with it too. Work with any other file that the rule names {UNSEEN}",
+            path.as_str(),
+            GIVEN.map(|(tool, _)| format!("`{tool}`")).join(" or "),
+        ),
         Judged::Refused(Refused::Runs(command)) => format!(
-            "it runs `{command}`, which shows secrets. Whether a variable is set is said by \
-             `echo ${{NAME:+set}}`, and in PowerShell by `Test-Path env:NAME`. A variable that holds no secret \
-             passes under a name that says none. For anything else ask the person"
+            "it runs `{command}`, which shows secrets. One variable whose name does not read as that of a secret is \
+             shown by `printenv NAME`, and in PowerShell by `$env:NAME`. Whether any other is set is said by \
+             `echo ${{NAME:+set}}`, and in PowerShell by `Test-Path env:NAME`. For anything else ask the person"
+        ),
+        Judged::Refused(Refused::Denied(command)) => format!(
+            "it runs `{command}`, which the person denied in `sanitizer.toml`. Go on without it, or ask the person"
         ),
     };
     let reason = format!("Hive refuses this call: {what}");
