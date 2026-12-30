@@ -905,6 +905,7 @@ fn the_router_places_a_launch_and_says_what_the_budgets_leave_it() {
             brief: "Pick the apples.".to_owned(),
             workspace: None,
             tier: Some(Tier::Fast),
+            unknown_events: None,
         },
         actor: Some(Actor::Person { person }),
         node: node(7),

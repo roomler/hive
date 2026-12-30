@@ -5478,6 +5478,15 @@
             ],
             "description": "The tier that the person gives the session, whose model and effort the router takes. Left out or\n`null` for the tier that the router gives. A budget can lower either."
           },
+          "unknown_events": {
+            "description": "How many events of the log that are not known the person was shown before they said yes to this launch, as the\ninstallation gives their number. Left out or `null` where nobody was asked. While the log holds such events, a\nlaunch that does not carry their number as it is then is refused `422 command_refused`. A yes counts for this\nlaunch alone.",
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "workspace": {
             "anyOf": [
               {
@@ -12681,7 +12690,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.45.0"
+    "version": "1.46.0"
   },
   "openapi": "3.1.1",
   "paths": {
@@ -27611,7 +27620,7 @@
                 }
               }
             },
-            "description": "Launches a session of a new agent with a brief, placed by the router, and records it as session.launched. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting. While the server does not know yet every session that runs, one of which may have sent it, it is 503 busy: nothing was started, and the same command may be sent again.",
+            "description": "Launches a session of a new agent with a brief, placed by the router, and records it as session.launched. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting. While the log holds events that are not known and that may have been a stop or a limit of the person, it is refused the same where it does not carry their number as the yes of the person. While the server does not know yet every session that runs, one of which may have sent it, it is 503 busy: nothing was started, and the same command may be sent again.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
@@ -27903,7 +27912,7 @@
             "token": []
           }
         ],
-        "summary": "Launches a session of a new agent with a brief, placed by the router, and records it as session.launched. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting. While the server does not know yet every session that runs, one of which may have sent it, it is 503 busy: nothing was started, and the same command may be sent again.",
+        "summary": "Launches a session of a new agent with a brief, placed by the router, and records it as session.launched. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting. While the log holds events that are not known and that may have been a stop or a limit of the person, it is refused the same where it does not carry their number as the yes of the person. While the server does not know yet every session that runs, one of which may have sent it, it is 503 busy: nothing was started, and the same command may be sent again.",
         "tags": [
           "sessions"
         ],
