@@ -19,15 +19,23 @@
 //   differs from the oracle on every machine.
 //
 // What a flow starts it ends: `close` ends the tabs, the engine and the cut, and removes the
-// profile, and a flow calls it in a `finally`.
+// profile, and a flow calls it in a `finally`. Each call that a flow waits for is a step of it, and a
+// flow that stands is cut and its browser ended (`./bound.ts`). A browser that is not there within
+// `START_MS` is ended with every process that it started, and is started once more with a profile of its
+// own. The library has a limit for a start too, but where it runs out the library asks the browser to
+// close and kills it 30 s after that.
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { type ChildProcess, spawnSync } from "node:child_process";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createServer, type Server as Listener, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
 import { type BrowserContext, chromium, firefox, type Page, webkit } from "playwright-core";
 
+import { type Begun, type Bound, bound, stepsOf } from "./bound.ts";
 import {
   BOUND_MS,
   type Browser,
@@ -88,16 +96,20 @@ async function cut(): Promise<{ port: number; seen: string[]; close(): Promise<v
   };
 }
 
-/** Starts a browser of `engine`, as the module says. */
-export const launch: Launch = async (engine: Engine): Promise<Browser> => {
-  browsersFolder(process.env.PLAYWRIGHT_BROWSERS_PATH);
-  const network = await cut();
-  const profile = mkdtempSync(join(tmpdir(), `hive-ends-${engine}-`));
-  let context: BrowserContext;
-  try {
-    context = await TYPES[engine].launchPersistentContext(profile, {
+/** The parts of a launch that a test of the kit stands in for, where no browser runs. */
+export interface Parts {
+  /** Has the library start `engine` on `profile`, with `proxy` before it. */
+  open(engine: Engine, profile: string, proxy: string): Promise<BrowserContext>;
+  /** The bound of the flow. */
+  of: Bound;
+}
+
+const built: Parts = {
+  open(engine, profile, proxy) {
+    browsersFolder(process.env.PLAYWRIGHT_BROWSERS_PATH);
+    return TYPES[engine].launchPersistentContext(profile, {
       headless: true,
-      proxy: { server: `http://127.0.0.1:${network.port}`, bypass: "127.0.0.1" },
+      proxy: { server: proxy, bypass: "127.0.0.1" },
       timezoneId: BROWSER_ZONE,
       locale: "en-GB",
       viewport: { width: 1280, height: 900 },
@@ -105,24 +117,110 @@ export const launch: Launch = async (engine: Engine): Promise<Browser> => {
       acceptDownloads: false,
       timeout: BOUND_MS * 2,
     });
-  } catch (error) {
-    await network.close();
-    rmSync(profile, { recursive: true, force: true, maxRetries: 20 });
-    throw error;
+  },
+  of: bound,
+};
+
+/** Starts a browser of `engine`, as the module says. */
+export const launch: Launch = (engine) => launchWith(engine, built);
+
+/** `launch` with the parts that a test gives. */
+export function launchWith(engine: Engine, parts: Parts): Promise<Browser> {
+  return parts.of.step(`launch(${JSON.stringify(engine)})`, start(engine, parts));
+}
+
+/** Ends the process `pid`, which leads a group of its own where the system has groups, and every process
+ * that it started, as the library does. */
+function endTree(pid: number): void {
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true, timeout: BOUND_MS / 2 });
+    return;
   }
-  context.setDefaultTimeout(BOUND_MS);
-  let walks: boolean;
   try {
-    walks = await walksLinks(context);
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    // It has ended.
+  }
+}
+
+/** What the system says that the process `pid` does, on Linux, for the message on one that stands. */
+function doing(pid: number): string {
+  try {
+    return `, in the state ${/^State:\s*(.+)$/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1] ?? "unknown"}`;
+  } catch {
+    return "";
+  }
+}
+
+/** A browser that is there, on its profile. */
+interface There {
+  context: BrowserContext;
+  profile: string;
+  walks: boolean;
+}
+
+/** Begins to start a browser on a profile of its own, and gives it once it answers. The profile of one
+ * that does not come is removed once its process has ended. */
+function begin(engine: Engine, proxy: string, parts: Parts): Begun<There> {
+  const profile = mkdtempSync(join(tmpdir(), `hive-ends-${engine}-`));
+  const remove = (): Promise<void> => rm(profile, { recursive: true, force: true, maxRetries: 20 });
+  // The library names the process of a browser only once it answers, so it is taken from Node, which says
+  // of each process that it makes one, and is known by the profile among its arguments.
+  const made: ChildProcess[] = [];
+  const sees = (message: unknown): void => void made.push((message as { process: ChildProcess }).process);
+  const opens = async (): Promise<There> => {
+    subscribe("child_process", sees);
+    try {
+      const context = await parts.open(engine, profile, proxy);
+      try {
+        context.setDefaultTimeout(BOUND_MS);
+        return { context, profile, walks: await walksLinks(context) };
+      } catch (error) {
+        await context.close();
+        throw error;
+      }
+    } catch (error) {
+      await remove();
+      throw error;
+    } finally {
+      unsubscribe("child_process", sees);
+    }
+  };
+  const comes = opens();
+  return {
+    comes,
+    end() {
+      comes.then(({ context }) => context.close().finally(remove)).catch(() => undefined);
+      const child = made.find(({ spawnargs }) => spawnargs?.some((word) => word.includes(profile)));
+      if (child?.pid === undefined) return "It had no process yet.";
+      if (child.exitCode !== null || child.signalCode !== null) return `Its process ${child.pid} had ended.`;
+      const known = `Its process was ${child.pid}${doing(child.pid)}.`;
+      endTree(child.pid);
+      return known;
+    },
+  };
+}
+
+async function start(engine: Engine, parts: Parts): Promise<Browser> {
+  const { of } = parts;
+  const name = `the browser ${engine}`;
+  const network = await cut();
+  let there: There;
+  try {
+    there = await of.starts(name, () => begin(engine, `http://127.0.0.1:${network.port}`, parts));
   } catch (error) {
-    await context.close();
     await network.close();
-    rmSync(profile, { recursive: true, force: true, maxRetries: 20 });
     throw error;
   }
+  const { context, profile, walks } = there;
+  // The library kills a browser that does not close. Asked a second time it says at once that the browser is
+  // closed, while it still writes to its profile, so whoever closes it waits for the one closing.
+  let closing: Promise<void> | null = null;
+  const closed = (): Promise<void> => (closing ??= context.close());
+  const forget = of.started(name, () => void closed().catch(() => undefined));
   const tabs: PlaywrightTab[] = [];
   let first: Page | null = context.pages()[0] ?? null;
-  return {
+  return stepsOf<Browser>("browser", {
     engine,
     walksLinks: walks,
     async tab(origin, from) {
@@ -130,19 +228,20 @@ export const launch: Launch = async (engine: Engine): Promise<Browser> => {
       first = null;
       const tab = await PlaywrightTab.open(page, origin, from);
       tabs.push(tab);
-      return tab;
+      return stepsOf<Tab>("tab", tab, of);
     },
     leaks: () => [...network.seen],
     async close() {
       try {
-        await context.close();
+        await closed();
       } finally {
+        forget();
         await network.close();
         rmSync(profile, { recursive: true, force: true, maxRetries: 20 });
       }
     },
-  };
-};
+  }, of);
+}
 
 /** Whether the key Tab walks the links of a page, asked of the engine on a page of its own that
  * holds a link and then a button, and that asks nothing of the network. WebKit walks them on

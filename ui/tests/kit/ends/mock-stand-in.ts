@@ -5,12 +5,14 @@
 // input as the mock does, and `append <n>` where it was started with `--transcripts`. Every request it
 // answers with 404.
 //
-// Two arguments before those of the mock change what it does:
+// Four arguments before those of the mock change what it does:
 //
 // - `--origin-first` makes it try the port of `--origin` before it asks the system for one, so that
 //   it takes the port of the preview where that port is free while it starts.
 // - `--end-at-once <file>` makes it write its home and the number of its process to `file` and end
 //   before it says anything.
+// - `--silent` makes it never say where it listens.
+// - `--deaf` makes it read nothing of its input, so that no `stop` ends it.
 
 import { writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -48,8 +50,9 @@ const address = server.address();
 if (address === null || typeof address === "string") throw new Error("the system gave the stand-in no port");
 const file = join(home, "api.json");
 writeFileSync(file, JSON.stringify({ port: address.port, token: "stand-in" }));
-process.stdout.write(`listening on http://127.0.0.1:${address.port}\napi.json at ${file}\n`);
+if (!process.argv.includes("--silent")) process.stdout.write(`listening on http://127.0.0.1:${address.port}\napi.json at ${file}\n`);
 
+if (process.argv.includes("--deaf")) await new Promise<never>(() => undefined);
 for await (const line of createInterface({ input: process.stdin })) {
   if (line === "stop") break;
   const release = /^release (\d+)$/.exec(line);

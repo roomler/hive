@@ -11,7 +11,8 @@
 //   written: a command that starts the browser another way would so start the person's own. The flow
 //   then gives the page file to the engine of the kit.
 // - **The home is the test's own**, and so are the daemon, its token and its codes. The daemon runs
-//   until its standard input ends, so it ends with the flows, however they end.
+//   until its standard input ends, so it ends with the flows, however they end. Its start and each call
+//   of it is a step of the flow, and it is ended with its commands where the flow stands (`./bound.ts`).
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -19,6 +20,7 @@ import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 
 import { mockProgram } from "../record.ts";
+import { bound, stepsOf } from "./bound.ts";
 import { BOUND_MS } from "./driver.ts";
 
 /** The programs that open a file on Linux and macOS. */
@@ -102,7 +104,11 @@ process.exit(0);
 }
 
 /** Starts the daemon on a temporary home, and waits within the bound of the kit until it serves. */
-export async function hive(): Promise<Hive> {
+export function hive(): Promise<Hive> {
+  return bound.step("hive()", begin());
+}
+
+async function begin(): Promise<Hive> {
   const built = hiveProgram();
   const folder = mkdtempSync(join(tmpdir(), "hive-ends-daemon-"));
   try {
@@ -140,12 +146,16 @@ async function started(built: string, folder: string): Promise<Hive> {
     daemon.once("error", over);
   });
   const commands: ChildProcess[] = [];
+  const forget = bound.started("the daemon of hive open", () => {
+    for (const child of [...commands, daemon]) child.kill("SIGKILL");
+  });
   const stop = async (): Promise<void> => {
     for (const command of commands) command.kill();
     daemon.stdin.end();
-    const bound = setTimeout(() => daemon.kill(), BOUND_MS);
+    const late = setTimeout(() => daemon.kill(), BOUND_MS);
     await ended;
-    clearTimeout(bound);
+    clearTimeout(late);
+    forget();
     rmSync(folder, { recursive: true, force: true, maxRetries: 20 });
   };
 
@@ -160,7 +170,7 @@ async function started(built: string, folder: string): Promise<Hive> {
     throw new Error(`the daemon does not serve within ${BOUND_MS} ms: ${said}`);
   }
   const { port } = JSON.parse(readFileSync(file, "utf8")) as { port: number };
-  return {
+  return stepsOf<Hive>("hive", {
     origin: `http://127.0.0.1:${port}`,
     async open() {
       rmSync(given, { force: true });
@@ -185,5 +195,5 @@ async function started(built: string, folder: string): Promise<Hive> {
       return { file: words[0]!, ended };
     },
     stop,
-  };
+  });
 }
