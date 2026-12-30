@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use hive_api::contract::views::SecretsToRotate;
 use hive_core::account::Share;
 use hive_core::spine::{AgentOutcome, RunOutcome};
 use ratatui::buffer::Buffer;
@@ -436,28 +437,75 @@ const UNREAD_TITLE: &str = " INBOX NOT READ";
 /// What the inbox says where its window does not hold all the words of the marked item.
 const TALLER: &str = "a taller window shows them";
 
-/// What a list with no row says: that nothing needs the person, or that the inbox was not read.
-fn nothing(unread: bool) -> (&'static str, Ink) {
+/// What a list with no row says: that nothing needs the person, or nothing else where something of the
+/// installation is `said` above it, or that the inbox was not read.
+fn nothing(unread: bool, said: bool) -> (&'static str, Ink) {
     if unread {
         (needs::UNREAD, Ink::Alarm)
+    } else if said {
+        ("Nothing else needs you.", Ink::Dim)
     } else {
         ("Nothing needs you.", Ink::Dim)
     }
 }
 
 /// What the installation says of the sanitizer, each text in one row, or in two where `width` does not hold
-/// it: the second holds the rest of the words, which its drawing cuts.
+/// it: the second holds the rest of the words, which its drawing cuts. The secrets to rotate stand behind it,
+/// and in one row where something stands before them, so that the panel has room for an item.
 fn of_sanitizer(page: &Page, width: u16) -> Vec<String> {
+    let room = width.saturating_sub(4);
     let mut rows: Vec<String> = Vec::new();
     for said in &page.sanitizer {
-        let mut lines = layout::wrap(said, width.saturating_sub(4));
-        if lines.len() > 2 {
-            let rest = lines.split_off(1).join(" ");
-            lines.push(rest);
-        }
-        rows.extend(lines);
+        rows.extend(in_rows(said, room, 2));
+    }
+    if let Some(said) = (page.rotate.as_ref()).and_then(|secrets| rotate(secrets, room)) {
+        let most = if rows.is_empty() { 2 } else { 1 };
+        rows.extend(in_rows(&said, room, most));
     }
     rows
+}
+
+/// `said` in `most` rows of `room` columns at the most, whose last one holds the rest of the words.
+fn in_rows(said: &str, room: u16, most: usize) -> Vec<String> {
+    let mut lines = layout::wrap(said, room);
+    if lines.len() > most {
+        let rest = lines.split_off(most - 1).join(" ");
+        lines.push(rest);
+    }
+    lines
+}
+
+/// The columns that the row of the secrets to rotate keeps for what the person runs, behind the handles.
+const RUNS: u16 = 32;
+
+/// What is said of the secrets to rotate in rows of `room` columns ([`words::rotate`]): as many handles as leave the
+/// first row the room for what the person runs, and one at the least, which is cut around its middle where it is longer.
+fn rotate(secrets: &SecretsToRotate, room: u16) -> Option<String> {
+    let of = |named: usize| {
+        let named = secrets.first.iter().take(named);
+        let names: Vec<String> = named.map(|one| one.handle.as_str().to_owned()).collect();
+        let said = words::rotate(secrets, &names)?;
+        let which = said
+            .split_once(": hive")
+            .map_or(0, |(which, _)| layout::width_of(which));
+        Some((names, said, which))
+    };
+    let most = room.saturating_sub(RUNS);
+    let whole = (1..=secrets.first.len())
+        .rev()
+        .find_map(|named| of(named).filter(|(.., which)| *which <= most));
+    if let Some((_, said, _)) = whole {
+        return Some(said);
+    }
+    let (names, said, which) = of(1)?;
+    let Some(name) = names.first() else {
+        return Some(said);
+    };
+    let beside = which.saturating_sub(layout::width_of(name));
+    words::rotate(
+        secrets,
+        &[layout::cut_name(name, most.saturating_sub(beside))],
+    )
 }
 
 /// NEEDS YOU: what the installation says of the sanitizer, where it is anything, then the items in the
@@ -483,7 +531,7 @@ fn needs_panel(pen: &mut Pen<'_>, area: Area, page: &Page, view: &View) {
     }
     let room = area.y + area.height - top;
     if count == 0 {
-        let (said, ink) = nothing(page.inbox_unread);
+        let (said, ink) = nothing(page.inbox_unread, top > area.y + 1);
         pen.text(2, top, width - 4, said, ink);
         return;
     }
@@ -1352,7 +1400,7 @@ fn overlay_lines(
                 .map(|(_, pieces)| pieces)
                 .collect::<Vec<_>>();
             if lines.is_empty() {
-                let (said, ink) = nothing(unread);
+                let (said, ink) = nothing(unread, false);
                 lines.push(vec![(said.to_owned(), ink)]);
             }
             // The words of the marked item stand under its row, so every row before it keeps its

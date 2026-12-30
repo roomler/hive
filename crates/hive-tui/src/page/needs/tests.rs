@@ -590,7 +590,11 @@ fn what_the_sanitizer_cannot_do_stands_above_the_items() {
     let screen = drawn(&page_of(none), None, 80);
     let title = place(&screen, "NEEDS YOU (0)");
     assert_eq!(place(&screen, said), title + 1, "{screen}");
-    assert_eq!(place(&screen, "Nothing needs you."), title + 3, "{screen}");
+    assert_eq!(
+        place(&screen, "Nothing else needs you."),
+        title + 3,
+        "{screen}"
+    );
 
     // A reason that two rows do not hold is cut at the end of the second.
     let long = json!({"closed": {"since": after(-12), "why": "a long reason ".repeat(20)}});
@@ -615,16 +619,133 @@ fn what_the_sanitizer_cannot_do_stands_above_the_items() {
         "{screen}"
     );
 
-    // A state that this build does not show is no open sanitizer: one of a later revision, and the
-    // secrets to rotate.
-    let rotate = json!({"rotate": {"count": 1, "first": [{"handle": "vault:acme/reports-db"}]}});
-    for state in [json!({"later": {"n": 1}}), rotate] {
-        let screen = drawn(&page_of(with(Vec::new(), state)), None, 80);
+    // A state of a later revision, which this build does not show, is no open sanitizer.
+    let later = json!({"later": {"n": 1}});
+    let screen = drawn(&page_of(with(Vec::new(), later)), None, 80);
+    assert!(
+        screen.contains("The daemon says something of the sanitizer"),
+        "{screen}"
+    );
+}
+
+/// The rows of NEEDS YOU in a window of `width` columns, without the borders, where the installation says `state` of its
+/// sanitizer and `items` wait beside the sessions of the table.
+fn needs_beside(items: Vec<Value>, state: Value, width: u16) -> Vec<String> {
+    let mut table = table(items, false);
+    let answer = table.answers.get_mut("/v1/installation");
+    answer.expect("the installation")["sanitizer"] = state;
+    let screen = drawn(&page_of(table), None, width);
+    let rows = screen
+        .lines()
+        .skip_while(|line| !line.contains("NEEDS YOU"));
+    let rows = rows.skip(1).take_while(|line| !line.contains("RUNS ("));
+    rows.map(|line| {
+        let inner: String = line.chars().skip(1).collect();
+        let inner = inner.trim_end();
+        let mut inner = inner.chars();
+        inner.next_back();
+        inner.as_str().trim().to_owned()
+    })
+    .collect()
+}
+
+fn to_rotate(count: u32, handles: &[&str]) -> Value {
+    let first: Vec<Value> = (handles.iter())
+        .map(|handle| json!({ "handle": handle }))
+        .collect();
+    json!({ "count": count, "first": first })
+}
+
+/// The secrets to rotate stand above the items by their handles, with how many more there are, what the person runs and that
+/// the line goes, at 80 and at 120 columns. Nothing is said where there is none.
+#[test]
+fn the_secrets_to_rotate_stand_above_the_items() {
+    let one = || vec![item(961, 1, json!({}))];
+    let rows = |state: Value, width: u16| needs_beside(one(), json!({ "rotate": state }), width);
+    let open = needs_beside(one(), Value::Null, 80);
+    assert!(!open.concat().contains("hive secrets"), "{open:?}");
+    let db = "vault:acme/reports-db";
+    let three = to_rotate(3, &[db, "vault:acme/till", "vault:acme/warehouse"]);
+    let shown = rows(three.clone(), 80);
+    assert_eq!(
+        shown[..2],
+        [
+            "Rotate vault:acme/reports-db and 2 more: hive secrets rotated <handle>, once",
+            "the source has a new value. This line goes when they are rotated.",
+        ]
+    );
+    assert_eq!(shown[2..], open[..], "the items stand below as before");
+    let wide = rows(three, 120);
+    assert_eq!(
+        wide[..2],
+        [
+            "Rotate vault:acme/reports-db, vault:acme/till and vault:acme/warehouse: hive secrets rotated <handle>, once the",
+            "source has a new value. This line goes when they are rotated.",
+        ]
+    );
+    let alone = rows(to_rotate(1, &["vault:acme/till"]), 80);
+    assert_eq!(
+        alone[..2],
+        [
+            "Rotate vault:acme/till: hive secrets rotated <handle>, once the source has a",
+            "new value. This line goes when it is rotated.",
+        ]
+    );
+    // The daemon names 50 at the most, and says how many there are.
+    let handles: Vec<String> = (0..50).map(|n| format!("vault:acme/key-{n:02}")).collect();
+    let handles: Vec<&str> = handles.iter().map(String::as_str).collect();
+    let many = rows(to_rotate(71, &handles), 80);
+    let first = "Rotate vault:acme/key-00 and 70 more: hive secrets rotated <handle>,";
+    assert!(many[0].starts_with(first), "{many:?}");
+    assert_eq!(rows(to_rotate(0, &[]), 80), open, "nothing is to rotate");
+}
+
+/// A handle that is longer than the row is cut around its middle, so that its end tells it from others, and what the person
+/// runs stands whole beside it.
+#[test]
+fn a_long_handle_leaves_the_room_for_what_the_person_runs() {
+    let long = format!("vault:{}reports-db", "acme/".repeat(40));
+    let other = "vault:acme/till";
+    for (count, handles, end) in [
+        (
+            1,
+            vec![&*long],
+            "reports-db: hive secrets rotated <handle>,",
+        ),
+        (
+            2,
+            vec![&*long, other],
+            "-db and 1 more: hive secrets rotated <handle>,",
+        ),
+    ] {
+        let state = json!({ "rotate": to_rotate(count, &handles) });
+        let shown = needs_beside(vec![item(961, 1, json!({}))], state, 80);
+        assert!(shown[0].starts_with("Rotate vault:acme"), "{shown:?}");
         assert!(
-            screen.contains("The daemon says something of the sanitizer"),
-            "{screen}"
+            shown[0].contains('~') && shown[0].ends_with(end),
+            "{shown:?}"
         );
+        assert!(shown[1].starts_with("once the source has"), "{shown:?}");
     }
+}
+
+/// Beside a closed sanitizer the secrets to rotate take one row, so that an item keeps its own: what the person runs stands in
+/// it, and the cut loses the rest.
+#[test]
+fn a_closed_sanitizer_and_the_secrets_to_rotate_leave_an_item_its_row() {
+    let items = (0..4).map(|n| item(961 + n, u32::from(n) + 1, json!({})));
+    let why = "the store that keeps the key of the vault does not answer";
+    let state = json!({
+        "closed": { "since": after(-12), "why": why },
+        "rotate": to_rotate(2, &["vault:acme/reports-db", "vault:acme/till"]),
+    });
+    let shown = needs_beside(items.collect(), state, 80);
+    assert_eq!(shown.len(), 5, "{shown:?}");
+    assert!(shown[0].starts_with("Sanitizer closed 12m"), "{shown:?}");
+    assert!(shown[1].starts_with("Why: "), "{shown:?}");
+    let rotate = "Rotate vault:acme/reports-db and 1 more: hive secrets rotated <handle>, onc~";
+    assert_eq!(shown[2], rotate);
+    assert!(shown[4].contains("more"), "{shown:?}");
 }
 
 /// An item of a kind that this build does not know stands in its place, and takes no other.
