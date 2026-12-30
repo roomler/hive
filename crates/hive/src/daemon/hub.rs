@@ -6738,11 +6738,8 @@ where
                     // What takes time for the sanitizer is done here, and the ask has what is left.
                     let guards = guards.as_ref().filter(|_| stated.is_some());
                     if let Some(guards) = guards {
-                        let run = ask.run.and_then(|run| viewed.tree.run(run));
-                        let beside = home_guards::Beside {
-                            project: run.map(|run| run.project),
-                            before: in_text.clone(),
-                        };
+                        let before = in_text.clone();
+                        let beside = home_guards::Beside::of(&viewed.tree, &ask, before);
                         guards.put(beside, &ask);
                     }
                     let within = due.asks_within(hub_clock.now(), asks_within);
