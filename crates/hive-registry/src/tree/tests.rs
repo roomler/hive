@@ -737,7 +737,7 @@ fn a_pattern_is_within_another_where_that_one_covers_all_of_it() {
     }
 }
 
-/// The lists that a drawn file takes its entries from.
+/// The lists that a drawn file takes its entries from, in any order.
 const HANDLES: [&str; 6] = [
     "vault:a/*",
     "vault:a/b",
@@ -772,7 +772,7 @@ fn drawn() -> impl Strategy<Value = Drawn> {
     let some = |of: &'static [&'static str]| {
         prop_oneof![
             Just(Vec::new()),
-            proptest::sample::subsequence(of, 1..=of.len()),
+            proptest::sample::subsequence(of, 1..=of.len()).prop_shuffle(),
         ]
     };
     (
