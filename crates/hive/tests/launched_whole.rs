@@ -9,7 +9,9 @@
 //! a turn (the second line of the person in the block B32). A launch that is sent again after a kill starts
 //! no second session. A budget that is used up refuses the worker of a session that runs, and a session stops
 //! at what its budget left it. While the router only watches, nothing is launched under a budget that it would
-//! not hold. With the setting steer off nothing is launched.
+//! not hold. With the setting steer off nothing is launched. Where the word of the person that capped the project is
+//! lost with its row of the log, no worker starts without their yes, one yes is enough for the session, and nothing is
+//! launched. A row that only told of the work of an agent holds nothing up.
 //!
 //! The person also talks with such a session: prompts and replies, a permission allowed and refused, a question
 //! answered in words, an interrupt and the stop. They do it with the command line, with the credential of a page
@@ -1814,6 +1816,214 @@ fn a_launch_that_is_sent_again_after_a_kill_starts_no_second_session() {
     assert_eq!(whole.count(&session, "session.prompted"), 2);
 }
 
+/// The input of a call that starts a worker on `model`.
+fn worker(model: &str) -> Value {
+    json!({
+        "subagent_type": "reviewer",
+        "model": model,
+        "description": "a review",
+        "prompt": "Read the change.",
+    })
+}
+
+/// The same worker as the router of these tests places it.
+fn placed_worker() -> Value {
+    let mut placed = worker("sonnet");
+    placed["effort"] = json!("medium");
+    placed
+}
+
+/// The call `id` of a worker, which ran where nothing holds it.
+fn calls_a_worker(id: &str) -> Step {
+    Step::Tool {
+        id: id.into(),
+        name: "Agent".into(),
+        input: worker("opus").to_string(),
+        takes_ms: 10,
+        ends: ToolEnd::Result {
+            text: format!("the worker of {id} ran"),
+        },
+    }
+}
+
+/// A turn of a session, and then one in which it calls a worker.
+fn then_a_worker() -> Vec<Step> {
+    let mut steps = turn().to_vec();
+    steps.push(calls_a_worker("call-1"));
+    steps.extend(turn());
+    steps
+}
+
+/// What changes the bytes of a word in the file of the store.
+type Damage = fn(&mut [u8]);
+
+impl Whole {
+    /// Has `damage` change each text of the log that holds `word`, while no daemon runs.
+    fn damages(&self, word: &str, damage: Damage) {
+        let file = self.home().join("hive.db");
+        let mut bytes = std::fs::read(&file).expect("the file of the store");
+        let places: Vec<usize> = (bytes.windows(word.len()).enumerate())
+            .filter(|(_, window)| *window == word.as_bytes())
+            .map(|(at, _)| at)
+            .collect();
+        assert!(!places.is_empty(), "the log holds {word}");
+        for at in places {
+            damage(&mut bytes[at..at + word.len()]);
+        }
+        std::fs::write(&file, &bytes).expect("the file of the store is written");
+    }
+
+    /// Whether the stream of `session` holds a line with each of `words`.
+    fn streams(&self, session: &str, words: &[&str]) -> bool {
+        let lines = self.stream(session).into_iter();
+        let mut lines = lines.map(|line| line.to_string());
+        lines.any(|line| words.iter().all(|word| line.contains(word)))
+    }
+
+    /// The person gives `session` the prompt `text` of its turn `turn`, in which it calls workers alone.
+    fn has_it(&self, session: &str, text: &str, turn: usize) {
+        self.done(&["steer", "prompt", session, text]);
+        self.takes(session, text, turn);
+        self.finishes(session, turn);
+    }
+}
+
+/// The person caps the project at nothing while a session runs, and the row of that word is damaged while no daemon
+/// runs, once by zeros over its kind and once by one letter of it, which leaves a text that a later build may have
+/// written. The next daemon starts over it. The budget of the project's file alone would let the next worker start and
+/// another session as well. The first call waits for a yes that nobody gives, and no worker of it runs. The person says
+/// yes to the second, and the third then runs without a question. The launch is refused all the while. Whatever is held
+/// reads why, and so does the log of the daemon.
+#[test]
+fn past_a_cap_that_the_log_lost_no_worker_starts_without_a_yes_of_the_person() {
+    let zeros = |word: &mut [u8]| word.fill(0);
+    let one_letter = |word: &mut [u8]| word[word.len() - 3] = b'o';
+    let damages: [(&str, Damage); 2] = [("zeros", zeros), ("letter", one_letter)];
+    for (name, damage) in damages {
+        let mut whole = Whole::steered(&format!("launched-whole-lost-cap-{name}"));
+        whole.stops();
+        whole.routes("enforce", 200);
+        whole.starts();
+        let mut steps = then_a_worker();
+        steps.extend([
+            Step::Permission {
+                id: "call-2".into(),
+                tool: "Agent".into(),
+                // As the router leaves it, which is the call that the harness asks about.
+                input: placed_worker().to_string(),
+            },
+            Step::Await(Awaited::Answer),
+        ]);
+        steps.extend(turn());
+        steps.push(calls_a_worker("call-3"));
+        steps.extend(turn());
+        let session = whole.launch("Prepare the review.", steps);
+        whole.finishes(&session, 1);
+        whole.within("the session waits", || whole.state(&session) == "idle");
+        let cap = json!({
+            "place": { "kind": "project", "project": SHOP },
+            "cap": 0,
+            "unit": "money",
+        });
+        let id = "019af463-8f9b-7000-8000-000000000001";
+        let (status, said) = whole.sends(id, "/v1/budgets", &cap.to_string());
+        assert_eq!(status, 202, "{said}");
+        whole.stops();
+        assert!(!whole.said().contains("is lost"), "{}", whole.said());
+        whole.damages(r#""kind":"budget.set""#, damage);
+
+        whole.starts();
+        let said = whole.said();
+        assert!(
+            said.contains("what 1 event of the log said is lost"),
+            "{name}: {said}"
+        );
+        whole.has_it(&session, "Have it reviewed.", 2);
+        let lost = "What one event of Hive's log said is lost";
+        assert!(
+            whole.streams(&session, &["call-1", lost]),
+            "{name}: the call reads why: {}",
+            whole.stands()
+        );
+        let ran = |id: &str| whole.streams(&session, &[&format!("the worker of {id} ran")]);
+        assert!(!ran("call-1"), "{name}: {}", whole.stands());
+        let words = whole.refused("One more.");
+        assert!(words.contains(lost), "{name}: {words}");
+
+        whole.done(&["steer", "prompt", &session, "Have it reviewed by one more."]);
+        whole.takes(&session, "Have it reviewed by one more.", 3);
+        whole.within("the call asks for its permission", || {
+            whole.streams(&session, &["can_use_tool", "call-2"])
+        });
+        let call = json!({
+            "tool_name": "Agent",
+            "tool_input": worker("opus"),
+            "tool_use_id": "call-2",
+        });
+        // The harness asks the person about this very call, so its hook runs once: a call that was refused is over.
+        let told = match whole.read_before(&session, 3, &call) {
+            Before::HeldBack(told) => told,
+            read => panic!("{name}: no rule holds the call back: {read:?}"),
+        };
+        assert_eq!(told["permissionDecision"], "ask", "{name}: {told}");
+        assert_eq!(told["updatedInput"], placed_worker(), "{name}: {told}");
+        // The person reads the call as it runs after their yes, and why it waits.
+        let item = whole.asked_for(&session, lost);
+        let item = item["item"].as_str().expect("the id of the item");
+        let shown = whole.done(&["answer", item]).replace("\n: ", "");
+        assert!(
+            shown.contains(lost) && shown.contains("sonnet") && !shown.contains("opus"),
+            "{name}: {shown}"
+        );
+        whole.done(&["answer", item, "yes", "--yes"]);
+        whole.within("the log holds the yes", || {
+            let events = whole.events(&session);
+            let mut decided = events
+                .iter()
+                .filter(|event| event["kind"] == "permission.decided");
+            decided.any(|event| {
+                event["data"]["harness_id"] == "call-2" && event["data"]["verdict"] == "allow"
+            })
+        });
+        whole.finishes(&session, 3);
+        whole.has_it(&session, "Have it reviewed by a third one.", 4);
+        assert!(ran("call-3"), "{name}: {}", whole.stands());
+        let words = whole.refused("One more.");
+        assert!(words.contains(lost), "{name}: {words}");
+        whole.ends(&session);
+    }
+}
+
+/// What the log lost only told that a turn of an agent began, which is no word of the person and no money. So the
+/// next worker starts, and so does another session. The daemon says at its start that it is lost.
+#[test]
+fn what_the_log_lost_of_the_work_of_an_agent_holds_nothing_up() {
+    let mut whole = Whole::steered("launched-whole-lost-work");
+    whole.stops();
+    whole.routes("enforce", 200);
+    whole.starts();
+    let session = whole.launch("Prepare the review.", then_a_worker());
+    whole.finishes(&session, 1);
+    whole.within("the session waits", || whole.state(&session) == "idle");
+    whole.stops();
+    whole.damages(r#""kind":"turn.started""#, |word| word.fill(0));
+    whole.starts();
+    let said = whole.said();
+    assert!(
+        said.contains("what 1 event of the log said of the work of an agent is lost"),
+        "{said}"
+    );
+    whole.has_it(&session, "Have it reviewed.", 2);
+    assert!(
+        whole.streams(&session, &["the worker of call-1 ran"]),
+        "{}",
+        whole.stands()
+    );
+    let other = whole.launch("One more.", turn().to_vec());
+    whole.ends(&other);
+    whole.ends(&session);
+}
+
 /// The router enforces, and the project has a budget of two dollars a day, which lets a session start. The
 /// person then caps it at nothing while the session runs. The session goes on, and its next worker is refused,
 /// in words that name the budget. So is the next launch.
@@ -1823,23 +2033,7 @@ fn a_budget_that_is_used_up_refuses_the_worker_of_a_session_that_runs() {
     whole.stops();
     whole.routes("enforce", 2);
     whole.starts();
-    let worker = json!({
-        "subagent_type": "reviewer",
-        "description": "a review",
-        "prompt": "Read the change.",
-    });
-    let mut steps = turn().to_vec();
-    steps.push(Step::Tool {
-        id: "call-1".into(),
-        name: "Agent".into(),
-        input: worker.to_string(),
-        takes_ms: 10,
-        ends: ToolEnd::Result {
-            text: "the worker ran".into(),
-        },
-    });
-    steps.extend(turn());
-    let session = whole.launch("Prepare the review.", steps);
+    let session = whole.launch("Prepare the review.", then_a_worker());
     whole.finishes(&session, 1);
     whole.within("the session waits", || whole.state(&session) == "idle");
     whole.stops();
@@ -1855,7 +2049,9 @@ fn a_budget_that_is_used_up_refuses_the_worker_of_a_session_that_runs() {
         .any(|line| line.contains("call-1") && line.contains("budget"));
     assert!(refused, "the call reads why: {}", whole.stands());
     assert!(
-        !said.iter().any(|line| line.contains("the worker ran")),
+        !said
+            .iter()
+            .any(|line| line.contains("the worker of call-1 ran")),
         "{said:#?}"
     );
     let words = whole.refused("One more.");
