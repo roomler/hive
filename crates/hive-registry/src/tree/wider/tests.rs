@@ -1,7 +1,7 @@
 //! Tests of the limits that are wider than those of a project above.
 
 use super::super::seal::is_within;
-use super::super::tests::{id, world};
+use super::super::tests::{checkout, id, world};
 use super::{Lists, wider};
 use crate::kinds::project::{HandlePattern, LimitsDefinition};
 
@@ -159,6 +159,9 @@ fn a_handle_is_covered_by_a_list_where_it_is_within_an_entry_of_it() {
         "vault:a/b/*",
         "vault:a/b/c",
         "vault:a/b/c/*",
+        "vault:a-b",
+        "vault:a/c",
+        "vault:a/b-c/d",
         "vault:ab",
         "vault:ab/*",
         "vault:ab/c",
@@ -185,7 +188,7 @@ fn a_handle_is_covered_by_a_list_where_it_is_within_an_entry_of_it() {
         }
     }
     assert!(
-        (100..500).contains(&covered),
+        (100..900).contains(&covered),
         "both answers stand: {covered}"
     );
     let none = LimitsDefinition::default();
@@ -211,6 +214,70 @@ fn the_lists_of_a_file_are_asked_for_the_projects_that_they_reach_alone() {
             [
                 (open, "limits.landscapes[0]".to_owned(), 1),
                 (open, "limits.handles[0]".to_owned(), 1),
+            ]
+        );
+    }
+}
+
+/// The nearest file that lacks the entry is named, for each kind of list, and a file further up where the
+/// nearer one has it.
+#[test]
+fn a_list_names_the_nearest_file_above_that_lacks_the_entry() {
+    let mid = "[limits]\nlandscapes = [\"b\"]\nhandles = [\"vault:c/*\"]\n";
+    let leaf = "[limits]\nlandscapes = [\"c\", \"b\", \"a\"]\nhandles = [\"vault:d\", \"vault:c/d\", \"vault:a/b\"]\n";
+    let of = |place: &str, above| (3, format!("limits.{place}"), above);
+    assert_eq!(
+        found(&[
+            ("projects/top", 1, TOP),
+            ("projects/top/mid", 2, mid),
+            ("projects/top/mid/leaf", 3, leaf),
+        ]),
+        [
+            (2, "limits.handles[0]".to_owned(), 1),
+            // Both files lack it, then the nearer one has it and the other lacks it, then the other way round.
+            of("landscapes[0]", 2),
+            of("landscapes[2]", 2),
+            of("handles[0]", 2),
+            of("handles[1]", 1),
+            of("handles[2]", 2),
+        ]
+    );
+}
+
+/// Each checkout of the project above is asked, also where another one of it allows the entry, and where a
+/// third writes the same as the first.
+#[test]
+fn each_checkout_of_the_project_above_is_asked_with_its_own_lists() {
+    let wide = "name = \"shop\"\nparent = \"top\"\n[limits]\nlandscapes = [\"a\", \"c\"]\nhandles = [\"vault:a/*\", \"vault:c/*\"]\n";
+    let narrow = "name = \"shop\"\nparent = \"top\"\n[limits]\nlandscapes = [\"a\"]\nhandles = [\"vault:a/*\"]\n";
+    let below = "name = \"below\"\nparent = \"top/shop\"\n[limits]\nlandscapes = [\"c\"]\nhandles = [\"vault:c/d\"]\n";
+    // The snapshot has the checkouts by their paths.
+    for texts in [
+        [wide, narrow, narrow],
+        [wide, wide, narrow],
+        [narrow, wide, wide],
+    ] {
+        let snapshot = world(&[
+            ("projects/top", 1, ""),
+            ("shop-a", 2, texts[0]),
+            ("shop-b", 2, texts[1]),
+            ("shop-c", 2, texts[2]),
+            ("under", 3, below),
+        ]);
+        let first = ["shop-a", "shop-b", "shop-c"]
+            .into_iter()
+            .zip(texts)
+            .find(|(_, text)| *text == narrow)
+            .map(|(folder, _)| checkout(folder));
+        let found = wider(&snapshot);
+        let said: Vec<_> = (found.iter())
+            .map(|one| (one.at(), Some(one.above.origin.clone())))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("limits.landscapes[0]".to_owned(), first.clone()),
+                ("limits.handles[0]".to_owned(), first),
             ]
         );
     }

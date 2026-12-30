@@ -28,12 +28,13 @@
 //! looked up in the lists above it ([`Lists`]) and not held against each entry of them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use hive_core::cost::Money;
 use hive_core::name::LandscapeName;
 
 use super::line::Lines;
-use super::seal::{is_covered, texts};
+use super::seal::Patterns;
 use crate::kind::Loaded;
 use crate::kinds::project::{HandlePattern, LimitsDefinition, ProjectDefinition};
 use crate::place::Places;
@@ -66,14 +67,15 @@ impl Wider<'_> {
 /// The lists of one file in a form in which an entry is found by a few look-ups.
 struct Lists<'a> {
     landscapes: BTreeSet<&'a LandscapeName>,
-    handles: BTreeSet<String>,
+    handles: Option<Patterns<'a>>,
 }
 
 impl<'a> Lists<'a> {
     fn of(limits: &'a LimitsDefinition) -> Self {
+        let handles = &limits.handles;
         Self {
             landscapes: limits.landscapes.iter().collect(),
-            handles: texts(&limits.handles),
+            handles: (!handles.is_empty()).then(|| Patterns::of(handles)),
         }
     }
 
@@ -84,12 +86,40 @@ impl<'a> Lists<'a> {
 
     /// Whether the file has a list of handles, and no entry of it covers `handle` whole.
     fn lacks_handle(&self, handle: &HandlePattern) -> bool {
-        !self.handles.is_empty() && !is_covered(handle, &self.handles)
+        (self.handles.as_ref()).is_some_and(|list| !list.cover(handle))
     }
 }
 
-/// A file above, with whether its lists reach the file that is judged.
-type Above<'a> = (&'a Loaded<ProjectDefinition>, bool);
+/// The lists of the files that stand above another one, made once for all files that write the same: most
+/// checkouts of a project do.
+#[derive(Default)]
+struct Made<'a> {
+    by_file: BTreeMap<*const LimitsDefinition, Rc<Lists<'a>>>,
+    by_text: BTreeMap<(&'a [LandscapeName], &'a [HandlePattern]), Rc<Lists<'a>>>,
+}
+
+impl<'a> Made<'a> {
+    fn of(&mut self, limits: &'a LimitsDefinition) -> Rc<Lists<'a>> {
+        let by_text = &mut self.by_text;
+        let made = || {
+            let text = (&*limits.landscapes, &*limits.handles);
+            let lists = by_text.entry(text);
+            Rc::clone(lists.or_insert_with(|| Rc::new(Lists::of(limits))))
+        };
+        let of_file = self.by_file.entry(std::ptr::from_ref(limits));
+        Rc::clone(of_file.or_insert_with(made))
+    }
+}
+
+/// The files of the projects above one, the nearest first.
+#[derive(Default)]
+struct Above<'a> {
+    /// All of them. A budget of each holds.
+    files: Vec<&'a Loaded<ProjectDefinition>>,
+    /// Those whose lists reach the project. Of files with the same lists it has the nearest alone, since that
+    /// is the one that is named.
+    lists: Vec<(&'a Loaded<ProjectDefinition>, Rc<Lists<'a>>)>,
+}
 
 /// Every value of the project files of `snapshot` that is wider than a project above allows, each once.
 /// A snapshot without a home has none, since no line is known in it.
@@ -98,27 +128,29 @@ pub fn wider(snapshot: &Snapshot) -> Vec<Wider<'_>> {
         return Vec::new();
     };
     let mut wider = Vec::new();
-    // The lists of each file that stands above another one, made once.
-    let mut lists_of: BTreeMap<*const LimitsDefinition, Lists<'_>> = BTreeMap::new();
+    let mut made = Made::default();
     for project in &lines.tree.projects {
         let line = lines.line(project.id).unwrap_or_default();
         let Some((own, levels)) = line.split_first() else {
             continue;
         };
-        // The files of the projects above, the nearest first, each with whether its lists reach here.
-        let mut above = Vec::new();
-        let mut lists = !own.is_sealed_by_the_home();
+        let mut above = Above::default();
+        let mut reaches = !own.is_sealed_by_the_home();
         for level in levels {
-            above.extend(level.files.iter().map(|file| (*file, lists)));
-            lists = lists && !level.is_sealed_by_the_home();
-        }
-        for (file, _) in above.iter().filter(|(_, lists)| *lists) {
-            let limits = &file.definition.limits;
-            let of = lists_of.entry(std::ptr::from_ref(limits));
-            of.or_insert_with(|| Lists::of(limits));
+            for file in &level.files {
+                above.files.push(file);
+                if !reaches {
+                    continue;
+                }
+                let lists = made.of(&file.definition.limits);
+                if !above.lists.iter().any(|(_, one)| Rc::ptr_eq(one, &lists)) {
+                    above.lists.push((file, lists));
+                }
+            }
+            reaches = reaches && !level.is_sealed_by_the_home();
         }
         for file in &own.files {
-            of_file(file, &above, &lists_of, &mut wider);
+            of_file(file, &above, &mut wider);
         }
     }
     wider
@@ -128,12 +160,7 @@ pub fn wider(snapshot: &Snapshot) -> Vec<Wider<'_>> {
 type Cap = fn(&LimitsDefinition) -> Option<Money>;
 
 /// What one file writes that is wider than the files above it allow.
-fn of_file<'a>(
-    file: &'a Loaded<ProjectDefinition>,
-    above: &[Above<'a>],
-    lists_of: &BTreeMap<*const LimitsDefinition, Lists<'_>>,
-    wider: &mut Vec<Wider<'a>>,
-) {
+fn of_file<'a>(file: &'a Loaded<ProjectDefinition>, above: &Above<'a>, wider: &mut Vec<Wider<'a>>) {
     let limits = &file.definition.limits;
     let caps: [(&str, Cap); 2] = [
         ("budget_per_run_usd", |limits| limits.budget_per_run),
@@ -141,9 +168,10 @@ fn of_file<'a>(
     ];
     for (key, of) in caps {
         let Some(cap) = of(limits) else { continue };
-        let allows =
-            |one: &&Above<'_>| of(&one.0.definition.limits).is_some_and(|least| cap > least);
-        if let Some((above, _)) = above.iter().find(allows) {
+        let allows_less = |one: &&&Loaded<ProjectDefinition>| {
+            of(&one.definition.limits).is_some_and(|least| cap > least)
+        };
+        if let Some(above) = above.files.iter().find(allows_less) {
             wider.push(Wider {
                 file,
                 key,
@@ -152,13 +180,9 @@ fn of_file<'a>(
             });
         }
     }
-    let lacks = |one: &Above<'_>, does: &dyn Fn(&Lists<'_>) -> bool| {
-        let of = lists_of.get(&std::ptr::from_ref(&one.0.definition.limits));
-        one.1 && of.is_some_and(does)
-    };
     for (item, landscape) in limits.landscapes.iter().enumerate() {
-        let does = |lists: &Lists<'_>| lists.lacks_landscape(landscape);
-        if let Some((above, _)) = above.iter().find(|one| lacks(one, &does)) {
+        let mut lists = above.lists.iter();
+        if let Some((above, _)) = lists.find(|(_, lists)| lists.lacks_landscape(landscape)) {
             wider.push(Wider {
                 file,
                 key: "landscapes",
@@ -168,8 +192,8 @@ fn of_file<'a>(
         }
     }
     for (item, handle) in limits.handles.iter().enumerate() {
-        let does = |lists: &Lists<'_>| lists.lacks_handle(handle);
-        if let Some((above, _)) = above.iter().find(|one| lacks(one, &does)) {
+        let mut lists = above.lists.iter();
+        if let Some((above, _)) = lists.find(|(_, lists)| lists.lacks_handle(handle)) {
             wider.push(Wider {
                 file,
                 key: "handles",
