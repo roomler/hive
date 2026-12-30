@@ -147,6 +147,14 @@ pub trait Kind: Send + Sync + 'static {
         let _ = (snapshot, problems);
     }
 
+    /// The checks across files of every root that go by the files of this kind, those of the home and what ships,
+    /// the roots, and what was said of single files and folders. None by default. They run again only where one of
+    /// those changed (`crate::registry`, `kept`), so a check whose cost grows with the files is one of these. It
+    /// may go by nothing else, as by a file of another kind in a repository.
+    fn check_kept(&self, snapshot: &Snapshot, problems: &mut Vec<Problem>) {
+        let _ = (snapshot, problems);
+    }
+
     /// The checks of the files of one root against those near it. None by default. They run again for a root
     /// only where a file that they see changed ([`Near`]).
     fn check_near(&self, near: &Near<'_>, problems: &mut Vec<Problem>) {
@@ -348,6 +356,8 @@ pub(crate) trait Erased: Send + Sync {
     fn shipped(&self) -> &'static [Shipped];
     /// Its checks across files.
     fn check(&self, snapshot: &Snapshot, problems: &mut Vec<Problem>);
+    /// Its checks across files that are kept.
+    fn check_kept(&self, snapshot: &Snapshot, problems: &mut Vec<Problem>);
     /// Its checks of the files of one root against those near it.
     fn check_near(&self, near: &Near<'_>, problems: &mut Vec<Problem>);
 }
@@ -425,6 +435,10 @@ impl<K: Kind> Erased for Wrapped<K> {
 
     fn check(&self, snapshot: &Snapshot, problems: &mut Vec<Problem>) {
         self.0.check(snapshot, problems);
+    }
+
+    fn check_kept(&self, snapshot: &Snapshot, problems: &mut Vec<Problem>) {
+        self.0.check_kept(snapshot, problems);
     }
 
     fn check_near(&self, near: &Near<'_>, problems: &mut Vec<Problem>) {

@@ -18,7 +18,8 @@
 //!    its definition by its kind. A problem keeps that file out, and the others load.
 //! 4. The files that each kind ships are loaded as files of the origin [`Origin::Shipped`].
 //! 5. Every kind's checks across files run on the snapshot, and add their problems: those of each root
-//!    against the files near it ([`Near`]), and then those over all roots.
+//!    against the files near it ([`Near`]), and then those over all roots. What a check said of files that did
+//!    not change is kept where the kind has a form of it that says what it goes by.
 //!
 //! The order of everything a snapshot gives is the order of its origin (shipped, then the home,
 //! then kept projects and repositories by their folder) and then of the path, so that one set of
@@ -159,6 +160,7 @@
 //! A checkout that is added before that scan under the new path of a root is a root beside it until
 //! the scan makes the two one.
 
+mod kept;
 mod load;
 mod near;
 mod scan;
@@ -205,6 +207,12 @@ pub struct Snapshot {
     /// What the checks near each root said, which `problems` holds too: the next snapshot takes it over for
     /// the roots that did not change (`near`).
     near: near::Said,
+    /// How many of `problems` come first that were said of single files and of folders, before any check across
+    /// files ran.
+    of_files: usize,
+    /// What the checks over all roots said that are kept, which `problems` holds too: the next snapshot takes it
+    /// over where they would see the same (`kept`).
+    kept: kept::Said,
 }
 
 /// One file of a snapshot that a kind read: what it made of it, or the problems that kept it out.
