@@ -6,12 +6,17 @@
 //! the next tick of the daemon records. So the command reads the log, and asks the inbox for the item of an entry that
 //! it does not find there, whose answer it reads as the daemon does ([`Asking::says`]). The inbox is served while the
 //! setting steer is on, and nobody can say yes while it is off.
+//!
+//! A daemon that refuses to say it is not one that did not answer. A yes is the person's to read, so the daemon may
+//! refuse it to whoever runs the command, and the command then says so, in the words of the daemon. No yes is taken
+//! as given there ([`Yeses::refused`]).
 
 use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::inbox::InboxItemView;
 use hive_api::contract::live::{EventItem, EventPage};
 use hive_api::contract::views::One;
@@ -20,6 +25,7 @@ use hive_core::needs::NeedsYouId;
 use hive_registry::kinds::sanitizer::{AllowedText, FILE};
 
 use crate::cli::client::{Answered, Client};
+use crate::cli::out::text::printable;
 use crate::sanitizer::allowed::AllowKey;
 use crate::sanitizer::consent::{self, Asking, Found, Spent, Yes};
 use crate::sanitizer::{at_lines, without_a_yes};
@@ -45,12 +51,22 @@ pub struct Yeses {
     unasked: BTreeSet<Yes>,
     /// Whether the inbox is not served, since the setting steer is off, so that nobody can be asked.
     is_off: bool,
+    /// The problem of the daemon where it refused to say it. Then nothing else is known, and no entry has a yes here.
+    refused: Option<Problem>,
 }
 
 impl Yeses {
     /// The yes that `entry` needs now.
     fn to(&self, entry: &AllowedText) -> Yes {
         Yes::now(entry, &self.spent)
+    }
+
+    /// Those of a daemon that refused to say them with this problem.
+    fn refused(problem: Problem) -> Self {
+        Self {
+            refused: Some(problem),
+            ..Self::default()
+        }
     }
 
     /// Whether the person said yes to `entry`, and it holds.
@@ -83,7 +99,10 @@ fn said_to(
     key: Option<&AllowKey>,
     mut asks: impl FnMut(&str) -> io::Result<Answered>,
 ) -> Option<Yeses> {
-    let mut yeses = in_the_log(&mut asks)?;
+    let mut yeses = match in_the_log(&mut asks) {
+        Ok(yeses) => yeses,
+        Err(unread) => return unread.said(),
+    };
     let Some(key) = key else {
         return Some(yeses);
     };
@@ -98,7 +117,7 @@ fn said_to(
                 200 => {}
                 404 => return Ok(None),
                 501 => return Err(Unread::NotServed),
-                _ => return Err(Unread::Unsaid),
+                _ => return Err(Unread::of(&answered)),
             }
             let one: One<InboxItemView> =
                 serde_json::from_slice(&answered.body).map_err(|_| Unread::Unsaid)?;
@@ -118,18 +137,35 @@ fn said_to(
                 yeses.is_off = true;
                 break;
             }
-            Err(Unread::Unsaid) => return None,
+            Err(unread) => return unread.said(),
         }
     }
     Some(yeses)
 }
 
-/// Why an item of the inbox was not read.
+/// Why an item of the inbox, or the log, was not read.
 enum Unread {
     /// The inbox is not served.
     NotServed,
     /// The daemon did not say it.
     Unsaid,
+    /// The daemon refused to say it.
+    Refused(Problem),
+}
+
+impl Unread {
+    /// Why `answered`, which is no success, holds nothing: a refusal where its body is a problem.
+    fn of(answered: &Answered) -> Self {
+        serde_json::from_slice(&answered.body).map_or(Self::Unsaid, Self::Refused)
+    }
+
+    /// What is known of the yeses then: nothing, whatever was read before it.
+    fn said(self) -> Option<Yeses> {
+        match self {
+            Self::Refused(problem) => Some(Yeses::refused(problem)),
+            Self::NotServed | Self::Unsaid => None,
+        }
+    }
 }
 
 /// The route of `item`.
@@ -139,14 +175,15 @@ fn of_the_inbox(item: NeedsYouId) -> String {
 
 /// Each yes that the log has, and each of which it says that it is spent, also where neither the daemon nor this build
 /// reads all of the event that says it ([`Spent`]).
-fn in_the_log(asks: &mut impl FnMut(&str) -> io::Result<Answered>) -> Option<Yeses> {
+fn in_the_log(asks: &mut impl FnMut(&str) -> io::Result<Answered>) -> Result<Yeses, Unread> {
     let mut yeses = Yeses::default();
     let mut target = PAGE.to_owned();
     for _ in 0..PAGES {
-        let answered = asks(&target)
-            .ok()
-            .filter(|answered| answered.status == 200)?;
-        let page: EventPage = serde_json::from_slice(&answered.body).ok()?;
+        let answered = asks(&target).map_err(|_| Unread::Unsaid)?;
+        if answered.status != 200 {
+            return Err(Unread::of(&answered));
+        }
+        let page: EventPage = serde_json::from_slice(&answered.body).map_err(|_| Unread::Unsaid)?;
         for item in &page.items {
             match item {
                 EventItem::Read { event, .. } => {
@@ -167,13 +204,33 @@ fn in_the_log(asks: &mut impl FnMut(&str) -> io::Result<Answered>) -> Option<Yes
         let Some(next) = page.next else { break };
         target = format!("{PAGE}&after={}", next.as_str());
     }
-    Some(yeses)
+    Ok(yeses)
 }
 
 /// What the person is told of the entries `allowed`, where the daemon knows of `yeses`: at which lines one stands that
-/// has none, or that nobody can say it. `None` where each has one, and where the file allows nothing.
+/// has none, or that nobody can say it, or that the daemon refused to. `None` where each has one, and where the file
+/// allows nothing.
 pub fn said(allowed: &[AllowedText], yeses: Option<&Yeses>) -> Option<String> {
+    let lines_of_all = || at_lines(allowed.iter().map(|one| one.line));
     match yeses {
+        _ if allowed.is_empty() => None,
+        Some(Yeses {
+            refused: Some(problem),
+            ..
+        }) => {
+            let lines = lines_of_all();
+            let whose = if problem.error == ErrorCode::OriginRefused {
+                ". It is the person's to read, in a terminal of their own"
+            } else {
+                ""
+            };
+            Some(format!(
+                "the daemon of the home refused to say whether what `{FILE}` allows {lines} has the yes of the person \
+                 in the inbox{whose}. Without it Hive holds the text in its sessions and in what it stores. The daemon \
+                 says: {}",
+                printable(&problem.message)
+            ))
+        }
         Some(yeses) => {
             let line = without_a_yes(allowed.iter().filter(|one| !yeses.holds(one)))?;
             if yeses.is_off {
@@ -194,9 +251,8 @@ pub fn said(allowed: &[AllowedText], yeses: Option<&Yeses>) -> Option<String> {
                  stays so"
             ))
         }
-        None if allowed.is_empty() => None,
         None => {
-            let lines = at_lines(allowed.iter().map(|one| one.line));
+            let lines = lines_of_all();
             Some(format!(
                 "nobody can say now whether what `{FILE}` allows {lines} has the yes of the person in the inbox, since \
                  no daemon of the home answered. Without it Hive holds the text in its sessions and in what it stores"
@@ -492,6 +548,50 @@ mod tests {
             let (yeses, asked) = read(std::slice::from_ref(&one), &answers);
             assert_eq!(yeses.expect("the daemon said it").holds(&one), holds);
             assert_eq!(asked[1..], items[..reads]);
+        }
+    }
+
+    /// A daemon that refuses to say it did answer, and the command says so with the words of its problem: before the log,
+    /// after a page of it and at an item of the inbox. What was read before the refusal gives no entry a yes.
+    #[test]
+    fn a_refusal_is_told_from_no_answer_and_gives_no_yes() {
+        const WHY: &str = "Only the person reads the events.\u{1b}[2J Read them elsewhere.";
+        let all = [entry(1, 5), entry(2, 11)];
+        let refuses = |status, error| {
+            let problem = Problem::new(error, WHY);
+            (status, serde_json::to_string(&problem).expect("it is JSON"))
+        };
+        for (status, error, is_the_persons) in [
+            (403, ErrorCode::OriginRefused, true),
+            (403, ErrorCode::HostRefused, false),
+            (503, ErrorCode::Busy, false),
+        ] {
+            for before in [
+                vec![],
+                vec![page(&[&all[0], &all[1]], r#""store.7""#)],
+                vec![page(&[&all[0]], "null")],
+            ] {
+                let answers = [&before[..], &[refuses(status, error)]].concat();
+                let (yeses, asked) = read(&all, &answers);
+                assert_eq!(asked.len(), answers.len());
+                let yeses = yeses.expect("the daemon answered");
+                assert!(!all.iter().any(|one| yeses.holds(one)), "{yeses:?}");
+                let words = said(&all, Some(&yeses)).expect("no entry has a yes");
+                assert!(
+                    words.starts_with(
+                        "the daemon of the home refused to say whether what `sanitizer.toml` allows at lines 5, 11 has"
+                    ),
+                    "{words}"
+                );
+                assert_eq!(
+                    words.contains("the person's to read, in a terminal of their own"),
+                    is_the_persons,
+                    "{words}"
+                );
+                let ends = format!("The daemon says: {}", printable(WHY));
+                assert!(words.ends_with(&ends), "{words}");
+                assert_eq!(said(&[], Some(&yeses)), None);
+            }
         }
     }
 
