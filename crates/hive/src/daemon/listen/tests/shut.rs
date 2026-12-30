@@ -1,7 +1,11 @@
 //! What a whole daemon says of a sanitizer that is closed, over a home whose vault keeps its values in its encrypted
 //! file (`through.rs`, `Doors::asks`). The vault goes away as a folder does whose file with the id is gone.
 
-use hive_api::contract::views::{Installation, SanitizerClosed};
+use hive_api::contract::views::{Installation, SanitizerClosed, SanitizerState, SecretToRotate};
+use hive_core::event::secret::Guard;
+use hive_core::event::{EventId, ReadEvent};
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::daemon::through::seen;
@@ -52,8 +56,16 @@ impl Shop {
         std::fs::rename(from, to).expect("the file moves");
     }
 
-    /// What the daemon says of its sanitizer to one who asks over the socket.
+    /// Since when the daemon says that its sanitizer is closed, and why. It says nothing else of it.
     fn told(&self, started: &Started) -> Option<SanitizerClosed> {
+        self.state(started).map(|state| {
+            assert_eq!(state.rotate, None);
+            state.closed.expect("nothing else is said")
+        })
+    }
+
+    /// What the daemon says of its sanitizer to one who asks over the socket.
+    fn state(&self, started: &Started) -> Option<SanitizerState> {
         let request = axum::extract::Request::builder()
             .uri("/v1/installation")
             .header("Host", format!("127.0.0.1:{}", started.port))
@@ -76,10 +88,37 @@ impl Shop {
         let said: Installation = serde_json::from_str(&body).expect("the installation");
         let is_said = body.contains("\"sanitizer\"");
         assert_eq!(is_said, said.sanitizer.is_some(), "it is left out: {body}");
-        said.sanitizer.map(|state| {
-            assert_eq!(state.rotate, None);
-            state.closed.expect("nothing else is said yet")
-        })
+        said.sanitizer
+    }
+
+    /// Writes an event of the kind `secret.<what>` into the log of the home, whose daemon stopped, and gives its id.
+    fn logs(&self, n: u8, what: &str, data: &Value) -> EventId {
+        let ids = ids::read_ids(self.home.folder())
+            .expect("the ids of the home read")
+            .expect("the first start keeps them");
+        let at = after(i64::from(n));
+        let mut store = SqliteStore::open(
+            self.home.folder(),
+            draw(&SimulatedClock::new(at), &SeededEntropy::new(9)).expect("a draw"),
+            &Roots::of_this_process(),
+            crate::cli::db::pause(),
+        )
+        .expect("the store of the home opens")
+        .store;
+        let id = EventId::new(at, [n; hive_core::id::RANDOM_BYTES]);
+        let actor = (what != "passed").then(|| json!({ "kind": "person", "person": ids.person }));
+        let event = json!({
+            "id": id, "at": at, "node": ids.node, "source": "hive", "run": null,
+            "agent": null, "session": null, "turn": null, "actor": actor,
+            "kind": format!("secret.{what}"), "version": 1, "data": data,
+        });
+        let text = event.to_string();
+        let raw = RawValue::from_string(text.clone()).expect("JSON");
+        let read = ReadEvent::from_text(raw).expect("an event");
+        assert!(matches!(read, ReadEvent::Read(_)), "{text}");
+        store.append(vec![text]).expect("the store takes it");
+        store.close().expect("the store closes");
+        id
     }
 
     fn passes(&self, minutes: u64) {
@@ -211,4 +250,76 @@ fn a_store_that_hangs_hides_no_daemon_from_the_commands() {
     drop(hangs);
     assert!(comes(|| !closed()), "the store answers again");
     stop_serving(stop, &served);
+}
+
+/// A secret that was found in what had passed is named by each daemon that starts, until the log says that it was rotated. It
+/// stands beside what is said of a closed sanitizer, and alone where that is open.
+#[test]
+fn a_secret_to_rotate_is_named_after_each_start_until_it_is_rotated() {
+    const HANDLE: &str = "vault:acme/till";
+    let shop = Shop::new("shut-rotate");
+    let holds = EventId::new(begins(), [3; hive_core::id::RANDOM_BYTES]);
+    let secret = json!({ "kind": "handle", "handle": HANDLE });
+    let passed = json!({ "door": { "kind": "stored" }, "secret": secret, "event": holds });
+    shop.logs(1, "passed", &passed);
+    shop.passes(10);
+    for _ in 0..2 {
+        let daemon = shop.starts();
+        let state = shop.state(&daemon).expect("a secret waits");
+        assert_eq!(state.closed, None);
+        let rotate = state.rotate.expect("a secret waits");
+        let first = SecretToRotate {
+            handle: HANDLE.to_owned().try_into().expect("a handle"),
+            event: Some(holds),
+        };
+        assert_eq!((rotate.count, rotate.first), (1, vec![first]));
+        shop.turns(false);
+        let both = shop.state(&daemon).expect("the vault is away, too");
+        assert!(both.closed.is_some() && both.rotate.is_some(), "{both:?}");
+        shop.turns(true);
+        stop(daemon).expect("the daemon stops");
+    }
+    shop.logs(
+        20,
+        "rotated",
+        &json!({ "handle": HANDLE, "guard": Guard::Guarded }),
+    );
+    let daemon = shop.starts();
+    assert_eq!(shop.state(&daemon), None);
+    stop(daemon).expect("the daemon stops");
+}
+
+/// The value of a secret that was removed is still found, and no command rotates it. A daemon that starts does not name it
+/// either, until the vault holds the secret again.
+#[test]
+fn a_secret_that_was_removed_is_named_after_no_start_until_it_is_stored_again() {
+    let shop = Shop::new("shut-removed");
+    let secret = json!({ "kind": "handle", "handle": HANDLE });
+    let passed = json!({ "door": { "kind": "stored" }, "secret": secret, "event": null });
+    let named = || {
+        let daemon = shop.starts();
+        let state = shop.state(&daemon);
+        stop(daemon).expect("the daemon stops");
+        state
+            .and_then(|state| state.rotate)
+            .map(|rotate| rotate.count)
+    };
+    shop.logs(1, "passed", &passed);
+    assert_eq!(named(), Some(1), "the premise");
+    shop.logs(2, "removed", &json!({ "handle": HANDLE }));
+    shop.logs(3, "passed", &passed);
+    assert_eq!(named(), None);
+    let every = json!({ "kind": "every" });
+    let stored = json!({
+        "handle": HANDLE, "backend": "system", "delivery": "helper", "guard": Guard::Guarded,
+        "scope": { "projects": every, "roles": every, "nodes": every },
+    });
+    shop.logs(4, "stored", &stored);
+    assert_eq!(
+        named(),
+        None,
+        "what was found before was the value from before"
+    );
+    shop.logs(5, "passed", &passed);
+    assert_eq!(named(), Some(1));
 }

@@ -674,6 +674,7 @@ fn code_with(words: &[&str]) -> Vec<String> {
         })
     };
     assert!(tests("daemon/through/tests.rs") && tests("daemon/hub/late.rs"));
+    assert!(tests("daemon/listen/tests/shut.rs") && !tests("daemon/listen.rs"));
     assert!(!tests("daemon/hub.rs") && !tests("daemon/hub/fold.rs"));
     let mut found: Vec<String> = sources
         .iter()
@@ -687,7 +688,8 @@ fn code_with(words: &[&str]) -> Vec<String> {
     found
 }
 
-/// The paths below the sources of the modules that the file `name` declares for tests alone.
+/// The paths below the sources of the modules that the file `name` declares for tests alone, those of a module
+/// that stands in the file itself with them: what it declares lies in a folder of its name.
 fn modules_of_tests(name: &str, source: &str) -> Vec<String> {
     let at = name.trim_end_matches(".rs");
     let below = match at.rsplit_once('/') {
@@ -697,7 +699,8 @@ fn modules_of_tests(name: &str, source: &str) -> Vec<String> {
     };
     let declared = source.split("#[cfg(test)]\n").skip(1).filter_map(|rest| {
         let line = rest.lines().next()?.trim();
-        let (_, module) = line.strip_suffix(';')?.split_once("mod ")?;
+        let named = line.strip_suffix(';').or_else(|| line.strip_suffix(" {"))?;
+        let (_, module) = named.split_once("mod ")?;
         Some(format!("{below}{module}"))
     });
     declared.collect()

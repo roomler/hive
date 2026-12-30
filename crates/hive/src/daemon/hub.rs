@@ -341,6 +341,7 @@ use super::telemetry::{
     self, NotReceived, PART_RECORDS, Received, Receiver, Signal, TELEMETRY_MOST,
 };
 use super::through::{Appends, AsRead, Doors, JobDoor, LineRead, Says, where_logged};
+use super::to_rotate::ToRotate;
 use super::twins::{Door as HookDoor, Name, Twins};
 use super::unseen::{Fate, UNSEEN_FOR_MS, Unended, Unseen, held_past};
 use super::waits::{self, Kind, Life, Said, Waits};
@@ -4467,7 +4468,7 @@ where
                 if matches!(reached, Reached::Code { .. }) && answer.status == 200 {
                     self.opened.note(request.body);
                 }
-                Served::Whole(self.naming_the_served(&reached, answer))
+                Served::Whole(self.naming_the_served(&reached, answer, &followers))
             }
             Answered::Stream(stream) => Served::Stream(stream),
             Answered::List(listing) => Served::List(listing),
@@ -4513,10 +4514,16 @@ where
     /// `GET /v1/installation`, once the server answered it `200`, names beside the resources of
     /// the server of phase 1 the resource of every `Serve` (`parts::serves`), so that a block that
     /// adds its line there is named with no other change. It says since when the sanitizer of the home is
-    /// closed, where it is (`through.rs`), and names the sessions that wait for their folder (`waits.rs`),
-    /// which are in no list before that answers. One look at the vault, taken before the
-    /// lock of the hub, serves both (`Doors::asks`). Any other answer is the server's.
-    fn naming_the_served(&self, reached: &Reached<'_>, answer: Answer) -> Answer {
+    /// closed, where it is (`through.rs`), and names the secrets that wait to be rotated (`to_rotate.rs`) and
+    /// the sessions that wait for their folder (`waits.rs`), which are in no list before that answers. One look
+    /// at the vault, taken before the lock of the hub, serves the first and the last (`Doors::asks`). Any other
+    /// answer is the server's.
+    fn naming_the_served(
+        &self,
+        reached: &Reached<'_>,
+        answer: Answer,
+        followers: &Followers,
+    ) -> Answer {
         let installation =
             matches!(reached, Reached::Credential { route, .. } if route.id == "installation.get");
         if !installation || answer.status != 200 {
@@ -4531,10 +4538,9 @@ where
         let (known, closed) = self.says.found();
         let waits = self.folders.as_ref();
         let waits = waits.and_then(|folders| folders.to_the_person(known.as_ref()));
-        let sanitizer = closed.map(|closed| SanitizerState {
-            closed: Some(closed),
-            rotate: None,
-        });
+        let rotate = one_of::<ToRotate>(followers).told();
+        let is_said = closed.is_some() || rotate.is_some();
+        let sanitizer = is_said.then_some(SanitizerState { closed, rotate });
         server::installation_beside(&self.installation, &beside, sanitizer, waits)
     }
 
@@ -8567,8 +8573,8 @@ fn no_prices() -> PriceTable {
 /// of a placement, cost, time, limits and tasks, the ledger of shadow mode (block B19), the
 /// findings that the analyser recorded (block B20), what stands open in each session and the ends
 /// of its turns, and those of the scheduler (`scheduler::follow`): the book of the timers and what
-/// its jobs read. Cost counts its days in the zone of the installation, or in UTC where that is no
-/// zone it knows, and prices with `prices`, or with a table that prices nothing where there is
+/// its jobs read, and the secrets that wait to be rotated (`to_rotate.rs`). Cost counts its days in the
+/// zone of the installation, or in UTC where that is no zone it knows, and prices with `prices`, or with a table that prices nothing where there is
 /// none: every request stays unpriced. Those that the fold forgets by group are added as parted,
 /// and the others hold what they took (`fold.rs`).
 fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
@@ -8591,6 +8597,7 @@ fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
         followers.add(budgets::Told::default())?;
         followers.add(Moved::default())?;
         followers.add(allowed::Allowances::default())?;
+        followers.add(ToRotate::default())?;
         scheduler::follow(&mut followers)
     })();
     added.unwrap_or_else(|Twice(name)| unreachable!("the projection {name} is added once"));
