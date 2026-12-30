@@ -209,10 +209,11 @@ fn a_stretch_begins_a_few_events_before_its_event() {
 }
 
 /// What stands before the end of a search was searched, so a stretch that begins right behind it goes back no further,
-/// and tells no secret again that the search before it told.
+/// and tells no secret again that the search before it told. So it is in a log that is shorter than the events before
+/// it, and in one that is longer.
 #[test]
 fn a_stretch_begins_behind_the_search_before_it() {
-    let log = vec![
+    let last = vec![
         text(0, VALUE),
         unchecked(1),
         passed(2, "stored", Some(HANDLE)),
@@ -220,8 +221,41 @@ fn a_stretch_begins_behind_the_search_before_it() {
         text(4, OTHER.1),
         unchecked(5),
     ];
-    let is = [format!("{} in 4", OTHER.0), "5 ends with 1".to_owned()];
-    assert_eq!(told(&search(log)), is);
+    for before in [0, 2 * BEFORE] {
+        let log = [plain(1_000, before), last.clone()].concat();
+        let from = stretches(&store(log.clone()))[0].from;
+        let from = from.map(|from| from.change().get());
+        assert_eq!(from, Some(before as u64 + 4), "behind {before} events");
+        let is = [format!("{} in 4", OTHER.0), "5 ends with 1".to_owned()];
+        assert_eq!(told(&search(log)), is, "behind {before} events");
+    }
+}
+
+/// A search that meets the end of another on its way, or its own, holds nothing more of what stands before that, which
+/// was told with it. It ends what passed since, and where nothing did, it is over.
+#[test]
+fn a_search_that_meets_an_end_tells_only_what_came_after_it() {
+    let mut log = vec![
+        unchecked(0),
+        text(1, VALUE),
+        passed(2, "stored", Some(HANDLE)),
+        searched(3, 0),
+    ];
+    let values = values(&[(HANDLE, VALUE), OTHER]);
+    let first = stretches(&store(log[..2].to_vec()))[0];
+    let mut pass = Pass::begin(first);
+    let mut goes_to_the_end_of = |log: &[String]| {
+        let store = store(log.to_vec());
+        let ends = pass.step(&store.reader(), &values, STEP_BYTES);
+        assert!(ends.expect("the store reads"));
+        (pass.is_over(), pass.finds(), told(&pass))
+    };
+    let found = vec![format!("{HANDLE} in 1"), "0 ends with 1".to_owned()];
+    assert_eq!(goes_to_the_end_of(&log[..2]), (false, true, found));
+    assert_eq!(goes_to_the_end_of(&log), (true, false, Vec::new()));
+    log.extend([unchecked(4), text(5, OTHER.1)]);
+    let found = vec![format!("{} in 5", OTHER.0), "4 ends with 1".to_owned()];
+    assert_eq!(goes_to_the_end_of(&log), (false, true, found));
 }
 
 /// One search ends each stretch that is open, and tells each secret once, by the first event that holds it. A
@@ -296,8 +330,8 @@ fn a_text_that_is_held_is_searched_and_a_pattern_tells_nothing() {
     assert!(!pass.finds());
 }
 
-/// The event of a secret stands at the first session of whose events one holds the value, at the last where the
-/// first stands no more, and at the installation where neither does. A worker stands in the session that reported it.
+/// The event of a secret stands at the first session that still stands and of whose events one holds the value, also
+/// where those before it and behind it stand no more, and at the installation where none does. A worker stands in the session that reported it.
 #[test]
 fn a_secret_is_told_at_a_session_that_stands() {
     let session = |n: u8| -> SessionId {
@@ -321,7 +355,9 @@ fn a_secret_is_told_at_a_session_that_stands() {
     worker["data"]["name"] = OTHER.1.into();
     let reported: SessionId =
         serde_json::from_value(of_the_worker["session"].clone()).expect("a session");
-    let calls = [of_session(3, 1), of_session(4, 2)].map(|event| event.to_string());
+    // The ids of the sessions stand in another order than their events, and the first comes again at the end.
+    let calls = [(3, 5), (4, 1), (5, 4), (6, 5)];
+    let calls = calls.map(|(n, of)| of_session(n, of).to_string());
     let run: RunId = serde_json::from_value(worker["run"].clone()).expect("a run");
     let agent: AgentId = serde_json::from_value(worker["agent"].clone()).expect("an agent");
 
@@ -342,8 +378,9 @@ fn a_secret_is_told_at_a_session_that_stands() {
         unchecked(0),
         folder.clone(),
         elsewhere,
-        begins(3, 1, true),
-        begins(4, 2, true),
+        begins(3, 5, true),
+        begins(4, 1, true),
+        begins(5, 4, true),
     ];
 
     let calls = search([vec![unchecked(0), folder], calls.to_vec()].concat());
@@ -354,16 +391,23 @@ fn a_secret_is_told_at_a_session_that_stands() {
         "a start holds no value"
     );
     for (pass, standing, is) in [
-        (&calls, vec![session(1), session(2)], Some(session(1))),
-        (&calls, vec![session(2)], Some(session(2))),
+        (
+            &calls,
+            vec![session(1), session(4), session(5)],
+            Some(session(5)),
+        ),
+        (&calls, vec![session(1), session(4)], Some(session(1))),
+        (&calls, vec![session(1)], Some(session(1))),
+        (&calls, vec![session(4)], Some(session(4))),
         (&calls, vec![], None),
         (&of_worker, vec![reported], Some(reported)),
         (
             &begun,
-            vec![session(1), session(2), session(3)],
-            Some(session(1)),
+            vec![session(1), session(3), session(4), session(5)],
+            Some(session(5)),
         ),
-        (&begun, vec![session(2), session(3)], Some(session(2))),
+        (&begun, vec![session(1), session(3)], Some(session(1))),
+        (&begun, vec![session(3), session(4)], Some(session(4))),
         (&begun, vec![session(3)], None),
     ] {
         let told = pass.told(|of| standing.contains(&of).then_some((run, agent)));
@@ -430,7 +474,7 @@ fn a_place_that_the_store_does_not_know_begins_the_search_again() {
     }
     assert_eq!(told(&pass), whole);
 
-    // It meets a stretch then that a search before it ended, and ends that no more.
+    // It meets a stretch then that a search before it ended, and neither ends that nor tells what stands in it.
     let store = self::store(vec![
         text(0, VALUE),
         unchecked(1),
@@ -444,11 +488,7 @@ fn a_place_that_the_store_does_not_know_begins_the_search_again() {
         let step = pass.step(&store.reader(), &values, STEP_BYTES);
         assert_eq!(step.expect("the store reads"), ends);
     }
-    let is = [
-        format!("{HANDLE} in 0"),
-        format!("{} in 4", OTHER.0),
-        "3 ends with 2".to_owned(),
-    ];
+    let is = [format!("{} in 4", OTHER.0), "3 ends with 1".to_owned()];
     assert_eq!(told(&pass), is);
 }
 
