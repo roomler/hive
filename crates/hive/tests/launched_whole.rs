@@ -1578,6 +1578,89 @@ fn while_the_router_only_watches_nothing_is_launched_under_a_budget() {
     whole.ends(&session);
 }
 
+/// The project of a repository, which no file of the home names.
+const TILL: &str = "019af463-8f9b-7001-8203-04050607080c";
+
+/// The project file of a repository alone declares the folder, and no session was in it before. The command launches
+/// there all the same, under the limits of that file, and the daemon knows the repository from then on. A launch that
+/// is refused leaves nothing of it, neither with the daemon nor in the home.
+#[test]
+fn a_launch_is_the_first_session_in_a_repository() {
+    let mut whole = Whole::steered("launched-whole-first");
+    whole.stops();
+    std::fs::remove_file(below(&whole.home(), "projects/shop/project.toml")).expect("the file");
+    for folder in [".git", ".hive"] {
+        std::fs::create_dir_all(whole.shop().join(folder)).expect("a folder of the repository");
+    }
+    let head = below(&whole.shop(), ".git/HEAD");
+    std::fs::write(head, "ref: refs/heads/main\n").expect("the head of the repository");
+    let limits = "[limits]\nbudget_per_day_usd = 2\n";
+    let text = format!("id = \"{TILL}\"\nname = \"till\"\n\n{limits}");
+    std::fs::write(below(&whole.shop(), ".hive/project.toml"), text).expect("the project's file");
+    whole.starts();
+    let is_known = |whole: &Whole| {
+        let page = whole.asked("/v1/projects").expect("the projects");
+        page.to_string().contains(TILL)
+    };
+    let left = |whole: &Whole| {
+        let left = std::fs::read_dir(whole.home().join("launch-folders"));
+        left.map_or(0, Iterator::count)
+    };
+    // The router only watches, so a launch under a budget is refused, and that budget stands in the repository alone.
+    let words = whole.refused("Count the jars.");
+    for part in ["budget", "[router]", "level = \""] {
+        assert!(words.contains(part), "{part}: {words}");
+    }
+    assert!(!is_known(&whole), "what is refused leaves nothing");
+    assert_eq!(left(&whole), 0);
+    whole.stops();
+    let rules = whole.home().join("rules.toml");
+    std::fs::write(rules, "[router]\nlevel = \"enforce\"\n").expect("the file of the rules");
+    whole.starts();
+    assert!(!is_known(&whole), "no session was there");
+    let session = whole.launch("Count the jars.", turn().to_vec());
+    let told = whole.kit.reached().join("\n");
+    assert!(
+        told.contains("2.000000"),
+        "the budget of the repository: {told}"
+    );
+    // The list of the projects is made anew by the next scan of the files.
+    whole.within("the project is listed", || is_known(&whole));
+    assert_eq!(left(&whole), 0);
+    // The record of the run names the file by which its launch was placed, of the first launch there as of the next one.
+    let version = |session: &str| {
+        let events = whole.events(session);
+        let run = events[0]["run"].as_str().expect("the run").to_owned();
+        let page = whole.asked(&format!("/v1/events?run={run}&limit=1000"));
+        let page = page.expect("the events of the run");
+        let items = page["items"].as_array().expect("events").iter();
+        let defined = items.map(|item| &item["event"]);
+        let mut defined = defined.filter(|event| event["kind"] == "run.defined");
+        let defined = defined.next().expect("the definitions of the run");
+        let of_the_file = defined["data"]["definitions"]
+            .as_array()
+            .expect("definitions")
+            .iter()
+            .find(|one| one["kind"] == "project" && one["origin"]["project"] == TILL);
+        let of_the_file = of_the_file.unwrap_or_else(|| panic!("the file is not named: {defined}"));
+        of_the_file["version"]
+            .as_str()
+            .expect("a version")
+            .to_owned()
+    };
+    let first = version(&session);
+    whole.ends(&session);
+    let text = format!("id = \"{TILL}\"\nname = \"jars\"\n\n{limits}");
+    std::fs::write(below(&whole.shop(), ".hive/project.toml"), text).expect("the project's file");
+    whole.within("the changed file is read", || {
+        let page = whole.asked("/v1/projects").expect("the projects");
+        page.to_string().contains("\"jars\"")
+    });
+    let session = whole.launch("Count the lids.", turn().to_vec());
+    assert_ne!(version(&session), first, "the file changed in between");
+    whole.ends(&session);
+}
+
 /// With the setting steer off the daemon launches nothing, and the words name the setting. So a home is
 /// never one step from a launch that the person did not turn on.
 #[test]
