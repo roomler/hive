@@ -1215,6 +1215,52 @@ fn a_text_of_a_person_under_a_name_of_hives_is_a_stranger() {
     assert!(!holds_hive(&home));
 }
 
+/// A file of the spool that a power cut left as zeros holds nothing to lose, in the spool alone: setup goes on in such a folder,
+/// and undo takes it away. One that holds a byte of anything else is a person's, also where that stands far behind the zeros.
+#[test]
+fn a_file_of_the_spool_that_holds_zeros_alone_is_nothing_to_lose() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    let mut names = 0;
+    for path in MADE.iter().filter(|path| told_at(path).is_some()) {
+        let told = told_at(path).expect("it is told");
+        let is_of_the_spool = path.starts_with("spool/");
+        for length in [1, 8, 4096] {
+            let bytes = vec![0; length];
+            let is_hives = told(Path::new(path), &bytes);
+            assert_eq!(is_hives, is_of_the_spool, "{path}, {length} zeros");
+        }
+        assert!(
+            !told(Path::new(path), b"\0\0\0\0\0\0\0\0Dear reader"),
+            "{path}"
+        );
+        let (_test, home) = home_of("setup-made-zeros", &[path]);
+        fs::write(home.join(path), [0; 4096]).expect("it is written");
+        assert_eq!(holds_hive(&home), is_of_the_spool, "{path}");
+        if !is_of_the_spool {
+            assert_eq!(below(&strangers(&home)), [*path]);
+            continue;
+        }
+        names += 1;
+        assert_eq!(strangers(&home), Vec::<PathBuf>::new(), "{path}");
+        let taken = take(&home, elsewhere()).expect("nothing holds it up");
+        assert_eq!(taken, Taken::default(), "{path}");
+        assert!(!home.exists(), "{path}");
+    }
+    assert!(names > 10, "{names}");
+
+    // The zeros reach past what is read of a file.
+    let path = "spool/claude-code/open.log";
+    let (_test, home) = home_of("setup-made-zeros-far", &[path]);
+    let mut file = fs::File::create(home.join(path)).expect("a file");
+    file.seek(SeekFrom::Start(16 * 1024 * 1024))
+        .expect("a place in it");
+    file.write_all(b"Dear reader").expect("it is written");
+    drop(file);
+    assert_eq!(below(&strangers(&home)), [path]);
+    assert!(!holds_hive(&home));
+}
+
 /// A link under a name of Hive's is a person's, whatever it leads to.
 #[test]
 fn a_link_is_told_by_no_bytes() {

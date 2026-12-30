@@ -8,6 +8,10 @@
 //!
 //! A kill cuts a file anywhere. So an empty file is Hive's, which holds nothing to lose, and so is one
 //! whose bytes are the beginning of what Hive writes there.
+//!
+//! A power cut can leave a file its length and none of its bytes, which then read as zeros. The daemon
+//! finds no input and no count in such a file of the spool, and keeps nothing of it. So a file of zeros
+//! alone is Hive's in the spool, and holds nothing to lose ([`zeros`]).
 
 use std::fs::{self, File};
 use std::io::Read as _;
@@ -43,14 +47,25 @@ pub(super) fn holds(path: &Path, told: Told) -> bool {
         && told(path, &bytes)
 }
 
+/// Whether a file holds zeros alone, as a power cut leaves it. One of which only the beginning was read
+/// may hold more behind it.
+fn zeros(bytes: &[u8]) -> bool {
+    (bytes.len() as u64) < READ_MOST && bytes.iter().all(|byte| *byte == 0)
+}
+
 /// The frames of the spool: each begins with a mark that no text holds.
 pub(super) fn frames(bytes: &[u8]) -> bool {
-    bytes.starts_with(&MARK) || MARK.starts_with(bytes)
+    bytes.starts_with(&MARK) || MARK.starts_with(bytes) || zeros(bytes)
+}
+
+/// The count of what a session that waits lost.
+pub(super) fn loss(bytes: &[u8]) -> bool {
+    object(bytes, &["lost", "folder", "since"]) || zeros(bytes)
 }
 
 /// The counts of the inputs that the shim dropped, `<reason> <count>` in a line.
 pub(super) fn counts(bytes: &[u8]) -> bool {
-    lines(bytes, |line, cut| {
+    let counts = |line: &str, cut| {
         Dropped::ALL
             .iter()
             .any(|why| match line.strip_prefix(why.word()) {
@@ -61,7 +76,8 @@ pub(super) fn counts(bytes: &[u8]) -> bool {
                     }),
                 None => cut && why.word().starts_with(line),
             })
-    })
+    };
+    zeros(bytes) || lines(bytes, counts)
 }
 
 /// The hash of the last reading of a status line.
@@ -115,7 +131,7 @@ pub(super) fn log(bytes: &[u8]) -> bool {
 
 /// An input of a hook, as the harness gave it: a file of its own in the form of earlier builds.
 pub(super) fn hook(bytes: &[u8]) -> bool {
-    object(bytes, &["hook_event_name", "session_id"])
+    object(bytes, &["hook_event_name", "session_id"]) || zeros(bytes)
 }
 
 /// A body of the store, whose hash is its name: two digits for the folder, and the others.
