@@ -28,9 +28,11 @@
 //! holds is not launched where nothing is left, or where nobody knows how much, since it would start as one that
 //! no budget holds. Once a session has spent what it was given, it takes no prompt.
 //!
-//! What a launch asks of the registry is asked in the check, and whether the seams of the definitions and of
-//! the logins could serve it. The placement is asked in the job, since what it weighs is what the writer holds
-//! then, and after it the workspace, the profile and the account. A seam refuses a launch in words for the
+//! Whether the seams of the definitions and of the logins could serve a launch is asked in the check. The
+//! placement is asked in the job, since what it weighs is what the writer holds then, and after it the
+//! workspace, the profile and the account. The definitions of a run of the launch's own are asked for right
+//! behind the placement: the files may be others at the check, and the record of the run names those by which
+//! the launch was placed. A seam refuses a launch in words for the
 //! person with [`NotLaunched`], and nothing of the launch is recorded. Any other error of a seam is said in
 //! the daemon's log alone, since it may name a folder of the node.
 //!
@@ -205,7 +207,9 @@ pub trait Placing: Send + Sync {
 
 /// The definitions that stand for the runs that launches open: a seam of B11.
 pub trait Runs: Send + Sync {
-    /// The definitions that stand now for a run of `project`, which `run.defined` names.
+    /// The definitions that stand for a run of `project`, which `run.defined` names: those by which its launch was
+    /// placed. They are asked for in the job of the command, right behind [`Placing::place`], so this answers from
+    /// memory.
     fn defined(&self, project: ProjectId) -> io::Result<run::Defined>;
 }
 
@@ -441,8 +445,6 @@ struct OwnRun {
     id: EventId,
     /// The id of the record of its definitions.
     defined_id: EventId,
-    /// The definitions that stand for it.
-    defined: run::Defined,
     /// Who asked for the launch, who owns the run.
     owner: PersonId,
     /// The names that it may take, in the order in which they are tried.
@@ -451,12 +453,13 @@ struct OwnRun {
 
 impl Starts {
     /// The texts of these starts, in their order, in the tree of `fields`, the record of the launch, whose
-    /// first prompt is the body `brief`. A run of its own claims its name first.
+    /// first prompt is the body `brief`. A run of its own, for which `defined` stands, claims its name first.
     fn texts(
         self,
         writing: &mut dyn Writing,
         fields: &EventFields,
         brief: BodyRef,
+        defined: Option<run::Defined>,
     ) -> Result<Vec<String>, StoreError> {
         let Some(id) = fields.run else {
             return Err(StoreError::new("a launch has no run"));
@@ -470,7 +473,7 @@ impl Starts {
             ..fields.clone()
         };
         let mut texts = Vec::new();
-        if let Some(own) = self.run {
+        if let Some((own, defined)) = self.run.zip(defined) {
             let mut held = None;
             for name in own.names {
                 if writing.writer().claim(self.project, &name, id)? == Claim::Held {
@@ -496,11 +499,7 @@ impl Starts {
                 fields.actor.clone(),
                 started.into(),
             ))?);
-            texts.push(text_of(of_the_run(
-                own.defined_id,
-                None,
-                own.defined.into(),
-            ))?);
+            texts.push(text_of(of_the_run(own.defined_id, None, defined.into()))?);
         }
         let started = agent::Started {
             brief: Some(brief),
@@ -979,8 +978,9 @@ impl ToLaunch {
         };
         let refuses = |seam, error| not_launched(seam, error, diagnostics.as_ref());
         let seams = &shared.given.seams;
-        let (Some(placing), Some(workspaces), Some(profiles), Some(logins)) = (
+        let (Some(placing), Some(runs), Some(workspaces), Some(profiles), Some(logins)) = (
             &seams.placement,
+            &seams.runs,
             &seams.workspace,
             &seams.profile,
             &seams.logins,
@@ -997,6 +997,15 @@ impl ToLaunch {
                 }
                 return Ok(Err(refusal));
             }
+        };
+        let defined = match starts
+            .run
+            .as_ref()
+            .map(|_| runs.defined(project))
+            .transpose()
+        {
+            Ok(defined) => defined,
+            Err(error) => return Ok(Err(refuses("definitions of a run", error).0)),
         };
         let cap = match cap_of(placed.left) {
             Ok(cap) => cap,
@@ -1038,7 +1047,7 @@ impl ToLaunch {
             },
             ..starts
         };
-        let mut texts = starts.texts(&mut *deciding, fields, brief)?;
+        let mut texts = starts.texts(&mut *deciding, fields, brief, defined)?;
         for event in &placed.events {
             texts.push(written(event)?);
         }
@@ -1139,9 +1148,7 @@ fn launch_of(
     diagnostics: &Diagnostics,
 ) -> Result<ToLaunch, Answer> {
     let failed = |seam: &str, error| not_launched(seam, error, Some(diagnostics)).0;
-    let (Some(definitions), Some(logins), Some(runs)) =
-        (&seams.definitions, &seams.logins, &seams.runs)
-    else {
+    let (Some(definitions), Some(logins)) = (&seams.definitions, &seams.logins) else {
         return Err(refused("A seam of the launch is missing."));
     };
     let run = match body.run {
@@ -1160,9 +1167,6 @@ fn launch_of(
         (None, Some(Actor::Person { person })) => Some(OwnRun {
             id: EventId::new(asked.at, random()?),
             defined_id: EventId::new(asked.at, random()?),
-            defined: runs
-                .defined(body.project)
-                .map_err(|error| failed("definitions of a run", error))?,
             owner: *person,
             names: names_of(&harness_id, run),
         }),

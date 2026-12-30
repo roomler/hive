@@ -4467,6 +4467,67 @@ fn the_events_of_the_placement_stand_before_the_record_or_alone_where_it_refuses
     }
 }
 
+/// A placement by files that changed since the check of the launch, so often, and the definitions of the files by which it went
+/// last.
+struct ByItsFiles(AtomicUsize);
+
+impl Placing for ByItsFiles {
+    fn place(&self, asked: &ToPlace, deciding: &mut dyn Deciding) -> io::Result<Placed> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Placements(None).place(asked, deciding)
+    }
+}
+
+impl Runs for ByItsFiles {
+    fn defined(&self, _: ProjectId) -> io::Result<run::Defined> {
+        let version = format!("sha256:{:064x}", self.0.load(Ordering::SeqCst));
+        let version = ExternalId::from_reported(&version).expect("a version");
+        Ok(run::Defined {
+            definitions: vec![run::Definition::Router {
+                origin: run::DefinitionOrigin::Shipped {},
+                version: DefinitionVersion::new(version),
+            }],
+        })
+    }
+}
+
+/// The record of a run names the definitions by which its launch was placed, and not those that stood at the check of the
+/// launch, or for the launch before it. A launch that joins a run records none.
+#[test]
+fn the_definitions_of_a_run_are_those_by_which_its_launch_was_placed() {
+    let home = Home::new("launched-part-defined").expect("a folder");
+    let daemon = Daemon::new(home.folder());
+    let files = Arc::new(ByItsFiles(AtomicUsize::new(0)));
+    let mut seams = every_seam(home.folder());
+    seams.placement = Some(Arc::clone(&files) as Arc<dyn Placing>);
+    seams.runs = Some(Arc::clone(&files) as Arc<dyn Runs>);
+    let mut launched = part(seams, home.folder(), &Arc::new(Taken::default()));
+    daemon.start(&mut launched);
+    let body = launch_body("Pick the apples.");
+    let launches = [1, 2].map(|_| {
+        recording(&launched, "sessions.launch", None, &body)
+            .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+    });
+    // The part goes first, so that no launch begins.
+    drop(launched);
+    let store = StoreId::new(hive_core::clock::Draw::given(at(), [12; RANDOM_BYTES]));
+    let mut counting = Counting(MemoryStore::new(store), Vec::new());
+    for launch in launches {
+        let reader = counting.0.reader();
+        decided(&mut counting, reader, |deciding| launch.record(deciding)).expect("a decision");
+    }
+    let named: Vec<serde_json::Value> = (events(&counting.0.reader()).iter())
+        .map(|text| serde_json::from_str::<serde_json::Value>(text).expect("JSON"))
+        .filter(|event| event["kind"] == "run.defined")
+        .map(|event| event["data"]["definitions"][0]["version"].clone())
+        .collect();
+    let placed = [1, 2].map(|times| serde_json::json!(format!("sha256:{times:064x}")));
+    assert_eq!(
+        named, placed,
+        "look at ToLaunch::placed in crates/hive/src/daemon/launched/commands.rs"
+    );
+}
+
 /// A placement under budgets that leave the session this.
 struct Leaves(Left);
 
