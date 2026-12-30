@@ -40,9 +40,10 @@ use hive_store::sqlite::backup::{self, Depth};
 use hive_store::sqlite::local;
 use hive_store::sqlite::schema::{self, NotTaken};
 
-use super::{Given, needs};
+use super::{Given, earlier, needs};
 use crate::daemon::home::{others_may_write, rights_line};
-use crate::doctor::report::{Check, Findings, Id};
+use crate::doctor::report::{Check, Findings, Id, State};
+use crate::setup::past::size;
 use crate::setup::shell::{Shell, quoted_for};
 
 /// The depth below the folder of the bodies that the store writes: `sha256/<two digits>/<file>`.
@@ -50,6 +51,31 @@ pub const BODIES_DEPTH: usize = 3;
 
 /// The most problems of the database that the finding names; `hive db check` names them all.
 pub const PROBLEMS_SAID: usize = 3;
+
+/// The size of the database from which on the checks that go through the store are announced: a read of so much takes
+/// some seconds, and one of several gigabytes half a minute or longer.
+pub const SLOW_FROM: u64 = 256 * 1024 * 1024;
+
+/// Why the check `id` takes longer than some seconds, where the database of the home holds `least` bytes or more: the
+/// quick check reads the whole of it, and the folder of the bodies grows with it. `None` for every other check, and
+/// where the home failed, which these two skip then.
+pub fn slow(given: &Given<'_>, done: &[Check], id: Id, least: u64) -> Option<String> {
+    if !matches!(id, Id::Database | Id::Bodies)
+        || earlier(done, Id::Home).is_some_and(|home| home.state == State::Fail)
+    {
+        return None;
+    }
+    let file = given.home.join(hive_store::sqlite::FILE);
+    let bytes = fs::metadata(file).ok()?.len();
+    (bytes >= least).then(|| match id {
+        Id::Database => format!(
+            "the quick check reads the whole database of {}, which can take a minute or longer",
+            size(bytes)
+        ),
+        _ => "each body that the home keeps is looked at, which can take a minute or longer"
+            .to_owned(),
+    })
+}
 
 /// The first bytes of a database of SQLite.
 pub const MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -212,6 +238,19 @@ pub fn home(given: &Given<'_>, done: &[Check]) -> Check {
             ),
         );
     }
+    rights(home, &mut findings);
+    match local::judge(home, &given.machine.roots()) {
+        Ok(()) => findings.pass("it lies on a local disk and in no synced folder"),
+        Err(not_local) => findings.fail(
+            not_local.to_string(),
+            "stop the daemon with hive daemon uninstall, move the home to a local folder that no sync client copies, set HIVE_HOME to it for every program of the user, and run hive setup",
+        ),
+    }
+    findings.check()
+}
+
+/// Says whether another user may write into `home`, with what mends it, as `hive setup` says it at its end too.
+pub fn rights(home: &Path, findings: &mut Findings) {
     match others_may_write(home) {
         Ok(false) => findings.pass("no other user may write it"),
         Ok(true) => findings.fail(
@@ -228,14 +267,6 @@ pub fn home(given: &Given<'_>, done: &[Check]) -> Check {
             alone(home, "the home"),
         ),
     }
-    match local::judge(home, &given.machine.roots()) {
-        Ok(()) => findings.pass("it lies on a local disk and in no synced folder"),
-        Err(not_local) => findings.fail(
-            not_local.to_string(),
-            "stop the daemon with hive daemon uninstall, move the home to a local folder that no sync client copies, set HIVE_HOME to it for every program of the user, and run hive setup",
-        ),
-    }
-    findings.check()
 }
 
 /// The check `database`.
@@ -455,6 +486,26 @@ fn walk(folder: &Path, depth: usize, walked: &mut Walked) -> Result<(), Unread> 
 
 #[cfg(test)]
 mod tests {
+    /// A check that goes through the store is announced from a size of the database on, and no other one is.
+    #[test]
+    fn a_large_database_announces_the_checks_that_read_it() {
+        let home = hive_testkit::runner::home::Home::new("doctor-slow").expect("a home");
+        let machine = crate::doctor::testing::Fake::in_folder(home.folder());
+        let given = machine.given(home.folder());
+        let says = |done: &[Check], id| slow(&given, done, id, 2_000);
+        assert_eq!(says(&[], Id::Database), None, "no database is there");
+        let file = home.folder().join(hive_store::sqlite::FILE);
+        fs::write(&file, vec![0; 1_999]).expect("a small file");
+        assert_eq!(says(&[], Id::Database), None, "a small one");
+        fs::write(&file, vec![0; 2_000]).expect("a large file");
+        let database = says(&[], Id::Database).expect("it is announced");
+        assert!(database.contains("2.0 KB"), "{database}");
+        assert!(says(&[], Id::Bodies).is_some());
+        assert_eq!(says(&[], Id::Spool), None);
+        let failed = [Check::fail(Id::Home, "others may write it", "mend it")];
+        assert_eq!(says(&failed, Id::Database), None, "it skips");
+    }
+
     use std::path::PathBuf;
 
     use hive_core::clock::{SeededEntropy, SimulatedClock, draw};

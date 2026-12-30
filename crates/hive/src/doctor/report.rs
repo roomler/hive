@@ -201,6 +201,33 @@ impl Check {
             advice: given(advice.into()),
         }
     }
+
+    /// Its lines in the text of the report ([`Report::text`]), whose names are `width` wide.
+    pub fn lines(&self, width: usize) -> String {
+        let id = self.id.to_string();
+        let mut text = format!("{}  {id:<width$}  {}\n", self.state, printable(&self.says));
+        if let Some(advice) = (self.advice.as_deref()).filter(|_| self.state != State::Pass) {
+            text.push_str(&format!("      {:width$}  {}\n", "", printable(advice)));
+        }
+        text
+    }
+}
+
+/// The line that says before the check `id` ends that it takes long, and why. It stands in the text alone.
+pub fn waits(id: Id, why: &str, width: usize) -> String {
+    let id = id.to_string();
+    format!("wait  {id:<width$}  {}\n", printable(why))
+}
+
+/// The first line of the text of the report.
+pub fn head(hive: &str, system: System) -> String {
+    format!("hive doctor {hive} on {}\n", system_name(system))
+}
+
+/// How wide the names of these checks are in the text of the report.
+pub fn width_of(ids: impl IntoIterator<Item = Id>) -> usize {
+    let widths = ids.into_iter().map(|id| id.to_string().len());
+    widths.max().unwrap_or(0)
 }
 
 /// The advice of a finding, `None` where it is empty, so that the JSON leaves it out.
@@ -328,30 +355,17 @@ impl Report {
     /// below a finding that is not `pass`; the last line says how many warned and failed. A sign of a
     /// name that would move the text of the terminal is shown as its escape.
     pub fn text(&self) -> String {
-        let width = self
-            .checks
-            .iter()
-            .map(|check| check.id.to_string().len())
-            .max()
-            .unwrap_or(0);
-        let mut text = format!(
-            "hive doctor {} on {}\n",
-            self.hive,
-            system_name(self.system)
-        );
+        let width = width_of(self.checks.iter().map(|check| check.id));
+        let mut text = head(&self.hive, self.system);
         for check in &self.checks {
-            let id = check.id.to_string();
-            let says = printable(&check.says);
-            text.push_str(&format!("{}  {id:<width$}  {says}\n", check.state));
-            if let Some(advice) = check
-                .advice
-                .as_deref()
-                .filter(|_| check.state != State::Pass)
-            {
-                let advice = printable(advice);
-                text.push_str(&format!("      {:width$}  {advice}\n", ""));
-            }
+            text.push_str(&check.lines(width));
         }
+        text.push_str(&self.last_line());
+        text
+    }
+
+    /// The last line of the text: whether the report is green, and how many checks failed and warned.
+    pub fn last_line(&self) -> String {
         let count = |state: State| {
             self.checks
                 .iter()
@@ -359,12 +373,8 @@ impl Report {
                 .count()
         };
         let (failed, warned) = (count(State::Fail), count(State::Warn));
-        if self.green {
-            text.push_str(&format!("green: {failed} failed, {warned} warned\n"));
-        } else {
-            text.push_str(&format!("not green: {failed} failed, {warned} warned\n"));
-        }
-        text
+        let green = if self.green { "green" } else { "not green" };
+        format!("{green}: {failed} failed, {warned} warned\n")
     }
 }
 

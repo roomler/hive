@@ -11,6 +11,10 @@
 //! | 1 | a check failed |
 //! | 2 | the words are wrong |
 //!
+//! The text form says each check as it ends, and before a check that takes longer than some seconds that it takes
+//! long, so that nobody takes a doctor that reads a large database for one that hangs. With `--json` the report
+//! comes whole at the end.
+//!
 //! A daemon that does not run is a failed check, and not the code 3 of the command line, since
 //! the doctor is what a person runs to learn why.
 //!
@@ -30,9 +34,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use super::checks::harness::{PROJECT, usual};
-use super::checks::{self, Given};
+use super::checks::{self, Given, Step};
 use super::machine::Machine;
-use super::report::{Id, Report};
+use super::report::{self, Id, Report};
 use crate::cli::code::Code;
 use crate::cli::words::{Command, Kind, Run, Streams, Value, Word};
 use crate::setup::harness::{self, Profile};
@@ -204,11 +208,28 @@ fn beside(machine: &dyn Machine, read: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Runs the doctor on a machine, for the home that the command line found, and prints the report
-/// in the form asked.
+/// in the form asked: the text as the checks end, and the JSON at the end.
 pub fn run(machine: &dyn Machine, home: &Path, asked: &Asked, output: &mut dyn Write) -> ExitCode {
     let given = given(machine, home, asked);
-    let report = checks::run(&given, &asked.only);
-    print(&report, asked.json, output)
+    if asked.json {
+        let report = checks::run(&given, &asked.only);
+        return print(&report, true, output);
+    }
+    let ids = Id::ALL.into_iter();
+    let width = report::width_of(ids.filter(|id| asked.only.is_empty() || asked.only.contains(id)));
+    let mut say = |text: &str| {
+        let _ = output.write_all(text.as_bytes());
+        let _ = output.flush();
+    };
+    say(&report::head(given.hive, machine.system()));
+    let report = checks::run_told(&given, &asked.only, &mut |step| {
+        say(&match step {
+            Step::Slow(id, why) => report::waits(id, &why, width),
+            Step::Done(check) => check.lines(width),
+        });
+    });
+    say(&report.last_line());
+    code(&report)
 }
 
 /// Prints a report in the form asked, and gives its code.
@@ -216,6 +237,11 @@ pub fn print(report: &Report, json: bool, output: &mut dyn Write) -> ExitCode {
     let text = if json { report.json() } else { report.text() };
     let _ = output.write_all(text.as_bytes());
     let _ = output.flush();
+    code(report)
+}
+
+/// The code of a report.
+fn code(report: &Report) -> ExitCode {
     if report.green {
         ExitCode::SUCCESS
     } else {
@@ -363,6 +389,47 @@ mod tests {
             help.contains(USAGE.trim_end()),
             "the usage is the help's: {help}"
         );
+    }
+
+    /// An output that keeps what it held at each flush.
+    #[derive(Default)]
+    struct Flushed(Vec<u8>, Vec<usize>);
+
+    impl Write for Flushed {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.1
+                .push(self.0.iter().filter(|byte| **byte == b'\n').count());
+            Ok(())
+        }
+    }
+
+    /// The text is written as the checks end, and is the text of the whole report. The JSON comes at once.
+    #[test]
+    fn the_text_is_written_check_by_check_and_the_json_whole() {
+        let folder = std::env::temp_dir();
+        let machine = Fake::in_folder(&folder);
+        let home = folder.join("a home that is not there");
+        let only = vec![Id::Home, Id::Clock, Id::LongPaths];
+        let mut asked = Asked {
+            only: only.clone(),
+            ..Asked::default()
+        };
+        let whole = checks::run(&given(&machine, &home, &asked), &only);
+        let mut text = Flushed::default();
+        assert_eq!(run(&machine, &home, &asked, &mut text), code(&whole));
+        assert_eq!(String::from_utf8(text.0).expect("text"), whole.text());
+        // The first line, the home with its advice, two checks of a line, and the last line.
+        assert_eq!(text.1, [1, 3, 4, 5, 6], "{}", whole.text());
+        asked.json = true;
+        let mut json = Flushed::default();
+        assert_eq!(run(&machine, &home, &asked, &mut json), code(&whole));
+        assert_eq!(String::from_utf8(json.0).expect("text"), whole.json());
+        assert_eq!(json.1, [1], "one line, at once");
     }
 
     #[test]
