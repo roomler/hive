@@ -6,7 +6,8 @@
 //!
 //! An install is made in folders of the test alone ([`seeded::Clean`]): the person's path,
 //! profile, logon entries and configuration of Claude Code are never read for a fact of the test,
-//! and never written. Where an install needs a running daemon, the daemon of this build serves its
+//! and never written. On Windows the program itself, which three tests here start, asks the key of the
+//! user for a policy of Claude Code: they take whatever the check of the hooks says of it. Where an install needs a running daemon, the daemon of this build serves its
 //! home, as the tests of the test kit start it, and stops when the install drops.
 
 mod allowed;

@@ -2,7 +2,7 @@
 //! by it where a launch alone is refused.
 
 use hive::cli::client::{Client, WAIT};
-use hive::daemon::paths::STEER_ON;
+use hive::daemon::paths::{STEER_OFF, STEER_ON};
 use hive::doctor::report::{Check, Id, State};
 
 use super::seeded::{Clean, Put};
@@ -20,7 +20,8 @@ fn of(clean: &Clean, id: Id) -> Check {
 }
 
 /// What refuses a launch alone breaks nothing for who only observes: it warns while steer is off and fails once it
-/// is on. What keeps Hive's hooks from running fails in both.
+/// is on, or will be from the next start of the daemon on, until the person turns it off, which holds at once. What
+/// keeps Hive's hooks from running fails in each.
 #[test]
 fn what_refuses_a_launch_alone_fails_once_steer_is_on() {
     let clean = Clean::new(true, Put::Linked);
@@ -37,10 +38,16 @@ fn what_refuses_a_launch_alone_fails_once_steer_is_on() {
         })
     };
     assert_eq!(states(), [State::Warn, State::Fail], "steer is off");
-    let client = Client::find(&clean.home()).expect("the daemon of the home");
-    let turned = client.ask("POST", STEER_ON, b"", WAIT).expect("an answer");
-    assert_eq!(turned.status, 200, "the person turns steer on");
-    assert_eq!(states(), [State::Fail, State::Fail], "steer is on");
+    let turn = |path: &str| {
+        let client = Client::find(&clean.home()).expect("the daemon of the home");
+        let turned = client.ask("POST", path, b"", WAIT).expect("an answer");
+        assert_eq!(turned.status, 200, "the person turns steer: {path}");
+    };
+    turn(STEER_ON);
+    let on = [State::Fail, State::Fail];
+    assert_eq!(states(), on, "steer is on from the next start on");
+    turn(STEER_OFF);
+    assert_eq!(states(), [State::Warn, State::Fail], "steer is off again");
 }
 
 /// A turn holds from the next start of the daemon on, and the check warns until then. It says

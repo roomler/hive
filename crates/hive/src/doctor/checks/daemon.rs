@@ -212,7 +212,13 @@ pub(super) fn steers(given: &Given<'_>) -> bool {
     let Ok(answered) = ask(given, Id::Daemon, "GET", STEER, b"") else {
         return false;
     };
-    let said: serde_json::Value = serde_json::from_slice(&answered.body).unwrap_or_default();
+    is_on(&answered.body)
+}
+
+/// Whether the daemon says in `body` that steer is on in it, or that it will be from its next start on: then Hive
+/// starts sessions, now or after that start.
+fn is_on(body: &[u8]) -> bool {
+    let said: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
     ["holds", "next"]
         .iter()
         .any(|name| said.get(name).and_then(serde_json::Value::as_bool) == Some(true))
@@ -503,6 +509,24 @@ mod tests {
     use super::*;
     use crate::doctor::report::State;
     use crate::doctor::testing::Fake;
+
+    /// Steer counts as on while the daemon that runs holds it, also where the next start will not, and the other way
+    /// round. An answer that says nothing of it counts as off.
+    #[test]
+    fn steer_counts_as_on_now_or_from_the_next_start() {
+        for (holds, next, on) in [
+            (true, true, true),
+            (true, false, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            let body = serde_json::json!({"holds": holds, "next": next}).to_string();
+            assert_eq!(is_on(body.as_bytes()), on, "{body}");
+        }
+        for body in ["", "{}", r#"{"holds": "true"}"#] {
+            assert!(!is_on(body.as_bytes()), "{body}");
+        }
+    }
 
     /// A home whose daemon is in its start is no home without one: the check says how far it is, and
     /// the checks that need its answer skip. The word of a process that is gone counts for nothing.

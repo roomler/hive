@@ -25,8 +25,13 @@
 //!   where the setting steer of the home is on, and a `warn` where it is off or no daemon says how it stands: who
 //!   only observes has nothing broken.
 //!   A project's settings whose `statusLine` takes the place of Hive's are a
-//!   `warn` that names the file. A profile is no project: in the user's home folder, where a
-//!   terminal starts, the `.claude/settings.json` is the profile's own, and is read as that alone.
+//!   `warn` that names the file. In the user's home folder, where a terminal starts, the
+//!   `.claude/settings.json` is a profile, and the harness reads it as the settings of a project too. Where it is one of
+//!   the profiles that the check is asked for, it is read as that alone, and otherwise as the project's, as a launch
+//!   there reads it. Where a link leads it to another machine, a launch there is refused in either case, and that is
+//!   said beside what the profile says. One refusal is left unsaid on purpose, with steer on too: a launch in the folder
+//!   whose `.claude` is a profile of the person is refused over the `apiKeyHelper` of that profile, which is the
+//!   key of their own login and refuses nothing in any other folder.
 //!   In each profile, every point of
 //!   `hive_claude::hooks::point::HookPoint::READ` (by its name, as `crate::setup::joins::read_points`
 //!   gives them) holds a handler that
@@ -229,21 +234,23 @@ pub fn harness(given: &Given<'_>, done: &[Check]) -> Check {
     findings.check()
 }
 
-/// Whether the folder `.claude` in `here` is a profile of the person: one that the checks read, one
-/// of the record, or the one of the environment, which is the one of the user's folder where no
-/// variable names another. Where one does, the harness reads the one of the user's folder as the
-/// settings of a project. Two spellings of a folder, and a folder reached through a link, are one.
-fn is_profile(given: &Given<'_>, folder: &Path) -> bool {
+/// Whether `folder` is one of the profiles that the check is asked for, whose settings it judges as those of a profile.
+/// Two spellings of a folder, and a folder reached through a link, are one.
+fn is_asked_for(given: &Given<'_>, folder: &Path) -> bool {
+    given.profiles.iter().any(|profile| is_the(profile, folder))
+}
+
+/// Whether `folder` is a profile of the person that the check may not be asked for: one of the record, the one of the
+/// environment, or the one of the user's folder.
+fn is_the_persons(given: &Given<'_>, folder: &Path) -> bool {
     let recorded = given
         .record
         .as_ref()
         .map_or(&[][..], |record| record.profiles());
-    given
-        .profiles
-        .iter()
-        .chain(recorded)
-        .cloned()
+    let user = given.machine.user().map(|user| user.join(PROJECT));
+    (recorded.iter().cloned())
         .chain(usual(given.machine))
+        .chain(user)
         .any(|profile| is_the(&profile, folder))
 }
 
@@ -527,13 +534,13 @@ fn of_the_project(
     findings: &mut Findings,
 ) -> Vec<PathBuf> {
     let folder = here.join(PROJECT);
-    // The settings of a profile are read as the profile's. A `settings.local.json` is no file of a
-    // profile: the harness reads one for the sessions of its folder alone.
-    let is_profile = is_profile(given, &folder);
-    // Where the variable names another profile, the harness reads the one of the user's folder
-    // here as the settings of a project. It is the user's own all the same: its status line and the key of
-    // its login are no project's, and hooks that it turns off are off.
-    let users = (given.machine.user()).is_some_and(|user| is_the(&user.join(PROJECT), &folder));
+    // The settings of a profile that the check is asked for are read as the profile's. A `settings.local.json` is no
+    // file of a profile: the harness reads one for the sessions of its folder alone.
+    let is_asked_for = is_asked_for(given, &folder);
+    // Every other profile here, as the one of the user's folder where the person named another, is read as the
+    // settings of a project, as a session of the profile asked for reads it. It is the person's own all the same: its
+    // status line and the key of its login are no project's, and hooks that it turns off are off.
+    let is_persons = is_the_persons(given, &folder);
     let file = |at: Where| match at {
         Where::Project => Some(below(here, OF_PROJECT)),
         Where::Local => Some(below(here, LOCAL)),
@@ -554,10 +561,10 @@ fn of_the_project(
             None
         })
     };
-    let project = if is_profile {
-        None
-    } else {
-        read(settings_file(here, OF_PROJECT, Where::Project))
+    let project = match settings_file(here, OF_PROJECT, Where::Project) {
+        // What it holds, and that it does not read, is said of the profile.
+        Ok(_) | Err(Refused::Unread(_)) if is_asked_for => None,
+        other => read(other),
     };
     let local = read(settings_file(here, LOCAL, Where::Local));
     let root_local = read(of_root(here));
@@ -581,14 +588,15 @@ fn of_the_project(
             | Refused::Overridden(at, _) => Some(*at),
             _ => None,
         };
-        // The key of the login in the user's own folder.
-        let is_own = users && why == Refused::Helper(Where::Project);
+        // The key of the person's own login.
+        let is_own = is_persons && why == Refused::Helper(Where::Project);
         if !is_own {
             let file = at.and_then(file);
             let on = "in this folder";
             let named = file.as_deref().or(Some(here));
             refused(findings, launches, (&why, on), named);
-            said.extend(file);
+            // Nothing was said yet of what stands where a link leads, which a profile reads all the same.
+            said.extend(file.filter(|_| !matches!(why, Refused::Away(_))));
         }
     }
     for (at, text) in lines {
@@ -602,7 +610,8 @@ fn of_the_project(
                     .and_then(Value::as_str)
                     .is_some_and(|line| Known::default().runs_in_line(line))
             });
-        if let Some(file) = file(at).filter(|_| own && !users) {
+        let is_own = is_persons && at == Where::Project;
+        if let Some(file) = file(at).filter(|_| own && !is_own) {
             findings.warn(
                 format!("the project's {} sets a status line of its own, which takes the place of Hive's in that project", file.display()),
                 format!("take statusLine out of {}, where the project does not need its own", file.display()),
@@ -695,6 +704,13 @@ fn profile_hooks(
 ) {
     let file = profile.join(SETTINGS);
     let words = words_of(given, profile);
+    // Whether something was said of this file of the profile as one of the project, in whatever way the folder is spelled.
+    let is_said = |name: &str| {
+        said.iter().any(|one| {
+            one.file_name().is_some_and(|file| file == name)
+                && one.parent().is_some_and(|folder| is_the(folder, profile))
+        })
+    };
     if !profile.is_dir() {
         // `hive setup claude` refuses a folder that is not there: Claude Code makes it.
         if claude(given.machine).is_some() {
@@ -729,7 +745,7 @@ fn profile_hooks(
     // which the home of Hive or the profile lies has settings of its own, which are none of the profile.
     let say = |findings: &mut Findings, name: &str, at: Where| {
         let file = profile.join(name);
-        if said.contains(&file) {
+        if is_said(name) {
             return;
         }
         let whys = match of_profile(&file, at) {
@@ -750,6 +766,8 @@ fn profile_hooks(
     say(findings, SERVED, Where::Served);
     let profile_settings = match settings(&file) {
         None => Value::Null,
+        // That it does not read was said already.
+        Some(Err(_)) if is_said(SETTINGS) => return,
         Some(Err(error)) => {
             findings.fail(
                 format!("{} does not read as JSON: {error}", file.display()),
@@ -932,6 +950,7 @@ mod tests {
     use crate::daemon::diagnostics::Diagnostics;
     use crate::daemon::watch::{Start, Watched};
     use crate::doctor::testing::Fake;
+    use crate::setup::record::HarnessDone;
 
     /// A folder of one test, removed at its end.
     struct Folder(PathBuf);
@@ -1210,6 +1229,10 @@ mod tests {
         /// The folder that the doctor runs in, below the root of its checkout.
         project: PathBuf,
         of_policy: PathBuf,
+        /// The profiles that Hive was not asked for.
+        beside: Vec<PathBuf>,
+        /// The profiles of the record of setup.
+        recorded: Vec<PathBuf>,
     }
 
     /// Settings of one source, and what they do.
@@ -1257,6 +1280,8 @@ mod tests {
                 profile,
                 project,
                 of_policy,
+                beside: Vec::new(),
+                recorded: Vec::new(),
             }
         }
 
@@ -1325,6 +1350,14 @@ mod tests {
             .to_vec()
         }
 
+        /// Goes to the user's folder, where a terminal starts, and gives the settings of the profile there.
+        fn go_to_the_user(&mut self) -> PathBuf {
+            let user = self.folder.0.clone();
+            fs::create_dir_all(user.join(PROJECT)).expect("the user's profile");
+            self.machine.here = user;
+            below(&self.machine.here, OF_PROJECT)
+        }
+
         /// Puts these settings in their files, over those that setup wrote in the profile's. `false` where two of them
         /// cannot stand in one file.
         fn put(&self, all: &[(&Path, &str)]) -> bool {
@@ -1366,8 +1399,13 @@ mod tests {
                 self.machine.policy = Ok(fs::read_to_string(&self.of_policy).ok());
             }
             let mut given = self.machine.given(&self.home);
-            given.record = Some(crate::doctor::testing::record(&self.program));
+            let mut record = crate::doctor::testing::record(&self.program);
+            record.harness = HarnessDone::Claude {
+                profiles: self.recorded.clone(),
+            };
+            given.record = Some(record);
             given.profiles = vec![self.profile.clone()];
+            given.beside = self.beside.clone();
             hooks_where(&given, &|| steers)
         }
 
@@ -1404,10 +1442,31 @@ mod tests {
     /// The doctor has no list of its own: for each source, what a launch refuses is said in the words of the launch
     /// with the file, and what it lets through is not said. What keeps Hive's hooks from running fails in every
     /// home, and what refuses a launch alone fails where steer is on and warns where it is off. No value is said.
+    ///
+    /// So it is in the user's folder, whose profile is another one than the check is asked for, as with `--config-dir`:
+    /// a launch there reads it as the settings of a project.
     #[test]
     fn the_doctor_says_what_a_launch_refuses_and_nothing_else() {
         let mut bench = Bench::new("as-a-launch");
-        for (file, text, expected) in bench.rows() {
+        let project = bench.project.clone();
+        let mut rows: Vec<(PathBuf, Row)> = (bench.rows().into_iter())
+            .map(|row| (project.clone(), row))
+            .collect();
+        let of_user = bench.go_to_the_user();
+        let user = bench.machine.here.clone();
+        for (text, does) in [
+            (OFF, HOOKS_AWAY),
+            (UNHOOKED, HOOKS_AWAY),
+            (BROKEN, HOOKS_AWAY),
+            ("[]", HOOKS_AWAY),
+            (MODEL, LAUNCH_ALONE),
+            (WATCHED, LAUNCH_ALONE),
+            ("{}", NOTHING),
+        ] {
+            rows.push((user.clone(), (of_user.clone(), text, does)));
+        }
+        for (here, (file, text, expected)) in rows {
+            bench.machine.here = here;
             let put = [(file.as_path(), text)];
             assert!(bench.put(&put), "{text}");
             let at = format!("{}: {text}", file.display());
@@ -1574,19 +1633,26 @@ mod tests {
         }
         fs::remove_dir(&shared).expect("removed");
         fs::remove_file(&local).expect("removed");
-        // The `.git` of the project does not read: a warning by itself, and what turns the hooks off beside it fails.
+        // The `.git` of the project does not read, or it leads to where nobody can tell, as one that names no path does:
+        // a warning by itself, and what turns the hooks off beside it fails.
         let git = bench.project.join(".git");
-        fs::write(&git, vec![b'x'; 2_000_000]).expect("a file that is no file of git");
-        let why = bench.launch().expect("a launch is refused").to_string();
-        let alone = bench.check(false);
-        assert_eq!(alone.state, State::Warn, "{alone:?}");
-        assert!(alone.says.contains(&why), "{alone:?}");
-        assert!(bench.put(&[(&shared, OFF)]));
-        let both = bench.check(false);
-        assert_eq!(both.state, State::Fail, "{both:?}");
-        assert!(both.says.contains(&why), "{both:?}");
-        fs::remove_file(&git).expect("removed");
-        fs::remove_file(&shared).expect("removed");
+        for (text, expected) in [
+            (vec![b'x'; 2_000_000], Refused::UnreadGit),
+            (b"gitdir:".to_vec(), Refused::Elsewhere),
+        ] {
+            fs::write(&git, text).expect("a file that is no file of git");
+            assert_eq!(bench.launch(), Some(expected.clone()));
+            let why = expected.to_string();
+            let alone = bench.check(false);
+            assert_eq!(alone.state, State::Warn, "{alone:?}");
+            assert!(alone.says.contains(&why), "{alone:?}");
+            assert!(bench.put(&[(&shared, OFF)]));
+            let both = bench.check(false);
+            assert_eq!(both.state, State::Fail, "{both:?}");
+            assert!(both.says.contains(&why), "{both:?}");
+            fs::remove_file(&git).expect("removed");
+            fs::remove_file(&shared).expect("removed");
+        }
         // A folder stands in the place of the copy of what a server manages.
         fs::create_dir_all(&served).expect("a folder");
         let alone = bench.check(false);
@@ -1632,20 +1698,194 @@ mod tests {
         }
     }
 
-    /// Where the variable names another profile, the key of the login in the user's own folder is no project's.
+    /// The one refusal of a launch that the doctor leaves unsaid on purpose: the key of the login in the user's own
+    /// folder is no project's, whether the check is asked for that profile or for another.
     #[test]
     fn the_key_of_the_login_in_the_users_own_folder_is_not_said() {
         let mut bench = Bench::new("own-helper");
-        let user = bench.folder.0.clone();
-        fs::create_dir_all(user.join(PROJECT)).expect("the user's profile");
-        fs::write(user.join(PROJECT).join(SETTINGS), HELPED).expect("a file");
+        let of_user = bench.go_to_the_user();
+        let mut settings = set_up(&bench.program, &bench.home);
+        assert!(laid_over(&mut settings, HELPED));
+        fs::write(&of_user, settings.to_string()).expect("a file");
+        let users = bench.machine.here.join(PROJECT);
         let named = bench.profile.clone();
-        bench.machine.set(CONFIG_VAR, &named);
-        bench.machine.here = user;
-        for steers in [false, true] {
-            let check = bench.check(steers);
-            assert_eq!(check.state, State::Pass, "{check:?}");
+        for (profile, variable) in [(&users, None), (&named, None), (&named, Some(&named))] {
+            bench.profile = profile.clone();
+            if let Some(variable) = variable {
+                bench.machine.set(CONFIG_VAR, variable);
+            }
+            assert_eq!(bench.launch(), Some(Refused::Helper(Where::Project)));
+            for steers in [false, true] {
+                let check = bench.check(steers);
+                assert_eq!(check.state, State::Pass, "{check:?}");
+            }
         }
+    }
+
+    /// At the root of a checkout the local settings of the folder are those of the root, and are said as one file.
+    #[test]
+    fn at_the_root_of_a_checkout_each_refusal_is_said_once() {
+        let mut bench = Bench::new("at-the-root");
+        bench.machine.here = bench.folder.0.join("checkout");
+        let local = below(&bench.machine.here, LOCAL);
+        for text in [OFF, MODEL, BROKEN] {
+            assert!(bench.put(&[(&local, text)]), "{text}");
+            let why = bench.launch().expect("a launch is refused").to_string();
+            let check = bench.check(false);
+            assert!(check.says.contains(&why), "{text}: {check:?}");
+            let times = check.says.matches(&local.display().to_string()).count();
+            assert_eq!(times, 1, "{text}: {check:?}");
+        }
+    }
+
+    /// The profile of the user's folder is read as a project's there and as a profile beside, and what it refuses is
+    /// said once, and as bad as it is for the profile that the check is asked for, however its folder is spelled.
+    #[test]
+    fn a_file_that_was_said_as_the_projects_is_not_said_again_as_a_profiles() {
+        let mut bench = Bench::new("said-already");
+        let of_user = bench.go_to_the_user();
+        let user = bench.machine.here.clone();
+        let mut off = set_up(&bench.program, &bench.home);
+        assert!(laid_over(&mut off, OFF));
+        for beside in [user.join(PROJECT), bench.home.join("..").join(PROJECT)] {
+            bench.beside = vec![beside];
+            for (text, words) in [
+                (off.to_string(), "turns every hook off"),
+                (BROKEN.to_owned(), "does not read as JSON"),
+            ] {
+                fs::write(&of_user, &text).expect("a file");
+                let check = bench.check(false);
+                assert_eq!(check.state, State::Fail, "{check:?}");
+                assert_eq!(check.says.matches(words).count(), 1, "{words}: {check:?}");
+            }
+        }
+    }
+
+    /// In the user's folder the profile there is judged as a profile where the check is asked for it, and not as the
+    /// settings of a project. One file of a profile beside that was said hides nothing of the other.
+    #[test]
+    fn a_profile_asked_for_is_said_as_one_and_each_file_by_itself() {
+        let mut bench = Bench::new("as-a-profile");
+        let of_user = bench.go_to_the_user();
+        let users = bench.machine.here.join(PROJECT);
+        let mut off = set_up(&bench.program, &bench.home);
+        assert!(laid_over(&mut off, OFF));
+        fs::write(&of_user, off.to_string()).expect("a file");
+        let other = std::mem::replace(&mut bench.profile, users.clone());
+        let asked = bench.check(false);
+        assert!(asked.says.contains("on this profile"), "{asked:?}");
+        assert!(!asked.says.contains("in this folder"), "{asked:?}");
+        bench.profile = other;
+        bench.beside = vec![users.clone()];
+        fs::write(users.join(SERVED), MODEL).expect("a file");
+        let both = bench.check(false);
+        for file in [of_user, users.join(SERVED)] {
+            let named = format!("{}: Hive would start", file.display());
+            assert_eq!(both.says.matches(&named).count(), 1, "{both:?}");
+        }
+    }
+
+    /// In a checkout whose `.claude` is a profile of the person, the status line and the key of the login there are the
+    /// person's own. Its settings.local.json is no file of a profile, and a status line there is said.
+    #[test]
+    fn a_checkout_that_holds_a_profile_says_the_status_line_of_its_local_settings() {
+        let mut bench = Bench::new("profile-in-a-checkout");
+        let held = bench.project.join(PROJECT);
+        let mut own = set_up(&bench.program, &bench.home);
+        own["statusLine"]["command"] = json!("own");
+        assert!(laid_over(&mut own, HELPED));
+        fs::write(held.join(SETTINGS), own.to_string()).expect("a file");
+        let words = "sets a status line of its own";
+        // The profile is one of the record, and the check is asked for another.
+        bench.recorded = vec![held.clone()];
+        let recorded = bench.check(true);
+        assert_eq!(recorded.state, State::Pass, "{recorded:?}");
+        let local = below(&bench.project, LOCAL);
+        fs::write(&local, r#"{"statusLine": {"command": "own"}}"#).expect("a file");
+        let other = std::mem::replace(&mut bench.profile, held);
+        for profile in [bench.profile.clone(), other] {
+            bench.profile = profile;
+            let check = bench.check(false);
+            assert_eq!(check.state, State::Warn, "{check:?}");
+            let named = format!("{} {words}", local.display());
+            assert_eq!(check.says.matches(&named).count(), 1, "{check:?}");
+        }
+    }
+
+    /// Puts a link at `link` to the folder `to` of this machine, whose text says no place that Hive asks for, as one
+    /// to a share says none, and which reads all the same. `false` on macOS, where no such text is known.
+    fn led_elsewhere(link: &Path, to: &Path) -> bool {
+        #[cfg(target_os = "linux")]
+        std::os::unix::fs::symlink(format!("/proc/self/root{}", to.display()), link)
+            .expect("a link is made");
+        #[cfg(windows)]
+        {
+            let to = format!(r"\\?\GLOBALROOT\DosDevices\{}", to.display());
+            let made = std::process::Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(link)
+                .arg(to)
+                .output()
+                .expect("mklink runs");
+            assert!(made.status.success(), "a junction is made: {made:?}");
+        }
+        #[cfg(target_os = "macos")]
+        let _ = (link, to);
+        !cfg!(target_os = "macos")
+    }
+
+    /// Settings of a profile that a link leads to another machine refuse a launch in the folder that holds it, whether
+    /// the check is asked for that profile or for another, and what stands there is said of the profile as well.
+    #[test]
+    fn a_profile_that_a_link_leads_elsewhere_is_said_in_its_folder() {
+        let mut bench = Bench::new("led-elsewhere");
+        let kept = bench.folder.0.join("kept");
+        let users = bench.folder.0.join(PROJECT);
+        fs::create_dir_all(&kept).expect("a folder");
+        let set = set_up(&bench.program, &bench.home);
+        fs::write(kept.join(SETTINGS), set.to_string()).expect("a file");
+        if !led_elsewhere(&users, &kept) {
+            return;
+        }
+        bench.machine.here = bench.folder.0.clone();
+        let why = Refused::Away(Where::Project);
+        let other = std::mem::replace(&mut bench.profile, users.clone());
+        assert_eq!(bench.launch(), Some(why.clone()));
+        for (steers, state) in [(false, State::Warn), (true, State::Fail)] {
+            let check = bench.check(steers);
+            assert_eq!(check.state, state, "{check:?}");
+            assert_eq!(check.says.matches(&why.to_string()).count(), 1, "{check:?}");
+        }
+        bench.profile = other;
+        bench.beside = vec![users];
+        let mut off = set;
+        assert!(laid_over(&mut off, OFF));
+        fs::write(kept.join(SETTINGS), off.to_string()).expect("a file");
+        assert_eq!(bench.launch(), Some(why.clone()));
+        let both = bench.check(false);
+        for words in [why.to_string().as_str(), "turns every hook off"] {
+            assert_eq!(both.says.matches(words).count(), 1, "{words}: {both:?}");
+        }
+    }
+
+    /// A folder whose path can be read in more than one way is refused for each of its files in the same words, which
+    /// are said once. One whose name ends in a blank is such a folder on Windows, and a plain one elsewhere.
+    #[test]
+    fn a_folder_of_two_ways_is_said_once() {
+        let mut bench = Bench::new("two-ways");
+        // Windows keeps the blank in this form of a path alone.
+        let start = if cfg!(windows) { r"\\?\" } else { "" };
+        let mut here = std::ffi::OsString::from(start);
+        here.push(bench.folder.0.join("blank "));
+        bench.machine.here = PathBuf::from(here);
+        fs::create_dir(&bench.machine.here).expect("a folder whose name ends in a blank");
+        let expected = cfg!(windows).then_some(Refused::Unsure);
+        assert_eq!(bench.launch(), expected);
+        let check = bench.check(false);
+        let times = check.says.matches(&Refused::Unsure.to_string()).count();
+        let found = (check.state, times);
+        let said = expected.map_or((State::Pass, 0), |_| (State::Warn, 1));
+        assert_eq!(found, said, "{check:?}");
     }
 
     /// Every source is said, where a launch says the first alone, and a profile that Hive was not asked for warns
