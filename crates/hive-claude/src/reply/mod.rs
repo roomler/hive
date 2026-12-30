@@ -5,7 +5,7 @@
 //! | Point (hook) | What an answer may do | The reply |
 //! |---|---|---|
 //! | `PromptSubmitted` (`UserPromptSubmit`) | refuse, hold, add context | refused or held: `{"decision":"block","reason":R}`; context: `hookSpecificOutput.additionalContext` |
-//! | `ToolAboutToRun` (`PreToolUse`) | refuse, hold, rewrite, add context | refused: `permissionDecision` `deny` with `permissionDecisionReason`; held: `ask` with the reason; rewrite: `updatedInput` with no decision, and the refusal of [`NOT_AN_INPUT`] where the rewrite is no object; context: `additionalContext` |
+//! | `ToolAboutToRun` (`PreToolUse`) | refuse, hold, rewrite, add context | refused: `permissionDecision` `deny` with `permissionDecisionReason`; held: `ask` with the reason, beside the rewrite and the context; rewrite: `updatedInput` with no decision, and the refusal of [`NOT_AN_INPUT`] where the rewrite is no object; context: `additionalContext` |
 //! | `PermissionRequested` (`PermissionRequest`) | refuse, hold | refused: `decision` `{"behavior":"deny","message":R}`; held: nothing, so the harness asks the person and Hive's item stands |
 //! | `ToolResultBack` (`PostToolUse`) | rewrite, add context | `updatedToolOutput`, `additionalContext` |
 //! | `WorkerAboutToStart` (`SubagentStart`) | add context | `additionalContext` |
@@ -31,9 +31,12 @@
 //!
 //! The reply is empty bytes, which lets the harness go on, where the input stated no tested version
 //! (no token), where the point takes no answer, and where the answer goes on with nothing to add.
-//! A reply never says `allow`: the list never grants a permission ([`Go::On`]). A refusal or a hold
-//! is the whole reply, with no context beside it. What a point cannot take of an answer is left
-//! out, and the rest of it is given: a refusal at a point that cannot refuse is the reply of its
+//! A reply never says `allow`: the list never grants a permission ([`Go::On`]). A refusal is the whole
+//! reply, with no context beside it, and so is a hold of a prompt. A call that is held runs once the
+//! person says yes, as the rules left it: the page says of `updatedInput` that beside `ask` it shows the
+//! changed input to the user, and of `additionalContext` that it stands beside the result of the call. So
+//! both go with the hold of a call. Without them the person would let the call run that the rules had
+//! changed. What a point cannot take of an answer is left out, and the rest of it is given: a refusal at a point that cannot refuse is the reply of its
 //! rewrite and its context. The list gives no more than its point can take, and the reply holds
 //! that again. Several texts of context are joined by a blank line.
 
@@ -104,7 +107,21 @@ pub fn reply(point: Point, answer: &Answer, tested: Option<&Tested>) -> Vec<u8> 
     };
     let value = match &answer.go {
         Go::Refused { reason, .. } if can.refuse => refused(point, name, reason),
-        Go::Held { reason, .. } if can.hold => held(point, name, reason),
+        // A call that waits for the person goes on as the rules left it.
+        Go::Held { reason, .. } if can.hold && point == Point::ToolAboutToRun => {
+            return match added(point, name, can, answer) {
+                Ok(added) => written(&HookSpecific {
+                    hook_specific_output: Added {
+                        permission_decision: Some("ask"),
+                        permission_decision_reason: Some(reason),
+                        ..added
+                    },
+                }),
+                Err(NotAnInput) => refused(point, name, NOT_AN_INPUT)
+                    .map_or_else(Vec::new, |value| written(&value)),
+            };
+        }
+        Go::Held { reason, .. } if can.hold => held(point, reason),
         // A refusal or a hold that the point cannot take is left out, and the rest is given.
         Go::Refused { .. } | Go::Held { .. } | Go::On => {
             return match went_on(point, name, can, answer) {
@@ -124,21 +141,25 @@ fn written(reply: &impl Serialize) -> Vec<u8> {
     serde_json::to_vec(reply).unwrap_or_default()
 }
 
-/// The reply of an answer that goes on and adds something.
+/// The reply that holds what an answer adds.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct WentOn<'a> {
+struct HookSpecific<'a> {
     hook_specific_output: Added<'a>,
 }
 
-/// What an answer that goes on adds, each part under its key in the page. A rewrite is the raw text
-/// of the rule (the module doc).
+/// What an answer adds, each part under its key in the page, and where it holds the call, that it does.
+/// A rewrite is the raw text of the rule (the module doc).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Added<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     additional_context: Option<String>,
     hook_event_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permission_decision: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permission_decision_reason: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     updated_input: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -208,35 +229,45 @@ fn refused(point: Point, name: &str, reason: &str) -> Option<Value> {
     })
 }
 
-/// The reply of a hold at a point that can hold. At the permission it is nothing: the harness asks
-/// the person, and Hive's item stands beside its question.
-fn held(point: Point, name: &str, reason: &str) -> Option<Value> {
+/// The reply of a hold at a point that can hold and that is no call of a tool. At the permission it is
+/// nothing: the harness asks the person, and Hive's item stands beside its question.
+fn held(point: Point, reason: &str) -> Option<Value> {
     match point {
-        Point::ToolAboutToRun => Some(specific(
-            name,
-            Map::from_iter([
-                ("permissionDecision".to_owned(), Value::from("ask")),
-                ("permissionDecisionReason".to_owned(), Value::from(reason)),
-            ]),
-        )),
         Point::PermissionRequested => None,
         _ => Some(block(reason)),
     }
 }
 
-/// The reply of an answer that goes on: its rewrite and its context where the point takes them,
-/// and nothing where it adds neither. A rewrite of the input of a call that is no object is
-/// [`NotAnInput`] where the point can refuse, and is left out where it cannot.
+/// The reply of an answer that goes on, as [`added`] gives it, and nothing where it adds nothing.
 fn went_on<'a>(
     point: Point,
     name: &'a str,
     can: Can,
     answer: &'a Answer,
-) -> Result<Option<WentOn<'a>>, NotAnInput> {
+) -> Result<Option<HookSpecific<'a>>, NotAnInput> {
+    let added = added(point, name, can, answer)?;
+    let adds = added.additional_context.is_some()
+        || added.updated_input.is_some()
+        || added.updated_tool_output.is_some();
+    Ok(adds.then_some(HookSpecific {
+        hook_specific_output: added,
+    }))
+}
+
+/// The rewrite and the context of an answer where the point takes them. A rewrite of the input of a call
+/// that is no object is [`NotAnInput`] where the point can refuse, and is left out where it cannot.
+fn added<'a>(
+    point: Point,
+    name: &'a str,
+    can: Can,
+    answer: &'a Answer,
+) -> Result<Added<'a>, NotAnInput> {
     let mut added = Added {
         additional_context: (can.add_context && !answer.context.is_empty())
             .then(|| answer.context.join("\n\n")),
         hook_event_name: name,
+        permission_decision: None,
+        permission_decision_reason: None,
         updated_input: None,
         updated_tool_output: None,
     };
@@ -249,10 +280,5 @@ fn went_on<'a>(
             _ => {}
         }
     }
-    let adds = added.additional_context.is_some()
-        || added.updated_input.is_some()
-        || added.updated_tool_output.is_some();
-    Ok(adds.then_some(WentOn {
-        hook_specific_output: added,
-    }))
+    Ok(added)
 }

@@ -2,19 +2,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use hive_claude::adapter::declaration;
+use hive_claude::reply::reply;
+use hive_claude::versions;
 use hive_core::event::placement::Level;
 use hive_core::event::tool::ToolClass;
 use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId};
 use hive_core::name::{HarnessName, RuleName, TemplateName};
 use hive_core::time::{Duration, Timestamp};
 use hive_rules::contract::{
-    Answered, Ask, Can, Go, ListError, Point, RuleList, Runner, Subject, Through, Typed,
+    Answer, Answered, Ask, Can, Go, ListError, Point, RuleList, Runner, Subject, Through, Typed,
     Unreachable, Verdict, Wait,
 };
 use hive_rules::guard::{self, CacheClocks, CacheNow, GuardSettings, answers, launches, unread};
 use hive_rules::list::Origin;
 use hive_rules::list::asker::Asker;
 use hive_rules::list::defined::{Act, Definition, When};
+use serde_json::Value;
 use serde_json::value::{RawValue, to_raw_value};
 
 use super::*;
@@ -465,35 +469,69 @@ fn the_rule_of_the_router_asks_at_the_level_of_the_file() {
     assert_eq!(levels.asked(), [Level::Advise, Level::Enforce]);
 }
 
-/// What the router could not ask about a worker stands beside the call that it rewrote.
-#[test]
-fn the_list_says_what_the_router_could_not_ask_beside_the_call_that_it_rewrote() {
-    struct Rewrites;
-    impl Spawns for Rewrites {
-        fn becomes(&self, _: &Spawn) -> Option<Becomes> {
-            Some(Becomes::Dial {
-                model: "haiku".to_owned(),
-                effort: None,
-            })
-        }
-        fn unasked(&self, spawn: &Spawn) -> Option<String> {
-            let is_rewritten = spawn.model.as_deref() == Some("haiku");
-            is_rewritten.then(|| "A run is not known.".to_owned())
-        }
+/// The daemon behind the router's rule, which starts each worker on `haiku` and could not ask about a run.
+struct Rewrites;
+
+impl Spawns for Rewrites {
+    fn becomes(&self, _: &Spawn) -> Option<Becomes> {
+        Some(Becomes::Dial {
+            model: "haiku".to_owned(),
+            effort: None,
+        })
     }
+    fn unasked(&self, spawn: &Spawn) -> Option<String> {
+        let is_rewritten = spawn.model.as_deref() == Some("haiku");
+        is_rewritten.then(|| "A run is not known.".to_owned())
+    }
+}
+
+/// The answer to a call that spawns a worker, which the router rewrites at `enforce`, with `rules` in the file.
+fn rewritten_under(rules: Vec<Definition>) -> Answer {
     let handles = Handles {
         spawns: Arc::new(Rewrites),
         ..handles()
     };
-    let mut definitions = Definitions::default();
+    let mut definitions = Definitions {
+        rules,
+        ..Definitions::default()
+    };
     definitions.settings.router = Some(Level::Enforce);
     let list = make(SanitizerRules::of_this_build(), &definitions, &handles)
         .unwrap_or_else(|error| panic!("the list is made: {error}"));
-    let mut ask = spawns_a_worker();
-    ask.can = Can::new(true, true, true, true);
-    let answer = list.answer(&ask);
+    list.answer(&spawns_a_worker())
+}
+
+/// What the router could not ask about a worker stands beside the call that it rewrote.
+#[test]
+fn the_list_says_what_the_router_could_not_ask_beside_the_call_that_it_rewrote() {
+    let answer = rewritten_under(Vec::new());
     assert!(answer.rewritten.is_some(), "{answer:?}");
     assert_eq!(answer.context, ["A run is not known."]);
+}
+
+/// A rule of the person that asks them about a worker comes after the router. The harness is told of both, so that
+/// the person sees the worker as the router placed it and a yes starts that one.
+#[test]
+fn a_worker_that_a_rule_of_the_person_holds_waits_as_the_router_placed_it() {
+    let mut holds = deny("look-first", &[Point::ToolAboutToRun], Unreachable::Open);
+    holds.act = Act::Hold {
+        reason: "read it first".to_owned(),
+    };
+    let answer = rewritten_under(vec![holds]);
+    assert!(
+        matches!(&answer.go, Go::Held { by, .. } if *by == name("look-first")),
+        "{answer:?}"
+    );
+    let tested = versions::reported(Some(versions::TESTED[0].0))
+        .and_then(|of| declaration().tested(&of).ok());
+    assert!(tested.is_some(), "a tested version");
+    let told = reply(Point::ToolAboutToRun, &answer, tested.as_ref());
+    let told: Value = serde_json::from_slice(&told).unwrap_or_else(|error| panic!("{error}"));
+    let told = &told["hookSpecificOutput"];
+    assert_eq!(told["permissionDecision"], "ask", "{told}");
+    assert_eq!(told["permissionDecisionReason"], "read it first", "{told}");
+    assert_eq!(told["updatedInput"]["model"], "haiku", "{told}");
+    assert_eq!(told["additionalContext"], "A run is not known.", "{told}");
 }
 
 #[test]
