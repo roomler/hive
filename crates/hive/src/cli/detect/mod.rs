@@ -53,7 +53,7 @@ use hive_core::event::{Event, ReadEvent};
 use hive_core::id::{ProjectId, RunId};
 use hive_core::name::RunName;
 
-use super::client::{Api, Client};
+use super::client::Api;
 use super::code::Code;
 use super::look::{self, Fault, Look};
 
@@ -154,14 +154,14 @@ pub fn run(
     output: &mut dyn Write,
     errors: &mut dyn Write,
 ) -> ExitCode {
-    run_with(home, words, Client::find, output, errors).into()
+    run_with(home, words, look::started, output, errors).into()
 }
 
 /// Runs `hive detect` as [`run`] does, with `find` as the way that it finds the daemon of the home.
 fn run_with<A: Api>(
     home: &Path,
     words: &[&str],
-    find: impl FnOnce(&Path) -> io::Result<A>,
+    find: impl FnOnce(&Path) -> Result<A, Fault>,
     output: &mut dyn Write,
     errors: &mut dyn Write,
 ) -> Code {
@@ -173,7 +173,7 @@ fn run_with<A: Api>(
         Asked::Ratings => ratings_text(home),
         Asked::Findings { .. } | Asked::Rate { .. } => known(home).and_then(|known| {
             find(home)
-                .map_err(|error| NotDone::from(look::found(home, &error)))
+                .map_err(NotDone::from)
                 .and_then(|api| answer(&api, home, &asked, &known, errors))
         }),
     };
@@ -565,6 +565,7 @@ mod tests {
     use super::*;
     use crate::cli::client::{Answered, NotTheDaemon, NothingListens, Silent};
     use crate::cli::look::fake::{self, Fake};
+    use crate::cli::look::starts;
     use crate::daemon::home::NotOwn;
 
     /// A home of its own for a test, new and empty.
@@ -1024,6 +1025,7 @@ mod tests {
     /// code, its output and its standard error.
     fn ran<A: Api>(home: &Path, words: &[&str], found: io::Result<A>) -> (Code, String, String) {
         let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let found = found.map_err(|error| look::found(home, &error));
         let code = run_with(home, words, |_| found, &mut output, &mut errors);
         (
             code,
@@ -1066,6 +1068,15 @@ mod tests {
             );
             assert_eq!(errors.lines().count(), 1, "one line: {errors}");
         }
+    }
+
+    /// The findings of a run are asked of a daemon that starts once it serves.
+    #[test]
+    fn detect_waits_for_a_daemon_that_starts() {
+        let run = run_7().to_string();
+        let ran = starts::waits(daemon, &["detect", &run], Code::NoDaemon);
+        assert_eq!(ran.code, Code::Done.into(), "{ran:?}");
+        assert!(ran.output.starts_with("2 of 2 findings "), "{ran:?}");
     }
 
     /// Words that the command does not know end with 2 and the usage, and nothing is asked of a
