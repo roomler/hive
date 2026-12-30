@@ -197,6 +197,7 @@ impl Tree {
             + placed
             + self.resumed.len()
             + self.went_on.len()
+            + self.unseen.len()
             + sets(&self.named_in)
             + sets(&self.children)
             + sets(&self.ends_in)
@@ -1196,6 +1197,7 @@ impl Tree {
         self.reports.remove(&session);
         self.resumed.remove(&session);
         self.went_on.remove(&session);
+        self.unseen.remove(&session);
         let around = RunId::derived(session);
         if self.opened.get(&around) == Some(&session) {
             self.opened.remove(&around);
@@ -1633,6 +1635,7 @@ impl Parted for Tree {
                     || self.placed.contains_key(session)
                     || self.resumed.contains_key(session)
                     || self.went_on.contains_key(session)
+                    || self.unseen.contains_key(session)
                     || self.stands.contains_key(session)
                     || self.named.contains_key(&Named::Session(*session))
             }
@@ -1851,7 +1854,7 @@ impl Parted for Tree {
         }
         self.names_together(&stored.event);
         if states {
-            return self.fact_again(event, id);
+            return self.fact_again(event, id, stored.position.change().get());
         }
         let Some(session) = event.session else {
             return true;

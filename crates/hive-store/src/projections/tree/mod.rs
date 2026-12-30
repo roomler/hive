@@ -108,7 +108,10 @@
 //!   the end takes nothing back, since a harness reports the last events of a session at the time
 //!   of its end. A resume at the time of the session's own end comes after the end, as in the order
 //!   of the states ([`activity::rank`]), and takes it back. An event of a kind that this build does
-//!   not read takes nothing back. Such a session takes back its own end, of every kind, the end
+//!   not read takes nothing back. One of which the content is lost with its row
+//!   (`docs/concepts/storage.md`) may have been any, so it goes on, unless the kind or the source
+//!   that is still known of it says otherwise; without its time it stands after the ends of its
+//!   session that the log holds before it. Such a session takes back its own end, of every kind, the end
 //!   `lost` among them, the end of its agent, and the end of its run where the run is one that Hive
 //!   opened around a session started by hand and no template started its agent. A session of an
 //!   agent that starts after the end of the agent, or of such a run, takes those back as well. So
@@ -225,7 +228,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::event::session::{Derivation, DerivedHow, ReportOn};
 use hive_core::event::{
-    Data, Event, Keying, Kind, ReadEvent, Source, agent, placement, plan, run, session, workspace,
+    Data, Event, Keying, Kind, KindName, ReadEvent, Source, Unread, agent, model_request,
+    permission, placement, plan, run, session, tool, turn, workspace,
 };
 use hive_core::id::{AgentId, ExternalId, RunId, SessionId, WorkspaceId};
 use hive_core::name::{AgentName, HarnessName, RunName};
@@ -244,6 +248,7 @@ use self::numbers::{Numbering, Numbers, Start};
 use self::places::{Place, Places};
 use self::top::Top;
 use crate::contract::{Projection, Reader, Reads, StoreError, Stored};
+use crate::sqlite::damaged::stands_for_a_row;
 
 /// The kinds that make the records of the tree, the record of a workspace among them. The
 /// projection reads every kind, and of the others keeps only when each session last went on.
@@ -312,6 +317,23 @@ enum Sort {
     Lost,
 }
 
+/// An end of a session, with the change of the log that holds it.
+#[derive(Clone, Debug)]
+struct HeldEnd {
+    end: SessionEnd,
+    change: u64,
+}
+
+/// Two are equal where the ends are. The change says what the log held before the end
+/// ([`Tree::went_on_unseen`]), and no answer shows it.
+impl PartialEq for HeldEnd {
+    fn eq(&self, other: &Self) -> bool {
+        self.end == other.end
+    }
+}
+
+impl Eq for HeldEnd {}
+
 /// What the start of a session states, before its place among the sessions of its agent is known.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct SessionStart {
@@ -355,7 +377,7 @@ pub struct Tree {
     agent_ends: Facts<AgentId, AgentEnd>,
     session_starts: Facts<SessionId, SessionStart>,
     /// The ends of each session, the later of each sort.
-    session_ends: Facts<(SessionId, Sort), SessionEnd>,
+    session_ends: Facts<(SessionId, Sort), HeldEnd>,
     /// What Hive said of each session that it launched: the session it continues and the cause of
     /// the rotation, the earlier of two.
     launched: Map<SessionId, (Said, session::Launched)>,
@@ -369,6 +391,9 @@ pub struct Tree {
     /// The times of the last events of each session that went on, the latest first
     /// ([`Tree::last_on`]).
     went_on: Map<SessionId, Top<Timestamp>>,
+    /// The last change at which each session may have gone on by an event of which the time is lost
+    /// with its row, with the id of that event ([`Tree::take_lost`]). Few logs hold one.
+    unseen: BTreeMap<SessionId, (u64, Uuid)>,
 
     // What the facts name, so that a fact finds what rests on it.
     /// The agents whose start names each run.
@@ -1254,7 +1279,7 @@ impl Tree {
     /// stated by the id of the event among the facts of what its envelope names. Says whether what
     /// it then holds is known: it is not for an event of another kind, nor where the facts that are
     /// kept beside the one that stands ran out ([`facts`]).
-    fn fact_again(&mut self, event: &Event, id: Uuid) -> bool {
+    fn fact_again(&mut self, event: &Event, id: Uuid, change: u64) -> bool {
         let said = (event.at, id);
         let mut dirty = Dirty::default();
         let known = match &event.data {
@@ -1276,6 +1301,7 @@ impl Tree {
                     return false;
                 };
                 let (sort, end) = ended_as(event, data);
+                let end = HeldEnd { end, change };
                 let mut known = true;
                 for of in [Sort::Known, Sort::Lost] {
                     let next = (of == sort).then_some((said, &end));
@@ -1496,15 +1522,19 @@ impl Tree {
     /// an event after it marks nothing for it, and an event of a session that ended nothing
     /// before it marks nothing at all.
     fn take_going_on(&mut self, event: &Event, id: Uuid, dirty: &mut Dirty) {
-        let Some(session) = event.session.filter(|_| goes_on(event)) else {
-            return;
-        };
+        if let Some(session) = event.session.filter(|_| goes_on(event)) {
+            self.went_on_at(session, event.at, id, dirty);
+        }
+    }
+
+    /// The same for a session that went on at a time, by the event of an id.
+    fn went_on_at(&mut self, session: SessionId, at: Timestamp, id: Uuid, dirty: &mut Dirty) {
         let last = self.last_on(session);
-        self.went_on.entry(session).or_default().take(event.at, id);
-        if last.is_some_and(|last| last >= event.at) {
+        self.went_on.entry(session).or_default().take(at, id);
+        if last.is_some_and(|last| last >= at) {
             return;
         }
-        let before = |end: Option<Timestamp>| end.is_some_and(|end| end < event.at);
+        let before = |end: Option<Timestamp>| end.is_some_and(|end| end < at);
         let Some(record) = self.sessions.get(&session) else {
             return;
         };
@@ -1527,9 +1557,60 @@ impl Tree {
         }
     }
 
+    /// Takes an event of which the content is lost with its row: its session may have gone on by
+    /// it, and is taken to have, where nothing that is still known of the event says otherwise
+    /// ([`may_go_on`]). A session that is shown as open and is closed costs the person a look, and
+    /// one that is shown as closed and works is seen by nobody.
+    ///
+    /// An event whose time is lost as well stands where the log holds it
+    /// ([`Tree::went_on_unseen`]).
+    fn take_lost(&mut self, unread: &Unread, change: u64) {
+        let Some(session) = unread.session().filter(|_| may_go_on(unread)) else {
+            return;
+        };
+        let mut dirty = Dirty::default();
+        if let Some(at) = unread.at() {
+            self.went_on_at(session, at, unread.id(), &mut dirty);
+        } else {
+            let said = (change, unread.id());
+            let last = self.unseen.entry(session).or_insert(said);
+            *last = (*last).max(said);
+            self.touch(session, &mut dirty);
+        }
+        self.settle(dirty);
+    }
+
+    /// The time at which a session went on by an event of which the time is lost: a millisecond
+    /// after the last end of the session that the log holds before the event, of the ends that may
+    /// stand, and at the latest that of an end that the log holds after it, which stands then. Of the
+    /// ends that say how the session ended, and of those that say `lost`, the tree keeps the one of
+    /// the latest time each: one after the event that states an earlier time than another of its sort
+    /// before the event is not known here, and the session went on. The
+    /// end of its agent and of its run may be later by more than that, and stand. `None` where no
+    /// such event came, or the log holds no end before it.
+    ///
+    /// It is read from the ends each time, so it is the same whatever the order in which the tree
+    /// takes the events of a group that comes back.
+    fn went_on_unseen(&self, session: SessionId) -> Option<Timestamp> {
+        let (unseen, _) = self.unseen.get(&session)?;
+        let (mut before, mut after) = (None, None);
+        for sort in [Sort::Known, Sort::Lost] {
+            if let Some(((at, _), held)) = self.session_ends.get(&(session, sort)) {
+                if held.change < *unseen {
+                    before = before.max(Some(*at));
+                } else {
+                    after = after.into_iter().chain([*at]).min();
+                }
+            }
+        }
+        let went_on = before?.checked_add(Duration::from_millis(1).ok()?)?;
+        Some(after.map_or(went_on, |after| went_on.min(after)))
+    }
+
     /// The time of the last event of a session that went on.
     fn last_on(&self, session: SessionId) -> Option<Timestamp> {
-        self.went_on.get(&session)?.first()
+        let went_on = self.went_on.get(&session).and_then(Top::first);
+        went_on.max(self.went_on_unseen(session))
     }
 
     /// Takes an event that comes again and that makes no record, of one kind and of one session
@@ -2157,7 +2238,7 @@ impl Tree {
                 went_on.is_none_or(|went_on| went_on <= *at)
                     && resumed.is_none_or(|resumed| resumed < at)
             })
-            .map(|(said, end)| (*said, end.clone()))
+            .map(|(said, held)| (*said, held.end.clone()))
     }
 
     /// Makes the records of the sessions that stand under an agent again from their facts: a later
@@ -2650,6 +2731,105 @@ fn goes_on(event: &Event) -> bool {
     }
 }
 
+/// Whether an event of which the content is lost may have said that its session went on: as
+/// [`goes_on`] says of an event that reads, by its kind and its source where they are still known.
+/// Where the kind alone is, one that Hive alone writes says that it did not, and of one that a
+/// harness writes too, such as `task.updated`, nothing says who wrote it, so it may have. Of a kind
+/// that this build does not know, the whole event would say nothing either.
+fn may_go_on(unread: &Unread) -> bool {
+    let says_otherwise = |kind: &str| {
+        [
+            session::Started::NAME,
+            session::Ended::NAME,
+            session::StatusRead::NAME,
+            agent::Finished::NAME,
+            run::Ended::NAME,
+        ]
+        .contains(&kind)
+            || REPORTS.contains(&kind)
+            || OF_HIVE_ALONE.contains(&kind)
+            || !Data::KINDS.contains(&kind)
+    };
+    match unread.kind().map(KindName::as_str) {
+        // Hive writes the resumes itself, so its name alone says nothing.
+        None | Some(session::Resumed::NAME) => true,
+        Some(kind) if says_otherwise(kind) => false,
+        Some(_) => unread.source() != Some(&Source::Hive),
+    }
+}
+
+/// The kinds that are a report of a source on another event.
+const REPORTS: [&str; 6] = [
+    model_request::Reported::NAME,
+    permission::Reported::NAME,
+    session::Reported::NAME,
+    session::Given::NAME,
+    tool::Reported::NAME,
+    turn::Reported::NAME,
+];
+
+/// The kinds that Hive alone writes, by their stored names: no session goes on by one.
+const OF_HIVE_ALONE: [&str; 58] = [
+    "session.launched",
+    "placement.decided",
+    "schedule.fired",
+    "workflow.step_started",
+    "route.checked",
+    "secret.used",
+    "secret.denied",
+    "secret.caught",
+    "secret.exposed",
+    "rule.decided",
+    "secret.stored",
+    "secret.rotated",
+    "secret.scoped",
+    "secret.removed",
+    "needs_you.answered",
+    "needs_you.expired",
+    "needs_you.withdrawn",
+    "needs_you.deferred",
+    "task.check_failed",
+    "plan.matched",
+    "plan.checked",
+    "plan.question_asked",
+    "plan.question_answered",
+    "plan.approved",
+    "plan.rejected",
+    "analysis.finding_recorded",
+    "analysis.proposal_made",
+    "analysis.proposal_decided",
+    "loop.iteration",
+    "workflow.step_finished",
+    "template.ran",
+    "agent.message_sent",
+    "artifact.produced",
+    "workspace.recorded",
+    "import.progressed",
+    "timer.set",
+    "timer.fired",
+    "timer.cancelled",
+    "session.prompted",
+    "session.interrupted",
+    "run.defined",
+    "session.met",
+    "session.handed_off",
+    "budget.set",
+    "budget.reached",
+    "budget.refused",
+    "needs_you.rules_confirmed",
+    "needs_you.rules_lapsed",
+    "steer.switched",
+    "secret.passed",
+    "secret.allowed",
+    "task.retitled",
+    "task.item_unchecked",
+    "template.confirmed",
+    "secret.searched",
+    "secret.allowance_ended",
+    "secret.file_allowed",
+    "log.loss_accepted",
+];
+
 /// Where a source stands in the order of sources of the store (`contract::held`): the six sources
 /// that this build names, in their order, then any other by its name.
 fn source_rank(source: &Source) -> (u8, String) {
@@ -2751,7 +2931,7 @@ impl Projection for Tree {
     }
 
     fn version(&self) -> u32 {
-        7
+        8
     }
 
     fn reads(&self) -> Reads {
@@ -2761,8 +2941,14 @@ impl Projection for Tree {
 
     fn apply(&mut self, stored: &Stored) {
         self.names_together(&stored.event);
-        let ReadEvent::Read(event) = &stored.event else {
-            return;
+        let event = match &stored.event {
+            ReadEvent::Read(event) => event,
+            ReadEvent::Unread(unread) => {
+                if stands_for_a_row(&stored.text) {
+                    self.take_lost(unread, stored.position.change().get());
+                }
+                return;
+            }
         };
         let said = (event.at, stored.event.id());
         let mut dirty = Dirty::default();
@@ -2789,6 +2975,8 @@ impl Projection for Tree {
             Data::SessionEnded(data) => {
                 if let Some(session) = event.session {
                     let (sort, end) = ended_as(event, data);
+                    let change = stored.position.change().get();
+                    let end = HeldEnd { end, change };
                     if self.session_ends.take((session, sort), said, end) {
                         self.touch(session, &mut dirty);
                     }
@@ -2841,6 +3029,7 @@ mod tests {
     use crate::contract::{MemoryStore, Position, Store, StoreId, Writer, catch_up};
 
     mod fold;
+    mod lost;
     mod waits;
 
     /// Where the order of the tree is made.
