@@ -1,7 +1,7 @@
 // Tests of the judge of the performance budgets. No runner and no clock: the nights are given.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { acceptedOf, deviation, LEARNING, LEAST, measureOf, measuresOf, median, nightOf, SHARE, verdictOf, WINDOW, windowOf } from "./judge.mjs";
+import { acceptedOf, deviation, LEARNING, LEAST, measureOf, measuresOf, median, nightOf, SHARE, STEP, verdictOf, WINDOW, windowOf, worseOf } from "./judge.mjs";
 
 const steady = [100, 102, 98, 101, 99, 100, 103];
 
@@ -79,6 +79,47 @@ test("the window starts again at an accepted night, and leaves out the nights th
   assert.ok(windowOf(nights.slice(0, 21)).every((v) => v === 100));
 });
 
+test("the window holds the nights on the same processor alone, once enough of them count", () => {
+  const on = (cpu, value, nights) => Array.from({ length: nights }, () => ({ value, verdict: "held", cpu }));
+  const nights = [...on("fast", 100, LEARNING), ...on("slow", 150, LEARNING - 1), ...on(null, 120, 1), { value: 200, verdict: "once", cpu: "slow" }];
+  assert.deepEqual(windowOf(nights, "fast"), [100, 100, 100, 100, 100]);
+  assert.equal(windowOf(nights.slice(0, -1), "slow").length, 2 * LEARNING, "too few on this one, so all of them");
+  assert.deepEqual(windowOf([...nights, ...on("slow", 150, 1)], "slow"), [150, 150, 150, 150, 200, 150], "a single worse night is one of them");
+  const regressed = [...on("fast", 100, LEARNING), ...on("slow", 150, LEARNING - 1), { value: 200, verdict: "regressed", cpu: "slow" }];
+  assert.equal(windowOf(regressed, "slow").length, 2 * LEARNING - 1, "a night that regressed is none, nor one of all");
+  assert.equal(windowOf(nights, null).length, 2 * LEARNING, "a system that names no processor");
+  assert.equal(windowOf(nights).length, 2 * LEARNING);
+  assert.deepEqual(windowOf([...on("fast", 100, LEARNING), { value: 150, verdict: "accepted", cpu: "slow" }, ...on("fast", 140, 2)], "fast"), [150, 140, 140], "an accepted night starts the window again for every processor");
+});
+
+test("a worse night is once, regresses on its second in a row or on enough systems, and is a step from the fifth on", () => {
+  const held = { night: "2027-03-01", verdict: "held" };
+  const judged = (/** @type {any[]} */ history, /** @type {boolean} */ together) => {
+    const { verdict, since } = worseOf(history, together);
+    return { verdict, since };
+  };
+  const row = (nights) => Array.from({ length: nights }, (_, n) => ({ night: `2027-03-0${n + 2}`, verdict: n === 0 ? "once" : "regressed" }));
+  assert.deepEqual(judged([], false), { verdict: "once", since: null });
+  assert.deepEqual(judged([held], false), { verdict: "once", since: null });
+  assert.deepEqual(judged([held], true), { verdict: "regressed", since: null });
+  assert.deepEqual(judged([held, ...row(1)], false), { verdict: "regressed", since: "2027-03-02" });
+  assert.deepEqual(judged([held, ...row(1), held], false), { verdict: "once", since: null }, "a night between that held ends the row");
+  assert.equal(worseOf([held, ...row(STEP - 2)], true).verdict, "regressed");
+  assert.deepEqual(judged([held, ...row(STEP - 1)], false), { verdict: "step", since: "2027-03-02" });
+  assert.deepEqual(judged([held, ...row(STEP - 1), { night: "2027-03-06", verdict: "step" }], false), { verdict: "step", since: "2027-03-02" }, "it stays one");
+});
+
+test("a row of worse nights names the processor before it and its own, and the same two on every night", () => {
+  const night = (/** @type {string} */ verdict, /** @type {string | null} */ cpu) => ({ night: "2027-03-01", verdict, cpu });
+  const moved = (/** @type {any[]} */ history, /** @type {string | null} */ cpu) => worseOf(history, true, cpu).moved;
+  assert.deepEqual(moved([night("held", "fast")], "slow"), ["fast", "slow"]);
+  assert.deepEqual(moved([night("held", "fast"), night("once", "slow"), night("regressed", "slow")], "third"), ["fast", "slow"]);
+  assert.equal(moved([night("held", "fast"), night("once", "fast")], "slow"), null, "it was worse before the processor changed");
+  assert.equal(moved([night("held", null)], "slow"), null);
+  assert.equal(moved([night("held", "fast")], null), null);
+  assert.equal(moved([], "slow"), null);
+});
+
 test("a change that makes a measure better moves the window with it, once most of its nights hold the new level", () => {
   const history = Array.from({ length: WINDOW }, () => ({ value: 100, verdict: "held" }));
   for (let night = 0; night < WINDOW; night += 1) {
@@ -107,13 +148,21 @@ hive-budget {&quot;budget&quot;:&quot;hook.load&quot;,&quot;measure&quot;:&quot;
   </testsuite>
 </testsuites>`;
   assert.deepEqual(
-    measuresOf(report).map((m) => [m.budget, m.measure, m.value]),
+    measuresOf(report).map((m) => [m.budget, m.measure, m.value, m.judged]),
     [
-      ["hook.load", "answers.p99", 157.3],
-      ["hive::daemon/load::a_thousand_hooks", "seconds", 61.5],
+      ["hook.load", "answers.p99", 157.3, true],
+      ["hive::daemon/load::a_thousand_hooks", "seconds", 61.5, false],
     ],
     "a test that failed measures nothing",
   );
+});
+
+test("the seconds of a test are judged where it prints no measure that is judged", () => {
+  const judgedOf = (/** @type {string} */ out) => measuresOf(`<testsuites><testsuite name="a"><testcase name="t" classname="a" time="5"><system-out>${out}</system-out></testcase></testsuite></testsuites>`).at(-1)?.judged;
+  const line = 'hive-budget {"budget":"hook.load","measure":"floor.p50","unit":"ms","value":1';
+  assert.equal(judgedOf("noise"), true);
+  assert.equal(judgedOf(`${line},"judged":false}`), true, "what only explains judges nothing in its place");
+  assert.equal(judgedOf(`${line}}`), false);
 });
 
 test("the value of a night is the median of its tries", () => {
