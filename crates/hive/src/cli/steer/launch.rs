@@ -64,7 +64,7 @@ use hive_router::rules::matcher::matched;
 use hive_router::shadow::writer::OfRoutes;
 
 use super::brought::{Brought, LINES, Nowhere};
-use super::session::{Daemon, confirmed, sent};
+use super::session::{Daemon, confirmed, judged, said_starting, sent, session_of, told};
 use super::started::{self, follow};
 use crate::cli::client::{Client, Commanded};
 use crate::cli::code::Code;
@@ -663,7 +663,8 @@ pub fn prompt(call: &mut Call<'_, '_>, daemon: &dyn Daemon) -> Code {
     if let Some(newer) = look.newer() {
         said(call, &newer, Code::Done);
     }
-    let session = match named::session(&look, call.parsed.one("<session>").unwrap_or_default()) {
+    let word = call.parsed.one("<session>").unwrap_or_default();
+    let session = match session_of(call, &look, word, false) {
         Ok(session) => session,
         Err(not) => return not.said(call),
     };
@@ -681,7 +682,10 @@ pub fn prompt(call: &mut Call<'_, '_>, daemon: &dyn Daemon) -> Code {
     let body = serde_json::to_vec(&PromptBody { text }).unwrap_or_default();
     let target = format!("/v1/sessions/{session}/prompt");
     let commanded = daemon.command(&target, &body);
-    let newer = look.is_newer();
+    let took = judged("sessions.prompt", commanded, look.is_newer());
+    if let Some(code) = said_starting(call, &look, session, &took) {
+        return code;
+    }
     let may_stand = prompt_may_stand(session);
     let done = |accepted: &Accepted| {
         format!(
@@ -689,14 +693,7 @@ pub fn prompt(call: &mut Call<'_, '_>, daemon: &dyn Daemon) -> Code {
             accepted.event
         )
     };
-    sent(
-        call,
-        "sessions.prompt",
-        commanded,
-        newer,
-        Some(&may_stand),
-        done,
-    )
+    told(call, took, Some(&may_stand), done)
 }
 
 /// What the command says where it sent a prompt and does not know whether the daemon took it.

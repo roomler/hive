@@ -380,6 +380,53 @@ fn the_project_is_that_of_the_marked_row_until_something_is_written_for_another(
     assert_eq!(open().project(), Some(other.as_str()));
 }
 
+/// The form after a list of these projects, in this order, opened on a marked row of the project `marked`.
+fn over(paths: &[(u16, &str)], marked: &str) -> Start {
+    DRAFT.set(Draft::default());
+    let mut block = crate::view::tests::block(1, true, Vec::new());
+    block.row.project = marked.to_owned();
+    let row = Selected::Run(block.run);
+    let mut form = Start::new(Some(&row), &page(Vec::new(), vec![block]));
+    let mut one = Table::new().answers["/v1/projects"]["items"][0].clone();
+    let items = paths.iter().map(|(n, path)| {
+        one["path"] = json!(path);
+        one["project"]["id"] = json!(crate::page::sample::id(*n));
+        one.clone()
+    });
+    let items: Vec<Value> = items.collect();
+    form.read(Ok(json!({"items": items}).to_string().into_bytes()));
+    form
+}
+
+#[test]
+fn the_project_for_unfiled_work_is_offered_to_nobody() {
+    let mut form = over(&[(901, UNFILED), (902, "pears"), (903, "store")], UNFILED);
+    assert_eq!(form.project(), None, "nor is another one chosen for them");
+    let lines = shown(&form);
+    assert!(lines.contains("(2 to choose from)"), "{lines}");
+    form.on_key(Key::Right);
+    assert_eq!(form.project(), Some("pears"));
+    for _ in 0..3 {
+        form.on_key(Key::Right);
+        assert_ne!(form.project(), Some(UNFILED));
+    }
+    types(&mut form, UNFILED);
+    let lines = shown(&form);
+    assert!(
+        lines.contains("(0 to choose from, with \"unfiled\")"),
+        "{lines}"
+    );
+    // A home in which no project is declared has nothing to launch in.
+    let form = over(&[(901, UNFILED)], UNFILED);
+    assert_eq!(form.project(), None);
+    assert!(shown(&form).contains("No project is named yet."));
+    // A project of the person at the same path is not taken for it, and one below another is another one.
+    let form = over(&[(901, UNFILED), (902, UNFILED)], "");
+    assert_eq!(form.projects().len(), 2);
+    let form = over(&[(901, UNFILED), (902, "store/unfiled")], "store/unfiled");
+    assert_eq!(form.project(), Some("store/unfiled"));
+}
+
 /// The cockpit with "Go now" written in the brief, by a person at their pace.
 fn written() -> (Cockpit, Timestamp) {
     SENT.take();

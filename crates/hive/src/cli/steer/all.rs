@@ -360,7 +360,8 @@ fn lines(look: &Look<'_>, sessions: &[SessionId]) -> String {
         let _ = writeln!(
             words,
             "  {}  {}  {}",
-            // The end of an id names no session that the views do not hold yet, so such a one has its whole id.
+            // The end of an id names no session that the views do not hold yet for `hive why` or `hive transcript`, so
+            // such a one has its whole id.
             view.map_or_else(|| session.to_string(), |_| named::shown(*session)),
             view.map_or("starting, or in a state that is not known", state),
             project.map_or("in a project that is not known".into(), |one| printable(

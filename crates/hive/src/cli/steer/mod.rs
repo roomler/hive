@@ -23,6 +23,9 @@
 //! - `hive steer rules`: shows the standing rules that the definition files declare, and with
 //!   `--confirm` confirms them as a whole, `inbox.rules.declared` and `inbox.rules.confirm` ([`rules`]).
 //!
+//! A session is named as for every command, and a short id also names one that has not started yet
+//! ([`session::session_of`]).
+//!
 //! The answers of the inbox are `hive answer` (B33), a rotation `hive rotate` (B35) and the
 //! proposals `hive proposals` (B37): each is the command of the block that builds what it does.
 

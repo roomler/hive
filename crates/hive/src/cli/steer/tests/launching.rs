@@ -145,7 +145,7 @@ impl At {
 }
 
 /// Runs `does` with the words as the dispatcher reads them.
-fn called(
+pub(super) fn called(
     home: &Path,
     words: &[&str],
     mut input: impl Read,

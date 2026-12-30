@@ -409,7 +409,11 @@ fn a_session_is_named_as_for_every_command_and_nothing_is_sent_where_none_is() {
         stub.fake = Fake::new()
             .with("/v1/runs", fake::page(json!([])))
             .with("/v1/runs?name=ep-7&", fake::page(json!([run])))
-            .with("/v1/sessions", fake::page(json!(views)));
+            .with("/v1/sessions", fake::page(json!(views)))
+            .with(
+                crate::daemon::paths::STEER,
+                json!({"holds": true, "next": true, "why": null, "start_ms": 1, "launched": [], "launched_known": true}),
+            );
         stub
     };
     let stub = held();

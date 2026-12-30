@@ -3,7 +3,8 @@
 //! `n` opens it. It takes the project, the folder, the tier and the brief of a launch, `POST /v1/sessions`.
 //!
 //! - **The project** is that of the marked row at first. The arrows left and right go to the next one, and
-//!   letters narrow them to the paths that hold these letters.
+//!   letters narrow them to the paths that hold these letters. The project for unfiled work is none of them
+//!   ([`UNFILED`]), and on a marked row of it none is chosen at first.
 //! - **The folder** may stay empty: the daemon then takes the only one that the project has on its node, and
 //!   refuses the launch where it has several. A folder that is typed goes as the id of its workspace, which is
 //!   made of the node and the path ([`Folder::workspace`]), so the path is written whole, as the project file
@@ -62,6 +63,23 @@ const ROWS_BESIDE: usize = 3;
 /// The routes that the form reads, one after the other.
 const PROJECTS: &str = "/v1/projects";
 const INSTALLATION: &str = "/v1/installation";
+
+/// The path of the project in which the home files the work of a folder that no project file declares. No session
+/// is launched there, since a launch takes a folder that a project file declares.
+pub const UNFILED: &str = "unfiled";
+
+/// The projects in which a session can be launched, by their paths. A person may give a project of their own the
+/// path of the one for unfiled work. No answer says then which is which, so both stay.
+fn launchable(projects: Vec<ProjectView>) -> Vec<(String, ProjectId)> {
+    let unfiled = projects.iter().filter(|view| view.path == UNFILED);
+    let is_told = unfiled.count() == 1;
+    let mut left: Vec<_> = (projects.into_iter())
+        .filter(|view| !(is_told && view.path == UNFILED))
+        .map(|view| (view.path, view.project.id))
+        .collect();
+    left.sort();
+    left
+}
 
 /// The sentences of the form, in the words of the command line where that says the same.
 pub mod says {
@@ -323,9 +341,14 @@ impl Start {
     }
 
     /// The project that is chosen without the person among those with these letters: that of the marked row, else
-    /// the first one.
+    /// the first one. Where the marked row is of a project that is not offered, none is chosen before the person
+    /// writes a letter or presses an arrow, since the first of the list has nothing to do with what they look at.
     fn first_with(&self, letters: &str) -> Option<ProjectId> {
         let left = self.projects_with(letters);
+        let is_offered = |marked: &String| left.iter().any(|(path, _)| path == marked);
+        if letters.is_empty() && !self.marked.as_ref().is_none_or(is_offered) {
+            return None;
+        }
         let of = |(path, _): &&&(String, ProjectId)| Some(path) == self.marked.as_ref();
         let first = left.iter().find(of).or(left.first());
         first.map(|(_, id)| *id)
@@ -751,12 +774,7 @@ impl Panel for Start {
                     serde_json::from_value::<Vec<ProjectView>>(body["items"].take()).ok()
                 });
                 let items = items.ok_or_else(|| "the answer does not read".to_owned())?;
-                let mut projects: Vec<(String, ProjectId)> = items
-                    .into_iter()
-                    .map(|view| (view.path, view.project.id))
-                    .collect();
-                projects.sort();
-                Ok(projects)
+                Ok(launchable(items))
             });
             let is_read = read.is_ok();
             self.projects = Some(read);
