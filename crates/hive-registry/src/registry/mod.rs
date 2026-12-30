@@ -159,6 +159,16 @@
 //! path again and keeps it, also where the scan is dropped for a checkout that was added meanwhile.
 //! A checkout that is added before that scan under the new path of a root is a root beside it until
 //! the scan makes the two one.
+//!
+//! # A copy
+//!
+//! Whoever asks what the definitions would be with one more checkout asks a copy of the registry
+//! (`Clone`), and adds the checkout to that. Neither of the two meets a checkout that is added to the other,
+//! nor what a scan of the other finds. The copy has the definitions as they stand, also the last ones of a
+//! file that does not load now, and no file is read for it. The snapshot, the kinds and what they ship are
+//! shared and not copied, so a copy costs little more than the paths of the roots. With a snapshot the two
+//! share which stamps are believed (A file that a scan passes over). That is so for both as long as a copy is
+//! scanned no sooner than its [`Registry::next_scan`] says. An add to it has no stamp believed.
 
 mod kept;
 mod load;
@@ -422,8 +432,9 @@ pub struct CheckoutRead {
     checked: usize,
 }
 
-/// The definitions of a daemon, kept current by scans.
-#[derive(Debug)]
+/// The definitions of a daemon, kept current by scans. A copy is a registry of its own (the module doc, A
+/// copy).
+#[derive(Clone, Debug)]
 pub struct Registry {
     kinds: Kinds,
     /// The roots in the order in which they were added, which only grow.
