@@ -337,6 +337,9 @@ pub(crate) mod testing {
 }
 
 #[cfg(test)]
+mod refused;
+
+#[cfg(test)]
 mod tests {
     use std::process::ExitCode;
 
