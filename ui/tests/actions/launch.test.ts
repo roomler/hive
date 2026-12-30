@@ -2,15 +2,17 @@
 // launch stands until the daemon knows its session. The daemon is a fake that the test answers.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, before, test } from "node:test";
 
 import { Refused, Unreached } from "../../src/api/client.ts";
-import type { ProjectView } from "../../src/api/generated.ts";
+import type { EventPage, ProjectView } from "../../src/api/generated.ts";
 import { Press } from "../../src/api/press.ts";
 import { AGAIN_MS } from "../../src/tabs/cockpit/actions/follow.ts";
 import { FOLLOW_MINUTES, SEND_MS } from "../../src/tabs/cockpit/actions/commands.ts";
 import { isWhole, workspaceOf } from "../../src/tabs/cockpit/actions/launch/folder.ts";
-import { type Draft, launchWaits, Launching, type Named, saidOfLaunch } from "../../src/tabs/cockpit/actions/launch/launching.ts";
+import { loweredIn, loweredOf, notTold } from "../../src/tabs/cockpit/actions/launch/became.ts";
+import { type Draft, launchable, launchWaits, Launching, type Named, onlyOne, saidOfLaunch, UNFILED } from "../../src/tabs/cockpit/actions/launch/launching.ts";
 import { HandClock } from "../kit/clock.ts";
 import { Renderer } from "../kit/render.ts";
 import { drawn } from "./within.ts";
@@ -28,17 +30,23 @@ const wrote = (change: Partial<Draft>): Draft => ({ project: "p2", folder: "", t
 function page(answer: () => Promise<object>) {
   const clock = new HandClock();
   const sent: unknown[] = [];
-  const daemon = { event: { state: "read", event: { session: "s9" } } as object | Error, known: false };
+  const daemon = { event: { state: "read", event: { session: "s9" } } as object | Error, known: false, decided: [] as object[] | Error };
+  const asked: unknown[] = [];
   const api = {
     command: async (press: Press, id: string, values: object, body: object) => {
       press.use();
       sent.push([id, values, body]);
       return answer();
     },
-    get: async (id: string) => {
+    get: async (id: string, ask: object) => {
       if (id === "events.get") {
         if (daemon.event instanceof Error) throw daemon.event;
         return { item: daemon.event };
+      }
+      if (id === "events.list") {
+        asked.push(ask);
+        if (daemon.decided instanceof Error) throw daemon.decided;
+        return { items: daemon.decided, next: null };
       }
       assert.equal(id, "sessions.get");
       if (!daemon.known) throw new Refused(404, { error: "not_found", message: "No session.", parameter: null, cursor: null }, false);
@@ -50,7 +58,8 @@ function page(answer: () => Promise<object>) {
     clock.move(ms);
     for (let turn = 0; turn < 6; turn += 1) await new Promise((done) => setImmediate(done));
   };
-  return { launching, sent, daemon, moved, says: () => (launching.stand.value === null ? null : saidOfLaunch(launching.stand.value)) };
+  const line = (): string | null => loweredIn({ api, clock } as never).lines.value.get("s9") ?? null;
+  return { launching, sent, daemon, asked, line, moved, says: () => (launching.stand.value === null ? null : saidOfLaunch(launching.stand.value)) };
 }
 const press = (): Press => new Press("a control of a test");
 const taken = async (): Promise<object> => ({ command: "c1", event: "e1", cursor: "m1.ab.9" });
@@ -83,6 +92,94 @@ test("a launch goes out once with its project and its brief, and leads to its se
   daemon.known = true;
   await moved(AGAIN_MS);
   assert.deepEqual(launching.stand.value, { at: "there", session: "s9" });
+});
+
+/** The decision of the router on a session that was asked for as `deep`. */
+const decided = (from: string | null, more: object = {}, level = "advise"): object => ({
+  state: "read",
+  event: { kind: "placement.decided", data: { level, placement: { tier: "standard", model: "middle", effort: "medium", reason: { downgraded_from: from }, ...more } } },
+});
+
+/** The sentence of the command line that holds these words, from its source, with the values in the place of the names. */
+function ofTheCommand(words: string, values: string[]): string {
+  const source = readFileSync(new URL("../../../crates/hive/src/cli/steer/started.rs", import.meta.url), "utf8");
+  const sentence = [...source.matchAll(/^\s*"((?:A budget|It is not known whether a budget)[^"\n]*)"/gm)].map((found) => found[1]!).filter((one) => one.includes(words));
+  assert.equal(sentence.length, 1, words);
+  return sentence[0]!.replace("{not}", "").replace("\\n", "").replace(/\{[a-z]*\}/g, () => values.shift()!);
+}
+
+test("a tier that a budget lowered is said in the words of the command line, and nothing else is", () => {
+  const says = (...items: object[]): string | null => loweredOf("s9", { items } as unknown as EventPage);
+  const line = (runs: string): string => ofTheCommand("lowered it from", ["deep", "standard", runs, "s9"]);
+  assert.equal(says(decided("deep")), line("the model middle at the effort medium"));
+  assert.equal(says(decided("deep", { effort: null })), line("the model middle"));
+  assert.equal(says(decided("deep", { model: "mid%1B%5B2Jdle", effort: "1%" })), line("the model mid\\u{1b}[2Jdle at the effort 1%"), "a sign that hides stands as its escape");
+  assert.equal(says(), null);
+  assert.equal(says(decided(null), decided("deep")), null, "a later decision is of a worker of the session");
+  assert.equal(says(decided("deep", {}, "shadow")), null, "a decision in shadow changes nothing");
+  assert.equal(says({ state: "unread" }, decided("max")), line("the model middle at the effort medium").replace("deep", "max"));
+  assert.equal(notTold("s9"), ofTheCommand("not known", ["s9"]));
+});
+
+test("a launch asks once what the router decided, and its line stands until the person puts it away", async () => {
+  for (const [answer, says] of [
+    [[decided("deep")], loweredOf("s9", { items: [decided("deep")] } as unknown as EventPage)],
+    [[], null],
+    [new Error("no"), notTold("s9")],
+  ] as const) {
+    const { launching, daemon, asked, line, moved } = page(taken);
+    daemon.decided = answer as object[] | Error;
+    launching.opens("p1");
+    launching.writes({ brief: "Count" });
+    await launching.send(press(), PROJECTS);
+    await moved(0);
+    assert.equal(launching.stand.value?.at, "recorded");
+    assert.equal(line(), says, "it stands before the daemon knows the session");
+    daemon.known = true;
+    await moved(AGAIN_MS);
+    assert.equal(launching.stand.value?.at, "there");
+    assert.deepEqual(asked, [{ query: { session: "s9", kind: ["placement.decided"], limit: 100 } }]);
+    launching.putAway();
+    assert.equal(line(), says, "it outlives the launch, for the conversation");
+  }
+  const { launching, daemon, line, moved } = page(taken);
+  daemon.decided = [decided("deep")];
+  launching.opens("p1");
+  launching.writes({ brief: "Count" });
+  await launching.send(press(), PROJECTS);
+  await moved(0);
+  assert.notEqual(line(), null);
+  launching.dismisses();
+  assert.deepEqual([line(), launching.stand.value], [null, null], "the person puts both away");
+});
+
+test("a launch that the person puts away while its session is asked for is asked of nothing more", async () => {
+  const { launching, daemon, asked, moved } = page(taken);
+  const event = daemon.event;
+  Object.defineProperty(daemon, "event", { get: () => (launching.putAway(), event) });
+  launching.opens("p1");
+  launching.writes({ brief: "Count" });
+  await launching.send(press(), PROJECTS);
+  await moved(AGAIN_MS);
+  assert.deepEqual([asked, launching.stand.value], [[], null]);
+});
+
+test("the form begins with the only project that is chosen and can be launched in", () => {
+  assert.equal(onlyOne(PROJECTS, null), null);
+  assert.equal(onlyOne([SHOP], null), "p1");
+  assert.equal(onlyOne(PROJECTS, ["p2"]), "p2");
+  assert.equal(onlyOne(PROJECTS, ["p0"]), null, "with unfiled work alone chosen it begins with none");
+  assert.equal(onlyOne(PROJECTS, ["p0", "p2"]), "p2");
+});
+
+test("the project for unfiled work is left out by the name that the daemon gives it, unless the person has one of that path", () => {
+  const source = readFileSync(new URL("../../../crates/hive/src/daemon/hub.rs", import.meta.url), "utf8");
+  assert.equal(/^pub const UNFILED: &str = "(.*)";$/m.exec(source)?.[1], UNFILED);
+  const unfiled = (id: string, path = UNFILED): ProjectView => ({ path, project: { id, name: UNFILED, sealed: false } }) as ProjectView;
+  const left = (...projects: ProjectView[]): string[] => launchable(projects).map((view) => view.project.id);
+  assert.deepEqual(left(unfiled("p0"), SHOP, unfiled("p3", `shop/${UNFILED}`)), ["p1", "p3"]);
+  assert.deepEqual(left(unfiled("p0"), unfiled("p4"), SHOP), ["p0", "p4", "p1"]);
+  assert.deepEqual(left(unfiled("p0")), []);
 });
 
 test("a launch that is refused or has no answer keeps the brief and says why", async () => {
@@ -207,4 +304,31 @@ test("the form names each project by its path as text, and holds the brief while
   assert.match(goes, /<select[^>]* disabled/);
   assert.match(goes, /<textarea[^>]* readonly/);
   assert.match(goes, /aria-disabled="true">Launch<\/button>/);
+});
+
+test("the form offers no project for unfiled work and takes the only other one, and what a budget did stands beside the launch and over the field", async () => {
+  const api = {};
+  const clock = new HandClock();
+  const unfiled = { path: UNFILED, project: { id: "p0", name: UNFILED, sealed: false } } as ProjectView;
+  // The component goes by the modules of the renderer, which are others than those of this file.
+  const { launchingOf } = await renderer.module<typeof import("../../src/tabs/cockpit/actions/launch/launching.ts")>("/src/tabs/cockpit/actions/launch/launching.ts");
+  const { loweredIn } = await renderer.module<typeof import("../../src/tabs/cockpit/actions/launch/became.ts")>("/src/tabs/cockpit/actions/launch/became.ts");
+  const launching = launchingOf({ api, clock, live: { subscribe: () => () => undefined } } as never);
+  const NEW = "/src/tabs/cockpit/actions/launch/New.vue";
+  const shows = (projects: ProjectView[]): Promise<string> => drawn(renderer, NEW, {}, api, { projects: { value: projects }, chosen: { value: null } });
+  launching.opens("p1");
+  const form = await shows([unfiled, SHOP, EXPORT]);
+  const offered = [...form.matchAll(/<option value="(p[0-9])"/g)].map((option) => option[1]);
+  assert.deepEqual(offered, ["p1", "p2"], form);
+
+  loweredIn({ api, clock } as never).lines.value = new Map([["s9", "A budget <b>lowered</b> it."]]);
+  launching.stand.value = { at: "recorded", session: "s9" };
+  const LINE = "A budget &lt;b&gt;lowered&lt;/b&gt; it.";
+  assert.ok((await shows([SHOP])).includes(`now starts the session. ${LINE}</p>`), "in the form, while it is open");
+  launching.closes();
+  assert.ok((await shows([SHOP])).includes(`${LINE}</span>`), "and else at the foot of the runs");
+  const TALK = "/src/tabs/cockpit/actions/talk/Launched.vue";
+  const talk = (session: string, agent: string | null = null): Promise<string> => drawn(renderer, TALK, { whose: { session, agent }, known: null, behind: false, talk: {} }, api);
+  assert.ok((await talk("s9")).includes(LINE));
+  assert.ok(!(await talk("s8")).includes("budget") && !(await talk("s9", "a1")).includes("budget"), "in the conversation of the session alone");
 });

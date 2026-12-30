@@ -123,7 +123,7 @@ export class Answering {
   async #send(press: Press, order: Order | null, note: string | undefined): Promise<boolean> {
     const { asked, stand } = { asked: this.asked.value, stand: this.stand.value };
     if (order === null || asked === null || stand.at !== "read" || this.waits() !== null) return false;
-    const sending = this.#commands.send(press, order, { who: itemSaid(asked.row, stand.item.number, this.where.value), panel: asked.place, note }, order.action === "answer" ? overAnswer(stand.item, order.body.choice ?? null) : undefined);
+    const sending = this.#commands.send(press, order, { who: itemSaid(asked.row, stand.item.number, this.where.value), panel: asked.place, of: stand.item.session, note }, order.action === "answer" ? overAnswer(stand.item, order.body.choice ?? null) : undefined);
     this.close();
     return sending;
   }

@@ -143,6 +143,31 @@ const refused = (status: number, message: string, again = false): Refused =>
 
 const refusedCredential = (): Refused => new Refused(401, { error: "token_refused", message: "the credential is refused", parameter: null, cursor: null } as ConstructorParameters<typeof Refused>[1], false);
 
+test("what became of an answer from a conversation is said in that of its session alone", async () => {
+  const { answering, commands, daemon, answer, moved, open } = page(item({ session: "s1" }));
+  for (const [action, does] of [["answer", () => answer(0)], ["aside", async () => answering.aside(new Press("a control of a test"), 30)]] as const) {
+    answering.open(action, ROW, "conversation");
+    await moved(RELOAD_GAP_MS);
+    await does();
+    await moved(0);
+    assert.deepEqual(commands.ofAnswers("s1").map(([on, held]) => [on, held.action, held.stand.at]), [[ITEM, action, "taken"]]);
+    assert.deepEqual(commands.ofAnswers("s2"), [], "the conversation of another session says nothing of it");
+    assert.equal(commands.news.value?.of, "s1");
+  }
+  // One that is followed, in the place of another answer, keeps its session.
+  daemon.item = { ...answered("not_reached"), session: "s1" };
+  answering.open("answer", ROW, "conversation");
+  await moved(RELOAD_GAP_MS);
+  await answer(1);
+  assert.deepEqual(commands.ofAnswers("s1").map(([on]) => on), [followedOf(ITEM)]);
+  // What was asked for in the Cockpit stands there, and what became of a stop stands over the field.
+  daemon.item = item({ session: "s1" });
+  await open();
+  await answer(0);
+  await commands.send(new Press("a control of a test"), { action: "stop", on: "s1" }, { who: "this session", panel: "conversation" });
+  assert.deepEqual([commands.ofAnswers("s1").map(([on]) => on), commands.news.value?.of], [[followedOf(ITEM)], "s1"]);
+});
+
 test("an answer is read first, and sent with an option by its place", async () => {
   const { answering, open, answer, said, sent: bodies } = page();
   await answer(1);

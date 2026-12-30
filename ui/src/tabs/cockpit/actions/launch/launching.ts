@@ -6,7 +6,8 @@
 // answer says that the launch is recorded, and names the event that records it. That event names the session, and the
 // daemon starts it after that. So the page asks for the session until the daemon knows it, and then leads to its
 // conversation. Where the daemon does not come to know it, the page says that, since a start that fails is said in
-// the log of the daemon alone.
+// the log of the daemon alone. As soon as it knows the id of the session it also asks whether a budget lowered its tier
+// (`became.ts`).
 
 import { type ShallowRef, shallowRef } from "vue";
 
@@ -17,6 +18,7 @@ import type { Shell } from "../../../../shell/context.ts";
 import { FOLLOW_MINUTES, SEND_MS } from "../commands.ts";
 import { Follow, type Given, inTime, sessionOf } from "../follow.ts";
 import { type Failed, fits, standOf } from "../words.ts";
+import { type Lowered, loweredIn } from "./became.ts";
 import { isWhole, workspaceOf } from "./folder.ts";
 
 /** What the person writes for a new session. */
@@ -52,6 +54,23 @@ const NOTHING: Draft = { project: null, folder: "", tier: null, brief: "" };
 export function bodyOf({ project, brief, tier }: Draft, named: Named): LaunchBody | null {
   if (project === null) return null;
   return { project, brief, ...(named.at === "named" ? { workspace: named.workspace } : {}), ...(tier === null ? {} : { tier }) };
+}
+
+/** The path of the project in which the home files the work of a folder that no project file declares. */
+export const UNFILED = "unfiled";
+
+/** The projects in which a session can be launched. That for unfiled work is none of them, since a launch takes a folder
+ * that a project file declares. A person may give a project of their own the same path. No answer says then which is
+ * which, so both stay. */
+export function launchable(projects: readonly ProjectView[]): readonly ProjectView[] {
+  return projects.filter((view) => view.path === UNFILED).length === 1 ? projects.filter((view) => view.path !== UNFILED) : projects;
+}
+
+/** The project with which the form begins: the only one that is chosen in the page and can be launched in, or `null`
+ * where there is none or more than one. `chosen` is `null` where the page shows all. */
+export function onlyOne(projects: readonly ProjectView[], chosen: readonly string[] | null): string | null {
+  const [first, second] = projects.filter(({ project }) => chosen === null || chosen.includes(project.id));
+  return first !== undefined && second === undefined ? first.project.id : null;
 }
 
 /** Why the launch is not sent now, or `null` where it may be. */
@@ -93,6 +112,7 @@ export class Launching {
   readonly open: ShallowRef<boolean> = shallowRef(false);
   readonly #given: Given;
   readonly #follow: Follow;
+  readonly #lowered: Lowered;
   readonly #node: () => NodeId;
   #event: string | null = null;
   #until = 0;
@@ -103,6 +123,7 @@ export class Launching {
   constructor(given: Given, node: () => NodeId) {
     this.#given = given;
     this.#node = node;
+    this.#lowered = loweredIn(given);
     this.#follow = new Follow(given, () => this.#look());
   }
 
@@ -147,6 +168,13 @@ export class Launching {
     this.stand.value = null;
   }
 
+  /** The person puts away what became of the launch, with what is said of its tier. */
+  dismisses(): void {
+    const stand = this.stand.value;
+    if ((stand?.at === "recorded" || stand?.at === "there") && stand.session !== null) this.#lowered.putAway(stand.session);
+    this.putAway();
+  }
+
   /** Sends what the person wrote. The press sends in the turn of its handler alone. */
   async send(press: Press, projects: readonly ProjectView[]): Promise<void> {
     const body = bodyOf(this.draft.value, this.named.value);
@@ -186,6 +214,7 @@ export class Launching {
       try {
         const { item } = await inTime(clock, api.get("events.get", { values: { event: this.#event } }));
         session = item.state === "read" ? (item.event.session ?? null) : null;
+        if (session !== null && this.stand.value === stand) void this.#lowered.reads(session);
       } catch {
         // It is asked for again.
       }

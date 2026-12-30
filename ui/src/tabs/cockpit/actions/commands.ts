@@ -48,6 +48,8 @@ export interface Held {
   who: string;
   /** The panel in which the person asked for it, which says what became of it, or the conversation. */
   panel: Place;
+  /** The session of the item, whose conversation alone says what became of a command that was asked for there. */
+  of?: string | null;
   stand: Stand;
   /** What more is said of it, whatever becomes of it. */
   note?: string;
@@ -55,11 +57,16 @@ export interface Held {
   follows?: Followed;
 }
 
+/** What is held of a command from the moment at which it is asked for. */
+type Asked = Pick<Held, "who" | "panel" | "of" | "note">;
+
 /** The words that a reader of the screen is told next. */
 export interface News {
   /** The session or the item. */
   on: string;
   panel: Place;
+  /** The session, of a command on it or on an item of it. */
+  of: string | null;
   text: string;
 }
 
@@ -104,7 +111,7 @@ export class Commands {
   /** Sends the command for `press`, unless one on the same session or item is on its way. Where it brings no
    * answer in time it is not known, and what comes later still is said, unless the person put it away or
    * asked another one meanwhile. `over` is an answer in the place of another one. Gives whether the daemon took it. */
-  async send(press: Press, order: Order, asked: Pick<Held, "who" | "panel" | "note">, over?: Over): Promise<boolean> {
+  async send(press: Press, order: Order, asked: Asked, over?: Over): Promise<boolean> {
     const { action, on } = order;
     if (this.held.value.get(on)?.stand.at === "sending") return false;
     let held: Held | undefined = { ...asked, action, stand: { at: "sending" } };
@@ -142,7 +149,7 @@ export class Commands {
 
   /** Follows an answer in the place of another one from `stand` on, and gives whether it is one that is followed: the
    * daemon took it, as `event`, or brought no reply. One that was refused after all is no answer to the item. */
-  #follows(item: string, asked: Pick<Held, "who" | "panel" | "note">, { before, now, told }: Over, stand: Stand, event: string | null): boolean {
+  #follows(item: string, asked: Asked, { before, now, told }: Over, stand: Stand, event: string | null): boolean {
     const key = followedOf(item);
     const held = this.held.value.get(key);
     const known = held?.follows?.answers ?? [];
@@ -215,6 +222,12 @@ export class Commands {
     return [...this.held.value].filter(([on, held]) => held.panel === panel && (this.#rows.value.get(`${panel} ${held.follows?.item ?? on}`) ?? 0) === 0);
   }
 
+  /** What became of the answers to items of `session` that were given in its conversation, and of putting one aside,
+   * where no row says it any more. */
+  ofAnswers(session: string): [string, Held][] {
+    return this.alone("conversation").filter(([, held]) => !onSession(held) && held.of === session);
+  }
+
   /** What became of the answers to an item that are followed, and of the last command on it. */
   ofItem(item: string): [string, Held][] {
     return [followedOf(item), item].flatMap((on) => {
@@ -226,7 +239,7 @@ export class Commands {
   #stands(on: string, held: Held): void {
     const all = new Map([...this.held.value].filter(([of, one]) => of !== on && !(settled(held) && settled(one))));
     all.set(on, held);
-    this.news.value = { on, panel: held.panel, text: `${titleOf(held.action)} ${held.who}: ${wordsOf(held)}` };
+    this.news.value = { on, panel: held.panel, of: onSession(held) ? on : (held.of ?? null), text: `${titleOf(held.action)} ${held.who}: ${wordsOf(held)}` };
     this.#holds(all);
   }
 

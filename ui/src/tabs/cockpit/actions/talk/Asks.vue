@@ -3,7 +3,8 @@ it, over the start of its words, with the buttons that open it (`../Answers.vue`
 answered in the same dialog (`Dialogs.vue`) by the same rules, so an answer given in one place is given in both. The
 words are an agent's, so they stand in a box as every text of the conversation does.
 
-An item that was answered leaves the list, and what became of the answer stands here until the person puts it away. A
+An item that was answered leaves the list, and what became of the answer stands here until the person puts it away. It
+stands in the conversation of its session alone, since the page holds what was asked for in every conversation. A
 reader of the screen is told what became of an answer, and that something new waits. -->
 <script setup lang="ts">
 import { computed } from "vue";
@@ -47,10 +48,10 @@ const rows = computed(() => {
   });
 });
 /** What became of the answers whose items left the list. That of a stop or an interrupt stands over the field. */
-const answered = computed(() => commands.alone("conversation").filter(([, held]) => held.action === "answer" || held.action === "aside"));
+const answered = computed(() => commands.ofAnswers(props.whose.session));
 const news = computed(() => {
   const said = commands.news.value;
-  return said?.panel === "conversation" ? said.text : rows.value.length > 0 ? "The session waits for you, after the last line of the conversation." : "";
+  return said?.panel === "conversation" && said.of === props.whose.session ? said.text : rows.value.length > 0 ? "The session waits for you, after the last line of the conversation." : "";
 });
 </script>
 

@@ -23,7 +23,7 @@ import { NO_QUESTION, NO_TEXT, NO_THEN, type Text } from "../model/rows.ts";
 import Words from "../panels/Words.vue";
 import { aboutOf, itemNames, itemSaid, offerOf, refuses, TIMES, wordsWait } from "./answer.ts";
 import type { Opened, Read } from "./answering.ts";
-import { askSaid, draftOf, picked, type Picks } from "./asked.ts";
+import { askSaid, chosenIn, pressed } from "./asked.ts";
 import { useDialog } from "./dialog.ts";
 import { type Lies, Sight } from "./sight.ts";
 import type { Where } from "./steer.ts";
@@ -52,16 +52,24 @@ const questions = computed(() => asks.value?.read?.questions ?? []);
 /** Whether the question of the item stands as its text: where it is no question of the session, where that does not
  * read, and where it holds more than is drawn. */
 const asText = computed(() => asks.value === null || asks.value.read === null || asks.value.read.more);
-/** The choices that the person picked. */
-const picks = ref<Picks>([]);
+/** The choices that the field holds. */
+const chosen = computed(() => (asks.value?.read == null ? [] : chosenIn(asks.value.read, props.draft)));
 function pick(question: number, choice: number): void {
   const read = asks.value?.read ?? null;
   if (read === null) return;
-  const before = picks.value;
-  picks.value = picked(read, before, question, choice);
-  emit("draft", draftOf(read, before, picks.value, props.draft));
+  emit("draft", pressed(read, props.draft, question, choice));
+  shows();
 }
-const isPicked = (question: number, choice: number): boolean => picks.value.some(([q, c]) => q === question && c === choice);
+/** Brings the button that sends the field whole into sight where the end of the body cuts it, as in a low window: what
+ * the person does next is a press of it. One that lies further down stays where it is, since the person still reads. */
+function shows(): void {
+  const body = dialog.value?.querySelector(".body");
+  const button = body?.querySelector(".own .send > button")?.getBoundingClientRect();
+  if (body == null || button === undefined) return;
+  const end = body.getBoundingClientRect().top + body.clientTop + body.clientHeight;
+  if (button.top < end && button.bottom > end) body.scrollTop += Math.ceil(button.bottom - end);
+}
+const isPicked = (question: number, choice: number): boolean => chosen.value.some(([q, c]) => q === question && c === choice);
 const unseen = computed(() => (item.value === null ? [] : unseenOf(item.value)));
 
 /** What of the item did not rest in sight yet, by its name and where it lies, or `null` until it was
@@ -100,10 +108,7 @@ async function reads(): Promise<void> {
   for (const text of dialog.value.querySelectorAll("[data-of] .words > p")) observer.observe(text);
   look();
 }
-watch([about, answers], () => {
-  picks.value = [];
-  void reads();
-});
+watch([about, answers], () => void reads());
 onMounted(() => {
   window.addEventListener("resize", anew);
   window.visualViewport?.addEventListener("resize", anew);
@@ -208,7 +213,7 @@ const textsOf = (number: number, text: Text | null, then: Text | null) => [
           <template v-if="offer.answered !== null"><p class="label">{{ offer.answered }}</p><div v-if="offer.answer !== null" data-of="the answer in force"><Words :text="offer.answer" of="the answer in force" /></div></template>
         </div>
         <div v-if="offer.words" class="own">
-          <label>{{ asks === null ? "In your own words" : "Your answer" }} <textarea :value="draft" rows="3" autocomplete="off" @input="(event) => emit('draft', (event.target as HTMLTextAreaElement).value)" /></label>
+          <label>{{ asks === null ? "In your own words" : "Your answer" }} <textarea :value="draft" rows="3" autocomplete="off" @focus="shows" @input="(event) => emit('draft', (event.target as HTMLTextAreaElement).value)" /></label>
           <div class="does">
             <Send :about="about" :aria-describedby="`${id}-own`" :waits="(why(false) || wordsWait(stand.item, draft)) !== null" @send="(press) => emit('answer', press, null)">Send</Send>
             <p :id="`${id}-own`" class="why">{{ why(false) || wordsWait(stand.item, draft) }}</p>
