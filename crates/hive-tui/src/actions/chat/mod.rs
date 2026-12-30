@@ -28,6 +28,7 @@ pub mod text;
 
 use core::cell::Cell;
 
+use hive_api::contract::command::Accepted;
 use hive_api::contract::door::BODY_MOST;
 use hive_api::contract::launch::PromptBody;
 use hive_api::contract::transcripts::TranscriptItem;
@@ -42,6 +43,7 @@ use crate::draw::colour::Ink;
 use crate::draw::layout::{cut, wrap};
 use crate::draw::paint::Piece;
 use crate::extend::{Ask, Reply};
+use crate::load::Asked;
 use crate::page::needs::{MARK, NeedsRow, plain};
 use crate::page::{Held, Page};
 use crate::transcript::field::{Does, Field};
@@ -74,6 +76,12 @@ pub mod says {
     pub const SENT: &str = "Sent. It stands here until the conversation holds it.";
     /// The same of a session that is in a turn.
     pub const SENT_IN_A_TURN: &str = "Sent. The session is in a turn, and takes it up when it gets to it. It stands here until the conversation holds it.";
+    /// The harness said that it takes it up.
+    pub const TAKEN_UP: &str =
+        "Taken up. The agent has it. It stands here until the conversation holds it.";
+    /// The same of a session that ended since.
+    pub const TAKEN_UP_AND_ENDED: &str =
+        "Taken up, and the session ended before the conversation showed it.";
     /// The session ended first.
     pub const NEVER_SEEN: &str = "Sent, and the session ended before the conversation showed it.";
     /// The session ended.
@@ -347,6 +355,14 @@ impl Chat {
         Some(state)
     }
 
+    /// Whether the session ended, or is lost.
+    fn is_over(&self) -> bool {
+        matches!(
+            self.session(),
+            Some(SessionState::Ended | SessionState::Lost)
+        )
+    }
+
     /// Why the session takes no prompt from here, or `None` where it may.
     pub fn closed(&self) -> Option<&'static str> {
         if self.whose.agent.is_some() {
@@ -554,6 +570,8 @@ impl Chat {
             Stands::Sending => (says::SENDING.to_owned(), Ink::Dim),
             Stands::Sent if self.in_a_turn() => (says::SENT_IN_A_TURN.to_owned(), Ink::Dim),
             Stands::Sent => (says::SENT.to_owned(), Ink::Dim),
+            Stands::TakenUp if self.is_over() => (says::TAKEN_UP_AND_ENDED.to_owned(), Ink::Warn),
+            Stands::TakenUp => (says::TAKEN_UP.to_owned(), Ink::Dim),
             Stands::NotSent(why) => (says::not_sent(why), Ink::Alarm),
             Stands::NotKnown(why) => (says::not_known(why), Ink::Alarm),
             Stands::NeverSeen => (says::NEVER_SEEN.to_owned(), Ink::Warn),
@@ -635,7 +653,7 @@ impl Chat {
     /// What the keys do now.
     fn keys(&self) -> String {
         let mut keys: Vec<&str> = Vec::new();
-        let back = self.prompts.list().iter().any(Prompt::has_no_good_end);
+        let back = self.prompts.gives_back();
         if self.typing {
             keys.extend([
                 "enter sends",
@@ -778,17 +796,14 @@ impl Field for Chat {
     }
 
     fn items(&mut self, items: &[TranscriptItem], page: bool) -> bool {
+        self.prompts.looks_again();
         self.prompts.items(items, page)
     }
 
     fn state(&mut self, state: &State) -> bool {
         self.state = Some(state.clone());
-        if matches!(
-            self.session(),
-            Some(SessionState::Ended | SessionState::Lost)
-        ) {
-            self.prompts.ended();
-        }
+        self.prompts.looks_again();
+        self.prompts.over(self.is_over());
         true
     }
 
@@ -818,6 +833,21 @@ impl Field for Chat {
         true
     }
 
+    fn recorded(&mut self, what: &str, accepted: &Accepted) {
+        let is = |(name, doing): &(String, Doing)| name == what && *doing == Doing::Prompt;
+        if self.doing.as_ref().is_some_and(is) {
+            self.prompts.recorded(accepted);
+        }
+    }
+
+    fn reads(&mut self) -> Option<String> {
+        self.prompts.reads(self.whose.session)
+    }
+
+    fn read(&mut self, answer: Result<Vec<u8>, Asked>) -> bool {
+        self.prompts.read(answer)
+    }
+
     fn answered(&mut self, what: &str, answer: &Result<(), Undone>) {
         let Some((_, doing)) = self.doing.take_if(|(name, _)| name == what) else {
             return;
@@ -831,12 +861,7 @@ impl Field for Chat {
                     self.text.put_before(&words);
                     self.says(says::not_sent(&why), Ink::Alarm, true);
                 }
-                if matches!(
-                    self.session(),
-                    Some(SessionState::Ended | SessionState::Lost)
-                ) {
-                    self.prompts.ended();
-                }
+                self.prompts.over(self.is_over());
             }
             Doing::Interrupt => {
                 match answer {

@@ -1,5 +1,5 @@
 // What a launch from the page became where a budget lowered its tier, in the words that `hive steer launch` says after
-// the yes (`crates/hive/src/cli/steer/started.rs`). The form names the tier that the person gave or leaves it to the
+// the yes (`crates/hive-tui/src/actions/start/became.rs`). The form names the tier that the person gave or leaves it to the
 // rules, and the answer to the launch says nothing of it. The log does: the decision of the router is written with the
 // launch, so it stands there as soon as the event that records the launch does.
 //

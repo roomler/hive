@@ -612,6 +612,41 @@ fn a_short_id_is_no_guess_where_the_daemon_does_not_name_all_that_it_launched() 
         assert_eq!((whole.code, whole.errors.as_str()), (Code::Done, ""));
         assert_eq!(*daemon.asked.borrow(), stop);
 
+        // A prompt shows no session before it goes, and cannot be taken back.
+        let prompts = |word: &str| {
+            let daemon = not_sure();
+            let words = ["steer", "prompt", word, "Go on."];
+            let ran = called(Path::new("home"), &words, &b""[..], |call| {
+                prompt(call, &daemon)
+            });
+            let sent = daemon.asked.take();
+            (ran, sent)
+        };
+        let (refused, sent) = prompts(part);
+        assert_eq!(refused.code, Code::Words, "{}", refused.errors);
+        assert_eq!(
+            refused.errors,
+            format!(
+                "hive steer prompt: {}\n",
+                session::guessed_for_a_prompt(part)
+            )
+        );
+        assert!(sent.is_empty());
+        let (whole, sent) = prompts(&id);
+        assert_eq!((whole.code, whole.errors.as_str()), (Code::Done, ""));
+        assert_eq!(sent, [format!("/v1/sessions/{id}/prompt")]);
+
+        // A pause can be undone, so it goes, and says the same beside it.
+        let daemon = not_sure();
+        let paused = called(
+            Path::new("home"),
+            &["steer", "pause", part],
+            &b""[..],
+            |call| act(call, &daemon, Action::Pause),
+        );
+        assert_eq!(paused.code, Code::Done, "{}", paused.errors);
+        assert_eq!(paused.errors, format!("hive steer pause: {NOT_ALL}\n"));
+
         // A name of a session is no part of an id, so none that has not started fits it.
         let daemon = not_sure();
         let named = ran(&daemon, &["no-such-name", "--yes"], b"", false);

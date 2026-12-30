@@ -257,6 +257,9 @@ test("a question of the session is answered with a choice as text, from the keyb
   }, ASKS);
 });
 
+/** The page of a test that holds an answer back until it lets it come. */
+type Waits = Window & { held?: Promise<void>; comes?: () => void };
+
 /** Opens another place of the page, as a link in it does. */
 const goes = (tab: Tab, to: string): Promise<unknown> => tab.run((to) => { history.pushState(null, "", to); window.dispatchEvent(new PopStateEvent("popstate")); }, to);
 
@@ -344,7 +347,11 @@ test("a launch whose tier a budget lowered leads to its conversation, and says i
       ];
       const given = (answer: Response) => answers.find(([is]) => is(answer.url))?.[1];
       Object.defineProperty(Response.prototype, "ok", { get(this: Response) { return given(this) !== undefined || ok.call(this); } });
-      Response.prototype.json = async function () { const body = await json.call(this); return given(this) ?? body; };
+      Response.prototype.json = async function () {
+        const body = await json.call(this);
+        if (this.url.endsWith("/v1/events/e")) await (window as Waits).held;
+        return given(this) ?? body;
+      };
     }, SESSION);
     await tab.click('nav a[href^="/ui/cockpit"]');
     await tab.wait(".cockpit .new-session > button");
@@ -368,9 +375,35 @@ test("a launch whose tier a budget lowered leads to its conversation, and says i
     assert.deepEqual(await tab.texts(line), [], "another conversation says nothing of it");
     await goes(tab, address);
     await tab.wait(line);
+    // The controls of the field come once the session is read, under the line, and move it: no press before that.
+    await tab.wait(SEND);
     await tab.click(".talk-launched button");
     await tab.waitFor((line) => document.querySelector(line) === null, line);
-    assert.deepEqual(commands(tab), ["/v1/sessions"]);
+
+    // Where the person closes the form before the session is known, the line stands at the foot of the runs beside
+    // what became of the launch. Put away takes both, so the conversation says nothing of it later.
+    await tab.run((_) => { const waits: Waits = window; waits.held = new Promise((done) => { waits.comes = done; }); }, null);
+    await tab.size(1280, 800);
+    await tab.click('nav a[href^="/ui/cockpit"]');
+    await tab.wait(".cockpit .new-session > button");
+    await tab.click(".cockpit .new-session > button");
+    await tab.wait(`${form}[open] textarea`);
+    await tab.click(`${form} textarea`);
+    await tab.press("b");
+    await tab.wait(`${launches}:not([aria-disabled])`);
+    await meant(tab, "/v1/sessions", () => tab.click(launches));
+    await tab.press("Escape");
+    await tab.waitFor((form) => document.querySelector(form) === null, form);
+    await tab.run("comes()");
+    const became = ".cockpit .new-session > p";
+    await tab.wait(`${became} .lowered`);
+    await tab.wait(`${became} > button`);
+    await tab.click(`${became} > button`);
+    await tab.waitFor((became) => document.querySelector(became) === null, became);
+    await goes(tab, address);
+    await tab.wait(FIELD);
+    assert.deepEqual(await tab.texts(line), []);
+    assert.deepEqual(commands(tab), ["/v1/sessions", "/v1/sessions"]);
   });
 });
 

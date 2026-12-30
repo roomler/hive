@@ -543,11 +543,11 @@ impl Whole {
         self.number = number.expect("a conversation opens");
     }
 
-    fn came(&mut self, came: Came) {
+    fn came(&mut self, came: Came) -> Vec<Effect> {
         let handed = Places::default().hand(came);
         let number = self.number;
         self.cockpit
-            .on(Input::Conversation(number, handed), self.now);
+            .on(Input::Conversation(number, handed), self.now)
     }
 
     pub(super) fn key(&mut self, key: Key) -> Vec<Effect> {
@@ -886,4 +886,154 @@ fn a_wheel_that_comes_as_arrows_is_no_paste() {
     let ask = call(by_wheel.after(60, Key::Enter));
     let body: Value = serde_json::from_slice(&ask.body).expect("JSON");
     assert_eq!(body, json!({ "text": "Go on." }));
+}
+
+/// The id of the event that records a prompt, and the id that Hive gave the prompt.
+const EVENT: &str = "019af463-8f9b-7007-8203-040506070809";
+const PROMPT: &str = "prompt-07";
+
+/// The one route that is read among the effects, held by the document of the API.
+fn route(effects: &[Effect]) -> Option<(crate::cockpit::Reading, String)> {
+    let mut routes = effects.iter().filter_map(|effect| match effect {
+        Effect::Read(number, target) => Some((*number, target.clone())),
+        _ => None,
+    });
+    let first = routes.next()?;
+    assert!(routes.next().is_none(), "one at a time");
+    let held = crate::actions::tests::held_by_the_api("GET", &first.1);
+    assert_eq!(held, Ok(()));
+    Some(first)
+}
+
+/// A page of the log with the signs of these prompts.
+fn reached(prompts: &[&str]) -> Vec<u8> {
+    let event = |id| json!({"kind": "session.prompt_reached", "data": {"harness_id": id}});
+    let items = prompts
+        .iter()
+        .map(|id| json!({"state": "read", "event": event(id)}));
+    let items: Vec<Value> = items.collect();
+    json!({"items": items, "next": null})
+        .to_string()
+        .into_bytes()
+}
+
+#[test]
+fn a_prompt_that_the_session_took_up_says_so_until_the_conversation_holds_it() {
+    let mut whole = Whole::open(SessionState::Running);
+    whole.key(Key::Char('w'));
+    whole.writes("quite");
+    let what = call(whole.key(Key::Enter)).what;
+    let accepted = json!({"command": EVENT, "event": EVENT, "cursor": "m1.ab.9"});
+    let recorded = Input::Recorded {
+        what: what.clone(),
+        accepted: serde_json::from_value(accepted).expect("an answer"),
+    };
+    whole.cockpit.on(recorded, whole.now);
+    let (number, target) = route(&whole.ends(&what, Ok(()))).expect("its event is read");
+    assert_eq!(target, format!("/v1/events/{EVENT}"));
+    let event = json!({"item": {"state": "read", "event": {"data": {"prompt": PROMPT}}}});
+    let event = Input::Read(number, Ok(event.to_string().into_bytes()));
+    let (number, target) = route(&whole.cockpit.on(event, whole.now)).expect("the sign is read");
+    assert!(
+        target.ends_with("&kind=session.prompt_reached&after=m1.ab.9"),
+        "{target}"
+    );
+    // The prompt of somebody else was taken up, and nothing more is asked until something comes.
+    let other = Input::Read(number, Ok(reached(&["prompt-06"])));
+    assert_eq!(route(&whole.cockpit.on(other, whole.now)), None);
+    assert!(whole.screen().contains("Sent. The session is in a turn"));
+
+    let more = |items| Came::More {
+        items,
+        passed: 0,
+        newer: None,
+        again: false,
+    };
+    let (number, _) = route(&whole.came(more(Vec::new()))).expect("it looks again");
+    let sign = Input::Read(number, Ok(reached(&["prompt-06", PROMPT])));
+    let effects = whole.cockpit.on(sign, whole.now);
+    assert_eq!(effects, [Effect::Draw], "it is drawn, and asked of no more");
+    let screen = whole.screen();
+    assert!(screen.contains(says::TAKEN_UP), "{screen}");
+    assert!(screen.contains("quite"), "{screen}");
+    let mut item = json!(said(1, 0, "quite"));
+    item["at"] = json!(whole.now);
+    whole.came(more(vec![serde_json::from_value(item).expect("an item")]));
+    assert!(!whole.screen().contains(says::TAKEN_UP));
+}
+
+#[test]
+fn a_prompt_that_was_taken_up_before_the_session_ended_says_both() {
+    let mut person = Person::at(SessionState::Running);
+    let what = person.sends("Go on.").what;
+    let accepted = json!({"command": EVENT, "event": EVENT, "cursor": "m1.ab.9"});
+    let accepted: Accepted = serde_json::from_value(accepted).expect("an answer");
+    person.chat.recorded(&what, &accepted);
+    person.chat.answered(&what, &Ok(()));
+    assert!(person.chat.reads().is_some());
+    let event = json!({"item": {"event": {"data": {"prompt": PROMPT}}}});
+    assert!(!person.chat.read(Ok(event.to_string().into_bytes())));
+    assert!(person.chat.reads().is_some());
+    assert!(!person.chat.read(Ok(reached(&[]))));
+    assert_eq!(person.chat.reads(), None);
+    // The session ends before the log is read once more.
+    person.chat.state(&state(SessionState::Ended, false));
+    assert!(person.shows(says::NEVER_SEEN));
+    assert!(person.chat.reads().is_some());
+    assert!(person.chat.read(Ok(reached(&[PROMPT]))));
+    assert!(person.shows(says::TAKEN_UP_AND_ENDED));
+    assert!(!person.shows(says::NEVER_SEEN));
+    person.chat.state(&state(SessionState::Ended, false));
+    assert!(person.shows(says::TAKEN_UP_AND_ENDED), "it stays so");
+    person.press(Key::Ctrl('t'));
+    assert!(person.shows("> Go on."), "the words are back in the field");
+    assert!(!person.shows(says::TAKEN_UP_AND_ENDED));
+}
+
+/// Sends what the field holds, as a prompt that the session takes up.
+fn takes_up(person: &mut Person) {
+    let what = asked(person.press(Key::Enter)).what;
+    let accepted = json!({"command": EVENT, "event": EVENT, "cursor": "m1.ab.9"});
+    let accepted: Accepted = serde_json::from_value(accepted).expect("an answer");
+    person.chat.recorded(&what, &accepted);
+    person.chat.answered(&what, &Ok(()));
+    assert!(person.chat.reads().is_some());
+    let event = json!({"item": {"event": {"data": {"prompt": PROMPT}}}});
+    assert!(!person.chat.read(Ok(event.to_string().into_bytes())));
+    assert!(person.chat.reads().is_some());
+    assert!(person.chat.read(Ok(reached(&[PROMPT]))));
+}
+
+/// The conversation holds the words of a prompt in the end, but not where the session ended first. The terminal shows
+/// the first line of it alone, so the person gets them back.
+#[test]
+fn the_words_that_a_session_took_up_come_back_only_where_it_is_over() {
+    const BACK: &str = "ctrl+t takes the words back";
+    let mut person = Person::at(SessionState::Running);
+    person.chat.on_paste("Mend it.\nThen test it.");
+    takes_up(&mut person);
+    assert!(person.shows(says::TAKEN_UP) && !person.shows(BACK));
+    person.press(Key::Ctrl('t'));
+    assert!(person.shows(says::TAKEN_UP), "it stands as before");
+    // A node that is away for a while reports none of its sessions, and then this one again.
+    person.chat.state(&state(SessionState::Lost, false));
+    assert!(person.shows(says::TAKEN_UP_AND_ENDED) && person.shows(BACK));
+    person.chat.state(&state(SessionState::Running, false));
+    assert!(person.shows(says::TAKEN_UP) && !person.shows(BACK));
+    person.chat.state(&state(SessionState::Ended, false));
+    assert!(person.shows(BACK) && !person.shows("Then test it."));
+    person.press(Key::Ctrl('t'));
+    assert!(person.shows("Mend it.") && person.shows("Then test it."));
+    assert!(!person.shows(says::TAKEN_UP_AND_ENDED) && !person.shows(BACK));
+}
+
+#[test]
+fn the_event_of_another_call_says_nothing_of_a_prompt() {
+    let mut person = Person::at(SessionState::Running);
+    let what = person.sends("Go on.").what;
+    let accepted = json!({"command": EVENT, "event": EVENT, "cursor": "m1.ab.9"});
+    let accepted: Accepted = serde_json::from_value(accepted).expect("an answer");
+    person.chat.recorded("another", &accepted);
+    person.chat.answered(&what, &Ok(()));
+    assert_eq!(person.chat.reads(), None);
 }

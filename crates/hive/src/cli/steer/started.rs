@@ -20,9 +20,10 @@
 //! wait longer. Where a look fails it ends the wait and says what is not known. The launch stands in both cases, so
 //! the command ends with 0, and with 1 where the session did not start.
 //!
+//! The words for a tier that a budget lowered are those of the terminal UI ([`became`]).
+//!
 //! With `--json` the answer of the daemon is printed alone, and nothing is waited for.
 
-use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -32,8 +33,9 @@ use hive_core::event::{Data, ReadEvent};
 use hive_core::id::SessionId;
 use hive_core::placement::DialSetting;
 use hive_core::spine::EndCause;
+use hive_tui::actions::start::became::{self, not_told};
 
-use super::launch::{said, tier_name};
+use super::launch::said;
 use crate::cli::code::Code;
 use crate::cli::look::{Fault, Look, named};
 use crate::cli::out::text::printable;
@@ -57,12 +59,7 @@ pub const STARTED: &str = "The session has started.\n";
 
 /// The model and the effort of a session, in words.
 pub fn dial(model: &DialSetting, effort: Option<&DialSetting>) -> String {
-    let model = model.reported();
-    let mut words = format!("the model {}", printable(&model));
-    if let Some(effort) = effort {
-        let _ = write!(words, " at the effort {}", printable(&effort.reported()));
-    }
-    words
+    became::dial(model, effort, |name| printable(name).into_owned())
 }
 
 /// What the events of a session say of its launch.
@@ -113,20 +110,13 @@ fn stands(look: &Look<'_>, session: SessionId) -> Result<Stands, Fault> {
 /// files gave before the launch.
 fn differs(session: SessionId, chosen: &Chosen, shown: Option<&str>) -> Option<String> {
     let runs = dial(&chosen.model, chosen.effort.as_ref());
-    let lowered = chosen.reason.downgraded_from;
-    if lowered.is_none() && shown == Some(runs.as_str()) {
-        return None;
-    }
     let not = shown.filter(|shown| *shown != runs);
     let not = not.map_or_else(String::new, |shown| format!(", and not on {shown}"));
-    Some(match lowered {
-        Some(from) => format!(
-            "A budget lowered it from {} to {}: it runs on {runs}{not}. hive why {session} names the budget.\n",
-            tier_name(from),
-            tier_name(chosen.tier)
-        ),
-        None => format!("It runs on {runs}{not}. hive why {session} says why.\n"),
-    })
+    if let Some(lowered) = became::lowered(session, chosen, &runs, &not) {
+        return Some(format!("{lowered}\n"));
+    }
+    (shown != Some(runs.as_str()))
+        .then(|| format!("It runs on {runs}{not}. hive why {session} says why.\n"))
 }
 
 /// Follows the launch of `session` until it started or did not, and says what came of it. `shown` is the model with
@@ -214,13 +204,6 @@ pub fn not_known(session: SessionId, home: &Path) -> String {
     format!(
         "The launch is recorded, and it is not known whether the session started. hive sessions lists it once it has. {}",
         why(session, home)
-    )
-}
-
-/// What it says where the daemon did not say what the router decided.
-pub fn not_told(session: SessionId) -> String {
-    format!(
-        "It is not known whether a budget lowered the tier. hive why {session} says what the session runs on."
     )
 }
 

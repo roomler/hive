@@ -27,11 +27,13 @@
 pub mod chat;
 pub mod inbox;
 
+use hive_api::contract::command::Accepted;
 use hive_core::id::NodeId;
 
 use crate::cockpit::Undone;
 use crate::draw::layout::{cut_path, wrap};
-use crate::extend::{Ask, Extension, Panel, PanelStep, Reply};
+use crate::extend::{Ask, Extension, Panel, PanelStep, Reply, Said};
+use crate::load::Asked;
 use crate::page::{Held, Page};
 use crate::transcript::field::Field;
 use crate::transcript::pages::Whose;
@@ -151,6 +153,18 @@ fn on(node: &str) -> String {
 }
 
 impl Extension for Steer {
+    fn recorded(&self, what: &str, accepted: &Accepted) {
+        start::recorded(what, accepted);
+    }
+
+    fn reads(&self) -> Option<String> {
+        start::reads()
+    }
+
+    fn read(&self, answer: Result<Vec<u8>, Asked>) -> Option<Said> {
+        start::read(answer)
+    }
+
     fn answered(&self, what: &str, answer: &Result<(), Undone>) -> Option<String> {
         start::answered(what, answer)
     }

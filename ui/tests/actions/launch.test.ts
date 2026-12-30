@@ -102,10 +102,10 @@ const decided = (from: string | null, more: object = {}, level = "advise"): obje
 
 /** The sentence of the command line that holds these words, from its source, with the values in the place of the names. */
 function ofTheCommand(words: string, values: string[]): string {
-  const source = readFileSync(new URL("../../../crates/hive/src/cli/steer/started.rs", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../../crates/hive-tui/src/actions/start/became.rs", import.meta.url), "utf8");
   const sentence = [...source.matchAll(/^\s*"((?:A budget|It is not known whether a budget)[^"\n]*)"/gm)].map((found) => found[1]!).filter((one) => one.includes(words));
   assert.equal(sentence.length, 1, words);
-  return sentence[0]!.replace("{not}", "").replace("\\n", "").replace(/\{[a-z]*\}/g, () => values.shift()!);
+  return sentence[0]!.replace("{not}", "").replace(/\{[a-z]*\}/g, () => values.shift()!);
 }
 
 test("a tier that a budget lowered is said in the words of the command line, and nothing else is", () => {
