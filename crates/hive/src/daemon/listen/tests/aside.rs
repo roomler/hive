@@ -19,6 +19,7 @@ use hive_store::projections::tasks::Narrowed;
 use super::*;
 use crate::daemon::harness::{Around, Role};
 use crate::daemon::holder::{self, Below, Untold, Whose};
+use crate::daemon::hub::TOLD_TO_A_SESSION;
 use crate::daemon::hub::testing::{Hubbed, code, hub_with};
 use crate::daemon::inbox::sender::{Learns, Unsure};
 use crate::daemon::live::{Place, WORKS_MOST};
@@ -1547,7 +1548,7 @@ fn of_a_session(steer: bool, process: u32, shown: Shown) -> (Hubbed, Replies, Se
 }
 
 /// Such a hub whose findings `serve` answers, and the session.
-fn with_a_session(
+pub(super) fn with_a_session(
     steer: bool,
     process: u32,
     shown: Shown,
@@ -1581,7 +1582,7 @@ fn with_a_session(
 }
 
 /// The request that reads `path` with `headers`.
-fn read<'a>(path: &'a str, headers: &'a [(&'a str, &'a str)]) -> Asked<'a> {
+pub(super) fn read<'a>(path: &'a str, headers: &'a [(&'a str, &'a str)]) -> Asked<'a> {
     Asked {
         method: "GET",
         path,
@@ -1594,7 +1595,7 @@ fn read<'a>(path: &'a str, headers: &'a [(&'a str, &'a str)]) -> Asked<'a> {
 /// environment while a session with more rights than the daemon runs, and to one that ended, does not say
 /// what started it, or of which the question failed, since a child of it may read the answer, and to nobody
 /// else. The
-/// credential of a page is asked about never, and so is every other read.
+/// credential of a page is asked about never, and so is every read that a session is answered as well.
 #[test]
 fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
     let whys = [Untold::Gone, Untold::Refused, Untold::Unanswered];
@@ -1619,16 +1620,15 @@ fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
             hub.asks_whose(&read(ROUTE, &of_the_page), b"").is_none(),
             "a page is the person's, {case}"
         );
-        // The routes of a conversation and that of the titles of sessions are left out: the tests of the
-        // resources that read them hold them.
-        let left_out = |id: &str| id.starts_with("transcripts.") || id == "titles.list";
-        let others = ROUTES
+        // The rest of the reads: `reads.rs` goes over each route of the contract.
+        for id in TOLD_TO_A_SESSION
             .iter()
-            .filter(|route| route.method == Method::Get && !left_out(route.id));
-        for route in others {
-            let path = route.example_path();
+            .filter(|id| **id != "findings.list")
+        {
+            let route = ROUTES.iter().find(|route| route.id == *id);
+            let path = route.expect("a route of the contract").example_path();
             let asks = hub.asks_whose(&read(&path, &of_the_token), b"").is_some();
-            assert_eq!(asks, route.id == "findings.list", "{}, {case}", route.id);
+            assert!(!asks, "{id}, {case}");
         }
         let refused = |whose| {
             let answer = hub.not_the_persons(&token, b"", whose)?;
@@ -1948,9 +1948,10 @@ where
 }
 
 /// The requests that the socket asks about are those for what only the person does or reads, told by
-/// their route alone: the way to a page, the command that sets a budget and what a resource names as the
-/// person's to read whatever the setting steer says, and an answer, a confirmation and the commands on a
-/// session where they do something.
+/// their route alone: the way to a page, the command that sets a budget and what is the person's to read
+/// whatever the setting steer says, and an answer, a confirmation and the commands on a
+/// session where they do something. The reads are held by `reads.rs`, but the one that the stand says is
+/// the person's.
 #[test]
 fn the_door_tells_by_the_route_what_only_the_person_does() {
     let host = format!("127.0.0.1:{PORT}");
@@ -1975,10 +1976,8 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
         let headers = [("Host", host.as_str()), ("Authorization", &hubbed.token)];
         // The use of a code carries no credential.
         let sent = |id: &str| &headers[..if id == "open.redeem" { 1 } else { 2 }];
-        // The tests of the resources that give a conversation hold their routes.
-        let left_out = |id: &str| id.starts_with("transcripts.") || id == "titles.list";
         let mut asked_about: Vec<_> = (ROUTES.iter())
-            .filter(|route| !left_out(route.id))
+            .filter(|route| route.method != Method::Get || route.id == "findings.list")
             .filter(|route| {
                 let path = route.example_path();
                 let asked = Asked {
@@ -2106,7 +2105,7 @@ fn no_route_asks_who_sent_a_request_while_a_session_can_be_told_as_the_person() 
 /// The program of the tests of `holder.rs` that connects to the port `port` of the loopback address,
 /// a child of this process, and holds the connection until it is closed. Its environment names the harness
 /// `below` as the one below which it was started, or none.
-fn child_that_connects(port: u16, below: Option<u32>) -> Child {
+pub(super) fn child_that_connects(port: u16, below: Option<u32>) -> Child {
     let named = below.map(|id| ("CLAUDE_PID", id.to_string()));
     Program::new(std::env::current_exe().expect("the test knows its program"))
         .args(["daemon::holder::tests::system::helper", "--exact"])

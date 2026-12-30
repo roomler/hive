@@ -21,9 +21,9 @@ It is a view. All of it is computed from [events](event.md). Nothing in it is a 
 |---|---|---|
 | terminal UI (`hive tui`) | a pane beside the editor's terminal | a terminal UI library |
 | web UI | the full picture, the interactive graph, history | a single-page app served by the daemon |
-| CLI (`hive status`, `hive inbox`, `hive tree`, `hive cost`) | scripts, quick looks, other agents | plain text and JSON |
+| CLI (`hive status`, `hive sessions`, `hive tree`, `hive cost`) | scripts, quick looks, other agents | plain text and JSON |
 
-All three read the same API. A run can also publish its tree as Mermaid text into its ticket, which makes a fourth, static rendering.
+All three read the same API. What was said in a session is [the person's to read](needs-you.md#whose-an-answer-is), so an agent is given no conversation, no event and no item of the inbox: `hive inbox` tells it which sessions wait. A run can also publish its tree as Mermaid text into its ticket, which makes a fourth, static rendering.
 
 Every figure of the execution graph is the API's at the time of its answer. While a run is live, the graph asks for its tree again at each whole minute of the daemon's time and on the marks of the live stream, and it moves no figure by a clock of its own.
 

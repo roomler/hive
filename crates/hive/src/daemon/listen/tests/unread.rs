@@ -141,7 +141,7 @@ fn a_hook_refused_ahead_of_a_read_lies_aside_without_its_values() {
         .header("Host", format!("127.0.0.1:{}", started.port))
         .header(
             "Authorization",
-            format!("Bearer {}", started.token.as_str()),
+            page_of(&started.hub, &started.token, started.port),
         )
         .body(Body::empty())
         .expect("a request of the test");

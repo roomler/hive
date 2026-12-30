@@ -113,9 +113,21 @@ fn asks(home: &Path, path: &str, body: &Value) -> (u16, String) {
     }
 }
 
+/// Runs `hive` with `words` on `home`, as this process starts it: whether it ended well, and what it said.
+fn runs(home: &Path, words: &str) -> Value {
+    let ran = Command::new(env!("CARGO_BIN_EXE_hive"))
+        .args(words.split(' '))
+        .env(HOME_VAR, home)
+        .output()
+        .expect("the command runs");
+    let [output, errors] =
+        [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned());
+    json!({ "hive": words, "well": ran.status.success(), "output": output, "errors": errors })
+}
+
 /// The program that the harness of the test runs in the place of its hook: in each round it asks for what the test
-/// wrote down, and writes what it was answered. The word after `--skip` is its folder,
-/// which lies in that of the test.
+/// wrote down, a request or a command of `hive`, and writes what it was answered. The word after `--skip` is
+/// its folder, which lies in that of the test.
 #[test]
 #[ignore = "a program of the test, which its harness runs"]
 fn asker() {
@@ -137,6 +149,9 @@ fn asker() {
         let answers = |asked_for: &Value| -> Value {
             (asked_for.as_array().into_iter().flatten())
                 .map(|one| {
+                    if let Some(words) = one["hive"].as_str() {
+                        return runs(&test.join("home"), words);
+                    }
                     let path = one["path"].as_str().expect("a path");
                     let (status, words) = asks(&test.join("home"), path, &one["body"]);
                     json!({ "path": path, "status": status, "words": words })
@@ -522,16 +537,52 @@ fn a_launched_session_whose_first_hook_did_not_come_is_not_the_person() {
     assert!(!shop.said().contains(UNPLACED), "{}", shop.said());
 }
 
+/// A command that reads the log or the inbox ends with an error where a program of a session runs it, and says who
+/// reads them and where. Where the person runs it, it is answered.
+#[test]
+fn a_command_that_reads_the_log_or_the_inbox_says_to_a_session_who_may() {
+    let shop = Shop::new("unheard-reads");
+    let (session, folder) = shop.launches_unheard("one", &[]);
+    let heard = shop.launches("Wash the jars.");
+    assert!(within(|| shop.is_heard(&heard)), "{}", shop.said());
+    let run = shop.reads("/v1/runs").expect("the runs");
+    let run = run["items"][0]["run"]["id"]
+        .as_str()
+        .expect("a run")
+        .to_owned();
+    let all =
+        ["events", "inbox", "jobs", &format!("detect {run}")].map(|words| json!({ "hive": words }));
+    let answers = shop.answers(&folder, 0, &json!(all));
+    let answers = answers.as_array().expect("the answers");
+    assert_eq!(answers.len(), all.len());
+    for one in answers {
+        let errors = one["errors"].as_str().expect("what it said");
+        assert_eq!(one["well"], false, "{one:#}");
+        for said in [
+            "Only the person reads a conversation, the events of the log and the items of the inbox",
+            &format!("which runs the session {session}"),
+            "run it in a terminal that no session started, or read it in the web UI",
+        ] {
+            assert!(errors.contains(said), "{said:?} is not in {one:#}");
+        }
+        let words = one["hive"].as_str().expect("its words");
+        let persons = runs(&shop.home(), words);
+        assert_eq!(persons["well"], true, "the person's: {persons:#}");
+    }
+}
+
 /// What the log of the daemon says of a launched session of which it knows no process.
 const UNPLACED: &str = "and knows no process of it";
 
 /// Where what the keeper wrote down is away, the log of the daemon names the session once, and the person is taken.
+/// The daemon starts anew for that, since the one before read the record as the test read the log.
 #[test]
 fn a_launched_session_whose_record_is_away_is_named_in_the_log() {
-    let shop = Shop::new("unheard-away");
+    let mut shop = Shop::new("unheard-away");
     let (session, _) = shop.launches_unheard("one", &[]);
     let kept = shop.folder(&session).expect("the folder of the session");
     fs::remove_file(kept.join(TREE)).expect("the record goes");
+    shop.restarts();
     for _ in 0..2 {
         let (status, words) = asks(&shop.home(), "/v1/budgets", &budget());
         assert_eq!(status, 202, "the person's: {words}");

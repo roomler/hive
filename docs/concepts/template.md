@@ -31,7 +31,7 @@ A template is that shape, written down once.
 | Tested by | replaying recorded events | running it | comparing runs |
 | Good for | a hot path, and anything that must not vary | a project's own checks, glue to a command-line tool | judgement: an interview, a draft, a diagnosis |
 
-Hive's own code is also a command: `hive preflight`, `hive detect <run>`, `hive sanitize <file>`. A script, a workflow step or a person can call it the same way.
+Hive's own code is also a command: `hive preflight`, `hive detect <run>`, `hive sanitize <file>`. A script, a workflow step or a person can call it the same way. `hive detect` reads the events of the log, which are the person's to read, so it does not answer a script that [a session of an agent](needs-you.md#whose-an-answer-is) runs.
 
 ## The ladder: code before models
 

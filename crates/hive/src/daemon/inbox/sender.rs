@@ -114,16 +114,19 @@
 //!
 //! # A conversation
 //!
-//! A route that gives the conversation of a session, which its `Serve` names
-//! (`parts::Serve::the_persons`), is the person's to read. A conversation is text that no sanitizer
-//! saw on its way to another model, it may hold words that steer an agent, and a session has its
-//! own already. So the question stands before such a route too, with the setting steer and without
-//! it, for a request with the token of `api.json`, and is judged as that of a step on the way to a
+//! A read that gives what was said in a session is the person's: its conversation and its title, the words of
+//! the items of the inbox, and the events of the log. A conversation
+//! is text that no sanitizer saw on its way to another model, it may hold words that steer an agent, and a
+//! session has its own already. So the question stands before such a route too, with the setting steer and
+//! without it, for a request with the token of `api.json`, and is judged as that of a step on the way to a
 //! page is: the request is refused, `403 origin_refused`, where it comes from the processes of a
-//! session, whichever conversation it asks for, or may come from those of one with more rights than
+//! session, whichever session it asks about, or may come from those of one with more rights than
 //! the daemon, from a program of one that ended or from one that does not say what started it, and nowhere
 //! else. The person who types the command in the
 //! shell of a session sends it from a process of that session, so the refusal says where to type it.
+//!
+//! The hub names the reads that a session is answered and not those that it is refused
+//! (`hub.rs`, `TOLD_TO_A_SESSION`), so a new read is the person's until somebody says that it gives no such text.
 //!
 //! # Who sent it
 //!
@@ -611,7 +614,7 @@ fn bare(asked: Persons) -> Problem {
             "Run hive open in a terminal that no session started".to_owned(),
         ),
         Persons::Conversation => (
-            "request for a conversation",
+            "request for what only the person reads",
             format!("Read it {terminal}, or in the web UI, {OPENS} there"),
         ),
     };
@@ -662,23 +665,23 @@ impl NotThePersons {
             Self::ConversationUntold(Untold::HiddenBelow(session, process)) => (
                 ErrorCode::OriginRefused,
                 format!(
-                    "Only the person reads a conversation, and the program that asks for it does not show its connections. A program of that kind runs below the process {process}, which runs the session {session}, so the request may be that session's. Run the command in a terminal that ssh opens on the machine of the daemon and that no session started, or end that session."
+                    "Only the person reads a conversation, the events of the log and the items of the inbox, and the program that asks does not show its connections. A program of that kind runs below the process {process}, which runs the session {session}, so the request may be that session's. Run the command in a terminal that ssh opens on the machine of the daemon and that no session started, or end that session."
                 ),
             ),
             Self::ConversationUntold(_) => (
                 ErrorCode::OriginRefused,
-                "Only the person reads a conversation, and the system does not say which program asks for it, or that program ended, so it may be a session's. Run the command again, by itself in a terminal that no session started, or open the conversation in the web UI, which hive open opens there.".to_owned(),
+                "Only the person reads a conversation, the events of the log and the items of the inbox, and the system does not say which program asks, or that program ended, so it may be a session's. Run the command again, by itself in a terminal that no session started, or read it in the web UI, which hive open opens there.".to_owned(),
             ),
             Self::ConversationOfASession(session, process) => (
                 ErrorCode::OriginRefused,
                 format!(
-                    "Only the person reads a conversation, and this request comes from a process of a session: it belongs to the process {process}, which runs the session {session}. If you typed the command in the shell of that session yourself, run it in a terminal that no session started, or open the conversation in the web UI, which hive open opens there."
+                    "Only the person reads a conversation, the events of the log and the items of the inbox, and this request comes from a process of a session: it belongs to the process {process}, which runs the session {session}. If you typed the command in the shell of that session yourself, run it in a terminal that no session started, or read it in the web UI, which hive open opens there."
                 ),
             ),
             Self::ConversationMayBeOfASession(session, process) => (
                 ErrorCode::OriginRefused,
                 format!(
-                    "Only the person reads a conversation, and the system does not say what started the program that asks for it. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type the same command by itself in a terminal that no session started and that was not opened as administrator, with no other program around it, or open the conversation in the web UI, which hive open opens there, or end that session."
+                    "Only the person reads a conversation, the events of the log and the items of the inbox, and the system does not say what started the program that asks. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type the same command by itself in a terminal that no session started and that was not opened as administrator, with no other program around it, or read it in the web UI, which hive open opens there, or end that session."
                 ),
             ),
             Self::OfASession(session, process) => (
@@ -1654,7 +1657,7 @@ mod tests {
                 NotThePersons::Bare(Persons::Conversation),
                 ErrorCode::OriginRefused,
                 &[
-                    "sent the request for a conversation",
+                    "sent the request for what only the person reads",
                     "Read it with the command hive in a terminal that no session started, or in the web UI, which hive open opens there.",
                 ],
                 None,
