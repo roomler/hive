@@ -484,7 +484,7 @@ pub const ROUTES: &[Route] = &[
         request: Some(schema::<LaunchBody>),
         answer: Answer::Accepted,
         errors: COMMAND,
-        summary: "Launches a session of a new agent with a brief, placed by the router, and records it as session.launched. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting. While the server does not know yet every session that runs, one of which may have sent it, it is 503 busy: nothing was started, and the same command may be sent again.",
+        summary: "Launches a session of a new agent with a brief, placed by the router, and records it as session.launched. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting. While the log holds events that are not known and that may have been a stop or a limit of the person, it is refused the same where it does not carry their number as the yes of the person. While the server does not know yet every session that runs, one of which may have sent it, it is 503 busy: nothing was started, and the same command may be sent again.",
     },
     Route {
         id: "sessions.prompt",
