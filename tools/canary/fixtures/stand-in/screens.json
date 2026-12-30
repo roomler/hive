@@ -23,7 +23,7 @@
     },
     {
       "name": "security notes",
-      "shows": "Security notes:\n\nThe stand-in can make mistakes\nOnly use it with code you trust\n\nPress Enter to continue"
+      "shows": "{notes}\n\n Press Enter to continue"
     },
     {
       "name": "terminal setup",
@@ -43,7 +43,7 @@
   },
   "rights": {
     "name": "security notes",
-    "shows": "Security notes:\n\nThe stand-in can make mistakes\nOnly use it with code you trust\n\n{list}\n\nPress Enter to continue",
+    "shows": "{notes}\n\n{list}\n\n Press Enter to continue",
     "answers": ["Yes, and allow every command", "No, ask me each time"],
     "at": 0
   },
