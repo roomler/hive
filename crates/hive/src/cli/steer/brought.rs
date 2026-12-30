@@ -28,6 +28,11 @@
 //! launch: so a launch that a session asks for leaves none. A command that is killed between the two leaves it,
 //! and whoever may write to the home may write one.
 //!
+//! **What nobody will see.** The daemon reads the conversation of a session that it launched in the folder of the
+//! transcripts of its profile, and does not where another user may write into that folder. Then no reply is shown
+//! and no request is counted, so the command says so before it asks ([`Brought::unseen`]). It is no refusal: the
+//! session works all the same.
+//!
 //! A command is shown as it is written, but for the word behind the name of a key, on the terminal of the person
 //! whose file holds it. Signs of control are shown as such.
 
@@ -46,7 +51,7 @@ use hive_registry::registry::Snapshot;
 use super::launch::Here;
 use crate::cli::out::text::printable;
 use crate::daemon::defined::OfFiles;
-use crate::daemon::launched::said;
+use crate::daemon::launched::{conversation, said};
 use crate::setup::harness::keeps;
 
 /// The characters that a line of the list shows of a name or a command.
@@ -193,8 +198,25 @@ impl Brought {
         if self.refused.iter().any(|no| no.profile == *default) {
             return Some(Nowhere::Refused);
         }
-        let on = self.on.iter().find(|on| on.profile == *default)?;
-        on.is_unread().then_some(Nowhere::Unread)
+        self.places_on()?.is_unread().then_some(Nowhere::Unread)
+    }
+
+    /// What the launch brings on the profile on which the daemon places it ([`Brought::starts_nowhere`]).
+    fn places_on(&self) -> Option<&On> {
+        let default = self.default.as_ref()?;
+        self.on.iter().find(|on| on.profile == *default)
+    }
+
+    /// The line that says that Hive will show no reply of this session, and why, where its daemon would not read
+    /// the conversation.
+    pub(super) fn unseen(&self) -> Option<String> {
+        let on = self.places_on()?;
+        let why = conversation::refused(&on.profile)?;
+        Some(format!(
+            "Hive will show no reply of this session and count none of its requests: it does not read the conversations in {}, since {}. It reads them once that folder and each one above it are yours and no other user may write into them, but may pass over what was written there before, also of the sessions that you started yourself. The session works all the same.\n",
+            printable(&conversation::transcripts(&on.profile).to_string_lossy()),
+            printable(&why.to_string())
+        ))
     }
 
     /// The lines of the profiles on which no launch may start, in the words of the daemon: that Hive did not set

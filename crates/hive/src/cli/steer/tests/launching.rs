@@ -30,6 +30,7 @@ use crate::cli::words::{Asked, Call, engine};
 use crate::daemon::defined::folder_there;
 use crate::daemon::ids::{kept, write_ids};
 use crate::daemon::launched::closed;
+use crate::daemon::launched::conversation::testing::others_may_write;
 use crate::daemon::launched::said::{self, NO_YES};
 use crate::setup::claude::files::OsFiles;
 use crate::setup::claude::{Context, OsDaemon, run as setup};
@@ -790,6 +791,34 @@ fn what_is_new_since_the_last_yes_stands_first() {
     );
     let said = asked(b"no\n");
     assert!(!said.contains(LISTS), "{said}");
+}
+
+/// Where another user may write into the folder of the transcripts, a launch says before it asks that no reply will
+/// be shown, and with `--yes` too. It goes all the same, and says nothing of it where the folder is the person's own.
+#[test]
+fn a_launch_whose_replies_hive_would_not_show_says_so_before_it_asks() {
+    let at = At::new("steer-launch-unseen");
+    let shop = at.folder("shop");
+    let transcripts = at
+        .home
+        .folder()
+        .join("person")
+        .join(".claude")
+        .join("projects");
+    std::fs::create_dir_all(&transcripts).expect("the folder of the transcripts");
+    let says = "Hive will show no reply of this session and count none of its requests";
+    let words = ["--brief", "Go on.", "--yes"];
+    for others in [false, true] {
+        others_may_write(&transcripts, others);
+        let asked = at.launch(&takes(), &shop, &words[..2], b"yes\n");
+        assert_eq!(asked.code, Code::Done, "{}", asked.errors);
+        let (question, _) = asked.errors.split_once("Type yes").expect("it asks");
+        assert_eq!(question.contains(says), others, "{question}");
+        let ran = at.launch(&takes(), &shop, &words, b"");
+        assert_eq!(ran.code, Code::Done, "{}", ran.errors);
+        assert_eq!(ran.errors.contains(says), others, "{}", ran.errors);
+    }
+    others_may_write(&transcripts, false);
 }
 
 /// The yes to the list is typed at a terminal: neither `--yes` nor a pipe gives it. Both say the whole list and

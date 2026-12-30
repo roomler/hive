@@ -216,6 +216,10 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
     if let Some(words) = ends {
         return said(call, words, Code::Failed);
     }
+    let unshown = brought.unseen().unwrap_or_default();
+    if yes {
+        let _ = write!(call.errors, "{unshown}");
+    }
     // What the question says, kept to be held against what the session gets.
     let shown = given(&at, tier).ok().and_then(|given| given.dial);
     if !yes {
@@ -223,7 +227,8 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
             Ok(beside) => beside,
             Err(fault) => return call.fault(&fault),
         };
-        let question = question(&at, tier, &brief, &beside, &list(LINES), here);
+        let list = list(LINES) + &unshown;
+        let question = question(&at, tier, &brief, &beside, &list, here);
         if !confirmed(call, &question) {
             let words = if brought.needs_a_yes() {
                 NOT_SAID
