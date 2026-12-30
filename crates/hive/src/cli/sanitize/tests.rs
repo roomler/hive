@@ -1,12 +1,22 @@
 use std::path::PathBuf;
 
-use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+use hive_api::contract::MAJOR;
+use hive_api::contract::door::ApiFile;
+use hive_api::contract::resource::Resource;
+use hive_core::clock::{Clock as _, SeededEntropy, SimulatedClock, draw};
 use hive_core::time::Timestamp;
 use hive_registry::kinds::sanitizer::FILE;
+use hive_testkit::mock_api::{self, MockApi, Options, logs};
+use hive_testkit::runner::home::Home;
 
 use super::*;
+use crate::cli::client::testing::by_hand;
 use crate::cli::out::{Out, Style};
 use crate::cli::words::Parsed;
+use crate::daemon::home::write_api_file;
+use crate::daemon::lock::HomeLock;
+use crate::daemon::sources::{Process, process};
+use crate::daemon::starting::{Step, Word, write_word};
 use crate::sanitizer::tests::{HANDLE, VALUE, guarding};
 
 /// `hive sanitize` with these words over `sanitizer`: its code, its output and its errors.
@@ -167,6 +177,118 @@ fn the_file_of_the_home_is_read_and_a_home_that_is_not_there_is_said() {
         assert_eq!((code, output.as_str()), (Code::Failed, ""));
         assert!(errors.contains("the home of Hive is not there"), "{errors}");
     }
+}
+
+/// What becomes of a daemon that starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Goes {
+    /// It serves at the first pause.
+    Serves,
+    /// It opens no port for as long as the command waits.
+    OpensNoPort,
+    /// It opens its port at the first pause, and refuses to say what it is.
+    Refuses,
+    /// Its process ends before it opened a port.
+    Dies,
+}
+
+/// Where the file allows a text, the command waits for a daemon that starts before it reads its input, and says how
+/// far the start is where the wait ends first. The text is checked and printed all the same. Where the file allows
+/// nothing no daemon is asked, so nothing waits.
+#[test]
+fn a_text_waits_for_a_daemon_that_starts_where_the_file_allows_one() {
+    const FAR: &str = "hive sanitize: Hive starts: ";
+    const REFUSED: &str = "hive sanitize: The daemon refused with 501 not_built: ";
+    const NOBODY: &str = "hive sanitize: nobody can say now whether what";
+    const NO_YES: &str = "hive sanitize: what `sanitizer.toml` allows at line 1 has no yes";
+    // The home of the test has no key, which is said last whatever the daemon does.
+    const NO_KEY: &str =
+        "hive sanitize: what is allowed in `sanitizer.toml` is looked for all the same";
+    let entry = format!(
+        "[[allow]]\npattern = 'github-token'\nprint = '{}'\nat = '2030-01-01T00:00:00.000Z'\nnote = 'n'\n",
+        "0".repeat(64)
+    );
+    for (goes, file, waited, says) in [
+        (Goes::Serves, &*entry, 200, &[NO_YES, NO_KEY][..]),
+        (
+            Goes::OpensNoPort,
+            &entry,
+            whole_wait(),
+            &[FAR, NOBODY, NO_KEY],
+        ),
+        (Goes::Refuses, &entry, 200, &[REFUSED, NOBODY, NO_KEY]),
+        (Goes::Dies, &entry, 200, &[NOBODY, NO_KEY]),
+        (Goes::OpensNoPort, "", 0, &[]),
+    ] {
+        let (code, output, errors, at) = beside_a_start(goes, file);
+        assert_eq!(
+            (code, output.as_str(), at),
+            (Code::Done, "clean", waited),
+            "{goes:?}: {errors}"
+        );
+        let lines: Vec<&str> = errors.lines().collect();
+        assert_eq!(lines.len(), says.len(), "{goes:?}: {errors}");
+        for (line, says) in lines.iter().zip(says) {
+            assert!(line.starts_with(says), "{goes:?}: {errors}");
+        }
+    }
+}
+
+/// The whole wait of a look for a daemon that starts, in milliseconds.
+fn whole_wait() -> u64 {
+    crate::cli::client::WAIT.as_secs() * 1000
+}
+
+/// `hive sanitize -` of a clean text in a home with `allows` as its `sanitizer.toml`, whose daemon starts: its code, its
+/// output, its errors, and how long it waited, in milliseconds.
+fn beside_a_start(goes: Goes, allows: &str) -> (Code, String, String, u64) {
+    let home = Home::new("sanitize-starts").expect("a home of the test");
+    let folder = home.folder().to_owned();
+    std::fs::write(folder.join(FILE), allows).expect("a file");
+    let lock = HomeLock::take(&folder).expect("the test holds the lock of the home");
+    let this = process(std::process::id()).expect("this process");
+    let word = |process| Word {
+        process,
+        step: Step::Opens,
+    };
+    write_word(&folder, &word(this)).expect("the word is written");
+    let without = if goes == Goes::Refuses {
+        vec![Resource::Installation]
+    } else {
+        Vec::new()
+    };
+    let api = MockApi::start(Options {
+        without,
+        ..Options::new(logs().join("seed"), folder.clone(), mock_api::draw())
+    })
+    .expect("the mock server starts");
+    let file = ApiFile {
+        api: MAJOR,
+        port: api.address().port(),
+        token: api.token().clone(),
+        proof: api.proof().clone(),
+    };
+    // The mock wrote it at once, and a daemon that starts has none yet.
+    std::fs::remove_file(folder.join("api.json")).expect("the file of the mock goes");
+    let clock = SimulatedClock::new(Timestamp::from_unix_millis(7).expect("a time"));
+    let began = clock.now();
+    let at_a_pause = move || match goes {
+        Goes::Serves | Goes::Refuses => {
+            write_api_file(&folder, &file).expect("api.json is written");
+        }
+        Goes::Dies => {
+            // The system made the process of this id at another time, so the one of the word is gone.
+            let made = this.made + 1;
+            write_word(&folder, &word(Process { made, ..this })).expect("the word is written");
+        }
+        Goes::OpensNoPort => {}
+    };
+    let (code, output, errors) = by_hand(clock.clone(), at_a_pause, || {
+        called(&["-"], b"clean", home.folder(), run)
+    });
+    let waited = clock.now().since(began).map_or(0, u64::from);
+    drop((api, lock));
+    (code, output, errors, waited)
 }
 
 #[test]

@@ -59,12 +59,17 @@ impl Yeses {
     }
 }
 
-/// What the daemon of `home` says of the yeses to `entries`, or `None` where none said it.
+/// What the daemon of `home` says of the yeses to `entries`, or `None` where none said it. It does not wait for a
+/// daemon that starts.
 pub fn given(home: &Path, entries: &[AllowedText]) -> Option<Yeses> {
     if entries.is_empty() {
         return None;
     }
-    let client = Client::find(home).ok()?;
+    given_by(&Client::find(home).ok()?, home, entries)
+}
+
+/// The same, asked of the daemon that `client` found.
+pub fn given_by(client: &Client, home: &Path, entries: &[AllowedText]) -> Option<Yeses> {
     let key = AllowKey::of(home).ok().flatten();
     said_to(entries, key.as_ref(), |target| {
         client.ask("GET", target, b"", WAIT)
