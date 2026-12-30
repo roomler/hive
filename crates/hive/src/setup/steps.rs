@@ -400,6 +400,9 @@ pub struct Found {
     /// The profiles of both whose status line this home cannot put back, with what it says
     /// ([`harness::standing`]).
     pub standing: Vec<(PathBuf, String)>,
+    /// Those of `profiles` in which Hive's hook at the end of a session has no limit of its own
+    /// ([`harness::ends_with_no_limit`]).
+    pub no_limit: Vec<PathBuf>,
     /// For undo, the records of profiles in the home whose folder nothing names
     /// ([`harness::unnamed`]).
     pub unnamed: Vec<PathBuf>,
@@ -717,17 +720,26 @@ fn plan_setup(options: &Options, found: &Found) -> Plan {
                         profile.display()
                     ),
                 }),
-                Profile::Set => {
+                Profile::Set
+                    if !found.no_limit.contains(profile) || found.standing(profile).is_some() =>
+                {
+                    // An entry of before serves on, so what stands in the way of a new one stops no setup.
+                    let more = found
+                        .standing(profile)
+                        .filter(|_| found.no_limit.contains(profile))
+                        .map_or_else(String::new, |why| {
+                            format!(". Its hook at the end of a session has no time limit of its own, and setup gives it one once it can write the entries again: {why}")
+                        });
                     steps.push(Step::Skip {
                         step: "harness",
                         says: format!(
-                            "{} holds Hive's hooks and status line for this program already",
+                            "{} holds Hive's hooks and status line for this program already{more}",
                             profile.display()
                         ),
                     });
                     add_profile(&mut record, profile);
                 }
-                Profile::Other(_) | Profile::Part(_) => {
+                Profile::Set | Profile::Other(_) | Profile::Part(_) => {
                     if let Some(why) = found.standing(profile) {
                         stands.push(why);
                         continue;
@@ -3332,6 +3344,7 @@ mod tests {
             profiles: vec![(home.folder().join("profile"), Profile::Clear)],
             recorded: Vec::new(),
             standing: Vec::new(),
+            no_limit: Vec::new(),
             unnamed: Vec::new(),
             away: Vec::new(),
             gone: Vec::new(),
@@ -3386,6 +3399,50 @@ mod tests {
             .iter()
             .map(|ran| (ran.step.as_str(), ran.state))
             .collect()
+    }
+
+    /// A profile that an earlier build set up, whose hook at the end of a session names no limit, is written again. Where
+    /// its status line cannot be put back it is left, that is said, and the setup goes on.
+    #[test]
+    fn a_profile_whose_end_has_no_limit_is_written_again() {
+        let home = Home::new("setup-steps-no-limit").expect("a folder of the test");
+        let mut found = found(&home);
+        let profile = home.folder().join("profile");
+        found.profiles = vec![(profile.clone(), Profile::Set)];
+        let of_the_harness = |found: &Found| -> (Vec<Vec<OsString>>, String, bool) {
+            let steps = plan(&Options::default(), found).steps;
+            let words = (steps.iter()).filter_map(|step| match step {
+                Step::Child { words, .. } if words.first().is_some_and(|word| word == "setup") => {
+                    Some(words.clone())
+                }
+                _ => None,
+            });
+            let says = steps.iter().find_map(|step| match step {
+                Step::Skip { step, says } if *step == "harness" => Some(says.clone()),
+                _ => None,
+            });
+            let stands = (steps.iter()).any(|step| matches!(step, Step::Stands { .. }));
+            (words.collect(), says.unwrap_or_default(), stands)
+        };
+        let (words, says, _) = of_the_harness(&found);
+        assert_eq!(words, Vec::<Vec<OsString>>::new());
+        assert!(says.ends_with("for this program already"), "{says}");
+
+        found.no_limit = vec![profile.clone()];
+        let both = [
+            harness::words(&profile, true),
+            harness::words(&profile, false),
+        ];
+        assert_eq!(
+            of_the_harness(&found),
+            (both.to_vec(), String::new(), false)
+        );
+
+        found.standing = vec![(profile, "the line first".to_owned())];
+        let (words, says, stands) = of_the_harness(&found);
+        assert_eq!((words, stands), (Vec::new(), false));
+        assert!(says.contains("no time limit of its own"), "{says}");
+        assert!(says.ends_with("the line first"), "{says}");
     }
 
     /// What undo says of a program that its last look keeps: the home only where the next undo needs
@@ -5339,6 +5396,7 @@ mod tests {
             profiles: Vec::new(),
             recorded: Vec::new(),
             standing: Vec::new(),
+            no_limit: Vec::new(),
             unnamed: Vec::new(),
             away: Vec::new(),
             gone: Vec::new(),

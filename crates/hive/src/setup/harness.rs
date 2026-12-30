@@ -15,6 +15,7 @@
 //! |---|---|
 //! | no entry of Hive | `setup claude` |
 //! | Hive's hook at every point that the adapter reads and Hive's status line, each naming the installed program and the home | nothing: [`Profile::Set`] |
+//! | the same, and the hook at the end of a session has no `timeout`, as builds before 2026-12-30 wrote it ([`ends_with_no_limit`]) | as for the next, but where the status line cannot be put back: then nothing, and setup says so and goes on |
 //! | Hive's entries, naming another program or home, or not at every point | `setup claude --undo`, then `setup claude`; nothing where the status line cannot be put back ([`standing`]), and setup says what comes first and ends with 1 |
 //! | a file that is no JSON, or that `setup claude` refuses | the child's message, and setup ends with 1 |
 //! | no folder of the profile | nothing, and setup says so |
@@ -239,6 +240,22 @@ pub fn read(profile: &Path, program: &Path, home: Option<&Path>, known: &Known) 
     } else {
         Profile::Other(others)
     }
+}
+
+/// Whether Hive's own hook at the end of a session has no `timeout` in the settings of `profile`, as builds before
+/// 2026-12-30 wrote it. The harness ends such a hook 1.5 seconds after it began it, the start of its process among them, and the end
+/// of the session is lost where that takes longer (`hive_claude::setup::TIMEOUT`).
+pub fn ends_with_no_limit(profile: &Path, known: &Known) -> bool {
+    let settings = settings_of_profile(profile).ok().flatten();
+    let groups = settings
+        .as_ref()
+        .and_then(|settings| settings.get("hooks")?.get("SessionEnd")?.as_array());
+    let handlers = groups
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group.get("hooks")?.as_array())
+        .flatten();
+    (handlers.filter(|handler| known.is_hook(handler))).any(|own| own.get("timeout").is_none())
 }
 
 /// Names in `others`, once, what an entry names that is not of the installed program and the home.
@@ -1700,6 +1717,30 @@ mod tests {
             read(&profile, &program, None, &Known::default()),
             Profile::Set,
             "a status line that quotes the binary names it"
+        );
+    }
+
+    /// The hook of an earlier build at the end of a session names no limit. One of the person's that names none says
+    /// nothing of Hive's.
+    #[test]
+    fn a_hook_of_hive_at_the_end_with_no_limit_is_found() {
+        let home = Home::new("setup-harness-no-limit").expect("a folder of the test");
+        let program = home.folder().join("bin").join("hive");
+        let mut settings = settings_of(program.to_str().expect("text"), None);
+        let own = settings["hooks"]["SessionEnd"][0].clone();
+        let persons = json!({"hooks": [{"type": "command", "command": "the-person's-end"}]});
+        settings["hooks"]["SessionEnd"] = json!([persons, own]);
+        let known = Known::default();
+        let profile = profile_with(&home, &settings);
+        assert!(!ends_with_no_limit(&profile, &known), "Hive's has one");
+        let hook = settings["hooks"]["SessionEnd"][1]["hooks"][0].as_object_mut();
+        hook.expect("Hive's hook").remove("timeout");
+        let profile = profile_with(&home, &settings);
+        assert!(ends_with_no_limit(&profile, &known), "Hive's has none");
+        assert_eq!(
+            read(&profile, &program, None, &known),
+            Profile::Set,
+            "it runs all the same, and nothing calls it broken"
         );
     }
 

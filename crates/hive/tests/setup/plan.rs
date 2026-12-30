@@ -48,6 +48,7 @@ fn found(installed: bool) -> Found {
         profiles: vec![(profile(), Profile::Clear)],
         recorded: Vec::new(),
         standing: Vec::new(),
+        no_limit: Vec::new(),
         unnamed: Vec::new(),
         away: Vec::new(),
         gone: Vec::new(),
