@@ -56,6 +56,8 @@ struct Stub {
     down: bool,
     /// Whether the daemon speaks the revision after this build's.
     later: bool,
+    /// How many events of its log are not known, as its installation says it.
+    unknown: Option<u32>,
     commands: RefCell<Vec<(String, Vec<u8>)>>,
 }
 
@@ -66,6 +68,7 @@ impl Stub {
             then,
             down: false,
             later: false,
+            unknown: None,
             commands: RefCell::new(Vec::new()),
         }
     }
@@ -96,10 +99,15 @@ impl Api for Stub {
             return Err(nothing());
         }
         let mut answered = self.fake.get(target)?;
-        if self.later && target == "/v1/installation" {
+        if target == "/v1/installation" {
             let mut installation: serde_json::Value =
                 serde_json::from_slice(&answered.body).expect("an installation");
-            installation["api"]["revision"] = json!(REVISION + 1);
+            if self.later {
+                installation["api"]["revision"] = json!(REVISION + 1);
+            }
+            if let Some(unknown) = self.unknown {
+                installation["unknown_events"] = json!(unknown);
+            }
             answered.body = serde_json::to_vec(&installation).expect("an installation writes");
         }
         Ok(answered)

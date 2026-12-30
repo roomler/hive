@@ -180,7 +180,7 @@ pub const LAUNCH: Command = Command {
             value: Value::Flag,
             many: false,
             required: false,
-            about: "Launches without asking once more, but for a yes to what the folder brings.",
+            about: "Launches without asking once more, but for a yes to what the folder brings or to lost events of the log.",
         },
         JSON,
     ],
