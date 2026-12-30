@@ -73,10 +73,17 @@ export function onlyOne(projects: readonly ProjectView[], chosen: readonly strin
   return first !== undefined && second === undefined ? first.project.id : null;
 }
 
+/** What a home without a project has to be told: what one is, and how the person makes it. No command writes the file. */
+export const NO_PROJECT = 'Hive knows no project yet, and a session runs in the folder of one. A project is a body of work that you name to Hive with its folder. To make one, write the file projects/<name>/project.toml in the home of Hive (~/.hive, where HIVE_HOME names no other), with the line [[workspace]] and under it path = "<the whole path of the folder>". Then run hive check in a terminal: it gives the id that the file begins with, and says what else is wrong.';
+
+/** How the refusal of a command begins while steer is off, and what is said after it: the page turns it neither on nor off. */
+export const STEER_IS_OFF = "The setting steer of the installation is off";
+export const TURNS_ON = "You turn it on with hive steer on, in a terminal.";
+
 /** Why the launch is not sent now, or `null` where it may be. */
 export function launchWaits(draft: Draft, projects: readonly ProjectView[], stand: LaunchStand | null, named: Named): string | null {
   if (stand?.at === "sending") return "Sending the launch.";
-  if (projects.length === 0) return "Hive knows no project in whose folder a session could run.";
+  if (projects.length === 0) return NO_PROJECT;
   if (!projects.some((view) => view.project.id === draft.project)) return "Choose the project in whose folder the session runs.";
   if (draft.folder.trim() !== "" && !isWhole(draft.folder.trim())) return "The folder is not a whole path. Write it as the project file names it, or leave it empty.";
   if (named.at === "making") return "Reading the folder.";
@@ -91,7 +98,7 @@ export function saidOfLaunch(stand: LaunchStand): string {
     case "sending":
       return "Sending the launch.";
     case "refused":
-      return `Not launched. ${stand.why}`;
+      return `Not launched. ${stand.why}${stand.why.startsWith(STEER_IS_OFF) ? ` ${TURNS_ON}` : ""}`;
     case "unknown":
       return `It is not known whether the session was launched. ${stand.why} Look at the list of sessions before you launch it again.`;
     case "recorded":

@@ -74,7 +74,7 @@ test("a launch waits for a project that Hive knows and for a brief that fits", (
   assert.equal(waits("p2", " \n"), "Write what the session is to do.");
   assert.match(waits("p2", "x".repeat(15 * 1024))!, /^The brief is longer than 15 KiB/);
   assert.equal(waits("p2", "x"), null);
-  assert.match(launchWaits(wrote({}), [], null, NONE)!, /^Hive knows no project/);
+  assert.match(launchWaits(wrote({}), [], null, NONE)!, /^Hive knows no project yet, .*projects\/<name>\/project\.toml in the home of Hive .*\[\[workspace\]\].*hive check/);
 });
 
 test("a launch goes out once with its project and its brief, and leads to its session as soon as the daemon knows it", async () => {
@@ -183,9 +183,12 @@ test("the project for unfiled work is left out by the name that the daemon gives
 });
 
 test("a launch that is refused or has no answer keeps the brief and says why", async () => {
+  const examples = readFileSync(new URL("../../../crates/hive-testkit/src/mock_api/examples/sessions.launch.json", import.meta.url), "utf8");
   const off = "The setting steer of the installation is off, so this server launches, prompts, interrupts and stops no session.";
+  assert.ok(examples.includes(`"${off}"`), "the words of the API");
   for (const [answer, words] of [
-    [refusal(422, off), `Not launched. ${off}`],
+    [refusal(422, off), `Not launched. ${off} You turn it on with hive steer on, in a terminal.`],
+    [refusal(422, "The project is sealed."), "Not launched. The project is sealed."],
     [refusal(500, "It broke."), "It is not known whether the session was launched. It broke. Look at the list of sessions before you launch it again."],
     [async () => { throw new Unreached("no"); }, "It is not known whether the session was launched. The daemon did not answer. Look at the list of sessions before you launch it again."],
   ] as [() => Promise<object>, string][]) {

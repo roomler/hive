@@ -455,12 +455,12 @@ test("a new session is asked for from the Cockpit with its project and its brief
     await written("/srv/shop");
     await tab.wait(`${launches}:not([aria-disabled])`);
     await meant(tab, "/v1/sessions", () => tab.click(launches));
-    await says(tab, `${form} .stand`, `Not launched. ${OFF}`);
+    await says(tab, `${form} .stand`, `Not launched. ${OFF} You turn it on with hive steer on, in a terminal.`);
     assert.deepEqual(commands(tab), ["/v1/sessions"]);
     await tab.press("Escape");
     await tab.waitFor((selector) => document.querySelector(selector) === null, form);
     assert.equal((await tab.focused()).name, "New session");
-    await says(tab, ".cockpit .new-session > p > span", `Not launched. ${OFF}`);
+    await says(tab, ".cockpit .new-session > p > span", `Not launched. ${OFF} You turn it on with hive steer on, in a terminal.`);
     await tab.press("Enter");
     await tab.wait(`${form}[open] textarea`);
     assert.deepEqual(await tab.run((fields) => fields.map((one) => document.querySelector<HTMLSelectElement | HTMLTextAreaElement>(one)!.value), [`${form} select`, `${form} textarea`]), [chosen, "a\nb"]);

@@ -106,6 +106,8 @@ pub mod says {
     pub const NO_NODE: &str = "Hive does not know its node yet, so it cannot name the folder to the daemon. Try again in a moment, or leave the folder empty.";
     /// No project is chosen, or the projects were not read yet.
     pub const NO_PROJECT: &str = "No project is chosen.";
+    /// The home names no project.
+    pub const NO_PROJECT_YET: &str = "No project is named yet. The file projects/<name>/project.toml in the home of Hive names one, with its folder as the path of a [[workspace]]. hive check gives the id for it.";
     /// The project of what was written is gone.
     pub const PROJECT_LEFT: &str =
         "The project that this was written for is not in the list. Choose one.";
@@ -144,9 +146,18 @@ pub mod says {
         )
     }
 
-    /// The daemon refused the launch.
+    /// How a refusal begins while steer is off.
+    pub const STEER_IS_OFF: &str = "The setting steer of the installation is off";
+
+    /// The daemon refused the launch. Where steer is off, the person hears how they turn it on.
     pub fn not_launched(why: &str) -> String {
-        format!("Not launched. {why}")
+        let is_off = why.starts_with(STEER_IS_OFF);
+        let on = if is_off {
+            " You turn it on with hive steer on, in a terminal."
+        } else {
+            ""
+        };
+        format!("Not launched. {why}{on}")
     }
 }
 
@@ -698,9 +709,7 @@ impl Start {
         match (&self.projects, self.project()) {
             (None, _) => "(the projects are being read)".to_owned(),
             (Some(Err(why)), _) => format!("The projects were not read: {}.", plain(why)),
-            (Some(Ok(all)), _) if all.is_empty() => {
-                "No project is named yet. A project file in the home names one.".to_owned()
-            }
+            (Some(Ok(all)), _) if all.is_empty() => says::NO_PROJECT_YET.to_owned(),
             (Some(Ok(_)), path) => {
                 let left = self.projects().len();
                 let narrowed = if self.narrowed.is_empty() {
