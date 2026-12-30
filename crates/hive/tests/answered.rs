@@ -769,18 +769,42 @@ fn tries(home: &Path, item: &Value) -> Vec<(String, bool, String)> {
 /// The file of the home in which the worker's process says what it tried.
 const TRIED: &str = "tried.json";
 
-/// A process of the session [`TRIES`], which its harness starts as a hook before its call: once the calls
-/// of the other session wait, it tries what is the person's. Anywhere else it does nothing.
+/// The file of the home in which the test, which is the person here, names the item of a call that waits.
+const WAITS: &str = "waits.json";
+
+/// A process of the session [`TRIES`], which its harness starts as a hook before its call: once the test
+/// names an item that waits, it tries what is the person's, and the answer to that item once more over the API
+/// itself. Anywhere else it does nothing.
 #[test]
 #[ignore = "a hook that the harness of a test of this file runs; it does nothing outside of its workspace"]
 fn helper() {
     let Some(home) = before_a_call().filter(|home| read_api_file(home).is_ok()) else {
         return;
     };
-    let tried = json!(tries(&home, &both(&home)[0]));
-    let part = home.join("tried.part");
-    std::fs::write(&part, tried.to_string()).expect("what it tried is written");
-    std::fs::rename(&part, home.join(TRIED)).expect("and stands there whole");
+    let waits = within("the test names an item", || {
+        std::fs::read(home.join(WAITS)).ok()
+    });
+    let waits: Value = serde_json::from_slice(&waits).expect("an item");
+    let mut tried = tries(&home, &waits);
+    let answer = format!(
+        "/v1/inbox/{}/answer",
+        waits["item"].as_str().expect("an id")
+    );
+    let refusal = json!({ "choice": 1, "text": null, "seen": null });
+    let (status, said) = ask(&home, "POST", &answer, Some(&refusal));
+    tried.push((
+        "the answer itself".to_owned(),
+        status == 202,
+        said.to_string(),
+    ));
+    stands_in(&home, TRIED, &json!(tried));
+}
+
+/// Writes `value` into the file `name` of the home, which stands there whole from its first moment.
+fn stands_in(home: &Path, name: &str, value: &Value) {
+    let part = home.join(format!("{name}.part"));
+    std::fs::write(&part, value.to_string()).expect("the value is written");
+    std::fs::rename(&part, home.join(name)).expect("and stands there whole");
 }
 
 /// The home of the test whose harness runs this process as a hook before a call, and `None` anywhere else.
@@ -1014,12 +1038,13 @@ fn no_process_of_a_session_answers_or_confirms_or_turns_steer_or_gets_a_page() {
     let orchard = Orchard::new(home, vars);
     let launching = Launching::start(home, &orchard);
     launches(home, &orchard, &[TRIES, BELOW]);
+    stands_in(home, WAITS, &both(home)[0]);
 
     let tried = within("the process of the session tried", || {
         std::fs::read(home.join(TRIED)).ok()
     });
     let tried: Vec<(String, bool, String)> = serde_json::from_slice(&tried).expect("what it tried");
-    assert_eq!(tried.len(), 5);
+    assert_eq!(tried.len(), 6);
     for (what, taken, said) in &tried {
         assert!(!taken, "{what} of a process of a session: {said}");
         assert!(
