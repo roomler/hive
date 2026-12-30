@@ -755,7 +755,8 @@ impl Whole {
         Ok(answer)
     }
 
-    /// The lines of the live stream of the events, from the first one.
+    /// The lines of the live stream of the events after its head. The stream gives what the log takes once this
+    /// returned: the daemon settles where it begins before it sends the head.
     fn live(&self) -> io::Lines<BufReader<TcpStream>> {
         let api = read_api_file(&self.home()).expect("the daemon's address");
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, api.port)).expect("a connection");
@@ -766,7 +767,12 @@ impl Whole {
             api.token.as_str()
         );
         stream.write_all(head.as_bytes()).expect("the request");
-        BufReader::new(stream).lines()
+        let mut lines = BufReader::new(stream).lines();
+        let status = lines.next().expect("an answer").expect("its status");
+        assert!(status.contains(" 200 "), "{status}");
+        let mut rest = lines.by_ref().map_while(Result::ok);
+        assert!(rest.any(|line| line.is_empty()), "the head ends");
+        lines
     }
 
     /// Sends the command `body` to `target` with the credential `bearer` under an id of its own, which the daemon
