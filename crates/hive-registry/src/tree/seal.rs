@@ -232,9 +232,6 @@ fn on<T>(list: &[T], says: impl FnOnce() -> bool) -> Option<bool> {
 /// that lie within one of the other. A repository may hold long lists, so each pattern is looked up by
 /// the folders above it, and not compared with every other.
 fn both(one: &[HandlePattern], other: &[HandlePattern]) -> Vec<HandlePattern> {
-    let texts = |of: &[HandlePattern]| -> BTreeSet<String> {
-        of.iter().map(|one| one.as_str().to_owned()).collect()
-    };
     let (one_has, other_has) = (texts(one), texts(other));
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let of_one = one.iter().filter(|one| is_covered(one, &other_has));
@@ -245,8 +242,13 @@ fn both(one: &[HandlePattern], other: &[HandlePattern]) -> Vec<HandlePattern> {
         .collect()
 }
 
+/// The texts of a list, in which [`is_covered`] looks a pattern up.
+pub(super) fn texts(of: &[HandlePattern]) -> BTreeSet<String> {
+    of.iter().map(|one| one.as_str().to_owned()).collect()
+}
+
 /// Whether a pattern is within one of a list, as [`is_within`] says.
-fn is_covered(pattern: &HandlePattern, list: &BTreeSet<String>) -> bool {
+pub(super) fn is_covered(pattern: &HandlePattern, list: &BTreeSet<String>) -> bool {
     let text = pattern.as_str();
     let mut above = text.strip_suffix("/*").unwrap_or(text);
     if list.contains(text) {

@@ -2,7 +2,7 @@
 //!
 //! Such a limit does no harm: every limit of the line holds, so what the project above says stands
 //! ([`super::seal`], [`super::settings`]). But whoever wrote it believes that it counts. So it is an
-//! error of `hive check`, at the value, and it names the file that holds:
+//! error of `hive check`, at the value, and it names the nearest file above that allows less:
 //!
 //! - a budget above the least one of the same key of the projects above it, also across a seal, since
 //!   a budget crosses every seal;
@@ -23,13 +23,19 @@
 //! the least holds until all have it. So is a file of the home and one of a repository that say the same
 //! project. A project whose line is not known ([`super::line`](mod@super::line)), as one about which files
 //! disagree, has other problems, and is not judged.
+//!
+//! A session writes such files, and every snapshot is judged while a session may wait for it. So an entry is
+//! looked up in the lists above it ([`Lists`]) and not held against each entry of them.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::cost::Money;
+use hive_core::name::LandscapeName;
 
 use super::line::Lines;
-use super::seal::is_within;
+use super::seal::{is_covered, texts};
 use crate::kind::Loaded;
-use crate::kinds::project::{LimitsDefinition, ProjectDefinition};
+use crate::kinds::project::{HandlePattern, LimitsDefinition, ProjectDefinition};
 use crate::place::Places;
 use crate::registry::Snapshot;
 
@@ -57,6 +63,34 @@ impl Wider<'_> {
     }
 }
 
+/// The lists of one file in a form in which an entry is found by a few look-ups.
+struct Lists<'a> {
+    landscapes: BTreeSet<&'a LandscapeName>,
+    handles: BTreeSet<String>,
+}
+
+impl<'a> Lists<'a> {
+    fn of(limits: &'a LimitsDefinition) -> Self {
+        Self {
+            landscapes: limits.landscapes.iter().collect(),
+            handles: texts(&limits.handles),
+        }
+    }
+
+    /// Whether the file has a list of landscapes, and this one is not on it.
+    fn lacks_landscape(&self, landscape: &LandscapeName) -> bool {
+        !self.landscapes.is_empty() && !self.landscapes.contains(landscape)
+    }
+
+    /// Whether the file has a list of handles, and no entry of it covers `handle` whole.
+    fn lacks_handle(&self, handle: &HandlePattern) -> bool {
+        !self.handles.is_empty() && !is_covered(handle, &self.handles)
+    }
+}
+
+/// A file above, with whether its lists reach the file that is judged.
+type Above<'a> = (&'a Loaded<ProjectDefinition>, bool);
+
 /// Every value of the project files of `snapshot` that is wider than a project above allows, each once.
 /// A snapshot without a home has none, since no line is known in it.
 pub fn wider(snapshot: &Snapshot) -> Vec<Wider<'_>> {
@@ -64,6 +98,8 @@ pub fn wider(snapshot: &Snapshot) -> Vec<Wider<'_>> {
         return Vec::new();
     };
     let mut wider = Vec::new();
+    // The lists of each file that stands above another one, made once.
+    let mut lists_of: BTreeMap<*const LimitsDefinition, Lists<'_>> = BTreeMap::new();
     for project in &lines.tree.projects {
         let line = lines.line(project.id).unwrap_or_default();
         let Some((own, levels)) = line.split_first() else {
@@ -76,8 +112,13 @@ pub fn wider(snapshot: &Snapshot) -> Vec<Wider<'_>> {
             above.extend(level.files.iter().map(|file| (*file, lists)));
             lists = lists && !level.is_sealed_by_the_home();
         }
+        for (file, _) in above.iter().filter(|(_, lists)| *lists) {
+            let limits = &file.definition.limits;
+            let of = lists_of.entry(std::ptr::from_ref(limits));
+            of.or_insert_with(|| Lists::of(limits));
+        }
         for file in &own.files {
-            of_file(file, &above, &mut wider);
+            of_file(file, &above, &lists_of, &mut wider);
         }
     }
     wider
@@ -89,7 +130,8 @@ type Cap = fn(&LimitsDefinition) -> Option<Money>;
 /// What one file writes that is wider than the files above it allow.
 fn of_file<'a>(
     file: &'a Loaded<ProjectDefinition>,
-    above: &[(&'a Loaded<ProjectDefinition>, bool)],
+    above: &[Above<'a>],
+    lists_of: &BTreeMap<*const LimitsDefinition, Lists<'_>>,
     wider: &mut Vec<Wider<'a>>,
 ) {
     let limits = &file.definition.limits;
@@ -99,9 +141,8 @@ fn of_file<'a>(
     ];
     for (key, of) in caps {
         let Some(cap) = of(limits) else { continue };
-        let allows = |one: &&(&Loaded<ProjectDefinition>, bool)| {
-            of(&one.0.definition.limits).is_some_and(|least| cap > least)
-        };
+        let allows =
+            |one: &&Above<'_>| of(&one.0.definition.limits).is_some_and(|least| cap > least);
         if let Some((above, _)) = above.iter().find(allows) {
             wider.push(Wider {
                 file,
@@ -111,13 +152,13 @@ fn of_file<'a>(
             });
         }
     }
-    let reach = || above.iter().filter(|(_, lists)| *lists);
+    let lacks = |one: &Above<'_>, does: &dyn Fn(&Lists<'_>) -> bool| {
+        let of = lists_of.get(&std::ptr::from_ref(&one.0.definition.limits));
+        one.1 && of.is_some_and(does)
+    };
     for (item, landscape) in limits.landscapes.iter().enumerate() {
-        let lacks = |one: &&(&Loaded<ProjectDefinition>, bool)| {
-            let list = &one.0.definition.limits.landscapes;
-            !list.is_empty() && !list.contains(landscape)
-        };
-        if let Some((above, _)) = reach().find(lacks) {
+        let does = |lists: &Lists<'_>| lists.lacks_landscape(landscape);
+        if let Some((above, _)) = above.iter().find(|one| lacks(one, &does)) {
             wider.push(Wider {
                 file,
                 key: "landscapes",
@@ -127,11 +168,8 @@ fn of_file<'a>(
         }
     }
     for (item, handle) in limits.handles.iter().enumerate() {
-        let lacks = |one: &&(&Loaded<ProjectDefinition>, bool)| {
-            let list = &one.0.definition.limits.handles;
-            !list.is_empty() && !list.iter().any(|outer| is_within(handle, outer))
-        };
-        if let Some((above, _)) = reach().find(lacks) {
+        let does = |lists: &Lists<'_>| lists.lacks_handle(handle);
+        if let Some((above, _)) = above.iter().find(|one| lacks(one, &does)) {
             wider.push(Wider {
                 file,
                 key: "handles",
