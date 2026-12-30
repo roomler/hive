@@ -257,6 +257,123 @@ test("a question of the session is answered with a choice as text, from the keyb
   }, ASKS);
 });
 
+/** Opens another place of the page, as a link in it does. */
+const goes = (tab: Tab, to: string): Promise<unknown> => tab.run((to) => { history.pushState(null, "", to); window.dispatchEvent(new PopStateEvent("popstate")); }, to);
+
+test("in a low window the button that sends stands whole once a choice is in the field, a choice counts while the field holds it, and the note of the answer stays with its session", async () => {
+  await within(20, async (running, tab) => {
+    const item = await asks(running);
+    const answer = `.conversation .talk-asks [data-ask="${item}"] .steer > button:first-of-type`;
+    await tab.wait(answer);
+    await saying(tab, QUESTION, "answer");
+    const field = `${DIALOG}.item textarea`;
+    const choices = `${DIALOG}.item .choices button`;
+    const send = `${DIALOG}.item .own .send > button`;
+    /** How far the button reaches below the end of the body of the dialog, and how high it is. */
+    const below = (): Promise<{ by: number; height: number }> =>
+      tab.run(([body, send]) => { const [end, box] = [document.querySelector(body)!.getBoundingClientRect().bottom, document.querySelector(send)!.getBoundingClientRect()]; return { by: box.bottom - end, height: box.height }; }, [`${DIALOG} > .body`, send]);
+    await tab.click(answer);
+    await tab.wait(choices);
+    // The window is made as low as it has to be for the end of the body to cut the button in two.
+    const { by, height } = await below();
+    await tab.size(1280, Math.round(800 + (by - height / 2) / 0.94));
+    const cut = await below();
+    assert.ok(cut.by > 2 && cut.by < cut.height - 2, `the end of the body cuts the button: ${JSON.stringify(cut)}`);
+    const pictures = process.env.HIVE_PICTURES;
+    if (pictures !== undefined && pictures !== "") await tab.picture(`${pictures}/talk-low.png`);
+    // The focus of the field brings it into sight, and so does a choice after the person scrolled back.
+    const body = `${DIALOG} > .body`;
+    const top = await tab.run((body) => document.querySelector(body)!.scrollTop, body);
+    await tab.focus(field);
+    assert.ok((await below()).by <= 1, "the button stands whole once the field has the focus");
+    await tab.run(([body, top]) => { (document.activeElement as HTMLElement).blur(); document.querySelector(body)!.scrollTop = top; }, [body, top] as const);
+    assert.ok((await below()).by > 2, "it is cut again");
+    await tab.click(`${DIALOG}.item .choices > li:nth-child(1) button`);
+    await tab.waitFor((field) => document.querySelector<HTMLTextAreaElement>(field)!.value === "Red", field);
+    assert.ok((await below()).by <= 1, "the button stands whole");
+    assert.deepEqual(await tab.texts(choices), ["Chosen 1", "Choose 2"]);
+
+    // Other words take the place of the choice, and the next one stands after them.
+    await tab.run((field) => document.querySelector<HTMLTextAreaElement>(field)!.select(), field);
+    await tab.focus(field);
+    for (const key of ["n", "o"]) await tab.press(key);
+    await tab.waitFor((choices) => [...document.querySelectorAll(choices)].every((one) => one.textContent!.startsWith("Choose ") && one.getAttribute("aria-pressed") === "false"), choices);
+    await tab.click(`${DIALOG}.item .choices > li:nth-child(1) button`);
+    await tab.waitFor((field) => document.querySelector<HTMLTextAreaElement>(field)!.value === "no\nRed", field);
+    assert.deepEqual(await tab.texts(choices), ["Chosen 1", "Choose 2"]);
+
+    // The other one takes its place, and what the field holds is chosen when the item is opened again.
+    const second = `${DIALOG}.item .choices > li:nth-child(2) button`;
+    await tab.click(second);
+    await tab.waitFor((field) => document.querySelector<HTMLTextAreaElement>(field)!.value === "no\nGreen", field);
+    await tab.click(`${DIALOG}.item .foot button`);
+    await tab.waitFor((dialog) => document.querySelector(dialog) === null, `${DIALOG}.item`);
+    await tab.click(answer);
+    await tab.wait(choices);
+    assert.deepEqual(await tab.texts(choices), ["Choose 1", "Chosen 2"]);
+    await tab.click(second);
+    await tab.waitFor((field) => document.querySelector<HTMLTextAreaElement>(field)!.value === "no", field);
+
+    // The whole of it was in sight or comes there, and it is sent.
+    await tab.size(1280, 1000);
+    await tab.wait(`${send}:not([aria-disabled=true])`);
+    await meant(tab, "/answer", () => tab.click(send));
+    assert.deepEqual(await bodies(tab), [{ choice: 0, text: "no", seen: null }]);
+    // The log holds a permission, so the daemon refuses the words, and that stands as a note as well.
+    const isSaid = (of: string): boolean => (document.querySelector(of)?.textContent ?? "").includes("Not answered.");
+    await tab.waitFor(isSaid, ".conversation .talk-asks .became");
+    const address = await tab.run<string>("location.pathname + location.search");
+    await goes(tab, address.replace(ASKS, SESSION));
+    await tab.wait(FIELD);
+    assert.ok(!(await tab.run<string>("document.querySelector('.conversation .talk-asks').textContent")).includes("Not answered."), "another conversation says nothing of it");
+    await goes(tab, address);
+    await tab.waitFor(isSaid, ".conversation .talk-asks .became");
+  }, ASKS);
+});
+
+test("a launch whose tier a budget lowered leads to its conversation, and says it there until the person puts it away", async () => {
+  await within(20, async (_running, tab) => {
+    // The daemon takes the launch, which became the session of the log, and its router lowered the tier.
+    await tab.run((session) => {
+      const ok = Object.getOwnPropertyDescriptor(Response.prototype, "ok")!.get!, json = Response.prototype.json;
+      const placement = { tier: "standard", model: "middle", effort: "medium", reason: { downgraded_from: "deep" } };
+      const answers: [(url: string) => boolean, object][] = [
+        [(url) => url.endsWith("/v1/sessions"), { command: "c", event: "e", cursor: "m1.ab.9" }],
+        [(url) => url.endsWith("/v1/events/e"), { item: { state: "read", event: { kind: "session.launched", session, data: {} } } }],
+        [(url) => url.includes("placement.decided"), { items: [{ state: "read", event: { kind: "placement.decided", session, data: { level: "enforce", placement } } }], next: null }],
+      ];
+      const given = (answer: Response) => answers.find(([is]) => is(answer.url))?.[1];
+      Object.defineProperty(Response.prototype, "ok", { get(this: Response) { return given(this) !== undefined || ok.call(this); } });
+      Response.prototype.json = async function () { const body = await json.call(this); return given(this) ?? body; };
+    }, SESSION);
+    await tab.click('nav a[href^="/ui/cockpit"]');
+    await tab.wait(".cockpit .new-session > button");
+    await tab.click(".cockpit .new-session > button");
+    const form = "dialog.launches";
+    await tab.wait(`${form}[open] textarea`);
+    await tab.click(`${form} textarea`);
+    await tab.press("a");
+    const launches = `${form} .send > button`;
+    await tab.wait(`${launches}:not([aria-disabled])`);
+    await meant(tab, "/v1/sessions", () => tab.click(launches));
+    const line = ".conversation .foot .talk-launched .note";
+    await tab.wait(line);
+    assert.deepEqual(await tab.texts(line), [`A budget lowered it from deep to standard: it runs on the model middle at the effort medium. hive why ${SESSION} names the budget.`]);
+    await tab.size(320, 700);
+    assert.deepEqual(await tab.contrast(), []);
+    assert.deepEqual(await tab.overflow(".conversation .foot", ".talk-launched button"), []);
+    const address = await tab.run<string>("location.pathname + location.search");
+    await goes(tab, address.replace(SESSION, ASKS));
+    await tab.wait(`.conversation .talk-asks [data-ask]`);
+    assert.deepEqual(await tab.texts(line), [], "another conversation says nothing of it");
+    await goes(tab, address);
+    await tab.wait(line);
+    await tab.click(".talk-launched button");
+    await tab.waitFor((line) => document.querySelector(line) === null, line);
+    assert.deepEqual(commands(tab), ["/v1/sessions"]);
+  });
+});
+
 test("the field and what stands over it hold their contrast and stay in the window of a phone, and a reader finds each by its name", async () => {
   await within(60, async (_running, tab) => {
     await writes(tab, "A prompt of one word that is longer than the window: " + "x".repeat(200));

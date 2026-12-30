@@ -81,36 +81,101 @@ export function askSaid(asks: Asks | null): string {
   return `The session asks you.${count > 1 ? ` It asks ${count} questions in one call, and one text answers all of them.` : ""}`;
 }
 
-/** The choices that the person picked, by the places of the question and of the choice, each from 0. */
+/** Choices of a call, by the places of the question and of the choice, each from 0. */
 export type Picks = readonly (readonly [question: number, choice: number])[];
 
-const isPicked = (picks: Picks, question: number, choice: number): boolean => picks.some(([q, c]) => q === question && c === choice);
+/** Words as they stand in the field: in one line, since a line of the field is what holds them. */
+const inLine = ({ words }: Text): string => words.split("\n").map((line) => line.trim()).join(" ").trim();
 
-/** The picks after a press on a choice: it is taken back where it was picked, and takes the place of another one
- * where the question has room for one alone. */
-export function picked(asks: Asks, picks: Picks, question: number, choice: number): Picks {
-  if (isPicked(picks, question, choice)) return picks.filter(([q, c]) => q !== question || c !== choice);
-  return [...picks.filter(([q]) => q !== question || asks.questions[question]!.several), [question, choice]];
+/** What a line of the field begins with for each question: nothing where the call asks one alone, and else its own
+ * short name, or its number where it has none or where two would have the same. */
+function namesOf({ questions }: Asks): string[] {
+  if (questions.length === 1) return [""];
+  const numbers = questions.map((_, question) => `Question ${question + 1}: `);
+  const names = questions.map(({ header }, question) => (header === null || inLine(header) === "" ? numbers[question]! : `${inLine(header)}: `));
+  return new Set(names).size === names.length ? names : numbers;
 }
 
-/** The text that the picks make: the labels of one question side by side, and of several questions a line for each,
- * which begins with the question's own short name. It is the text that the person sees in the field, so a character
- * that hides stands in it as its escape. */
-export function textOfPicks(asks: Asks, picks: Picks): string {
-  const lines = asks.questions.flatMap(({ header, choices }, question) => {
-    const labels = choices.filter((_, choice) => isPicked(picks, question, choice)).map(({ label }) => label.words);
-    if (labels.length === 0) return [];
-    return asks.questions.length === 1 ? [labels.join(", ")] : [`${header?.words ?? `Question ${question + 1}`}: ${labels.join(", ")}`];
+/** The labels that make `text` with a comma between two, or `null` where it holds anything else. */
+function labelsIn(text: string, labels: readonly string[]): Set<string> | null {
+  // How each place of the text is reached: by which label, and from where. A label may hold a comma of its own.
+  const by = new Map<number, [label: string, from: number]>();
+  const open = [0];
+  for (let from = open.pop(); from !== undefined && !by.has(text.length); from = open.pop()) {
+    for (const label of labels) {
+      const end = from + label.length;
+      if (label === "" || by.has(end) || !text.startsWith(label, from)) continue;
+      if (end !== text.length && !text.startsWith(", ", end)) continue;
+      by.set(end, [label, from]);
+      open.push(end + 2);
+    }
+  }
+  if (!by.has(text.length)) return null;
+  const found = new Set<string>();
+  for (let end = text.length; end > 0; ) {
+    const [label, from] = by.get(end)!;
+    found.add(label);
+    end = from - 2;
+  }
+  return found;
+}
+
+/** The question whose choices make a line of the field, and their labels. */
+interface Line {
+  question: number;
+  labels: Set<string>;
+}
+
+/** What a line of the field says of the choices, or `null` where it holds any other word. A line that begins with the
+ * name of a question is of that one alone, and one without a name of the only question that has such choices. */
+function lineOf(asks: Asks, names: readonly string[], line: string): Line | null {
+  const text = line.trim();
+  const named = Math.max(...names.map((name) => (text.startsWith(name) ? name.length : 0)));
+  const lines = asks.questions.flatMap(({ choices }, question): Line[] => {
+    if (named > 0 && !(names[question]!.length === named && text.startsWith(names[question]!))) return [];
+    const labels = labelsIn(text.slice(named), choices.map(({ label }) => inLine(label)));
+    return labels === null ? [] : [{ question, labels }];
   });
-  return lines.join("\n");
+  return lines.length === 1 ? lines[0]! : null;
 }
 
-/** What the field holds after a press on a choice, given what it held: the text of the picks where the person wrote
- * nothing of their own, and else their words with the label after them. A choice that is taken back takes none of
- * the person's own words with it. */
-export function draftOf(asks: Asks, before: Picks, now: Picks, draft: string): string {
-  if (draft.trim() === "" || draft === textOfPicks(asks, before)) return textOfPicks(asks, now);
-  const added = now.find(([q, c]) => !isPicked(before, q, c));
-  if (added === undefined) return draft;
-  return `${draft}${draft.endsWith("\n") ? "" : "\n"}${asks.questions[added[0]]!.choices[added[1]]!.label.words}`;
+/** The choices that the field holds, whoever wrote them there. What the person sends is the text of the field, so a
+ * choice is chosen where a line of it is made of that choice, alone or with others of its question. */
+export function chosenIn(asks: Asks, draft: string): Picks {
+  const names = namesOf(asks);
+  const lines = draft.split("\n").map((line) => lineOf(asks, names, line));
+  return asks.questions.flatMap(({ choices }, question) =>
+    choices.flatMap(({ label }, choice) => (lines.some((line) => line?.question === question && line.labels.has(inLine(label))) ? [[question, choice] as const] : [])),
+  );
+}
+
+/** What the field holds after a press on a choice. One that it holds is taken out of it. Another one joins those of its
+ * question, or takes their place where the question has room for one alone, and has a line of its own where the field
+ * holds none of them. A line with any other word is the person's own, and stays as it is. */
+export function pressed(asks: Asks, draft: string, question: number, choice: number): string {
+  const { choices, several } = asks.questions[question]!;
+  const names = namesOf(asks);
+  const all = [...new Set(choices.map(({ label }) => inLine(label)))];
+  const label = inLine(choices[choice]!.label);
+  if (label === "") return draft;
+  const texts = draft.trim() === "" ? [] : draft.split("\n");
+  const lines = texts.map((text) => ({ text, of: lineOf(asks, names, text) }));
+  const own = lines.filter((line) => line.of?.question === question);
+  const has = own.some((line) => line.of!.labels.has(label));
+  const write = (labels: Set<string>): string => `${names[question]}${all.filter((one) => labels.has(one)).join(", ")}`;
+  if (!has && own.length === 0) {
+    // It stands before the lines of the questions after it, and else at the end.
+    const next = lines.findIndex((line) => line.of !== null && line.of.question > question);
+    const end = texts.at(-1)?.trim() === "" ? texts.length - 1 : texts.length;
+    texts.splice(next < 0 ? end : next, 0, write(new Set([label])));
+    return (next < 0 ? texts.slice(0, end + 1) : texts).join("\n");
+  }
+  const kept = lines.flatMap((line) => {
+    if (!own.includes(line)) return [line.text];
+    const { labels } = line.of!;
+    if (has) return labels.delete(label) ? (labels.size === 0 ? [] : [write(labels)]) : [line.text];
+    if (line === own[0]) return [write(several ? labels.add(label) : new Set([label]))];
+    return several ? [line.text] : [];
+  });
+  return kept.join("\n");
 }

@@ -11,7 +11,8 @@ import Send from "../../../../shell/send/Send.vue";
 import { useDialog } from "../dialog.ts";
 import { type Draft, type LaunchStand, launchWaits, type Named, saidOfLaunch } from "./launching.ts";
 
-const props = defineProps<{ draft: Draft; named: Named; stand: LaunchStand | null; projects: readonly ProjectView[] }>();
+/** `line`: what is said of the tier of the launch where a budget lowered it. */
+const props = defineProps<{ draft: Draft; named: Named; stand: LaunchStand | null; line?: string | null; projects: readonly ProjectView[] }>();
 const emit = defineEmits<{ write: [change: Partial<Draft>]; close: []; launch: [press: Press] }>();
 
 const { dialog, words, closed } = useDialog(
@@ -45,7 +46,7 @@ const failed = computed(() => props.stand?.at === "refused" || props.stand?.at =
     </select>
     <label :for="`${id}-brief`">What it is to do</label>
     <textarea :id="`${id}-brief`" rows="6" autocomplete="off" :value="draft.brief" :readonly="goes" :aria-describedby="`${id}-line`" @input="(event) => emit('write', { brief: (event.target as HTMLTextAreaElement).value })" />
-    <p v-if="stand !== null" :class="['stand', { alarm: failed }]" role="status">{{ saidOfLaunch(stand) }}</p>
+    <p v-if="stand !== null" :class="['stand', { alarm: failed }]" role="status">{{ saidOfLaunch(stand) }}{{ line == null ? "" : ` ${line}` }}</p>
     <p :id="`${id}-line`" class="why">{{ goes ? "" : waits }}</p>
     <button type="button" @click="emit('close')">Close</button>
     <Send :about="`a new session in ${path}`" :waits="goes || waits !== null" @send="(press) => emit('launch', press)">Launch</Send>

@@ -10,7 +10,7 @@ import type { InboxItemView } from "../../src/api/generated.ts";
 import { all, type Mark } from "../../src/shell/live/marks.ts";
 import { RELOAD_GAP_MS } from "../../src/shell/live/pacer.ts";
 import { answerOf, NOT_KNOWN, offerOf, wordsWait } from "../../src/tabs/cockpit/actions/answer.ts";
-import { type Asks, askSaid, asksOf, draftOf, picked, type Picks, textOfPicks } from "../../src/tabs/cockpit/actions/asked.ts";
+import { type Asks, askSaid, asksOf, chosenIn, pressed } from "../../src/tabs/cockpit/actions/asked.ts";
 import { AGAIN_MS } from "../../src/tabs/cockpit/actions/follow.ts";
 import { isOf, overItem, RunAsks } from "../../src/tabs/cockpit/actions/talk/asks.ts";
 import { ASKED } from "../../src/tabs/cockpit/actions/talk/words.ts";
@@ -83,26 +83,46 @@ test("the questions of a call are read from its last line, and a call of another
     assert.deepEqual([offerOf(one).asks, offerOf(one).words], [{ read: null }, true]);
   }
   const hidden = asksOf(call({ question: "a\u{202e}b\u{1b}[31m", options: [{ label: "\u{200b}x" }] }))!;
-  assert.deepEqual([hidden.questions[0]!.question.words, textOfPicks(hidden, [[0, 0]])], ["a\\u{202e}b\\u{1b}[31m", "\\u{200b}x"], "the person sends what they see");
+  assert.deepEqual([hidden.questions[0]!.question.words, pressed(hidden, "", 0, 0)], ["a\\u{202e}b\\u{1b}[31m", "\\u{200b}x"], "the person sends what they see");
 });
+
+/** What the field holds after each press on a choice. */
+function presses(asks: Asks, draft: string, ...each: [number, number][]): string[] {
+  return each.map(([question, choice]) => (draft = pressed(asks, draft, question, choice)));
+}
 
 test("the choices make one text, and take no word of the person's own away", () => {
   const one = asksOf(call(BASKET))!;
   const two = asksOf(call(BASKET, FRUIT))!;
   assert.deepEqual([askSaid(one), askSaid(two), askSaid(null)], ["The session asks you.", "The session asks you. It asks 2 questions in one call, and one text answers all of them.", "The session asks you."]);
-  const presses = (asks: Asks, draft: string, ...each: [number, number][]): string[] => {
-    let picks: Picks = [];
-    return each.map(([question, choice]) => {
-      const now = picked(asks, picks, question, choice);
-      draft = draftOf(asks, picks, now, draft);
-      picks = now;
-      return draft;
-    });
-  };
   assert.deepEqual(presses(one, "", [0, 0], [0, 1], [0, 1]), ["Red", "Green", ""], "one choice takes the place of the other, and a second press takes it back");
-  assert.deepEqual(presses(two, "", [1, 2], [1, 0], [0, 1]), ["Fruit: Plums", "Fruit: Apples, Plums", "Basket: Green\nFruit: Apples, Plums"]);
-  assert.deepEqual(presses(one, "Any, but not the last", [0, 0], [0, 0]), ["Any, but not the last\nRed", "Any, but not the last\nRed"]);
-  assert.equal(textOfPicks(asksOf(call({ question: "x", options: [{ label: "y" }] }, FRUIT))!, [[0, 0]]), "Question 1: y");
+  assert.deepEqual(presses(two, "", [1, 2], [1, 0], [0, 1], [1, 2], [1, 0]), ["Fruit: Plums", "Fruit: Apples, Plums", "Basket: Green\nFruit: Apples, Plums", "Basket: Green\nFruit: Apples", "Basket: Green"]);
+  assert.deepEqual(presses(one, "Any, but not the last", [0, 0], [0, 0]), ["Any, but not the last\nRed", "Any, but not the last"]);
+  assert.deepEqual(presses(one, "Red\nok", [0, 1], [0, 1]), ["Green\nok", "ok"], "a line that the person wrote after it stays, and the choice does not");
+  assert.deepEqual(presses(one, "Red\nGreen", [0, 1], [0, 1]), ["Red", "Green"], "a line of each goes by itself");
+  assert.deepEqual(presses(one, "Red\nok\nRed", [0, 1]), ["Green\nok"]);
+  assert.deepEqual(presses(one, "ok\n", [0, 0]), ["ok\nRed"]);
+  assert.deepEqual(presses(two, "ok", [0, 0], [1, 1]), ["ok\nBasket: Red", "ok\nBasket: Red\nFruit: Pears"], "each choice says of which question it is");
+  assert.deepEqual(presses(two, "Fruit: Pears\nFruit: Plums", [1, 0], [1, 2]), ["Fruit: Apples, Pears\nFruit: Plums", "Fruit: Apples, Pears"]);
+  assert.deepEqual(presses(asksOf(call({ question: "x", options: [{ label: "y" }] }, FRUIT))!, "", [0, 0]), ["Question 1: y"]);
+  assert.deepEqual(presses(asksOf(call(FRUIT, FRUIT))!, "", [1, 0]), ["Question 2: Apples"], "two questions of one name go by their numbers");
+});
+
+test("a choice counts as chosen where a line of the field is made of it, whoever wrote it", () => {
+  const one = asksOf(call(BASKET))!;
+  for (const draft of ["Red", " Red ", "My own words\nRed", "Red\nand nothing else"]) assert.deepEqual(chosenIn(one, draft), [[0, 0]], draft);
+  for (const draft of ["", "Neither", "Reddish", "Not Red", "red", "Red, please", "Red,", "Red; Green"]) assert.deepEqual(chosenIn(one, draft), [], draft);
+  const two = asksOf(call({ ...BASKET, options: [{ label: "Apples" }, { label: "Yes" }] }, { ...FRUIT, options: [{ label: "Apples" }, { label: "Yes" }, { label: "Plums" }] }))!;
+  assert.deepEqual(chosenIn(two, "Fruit: Apples, Plums"), [[1, 0], [1, 2]], "a line with the name of one question is no answer to the other");
+  assert.deepEqual(chosenIn(two, "Fruit: Apples, Yes"), [[1, 0], [1, 1]], "at no place of the line");
+  assert.deepEqual(chosenIn(two, "Basket: Apples\nFruit: Plums"), [[0, 0], [1, 2]]);
+  assert.deepEqual(chosenIn(two, "Plums"), [[1, 2]], "without a name it is of the only question that has it");
+  assert.deepEqual(chosenIn(two, "Yes"), [], "and of none where two have it");
+  const longer = asksOf(call({ ...FRUIT, header: "A" }, { ...FRUIT, header: "A: B" }))!;
+  assert.deepEqual(chosenIn(longer, pressed(longer, "", 1, 0)), [[1, 0]]);
+  const signs = asksOf(call({ question: "x", multiSelect: true, options: [{ label: "a" }, { label: "a, b\nc" }, { label: "" }, { label: "b" }] }))!;
+  assert.deepEqual(presses(signs, "", [0, 1], [0, 0], [0, 2]), ["a, b c", "a, a, b c", "a, a, b c"], "whatever signs its words hold");
+  assert.deepEqual(chosenIn(signs, "a, a, b c"), [[0, 0], [0, 1]]);
 });
 
 test("a conversation shows the items of its session that wait, that of a worker those of the worker, and none that says that a turn is done", () => {
