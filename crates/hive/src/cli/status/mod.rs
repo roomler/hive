@@ -63,7 +63,6 @@ use super::code::Code;
 use super::look::cockpit::{self, Recorder, row_word};
 use super::out::text::{Align, Column, Table, WIDTH, cut, printable, width_of};
 use super::out::{Mark, Style, figure};
-use super::router::report::wrap;
 use super::words::{Call, Command, Kind, Run};
 
 /// The command.
@@ -78,10 +77,6 @@ pub const COMMAND: Command = Command {
     subcommands: &[],
     run: Run::Parsed(run),
 };
-
-/// The most secrets to rotate that are named. The line says how many more there are, and the JSON holds those
-/// that the daemon names.
-const ROTATE_NAMED: usize = 3;
 
 /// The members of the JSON of `hive status`, each with the route whose answer it is, in the order
 /// in which they are asked: those of the cockpit's loader. `trees` is a list, with one answer for
@@ -121,22 +116,18 @@ pub fn render_in(status: &Status, style: Style) -> String {
 fn render_counting(status: &Status, left_out: u64, style: Style) -> String {
     let page = cockpit::page(status);
     let mut text = head(&page);
-    let rotate = page.rotate.as_ref().and_then(|secrets| {
-        let first = secrets.first.iter().take(ROTATE_NAMED);
-        let named: Vec<String> = first.map(|one| one.handle.as_str().to_owned()).collect();
-        words::rotate(secrets, &named)
-    });
-    let says = rotate.is_some() || !page.sanitizer.is_empty();
-    for said in page.sanitizer.iter().chain(&rotate) {
-        for line in wrap(&printable(said), WIDTH - 1) {
-            text.push_str(&format!(" {}\n", style.marked(Mark::Alarm, &line)));
-        }
-    }
+    let sanitizer = status.installation.sanitizer.as_ref();
+    let said = cockpit::of_sanitizer(sanitizer, status.at, style);
+    text.push_str(&said);
     if let Some(waits) = waits(status) {
         text.push_str(&labelled("waits", &waits, style));
         text.push_str(&more_wait(status, style));
     }
-    text.push_str(&labelled("needs you", &needs_you(&page, says), style));
+    text.push_str(&labelled(
+        "needs you",
+        &needs_you(&page, !said.is_empty()),
+        style,
+    ));
     text.push_str(&labelled("runs", &runs(status, &page, left_out), style));
     text.push_str(&labelled("limits", &limits(&page), style));
     text.push_str(&labelled("today", &today(&page), style));

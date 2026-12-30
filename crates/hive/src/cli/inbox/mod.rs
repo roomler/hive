@@ -40,6 +40,11 @@
 //! wait are printed with no number, and the command says the failure and ends with its code, so the
 //! list never shows itself empty.
 //!
+//! Where the sanitizer is closed or a secret waits to be rotated, the inbox says so first, in the words that
+//! the terminal cockpit and `hive status` have for it ([`cockpit::of_sanitizer`]). Where no row stands below
+//! that, nothing else needs the person, and the inbox says it so. It says it also where the inbox itself
+//! does not read.
+//!
 //! Where the daemon does not serve the inbox, a row is a session that waits for the person
 //! (`sessions.list?needs_you=true`), newest first, as the API orders them, and its number is its
 //! place in this list, from 1:
@@ -73,7 +78,7 @@ use hive_tui::page::zone::Zone;
 use serde_json::Value;
 
 use super::code::Code;
-use super::look::Look;
+use super::look::{Look, cockpit};
 use super::out::figure;
 use super::out::text::{Align, Column, Table, WIDTH};
 use super::sessions::{Names, state};
@@ -98,6 +103,9 @@ pub const ASKS: &[&str] = &["sessions.list", "runs.tree"];
 
 /// What the inbox says where nothing needs the person.
 pub const NOTHING: &str = "Nothing needs you.";
+
+/// What it says where nothing needs the person but what stands above it.
+pub const NOTHING_ELSE: &str = "Nothing else needs you.";
 
 /// What the inbox says on its last line where more needs the person than one page holds.
 pub const MORE: &str = "More need you than are shown here.";
@@ -171,11 +179,22 @@ fn waiting_cells(
     ]
 }
 
+/// The list with no row, below `said`, what the installation says of the sanitizer.
+fn empty(said: &str) -> String {
+    let nothing = if said.is_empty() {
+        NOTHING
+    } else {
+        NOTHING_ELSE
+    };
+    format!("{said}{nothing}\n")
+}
+
 /// The list of the sessions that wait, within 80 columns, with the names of `names`: numbered by
-/// their places, or with no number where `numbered` is not set.
-pub fn render(page: &SessionPage, names: &Names, numbered: bool) -> String {
+/// their places, or with no number where `numbered` is not set. It stands below `said`, what the
+/// installation says of the sanitizer.
+pub fn render(page: &SessionPage, names: &Names, numbered: bool, said: &str) -> String {
     if page.items.is_empty() {
-        return format!("{NOTHING}\n");
+        return empty(said);
     }
     let mut table = Table::new(COLUMNS);
     for (at, session) in page.items.iter().enumerate() {
@@ -186,7 +205,7 @@ pub fn render(page: &SessionPage, names: &Names, numbered: bool) -> String {
         };
         table.row(waiting_cells(session, names, page.at, number));
     }
-    let mut text = table.render(WIDTH);
+    let mut text = said.to_owned() + &table.render(WIDTH);
     if page.next.is_some() {
         text.push_str(MORE);
         text.push('\n');
@@ -248,15 +267,17 @@ fn under(item: &Listed, zone: &Zone, at: Timestamp) -> String {
 }
 
 /// The text of the inbox: its items, then `waiting`, the sessions that wait and that no item names,
-/// with the names of `names` and the times of day in `zone`.
+/// with the names of `names` and the times of day in `zone`, below `said`, what the installation says of
+/// the sanitizer.
 pub fn render_items(
     page: &ListedPage,
     waiting: &SessionPage,
     names: &Names,
     zone: &Zone,
+    said: &str,
 ) -> String {
     if page.items.is_empty() && waiting.items.is_empty() {
-        return format!("{NOTHING}\n");
+        return empty(said);
     }
     let mut table = Table::new(COLUMNS);
     for item in &page.items {
@@ -268,7 +289,7 @@ pub fn render_items(
     for session in &waiting.items {
         table.row(waiting_cells(session, names, page.at, "-".to_owned()));
     }
-    let mut text = String::new();
+    let mut text = said.to_owned();
     for (place, row) in table.render(WIDTH).lines().enumerate() {
         text.push_str(row);
         text.push('\n');
@@ -341,6 +362,8 @@ fn run(call: &mut Call<'_, '_>) -> Code {
         Ok(page) => page,
         Err(fault) => return call.fault(&fault),
     };
+    let sanitizer = look.installation.typed.sanitizer.as_ref();
+    let said = cockpit::of_sanitizer(sanitizer, sessions.typed.at, call.out.style);
     match inbox {
         None => {
             if parsed.json() {
@@ -348,7 +371,8 @@ fn run(call: &mut Call<'_, '_>) -> Code {
             }
             match Names::of(look, &sessions.typed.items, false) {
                 Ok(names) => {
-                    super::out::shown(call.out.text(&render(&sessions.typed, &names, true)))
+                    let text = render(&sessions.typed, &names, true, &said);
+                    super::out::shown(call.out.text(&text))
                 }
                 Err(fault) => call.fault(&fault),
             }
@@ -356,9 +380,9 @@ fn run(call: &mut Call<'_, '_>) -> Code {
         // The sessions that wait are shown, and the failure is said: a list with no row says
         // nothing of itself, since the items were not read.
         Some(Err(fault)) => {
-            if !parsed.json() && !sessions.typed.items.is_empty() {
-                let shown = waiting_text(look, &sessions.typed);
-                if let Some(text) = shown {
+            if !parsed.json() {
+                let text = waiting_text(look, &sessions.typed, &said);
+                if !text.is_empty() {
                     let code = super::out::shown(call.out.text(&text));
                     if code != Code::Done {
                         return code;
@@ -390,6 +414,7 @@ fn run(call: &mut Call<'_, '_>) -> Code {
                     &waiting,
                     &names,
                     &zone,
+                    &said,
                 ))),
                 Err(fault) => call.fault(&fault),
             }
@@ -397,11 +422,14 @@ fn run(call: &mut Call<'_, '_>) -> Code {
     }
 }
 
-/// The list of the sessions that wait with no number, or nothing where their names were not had
-/// either.
-fn waiting_text(look: &Look<'_>, page: &SessionPage) -> Option<String> {
-    let names = Names::of(look, &page.items, false).ok()?;
-    Some(render(page, &names, false))
+/// The list of the sessions that wait with no number below `said`, what the installation says of the
+/// sanitizer, or that alone where none waits or their names were not had either.
+fn waiting_text(look: &Look<'_>, page: &SessionPage, said: &str) -> String {
+    let named = (!page.items.is_empty()).then(|| Names::of(look, &page.items, false));
+    match named {
+        Some(Ok(names)) => render(page, &names, false, said),
+        _ => said.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -552,6 +580,58 @@ mod tests {
             assert_eq!((code, text.as_str()), (Code::Failed, ""), "{line:?}");
             assert!(errors.contains("500 internal"), "{errors}");
         }
+    }
+
+    /// The sanitizer that is closed, and the secrets to rotate, stand above the rows, also where the inbox does not
+    /// read or is not served, in the words of the status. Below them nothing else needs the person. The JSON holds
+    /// what it held.
+    #[test]
+    fn what_the_sanitizer_asks_of_the_person_stands_first_and_then_nothing_else_needs_them() {
+        let closed = json!({"since": after(-62), "why": "the vault is away"});
+        let rotate = json!({"count": 1, "first": [{"handle": "vault:acme/shop"}]});
+        let says_closed = " Sanitizer closed 1h02m, no body stored: make the vault answer (hive doctor).\n Why: the vault is away\n";
+        let says_rotate = " Rotate vault:acme/shop: hive secrets rotated <handle>, once the source has a\n new value. This line goes when it is rotated.\n";
+        for (state, said) in [
+            (json!({"closed": closed}), says_closed.to_owned()),
+            (json!({"rotate": rotate}), says_rotate.to_owned()),
+            (
+                json!({"closed": closed, "rotate": rotate}),
+                format!("{says_closed}{says_rotate}"),
+            ),
+        ] {
+            let of = |fake: Fake, serves: bool| {
+                let mut installation = fake::installation("UTC");
+                installation["sanitizer"] = state.clone();
+                if !serves {
+                    let all = installation["serves"].as_array_mut().expect("a list");
+                    all.retain(|resource| resource != "inbox");
+                }
+                fake.with("/v1/installation", installation)
+            };
+            for serves in [true, false] {
+                let (code, text, errors) = fake::ran(&of(Fake::new(), serves), &["inbox"]);
+                assert_eq!((code, errors.as_str()), (Code::Done, ""));
+                assert_eq!(text, format!("{said}Nothing else needs you.\n"), "{serves}");
+                let (_, plain, _) = fake::ran(&two_wait(), &["inbox"]);
+                let (code, text, _) = fake::ran(&of(two_wait(), true), &["inbox"]);
+                assert_eq!((code, text), (Code::Done, format!("{said}{plain}")));
+                assert!(plain.lines().count() > 1, "{plain}");
+            }
+            for (fake, rows) in [(Fake::new(), 0), (two_wait(), 2)] {
+                let fake = of(fake, true).refusing("/v1/inbox", 500, "internal");
+                let (code, text, errors) = fake::ran(&fake, &["inbox"]);
+                assert_eq!(code, Code::Failed, "{errors}");
+                let below = text.strip_prefix(&said).unwrap_or_else(|| panic!("{text}"));
+                assert_eq!(below.lines().count(), rows, "{text}");
+                assert!(!below.contains("needs you"), "it was not read: {text}");
+            }
+            for fake in [Fake::new, two_wait] {
+                let json = |fake: Fake| fake::ran(&fake, &["inbox", "--json"]);
+                assert_eq!(json(of(fake(), true)), json(fake()));
+            }
+        }
+        let (_, text, _) = fake::ran(&Fake::new(), &["inbox"]);
+        assert_eq!(text, "Nothing needs you.\n");
     }
 
     #[test]
