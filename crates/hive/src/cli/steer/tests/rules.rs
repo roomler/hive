@@ -32,10 +32,10 @@ use crate::cli::words::{Asked, Call, engine};
 const EXAMPLE: &str =
     include_str!("../../../../../hive-testkit/src/mock_api/examples/inbox.rules.declared.json");
 
-const DECLARED: &str = "/v1/inbox/rules/declared";
+pub(super) const DECLARED: &str = "/v1/inbox/rules/declared";
 
 /// The declared rules of the example.
-fn declared() -> Value {
+pub(super) fn declared() -> Value {
     let example: Value = serde_json::from_str(EXAMPLE).expect("the example reads");
     example["answer"]["body"]["item"].clone()
 }

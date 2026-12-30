@@ -66,7 +66,7 @@ use hive_router::shadow::writer::OfRoutes;
 use super::brought::{Brought, LINES, Nowhere};
 use super::session::{Daemon, confirmed, sent};
 use super::started::{self, follow};
-use crate::cli::client::{Client, Commanded};
+use crate::cli::client::Commanded;
 use crate::cli::code::Code;
 use crate::cli::look::{self, Look, named};
 use crate::cli::out::text::printable;
@@ -156,9 +156,9 @@ pub fn run(call: &mut Call<'_, '_>) -> Code {
         is_terminal: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
         pause: &pause,
     };
-    match Client::find(call.home) {
+    match look::started(call.home) {
         Ok(client) => launch(call, &client, &here),
-        Err(error) => call.fault(&look::found(call.home, &error)),
+        Err(fault) => call.fault(&fault),
     }
 }
 
@@ -647,9 +647,9 @@ pub(super) fn tier_name(tier: Tier) -> &'static str {
 /// `hive steer prompt <session> <text>`: the next prompt of a session that Hive launched, against the
 /// daemon of the home.
 pub fn run_prompt(call: &mut Call<'_, '_>) -> Code {
-    match Client::find(call.home) {
+    match look::started(call.home) {
         Ok(client) => prompt(call, &client),
-        Err(error) => call.fault(&look::found(call.home, &error)),
+        Err(fault) => call.fault(&fault),
     }
 }
 

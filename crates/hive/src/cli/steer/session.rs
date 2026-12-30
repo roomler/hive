@@ -2,8 +2,8 @@
 //!
 //! Each goes in this order, and each step that fails ends the command before the next:
 //!
-//! 1. The daemon of the home is found and its installation read, as a look opens
-//!    (`crate::cli::look::Look::open`): no daemon ends the command with 3, a daemon of another major
+//! 1. The daemon of the home is found, and one that starts is waited for (`crate::cli::look::started`). Its
+//!    installation is read, as a look opens (`crate::cli::look::Look::open`): no daemon ends the command with 3, a daemon of another major
 //!    version with 5, before anything is asked of the person.
 //!    A daemon of a later revision is said on the standard error, and an answer of it that does not
 //!    read ends with 5.
@@ -117,9 +117,9 @@ impl Daemon for Client {
 
 /// Runs `action` with the words of `call`, against the daemon of its home.
 pub fn run(call: &mut Call<'_, '_>, action: Action) -> Code {
-    match Client::find(call.home) {
+    match look::started(call.home) {
         Ok(client) => act(call, &client, action),
-        Err(error) => call.fault(&look::found(call.home, &error)),
+        Err(fault) => call.fault(&fault),
     }
 }
 
