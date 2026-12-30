@@ -15,7 +15,8 @@
 //!
 //! The daemon serves the route once the router runs in it. Until then it answers `501 not_built`,
 //! and the command says that the daemon does not serve the router yet. A daemon that serves the
-//! router and not the list of the projects is said not to serve the projects.
+//! router and not the list of the projects is said not to serve the projects. A daemon that starts is
+//! waited for, and the command says how far it is where the wait ends first ([`look::started`]).
 
 pub mod report;
 pub mod view;
@@ -35,7 +36,7 @@ use hive_core::id::{ProjectId, RunId};
 use serde_json::value::RawValue;
 
 use super::client::{Client, NotTheDaemon};
-use crate::daemon::home::NotOwn;
+use super::look;
 
 /// What the command prints with the sentence of words that it does not know.
 pub const USAGE: &str = "usage: hive router report [--by rule|role|project|session] \
@@ -135,7 +136,7 @@ pub fn words(after: &[&str]) -> Result<Words, String> {
 
 /// Runs `hive router report`. It ends with the code 2 and the usage on words it does not take,
 /// and with the code 1 and a sentence on standard error where there is no daemon, where
-/// `api.json` of the home is not the user's own ([`NotOwn`]), where the server at its port is not
+/// `api.json` of the home is not the user's own, where the server at its port is not
 /// the daemon of the home ([`NotTheDaemon`]), where the daemon does not serve the router yet or
 /// refuses, as `hive tree` does.
 pub fn run(
@@ -197,13 +198,7 @@ fn views_of(items: &[Box<RawValue>]) -> Result<Vec<RouterSessionView>, String> {
 /// The items of `router.sessions` that the words ask for, every page, each as the daemon gave
 /// it, and the project tree where the words ask for rows.
 fn asked(home: &Path, words: &Words) -> Result<(Vec<Box<RawValue>>, report::Tree), String> {
-    let client = Client::find(home).map_err(|error| match NotOwn::of(&error) {
-        Some(why) => format!(
-            "The api.json of {} is not this user's own: {why}.",
-            home.display()
-        ),
-        None => "No daemon runs in this home.".to_owned(),
-    })?;
+    let client = look::started(home).map_err(|fault| fault.sentence())?;
     let mut narrowed = Vec::new();
     if !words.projects.is_empty() {
         let projects: Vec<String> = words.projects.iter().map(ToString::to_string).collect();
@@ -304,6 +299,9 @@ mod tests {
     use hive_testkit::runner::home::Home;
 
     use super::*;
+    use crate::cli::code::Code;
+    use crate::cli::look::fake::Fake;
+    use crate::cli::look::starts;
     use crate::daemon::home::write_api_file;
 
     const P1: &str = "019af463-8f9b-7001-8203-040506070809";
@@ -422,14 +420,43 @@ mod tests {
     #[test]
     fn a_report_without_a_daemon_says_so_and_ends_with_1() {
         let home = Home::new("router").expect("a home of the test");
+        let none = look::Fault::NoDaemon {
+            home: home.folder().to_owned(),
+        };
         assert_eq!(
             ran(home.folder(), &[]),
             (
                 ExitCode::FAILURE,
                 String::new(),
-                "hive router report: No daemon runs in this home.\n".to_owned()
+                format!("hive router report: {}\n", none.sentence())
             )
         );
+    }
+
+    /// The report waits for a daemon that starts before it asks for a page, and ends with 1 where the wait ends first.
+    #[test]
+    fn the_report_waits_for_a_daemon_that_starts() {
+        let page = serde_json::json!({
+            "cursor": "store.7", "at": "2030-01-07T10:00:00.000Z", "narrowed": null, "items": [], "next": null,
+        });
+        let list = format!("/v1/router/sessions?limit={}", Paging::MOST);
+        let daemon = || {
+            Fake::new()
+                .with(&list, page.clone())
+                .with("/v1/projects", page.clone())
+        };
+        let ran = starts::waits(daemon, &["router", "report"], Code::Failed);
+        assert_eq!(
+            (ran.code, ran.errors.as_str()),
+            (ExitCode::SUCCESS, ""),
+            "{ran:?}"
+        );
+        let asked = [
+            "GET /v1/installation".to_owned(),
+            format!("GET {list}"),
+            "GET /v1/projects".to_owned(),
+        ];
+        assert_eq!(ran.asked, asked);
     }
 
     /// The mock server on the seed log, with the resources left out that the test names, and the
