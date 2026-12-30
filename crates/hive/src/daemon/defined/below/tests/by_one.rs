@@ -237,7 +237,11 @@ fn what_is_made_is_kept_as_its_folders_are_known() {
         does: Does::Hangs,
     }));
     for named in [here, away] {
+        // The question sends a reader to the disk, which may say that it hangs before the question ends. The folder gives no
+        // answer then, and what is made is kept. So the disk says so only behind the question.
+        let untold = lock(&case.node.bell);
         assert!(matches!(lasts(named), Lasts::NotAtAll), "{named}: {RULES}");
+        drop(untold);
         let of = Search::lies(folder(named), None);
         case.picture.looks_for(&of, picture_waits());
     }
