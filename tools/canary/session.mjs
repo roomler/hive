@@ -154,8 +154,9 @@ export function expectedKinds(script) {
  *   commands that it ran, and nothing tells a question without a command from them, so the canary
  *   knows no such question there.
  * - A screen with a command is drawn as a line across the screen, a header, the model's description
- *   of the command, a dashed line, the command, a dashed line, the question and its answers. The
- *   header is the one row of the screen that is the first of `holds` alone, and the question the last
+ *   of the command, a dashed line, the command, a dashed line, the question and its answers. A
+ *   description of several rows has a bar before each of them ([`BAR`]), and a call without one shows
+ *   [`UNDESCRIBED`] in its place. The header is the one row of the screen that is the first of `holds` alone, and the question the last
  *   row that is the second. The lines begin at the left edge, where the harness draws no row of a
  *   command. So the canary sees the top of the question and both ends of the command ([`questionOf`]).
  *   They must be those of the call that waits for the question: the newest `PreToolUse` that the
@@ -293,12 +294,22 @@ const rowsOf = (plain) => plain.split("\n").map((row) => row.trim()).filter((row
 const OPENS = /^\u2500{20,}\s*$/;
 const DASHED = /^\u254c{20,}\s*$/;
 
+/** What the harness draws before each row of a description that takes several, whether it wraps or has lines of its own. */
+const BAR = /^ \u2502(?=\s|$)/;
+
+/** What the harness draws as the description of a command of which the model says nothing. */
+export const UNDESCRIBED = "Run shell command";
+
+/** A row that begins with the pointer of the harness, whatever lines are drawn before it. */
+const POINTED = /^[\s\u2500-\u257f]*[\u276f>]/;
+
 /**
  * The question of a command as a screen shows it ([`Screen`]): the command, which is the one row between the
- * two dashed lines, the description between the header and the first of them, without white space and in
- * lower case, and the rows from the question on. Null where the screen shows a row that is the header alone
- * more than once or not at all, where no line opens the question right above it, and where anything else
- * than the description and the one row of the command stands between it and the question.
+ * two dashed lines, the description between the header and the first of them, without the bar where each of
+ * several rows has it, without white space and in lower case, and the rows from the question on. Null where
+ * the screen shows a row that is the header alone more than once or not at all, where no line opens the
+ * question right above it, and where anything else than the description and the one row of the command stands
+ * between it and the question.
  * @param {string} plain the text of the screen, as [`plainOf`] gives it
  * @param {Screen} screen
  * @returns {{ command: string, description: string, rows: string[] } | null}
@@ -311,7 +322,9 @@ const questionOf = (plain, screen) => {
   const between = lines.slice(header + 1, Math.max(header, question)).filter((line) => line.trim() !== "");
   const [above, command, below] = between.slice(-3);
   if (between.length < 3 || !DASHED.test(above) || !DASHED.test(below)) return null;
-  return { command: command.trim(), description: squeezed(between.slice(0, -3).join("")), rows: rowsOf(lines.slice(question).join("\n")) };
+  const says = between.slice(0, -3);
+  const barred = says.length > 1 && says.every((line) => BAR.test(line));
+  return { command: command.trim(), description: squeezed(says.map((line) => (barred ? line.replace(BAR, "") : line)).join("")), rows: rowsOf(lines.slice(question).join("\n")) };
 };
 
 /**
@@ -334,7 +347,7 @@ export function screenOf(text, screens, step, call = null) {
     if (step === null || !screen.steps.includes(step)) return false;
     if (screen.command === undefined) return screen.holds.every((one) => squeezed(plain).includes(squeezed(one)));
     const question = questionOf(plain, screen);
-    return question !== null && question.command === screen.command && call?.command === screen.command && question.description === squeezed(call.description ?? "");
+    return question !== null && question.command === screen.command && call?.command === screen.command && question.description === squeezed(call.description || UNDESCRIBED);
   };
   return screens.find(fits) ?? null;
 }
@@ -434,7 +447,8 @@ const ANSWERED = /^(?:([\u276f>])\s+)?(?:[\u2713\u2714\u221a]\s+)?(.*?)(?:\s+[\u
  *
  * It presses one only where the screen shows each row that [`SCREENS`] holds of it, in their order and
  * whole, and no other: above a question of the start nothing but the welcome of the harness ([`WELCOME`]),
- * and below it nothing, but with `more`. So a row that a release changes or adds, wherever it stands and
+ * and below it nothing, but with `more`, and there no row that begins with the pointer, which would be the
+ * list of another question below an old one. So a row that a release changes or adds, wherever it stands and
  * whatever it says, an answer that goes on in the row below, and a list drawn in part get no key.
  *
  * A screen without a list then gets Enter. A list gets it where its one pointer stands at an answer that the
@@ -454,6 +468,7 @@ export function nextKey(text, screen, asked = null) {
   const rows = screen.command === undefined ? all.slice(from) : (questionOf(plain, screen)?.rows ?? []);
   const known = [...above, ...answers, ...below];
   if (from < 0 || rows.length < known.length || (rows.length > known.length && screen.more !== true)) return null;
+  if (rows.slice(known.length).some((row) => POINTED.test(row))) return null;
   const listed = rows.slice(above.length, above.length + answers.length).map((row) => ANSWERED.exec(row));
   const said = [...rows.slice(0, above.length), ...listed.map((row) => row?.[2]), ...rows.slice(above.length + answers.length)];
   if (!known.every((one, index) => (typeof one === "string" ? one === said[index] : one.test(String(said[index]))))) return null;
@@ -557,8 +572,11 @@ export const screenWords = (seen) =>
  * has only just drawn, and says nothing of one that it dropped. Within `step` the harness gives up on a
  * request by itself, and then names the kind at its hook `StopFailure`: it sends one that was refused for a
  * limit, for an error of the server or for its key again up to ten times, with a pause of half a second that
- * doubles up to 32 seconds, 160 seconds in all, and about 200 with what it adds by chance. `session` holds
- * the first screen and every step of the script at its bound.
+ * doubles up to 32 seconds, 160 seconds in all, and about 200 with what it adds by chance. Where the provider
+ * names a wait with its refusal (`retry-after`), as it may for a limit, the harness waits that long before
+ * each try instead: with a wait of a minute the step ends at its bound, before the harness gives up, and the
+ * night is red as a session that did not run its script and not as a refusal. `session` holds the first screen
+ * and every step of the script at its bound.
  */
 export const BOUNDS = { question: 2_000, firstScreen: 60_000, step: 300_000, stillScreen: 20_000, session: 1_320_000, ending: 10_000 };
 

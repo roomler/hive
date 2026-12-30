@@ -47,6 +47,11 @@
     "at": 0,
     "answer": "1. Yes"
   },
+  "described": [
+    { "name": "wrapped", "says": "Print the version of the program that runs this, Print the version of the program that runs this, Print the version of the program that runs this, Print the version of the program that runs this, Print the version of the program that runs this, Print the version of the program that runs this, Print the version of the program that runs this, and nothing else", "shows": "│ Print the version of the program that runs this, Print the version of the program that runs this, Print the version\n │ of the program that runs this, Print the version of the program that runs this, Print the version of the program\n │ that runs this, Print the version of the program that runs this, Print the version of the program that runs this,\n │ and nothing else" },
+    { "name": "lines", "says": "Print the version\n\nand say it", "shows": "│ Print the version\n │\n │ and say it" },
+    { "name": "none", "says": null, "shows": "Run shell command" }
+  ],
   "rights": {
     "name": "security notes",
     "shows": "{welcome}\n Security notes:\n\n 1. Claude can make mistakes.\n    You're responsible for Claude's actions and should always\n    review them, especially when running code.\n\n 2. Due to prompt injection risks, only use it with code you trust\n    Learn more: {docs}/security\n\n{list}\n\n Press Enter to continue",

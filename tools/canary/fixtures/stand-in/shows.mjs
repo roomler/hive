@@ -4,7 +4,8 @@
 // Code 2.1.354 and 2.1.358 showed them on Linux, with an invented key and an invented provider, and the two
 // differ in the release alone. The setup of the terminal is the one that they show in the terminal of an
 // editor. What differs from session to session stands in braces: `{release}`, `{key}`, the last twenty characters of the key, `{cwd}`, the folder of the project, and `{command}` and
-// `{description}` of the call that asks. `{docs}` is the address of the harness's pages, since a fixture holds
+// `{description}` of the call that asks, for which `described` holds the rows of the forms that are no single
+// row of the call's own words. `{docs}` is the address of the harness's pages, since a fixture holds
 // no address, `{welcome}` its welcome, and `{list}` the answers.
 import fs from "node:fs";
 import { DOCS } from "../../session.mjs";
@@ -16,7 +17,13 @@ import { DOCS } from "../../session.mjs";
  * @typedef {{ name: string, shows: string, indent?: string, answers?: string[], at?: number, answer?: string }} Shown
  */
 
-/** @type {{ releases: string[], welcome: string, fresh: Shown[], permission: Shown, rights: Shown, unknown: Shown }} */
+/**
+ * What a call says of its command, null where it says nothing, and the rows that the harness draws for it in
+ * the place of `{description}`, as the two releases drew them: one that wraps, one of several lines, and none.
+ * @typedef {{ name: string, says: string | null, shows: string }} Described
+ */
+
+/** @type {{ releases: string[], welcome: string, fresh: Shown[], permission: Shown, described: Described[], rights: Shown, unknown: Shown }} */
 export const screens = JSON.parse(fs.readFileSync(new URL("./screens.json", import.meta.url), "utf8"));
 
 /**

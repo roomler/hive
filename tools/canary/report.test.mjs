@@ -418,6 +418,21 @@ test("a request that the provider refused has a ticket of its own, with the kind
   assert.deepEqual(await keepTickets(broke.forge, ticketsOf(new Map([["linux", { ...green, ending: { ended: "still", step: "read", awaited: "Stop", code: 1 } }]]), run), "2030-01-07"), ["broken: updated #5"]);
 });
 
+test("a night with one broken or refused system beside green ones leaves the tickets of the other findings open", async () => {
+  const kinds = /** @type {const} */ (["broken", "refused", "cap", "hive", "shapes"]);
+  const open = kinds.map((kind, index) => ({ number: index + 1, body: `${MARKERS[kind]}\nThe ticket.` }));
+  const ended = (/** @type {Partial<import("./session.mjs").Ending>} */ how) => ({ ...green, system: "windows", ending: { ended: /** @type {const} */ ("still"), step: "read", awaited: "Stop", code: 1, ...how } });
+  for (const [kind, night] of /** @type {const} */ ([["broken", ended({})], ["broken", null], ["refused", ended({ ended: "refused", refusal: "rate_limit" })]])) {
+    for (const order of [["linux", "windows", "macos"], ["windows", "linux", "macos"]]) {
+      const { forge, tickets } = standIn(open);
+      const sessions = new Map(order.map((system) => [system, system === "windows" ? night : { ...green, system }]));
+      const done = await keepTickets(forge, ticketsOf(sessions, run), "2030-01-06", { release: "2.1.348", systems: order });
+      assert.deepEqual(done, [`${kind}: updated #${kinds.indexOf(kind) + 1}`], `${kind}, ${order}`);
+      assert.deepEqual([...tickets.values()].filter((ticket) => !ticket.open), [], "no ticket is closed");
+    }
+  }
+});
+
 test("a re-run of a night measures nothing: it keeps no ticket, proposes no raise, and says so", async (t) => {
   const rerun = { ...green, ending: { ended: /** @type {const} */ ("re-run"), step: null, awaited: null, code: null }, changes: null, check: { passed: false, unknown: [] }, cost: { statusLine: null, hive: 0, unpriced: false, elsewhere: 0 } };
   assert.equal(verdict(rerun), "re-run");
