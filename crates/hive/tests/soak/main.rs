@@ -8,7 +8,8 @@
 //! open handles, and the size of its store, and prints them with the hooks a second of that day, so
 //! that a week that the runner stops still tells how its rate went as the daemon grew. At the end
 //! of the week it asks each route of [`QUERIES`] [`ASKS`] times and takes the spread of the
-//! answers.
+//! answers. After the last of them it stops the daemon and starts one over the same home
+//! ([`starts_again`]), and takes its resident memory once it has served for [`REST`].
 //!
 //! What holds on every machine it asserts: every hook answered with 200 or kept in the spool, and
 //! no more than one in [`KEPT_ONE_IN`] kept, every session of the week in the store, the memory and
@@ -19,7 +20,8 @@
 //! nothing from them. What depends on the machine it
 //! prints as lines of the budget [`BUDGET`], and the lane judges them against the trend of the
 //! nights: the hooks a second, the resident memory and the handles of the last day, the bytes an
-//! event, the journal of the store at the end of the week, and the percentiles of each query. The
+//! event, the journal of the store at the end of the week, the percentiles of each query, and the
+//! resident memory of the daemon that started again. The
 //! hooks kept are bounded by [`KEPT_ONE_IN`] and not by the trend: a week keeps none, so the median
 //! of their nights is 0, and the trend would fail a night that kept a single hook.
 //!
@@ -69,8 +71,16 @@
 //! reads the sessions that stand, those with no end, from the list of the sessions ([`STANDING`]),
 //! and holds that they are those of that case and no others ([`stands_as_crashed`]).
 //!
+//! The memory of the daemon at the end of the week follows the pace at which the machine posted it: what
+//! stands before the first tick that folds is the peak, and a system may keep of a peak what it gave.
+//! The daemon that starts again took no hook, so what it holds follows the log alone, and it is what a
+//! person sees of a daemon that runs for weeks. The seconds of its start and the time of the processor
+//! that it took until it served stand beside it as context. A daemon that does not start again fails the
+//! week with what it wrote on its standard error, after every other measure is printed.
+//!
 //! The day of the week at scale 1 runs on every change, so that the soak cannot rot between two
-//! nights: the same play, one day long, asserts the answers, the sessions and the queries. Beside
+//! nights: the same play, one day long, asserts the answers, the sessions, the queries and the start of
+//! a daemon over its home, which it gives no rest. Beside
 //! it, the play and the judgement of a week run against stand-ins for the daemon ([`Mode`]): one
 //! whose routes give no answer, which is what a daemon that grows slow does to the soak, one that
 //! answers, and one that answers every hook 503, which the rule of [`KEPT_ONE_IN`] fails.
@@ -79,15 +89,18 @@ use std::collections::BTreeSet;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use hive::daemon::home::read_api_file;
 use hive::daemon::listen::CLOSE_EVERY;
 use hive::daemon::sources::pause;
 use hive::daemon::spool;
 use hive::daemon::stamp::{SEED_BYTES, STAMP, Stamp};
+use hive::daemon::starting::STARTING_FILE;
 use hive::daemon::taken::{FILE_FULL, SETTLE_TICKS, TAKEN};
 use hive_core::time::Timestamp;
 use hive_store::contract::Position;
@@ -97,7 +110,8 @@ use hive_testkit::nightly::budget::{Measure, Spread, Unit};
 use hive_testkit::nightly::usage::{self, Usage};
 use hive_testkit::nightly::week::{self, DAY, STEPS, Week};
 use hive_testkit::runner::home::Home;
-use hive_testkit::runner::process::{Deadline, Ended};
+use hive_testkit::runner::play::HOME_VAR;
+use hive_testkit::runner::process::{Deadline, Ended, Group};
 use hive_testkit::runner::server::{Daemon, Server};
 use serde_json::Value;
 
@@ -110,6 +124,17 @@ const CONNECTIONS: usize = 16;
 
 /// How long the daemon may take to start, and to stop.
 const START: Duration = Duration::from_secs(60);
+
+/// How long the daemon may take to start again over the home of a week, whose whole log it reads: a bound of
+/// a failure alone.
+const START_AGAIN: Duration = Duration::from_secs(2400);
+
+/// How long the daemon that started again serves before its resident memory is taken, so that what it
+/// held for its start alone is given back where the system takes it back.
+const REST: Duration = Duration::from_secs(90);
+
+/// The file of the home that holds the standard error of the daemon that started again.
+const AGAIN_ERR: &str = "daemon-again.err";
 
 /// The most that one answer, or the drain of the spool, may take before the test fails.
 const WAIT: Duration = Duration::from_secs(60);
@@ -126,12 +151,16 @@ const LISTEN_ON: Duration = Duration::from_secs(300);
 const AHEAD: usize = 4;
 
 /// The routes that are asked at the end of the week, by the name of their measures: the lists that
-/// the cockpit opens first and the page of events from its start.
+/// the cockpit opens first and the page of events from its start, and then the lists without the empty
+/// runs, as `hive sessions`, `hive runs`, the web UI and `hive tui` ask for them. These two come last,
+/// so that every other route is asked of the daemon as it was before they were measured.
 const QUERIES: &[(&str, &str)] = &[
     ("sessions", "/v1/sessions?limit=100"),
     ("runs", "/v1/runs?limit=100"),
     ("events", "/v1/events?limit=1000"),
     ("cost", "/v1/cost"),
+    ("sessions_asked", "/v1/sessions?limit=100&empty=false"),
+    ("runs_asked", "/v1/runs?limit=100&empty=false"),
 ];
 
 /// How many times each route is asked at the end of the week.
@@ -239,6 +268,12 @@ trait Under: Server {
     fn closes(&self, _week: Week) -> Vec<String> {
         Vec::new()
     }
+
+    /// Stops what the week was played into and keeps its home: what went wrong, where something did.
+    /// A stand-in has no process to stop.
+    fn stops(&mut self) -> Option<String> {
+        None
+    }
 }
 
 impl Under for Daemon {
@@ -248,6 +283,10 @@ impl Under for Daemon {
 
     fn closes(&self, week: Week) -> Vec<String> {
         closed(self, week)
+    }
+
+    fn stops(&mut self) -> Option<String> {
+        stopped(self)
     }
 }
 
@@ -1470,21 +1509,117 @@ fn checked(daemon: &impl Under, played: &Played) -> Held {
 /// The lines of the standard error of a daemon that a failure carries: its last.
 const ERROR_LINES: usize = 20;
 
+/// The last lines of the standard error of a daemon ([`ERROR_LINES`]).
+fn last_lines(errors: &str) -> String {
+    let lines: Vec<&str> = errors.lines().collect();
+    lines[lines.len().saturating_sub(ERROR_LINES)..].join("\n")
+}
+
 /// Stops the daemon, which ends by itself: what went wrong where it does not, with the last lines
 /// of its standard error.
-fn stopped(mut daemon: Daemon) -> Option<String> {
+fn stopped(daemon: &mut Daemon) -> Option<String> {
     let stopped = match daemon.stop(START) {
         Ok(stopped) => stopped,
         Err(why) => return Some(format!("the daemon does not stop: {why}")),
     };
     (stopped.ended != Ended::Exit(0)).then(|| {
-        let lines: Vec<&str> = stopped.errors.lines().collect();
         format!(
             "the daemon ends by itself, and it ended {:?}; the last lines of its standard error:\n{}",
             stopped.ended,
-            lines[lines.len().saturating_sub(ERROR_LINES)..].join("\n")
+            last_lines(&stopped.errors)
         )
     })
+}
+
+/// The daemon over the home `home`, as the kit starts one over a home of its own ([`Daemon::start`]).
+fn daemon_over(home: &Path) -> Command {
+    let mut command = Command::new(HIVE);
+    command
+        .args(["daemon", "--until-stdin-ends"])
+        .env(HOME_VAR, home);
+    command
+}
+
+/// Starts the daemon `command` over `home`, the home of a play whose daemon stopped, and measures it
+/// ([`started_again`]): what went wrong where it does not serve, does not live through `rest` or does
+/// not end by itself, with the last lines of its standard error.
+fn starts_again(
+    home: &Path,
+    command: Command,
+    rest: Duration,
+    print: &mut dyn FnMut(&Measure),
+) -> Option<String> {
+    let why = started_again(home, command, rest, print).err()?;
+    let errors = std::fs::read_to_string(home.join(AGAIN_ERR)).unwrap_or_default();
+    Some(format!(
+        "the daemon starts again over the home of the week: {why}; the last lines of its standard error:\n{}",
+        last_lines(&errors)
+    ))
+}
+
+/// Starts the daemon `command` over `home`, and prints the seconds until it serves and the time of the
+/// processor that it took for them, and its resident memory once it has served for `rest`. It serves
+/// once its `api.json` lies in the home and the word that it starts does not, as the kit looks for
+/// it: a long start writes the first while it still reads the log.
+fn started_again(
+    home: &Path,
+    command: Command,
+    rest: Duration,
+    print: &mut dyn FnMut(&Measure),
+) -> Result<(), String> {
+    let errors =
+        std::fs::File::create(home.join(AGAIN_ERR)).map_err(|why| format!("no file: {why}"))?;
+    let mut group = Group::new();
+    let span = Span::within(START_AGAIN);
+    let at = group
+        .start_with("the daemon again", command, Stdio::null(), errors.into())
+        .map_err(|why| format!("it does not start: {why}"))?;
+    let starting = home.join(STARTING_FILE);
+    let pid = loop {
+        let serves = read_api_file(home).is_ok() && matches!(starting.try_exists(), Ok(false));
+        let daemon = group.at(at).ok_or("the group holds no daemon")?;
+        match daemon.exited() {
+            Ok(None) if serves => break daemon.id(),
+            Ok(None) => {}
+            Ok(Some(code)) => {
+                return Err(format!(
+                    "it ended with the exit code {code} before it served"
+                ));
+            }
+            Err(why) => return Err(format!("the system did not say whether it runs: {why}")),
+        }
+        if span.deadline.passed() {
+            let word = std::fs::read_to_string(&starting).unwrap_or_default();
+            return Err(format!(
+                "it does not serve within {START_AGAIN:?}, and says {word:?}"
+            ));
+        }
+        pause(Duration::from_millis(20));
+    };
+    let took = span.took();
+    let processor = usage::processor(pid).map_err(|why| why.to_string())?;
+    for (name, time) in [("seconds.started", took), ("processor.started", processor)] {
+        print(&Measure::new(BUDGET, name, Unit::Seconds, time.as_secs_f64()).context());
+    }
+    pause(rest);
+    let usage = usage::of(pid).map_err(|why| why.to_string())?;
+    let by_then = usage::processor(pid).map_err(|why| why.to_string())?;
+    println!(
+        "the daemon that started again took {:.1} s of the processor until it served, and {:.1} s by the end of its rest of {rest:?}",
+        processor.as_secs_f64(),
+        by_then.as_secs_f64()
+    );
+    print(&Measure::new(
+        BUDGET,
+        "resident.started",
+        Unit::Bytes,
+        usage.resident as f64,
+    ));
+    match group.end(at, START) {
+        Ok(Ended::Exit(0)) => Ok(()),
+        Ok(ended) => Err(format!("it served and then ended {ended:?}")),
+        Err(why) => Err(format!("it served and does not stop: {why}")),
+    }
 }
 
 /// What the answers of a play say: more than one hook in [`KEPT_ONE_IN`] answered 503 and kept in
@@ -1610,14 +1745,35 @@ fn judged(
     failures
 }
 
+/// Plays a week as [`judged`] does, and once every measure of it is printed stops what it was played
+/// into and starts a daemon over its home ([`starts_again`]). Where the first does not end by itself,
+/// none is started over its home, which it may still hold.
+fn soaked(
+    under: &mut impl Under,
+    week: Week,
+    steps: u32,
+    asks: usize,
+    rest: Duration,
+    print: &mut dyn FnMut(&Measure),
+) -> Vec<String> {
+    let mut failures = judged(under, week, steps, asks, print);
+    match under.stops() {
+        Some(why) => failures.push(why),
+        None => {
+            let again = daemon_over(under.home());
+            failures.extend(starts_again(under.home(), again, rest, print));
+        }
+    }
+    failures
+}
+
 #[test]
 #[ignore = "every night: a busy simulated week through a real daemon, at the scale of HIVE_SOAK_SCALE"]
 fn a_busy_week_through_a_real_daemon_stays_level() {
-    let daemon = Daemon::start(Path::new(HIVE), START)
+    let mut daemon = Daemon::start(Path::new(HIVE), START)
         .unwrap_or_else(|why| panic!("the daemon does not start: {why}"));
     let week = week_of(&daemon, week::scale());
-    let mut failures = judged(&daemon, week, STEPS, ASKS, &mut Measure::print);
-    failures.extend(stopped(daemon));
+    let failures = soaked(&mut daemon, week, STEPS, ASKS, REST, &mut Measure::print);
     assert!(
         failures.is_empty(),
         "the week at scale {} fails what holds on every machine:\n{}",
@@ -1628,7 +1784,7 @@ fn a_busy_week_through_a_real_daemon_stays_level() {
 
 #[test]
 fn a_day_of_the_week_at_scale_one_is_answered() {
-    let daemon = Daemon::start(Path::new(HIVE), START)
+    let mut daemon = Daemon::start(Path::new(HIVE), START)
         .unwrap_or_else(|why| panic!("the daemon does not start: {why}"));
     let week = week_of(&daemon, 1);
     let played = play(&daemon, week, DAY, &mut Measure::print);
@@ -1691,9 +1847,65 @@ fn a_day_of_the_week_at_scale_one_is_answered() {
         unanswered.is_empty(),
         "every route answers a day: {unanswered:?}"
     );
-    if let Some(why) = stopped(daemon) {
+    if let Some(why) = daemon.stops() {
         panic!("{why}");
     }
+    // A daemon starts again over the home of the day. Its measures are not printed: the lane runs this
+    // test beside the week, and would take the median of the two for the value of the night.
+    let mut measured = Vec::new();
+    let again = daemon_over(daemon.home());
+    let failed = starts_again(daemon.home(), again, Duration::ZERO, &mut |measure| {
+        measured.push(measure.clone());
+    });
+    assert_eq!(failed, None);
+    let judged: Vec<(&str, bool)> = measured
+        .iter()
+        .map(|measure| (measure.measure.as_str(), measure.judged))
+        .collect();
+    assert_eq!(
+        judged,
+        [
+            ("seconds.started", false),
+            ("processor.started", false),
+            ("resident.started", true)
+        ],
+        "the memory of the daemon that started again is judged, and its start is context"
+    );
+    assert!(
+        measured[2].value > 1024.0 * 1024.0,
+        "a daemon holds more than a mebibyte: {measured:?}"
+    );
+}
+
+/// The home of the stand-in holds a file that is no store, over which the daemon does not start.
+#[test]
+fn a_daemon_that_does_not_start_again_fails_the_week_in_its_words_after_every_other_measure() {
+    let mut stand_in = StandIn::start(Mode::Answering);
+    let mut printed = Vec::new();
+    let failures = soaked(
+        &mut stand_in,
+        played_week(1),
+        BUSY_STEPS,
+        1,
+        Duration::ZERO,
+        &mut |measure| printed.push(measure.measure.clone()),
+    );
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    let errors = std::fs::read_to_string(stand_in.home().join(AGAIN_ERR)).expect("its words");
+    assert!(
+        failures[0].contains("before it served")
+            && !errors.trim().is_empty()
+            && failures[0].contains(errors.trim()),
+        "the failure holds the words of the daemon: {failures:?}, which wrote {errors:?}"
+    );
+    let queries = QUERIES.iter().map(|(name, _)| format!("{name}.p99"));
+    for name in (MEASURED_FIRST.iter().map(|name| (*name).to_owned())).chain(queries) {
+        assert!(printed.contains(&name), "{name} is printed: {printed:?}");
+    }
+    assert!(
+        !printed.iter().any(|name| name.ends_with(".started")),
+        "a daemon that does not serve is not measured: {printed:?}"
+    );
 }
 
 /// What a stand-in for the daemon does with what it is asked.
@@ -1982,17 +2194,17 @@ fn a_week_is_measured_before_a_route_is_asked_and_a_route_that_gives_no_answer_f
     // Each route that gives no answer is asked once, and the next over a new connection.
     assert_eq!(
         stand_in.asked(),
-        3,
-        "sessions, runs and cost are each asked once"
+        5,
+        "sessions, runs and cost, and the two lists as the surfaces ask for them, are each asked once"
     );
     assert!(
         printed
             .iter()
-            .any(|(measure, asked)| measure == "cost.p99" && *asked == 3),
+            .any(|(measure, asked)| measure == "runs_asked.p99" && *asked == 5),
         "the spread of a slow route is printed after it was asked: {printed:?}"
     );
     assert_eq!(failures.len(), 1, "{failures:?}");
-    for name in ["sessions", "runs", "cost"] {
+    for name in ["sessions", "runs", "cost", "sessions_asked", "runs_asked"] {
         assert!(
             failures[0].contains(&format!("{name} gave no answer")),
             "{failures:?}"
@@ -2008,8 +2220,8 @@ fn a_week_is_measured_before_a_route_is_asked_and_a_route_that_gives_no_answer_f
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(
         answering.asked(),
-        9,
-        "sessions, runs and cost are each asked three times"
+        15,
+        "sessions, runs and cost, and the two lists as the surfaces ask for them, are each asked three times"
     );
 }
 

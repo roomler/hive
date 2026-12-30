@@ -70,6 +70,25 @@ const nightOn = (values, cpu = null) => new Map(Object.entries(values).map(([sys
 const verdictsOf = (judged) => Object.fromEntries([...judged].map(([system, { lines }]) => [system, lines[0].verdict]));
 const failing = (judged) => [...judged.values()].flatMap(({ failures }) => [...failures.values()].flat());
 
+test("a measure that a night has for the first time is learning, and a night that lacks it is judged by the rest", () => {
+  const soak = (name, value, more = {}) => measure("soak.week", name, value, { ticket: "soak", tries: 1, ...more });
+  const before = pastOf("soak.week", "resident.last", steady);
+  const judge = (measures, past) => judgeNights(NIGHT, new Map([[SYSTEM, { image: IMAGE, cpu: null, measures }]]), new Map([[SYSTEM, past]]), []).get(SYSTEM);
+  const verdicts = (night) => night?.lines.map((l) => [l.measure, l.verdict]);
+  // The first night that has it, beside a measure that the nights before had, and its context.
+  const first = judge([soak("resident.last", 101), soak("resident.started", 500), soak("seconds.started", 9, { judged: false })], before);
+  assert.deepEqual(verdicts(first), [["resident.last", "held"], ["resident.started", "learning"], ["seconds.started", "context"]]);
+  assert.equal(first?.failures.size, 0);
+  // A later night without it, as of an older branch, writes no line of it and judges the rest.
+  const past = [...before, ...(first?.lines ?? [])];
+  const without = judge([soak("resident.last", 150)], past);
+  assert.deepEqual(verdicts(without), [["resident.last", "once"]]);
+  assert.equal(without?.failures.size, 0);
+  // Its window goes on over that night, and judges it once it holds enough nights.
+  const learned = [...past, ...(without?.lines ?? []), ...pastOf("soak.week", "resident.started", [510, 505, 495, 500])];
+  assert.deepEqual(verdicts(judge([soak("resident.started", 700)], learned)), [["resident.started", "once"]]);
+});
+
 test("a measure that is worse on one system in one night fails nothing, on three systems it regresses at once", () => {
   const pasts = new Map(SYSTEMS.map((system) => [system, pastOf("hook.load", "answers.p99", steady)]));
   const [a, b, c, d] = SYSTEMS;

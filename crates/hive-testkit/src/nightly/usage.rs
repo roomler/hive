@@ -1,4 +1,5 @@
-//! The resident memory and the open handles of a process, as the system counts them, for the soak.
+//! The resident memory, the open handles and the processor's time of a process, as the system counts
+//! them, for the soak.
 //!
 //! The kit reads them through what each system gives without code that is unsafe:
 //!
@@ -6,6 +7,9 @@
 //! - **macOS**: `ps -o rss= -p <pid>`, and the lines of `lsof -n -P -p <pid>` but the first.
 //! - **Windows**: `WorkingSet64` and `HandleCount` of `Get-Process -Id <pid>`, through
 //!   `powershell.exe -NoProfile -NonInteractive`.
+//!
+//! The time of the processor ([`processor`]) comes from the same three places: `utime` and `stime` of
+//! `/proc/<pid>/stat`, `ps -o time= -p <pid>`, and `TotalProcessorTime` of `Get-Process`.
 //!
 //! The three count different things under the same name: a handle of Windows is not a descriptor
 //! of a file, and `lsof` lists the mapped libraries beside the open files. A soak therefore compares
@@ -17,7 +21,6 @@ use std::fmt;
 use std::io::Read as _;
 #[cfg(not(target_os = "linux"))]
 use std::process::{Command, Stdio};
-#[cfg(not(target_os = "linux"))]
 use std::time::Duration;
 
 /// What a process holds at one moment.
@@ -152,6 +155,44 @@ fn of_system(pid: u32) -> Result<Usage, Unmeasured> {
     of_windows_lines(&text).ok_or_else(|| Unmeasured(format!("Get-Process gave: {text:?}")))
 }
 
+/// The time that the process `pid` took of the processors since it started, in the program and in the
+/// system for it, all its threads together. A program of the system reads it on Windows and macOS, so
+/// what the process takes while that program starts is in it.
+pub fn processor(pid: u32) -> Result<Duration, Unmeasured> {
+    processor_of_system(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn processor_of_system(pid: u32) -> Result<Duration, Unmeasured> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|why| Unmeasured(format!("/proc/{pid}/stat: {why}")))?;
+    processor_of_stat(&stat)
+        .ok_or_else(|| Unmeasured(format!("/proc/{pid}/stat holds no time of the processor")))
+}
+
+#[cfg(target_os = "macos")]
+fn processor_of_system(pid: u32) -> Result<Duration, Unmeasured> {
+    // The decimal point of `ps` is that of the language of the environment.
+    let time = output_within(
+        Command::new("ps")
+            .args(["-o", "time=", "-p", &pid.to_string()])
+            .env("LC_ALL", "C"),
+        ASK_WAIT,
+    )?;
+    processor_of_ps(&time)
+        .ok_or_else(|| Unmeasured(format!("ps gave no time of the processor: {time:?}")))
+}
+
+#[cfg(windows)]
+fn processor_of_system(pid: u32) -> Result<Duration, Unmeasured> {
+    let script = format!("(Get-Process -Id {pid} -ErrorAction Stop).TotalProcessorTime.Ticks");
+    let text = output_within(
+        Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]),
+        ASK_WAIT,
+    )?;
+    processor_of_ticks(&text).ok_or_else(|| Unmeasured(format!("Get-Process gave: {text:?}")))
+}
+
 /// Runs a program of the system and gives what it wrote on its standard output, where it ended
 /// with success within `wait`. One that has not ended by then is killed.
 #[cfg(not(target_os = "linux"))]
@@ -197,6 +238,34 @@ pub fn resident_of_status(status: &str) -> Option<u64> {
     }
 }
 
+/// The time of the processor in a line of `/proc/<pid>/stat`: its fields 14 and 15, in hundredths of
+/// a second, which is what Linux counts them in for a program on every processor that Hive is built
+/// for. The second field is the name of the program in brackets, which may hold spaces and brackets.
+pub fn processor_of_stat(stat: &str) -> Option<Duration> {
+    let (_, fields) = stat.rsplit_once(')')?;
+    let mut times = fields.split_whitespace().skip(11);
+    let user: u64 = times.next()?.parse().ok()?;
+    let system: u64 = times.next()?.parse().ok()?;
+    Some(Duration::from_millis(
+        user.checked_add(system)?.checked_mul(10)?,
+    ))
+}
+
+/// The time of the processor that `ps -o time=` printed: minutes and seconds with their hundredths,
+/// as `12:34.56`, with the hours before them where there are any.
+pub fn processor_of_ps(text: &str) -> Option<Duration> {
+    let seconds = (text.trim().split(':')).try_fold(0.0, |sum, part| {
+        Some(sum * 60.0 + part.parse::<f64>().ok()?)
+    })?;
+    Duration::try_from_secs_f64(seconds).ok()
+}
+
+/// The time of the processor that `Get-Process` printed as one count of 100 ns.
+pub fn processor_of_ticks(text: &str) -> Option<Duration> {
+    let ticks: u64 = text.trim().parse().ok()?;
+    Some(Duration::from_nanos(ticks.checked_mul(100)?))
+}
+
 /// The usage that `Get-Process` printed as two numbers on two lines: the working set in bytes,
 /// then the count of handles.
 pub fn of_windows_lines(text: &str) -> Option<Usage> {
@@ -213,8 +282,12 @@ pub fn of_windows_lines(text: &str) -> Option<Usage> {
 mod tests {
     use std::fs::File;
     use std::process::{Command, Stdio};
+    use std::time::Duration;
 
-    use super::{Grew, Usage, level, of, of_windows_lines, resident_of_status};
+    use super::{
+        Grew, Usage, level, of, of_windows_lines, processor, processor_of_ps, processor_of_stat,
+        processor_of_ticks, resident_of_status,
+    };
 
     /// The usage of a day of a week.
     fn day(resident_mib: u64, handles: u64) -> Usage {
@@ -284,6 +357,47 @@ mod tests {
     }
 
     #[test]
+    fn the_time_of_the_processor_reads_on_each_system() {
+        let stat = "7 (a (b) c) S 1 7 7 0 -1 4194560 900 0 0 0 1234 66 0 0 20 0 9 0 500 1000 200";
+        assert_eq!(processor_of_stat(stat), Some(Duration::from_secs(13)));
+        assert_eq!(processor_of_stat("7 (hive) S 1 7"), None);
+        for (text, millis) in [
+            ("  0:00.02\n", 20),
+            ("12:34.50\n", 754_500),
+            ("1:00:01.00", 3_601_000),
+        ] {
+            assert_eq!(
+                processor_of_ps(text),
+                Some(Duration::from_millis(millis)),
+                "{text}"
+            );
+        }
+        assert_eq!(processor_of_ps(""), None);
+        assert_eq!(processor_of_ps("-1:00"), None);
+        assert_eq!(
+            processor_of_ticks("1350000000\r\n"),
+            Some(Duration::from_secs(135))
+        );
+        assert_eq!(processor_of_ticks("Get-Process : no process\r\n"), None);
+    }
+
+    #[test]
+    fn the_time_of_the_processor_of_the_test_itself_grows_with_its_work() {
+        let before = processor(std::process::id()).expect("the time of this process is read");
+        // Work until the system says that it took some: the count bounds the test and not a clock.
+        let grew = (0..200_u64).any(|round| {
+            let work = (0..5_000_000_u64).fold(round, |sum, n| std::hint::black_box(sum ^ n));
+            std::hint::black_box(work);
+            round % 20 == 19
+                && processor(std::process::id()).expect("the time of this process is read") > before
+        });
+        assert!(
+            grew,
+            "the work of the test takes time of the processor: {before:?} before it"
+        );
+    }
+
+    #[test]
     fn a_process_that_is_gone_is_unmeasured() {
         let mut gone = if cfg!(windows) {
             let mut command = Command::new("cmd.exe");
@@ -305,6 +419,8 @@ mod tests {
             read.is_err(),
             "a process that ended and was reaped is unmeasured: {read:?}"
         );
+        let read = processor(pid);
+        assert!(read.is_err(), "and so is its time: {read:?}");
     }
 
     #[test]
