@@ -676,6 +676,14 @@ pub trait Write: Send + Sync {
         false
     }
 
+    /// Whether something that the last look of the importer left for later ([`Write::looked`]) would be taken now.
+    /// It waits for the disk where an answer may come at once, for `within` at most. A writer that serves no hub
+    /// leaves nothing.
+    fn takes_soon(&self, within: Duration) -> bool {
+        let _ = within;
+        false
+    }
+
     /// Takes `observed`, what the control of a part made of one line of a session of `harness`
     /// (the module doc, A part that controls sessions), and returns once the batch is kept and the
     /// projections of the hub reflect it. `read` is how [`Write::reading`] read the line; without it the
@@ -1042,6 +1050,11 @@ where
     fn leaves(&self, lines: &[u8]) -> bool {
         let leaving = with_the_turn(&self.0, |_| false, |hub| hub.leaving());
         leaving.is_some_and(|leaving| leaving.leaves(lines))
+    }
+
+    fn takes_soon(&self, within: Duration) -> bool {
+        let leaving = with_the_turn(&self.0, |_| false, |hub| hub.leaving());
+        leaving.is_some_and(|leaving| leaving.takes_soon(within))
     }
 
     fn ask_shadow(&self) {

@@ -94,6 +94,18 @@
 //! setup puts it, which the part reads after the tick, on its own thread: the hub watches the
 //! process of each (`watch.rs`, The records).
 //!
+//! # The tick after an answer
+//!
+//! A transcript whose folder nobody asked for yet is left by the tick that finds it, as the writer of the store
+//! waits for no disk (`hub/waiting.rs`). Its folder answers within milliseconds, and the next tick is
+//! seconds away. So after a tick that left something the part waits for the disk, for [`SOON`] at most and on its own
+//! thread, and looks once more at once where something that was left is taken now ([`ticks_again`]). It does
+//! so again only after a look that took a part. A folder that is known to give no answer is not waited for.
+//!
+//! What the importer and the hub count in ticks stands for time. So such a look counts for no tick
+//! ([`Importer::look_again`]). Over a slow disk many of them follow one another at the first start, and a transcript that
+//! was left would otherwise rest for a minute after a few seconds.
+//!
 //! # The stop
 //!
 //! The daemon stops the importer before the store stops. The stop wakes its thread, and the keeper
@@ -148,6 +160,10 @@ const PAGE: NonZeroUsize = NonZeroUsize::MIN.saturating_add(4095);
 /// The longest that the importer gives way before one part: a minute, after which it hands the
 /// part whatever comes, so that hooks that never pause hold the import back and never stop it.
 pub const GIVE_WAY_MOST: Duration = Duration::from_secs(60);
+
+/// The longest that the importer waits after a tick for the folders of what it left (the module doc, The tick after an
+/// answer): well past what a disk takes that answers, and well within the grace of the stop, which waits for it.
+const SOON: Duration = Duration::from_millis(500);
 
 /// The importer of transcripts, as a part of the daemon: off until [`Part::start`].
 #[derive(Default)]
@@ -305,14 +321,29 @@ fn run(
             return;
         }
     };
+    let mut is_again = false;
     while stands() {
-        for line in tick(&mut importer, keeper).said {
+        let mut ticked = if is_again {
+            look_again(&mut importer, keeper)
+        } else {
+            tick(&mut importer, keeper)
+        };
+        for line in std::mem::take(&mut ticked.said) {
             say(line);
+        }
+        // The time to the next tick goes on while this one waits for the disk.
+        let next = {
+            let _timer = runtime.enter();
+            Deadline::after(importer::TICK)
+        };
+        is_again = ticks_again(&ticked, keeper, is_again);
+        if is_again {
+            continue;
         }
         let stopped = runtime.block_on(async {
             tokio::select! {
                 _ = &mut stop => true,
-                () = Deadline::after(importer::TICK) => false,
+                () = next => false,
             }
         });
         if stopped {
@@ -326,10 +357,38 @@ fn run(
     }
 }
 
+/// Whether one more look follows `ticked` at once (the module doc, The tick after an answer), where that one did so
+/// itself as `is_again` says. It waits for [`SOON`] at most, and for nothing where nothing was left or the daemon stops. A stop
+/// that comes meanwhile is met before that look.
+fn ticks_again(ticked: &importer::Ticked, keeper: &Keeper, is_again: bool) -> bool {
+    let may = !ticked.left.is_empty() && !(is_again && ticked.parts == 0);
+    let stops = || keeper.stopping.load(Ordering::SeqCst);
+    may && !keeper.refused && !stops() && keeper.writer.takes_soon(SOON) && !stops()
+}
+
 /// One tick of `importer` through `keeper`, then what it found told to the hub (the module doc,
 /// The looks), and then one ask for a pass of the writer of shadow mode where the tick handed a
 /// part of lines that was kept (the module doc, The pass of shadow mode).
 fn tick(importer: &mut Importer, keeper: &mut Keeper) -> importer::Ticked {
+    // The answers of the looks over the accounts hold for the ticks of a minute.
+    if keeper.ticks.is_multiple_of(importer::PROGRESS_TICKS) {
+        keeper.looks.forget();
+    }
+    keeper.ticks = keeper.ticks.saturating_add(1);
+    look_by(Importer::tick, importer, keeper)
+}
+
+/// The same right behind a tick, which counts for none (the module doc, The tick after an answer).
+fn look_again(importer: &mut Importer, keeper: &mut Keeper) -> importer::Ticked {
+    look_by(Importer::look_again, importer, keeper)
+}
+
+/// A look of `importer` as `by` makes it.
+fn look_by(
+    by: fn(&mut Importer, &mut dyn Keep) -> importer::Ticked,
+    importer: &mut Importer,
+    keeper: &mut Keeper,
+) -> importer::Ticked {
     keeper.handed = false;
     keeper.refused = false;
     // The transcripts that the importer held a progress of before the tick and that the part
@@ -339,14 +398,9 @@ fn tick(importer: &mut Importer, keeper: &mut Keeper) -> importer::Ticked {
         importer.follow_alone(launched);
     }
     let began = keeper.clock.now();
-    let ticked = importer.tick(keeper);
+    let ticked = by(importer, keeper);
     let ended = keeper.clock.now();
     let listed = folders::listed(&keeper.home, hive_claude::adapter::HARNESS);
-    // The answers of the looks over the accounts hold for the ticks of a minute.
-    if keeper.ticks.is_multiple_of(importer::PROGRESS_TICKS) {
-        keeper.looks.forget();
-    }
-    keeper.ticks = keeper.ticks.saturating_add(1);
     let whole = !keeper.refused
         && ticked.said.is_empty()
         && listed

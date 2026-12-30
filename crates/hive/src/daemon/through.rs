@@ -531,13 +531,17 @@ impl JobDoor {
 
     /// Whether `folder`, of which [`JobDoor::placed`] knows nothing, gives no answer now, and not only none yet.
     pub(crate) fn is_silent(&self, folder: &Folder) -> bool {
+        let picture = self.picture.as_ref();
+        picture.is_some_and(|picture| picture.is_silent(&self.as_reported(folder)))
+    }
+
+    /// `folder`, the folder of a session as the log holds it, as the picture is asked for it.
+    pub(crate) fn as_reported(&self, folder: &Folder) -> Reported {
         let folder = self.real(folder).clone();
-        self.picture.as_ref().is_some_and(|picture| {
-            picture.is_silent(&match &self.file {
-                Some(file) => Reported::in_a_transcript(folder, file.clone()),
-                None => Reported::by_a_hook(folder),
-            })
-        })
+        match &self.file {
+            Some(file) => Reported::in_a_transcript(folder, file.clone()),
+            None => Reported::by_a_hook(folder),
+        }
     }
 
     /// This door for an input out of a file in the folder `file`, where it is given.

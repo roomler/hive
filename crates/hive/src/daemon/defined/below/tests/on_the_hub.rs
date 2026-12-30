@@ -9,6 +9,7 @@ use super::*;
 use crate::daemon::diagnostics::Queue;
 use crate::daemon::hub::testing::{Hubbed, PORT, hub_with};
 use crate::daemon::hub::{Hub, InOrder, Request, Served};
+use crate::daemon::quiet::Look;
 use crate::daemon::ruled::Since;
 use crate::daemon::served::Handing;
 use crate::daemon::stamp::{SEED_BYTES, STAMP, Stamp as OfAHook};
@@ -413,6 +414,35 @@ fn a_transcript_that_rests_is_filed_by_the_next_look() {
     is_at_rest(&daemon.case.picture);
     assert!(daemon.imports_since(OWN, TREE, since), "{RULES}");
     assert_eq!(daemon.project(OWN), Some(id(2).to_string()), "{RULES}");
+}
+
+/// The importer waits a moment for the disk after a look that left a transcript. It hears of the checkouts too, which are looked for
+/// only once the folder is known, also where another session met them before this one began. So the look that follows takes it.
+#[test]
+fn a_transcript_is_taken_as_soon_as_its_checkouts_are_known() {
+    for is_met_before in [false, true] {
+        let mut daemon = Daemon::by_the_picture(shop());
+        while is_met_before && !daemon.imports(OTHER, TREE) {
+            is_at_rest(&daemon.case.picture);
+        }
+        let since = daemon.case.later();
+        let told = format!("{is_met_before}: {RULES}");
+        assert!(!daemon.imports_since(OWN, TREE, since), "{told}");
+        daemon.hub.hub.looked(Look {
+            harness: HARNESS.to_owned(),
+            grown: Default::default(),
+            found: Default::default(),
+            left: Default::default(),
+            began: since,
+            ended: since,
+            whole: true,
+            is_cut: false,
+            records: Default::default(),
+        });
+        let leaving = daemon.hub.hub.leaving().expect("the hub has a picture");
+        assert!(leaving.takes_soon(Duration::from_secs(30)), "{told}");
+        assert!(daemon.imports_since(OWN, TREE, since), "{told}");
+    }
 }
 
 /// The drive of a folder hangs as a session begins there. What was read before another one says nothing of its checkout, which may
