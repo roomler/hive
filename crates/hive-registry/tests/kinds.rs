@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use hive_registry::file::{FilePath, Memory, Root, Scope};
 use hive_registry::format::Format;
 use hive_registry::kind::{FileOf, Kind, Kinds, Layout, Pattern, Shipped};
-use hive_registry::kinds::every;
+use hive_registry::kinds::{every, inbox};
 use hive_registry::problem::{Code, Problem, Severity};
 use hive_registry::registry::{Origin, Snapshot, load};
 use hive_registry::version::version_of;
@@ -491,6 +491,53 @@ fn placed(snapshot: &Snapshot) -> Vec<(String, u32, u32, Code)> {
 const A: &str = "019af463-8f9b-7001-8203-040506070809";
 const B: &str = "019af463-8f9b-7002-8203-040506070809";
 const C: &str = "019af463-8f9b-7003-8203-040506070809";
+
+/// An error about a limit that does not count keeps nothing from being read: the standing rules of the
+/// installation go on answering in its project.
+#[test]
+fn a_project_file_with_a_wider_limit_counts_as_read() {
+    let rule = "[[rule]]\nname = \"reads\"\nyes = { classes = [\"read\"] }\n";
+    let top =
+        format!("id = \"{A}\"\n[limits]\nbudget_per_run_usd = 40\nhandles = [\"vault:own/a\"]\n");
+    let with = |limits: &str| {
+        let shop = format!("id = \"{B}\"\nname = \"shop\"\nparent = \"top\"\n[limits]\n{limits}\n");
+        every_of(
+            &[
+                ("home/projects/top/project.toml", &top),
+                ("shop/.hive/project.toml", &shop),
+                ("home/inbox.toml", rule),
+            ],
+            &["shop"],
+        )
+    };
+    let of = |cap: &str| with(&format!("budget_per_run_usd = {cap}"));
+    for (cap, code) in [("40", None), ("41", Some(Code::WiderLimit))] {
+        let snapshot = of(cap);
+        let mut said = placed(&snapshot);
+        said.retain(|(file, ..)| file != "home/inbox.toml");
+        let file = "shop/.hive/project.toml".to_owned();
+        let wider: Vec<_> = code.map(|code| (file, 5, 1, code)).into_iter().collect();
+        assert_eq!(said, wider);
+        assert_eq!(inbox::unread(&snapshot), [], "{cap}");
+        assert_eq!(inbox::in_force(&snapshot).len(), 1, "{cap}");
+    }
+    // Nor does the problem that stands for those past the first hundred of a file.
+    let handles: Vec<String> = (0..300).map(|n| format!("\"vault:other/n{n}\"")).collect();
+    let many = with(&format!("handles = [{}]", handles.join(", ")));
+    let wider = many.problems().iter();
+    let wider: Vec<_> = wider.filter(|one| one.code == Code::WiderLimit).collect();
+    let (rest, said) = wider.split_last().expect("a problem for the rest");
+    assert_eq!(said.len(), 100);
+    for one in said {
+        assert!(one.message.contains("add the entry to that list"), "{one}");
+    }
+    assert!(rest.message.contains("has 300 problems"), "{rest}");
+    assert_eq!(inbox::unread(&many), []);
+    assert_eq!(inbox::in_force(&many).len(), 1);
+    // The premise: a file that does not load is named there.
+    let broken = of("\"many\"");
+    assert_eq!(inbox::unread(&broken).len(), 1);
+}
 
 #[test]
 fn a_tier_without_a_dial_on_the_harness_it_runs_on_is_no_dial() {

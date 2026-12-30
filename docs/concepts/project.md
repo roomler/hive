@@ -65,6 +65,8 @@ Two things travel along the tree, in opposite directions.
 
 A pin set at the top holds all the way down. A child's budget is spent inside its parent's.
 
+A child that writes a wider limit widens nothing, since every limit above it holds as well. So that nobody believes that it counts, `hive check` says it as an error, `wider_limit`, at the value and with the nearest file above that allows less: a budget that is higher than one above, and a landscape or a handle that a list above does not allow. The file loads all the same, and its other values count. A list of accounts is not judged so, since an account has several tags and has to be on each list.
+
 **Numbers go up.** Cost, runs and open needs-you items add up toward the root. `hive cost --project studio` is the sum over everything below `studio`.
 
 The same tree is what a person narrows a view by. Every tab of the cockpit and every command takes one or more projects, and a parent stands for everything below it. See [Cockpit](cockpit.md#narrowing-to-projects).

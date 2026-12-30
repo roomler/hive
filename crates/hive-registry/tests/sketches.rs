@@ -253,6 +253,37 @@ fn every_sketch_loads_or_waits_for_its_block() {
     }
 }
 
+/// The sketches of the project files stand below each other, so the page must not show a limit that the
+/// check would refuse.
+#[test]
+fn no_sketch_of_a_project_file_widens_a_limit_of_another() {
+    let memory = Memory::new();
+    let (home, repository) = (PathBuf::from("home"), PathBuf::from("repository"));
+    let page = pages().into_iter();
+    let of_projects = page.filter(|(page, _)| page == "docs/concepts/project.md");
+    let mut laid = 0;
+    for sketch in of_projects.flat_map(|(page, text)| sketches(&page, &text)) {
+        let Marked::File(path) = &sketch.marked else {
+            continue;
+        };
+        if path.path.as_str() != "project.toml" {
+            continue;
+        }
+        let folder = match &path.kept {
+            Some(kept) => home.join("projects").join(kept),
+            None => repository.join(".hive"),
+        };
+        memory.write(&path.path.under(&folder), sketch.text.as_bytes());
+        laid += 1;
+    }
+    assert_eq!(laid, 2, "the project of a repository and the one above it");
+    let above = home.join("projects").join("clients").join("project.toml");
+    memory.write(&above, b"id = \"019a3c00-0000-7000-8000-000000000001\"\n");
+    let roots = [Root::Home(home), Root::Repository(repository)];
+    let snapshot = load(&every(), &roots, &memory);
+    assert_eq!(snapshot.problems(), &[]);
+}
+
 #[test]
 fn every_fence_of_a_definition_language_names_a_file_or_is_marked() {
     let unmarked: Vec<String> = judged()
