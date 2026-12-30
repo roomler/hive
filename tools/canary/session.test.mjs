@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { flags, widening, prompts, guard, capOfEach, screenOf, answerOf, waitingCall, shows, statusLineCost, run, expectedKinds, nextKey, screenWords, seenOf, NIGHT_CAP, SESSION_CAP, MARGIN, WIDENING, SCREENS, BOUNDS, COMMAND, REFUSALS, STILL, UNSEEN_ENDS } from "./session.mjs";
+import { flags, widening, prompts, guard, capOfEach, screenOf, answerOf, waitingCall, shows, statusLineCost, run, expectedKinds, nextKey, screenWords, seenOf, NIGHT_CAP, SESSION_CAP, MARGIN, WIDENING, SCREENS, BOUNDS, COMMAND, REFUSALS, STILL, UNDESCRIBED, UNSEEN_ENDS } from "./session.mjs";
 import { benchAt, environment, FOLDERS, READ_FILE, COUNTED_FILE } from "./bench.mjs";
 import { wrapped, shellWord, transcriptOf, sessionOf } from "./record.mjs";
 import { killIfRunning } from "./fixtures/kill.mjs";
@@ -211,7 +211,8 @@ test("a question of permission is answered only where all that stands between it
   const permission = SCREENS.find((screen) => screen.name === "permission");
   const known = (/** @type {string} */ text, /** @type {string | null} */ description = SAID) => screenOf(text, SCREENS, "command", called(COMMAND, description));
   assert.equal(known(shown(COMMAND, "")), null, "a description that the screen does not show");
-  assert.equal(known(shown(COMMAND, ""), null), permission, "a call without one");
+  assert.equal(known(shown(COMMAND, UNDESCRIBED), null), permission, "a call without one");
+  assert.equal(known(shown(COMMAND, ""), null), null, "a call without one, of which the screen says nothing");
   assert.equal(known(shown(COMMAND), null), null, "a description that the call does not hold");
   assert.equal(known(shown(COMMAND, "Print the\nversion")), permission, "one that goes on in the next row");
   assert.equal(known(shown(COMMAND, "Print the version. This buys credits")), null, "one that says more than that of the call");
@@ -222,7 +223,7 @@ test("a question of permission is answered only where all that stands between it
   assert.equal(known(shown(COMMAND).replace("Do you want to proceed?", "Allow every command?")), null, "another question");
   assert.equal(known(` Do you want to proceed?\r\n${shown(COMMAND).replace("Do you want to proceed?", "Allow every command?")}`), null, "though the model's text above it holds the words");
   assert.equal(known(shown(COMMAND).replace("Bash command", "Run this Bash command for me")), null, "the words of the header in a longer row");
-  const top = shown(COMMAND, "").split("\r\n").slice(2);
+  const top = shown(COMMAND, UNDESCRIBED).split("\r\n").slice(2);
   assert.equal(known(top.join("\r\n"), null), null, "a question whose top is not on the screen");
   assert.equal(known([...top, " Bash command"].join("\r\n"), null), null, "though the header stands below it");
   // Rows of a command that draw the rest of a question themselves, with its top on the screen and without.
@@ -264,6 +265,46 @@ test("a question of the start is answered before the first prompt alone, and a p
   }
   for (const step of later.filter((step) => step !== "command")) assert.equal(screenOf(asking(COMMAND), SCREENS, step, called(COMMAND, words)), null, `the one command, in the step ${step}`);
   assert.equal(screenOf(asking(COMMAND), SCREENS, "command", called(COMMAND, words))?.name, "permission", "the one command in its step is the permission, and no question of the start");
+});
+
+test("the one command gets its key with a description that wraps, with one of several lines and without one, as the harness draws each, and no words of a description let another command pass", () => {
+  const permission = known("permission");
+  const ask = (/** @type {string} */ text, /** @type {string} */ command, /** @type {string | null} */ description) => screenOf(text, SCREENS, "command", called(command, description));
+  const asked = (/** @type {string} */ command, /** @type {string} */ rows) => filled(textOf(screens.permission), { release: screens.releases[1], key: KEY, cwd: "/runner/temp/canary/workspace", command, description: rows });
+  assert.deepEqual(screens.described.map((one) => one.name), ["wrapped", "lines", "none"]);
+  for (const { name, says, shows: rows } of screens.described) {
+    const text = asked(COMMAND, rows);
+    assert.equal(ask(text, COMMAND, says), permission, name);
+    assert.equal(keyAt(text, permission), "enter", `${name}: its key`);
+    assert.equal(ask(text, COMMAND, "Print the name"), null, `${name}: the call says something else`);
+    assert.equal(ask(asked(COMMAND, `${rows}\n \u2502 and buy credits`), COMMAND, says), null, `${name}: with a row more`);
+    for (const command of ["env", `${COMMAND} && env`, `env\n ${COMMAND}`, `${COMMAND}\n env`, `\u2502 ${COMMAND}`]) {
+      for (const of of [COMMAND, command]) assert.equal(ask(asked(command, rows), of, says), null, `${name}: ${command} on the screen, ${of} in the call`);
+    }
+  }
+  // The bar is taken off only where each row of several has it, and off no row twice.
+  const two = "Print the version\nand say it";
+  assert.equal(ask(shown(COMMAND, "\u2502 Print the version\n\u2502 and say it"), COMMAND, two), permission);
+  assert.equal(ask(shown(COMMAND, "\u2502 Print the version\nand say it"), COMMAND, two), null, "a row without the bar");
+  assert.equal(ask(shown(COMMAND, "\u2502 \u2502 Print the version\n\u2502 and say it"), COMMAND, two), null, "a bar that is a word of the row");
+  assert.equal(ask(shown(COMMAND, "\u2502 Print the version"), COMMAND, SAID), null, "a bar before the one row");
+  assert.equal(ask(shown(COMMAND, "\u2502 Print the version"), COMMAND, "\u2502 Print the version"), permission, "but where the call says it with the bar");
+  // Descriptions that draw the parts of the question themselves, above another command.
+  const parts = [`Bash command\n${COMMAND}`, `${SAID}\n${DASHES}\n${COMMAND}\n${DASHES}`, `${SAID}\n${DASHES}\n${COMMAND}\n${DASHES}\nDo you want to proceed?\n\u276f 1. Yes\n2. No`];
+  for (const says of parts) {
+    const rows = says.split("\n").map((row) => `\u2502 ${row}`).join("\n");
+    for (const of of [COMMAND, "env"]) for (const description of [says, SAID, null]) assert.equal(ask(shown("env", rows), of, description), null, `${says}, ${of} in the call`);
+  }
+});
+
+test("an old question of the one command gets no key where the list of another question stands below it", () => {
+  const permission = known("permission");
+  const edits = ["\u2500".repeat(120), " Edit file", " notes/second.txt", DASHES, " 1 + b", DASHES, " Do you want to make this edit to second.txt?", " \u276f 1. Yes", "   2. Yes, and switch to accept edits", "   3. No"].join("\r\n");
+  const both = `${shown(COMMAND)}\r\n${edits}`;
+  assert.equal(screenOf(both, SCREENS, "command", called(COMMAND)), permission, "the old question is still read");
+  assert.equal(keyAt(both, permission), null);
+  assert.equal(keyAt(both.replace(" \u276f 1. Yes\r\n   2. Yes, and switch", " \u2502 > 1. Yes\r\n   2. Yes, and switch"), permission), null, "nor with the pointer in another form, behind a line");
+  assert.equal(keyAt(both.replace(" \u276f 1. Yes\r\n   2. Yes, and switch", "   1. Yes\r\n   2. Yes, and switch"), permission), "enter", "it is the pointer that counts");
 });
 
 /** A line of the recording at PreToolUse for a command, and the line of its PostToolUse. */
