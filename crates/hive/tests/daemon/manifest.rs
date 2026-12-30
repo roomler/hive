@@ -79,24 +79,35 @@ fn elements(manifest: &str) -> BTreeSet<&str> {
         .collect()
 }
 
+/// The value of the element `name` of a manifest.
+fn value<'a>(manifest: &'a str, name: &str) -> Option<&'a str> {
+    manifest
+        .split_once(name)
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .and_then(|(_, rest)| rest.split_once('<'))
+        .map(|(value, _)| value.trim())
+}
+
 /// The program asks Windows for no console where it is started without one, so the start at logon
-/// opens no window, and its manifest says nothing else: it asks for no elevation, and names no code
-/// page, no long paths, no awareness of the resolution and no version of Windows.
+/// opens no window, and for the heap that gives back what the program let go, so that a daemon does
+/// not keep for weeks what its start took. Its manifest says nothing else: it asks for no elevation,
+/// and names no code page, no long paths, no awareness of the resolution and no version of Windows.
 #[test]
-fn the_program_asks_for_no_console_and_for_nothing_else() {
+fn the_program_asks_for_no_console_and_the_segment_heap_and_for_nothing_else() {
     let manifest = manifest_of(hive()).unwrap_or_else(|why| {
         panic!("hive.exe holds no manifest: {why}: look at crates/hive/build.rs")
     });
-    let after_policy = manifest
-        .split_once("consoleAllocationPolicy")
-        .and_then(|(_, rest)| rest.split_once('>'))
-        .and_then(|(_, rest)| rest.split_once('<'))
-        .map(|(value, _)| value.trim());
-    assert_eq!(after_policy, Some("detached"), "{manifest}");
-    assert!(
-        manifest.contains("http://schemas.microsoft.com/SMI/2024/WindowsSettings"),
-        "the policy is read in its own namespace alone: {manifest}"
-    );
+    let policy = value(&manifest, "consoleAllocationPolicy");
+    assert_eq!(policy, Some("detached"), "{manifest}");
+    let heap = value(&manifest, "heapType");
+    assert_eq!(heap, Some("SegmentHeap"), "{manifest}");
+    for year in ["2024", "2020"] {
+        let read_in = format!("http://schemas.microsoft.com/SMI/{year}/WindowsSettings");
+        assert!(
+            manifest.contains(&read_in),
+            "each setting is read in its own namespace alone, {read_in}: {manifest}"
+        );
+    }
     assert!(
         manifest.contains(r#"level="asInvoker""#) && manifest.contains(r#"uiAccess="false""#),
         "the program asks for no elevation: {manifest}"
@@ -107,6 +118,7 @@ fn the_program_asks_for_no_console_and_for_nothing_else() {
             "application",
             "assembly",
             "consoleAllocationPolicy",
+            "heapType",
             "requestedExecutionLevel",
             "requestedPrivileges",
             "security",

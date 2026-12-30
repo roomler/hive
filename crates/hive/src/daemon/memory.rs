@@ -22,8 +22,19 @@
 //! waits for it, the taking of a hook too: 0.05 to 0.9 s in all under load. So no tick asks for it where
 //! nothing was let go, and one small group that folded is enough for a tick to ask.
 //!
-//! Elsewhere nothing is asked: the memory that stayed was measured on Linux alone, and neither
-//! Windows nor macOS has this library.
+//! # On Windows
+//!
+//! The heap that Windows gives a program by itself keeps such pages too, and no call has it give them
+//! back: of 1,845 MiB of small blocks, of which one in 200 was still held, 1,762 MiB stayed after
+//! `HeapSetInformation` with `HeapOptimizeResources` and `HeapCompact`. So a daemon held for weeks
+//! what its start took for some minutes, and in the soak what stood before the first fold, which grew
+//! with the pace of the hooks. The segment heap gives them back, and a program gets it by its manifest
+//! alone (`build.rs`): `HeapCreate` with the flag for it made one of the old kind on Windows 11. Of the
+//! same blocks it kept 209 MiB, by itself and within 5 s. Of 637 MiB it kept 611 for the 25 s that
+//! were waited, and 74 within 66 ms of being asked. So the daemon asks there at the same times as on
+//! Linux.
+//!
+//! On macOS nothing is asked: what stays there was not measured apart.
 //!
 //! [`Hub::lets_go`]: super::hub::Hub::lets_go
 
@@ -48,8 +59,45 @@ pub(super) fn give_back() {
     }
 }
 
+/// Has each heap of the process give the pages that are free back to the system, which the segment
+/// heap does (the module doc, On Windows). Whether Windows took the call decides nothing here.
+#[cfg(windows)]
+pub(super) fn give_back() {
+    let _ = asked();
+}
+
+/// Asks each heap of the process for the pages that are free, and says whether Windows took the call.
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "the call of Windows that gives free pages back, which the standard library does not give"
+)]
+fn asked() -> bool {
+    use windows_sys::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+    use windows_sys::Win32::System::SystemServices::{
+        HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+    };
+
+    let asks = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    // SAFETY: no heap is named, which this class of information takes for every heap of the
+    // process; the information lives through the call and its length is its own. The heaps give back
+    // free pages alone, under their own locks.
+    let took = unsafe {
+        HeapSetInformation(
+            std::ptr::null_mut(),
+            HeapOptimizeResources,
+            (&raw const asks).cast(),
+            size_of_val(&asks),
+        )
+    };
+    took != 0
+}
+
 /// Asks for nothing, as the module doc says.
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[cfg(not(any(windows, all(target_os = "linux", target_env = "gnu"))))]
 pub(super) fn give_back() {}
 
 #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
@@ -101,5 +149,17 @@ mod tests {
             given / MIB,
             with / MIB
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    /// Windows refuses the call where the class, the version or the length of what it asks is wrong,
+    /// and nobody would hear of it. What the call gives back is measured by the soak of the night: a
+    /// program gets the segment heap by its manifest alone (`tests/daemon/manifest.rs`), and a test
+    /// has none.
+    #[test]
+    fn windows_takes_the_call_that_gives_free_pages_back() {
+        assert!(super::asked(), "{}", std::io::Error::last_os_error());
     }
 }

@@ -34,6 +34,12 @@ const DIST_VAR: &str = "HIVE_UI_DIST";
 /// program has a console as before. Windows reads the policy from Windows 11 24H2 and Windows
 /// Server 2025 on, and passes over it before.
 ///
+/// The heap type `SegmentHeap` has Windows give the program the heap that gives the pages back in
+/// which nothing lives any more. The heap that a program gets without it keeps them: of 1.8 GB of
+/// small blocks, of which one in 200 was still held, it kept 1.7 GB, whatever it was asked, where
+/// the segment heap kept 0.2 (`src/daemon/memory.rs`, On Windows). Windows reads the heap type from
+/// Windows 10 version 2004 and Windows Server 2022 on, and passes over it before.
+///
 /// The level `asInvoker` asks for no elevation, as a program without a manifest asks for none. The
 /// manifest names nothing else, so the code page, the long paths, the awareness of the resolution
 /// and the version of Windows that the program sees stay as they are without one.
@@ -49,6 +55,7 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <consoleAllocationPolicy xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">detached</consoleAllocationPolicy>
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
     </windowsSettings>
   </application>
 </assembly>
