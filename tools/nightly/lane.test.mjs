@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { main as ledger, PAGE, pageOf, ROWS, Unread } from "../ledger/ledger.mjs";
-import { CASES_VAR, casesOf, commandsOf, faultsOf, filterOf, imageOf, KILL, LOAD, LOAD_SECONDS, OUT, resultOf, runLane, runLedger, SCALE_VAR, SCHEMA_TESTS, SECONDS_VAR, SOAK, targetsOf, testTargetsOf } from "./lane.mjs";
+import { CASES_VAR, casesOf, commandsOf, cpuOf, faultsOf, filterOf, imageOf, KILL, LOAD, LOAD_SECONDS, OUT, resultOf, runLane, runLedger, SCALE_VAR, SCHEMA_TESTS, SECONDS_VAR, SOAK, targetsOf, testTargetsOf } from "./lane.mjs";
 import { outcomesOf } from "./record.mjs";
 
 /** A report of nextest, in its form of JUnit, with invented tests. */
@@ -131,9 +131,23 @@ test("a lane writes the result of each of its tickets and the report of each run
   assert.deepEqual(fs.readdirSync(path.join(root, OUT)).sort(), ["budgets-macos-arm64-1.xml", "budgets-macos-arm64-2.xml", "budgets-macos-arm64.json", "soak-macos-arm64.json", "soak-macos-arm64.xml"]);
   const budgets = JSON.parse(fs.readFileSync(path.join(root, OUT, "budgets-macos-arm64.json"), "utf8"));
   assert.deepEqual([budgets.lane, budgets.of, budgets.system, budgets.night, budgets.passed, budgets.reports], ["budgets", "measure", "macos-arm64", "2027-03-07", true, ["budgets-macos-arm64-1.xml", "budgets-macos-arm64-2.xml"]]);
+  const cpuIn = () => JSON.parse(fs.readFileSync(path.join(root, OUT, "budgets-macos-arm64.json"), "utf8")).cpu;
+  assert.equal(cpuIn(), cpuOf(os.cpus()), "the processor of this machine");
   const soak = JSON.parse(fs.readFileSync(path.join(root, OUT, "soak-macos-arm64.json"), "utf8"));
   assert.equal(soak.passed, false);
+  runLane("measure", { system: "macos-arm64", night: "2027-03-07", cpu: "Apple M1", tries: 1, root, target }, spawn);
+  assert.equal(cpuIn(), "Apple M1");
   assert.throws(() => runLane("tests", { system: "a machine", night: "2027-03-07", root, target }, spawn), /as the matrix names it/);
+});
+
+test("the result names the model of the processor, and none where the system does not say it", () => {
+  assert.equal(cpuOf([{ model: "AMD EPYC 7763 64-Core Processor                " }, { model: "another" }]), "AMD EPYC 7763 64-Core Processor");
+  assert.equal(cpuOf([{ model: "unknown" }]), null);
+  assert.equal(cpuOf([{ model: " " }]), null);
+  assert.equal(cpuOf([]), null);
+  const of = { lane: "measure", ticket: "budgets", system: "linux-x86_64", night: "2027-03-07" };
+  assert.equal(resultOf({ ...of, cpu: "Apple M1" }, []).cpu, "Apple M1");
+  assert.equal(resultOf(of, []).cpu, null);
 });
 
 test("the result names the image of a hosted runner, and none on a machine that names none", () => {

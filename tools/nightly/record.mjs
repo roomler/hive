@@ -21,7 +21,7 @@
 // lane, and the record adds a line for each measure to `trend/<system>.jsonl`.
 import fs from "node:fs";
 import path from "node:path";
-import { acceptsOf, judgeNight, MEASURED, nightsOf, tableOf, trendOf } from "../budgets/trend.mjs";
+import { acceptsOf, judgeNights, MEASURED, nightsOf, tableOf, trendOf } from "../budgets/trend.mjs";
 import { isMain } from "../ci/main.mjs";
 import { flakyOf, MARKS } from "./flaky.mjs";
 import { addToHistory, ghHistory, linesOf, NIGHTS } from "./history.mjs";
@@ -35,7 +35,7 @@ export const TICKETS = { measure: ["budgets", "soak"], tests: ["tests", "kill"],
  * The results that the lanes wrote, read from every file `<ticket>-<system>.json` under a folder,
  * each with the folder in which it lies, beside its reports.
  * @param {string} folder
- * @returns {{ lane: string, system: string, passed: boolean, failures: string[], image?: string | null, reports?: string[], folder: string }[]}
+ * @returns {{ lane: string, system: string, passed: boolean, failures: string[], image?: string | null, cpu?: string | null, reports?: string[], folder: string }[]}
  */
 export function readResults(folder) {
   /** @type {any[]} */
@@ -195,9 +195,10 @@ export async function judgeTrends(given, results, outcomes, io) {
   const head = await io.history.head();
   const open = (await io.forge.open(LABEL)).filter((t) => MEASURED.includes(laneOf(t.body) ?? ""));
   const accepts = acceptsOf((await Promise.all(open.map((t) => io.forge.comments(t.number)))).flat());
-  for (const [system, night] of nights) {
-    const past = head === null ? [] : linesOf(await io.history.read(trendOf(system), head));
-    const judged = judgeNight({ ...given, system, image: night.image }, night.measures, past, accepts);
+  /** @type {Map<string, any[]>} */
+  const pasts = new Map();
+  for (const system of nights.keys()) pasts.set(system, head === null ? [] : linesOf(await io.history.read(trendOf(system), head)));
+  for (const [system, judged] of judgeNights(given, nights, pasts, accepts)) {
     if (judged.lines.length) trends.set(system, judged.lines);
     for (const [ticket, failures] of judged.failures) {
       const outcome = outcomes.get(ticket);

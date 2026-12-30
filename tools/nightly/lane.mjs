@@ -3,9 +3,11 @@
 // Runs one lane of the night on one system, and writes a result for each ticket of the lane to
 // nightly-out/<ticket>-<system>.json, beside the report of nextest of each run, which is
 // nightly-out/<ticket>-<system>[-<try>].xml:
-//   { lane, system, night, image, passed, failures: [text], flaky: [test], reports: [file] }
+//   { lane, system, night, image, cpu, passed, failures: [text], flaky: [test], reports: [file] }
 // `image` names the image of the runner, as a hosted runner names it in ImageOS and ImageVersion,
-// or is null on a machine that names none: the record of the budgets says when it changed.
+// or is null on a machine that names none: the record of the budgets says when it changed. `cpu` is
+// the model of the processor, or null where the system does not say it: the record compares the nights on
+// one model, since the machines of a hosted runner are not all alike.
 // It ends with 0 where every ticket of the lane passed, and 1 otherwise, so that the job fails with
 // its lane while the job `record` still reads what it found.
 //
@@ -46,6 +48,7 @@
 // have. No lane calls a model, and none needs a network but to fetch what cargo installs.
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { isMain } from "../ci/main.mjs";
 import { main as ledgerMain } from "../ledger/ledger.mjs";
@@ -186,10 +189,10 @@ export function casesOf(xml) {
 /**
  * The result of one ticket of a lane on a system, from its runs: each the code that nextest ended
  * with and the tests of its report, or null where it left none.
- * @param {{ lane: string, ticket: string, system: string, night: string, image?: string | null }} of
+ * @param {{ lane: string, ticket: string, system: string, night: string, image?: string | null, cpu?: string | null }} of
  * @param {{ code: number | null, cases: ReturnType<typeof casesOf> | null, report: string | null, step?: string, failures?: string[] }[]} runs
  */
-export function resultOf({ lane, ticket, system, night, image = null }, runs) {
+export function resultOf({ lane, ticket, system, night, image = null, cpu = null }, runs) {
   /** @type {Set<string>} */
   const failures = new Set();
   /** @type {Set<string>} */
@@ -204,7 +207,7 @@ export function resultOf({ lane, ticket, system, night, image = null }, runs) {
     if (code !== 0 && step !== undefined && !named.length) failures.add(`${system}: ${step} ended with ${ended}`);
     else if (code !== 0 && step === undefined && !(cases ?? []).some((c) => c.outcome === "failed")) failures.add(`${system}: nextest ended with ${ended}, and its report names no test that failed`);
   }
-  return { lane: ticket, of: lane, system, night, image, passed: failures.size === 0, failures: [...failures].sort(), flaky: [...flaky].sort(), reports: runs.map((r) => r.report).filter((r) => r !== null) };
+  return { lane: ticket, of: lane, system, night, image, cpu, passed: failures.size === 0, failures: [...failures].sort(), flaky: [...flaky].sort(), reports: runs.map((r) => r.report).filter((r) => r !== null) };
 }
 
 /**
@@ -217,6 +220,15 @@ export function faultsOf(judged) {
   const lines = judged.faults.map((f) => `schema ${f.source} ${f.kind ?? "of no kind"} ${f.path === null ? "as it came" : `${f.path || "/"} ${f.change}`}: ${f.why}`);
   if (judged.counts.fault > lines.length) lines.push(`schema: ${judged.counts.fault - lines.length} more faults, which the judge counts and does not list`);
   return lines;
+}
+
+/**
+ * The model of the processor by the list that the system gives, or null where it names none.
+ * @param {{ model: string }[]} cpus
+ */
+export function cpuOf(cpus) {
+  const model = (cpus[0]?.model ?? "").replace(/\s+/g, " ").trim();
+  return model === "" || model === "unknown" ? null : model;
 }
 
 /**
@@ -256,7 +268,8 @@ export async function runLedger(how, check = (argv, io) => ledgerMain(argv, io),
 /**
  * Runs a lane and writes its results.
  * @param {string} lane
- * @param {{ system: string, night: string, image?: string | null, scale?: number, tries?: number, temp?: string, targets?: Set<string>, root: string, target: string }} how
+ * `cpu` is the processor of this machine unless a test gives one.
+ * @param {{ system: string, night: string, image?: string | null, cpu?: string | null, scale?: number, tries?: number, temp?: string, targets?: Set<string>, root: string, target: string }} how
  * @param {(argv: string[], env: Record<string, string>) => number | null} [spawn] what runs a command, which a test replaces
  * @returns {boolean} whether every ticket of the lane passed
  */
@@ -289,7 +302,7 @@ export function runLane(lane, how, spawn = (argv, env) => spawnSync(argv[0], arg
   }
   let passed = true;
   for (const [ticket, ofTicket] of runs) {
-    const result = resultOf({ lane, ticket, system: how.system, night: how.night, image: how.image }, ofTicket);
+    const result = resultOf({ lane, ticket, system: how.system, night: how.night, image: how.image, cpu: how.cpu === undefined ? cpuOf(os.cpus()) : how.cpu }, ofTicket);
     fs.writeFileSync(path.join(out, `${ticket}-${how.system}.json`), `${JSON.stringify(result, null, 2)}\n`);
     passed &&= result.passed;
   }
