@@ -308,7 +308,7 @@ fn launched(session: Option<SessionId>, event: &str) -> String {
         ("hive sessions".to_owned(), "lists it once it has started"),
         (
             format!("hive why {id}"),
-            "says on which model it runs, and why",
+            "says then on which model it runs, and why",
         ),
         (
             format!("hive steer prompt {id}"),
