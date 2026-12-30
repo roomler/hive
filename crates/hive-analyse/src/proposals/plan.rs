@@ -32,10 +32,11 @@
 use std::collections::BTreeMap;
 
 use super::draft::{Draft, Edit};
+use super::kept::Known;
 use super::rails::CHANGES_MOST;
 use crate::optimizer::stale::{Reference, Renamed, has_one};
 use crate::optimizer::text::{Item, Sort, Text};
-use crate::optimizer::{Evidence, Fault, Opening, Place};
+use crate::optimizer::{Evidence, Fault, Opening, Owner, Place};
 
 /// The words with which an instruction begins that points at a file.
 const POINTS: &[&str] = &[
@@ -61,6 +62,11 @@ pub struct Planned {
 /// The proposals for the faults of an opening block, one for each file at the most, in the order of
 /// its layers.
 pub fn plan(opening: &Opening<'_>, faults: &[Fault]) -> Vec<Planned> {
+    plan_without(opening, faults, &Known::default())
+}
+
+/// The same without the changes that are known, in whose place the next ones come.
+pub fn plan_without(opening: &Opening<'_>, faults: &[Fault], known: &Known) -> Vec<Planned> {
     // For each layer its changes, each with the faults that ask for it.
     let mut wanted: BTreeMap<usize, BTreeMap<Edit, Vec<usize>>> = BTreeMap::new();
     for (at, fault) in faults.iter().enumerate() {
@@ -72,12 +78,23 @@ pub fn plan(opening: &Opening<'_>, faults: &[Fault]) -> Vec<Planned> {
     let mut planned = Vec::new();
     for (at, edits) in wanted {
         let layer = &opening.layers[at];
+        let project = match layer.owner {
+            Owner::Project(project) => Some(project),
+            Owner::Person | Owner::Node(_) => None,
+        };
+        let is_known = |edit: &Edit| {
+            let alone = Draft::new(layer, std::slice::from_ref(edit));
+            alone.is_ok_and(|draft| known.has(project, draft.diff()))
+        };
         let mut taken: Vec<Edit> = Vec::new();
         let mut behind: Vec<usize> = Vec::new();
         let mut best = None;
         for (edit, faults) in edits {
             if taken.len() == CHANGES_MOST {
                 break;
+            }
+            if is_known(&edit) {
+                continue;
             }
             // One that a rail refuses, as where it touches the one before it, is left out alone.
             taken.push(edit);

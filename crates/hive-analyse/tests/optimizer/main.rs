@@ -2,5 +2,6 @@
 
 mod accepted;
 mod nothing_runs;
+mod recorded;
 mod seeded;
 mod world;
