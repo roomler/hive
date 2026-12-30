@@ -305,6 +305,7 @@ use super::inbox::uninterrupted::{self, NotInterrupted};
 use super::inbox::unstopped::{self, NotStopped, Still};
 use super::inbox::{self as items, Unwritten};
 use super::keep::{Busy, Keeper};
+use super::launching::OfThisHome;
 use super::live::{Ending, Growth, OwnReader, Place, Places, Room, Watch};
 use super::memory::{GivesBack, give_back};
 use super::once::{self, Before, Once};
@@ -2971,6 +2972,14 @@ where
         }
     }
 
+    /// The store of the hub as the start may change it, before the keeper takes it.
+    pub fn own_store(&mut self) -> Option<&mut S> {
+        match &mut self.writes {
+            Writes::Own(store) => Some(store),
+            Writes::Kept(_) | Writes::Gone => None,
+        }
+    }
+
     /// The store of the hub, where it still writes it itself: the daemon closes it so where its
     /// start ends before the keeper takes it.
     pub fn into_store(self) -> Option<S> {
@@ -3262,6 +3271,18 @@ where
     /// Knows the launches of `launches` from now on, in place of those that it knew.
     pub fn launched_by(&mut self, launches: Arc<dyn Launches>) {
         self.launches.becomes(launches);
+    }
+
+    /// Reads once more what the start read by an index of the events before the read of the whole log found one of them
+    /// damaged: under which launch each session of `launches` stands whose record did not read, and whether there was a
+    /// command to lose where the file of the commands is lost (`once.rs`). It gives what the log of the daemon says of
+    /// it.
+    pub fn reads_again(&mut self, launches: Option<OfThisHome>) -> Option<String> {
+        if let Some(launches) = launches {
+            self.launched_by(Arc::new(launches.placed_by(self.apart.as_ref())));
+        }
+        let once = self.once.as_ref()?;
+        once.asks_again(self.clock.now(), || once::last_act(self.apart.as_ref()))
     }
 
     /// Takes telemetry of a harness through `receiver`, in place of the receiver of

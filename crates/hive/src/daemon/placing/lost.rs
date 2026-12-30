@@ -195,23 +195,31 @@ impl Questions {
 /// none.
 pub fn said(rows: &DamagedRows) -> Option<String> {
     let named = rows.rows();
-    line_of(rows.count(), rows.unknown(), &named)
+    line_of(rows.count(), rows.unknown(), rows.by_an_index(), &named)
 }
 
-/// The same of `all` damaged rows, of which `unknown` lost their event and the list of the store names `named`.
-fn line_of(all: u64, unknown: u64, named: &[DamagedRow]) -> Option<String> {
-    let counts = that_count(unknown, named);
+/// The same of `all` damaged rows, of which `unknown` lost their event and the list of the store names `named`. Of the unknown
+/// ones `by_an_index` count for an index of the log alone, and no event is known to be lost with those.
+fn line_of(all: u64, unknown: u64, by_an_index: u64, named: &[DamagedRow]) -> Option<String> {
+    let lost = unknown.saturating_sub(by_an_index);
+    let counts = that_count(lost, named);
     let of = |many: u64| match many {
         1 => "1 event".to_owned(),
         many => format!("{many} events"),
     };
     let gone = (counts > 0).then(|| {
         format!(
-            "what {} of the log said is lost, and a stop or a limit of the person may be among them: where the router holds workers Hive asks before a session starts one, once for a session, and it launches nothing without a yes to that and lets no standing rule answer",
+            "what {} of the log said is lost, and a stop or a limit of the person may be among them",
             of(counts)
         )
     });
-    let of_the_work = unknown.saturating_sub(counts);
+    let disagrees = (by_an_index > 0).then(|| {
+        "an index of the log does not agree with it: no event is known to be missing with that, Hive cannot rule it out, and each event that the log holds is served".to_owned()
+    });
+    let asks = (counts > 0 || by_an_index > 0).then(|| {
+        "so where the router holds workers Hive asks before a session starts one, once for a session, and it launches nothing without a yes to that and lets no standing rule answer".to_owned()
+    });
+    let of_the_work = lost.saturating_sub(counts);
     let of_the_work = (of_the_work > 0).then(|| {
         format!(
             "what {} of the log said of the work of an agent is lost, for which nothing waits",
@@ -225,7 +233,8 @@ fn line_of(all: u64, unknown: u64, named: &[DamagedRow]) -> Option<String> {
             of(without_check)
         )
     });
-    let said: Vec<String> = [gone, of_the_work, checks].into_iter().flatten().collect();
+    let said = [gone, disagrees, asks, of_the_work, checks];
+    let said: Vec<String> = said.into_iter().flatten().collect();
     (!said.is_empty())
         .then(|| format!("hive daemon: {}. hive db check names them", said.join("; ")))
 }
@@ -388,17 +397,29 @@ mod tests {
             assert_eq!(that_count(unknown, &named), counts, "{named:?}");
         }
 
-        let line = line_of(4, 2, &[work.clone(), word, reads, reads_too]).expect("a line");
+        let named = [work.clone(), word, reads, reads_too];
+        let line = line_of(4, 2, 0, &named).expect("a line");
+        assert!(!line.contains("does not agree"), "{line}");
         for says in [
-            "hive daemon: what 1 event of the log said is lost, and a stop or a limit of the person may be among them",
+            "hive daemon: what 1 event of the log said is lost, and a stop or a limit of the person may be among them; so where the router holds workers Hive asks",
             "; what 1 event of the log said of the work of an agent is lost, for which nothing waits; ",
             "the log holds no check of 2 events, which read all the same. hive db check names them",
         ] {
             assert!(line.contains(says), "{says}: {line}");
         }
-        let line = line_of(1, 1, &[work]).expect("a line");
-        assert!(!line.contains("a stop or a limit"), "{line}");
-        assert_eq!(line_of(0, 0, &[]), None);
+        let line = line_of(1, 1, 0, &[work]).expect("a line");
+        assert!(
+            !line.contains("a stop or a limit") && !line.contains("Hive asks"),
+            "{line}"
+        );
+        // An index counts for more events than are known to be lost, and nothing says that one of those is.
+        let line = line_of(5, 3, 3, &[]).expect("a line");
+        let says = "hive daemon: an index of the log does not agree with it: no event is known to be missing with that, Hive cannot rule it out, and each event that the log holds is served; so where the router holds workers Hive asks";
+        assert!(
+            line.starts_with(says) && !line.contains("is lost"),
+            "{line}"
+        );
+        assert_eq!(line_of(0, 0, 0, &[]), None);
     }
 
     /// A store counts a damaged row once a read meets it, so the number grows while the daemon runs. The texts are

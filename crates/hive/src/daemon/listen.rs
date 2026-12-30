@@ -32,9 +32,11 @@
 //!    from its beginning. A fold of the log into them that fails, as where a read of the store
 //!    fails, is asked for again, `FOLDS` folds at most a tenth of a second apart, and where none
 //!    passes the start ends with the error of the last, so that no client finds a daemon that
-//!    answers its views as over an empty log (the module doc of `hub.rs`, A fold that fails). Where
-//!    that takes longer than three seconds, the port of step 3 answers from then on that the daemon
-//!    starts, and `api.json` is there for the clients that ask it (`listen/front.rs`). The store
+//!    answers its views as over an empty log (the module doc of `hub.rs`, A fold that fails). An
+//!    index of the events that this read finds damaged is made anew then ([`makes_indexes_anew`]), and
+//!    what the start read by it before is read once more. Where all of that takes longer than three
+//!    seconds, the port of step 3 answers from then on that the daemon starts, and `api.json` is
+//!    there for the clients that ask it (`listen/front.rs`). The store
 //!    goes to its writer thread (`keep.rs`). The hub takes the record of the hooks that the daemons
 //!    of the home took (`taken.rs`), and that of the inputs of the ends of turns of the sessions
 //!    that stand (`ends.rs`), and the start says where one does not read. It takes up the watch of
@@ -1095,6 +1097,17 @@ fn start_from(
         closing.store = hub.into_store();
         return Err(error);
     }
+    let step = |step| begun.starting().says(step);
+    let is_other = (hub.own_store())
+        .is_some_and(|store| makes_indexes_anew(store, step, |line| said.say(line)));
+    if is_other {
+        // The setting steer is read once more below. The sessions that the home launched are known here only where
+        // this start read them.
+        let launches = (watching.is_some()).then(|| OfThisHome::kept_in(&config.home));
+        if let Some(line) = hub.reads_again(launches) {
+            said.say(line);
+        }
+    }
     // The whole log was read, so each of its rows that does not is counted (`placing/lost.rs`).
     let lost = Lost::of(damaged.clone());
     let off = hub.counts_lost(lost, &steered::Here::of(&config.home));
@@ -1215,6 +1228,46 @@ fn rules_kept(
         diagnostics.say(line);
     }
     Ok(Arc::new(rules))
+}
+
+/// Makes the indexes of the events anew that the read of the whole log found to be others than it gives, and says so
+/// before and after (`hive_store::sqlite::indexes`). It is a write of as many bytes as they hold and then a read of the
+/// whole file, each a step of the start of its own that `step` takes, so the start does it before anybody finds the
+/// daemon: beside the serving, each hook would wait for that write. Where it is not made, as while anything else of the log
+/// counts as damaged, where nobody can say whether an event is lost with it, on a full disk or where the file would not be
+/// whole with the new index, the store stays as it is, each read goes by the log itself, the start goes on, and nothing starts
+/// on its own (`placing/lost.rs`).
+///
+/// It says whether there was such an index, as what was read by it before is to be read once more then, made anew or
+/// not: from the read of the whole log on, a read by a kind goes by the table.
+fn makes_indexes_anew(
+    store: &mut SqliteStore,
+    step: impl Fn(Step),
+    mut say: impl FnMut(String),
+) -> bool {
+    let indexes = store.damaged_rows().indexes();
+    if indexes.is_empty() {
+        return false;
+    }
+    let names: Vec<String> = indexes.iter().map(ToString::to_string).collect();
+    let names = names.join(" and ");
+    step(Step::MakesAnew);
+    say(format!(
+        "hive daemon: a part of the store is damaged: {names}. Where nothing else of the log counts as damaged the daemon makes it anew, which can take a minute where the store is large"
+    ));
+    let made = store.makes_indexes_anew(|| {
+        step(Step::HoldsWhole);
+        say(format!(
+            "hive daemon: {names}: the daemon holds the whole file of the store before it keeps what it made, which can take minutes where the store is large"
+        ));
+    });
+    say(match made {
+        Ok(()) => format!("hive daemon: made anew: {names}. No event of the log is lost with it"),
+        Err(error) => format!(
+            "hive daemon: not made anew: {names}. The store stays as it was, and each event that the log holds is served. Each start looks at it again, and until it is made anew nothing starts on its own: {error}"
+        ),
+    });
+    true
 }
 
 /// Asks the hub of a start for folds of the log into its projections while they fail, [`FOLDS`]
@@ -6691,6 +6744,7 @@ mod tests {
         Position, Scope, StoreId, Writer,
     };
     use hive_store::ingest::Home;
+    use hive_testkit::golden::samples::Sample;
     use hive_testkit::runner::home::Home as TestHome;
 
     use super::*;
@@ -6719,6 +6773,7 @@ mod tests {
     mod new_checkout;
     mod once;
     mod reads;
+    mod reindexed;
     mod scans;
     mod shut;
     mod turned;
@@ -15007,6 +15062,146 @@ mod tests {
             seen.contains(&(Some(Step::Migrates), false)),
             "the start says that it moves the store: {seen:?}"
         );
+    }
+
+    /// The person turned steer on and off again, and a disk lost the entry of the last turn in the index of the kinds, by
+    /// which the setting is read. The first daemon after it reads the whole log, says so, makes the index anew and
+    /// judges steer once more. So steer is off, nothing counts as lost, and the next start has nothing to say.
+    #[test]
+    fn a_start_makes_a_damaged_index_anew_and_then_judges_steer() {
+        let home = TestHome::new("index").expect("a home of the test");
+        stop(started(&home)).expect("the daemon stops");
+        let ids = ids::read_ids(home.folder())
+            .expect("the ids of the home read")
+            .expect("the first start keeps the ids of the home");
+        let at = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+        let clock = SimulatedClock::new(at);
+        let mut store = SqliteStore::open(
+            home.folder(),
+            draw(&clock, &SeededEntropy::new(9)).expect("a draw"),
+            &Roots::of_this_process(),
+            crate::cli::db::pause(),
+        )
+        .expect("the store of the home opens")
+        .store;
+        let here = steered::Here::of(home.folder());
+        let mut last = 0;
+        for on in [true, false] {
+            let stands = steered::stands(&store.reader(), ids.node, &here).expect("the log reads");
+            let turning = steered::Turning {
+                node: ids.node,
+                person: ids.person,
+                here: &here,
+                clock: &clock,
+                entropy: &SeededEntropy::new(20 + u64::from(on)),
+            };
+            let event = steered::turn(on, &stands, &turning).expect("steer is turned");
+            let text = serde_json::to_string(&event.expect("it stood otherwise")).expect("a text");
+            let made = store.append(vec![text]).expect("the turn is taken");
+            let [Appended::New(position)] = &made[..] else {
+                panic!("{made:?}");
+            };
+            last = position.change().get();
+        }
+        store.close().expect("the store closes");
+        // An entry of the index holds the name of the kind and the change behind it.
+        let entry = [
+            &b"steer.switched"[..],
+            &[u8::try_from(last).expect("a small change")],
+        ]
+        .concat();
+        reindexed::loses(&home, &entry);
+        for start in 0..2 {
+            let (diagnostics, queue) = Diagnostics::new();
+            let started = started_saying(&home, diagnostics);
+            let hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+            let steer = hub.door().steer;
+            drop(hub);
+            let said = queue.taken();
+            assert!(!steer, "start {start}: {said}");
+            assert_eq!(
+                said.contains("a part of the store is damaged: the index of the kinds. "),
+                start == 0,
+                "{said}"
+            );
+            assert_eq!(
+                said.contains("made anew: the index of the kinds. No event"),
+                start == 0,
+                "{said}"
+            );
+            assert_eq!(
+                said.contains("steer is on"),
+                start == 0,
+                "it was read by the index first: {said}"
+            );
+            assert!(
+                !said.contains("not made anew") && !said.contains("said is lost"),
+                "{said}"
+            );
+            stop(started).expect("the daemon stops");
+        }
+    }
+
+    /// A start over an index that is damaged goes on where it is not made anew, and says why and what counts then: here
+    /// a row of the log does not read, so the index may be all that names its event.
+    #[test]
+    fn a_start_goes_on_where_a_damaged_index_is_not_made_anew() {
+        let home = TestHome::new("index-stays").expect("a home of the test");
+        let mut store = SqliteStore::open(
+            home.folder(),
+            draw(&SimulatedClock::new(Timestamp::MIN), &SeededEntropy::new(9)).expect("a draw"),
+            &Roots::of_this_process(),
+            crate::cli::db::pause(),
+        )
+        .expect("the store opens")
+        .store;
+        let mut said = Vec::new();
+        let step = |step| panic!("a whole store needs no step: {step:?}");
+        assert!(!makes_indexes_anew(&mut store, step, |line| said.push(line)));
+        assert!(said.is_empty(), "a whole store needs no word: {said:?}");
+        let mut texts = Sample::Ep7.read().expect("the sample reads").texts;
+        texts.truncate(64);
+        store.append(texts.clone()).expect("the texts are taken");
+        store.close().expect("the store closes");
+        let file = home.folder().join(hive_store::sqlite::FILE);
+        let mut bytes = fs::read(&file).expect("the file reads");
+        let text = texts[20].as_bytes();
+        let at =
+            (bytes.windows(text.len()).position(|part| part == text)).expect("the text is there");
+        bytes[at..at + text.len()].fill(0);
+        let kind = serde_json::from_str::<serde_json::Value>(&texts[40]).expect("JSON");
+        let kind = kind["kind"].as_str().expect("a kind").as_bytes();
+        for page in bytes.chunks_mut(4_096).filter(|page| page[0] == 10) {
+            let first = page.windows(kind.len()).position(|part| part == kind);
+            if let Some(first) = first {
+                page[first] = 0xFF;
+            }
+        }
+        fs::write(&file, &bytes).expect("the file is written");
+        let (diagnostics, queue) = Diagnostics::new();
+        let started = started_saying(&home, diagnostics);
+        let said = queue.taken();
+        assert!(
+            said.contains("a part of the store is damaged: the index of the kinds. "),
+            "{said}"
+        );
+        assert!(
+            said.contains("not made anew: the index of the kinds. "),
+            "{said}"
+        );
+        assert!(
+            said.contains("the row of the change 21 is damaged"),
+            "{said}"
+        );
+        assert!(
+            said.contains("what 1 event of the log said is lost"),
+            "{said}"
+        );
+        assert!(
+            said.contains("an index of the log does not agree with it"),
+            "{said}"
+        );
+        stop(started).expect("the daemon stops");
     }
 
     /// A start removes the files of the last readings of the status line that were written more
