@@ -33,7 +33,6 @@ use hive_core::id::SessionId;
 
 use super::session::{Action, Daemon, confirmed, judged};
 use super::switch::Said;
-use crate::cli::client::Client;
 use crate::cli::code::Code;
 use crate::cli::look::{self, Fault, Look, named};
 use crate::cli::out::text::printable;
@@ -71,9 +70,9 @@ pub const NOT_KNOWN: &str = "So it is not known which of the sessions ended, and
 /// Runs the command with the words of `call`, against the daemon of its home.
 pub fn run(call: &mut Call<'_, '_>) -> Code {
     let is_terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-    match Client::find(call.home) {
+    match look::started(call.home) {
         Ok(client) => stop(call, &client, is_terminal, &pause),
-        Err(error) => call.fault(&look::found(call.home, &error)),
+        Err(fault) => call.fault(&fault),
     }
 }
 

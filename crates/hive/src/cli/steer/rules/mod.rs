@@ -76,7 +76,7 @@ use serde_json::Value;
 use super::session::{Daemon, other_of, refused, unanswered};
 use crate::cli::answer::show::{Fit, Rows, set_in};
 use crate::cli::answer::terminal::{Own, Terminal};
-use crate::cli::client::{Client, Commanded};
+use crate::cli::client::Commanded;
 use crate::cli::code::Code;
 use crate::cli::look::{self, Fault, Look};
 use crate::cli::words::Call;
@@ -140,9 +140,9 @@ pub fn run(call: &mut Call<'_, '_>) -> Code {
         entropy: &SystemEntropy,
         default_home: home::home(None, std::env::home_dir()),
     };
-    match Client::find(call.home) {
+    match look::started(call.home) {
         Ok(client) => act(call, &client, &here),
-        Err(error) => call.fault(&look::found(call.home, &error)),
+        Err(fault) => call.fault(&fault),
     }
 }
 

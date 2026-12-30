@@ -40,7 +40,7 @@ use super::session::{refused, unanswered};
 use crate::cli::answer::terminal::{Own, Terminal};
 use crate::cli::client::{Answered, Client, WAIT};
 use crate::cli::code::Code;
-use crate::cli::look;
+use crate::cli::look::{self, Fault};
 use crate::cli::words::Call;
 use crate::daemon::command;
 use crate::daemon::paths::{STEER, STEER_OFF, STEER_ON};
@@ -180,16 +180,26 @@ fn run(call: &mut Call<'_, '_>, on: bool) -> Code {
         shown: SHOWN,
     };
     let home = call.home;
-    match Client::find(home) {
+    match look::started(home) {
         Ok(client) => turn(call, &Daemon { client, home }, &here, on),
-        Err(error) => {
-            let code = call.fault(&look::found(home, &error));
+        Err(fault) => {
+            let code = call.fault(&fault);
             if on {
                 code
             } else {
-                said(call, code, NO_DAEMON)
+                said(call, code, untaken(&fault))
             }
         }
+    }
+}
+
+/// What the person reads after a turn off that found no daemon by `fault`: that none took it where none runs, and else
+/// that steer may be on, as where the daemon starts for longer than the command waited, where another program holds
+/// the port of the daemon before, and where the `api.json` is not theirs, beside which a daemon may run.
+pub fn untaken(fault: &Fault) -> &'static str {
+    match fault {
+        Fault::NoDaemon { .. } => NO_DAEMON,
+        _ => NOT_KNOWN,
     }
 }
 
