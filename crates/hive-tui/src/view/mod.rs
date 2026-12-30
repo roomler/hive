@@ -22,6 +22,7 @@ pub mod keys;
 use core::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use hive_api::contract::command::Accepted;
 use hive_api::contract::cursor::TranscriptCursor;
 use hive_api::contract::query::ProjectSet;
 use hive_api::contract::views::ProjectView;
@@ -31,7 +32,7 @@ use hive_core::time::Timestamp;
 use crate::cockpit::Undone;
 use crate::draw::layout::NEEDS_MOST;
 use crate::extend::{Ask, Extension, Panel, PanelStep, Reply};
-use crate::load::Stale;
+use crate::load::{Asked, Stale};
 use crate::page::zone::Zone;
 use crate::page::{Need, NeedsRow, Page, RunBlock};
 use crate::transcript::field::Field;
@@ -333,14 +334,14 @@ impl View {
     }
 
     /// Opens the conversation of `whose` under this name, over the inbox with the mark `under`, with the
-    /// field that it had when it was closed, else the one that an extension gives it.
+    /// field that it had when it was closed, else the one that an extension gives it. Gives whether it has a new one.
     pub fn converse(
         &mut self,
         (whose, name, under): (Whose, &str, Option<Marked>),
         zone: Zone,
         page: &Page,
         extensions: &[&dyn Extension],
-    ) {
+    ) -> bool {
         let kept = self.fields.iter().position(|(of, _)| *of == whose);
         let field = match kept {
             Some(at) => Some(self.fields.remove(at).1),
@@ -349,6 +350,36 @@ impl View {
         let mut view = Conversation::new(whose, name, zone).with_field(field);
         view.hears(page);
         self.overlay = Some(Overlay::Conversation(Box::new(view), under));
+        kept.is_none()
+    }
+
+    /// The field of the conversation of `whose`, open or kept.
+    fn field_of(&mut self, whose: Whose) -> Option<&mut Box<dyn Field>> {
+        let is_open = (self.conversation()).is_some_and(|view| view.whose() == whose);
+        if is_open {
+            return self.conversation().and_then(Conversation::field);
+        }
+        let kept = self.fields.iter_mut().find(|(of, _)| *of == whose);
+        kept.map(|(_, field)| field)
+    }
+
+    /// Tells the field of the conversation of `whose` what the daemon recorded of its call.
+    pub fn recorded(&mut self, whose: Whose, what: &str, accepted: &Accepted) {
+        if let Some(field) = self.field_of(whose) {
+            field.recorded(what, accepted);
+        }
+    }
+
+    /// The route that the field of the open conversation wants to read.
+    pub fn field_reads(&mut self) -> Option<String> {
+        self.conversation()?.field()?.reads()
+    }
+
+    /// Hands the field of the conversation of `whose` the answer to its read. Gives whether what is in sight
+    /// changed.
+    pub fn field_read(&mut self, whose: Whose, answer: Result<Vec<u8>, Asked>) -> bool {
+        let changed = self.field_of(whose).is_some_and(|field| field.read(answer));
+        changed && (self.conversation()).is_some_and(|view| view.whose() == whose)
     }
 
     /// Tells the field of the conversation of `whose` how its call ended. Whether it is in sight, so that it

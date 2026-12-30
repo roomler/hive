@@ -6,7 +6,7 @@
 //! person started it without a console, from a shortcut or the Run box, it opens one of its own
 //! (`console.rs`). Otherwise it narrows and loads the first page before it takes the terminal, so
 //! that Ctrl+C ends the command while a load waits, then takes the terminal ([`hive_tui::term`]) and
-//! at once runs the cockpit ([`hive_tui::cockpit::drive`]) on five threads:
+//! at once runs the cockpit ([`hive_tui::cockpit::drive`]) on six threads:
 //!
 //! - this one, which waits on one channel for what comes, and draws;
 //! - the keys, which reads the terminal's events and sends keys and sizes;
@@ -14,6 +14,8 @@
 //!   a time, keeps the last answers and merges the new ones into them;
 //! - the caller, which makes the calls of the extensions, one at a time, so that a stop or an answer
 //!   never waits behind a load;
+//! - the reader, which reads single routes for the panels, the extensions and the field of a
+//!   conversation, one at a time, so that a call waits behind none of them;
 //! - the stream, which holds one connection of the live stream ([`stream`]) and posts its frames
 //!   folded, so that a burst wakes this thread once and `: alive` not at all, a new thread for
 //!   each connection.

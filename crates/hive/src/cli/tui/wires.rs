@@ -9,7 +9,8 @@
 //! and Ctrl+C: while it waits, Ctrl+C ends the command as it ends any other. Then the loop
 //! ([`Started::run`]) runs at once on the terminal taken, with the keys read beside it. Every later
 //! load runs on the loader's thread, every call of an extension on the caller's ([`caller`]), so that
-//! it waits behind no load, and the stream on a thread of each connection.
+//! it waits behind no load, every read of a route on the reader's ([`reader`]), so that a call waits
+//! behind none of those either, and the stream on a thread of each connection.
 //!
 //! The daemon is found through `api.json` of the home alone ([`api::Asker`], [`stream::Stream`]),
 //! against the mock server of the test kit as against the daemon: the join with the daemon of
@@ -67,7 +68,8 @@ pub struct Started {
 }
 
 /// Starts the cockpit of `home`: the narrowing, the first load on this thread, then the threads of
-/// the loader and of the caller, which send their answers on `sender`. A home without a daemon fails the start.
+/// the loader, of the caller and of the reader, which send their answers on `sender`. A home without
+/// a daemon fails the start.
 pub fn start(
     home: &Path,
     options: &Options,
@@ -99,17 +101,11 @@ pub fn start(
         .name("hive-tui-loader".to_owned())
         .spawn(move || loader(asker, last, &taken, &answers))
         .map_err(Failed::Terminal)?;
-    let (calls, asked) = mpsc::channel();
-    let left = Arc::new(AtomicBool::new(false));
-    let (asker, answers, gone) = (api::Asker::new(home), sender.clone(), Arc::clone(&left));
-    std::thread::Builder::new()
-        .name("hive-tui-caller".to_owned())
-        .spawn(move || caller(asker, &asked, &answers, &gone))
-        .map_err(Failed::Terminal)?;
+    let calls = Calls::start(home, &sender).map_err(Failed::Terminal)?;
     Ok(Started {
         cockpit,
         effects,
-        wires: Wires::new(home, jobs, (calls, left), sender),
+        wires: Wires::new(home, jobs, calls, sender),
         clock,
     })
 }
@@ -180,13 +176,33 @@ pub struct Job {
     pub narrowing: ProjectSet,
 }
 
-/// A job of the caller's thread.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Request {
-    /// A call that an extension asked for.
-    Call(Ask),
-    /// A read of a route for a panel, with its number.
-    Read(Reading, String),
+/// A job of the reader's thread: a route to read for a panel, an extension or a field, with the number of the read.
+pub type Read = (Reading, String);
+
+/// The way to the thread of the caller and to that of the reader. They are two, so that a stop of the person never
+/// waits behind a read of which they know nothing.
+pub struct Calls {
+    asks: Sender<Ask>,
+    reads: Sender<Read>,
+    /// Set once the cockpit is left: what waits is then never sent.
+    left: Arc<AtomicBool>,
+}
+
+impl Calls {
+    /// Starts the two for the daemon of `home`. They send what comes on `sender`.
+    fn start(home: &Path, sender: &Post) -> std::io::Result<Self> {
+        let left = Arc::new(AtomicBool::new(false));
+        let ((asks, asked), (reads, read)) = (mpsc::channel(), mpsc::channel());
+        let (asker, answers, gone) = (api::Asker::new(home), sender.clone(), Arc::clone(&left));
+        std::thread::Builder::new()
+            .name("hive-tui-caller".to_owned())
+            .spawn(move || caller(asker, &asked, &answers, &gone))?;
+        let (asker, answers, gone) = (api::Asker::new(home), sender.clone(), Arc::clone(&left));
+        std::thread::Builder::new()
+            .name("hive-tui-reader".to_owned())
+            .spawn(move || reader(asker, &read, &answers, &gone))?;
+        Ok(Self { asks, reads, left })
+    }
 }
 
 /// What the binary does for the cockpit: it sends loads to the loader and calls to the caller, holds
@@ -194,23 +210,15 @@ pub enum Request {
 pub struct Wires {
     home: PathBuf,
     jobs: Sender<Job>,
-    calls: Sender<Request>,
-    /// Set once the cockpit is left: a call that waits is then never made.
-    left: Arc<AtomicBool>,
+    calls: Calls,
     inputs: Post,
     stream: Option<stream::Stream>,
     conversation: Wire,
 }
 
 impl Wires {
-    /// The wires of the cockpit of `home`: the way to the loader, and to the caller with what tells
-    /// it that the cockpit is left.
-    pub fn new(
-        home: &Path,
-        jobs: Sender<Job>,
-        (calls, left): (Sender<Request>, Arc<AtomicBool>),
-        inputs: Post,
-    ) -> Self {
+    /// The wires of the cockpit of `home`: the way to the loader, and to the caller and the reader.
+    pub fn new(home: &Path, jobs: Sender<Job>, calls: Calls, inputs: Post) -> Self {
         let to = inputs.clone();
         let hands: Hands =
             Arc::new(move |number, handed| to.send(Input::Conversation(number, handed)).is_ok());
@@ -219,7 +227,6 @@ impl Wires {
             home: home.to_path_buf(),
             jobs,
             calls,
-            left,
             inputs,
             stream: None,
         }
@@ -233,10 +240,10 @@ impl Doer for Wires {
                 let _ = self.jobs.send(Job { stale, narrowing });
             }
             Effect::Ask(ask) => {
-                let _ = self.calls.send(Request::Call(ask));
+                let _ = self.calls.asks.send(ask);
             }
             Effect::Read(number, target) => {
-                let _ = self.calls.send(Request::Read(number, target));
+                let _ = self.calls.reads.send((number, target));
             }
             Effect::Talk(talk) => self.conversation.does(talk),
             Effect::Stream {
@@ -269,10 +276,10 @@ impl Doer for Wires {
 }
 
 impl Drop for Wires {
-    /// Ends the stream's connection. The loader and the caller end with what is under way, since
-    /// their channels close with the wires, and no call that still waited is made.
+    /// Ends the stream's connection. The loader, the caller and the reader end with what is under way,
+    /// since their channels close with the wires, and no call or read that still waited is made.
     fn drop(&mut self) {
-        self.left.store(true, Ordering::SeqCst);
+        self.calls.left.store(true, Ordering::SeqCst);
         if let Some(stream) = self.stream.take() {
             stream.shut();
         }
@@ -303,37 +310,45 @@ pub fn loader(
     }
 }
 
-/// The caller's thread: one call of an extension or one read of a panel at a time, in the order in which
-/// they were asked for, until the cockpit is gone. It says of each call that it goes to the daemon before
-/// it makes it. What waits as the cockpit is left is not asked.
-pub fn caller(
-    mut asker: api::Asker,
-    requests: &Receiver<Request>,
-    inputs: &Post,
-    left: &AtomicBool,
-) {
-    for request in requests {
+/// The reader's thread: one route at a time, in the order in which they were asked for, until the cockpit is gone.
+/// What waits as the cockpit is left is not read.
+pub fn reader(mut asker: api::Asker, reads: &Receiver<Read>, inputs: &Post, left: &AtomicBool) {
+    for (number, target) in reads {
         if left.load(Ordering::SeqCst) {
             return;
         }
-        let ask = match request {
-            Request::Call(ask) => ask,
-            Request::Read(number, target) => {
-                if inputs
-                    .send(Input::Read(number, asker.get(&target)))
-                    .is_err()
-                {
-                    return;
-                }
-                continue;
-            }
-        };
+        let answer = Input::Read(number, asker.get(&target));
+        if inputs.send(answer).is_err() {
+            return;
+        }
+    }
+}
+
+/// The caller's thread: one call of an extension at a time, in the order in which they were asked for,
+/// until the cockpit is gone. It says of each call that it goes to the daemon before it makes it, and
+/// which event records it before it says that the daemon took it. A call that waits as the cockpit is left
+/// is never made.
+pub fn caller(mut asker: api::Asker, asks: &Receiver<Ask>, inputs: &Post, left: &AtomicBool) {
+    for ask in asks {
+        if left.load(Ordering::SeqCst) {
+            return;
+        }
         let what = ask.what.clone();
         if inputs.send(Input::Going { what }).is_err() {
             return;
         }
-        let answer = asker.call(&ask);
-        let what = ask.what;
+        let what = ask.what.clone();
+        let answer = match asker.records(&ask) {
+            Ok(Some(accepted)) => {
+                let what = what.clone();
+                if inputs.send(Input::Recorded { what, accepted }).is_err() {
+                    return;
+                }
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(undone) => Err(undone),
+        };
         if inputs.send(Input::Answered { what, answer }).is_err() {
             return;
         }
@@ -374,7 +389,7 @@ mod tests {
         write_api_file(home.folder(), &file).expect("api.json is written");
         let (calls, asks) = mpsc::channel();
         let (post, inputs) = cockpit::inputs::channel();
-        calls.send(Request::Call(stop())).expect("taken");
+        calls.send(stop()).expect("taken");
         let asker = api::Asker::new(home.folder());
         // Nobody takes what is said, as the cockpit is gone: then nothing of the call goes out.
         drop(inputs);
@@ -464,12 +479,12 @@ mod tests {
         let (requests, asks) = mpsc::channel();
         let (post, inputs) = cockpit::inputs::channel();
         for (number, target) in [(1, "/v1/inbox/rules/declared"), (2, "/v1/invented")] {
-            let read = Request::Read(Reading(number), target.to_owned());
+            let read = (Reading(number), target.to_owned());
             requests.send(read).expect("taken");
         }
         drop(requests);
         let asker = api::Asker::new(home.folder());
-        caller(asker, &asks, &post, &AtomicBool::new(false));
+        reader(asker, &asks, &post, &AtomicBool::new(false));
         let Ok(Input::Read(Reading(1), Ok(body))) = inputs.recv_timeout(WAIT) else {
             panic!("the route is read")
         };
@@ -482,6 +497,94 @@ mod tests {
                 Err(Asked::Refused { status: 404, .. })
             ))
         ));
+    }
+
+    /// The daemon of the test takes each request and answers none, so the read stands while the call goes out.
+    #[test]
+    fn a_call_goes_out_while_a_read_waits_for_its_answer() {
+        let home = Home::new("tui-wires-beside").expect("a home");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let file = ApiFile {
+            api: 1,
+            port: listener.local_addr().expect("an address").port(),
+            token: Token::from_bytes([7; 32]),
+            proof: ProofKey::from_bytes([8; 32]),
+        };
+        write_api_file(home.folder(), &file).expect("api.json is written");
+        let (came, comes) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.expect("a connection");
+                let mut line = String::new();
+                let mut reads = std::io::BufReader::new(stream);
+                std::io::BufRead::read_line(&mut reads, &mut line).expect("a line");
+                // One that only looks whether somebody listens says nothing.
+                if line.is_empty() {
+                    continue;
+                }
+                // The connection stays open for as long as somebody holds it.
+                if came.send((line, reads)).is_err() {
+                    return;
+                }
+            }
+        });
+        let (post, _inputs) = cockpit::inputs::channel();
+        let calls = Calls::start(home.folder(), &post).expect("the threads start");
+        let read = (Reading(1), "/v1/invented".to_owned());
+        calls.reads.send(read).expect("taken");
+        let (line, _held) = comes.recv_timeout(WAIT).expect("the read goes out");
+        assert!(line.starts_with("GET /v1/invented"), "{line}");
+        calls.asks.send(stop()).expect("taken");
+        let (line, _held) = comes.recv_timeout(WAIT).expect("the call goes out");
+        assert!(line.starts_with("POST "), "{line}");
+        calls.left.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_command_that_the_daemon_took_is_said_to_be_recorded_before_it_is_said_to_be_answered() {
+        let home = Home::new("tui-wires-recorded").expect("a home");
+        let mut options = mock_api::Options::new(
+            mock_api::logs().join("seed"),
+            home.folder().to_path_buf(),
+            mock_api::draw(),
+        );
+        options.request = WAIT;
+        let _server = MockApi::start(options).expect("the mock server starts");
+        let mut asker = api::Asker::new(home.folder());
+        let inbox = asker.get("/v1/inbox").expect("the inbox is read");
+        let inbox: serde_json::Value = serde_json::from_slice(&inbox).expect("JSON");
+        let items = inbox["items"].as_array().expect("items");
+        let open = items.iter().find(|item| item["state"] == "open");
+        let item = open.expect("an open item")["item"].as_str().expect("an id");
+        let answer = Ask {
+            what: "the answer".to_owned(),
+            method: "POST",
+            target: format!("/v1/inbox/{item}/answer"),
+            body: br#"{"choice":0,"text":null,"seen":null}"#.to_vec(),
+        };
+        let (requests, asks) = mpsc::channel();
+        let (post, inputs) = cockpit::inputs::channel();
+        for ask in [answer.clone(), stop()] {
+            requests.send(ask).expect("taken");
+        }
+        drop(requests);
+        caller(asker, &asks, &post, &AtomicBool::new(false));
+        drop(post);
+        let came: Vec<Input> = core::iter::from_fn(|| inputs.recv_timeout(WAIT).ok()).collect();
+        let [
+            Input::Going { .. },
+            Input::Recorded { what, accepted },
+            Input::Answered { answer: Ok(()), .. },
+            // One that was not taken is recorded by no event.
+            Input::Going { .. },
+            Input::Answered { answer: Err(_), .. },
+        ] = &came[..]
+        else {
+            panic!("{} inputs came", came.len())
+        };
+        assert_eq!(*what, answer.what);
+        // The mock server names the id of the command as the event that records it.
+        assert_eq!(accepted.event.to_string(), accepted.command.0.to_string());
     }
 
     fn stop() -> Ask {
@@ -500,12 +603,13 @@ mod tests {
         let (calls, asks) = mpsc::channel();
         let left = Arc::new(AtomicBool::new(false));
         let (post, inputs) = cockpit::inputs::channel();
-        let mut wires = Wires::new(
-            home.folder(),
-            jobs,
-            (calls, Arc::clone(&left)),
-            post.clone(),
-        );
+        let (reads, read) = mpsc::channel();
+        let ways = Calls {
+            asks: calls.clone(),
+            reads: reads.clone(),
+            left: Arc::clone(&left),
+        };
+        let mut wires = Wires::new(home.folder(), jobs, ways, post.clone());
         // The loader takes no job here, as one whose load hangs.
         wires.act(Effect::Load {
             stale: Stale::all(),
@@ -514,7 +618,10 @@ mod tests {
         wires.act(Effect::Ask(stop()));
         wires.act(Effect::Ask(stop()));
         let (gone, asker) = (Arc::clone(&left), api::Asker::new(home.folder()));
-        let made = std::thread::spawn(move || caller(asker, &asks, &post, &gone));
+        let sends = post.clone();
+        let made = std::thread::spawn(move || caller(asker, &asks, &sends, &gone));
+        let (gone, asker) = (Arc::clone(&left), api::Asker::new(home.folder()));
+        let is_read = std::thread::spawn(move || reader(asker, &read, &post, &gone));
         for _ in 0..2 {
             let going = inputs.recv_timeout(WAIT);
             assert!(matches!(going, Ok(Input::Going { what }) if what == stop().what));
@@ -534,14 +641,14 @@ mod tests {
         ));
         assert!(loads.try_recv().is_ok(), "the load still waits");
 
-        let calls = wires.calls.clone();
         drop(wires);
-        calls
-            .send(Request::Call(stop()))
-            .expect("the caller still listens");
-        // The end of the calls ends a caller that made this one, so that the test fails and does not hang.
-        drop(calls);
+        calls.send(stop()).expect("the caller still listens");
+        let read = (Reading(8), "/v1/invented".to_owned());
+        reads.send(read).expect("the reader still listens");
+        // The end of the ways ends a thread that did this one, so that the test fails and does not hang.
+        drop((calls, reads));
         made.join().expect("the caller ends");
-        assert!(inputs.try_recv().is_err(), "a call was made after the end");
+        is_read.join().expect("the reader ends");
+        assert!(inputs.try_recv().is_err(), "nothing goes after the end");
     }
 }

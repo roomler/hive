@@ -4,8 +4,9 @@
 //! The reads ([`Api::get`]) of an [`Asker`] go over one connection that is kept from one load to the
 //! next ([`Keeping`]). A load opens a new one only where the daemon closed the last, as it does
 //! after two idle minutes, where it needs the room and as it stops, or where an answer did not let
-//! it stand. The thread that loads and the one that calls hold an asker each, so an open terminal
-//! UI keeps two such connections at most. A call that acts goes on a connection of its own.
+//! it stand. The thread that loads and the one that reads for a panel, a field or an extension hold an
+//! asker each, so an open terminal UI keeps two such connections at most. A call that acts goes on a
+//! connection of its own.
 //!
 //! The client is found again after an answer of `401`, after a connection that was refused, and
 //! after an answer that was not proven: a daemon that restarted listens with a new token, and
@@ -19,7 +20,7 @@
 //! `Hive-Command`, and sent once more under the same id where the connection broke before an
 //! answer.
 //!
-//! A call that acts ([`Asker::call`]) is said not to be sent only where that is sure: where no
+//! A call that acts ([`Asker::records`]) is said not to be sent only where that is sure: where no
 //! client was found, or where nothing took a connection before the call and the daemon said that it
 //! starts, or none held the lock of the home. From then on the daemon may have read the call, also
 //! where a later connection finds no daemon any more, as one that read it and ended: each such end
@@ -40,6 +41,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use hive_api::contract::command::Accepted;
 use hive_api::contract::error::Problem;
 use hive_tui::cockpit::{Undone, why};
 use hive_tui::extend::Ask;
@@ -93,9 +95,16 @@ impl Asker {
         }
     }
 
-    /// Makes a call that an extension asked for: a `POST` as a command, and a call of another
-    /// method as a plain request. The module doc says how each end is told.
+    /// The end of such a call, without what records it.
+    #[cfg(test)]
     pub fn call(&mut self, ask: &Ask) -> Result<(), Undone> {
+        self.records(ask).map(|_| ())
+    }
+
+    /// Makes a call that an extension asked for: a `POST` as a command, and a call of another
+    /// method as a plain request. The module doc says how each end is told. Of a command that the daemon took it gives
+    /// what the daemon says of it: the event that records it.
+    pub fn records(&mut self, ask: &Ask) -> Result<Option<Accepted>, Undone> {
         let before = starting::word(&self.home);
         if self.client.is_none() {
             let found = Client::find(&self.home).map_err(|error| self.not_sent(&not_found(&error)));
@@ -110,14 +119,14 @@ impl Asker {
             return Err(self.not_sent(&Asked::NoDaemon));
         }
         let answered = if ask.method == "POST" {
-            self.command(&ask.target, &ask.body)
+            self.command(&ask.target, &ask.body).map(Some)
         } else {
             self.ask(|client, wait| {
                 client
                     .client()
                     .ask(ask.method, &ask.target, &ask.body, wait)
             })
-            .map(|_| ())
+            .map(|_| None)
             .map_err(Ended::from)
         };
         answered.map_err(|Ended { asked, again }| {
@@ -146,7 +155,7 @@ impl Asker {
 
     /// Sends the command `body` to `target`, which is done where the daemon took it (`202`). A
     /// conflict, a refusal and every other answer read as those of a request.
-    fn command(&mut self, target: &str, body: &[u8]) -> Result<(), Ended> {
+    fn command(&mut self, target: &str, body: &[u8]) -> Result<Accepted, Ended> {
         let mut again = false;
         self.with_client(
             |client, wait| match client.client().command(target, body, wait) {
@@ -291,10 +300,10 @@ fn starts(word: &Word) -> String {
     }
 }
 
-/// Whether the daemon took a command, by its answer.
-fn taken(commanded: Commanded) -> Result<(), Asked> {
+/// What the daemon says of a command that it took, or why it did not take it.
+fn taken(commanded: Commanded) -> Result<Accepted, Asked> {
     Err(match commanded {
-        Commanded::Accepted(_) => return Ok(()),
+        Commanded::Accepted(accepted) => return Ok(accepted),
         Commanded::Conflict(problem) => refusal(409, problem),
         Commanded::Refused(problem) => refusal(422, problem),
         Commanded::Other(Answered { status, .. }) if (200..300).contains(&status) => {
@@ -497,6 +506,18 @@ mod tests {
         }
     }
 
+    /// The event and the cursor of [`TAKEN`].
+    const RECORDED: [&str; 2] = ["019af463-8f9b-7007-8203-040506070809", "m1.ab.9"];
+
+    /// The event and the cursor of a command that the daemon took.
+    fn recorded(answer: Result<Option<Accepted>, Undone>) -> [String; 2] {
+        let accepted = answer.expect("the daemon took it").expect("a command");
+        [
+            accepted.event.to_string(),
+            accepted.cursor.as_str().to_owned(),
+        ]
+    }
+
     #[test]
     fn a_post_of_an_extension_goes_as_a_command_under_an_id_of_its_own() {
         let home = Home::new("tui-api-command").expect("a home");
@@ -504,7 +525,7 @@ mod tests {
         let mut asker = Asker::new(home.folder());
         let mut ids = Vec::new();
         for _ in 0..2 {
-            assert_eq!(asker.call(&an_ask("POST")), Ok(()));
+            assert_eq!(recorded(asker.records(&an_ask("POST"))), RECORDED);
             let (line, command, body) = hears.recv_timeout(WAIT).expect("the daemon heard it");
             assert_eq!(line, "POST /v1/invented/one/stop HTTP/1.1");
             assert_eq!(body, "{}");
@@ -576,7 +597,7 @@ mod tests {
                 Err(Undone::NotKnown(not_known))
             );
         }
-        assert_eq!(asker.call(&an_ask("POST")), Ok(()), "the second send took");
+        assert_eq!(recorded(asker.records(&an_ask("POST"))), RECORDED);
         assert_eq!(hears.iter().count(), 10, "each call is sent twice");
     }
 
@@ -756,7 +777,7 @@ mod tests {
         let hears = answers(home.folder(), vec![(204, ""), (200, "{}")]);
         let mut asker = Asker::new(home.folder());
         for method in ["PUT", "DELETE"] {
-            assert_eq!(asker.call(&an_ask(method)), Ok(()));
+            assert_eq!(asker.records(&an_ask(method)), Ok(None));
             let (line, command, _) = hears.recv_timeout(WAIT).expect("the daemon heard it");
             assert_eq!(line, format!("{method} /v1/invented/one/stop HTTP/1.1"));
             assert_eq!(command, None, "{method} carries no id of a command");
