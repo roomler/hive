@@ -358,7 +358,7 @@ impl Desk {
         };
         let steps = steps(&files);
         let unread = (self.unread.iter())
-            .map(|file| Problem::error(file, 1, 1, Code::Unreadable, "a file that reads"));
+            .map(|file| Problem::error(file, 3, 1, Code::WrongValue, "expected a name"));
         let left_out =
             (self.left_out.iter()).map(|(file, code, why)| Problem::error(file, 1, 1, *code, *why));
         let problems: Vec<_> = left_out.chain(unread).collect();
@@ -805,7 +805,11 @@ fn the_coordinator_reads_what_nobody_could_hold_the_worker_to() {
     let files = |desk: &mut Desk| desk.unread = &[UNREAD, ".hive/project.toml", UNREAD];
     let session = "The account of this session is not known, so the worker was not held to";
     let above = "A run above this one is not known, so the worker was not held to a budget that it may have.";
-    let unread = "The project file group/.hive/project.toml does not read, so the worker was held to no account and no budget that it says, to no list of accounts above it, and maybe to no budget above it either. The person corrects the file.";
+    let check =
+        "`hive check`, run in the folder of the project, shows every problem with its line.";
+    let unread = format!(
+        "The project file group/.hive/project.toml does not load: expected a name (line 3). So the worker was held to no account and no budget that it says, to no list of accounts above it, and maybe to no budget above it either. The person corrects the file: {check}"
+    );
     let changes: [(Changes<'_>, Option<String>); 8] = [
         (&[], None),
         (
@@ -823,10 +827,12 @@ fn the_coordinator_reads_what_nobody_could_hold_the_worker_to() {
             )),
         ),
         (&[&run], Some(above.to_owned())),
-        (&[&file], Some(unread.to_owned())),
+        (&[&file], Some(unread.clone())),
         (
             &[&files],
-            Some("The project files .hive/project.toml and group/.hive/project.toml do not read, so the worker was held to no account and no budget that they say, to no list of accounts above them, and maybe to no budget above them either. The person corrects each.".to_owned()),
+            Some(format!(
+                "The project file .hive/project.toml does not load: expected a name (line 3). The project file group/.hive/project.toml does not load: expected a name (line 3). So the worker was held to no account and no budget that they say, to no list of accounts above them, and maybe to no budget above them either. The person corrects each: {check}"
+            )),
         ),
         (
             &[&file, &account, &run],
@@ -860,11 +866,71 @@ fn the_coordinator_reads_what_nobody_could_hold_the_worker_to() {
             assert_eq!(got.unasked, None);
         }
     }
+    // Nothing is wrong in a file that was not read at all, and the words say why it was not.
+    let why = "the file could not be read: permission denied";
+    let shut = |files: &'static [(&str, Code, &str)]| {
+        let mut desk = Desk::new(Level::Enforce);
+        (desk.asked, desk.left_out) = (Some("haiku"), files);
+        desk.some().unasked.unwrap_or_default()
+    };
+    assert_eq!(
+        shut(&[(
+            UNREAD,
+            Code::Unreadable,
+            "the file could not be read: permission denied"
+        )]),
+        format!(
+            "The project file {UNREAD} does not read, so the worker was held to no account and no budget that it says, to no list of accounts above it, and maybe to no budget above it either. The person corrects the file. {UNREAD}: {why}."
+        )
+    );
+    let two = shut(&[
+        (
+            UNREAD,
+            Code::Unreadable,
+            "the file could not be read: permission denied",
+        ),
+        (".hive/project.toml", Code::Unreadable, "it is a folder"),
+    ]);
+    let says = format!(
+        "The project files .hive/project.toml and {UNREAD} do not read, so the worker was held"
+    );
+    assert!(two.starts_with(&says), "{two}");
+    let says = format!("corrects each. .hive/project.toml: it is a folder. {UNREAD}: {why}.");
+    assert!(two.ends_with(&says), "{two}");
+    // A folder is said to be one, and what a terminal would not show is shown.
+    let alone = shut(&[("home/projects", Code::Unreadable, "it could not be listed")]);
+    assert!(
+        alone.starts_with("The project files in home/projects do not read, so"),
+        "{alone}"
+    );
+    let both = shut(&[
+        ("home/projects", Code::Unreadable, "it could not be listed"),
+        (
+            "a\u{202e}/project.toml",
+            Code::Unreadable,
+            "it is\u{7} shut",
+        ),
+    ]);
+    let says = "The project file a\\u{202e}/project.toml and the project files in home/projects do not read, so";
+    assert!(both.starts_with(says), "{both}");
+    let says = " a\\u{202e}/project.toml: it is\\u{7} shut. home/projects: it could not be listed.";
+    assert!(both.ends_with(says), "{both}");
+    // Beside a file in which something is wrong, each is said with its reason, and where the person sees it all.
+    let mixed = shut(&[
+        ("a/project.toml", Code::Unreadable, "it is shut"),
+        ("b/project.toml", Code::WrongValue, "expected a name"),
+    ]);
+    let says = "The project file a/project.toml does not load: it is shut. The project file b/project.toml does not load: expected a name (line ";
+    assert!(mixed.starts_with(says), "{mixed}");
+    assert!(
+        mixed.ends_with("shows every problem with its line."),
+        "{mixed}"
+    );
     // A refusal is of what is known, and no worker starts by it.
     let mut reached = Desk::new(Level::Enforce).budget(Place::Project(project()), 100);
     reached.unread = &[UNREAD];
     let reached = reached.some();
-    assert!(!words(&reached).contains("does not read"), "{reached:?}");
+    assert!(!words(&reached).contains("does not load"), "{reached:?}");
     assert_eq!(reached.unasked, None);
 }
 
@@ -1823,6 +1889,12 @@ fn a_worker_whose_routes_nobody_knows_waits_at_enforce_and_reads_the_file() {
         words(&unknown.some()),
         "Hive starts no worker here yet: Hive reads no declaration of the project of this work in tree/.hive/project.toml, so nobody knows which rule holds this work. Tell the person, who mends it. The same call starts the worker then where this session is filed under the project of its folder. One that began while the files stood so may not be, and a new session there is needed for it. Where that file reads and declares another project now, a new session there is placed by it. Where the person took it away for good, the person takes the entry of its checkout out of checkouts.json in the home while the daemon is stopped, and starts a new session there."
     );
+    // Where that file is there and does not load, the words say what is wrong with it.
+    unknown.unread = &["tree/.hive/project.toml"];
+    let told = words(&unknown.some()).to_owned();
+    let says = "which rule holds this work. The project file tree/.hive/project.toml does not load: expected a name (line 3). `hive check`, run in the folder of the project, shows every problem with its line. Tell the person, who mends it. ";
+    assert!(told.contains(says), "{told}");
+    unknown.unread = &[];
     // Two clones disagree. The words name both files and what the one says otherwise than the other, once.
     const OTHER: &str =
         "the project file one/.hive/project.toml declares this id with another parent";
@@ -1958,7 +2030,9 @@ fn a_project_file_that_disagrees_is_named_with_what_it_says_and_never_as_one_tha
     let mut both = desk(Some("opus"), 0);
     both.unread = &[UNREAD];
     let both = both.some();
-    let unread = format!("The project file {UNREAD} does not read, so the worker was held to no");
+    let unread = format!(
+        "The project file {UNREAD} does not load: expected a name (line 3). So the worker was held to no"
+    );
     assert!(words(&both).contains(&named), "{both:?}");
     assert!(words(&both).contains(&unread), "{both:?}");
     // A reached budget holds it as any other.

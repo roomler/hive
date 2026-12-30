@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use hive_adapter::{AdapterLevel, Declaration, IdScope};
 use hive_core::account::{Account, AccountFields, AccountKind};
@@ -8,13 +9,15 @@ use hive_core::event::placement::Unweighed;
 use hive_core::id::{AccountId, NodeId, ProjectId, RANDOM_BYTES, RunId, WorkspaceId};
 use hive_core::name::{HarnessName, RuleName};
 use hive_core::placement::PlacementFields;
+use hive_registry::file::{Memory, Root};
+use hive_registry::kinds::every;
 use hive_registry::kinds::project::AccountSelector;
-use hive_registry::problem::Code;
+use hive_registry::problem::{Code, hidden};
+use hive_registry::registry::{Origin, load};
 use hive_router::budget::{Budget, Held, Spending, Spent, Unpriced};
 use hive_router::contract::{AccountState, Dial, For, Headroom, NodeState, Policy, Route, Share};
 use hive_router::enforce::Pin;
-use hive_router::enforce::accounts::Line;
-use hive_router::enforce::files::{OfFile, steps};
+use hive_router::enforce::files::{OfFile, limited, steps};
 use hive_router::tiers::UNPRICED;
 use hive_store::projections::cost::day::{Day, Zone};
 
@@ -669,7 +672,7 @@ fn a_launch_that_nobody_can_judge_is_refused_at_every_level_with_the_file_to_men
         let of = |code, why| Problem::error(FILE, 1, 1, code, why);
         let unread = Desk {
             problems: vec![
-                of(Code::Unreadable, "a file that reads"),
+                of(Code::Unreadable, "the file could not be read"),
                 of(Code::DuplicateId, "its id is the one of another project"),
             ],
             ..Desk::budget(level, 120, 0)
@@ -677,10 +680,240 @@ fn a_launch_that_nobody_can_judge_is_refused_at_every_level_with_the_file_to_men
         assert_eq!(
             unread.refused(),
             no_words(
-                "Hive launches nothing here yet: nobody knows which accounts and which budgets hold this work. The project file acme/.hive/project.toml is left out of the tree of the projects: its id is the one of another project. The project file acme/.hive/project.toml does not read. Once that is mended you can launch it again."
+                "Hive launches nothing here yet: nobody knows which accounts and which budgets hold this work. The project file acme/.hive/project.toml is left out of the tree of the projects: its id is the one of another project. The project file acme/.hive/project.toml does not load: the file could not be read. Once that is mended you can launch it again."
             )
         );
     }
+}
+
+/// The checkout of the project files that the registry reads in these tests.
+fn checkout() -> Root {
+    Root::Repository(PathBuf::from("shop"))
+}
+
+/// The problems for which a launch in the checkout is refused where its project file is `text`, as the
+/// daemon finds them.
+fn problems_of(text: &str) -> Vec<Problem> {
+    let memory = Memory::new();
+    let file = PathBuf::from("shop").join(".hive").join("project.toml");
+    memory.write(&file, text.as_bytes());
+    let roots = [Root::Home(PathBuf::from("home")), checkout()];
+    let snapshot = load(&every(), &roots, &memory);
+    let own = Origin::Root(checkout());
+    match limited(&snapshot, project(), Some(&own)) {
+        Err(unread) => unread.problems,
+        Ok(_) => panic!("the file loads: {text}"),
+    }
+}
+
+/// The words of the refusal for these problems, at each level the same.
+fn words_of(problems: &[Problem], waits: Option<&Why>) -> String {
+    let words = LEVELS.map(|level| {
+        let desk = Desk {
+            problems: problems.to_vec(),
+            waits: waits.cloned(),
+            ..Desk::budget(level, 120, 0)
+        };
+        desk.refused().words
+    });
+    assert!(words.iter().all(|one| *one == words[0]), "{words:?}");
+    words[0].clone()
+}
+
+const ID: &str = "id = \"019a3c00-0000-7000-8000-000000000001\"\nname = \"shop\"\n";
+
+/// A person whose project file has a mistake reads which one and where, and not only that it is there.
+#[test]
+fn a_launch_that_a_file_which_does_not_load_stops_says_what_is_wrong_with_it() {
+    let file = PathBuf::from("shop").join(".hive").join("project.toml");
+    let file = file.display();
+    let check = "`hive check`, run in the folder of the project, shows every problem with its line. Once that is mended you can launch it again.";
+    let one = problems_of(&format!("{ID}[limits]\nbudget_per_day_usd = \"many\"\n"));
+    let wrong = "expected an amount of US dollars, as 40, 0.3 or \"0.30\" (line 4)";
+    let says = format!("The project file {file} does not load: {wrong}. {check}");
+    let nobody = "Hive launches nothing here yet: nobody knows which accounts and which budgets hold this work.";
+    assert_eq!(words_of(&one, None), format!("{nobody} {says}"));
+    // So where the checkout declares its project in no other file, which is said first.
+    let why = Why::Unknown {
+        file: file.to_string(),
+    };
+    assert_eq!(
+        words_of(&one, Some(&why)),
+        format!(
+            "Hive launches nothing here yet: {why}, so nobody knows which rule holds this work. {says}"
+        )
+    );
+    // The first of several, with how many there are beside it.
+    for (handles, more) in [
+        (r#""x", "y""#, ", and it has 1 more problem."),
+        (r#""x", "y", "z""#, ", and it has 2 more problems."),
+    ] {
+        let words = words_of(
+            &problems_of(&format!("{ID}[limits]\nhandles = [{handles}]\n")),
+            None,
+        );
+        assert!(
+            words.contains(&format!(" (line 4){more} {check}")),
+            "{words}"
+        );
+        assert_eq!(words.matches("does not load").count(), 1, "{words}");
+    }
+    let many = vec!["\"x\""; 150].join(", ");
+    let words = words_of(
+        &problems_of(&format!("{ID}[limits]\nhandles = [{many}]\n")),
+        None,
+    );
+    assert!(words.contains("more than 99 more problems."), "{words}");
+    // A tag that is written twice keeps the file from loading as well, whatever stands beside it.
+    let twice = problems_of("id = \"x\"\nname = \"shop\"\ntags = [\"a\", \"a\", \"a\", \"a\"]\n");
+    let words = words_of(&twice, None);
+    assert!(
+        words.contains(&format!(", and it has 3 more problems. {check}")),
+        "{words}"
+    );
+    assert!(!words.contains("left out of the tree"), "{words}");
+    let many = vec!["\"a\""; 152].join(", ");
+    let words = words_of(&problems_of(&format!("{ID}tags = [{many}]\n")), None);
+    let says =
+        "each tag of `tags` is written once (line 3), and it has more than 99 more problems.";
+    assert!(words.contains(says), "{words}");
+}
+
+/// `hive check` reads the home and one checkout. So a refusal does not send the person there for what two clones
+/// disagree about, nor for a checkout that is not loaded yet, nor for a file that nobody may open.
+#[test]
+fn a_refusal_names_hive_check_only_where_it_shows_what_is_wrong() {
+    let ends = "Once that is mended you can launch it again.";
+    let memory = Memory::new();
+    let root = |name: &str| Root::Repository(PathBuf::from(name));
+    for (clone, name) in [("shop", "shop"), ("other", "store")] {
+        let file = PathBuf::from(clone).join(".hive").join("project.toml");
+        memory.write(
+            &file,
+            format!(
+                "# {clone}\n{}",
+                ID.replace("\"shop\"", &format!("\"{name}\""))
+            )
+            .as_bytes(),
+        );
+    }
+    let roots = [
+        Root::Home(PathBuf::from("home")),
+        root("shop"),
+        root("other"),
+    ];
+    let snapshot = load(&every(), &roots, &memory);
+    let of = |root: Root| {
+        let project = "019a3c00-0000-7000-8000-000000000001"
+            .parse()
+            .expect("an id");
+        let unread = limited(&snapshot, project, Some(&Origin::Root(root)));
+        words_of(&unread.expect_err("nobody knows the limits").problems, None)
+    };
+    let (two, away) = (of(root("shop")), of(root("away")));
+    assert!(
+        two.contains("is left out of the tree of the projects: "),
+        "{two}"
+    );
+    // Each at the line that disagrees.
+    assert!(two.contains(&format!(" (line 2). {ends}")), "{two}");
+    assert!(
+        away.contains(" is not loaded, so nobody knows what its project file says. "),
+        "{away}"
+    );
+    let shut = "the file could not be read: permission denied";
+    let shut = words_of(&[Problem::error(FILE, 1, 1, Code::Unreadable, shut)], None);
+    for words in [two, away, shut] {
+        assert!(!words.contains("hive check"), "{words}");
+        assert!(words.ends_with(ends), "{words}");
+    }
+}
+
+/// Each place of a project file from which a message is made holds a text that nobody may read in a refusal.
+#[test]
+fn a_refusal_repeats_no_text_of_the_file_that_does_not_load() {
+    const WRITTEN: &str = "sk-live-0123456789ABCDEFGHIJ";
+    let texts = [
+        "id = \"@\"\nname = \"shop\"\n",
+        "name = \"@\"\n",
+        "#\nparent = \"@\"\n",
+        "#\nsealed = \"@\"\n",
+        "#\ntags = [\"@\"]\n",
+        "#\ntags = \"@\"\n",
+        "#\n\"@\" = 1\n",
+        "#\n[\"@\"]\n",
+        "#\nsealed = @\n",
+        "#\nsealed = \"@\n",
+        "#\n\"@\" = 1\n\"@\" = 2\n",
+        "#\n[tracker]\nkind = \"@\"\n",
+        "#\n[tracker]\nkind = \"github\"\nrepo = \"@\"\n",
+        "#\n[tracker]\nkind = \"github\"\nrepo = \"a/b\"\nsite = \"@\"\n",
+        "#\n[tracker]\nkind = \"github\"\nrepo = \"a/b\"\n\"@\" = 1\n",
+        "#\n[[workspace]]\nnode = \"@\"\npath = \"/x\"\n",
+        "#\n[[workspace]]\npath = [\"@\"]\n",
+        "#\n[defaults]\nswarm = \"@\"\n",
+        "#\n[defaults]\nharness = \"@\"\n",
+        "#\n[defaults]\ntiers = { reviewer = \"@\" }\n",
+        "#\n[defaults]\ntiers = { \"@\" = \"deep\" }\n",
+        "#\n[defaults]\nskills = [\"@\"]\n",
+        "#\n[defaults]\nconnectors = [\"@\"]\n",
+        "#\n[limits]\nbudget_per_run_usd = \"@\"\n",
+        "#\n[limits]\nbudget_per_day_usd = \"@\"\n",
+        "#\n[limits]\naccounts = [\"@\"]\n",
+        "#\n[limits]\naccounts = [\"tag:@\"]\n",
+        "#\n[limits]\nlandscapes = [\"@\"]\n",
+        "#\n[limits]\nhandles = [\"@\"]\n",
+        "#\n[limits]\nhandles = [\"vault:@\"]\n",
+    ];
+    for text in texts {
+        let text = text.replace("#\n", ID).replace('@', WRITTEN);
+        let words = words_of(&problems_of(&text), None);
+        assert!(words.contains("project.toml does not load: "), "{words}");
+        assert!(words.contains(" (line "), "{words}");
+        for part in [WRITTEN, "sk-live", "0123456789", "ABCDEFGHIJ"] {
+            assert!(!words.contains(part), "a refusal repeats its file: {words}");
+        }
+    }
+}
+
+/// The name of a folder may hold what moves the cursor of a terminal or turns a line around.
+#[test]
+fn a_refusal_shows_the_hidden_characters_of_a_file_name_and_says_what_a_folder_is() {
+    let of = |file: &str, code, why: &str| Problem::error(file, 7, 2, code, why);
+    let file = "a\u{1b}[2J\u{202e}\n/.hive/project.toml";
+    let shown = "a\\u{1b}[2J\\u{202e}\\n/.hive/project.toml";
+    for (code, of_it) in [
+        (Code::WrongValue, format!("{shown} does not load: ")),
+        (
+            Code::DuplicateId,
+            format!("{shown} is left out of the tree of the projects: "),
+        ),
+    ] {
+        let words = words_of(&[of(file, code, "see b\u{7}")], None);
+        assert!(words.contains(&of_it), "{words}");
+        assert!(words.contains("see b\\u{7}"), "{words}");
+        assert!(!words.chars().any(hidden), "{words:?}");
+    }
+    // A folder is no file that does not load, and neither it nor a file that was never opened has a line.
+    let why = "the folder could not be listed, and its files are not read";
+    let whole = Problem::warning("home/projects", 1, 1, Code::Unreadable, why);
+    let words = words_of(&[whole], None);
+    let says = format!(" The project files in home/projects are not known: {why}. Once that");
+    assert!(words.contains(&says), "{words}");
+    let (name, why) = (
+        "home/projects/a\\b\u{7}",
+        "no project is kept in a folder of this name",
+    );
+    let words = words_of(&[Problem::error(name, 1, 1, Code::UnknownFile, why)], None);
+    let says = format!(
+        " The project files in home/projects/a\\b\\u{{7}} are not known: {why}. `hive check`"
+    );
+    assert!(words.contains(&says), "{words}");
+    // A warning of the same file keeps it from nothing, so the error is said.
+    let warned = Problem::warning(FILE, 2, 1, Code::Elsewhere, "a warning");
+    let words = words_of(&[warned, of(FILE, Code::WrongValue, "an error")], None);
+    let says = format!("{FILE} does not load: an error (line 7), and it has 1 more problem.");
+    assert!(words.contains(&says), "{words}");
 }
 
 /// A refusal of which the log says nothing.

@@ -23,8 +23,9 @@
 //!   names both tiers.
 //! - **At every level** a launch is refused that nobody can judge: where the files of the project make it
 //!   wait ([`Why`]), or do not read, or where the project may use no account that is known. The words name
-//!   the file that is to be mended, and are said before any budget, since a file that does not read may
-//!   hold one more. So is a launch that the router places nowhere.
+//!   the file that is to be mended, with its first problem as `hive check` says it and how many more there
+//!   are, and are said before any budget, since a file that does not read may hold one more. So is a launch
+//!   that the router places nowhere.
 //! - **On another account than the person's own** Hive starts no session yet ([`Known::own`]), so a
 //!   placement there is refused, and says so.
 //! - **A budget that nobody could weigh**, as one of an account while nobody knows which one the session
@@ -58,6 +59,7 @@ use hive_router::budget::{
     Budget, Holding, OfAccount, OfRuns, Place, Standing, Work, binding, left,
 };
 use hive_router::contract::{Decision, Request, Router, State};
+use hive_router::enforce::accounts::Line;
 use hive_router::enforce::files::{Limited, of_cap, of_list};
 use hive_router::enforce::{
     self as router, Bound, LeftOut, Limits, Placed, Refused, account_of, of_worker, place,
@@ -67,8 +69,8 @@ use hive_router::rules::ways::Why;
 
 use super::record::{self, Refusal, limits_of};
 use super::worker::{
-    About, Reader, amounts, apart, nowhere, of, since_when, stands, unpriced, weighed_tier, why,
-    why_it_waits,
+    About, Reader, amounts, apart, check, not_loaded, nowhere, of, out_of_the_tree, since_when,
+    stands, unpriced, weighed_tier, why, why_it_waits,
 };
 use crate::rules::file::FILE;
 
@@ -654,8 +656,16 @@ impl Asks<'_> {
 
     /// The refusal of a launch while the files of the project make it wait.
     fn waits_for_files(&self, why: &Why) -> NoLaunch {
+        // The reason names a project file from which nothing was read, and the limits say why.
+        let unread = match self.known.limits.line {
+            Line::Unread { problems, .. } => apart(problems).1,
+            Line::Read(_) => Vec::new(),
+        };
+        let check = check(&unread);
+        let unread = not_loaded(&unread);
+        let unread: String = unread.iter().map(|one| format!(" {one}")).collect();
         NoLaunch::saying(format!(
-            "Hive launches nothing here yet: {why}, so nobody knows which rule holds this work. Once that is mended you can launch it again."
+            "Hive launches nothing here yet: {why}, so nobody knows which rule holds this work.{unread}{check} Once that is mended you can launch it again."
         ))
     }
 
@@ -698,25 +708,16 @@ fn bound_of(one: &LeftOut) -> Option<&Bound> {
     }
 }
 
-/// The refusal of a launch that a file which does not read may hold.
+/// The refusal of a launch that a file which does not load may hold. It says what is wrong with each file,
+/// so that the person can mend it without a second look elsewhere.
 fn unread(problems: &[Problem]) -> NoLaunch {
     let (left_out, unread) = apart(problems);
-    let left_out = left_out.iter().map(|one| {
-        format!(
-            "The project file {} is left out of the tree of the projects: {}.",
-            one.file, one.message
-        )
-    });
-    let mut files: Vec<&str> = unread.iter().map(|one| &*one.file).collect();
-    files.sort_unstable();
-    files.dedup();
-    let unread = files
-        .iter()
-        .map(|file| format!("The project file {file} does not read."));
-    let each: Vec<String> = left_out.chain(unread).collect();
+    let left_out = left_out.into_iter().map(out_of_the_tree);
+    let each: Vec<String> = left_out.chain(not_loaded(&unread)).collect();
     NoLaunch::saying(format!(
-        "Hive launches nothing here yet: nobody knows which accounts and which budgets hold this work. {} Once that is mended you can launch it again.",
-        each.join(" ")
+        "Hive launches nothing here yet: nobody knows which accounts and which budgets hold this work. {}{} Once that is mended you can launch it again.",
+        each.join(" "),
+        check(&unread)
     ))
 }
 

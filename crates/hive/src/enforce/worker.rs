@@ -77,8 +77,9 @@
 //!   and the coordinator reads what the worker was not held to: in the words of an advice, and beside a
 //!   call that is rewritten, which has no room for words, by a rule of its own ([`Outcome::unasked`]). A
 //!   project file that reads and disagrees with another one is named with what it says, and never as one
-//!   that does not read. Where a worker is refused for want of a tier, since nobody knows its model then,
-//!   the refusal names that file as well.
+//!   that does not read. Of one that does not load it reads the first problem too, as `hive check` says it,
+//!   and how many more there are. Where a worker is refused for want of a tier, since nobody knows its
+//!   model then, the refusal names that file as well.
 //! - **A call that runs a script** starts workers that make no call of their own, so nothing places them
 //!   and nothing is held for them. A reached budget refuses the call at both levels, with the tier that a
 //!   worker of no type gets here. An account that the project may not use refuses it at `enforce` and is
@@ -97,6 +98,9 @@
 //!   type alone, and workers of one type start side by side, so the caller keeps the record by the id
 //!   of the call and pairs no start with it.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use hive_adapter::Declaration;
 use hive_api::contract::views::CostSum;
 use hive_claude::versions::worker::NAMES;
@@ -106,7 +110,7 @@ use hive_core::event::placement::{Chosen, Decided, Level};
 use hive_core::id::ProjectId;
 use hive_core::placement::{AccountRef, DialSetting, Tier, TierSource};
 use hive_core::time::Timestamp;
-use hive_registry::problem::{Code, Problem};
+use hive_registry::problem::{Code, Problem, Severity, printable};
 use hive_router::budget::{
     Budget, HELD_FOR, Held, Holding, OfAccount, OfRuns, Place, Standing, Unpriced, Work,
 };
@@ -497,24 +501,42 @@ impl Asks<'_> {
                 let (left_out, unread) = self.problems();
                 said.extend(left_out.iter().map(|one| {
                     format!(
-                        "The project file {} is left out of the tree of the projects: {}. So the worker was held to what each project file says that reads, and nobody knows whether more holds it. Who changed the file corrects it.",
-                        one.file, one.message
+                        "{} So the worker was held to what each project file says that reads, and nobody knows whether more holds it. Who changed the file corrects it.",
+                        out_of_the_tree(one)
                     )
                 }));
-                let mut files: Vec<&str> = unread.iter().map(|one| &*one.file).collect();
-                files.sort_unstable();
-                files.dedup();
+                let files = by_file(&unread);
                 // Nobody knows the budgets of that file either, nor whether a list above it holds.
                 let one = files.len() < 2;
-                let (file, reads, says, above, each) = if one {
-                    ("file", "does", "it says", "it", "the file")
-                } else {
-                    ("files", "do", "they say", "them", "each")
+                let (says, above, each) = match one {
+                    true => ("it says", "it", "the file"),
+                    false => ("they say", "them", "each"),
                 };
-                if !files.is_empty() || left_out.is_empty() {
+                let held = format!(
+                    "the worker was held to no account and no budget that {says}, to no list of accounts above {above}, and maybe to no budget above {above} either. The person corrects {each}"
+                );
+                if unread.iter().any(|one| one.code != Code::Unreadable) {
+                    let each = not_loaded(&unread).join(" ");
+                    said.push(format!("{each} So {held}: {CHECK}."));
+                } else if !files.is_empty() || left_out.is_empty() {
+                    // Nothing in these files is wrong as far as anybody knows: they were not read at all.
+                    let of_files = files.keys().all(|file| is_file(file));
+                    let (many, reads) = match (one, of_files) {
+                        (true, true) => (None, "does"),
+                        (false, true) => (Some("The project files "), "do"),
+                        (_, false) => (None, "do"),
+                    };
+                    let name = |file: &&str| many.map_or_else(|| named(file), |_| printable(file));
+                    let names: Vec<String> = files.keys().map(name).collect();
+                    let names = names.join(" and ").replace(" and The ", " and the ");
+                    let whys = files.iter().filter_map(|(file, of)| {
+                        let why = printable(&of.first()?.message);
+                        Some(format!(" {}: {why}.", printable(file)))
+                    });
                     said.push(format!(
-                        "The project {file} {} {reads} not read, so the worker was held to no account and no budget that {says}, to no list of accounts above {above}, and maybe to no budget above {above} either. The person corrects {each}.",
-                        files.join(" and ")
+                        "{}{names} {reads} not read, so {held}.{}",
+                        many.unwrap_or_default(),
+                        whys.collect::<String>()
                     ));
                 }
             }
@@ -902,13 +924,11 @@ impl Asks<'_> {
         let said = format!("{why}, so nobody knows which rule holds this work.");
         if self.known.level == Level::Enforce && self.known.only_advised().is_none() {
             let mut words = vec![format!("Hive starts no worker here yet: {said}")];
-            let left_out = self.problems().0;
-            words.extend(left_out.iter().map(|one| {
-                format!(
-                    "The project file {} is left out of the tree of the projects: {}.",
-                    one.file, one.message
-                )
-            }));
+            let (left_out, unread) = self.problems();
+            words.extend(left_out.iter().copied().map(out_of_the_tree));
+            words.extend(not_loaded(&unread));
+            let check = check(&unread);
+            words.extend((!check.is_empty()).then(|| check.trim_start().to_owned()));
             let leaves_its_project_open = match why {
                 Why::NeverLoaded { .. } => !left_out.is_empty(),
                 Why::Unknown { .. }
@@ -943,24 +963,130 @@ impl Asks<'_> {
     }
 }
 
-/// The problems of project files, each once: of the files that the tree of the projects leaves out, since
-/// they disagree with another one or name a parent that none declares, and of those that do not read.
+/// The problems of project files: of the files that the tree of the projects leaves out, since they
+/// disagree with another one or name a parent that none declares, one of each code for a file, and of
+/// those that do not load, each once.
+///
+/// A tag that is written twice has the code of two projects at one path. The tree knows only files that load,
+/// so where a file has an error of another kind as well, that code is of a file that does not.
 pub(super) fn apart(problems: &[Problem]) -> (Vec<&Problem>, Vec<&Problem>) {
-    let mut once: Vec<&Problem> = Vec::new();
-    for one in problems {
-        if !once
-            .iter()
-            .any(|known| (&known.file, known.code) == (&one.file, one.code))
-        {
-            once.push(one);
-        }
-    }
-    once.into_iter().partition(|one| {
+    let (mut left_out, mut unread): (Vec<&Problem>, Vec<&Problem>) = Default::default();
+    let is_of_the_tree = |one: &Problem| {
         matches!(
             one.code,
             Code::DuplicateId | Code::DuplicateName | Code::UnknownParent
         )
-    })
+    };
+    let wrong = |one: &&Problem| one.severity == Severity::Error && !is_of_the_tree(one);
+    let wrong: Vec<&str> = (problems.iter().filter(wrong))
+        .map(|one| one.file.as_str())
+        .collect();
+    for one in problems {
+        let is_a_tag = one.code == Code::DuplicateName && wrong.contains(&one.file.as_str());
+        if is_of_the_tree(one) && !is_a_tag {
+            let of = |known: &&Problem| (&known.file, known.code) == (&one.file, one.code);
+            if !left_out.iter().any(of) {
+                left_out.push(one);
+            }
+        } else if !unread.contains(&one) {
+            unread.push(one);
+        }
+    }
+    (left_out, unread)
+}
+
+/// Where a person reads every problem of the files, in whole words within a sentence.
+const CHECK: &str =
+    "`hive check`, run in the folder of the project, shows every problem with its line";
+
+/// [`CHECK`] as a sentence behind others, where `unread` has a file in which something is wrong. That command
+/// reads the home and one checkout. So it shows nothing of two checkouts that disagree, nor of a checkout that is
+/// not loaded yet, and of a file that could not be opened the reason itself says all.
+pub(super) fn check(unread: &[&Problem]) -> String {
+    let is_shown = unread.iter().any(|one| one.code != Code::Unreadable);
+    if is_shown {
+        format!(" {CHECK}.")
+    } else {
+        String::new()
+    }
+}
+
+/// The sentence about a file that the tree of the projects leaves out.
+pub(super) fn out_of_the_tree(one: &Problem) -> String {
+    let line = match (one.line, one.column) {
+        (1, 1) => String::new(),
+        (line, _) => format!(" (line {line})"),
+    };
+    format!(
+        "The project file {} is left out of the tree of the projects: {}{line}.",
+        printable(&one.file),
+        printable(&one.message)
+    )
+}
+
+/// Whether a problem stands at a project file, and not at a folder that may hold some, or at the registry as a
+/// whole.
+fn is_file(named: &str) -> bool {
+    let ending = Path::new(named).extension();
+    ending.is_some_and(|of| of.eq_ignore_ascii_case("toml"))
+}
+
+/// The project file or the folder of project files `file`, as a sentence begins with it.
+fn named(file: &str) -> String {
+    let what = if is_file(file) { "file" } else { "files in" };
+    format!("The project {what} {}", printable(file))
+}
+
+/// A sentence for each file that does not load, in the order of their names: what is wrong with it, by
+/// its first problem, as `hive check` says it, and how many more there are. A problem never repeats a
+/// text of its file ([`hive_registry::problem`]), so no value of one stands here, and the name of a file
+/// is written so that it can neither break the line nor turn it around.
+pub(super) fn not_loaded(problems: &[&Problem]) -> Vec<String> {
+    let sentence = |(file, of): (&str, Vec<&Problem>)| {
+        // A warning keeps no file from loading, so it is the first only where nothing else is said.
+        let errors = of.iter().find(|one| one.severity == Severity::Error);
+        let first = errors.or(of.first())?;
+        // What stands at a folder, or at the registry as a whole, says itself what it is about.
+        let is_known = if is_file(file) {
+            "does not load"
+        } else {
+            "are not known"
+        };
+        let what = format!("{} {is_known}", named(file));
+        // A folder has no line that is wrong, nor has a file that was not opened, or not to its end.
+        let is_whole = match first.code {
+            Code::Unreadable | Code::TooLarge | Code::LeavesCheckout => {
+                (first.line, first.column) == (1, 1)
+            }
+            _ => !is_file(file),
+        };
+        let line = match is_whole {
+            true => String::new(),
+            false => format!(" (line {})", first.line),
+        };
+        // The last problem of a file with very many counts those that are not said each.
+        let is_cut = of.iter().any(|one| one.code == Code::LeftOut);
+        let more = match (is_cut, of.len() - 1) {
+            (_, 0) => String::new(),
+            (false, 1) => ", and it has 1 more problem".to_owned(),
+            (false, more) => format!(", and it has {more} more problems"),
+            (true, more) => format!(", and it has more than {} more problems", more - 1),
+        };
+        Some(format!(
+            "{what}: {}{line}{more}.",
+            printable(&first.message)
+        ))
+    };
+    by_file(problems).into_iter().filter_map(sentence).collect()
+}
+
+/// The problems of each file, the files in the order of their names.
+fn by_file<'a>(problems: &[&'a Problem]) -> BTreeMap<&'a str, Vec<&'a Problem>> {
+    let mut files: BTreeMap<&str, Vec<&Problem>> = BTreeMap::new();
+    for one in problems {
+        files.entry(&one.file).or_default().push(one);
+    }
+    files
 }
 
 /// The record of a decision at a level, with what it was held to.
