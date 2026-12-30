@@ -29,9 +29,12 @@ use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io;
 use std::sync::{Arc, Mutex};
 
+use hive_api::contract::views::{SessionThatWaits, SessionsThatWait, WAIT_MOST};
 use hive_core::event::Event;
 use hive_core::event::workspace::Folder;
 use hive_core::id::{NodeId, RunId, SessionId};
+use hive_core::name::HarnessName;
+use hive_rules::sanitizer::rules::seen_in;
 use hive_store::contract::StoreError;
 use hive_store::ingest::Seen;
 use hive_store::projections::tree::Tree;
@@ -43,6 +46,7 @@ use super::super::through::JobDoor;
 use super::super::waits::{Input, Kept, Life, Waits};
 use super::{Viewed, lock};
 use crate::import::importer::HEAD_TICKS;
+use crate::sanitizer::{HomeSanitizer, Known};
 
 /// After how many looks of the importer nothing is known any more of lines to which none of them came. It comes to each
 /// transcript of which something is left once in [`HEAD_TICKS`], and may miss it three times in a row, as where another program
@@ -423,6 +427,47 @@ pub(super) fn is_not_kept(error: &StoreError) -> bool {
 }
 
 impl Folders {
+    /// The sessions that wait, as the person is told of them, and `None` where none does. Where the folder of what is
+    /// kept does not list, nobody knows whether one waits, and it is `None` too: the log of the daemon and the doctor
+    /// say that. A folder is named where `guard` passes its name as it is, by the values of the vault and by the
+    /// patterns. It is asked under a lock of the hub, and waits for no vault: where it cannot say so now, the name is
+    /// left out.
+    pub(super) fn to_the_person(&self, guard: Option<&HomeSanitizer>) -> Option<SessionsThatWait> {
+        let waits = lock(&self.waits);
+        let (count, mut waiting) = (waits.count(), waits.waiting());
+        drop(waits);
+        if count == 0 {
+            return None;
+        }
+        // Taken once: a look at the files of the vault costs more than the search of all the names.
+        let values = guard.and_then(|guard| match guard.known() {
+            Known::Now(values) => Some(values),
+            Known::Before { .. } => None,
+        });
+        let passes = |folder: &Folder| {
+            values.as_ref().is_some_and(|values| {
+                let seen = seen_in(folder.as_str(), &**values);
+                seen.unsearched().is_none() && seen.stands().is_none()
+            })
+        };
+        waiting.sort_by_key(|one| (one.first, one.session));
+        let first = waiting.into_iter().filter_map(|one| {
+            Some(SessionThatWaits {
+                session: one.session,
+                // The daemon named the folder of the file after it.
+                harness: HarnessName::try_from(one.harness).ok()?,
+                folder: Some(one.folder).filter(passes),
+                since: one.first,
+                kept: u32::try_from(one.inputs).unwrap_or(u32::MAX),
+                lost: (one.lost > 0).then(|| u32::try_from(one.lost).unwrap_or(u32::MAX)),
+            })
+        });
+        Some(SessionsThatWait {
+            count: u32::try_from(count).unwrap_or(u32::MAX),
+            first: first.take(WAIT_MOST).collect(),
+        })
+    }
+
     pub(super) fn new(picture: Picture, waits: Waits, said: Diagnostics) -> Self {
         Self {
             picture,

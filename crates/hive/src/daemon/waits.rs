@@ -310,6 +310,8 @@ pub struct Waiting {
     pub folder: Folder,
     /// The time of that input.
     pub since: Timestamp,
+    /// The time of its first input, also where that one had no room and a later one is kept.
+    pub first: Timestamp,
     /// How many inputs of it wait.
     pub inputs: usize,
     /// How many had no room.
@@ -624,6 +626,15 @@ impl Waits {
         self.of.contains_key(&session) || self.unread.contains_key(&session)
     }
 
+    /// How many sessions wait, those of which nobody knows the folder now among them, since their file does not read.
+    pub fn count(&self) -> usize {
+        let known = self.of.keys();
+        known
+            .chain(self.unread.keys())
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
     /// Whether the file of each session that waits reads, so that [`Waits::waiting`] names them all.
     pub fn are_known(&self) -> bool {
         self.unread.is_empty() && self.unlisted.is_empty()
@@ -864,6 +875,10 @@ impl Waits {
                 harness: waiter.harness.clone(),
                 folder: folder.clone(),
                 since,
+                first: waiter
+                    .loss
+                    .as_ref()
+                    .map_or(since, |loss| loss.since.min(since)),
                 inputs: waiter.left.len(),
                 lost: waiter.lost(),
             })
