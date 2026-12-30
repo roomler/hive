@@ -11,6 +11,7 @@ use crate::contract::{Counts, Reader as _, Store as _, Writer as _};
 use crate::log::fold::play::{Bench, fold_and_bring_back};
 use crate::log::fold::tests::{at, every, group, id, mark, run, run_row, session, surface};
 use crate::log::fold::{Folded, MemoryFolds};
+use crate::sqlite::damaged::bytes::{root_of, with_a_page_twice};
 use crate::sqlite::local::Roots;
 use crate::sqlite::schema::{self, Migration};
 use crate::sqlite::{Care, OpenError, Opened, moving};
@@ -535,6 +536,63 @@ fn narrowed(
         }
         read.extend(page);
     }
+}
+
+/// A page of an index of the lists stands in it twice: a list that is followed through it goes on behind what it gave
+/// to its end, in both orders, and gives every row where it met the place.
+#[test]
+fn a_page_that_stands_twice_in_an_index_leads_no_list_back() {
+    let home = Home::new("folded-twice").expect("a home of the kit");
+    let mark = mark("build-1");
+    let mut store = (open_with(&home, schema::MIGRATIONS).expect("the store opens")).store;
+    let groups = listed_groups(&store, mark, 500, 2);
+    store.fold(&groups).expect("the groups fold");
+    let of_a_project = Narrow {
+        projects: Some([crate::log::fold::tests::id(4, 1)].into_iter().collect()),
+        ..Narrow::default()
+    };
+    let lists = [
+        ("folded_rows_in_order", Narrow::default(), 500),
+        ("folded_rows_by_project", of_a_project, 250),
+    ]
+    .map(|(name, narrow, rows)| (root_of(&store, name), narrow, rows));
+    store.close().expect("the store closes");
+    let file = home.folder().join(crate::sqlite::FILE);
+    let whole = std::fs::read(&file).expect("the file reads");
+    let mut by_the_table = 0;
+    for (root, narrow, rows) in lists {
+        for (what, bytes) in with_a_page_twice(&whole, root) {
+            std::fs::write(&file, bytes).expect("the file is written");
+            let opened = open_with(&home, schema::MIGRATIONS);
+            let store = opened
+                .unwrap_or_else(|error| panic!("{what}: {error}"))
+                .store;
+            for order in [Order::NewestFirst, Order::OldestFirst] {
+                for size in [30, 1_000] {
+                    let limit = NonZeroUsize::new(size).expect("not zero");
+                    let (mut after, mut given) = (None, 0);
+                    loop {
+                        let page = store.page(&mark, "runs", order, after, &narrow, limit);
+                        let page = page.unwrap_or_else(|error| panic!("{what}: {error}"));
+                        let Some(last) = page.last() else {
+                            break;
+                        };
+                        for row in &page {
+                            let goes_on = after.is_none_or(|after| order.after(row.place, after));
+                            assert!(goes_on, "{what}, {order:?}, pages of {size}: {after:?}");
+                            after = Some(row.place);
+                        }
+                        assert_eq!(after, Some(last.place));
+                        given += page.len();
+                    }
+                    assert!(given <= rows, "{what}: {given}");
+                    by_the_table += u32::from(size == 1_000 && given == rows);
+                }
+            }
+            store.close().expect("the store closes");
+        }
+    }
+    assert!(by_the_table > 10, "{by_the_table}");
 }
 
 /// Each filter of the lists, alone and with a set of projects, as the tests of the indexes read

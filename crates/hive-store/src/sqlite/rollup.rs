@@ -48,8 +48,9 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
-use super::{append, signed};
-use crate::contract::{Appended, Position, StoreError, StoreId};
+use super::read::Of;
+use super::{append, damaged, signed};
+use crate::contract::{Appended, Position, StoreError};
 
 /// A roll-up of the steps of one turn into one summary.
 #[derive(Clone, Debug)]
@@ -85,6 +86,9 @@ pub enum NotRolled {
     OtherTurn(Uuid),
     /// The event of this id starts a run, whose name the store keeps: a start is never rolled up.
     Start(Uuid),
+    /// The row of this id does not read ([`damaged`]), so no summary stands for what it held: it is
+    /// never rolled up.
+    Damaged(Uuid),
     /// The store cannot be written.
     Store(StoreError),
 }
@@ -98,6 +102,7 @@ impl fmt::Display for NotRolled {
             Self::NotHeld(id) => write!(f, "the store holds no event of {id}"),
             Self::OtherTurn(id) => write!(f, "the event of {id} states another turn"),
             Self::Start(id) => write!(f, "the event of {id} starts a run"),
+            Self::Damaged(id) => write!(f, "the row of {id} does not read"),
             Self::Store(error) => error.fmt(f),
         }
     }
@@ -112,8 +117,8 @@ impl From<StoreError> for NotRolled {
 }
 
 /// What a roll-up reads of a step: the first change of its id, what its text states of its kind
-/// and its turn, and whether this build reads it.
-const STEP: &str = "SELECT first, kind, turn, unread FROM events WHERE id = ?1";
+/// and its turn, whether this build reads it, and the text, which says whether the row reads.
+const STEP: &str = "SELECT e.first, e.kind, e.turn, e.unread, e.text FROM events i LEFT JOIN events e ON e.change = i.change WHERE i.id = ?1";
 
 /// The removal of a step. Its change, its check and what it stated in `moved` stay.
 const REMOVE: &str = "DELETE FROM events WHERE id = ?1";
@@ -139,7 +144,7 @@ const RECORD: &str = "INSERT INTO removed (id, at) VALUES (?1, ?2)";
 /// written, and the summary must then take a change of its own.
 pub(super) fn roll(
     connection: &Connection,
-    store: StoreId,
+    of: Of<'_>,
     roll: &RollUp,
 ) -> Result<RolledUp, NotRolled> {
     let summary = summary_of(roll)?;
@@ -155,19 +160,29 @@ pub(super) fn roll(
         if !steps.insert(id) {
             continue;
         }
+        if of.damaged.refused(connection, id)?.is_some() {
+            return Err(NotRolled::Damaged(id));
+        }
         let held = step
             .query_row([id.as_bytes()], |row| {
-                Ok((
+                let text = damaged::text_of(row, 4)?;
+                let read = damaged::read_before(row, 3)?;
+                if damaged::event_of(Some(id), text, read).is_err() {
+                    return Ok(None);
+                }
+                Ok(Some((
                     row.get::<_, i64>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<[u8; 16]>>(2)?,
                     row.get::<_, bool>(3)?,
-                ))
+                )))
             })
             .optional()
             .map_err(StoreError::new)?;
-        let Some((first, kind, turn, not_read)) = held else {
-            return Err(NotRolled::NotHeld(id));
+        let (first, kind, turn, not_read) = match held {
+            Some(Some(held)) => held,
+            Some(None) => return Err(NotRolled::Damaged(id)),
+            None => return Err(NotRolled::NotHeld(id)),
         };
         if turn.as_ref() != Some(roll.turn.as_bytes()) {
             return Err(NotRolled::OtherTurn(id));
@@ -182,7 +197,7 @@ pub(super) fn roll(
     }
     drop(step);
 
-    let made = append::batch(connection, store, core::slice::from_ref(&roll.summary))?;
+    let made = append::batch(connection, of, core::slice::from_ref(&roll.summary))?;
     let position = match made.as_slice() {
         [Appended::New(position) | Appended::Replaced { position, .. }] => *position,
         _ => return Err(NotRolled::Summary),
