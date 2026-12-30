@@ -147,6 +147,7 @@ impl Placed {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(error),
             }),
+            looked: Mutex::default(),
         }
     }
 
@@ -212,9 +213,15 @@ fn placed(node: NodeId, workspace: WorkspaceId, account: Option<AccountRef>) -> 
 
 /// The profile of a launch that `first` lets start, as the job asks for it after the look.
 fn starts(first: &First, placement: &Placement) -> io::Result<PathBuf> {
-    let looked = first.looks(placement.workspace(), None);
-    first.lets(Some(&looked), placement)?;
+    first.goes_by(Some(&first.looks(placement.workspace(), None)));
+    first.lets(placement)?;
     Profiles::profile(first, placement)
+}
+
+/// The folder of a launch of `project` in `placement`, as the job asks for it after the look.
+fn starts_in(first: &First, project: ProjectId, placement: &Placement) -> io::Result<PathBuf> {
+    first.goes_by(Some(&first.looks(placement.workspace(), None)));
+    Workspaces::workspace(first, project, placement)
 }
 
 /// The words in which `refused` says what is missing.
@@ -250,9 +257,8 @@ fn a_launch_gets_the_folder_that_its_project_declares_and_no_other() {
     let shop = &of["shop"];
     assert_eq!(shop.project, project(SHOP));
     assert_eq!(shop.workspace, shop.folder.workspace(node(0x11)));
-    let asked = |project, node, workspace| {
-        Workspaces::workspace(&first, project, &placed(node, workspace, None))
-    };
+    let asked =
+        |project, node, workspace| starts_in(&first, project, &placed(node, workspace, None));
     let given = asked(project(SHOP), node(0x11), shop.workspace).expect("the folder");
     assert_eq!(given, PathBuf::from(shop.folder.as_str()));
     let unknown = WorkspaceId::derived(node(0x11), "elsewhere");
@@ -304,13 +310,124 @@ fn a_folder_that_two_projects_name_is_launched_in_for_the_one_that_files_it() {
     assert_eq!((of.len(), farm.project), (1, project(FARM)), "the premise");
     let asked = |project| {
         let placed = placed(node(0x11), farm.workspace, None);
-        Workspaces::workspace(&first, project, &placed)
+        starts_in(&first, project, &placed)
     };
     let given = asked(project(FARM)).expect("the folder");
     assert_eq!(given, PathBuf::from(farm.folder.as_str()));
     let words = words(asked(project(SHOP)));
     let says = "belongs to the project farm, and the launch names the project shop";
     assert!(words.contains(says), "{words}");
+}
+
+/// The job of a launch goes by what the look before it found, and asks no disk: what goes behind the look changes nothing in it,
+/// and the next look says that it is gone. A job for which nobody looked in time launches nothing.
+#[test]
+fn the_job_of_a_launch_goes_by_the_look_before_it() {
+    const WHERE: &str = "First::found in crates/hive/src/daemon/launching/first.rs";
+    let here = Placed::new("first-by-the-look");
+    let default = here.person().join(".claude");
+    here.set_up(&default);
+    let first = here.first();
+    let shop = &places(&first)["shop"];
+    let placed = placed(node(0x11), shop.workspace, None);
+    let given = || {
+        let folder = Workspaces::workspace(&first, project(SHOP), &placed)?;
+        first.lets(&placed)?;
+        Ok((folder, Profiles::profile(&first, &placed)?))
+    };
+    let looks = || first.looks(shop.workspace, None);
+
+    let looked = looks();
+    first.goes_by(Some(&looked));
+    let both = (PathBuf::from(shop.folder.as_str()), default.clone());
+    assert_eq!(given().expect("both are there"), both, "{WHERE}");
+    std::fs::remove_dir(here.folder("shop")).expect("the folder goes");
+    std::fs::rename(&default, here.person().join("away")).expect("the profile goes");
+    assert_eq!(given().expect("as the look found them"), both, "{WHERE}");
+
+    first.goes_by(Some(&looks()));
+    let gone = words(given());
+    assert!(gone.contains("is not there any more"), "{gone}: {WHERE}");
+    std::fs::create_dir(here.folder("shop")).expect("the folder is back");
+    first.goes_by(Some(&looks()));
+    let gone = words(given());
+    assert!(
+        !gone.contains("is not there any more"),
+        "the folder is there: {gone}"
+    );
+
+    let elsewhere = Looked {
+        workspace: places(&first)["farm"].workspace,
+        ..looked.clone()
+    };
+    for not_looked in [None, Some(&elsewhere)] {
+        first.goes_by(not_looked);
+        let late = words(given());
+        assert!(late.contains("did not look in time"), "{late}: {WHERE}");
+    }
+}
+
+/// What the files say may change between the look before a launch and its job. The job starts nothing by such a look, and the
+/// next one, behind a look of its own, goes by what the files say then.
+#[test]
+fn a_launch_goes_by_no_look_from_before_its_files_changed() {
+    const WHERE: &str =
+        "First::goes_by and First::profile_found in crates/hive/src/daemon/launching/first.rs";
+    let here = Placed::new("first-files-change");
+    let account = |profile: &str| {
+        here.set_up(&here.person().join(profile));
+        here.write(
+            "hive/accounts.toml",
+            &format!("[[account]]\nid = \"{BY_LOGIN}\"\nname = \"studio\"\nprovider = \"anthropic\"\nkind = \"subscription\"\n[[account.profile]]\nharness = \"claude-code\"\nconfig_dir = \"~/{profile}\"\n"),
+        );
+    };
+    account("one");
+    let before = here.first();
+    let shop = places(&before)["shop"].clone();
+    let placed = placed(node(0x11), shop.workspace, Some(account_of(BY_LOGIN)));
+    let looked = before.looks(shop.workspace, None);
+    let given = |first: &First, looked: &Looked| {
+        first.goes_by(Some(looked));
+        first.lets(&placed)?;
+        Workspaces::workspace(first, project(SHOP), &placed)?;
+        Profiles::profile(first, &placed)
+    };
+    let one = given(&before, &looked).expect("nothing changed");
+    assert_eq!(one, here.person().join("one"), "the premise");
+
+    account("two");
+    let late = words(given(&here.first(), &looked));
+    assert!(
+        late.contains("changed meanwhile"),
+        "another profile: {late}: {WHERE}"
+    );
+    let now = here.first();
+    let two = given(&now, &now.looks(shop.workspace, None)).expect("it looks anew");
+    assert_eq!(two, here.person().join("two"), "{WHERE}");
+
+    let looked = now.looks(shop.workspace, None);
+    here.write(
+        "hive/projects/farm/project.toml",
+        &format!(
+            "id = \"{FARM}\"\n\n[[workspace]]\npath = '{}'\n",
+            here.folder("shop").display()
+        ),
+    );
+    here.write(
+        "hive/projects/shop/project.toml",
+        &format!("id = \"{SHOP}\"\n"),
+    );
+    let now = here.first();
+    let late = words(given(&now, &looked));
+    assert!(
+        late.contains("changed meanwhile"),
+        "another project: {late}: {WHERE}"
+    );
+    let farm = words(given(&now, &now.looks(shop.workspace, None)));
+    assert!(
+        farm.contains("belongs to"),
+        "it looks anew: {farm}: {WHERE}"
+    );
 }
 
 /// With no account a session runs on the default profile of the user, once setup has set it up for this
@@ -607,9 +724,11 @@ fn the_router_places_a_launch_and_says_what_the_budgets_leave_it() {
     let here = Placed::new("first-router");
     let default = here.person().join(".claude");
     let router = ByTheRouter(Arc::new(here.first()));
+    let files = &router.0.files;
     let looked = |on: &Path, why: Option<&str>| Looked {
-        workspace: placement.workspace(),
+        named: files.named(&files.snapshot()),
         on: BTreeMap::from([(on.to_owned(), why.map(str::to_owned))]),
+        ..Looked::nothing_in(placement.workspace())
     };
     let left = Left::Within(Money::from_micros(250_000).expect("an amount"));
     let mut says = Says {
@@ -839,6 +958,35 @@ fn a_launch_is_looked_at_again_before_it_starts() {
     assert!(words(first.still(&launch)).contains(NO_YES));
     here.write(SETTINGS, r#"{"disableAllHooks":true}"#);
     assert!(words(first.still(&launch)).contains("turns every hook off"));
+}
+
+/// Nor does it start where its folder went behind the look, or gave its name to another one.
+#[test]
+fn a_launch_starts_in_the_folder_that_was_looked_at_and_in_no_other() {
+    const WHERE: &str = "First::still in crates/hive/src/daemon/launching/first.rs";
+    let here = Placed::new("first-folder-again");
+    let default = here.person().join(".claude");
+    here.set_up(&default);
+    let first = here.first();
+    let place = places(&first)["shop"].clone();
+    let launch = Launch::new(
+        SessionId::new(start(), [7; RANDOM_BYTES]),
+        placed(node(0x11), place.workspace, None),
+        PathBuf::from(place.folder.as_str()),
+        default,
+        "Pick the apples.".to_owned(),
+    );
+    first.still(&launch).expect("the folder is there");
+    let away = here.folder("away");
+    std::fs::rename(here.folder("shop"), &away).expect("the folder goes");
+    let gone = words(first.still(&launch));
+    assert!(gone.contains("not there any more"), "{gone}: {WHERE}");
+    link_to_folder(&here.folder("farm"), &here.folder("shop"));
+    let another = words(first.still(&launch));
+    assert!(
+        another.contains("leads to another folder"),
+        "{another}: {WHERE}"
+    );
 }
 
 /// The yes of the person opens no launch that managed settings refuse, whether the administrator wrote them, or

@@ -695,6 +695,14 @@ pub fn unjudged(why: &NoFacts) -> NoLaunch {
     ))
 }
 
+/// Why nothing is launched into `project`, where its files and the folders that they name were not read in time. Nobody knows which
+/// of them gave no answer, and the project is named (the module doc).
+pub fn late(project: &str) -> NoLaunch {
+    NoLaunch::saying(format!(
+        "Hive launched nothing: the files of the project {project}, and the folders that they name, were not read in time. One of them may lie on a drive or a share that gives no answer. Launch again once it does."
+    ))
+}
+
 /// The place of other runs that is being read now (`super::learning`).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Reads {

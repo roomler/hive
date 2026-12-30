@@ -860,8 +860,8 @@ fn a_rule_takes_the_recommendation_on_the_tick_after_thirty_minutes_and_the_item
     assert_eq!(of_kind(&hubbed, "needs_you.answered").len(), 1);
 }
 
-/// A rule asks the disk where each item was asked, and the answer of a hook waits for its job, so the job of a
-/// hook leaves what a rule takes to the tick.
+/// A rule goes by what was read for the tick, and the answer of a hook waits for its job, so the job of a hook leaves what a
+/// rule takes to the tick.
 #[test]
 fn the_job_of_a_hook_leaves_what_a_rule_takes_to_the_tick() {
     let (mut hubbed, clock) = hubbed(true, None);
@@ -3899,7 +3899,7 @@ fn spool(hubbed: &mut Hubbed, ms: u64, seed: u8, point: &str, more: &str, note: 
 
 mod by_the_picture;
 mod confirmed;
-mod folders;
+pub(crate) mod folders;
 mod launched;
 mod sent;
 mod served;

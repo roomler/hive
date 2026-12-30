@@ -95,6 +95,7 @@ mod bytes;
 pub mod command;
 pub mod defined;
 pub mod diagnostics;
+mod disk;
 pub mod ends;
 pub mod export;
 pub mod findings;

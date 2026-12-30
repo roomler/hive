@@ -793,7 +793,7 @@ impl Hive {
     }
 
     /// The daemon starts over the files of the home, and asks the disk for the folders that they name.
-    fn starts_over_files(&mut self) {
+    fn starts_over_files(&mut self) -> Arc<dyn Grounds> {
         let facts = &self.played.hubbed.hub.installation;
         let ids = hive_store::ingest::Home {
             node: facts.node,
@@ -810,7 +810,9 @@ impl Hive {
         );
         let desk = Arc::clone(&self.played.desk);
         let hub = &mut self.played.hubbed.hub;
-        hub.place_workers(desk, watching.grounds(None));
+        let grounds = watching.grounds(None);
+        hub.place_workers(desk, Arc::clone(&grounds));
+        grounds
     }
 
     /// The daemon starts over the files of the home and what the home keeps of a start before.
@@ -2208,7 +2210,14 @@ fn what_was_looked_at_before_a_launch_is_read_by_its_job() {
         fn looks(&self, workspace: WorkspaceId, tier: Option<Tier>) -> Looked {
             let why = tier.map(|tier| format!("{tier:?}"));
             let on = std::collections::BTreeMap::from([("profile".into(), why)]);
-            Looked { workspace, on }
+            Looked {
+                on,
+                ..Looked::nothing_in(workspace)
+            }
+        }
+
+        fn is_of_now(&self, _: &Looked) -> bool {
+            true
         }
     }
     for level in [None, Some(Level::Enforce)] {
@@ -2225,5 +2234,76 @@ fn what_was_looked_at_before_a_launch_is_read_by_its_job() {
         };
         let place = place.expect("the folder of the project");
         assert_eq!(looked.workspace, place.workspace);
+    }
+}
+
+/// What a look before a launch notes: the folders that the files name for the project 3.
+struct Notes {
+    grounds: Arc<dyn Grounds>,
+    here: NodeId,
+    times: AtomicUsize,
+}
+
+impl Notes {
+    fn named(&self) -> Vec<(ProjectId, Folder)> {
+        let folders = self.grounds.folders(project_id(3), self.here).into_iter();
+        folders.map(|one| (project_id(3), one.folder)).collect()
+    }
+}
+
+impl Looks for Notes {
+    fn looks(&self, workspace: WorkspaceId, _: Option<Tier>) -> Looked {
+        self.times.fetch_add(1, Ordering::SeqCst);
+        Looked {
+            named: self.named(),
+            ..Looked::nothing_in(workspace)
+        }
+    }
+
+    fn is_of_now(&self, looked: &Looked) -> bool {
+        looked.named == self.named()
+    }
+}
+
+/// A session ran in another checkout, which the daemon has not read since its start. The look before a launch comes first, and
+/// then that checkout is read for the budgets. Where it holds a project file, that names folders of which the look did not know,
+/// so the look is made once more, and the job does not refuse the launch for what was read for it.
+#[test]
+fn a_launch_is_looked_at_once_more_where_another_checkout_was_read_for_it() {
+    for names in [false, true] {
+        let mut hive = Hive::over(Homely::new("launch-looks-again"), Some(Level::Enforce));
+        let home = hive.played.home.home.folder();
+        let (till, shop) = (home.join("till"), home.join("looked-shop"));
+        for folder in [&till.join("part"), &shop] {
+            std::fs::create_dir_all(folder).expect("a folder of a test");
+        }
+        let declared = format!("[[workspace]]\npath = '{}'\n", shop.display());
+        let file = "projects/shop/web/project.toml";
+        hive.played.home.writes(file, &declares(2, &declared));
+        hive.meets("s2", &till);
+        if names {
+            let part = till.join("part");
+            let declared = format!(
+                "name = \"till\"\n[[workspace]]\npath = '{}'\n",
+                part.display()
+            );
+            let home = &hive.played.home;
+            home.writes("till/.hive/project.toml", &world::declares(3, &declared));
+        }
+        let notes = Arc::new(Notes {
+            grounds: hive.starts_over_files(),
+            here: hive.played.hubbed.hub.installation.node,
+            times: AtomicUsize::new(0),
+        });
+        assert!(notes.named().is_empty(), "the premise: {RULES}");
+        (hive.played.hubbed.hub).looked_at_by(Arc::clone(&notes) as _);
+        let Laid::Read { files, .. } = hive.reads() else {
+            panic!("the files of the project read");
+        };
+        assert_eq!(!notes.named().is_empty(), names, "the premise: {RULES}");
+        let looked = files.looked.expect("somebody looked");
+        assert!(notes.is_of_now(&looked), "{names}: {RULES}");
+        let times = notes.times.load(Ordering::SeqCst);
+        assert_eq!(times, 1 + usize::from(names), "{names}: {RULES}");
     }
 }

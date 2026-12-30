@@ -41,6 +41,8 @@ use hive_store::contract::{MemoryStore, Reader, Store, StoreError, Writer};
 use hive_store::log::writer::{Log, Refused};
 use hive_store::sqlite::{Durability, SqliteStore};
 
+use super::disk::asking_none;
+
 /// The most jobs that wait for the keeper.
 pub const QUEUE: usize = 1024;
 
@@ -169,7 +171,7 @@ impl Keeper for InMemory {
         J: FnOnce(&mut MemoryStore) -> Result<R, StoreError> + Send + 'static,
         D: FnOnce(Result<R, StoreError>) + Send + 'static,
     {
-        let job: Job = Box::new(move |store| done(job(store)));
+        let job: Job = Box::new(move |store| asking_none(|| done(job(store))));
         match self.queue.try_send(Order::Job(job)) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(Busy::Full),
@@ -183,7 +185,7 @@ impl Keeper for InMemory {
         J: FnOnce(&mut MemoryStore) -> Result<R, StoreError> + Send + 'static,
         D: FnOnce(Result<R, StoreError>) + Send + 'static,
     {
-        let job: Job = Box::new(move |store| done(job(store)));
+        let job: Job = Box::new(move |store| asking_none(|| done(job(store))));
         self.queue.send(Order::Job(job)).map_err(|_| Busy::Stopped)
     }
 
@@ -204,6 +206,8 @@ impl Keeper for Log {
         J: FnOnce(&mut SqliteStore) -> Result<R, StoreError> + Send + 'static,
         D: FnOnce(Result<R, StoreError>) + Send + 'static,
     {
+        let job = move |store: &mut SqliteStore| asking_none(|| job(store));
+        let done = move |kept| asking_none(|| done(kept));
         Self::try_run(self, job, done).map_err(|refused| match refused {
             Refused::Full => Busy::Full,
             Refused::Stopped => Busy::Stopped,
@@ -216,6 +220,8 @@ impl Keeper for Log {
         J: FnOnce(&mut SqliteStore) -> Result<R, StoreError> + Send + 'static,
         D: FnOnce(Result<R, StoreError>) + Send + 'static,
     {
+        let job = move |store: &mut SqliteStore| asking_none(|| job(store));
+        let done = move |kept| asking_none(|| done(kept));
         Self::try_run_as(self, durability, job, done).map_err(|refused| match refused {
             Refused::Full => Busy::Full,
             Refused::Stopped => Busy::Stopped,
@@ -228,6 +234,8 @@ impl Keeper for Log {
         J: FnOnce(&mut SqliteStore) -> Result<R, StoreError> + Send + 'static,
         D: FnOnce(Result<R, StoreError>) + Send + 'static,
     {
+        let job = move |store: &mut SqliteStore| asking_none(|| job(store));
+        let done = move |kept| asking_none(|| done(kept));
         Self::run_as(self, durability, job, done).map_err(|_| Busy::Stopped)
     }
 
@@ -416,6 +424,7 @@ mod tests {
     use hive_store::sqlite::local::Roots;
     use hive_testkit::runner::home::Home as TestHome;
 
+    use super::super::disk::is_a_job;
     use super::*;
 
     /// The wait of a test for the thread of the keeper, a channel timeout: far past what a job
@@ -531,6 +540,49 @@ mod tests {
             "the answer of a job that panicked is dropped without a call"
         );
         running.stop().expect("the keeper stops");
+    }
+
+    /// Every way into `keeper` runs its job, and what is called behind it, as work that asks no disk.
+    fn asks_no_disk<K: Keeper>(keeper: &K, name: &str) {
+        let (says, said) = mpsc::channel();
+        for way in ["try_run", "try_run_as", "run_as"] {
+            let of_the_job = says.clone();
+            let behind = says.clone();
+            let job = move |_: &mut K::Writer| {
+                let _ = of_the_job.send(is_a_job());
+                Ok(())
+            };
+            let done = move |_: Result<(), StoreError>| {
+                let _ = behind.send(is_a_job());
+            };
+            match way {
+                "try_run" => keeper.try_run(job, done),
+                "try_run_as" => keeper.try_run_as(Durability::Written, job, done),
+                _ => keeper.run_as(Durability::Written, job, done),
+            }
+            .expect("the job is taken");
+            for of in ["the job", "what is called behind it"] {
+                assert_eq!(said.recv_timeout(WAIT), Ok(true), "{name}, {way}: {of}");
+            }
+        }
+        assert!(!is_a_job(), "this thread runs none");
+    }
+
+    #[test]
+    fn every_job_of_a_keeper_is_one_that_asks_no_disk() {
+        let (keeper, running) = started(QUEUE);
+        asks_no_disk(&keeper, "InMemory in crates/hive/src/daemon/keep.rs");
+        running.stop().expect("the keeper stops");
+        let home = TestHome::new("keeper-asks-none").expect("a home of the test");
+        let clock = SimulatedClock::new(Timestamp::MIN);
+        let made = draw(&clock, &SeededEntropy::new(7)).expect("seeded entropy draws");
+        let roots = Roots::of_this_process();
+        let opened = SqliteStore::open(home.folder(), made, &roots, crate::cli::db::pause());
+        let store = opened.expect("the store of the test opens").store;
+        let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer starts");
+        asks_no_disk(&log, "Log in crates/hive/src/daemon/keep.rs");
+        let stopped = running.stop().and_then(SqliteStore::close);
+        stopped.expect("the writer stops and the store closes");
     }
 
     /// The writer thread of the store on SQLite refuses as every keeper refuses: a job past its

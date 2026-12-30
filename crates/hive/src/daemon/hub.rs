@@ -249,7 +249,7 @@ use hive_store::contract::{
     StoreError,
 };
 use hive_store::ingest::attribute::{Declarations, NoDeclarations};
-use hive_store::ingest::places::{Disk, Resolve};
+use hive_store::ingest::places::Resolve;
 use hive_store::ingest::{Around, Given as Handed, Ingest, NotTaken, Seen as SeenSession};
 use hive_store::log::fold::{FoldedRead, Key, Mark, Row};
 use hive_store::log::follow::{Followers, Mended, Reached as CaughtUp, Twice, catch_up_mended};
@@ -284,6 +284,7 @@ use super::ahead::{Ahead, Pages};
 use super::defined::Unfiled;
 use super::defined::moves::Moves;
 use super::diagnostics::Diagnostics;
+use super::disk::FoldersOnDisk;
 use super::ends::{Ends, Gone, KeptEnd, needed};
 use super::findings::{Found as Findings, Recorded};
 use super::holder::{self, Whose};
@@ -297,7 +298,7 @@ use super::inbox::send::{HeldSessions, Now, Sends};
 use super::inbox::sender::{
     self, Commanded, Confirms, Learns, NotThePersons, Persons, Sender, Sessions, UNASKED,
 };
-use super::inbox::serve::Shown;
+use super::inbox::serve::{CONFIRMS, Shown};
 use super::inbox::uninterrupted::{self, NotInterrupted};
 use super::inbox::unstopped::{self, NotStopped, Still};
 use super::inbox::{self as items, Unwritten};
@@ -546,6 +547,11 @@ pub struct Hub<S: Store> {
     steered: Option<Box<dyn Serve>>,
     /// What looks at the folder and the profiles of a launch before its job, once the part runs that launches.
     looks: Option<Arc<dyn laid::Looks>>,
+    /// How many confirmations of the standing rules have their folders asked for now.
+    confirms: Arc<AtomicUsize>,
+    /// What ends the wait for those folders in a test, in the place of the time.
+    #[cfg(test)]
+    confirms_until: Option<Hand>,
     /// How long the start of the daemon took ([`Hub::started_in`]).
     start_took: Option<Duration>,
     /// Whether the person turned steer off in this daemon ([`Hub::steer`]). An answer of the person or of
@@ -2010,7 +2016,7 @@ fn secrets_told(
 /// withdrawal of those about the requests of `refusal`, which the shim of the input refused, then
 /// what falls due, and then, where `by_tick` says that the job is the one of the tick, what the standing
 /// rules take, the last two at the time of the clock of the daemon, whatever time the hook of the job
-/// states. A rule asks the disk where each item was asked, so no hook waits for that. Each goes through
+/// states. A rule goes by what was read for the tick, so no hook waits for that. Each goes through
 /// the ingest and catches the writer's views up after it, so that what falls due reads the items just
 /// raised, and no item that was just withdrawn expires or is taken by a rule. It gives what it appended,
 /// which is nothing where the setting is off.
@@ -2628,7 +2634,7 @@ where
                 .declarations
                 .unwrap_or_else(|| Arc::new(NoDeclarations)),
             checkouts: None,
-            resolve: Arc::new(Disk),
+            resolve: Arc::new(FoldersOnDisk),
             folders: None,
             gone: BTreeMap::new(),
             placing: None,
@@ -2661,6 +2667,9 @@ where
             serves: parts::serves(),
             steered: None,
             looks: None,
+            confirms: Arc::default(),
+            #[cfg(test)]
+            confirms_until: None,
             start_took: None,
             withdrawn: Arc::default(),
             handed: Vec::new(),
@@ -3219,8 +3228,15 @@ where
     pub fn handle_of(&mut self, request: &Request<'_>, sender: &Sender) -> Answer {
         let since = self.since_now();
         let mut ready = Ready::default();
+        let asked = Asked {
+            method: request.method,
+            path: request.path,
+            headers: request.headers,
+        };
+        let falls = self.reads_falls(&asked).map(|falls| Arc::new(falls.read()));
         let served = loop {
-            match self.serve_ready(request, since, None, (ready, sender)) {
+            let origin = Origin::Posted(since, None, falls.as_ref(), None, sender);
+            match self.serve_looking(request, origin, ready) {
                 Ok(served) => break served,
                 Err(wanted) => ready = wanted.read(),
             }
@@ -4288,9 +4304,39 @@ where
         })
     }
 
+    /// The folders to be asked for before the hub takes the confirmation of the standing rules that `asked` asks for, with no lock
+    /// held (`placing/laid.rs`). `None` for any other request, for one that the door refuses, and where none is confirmed yet.
+    pub fn reads_falls(&self, asked: &Asked<'_>) -> Option<laid::Falls> {
+        let passed = admit(&self.door, asked).ok()?;
+        let Reached::Credential { route, .. } = passed.reach() else {
+            return None;
+        };
+        let falling = (route.id == CONFIRMS.2).then(|| self.confirming.now().falling())?;
+        let places = Arc::clone(&self.resolve);
+        #[cfg_attr(
+            not(test),
+            expect(unused_mut, reason = "a test ends the wait by its hand")
+        )]
+        let mut falls = laid::Falls::counted(falling?, places, &self.confirms);
+        #[cfg(test)]
+        falls.hand.clone_from(&self.confirms_until);
+        Some(falls)
+    }
+
+    /// From now on a job of the writer that asks the disk panics, as in a debug build (`disk.rs`).
+    #[cfg(test)]
+    pub(crate) fn asks_no_disk(&mut self) {
+        let held = |_: &mut S| {
+            super::disk::is_held_here();
+            Ok(())
+        };
+        self.on_the_writer(held).expect("the writer runs the job");
+    }
+
     /// No time ends the wait for a reading ahead from now on, but `hand` does.
     #[cfg(test)]
     pub(crate) fn reads_ahead_until(&mut self, hand: Hand) {
+        self.confirms_until = Some(hand.clone());
         if let Some(placing) = &mut self.placing {
             placing.hand = Some(hand);
         }
@@ -4556,6 +4602,7 @@ where
                         sanitizer: &self.sanitizer,
                         entropy: &self.entropy,
                         sends: self.sends.as_ref(),
+                        falls: origin.laid().and_then(|laid| laid.falls()),
                     },
                     budgets: setting::Shown {
                         told: one_of(&followers),

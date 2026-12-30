@@ -523,10 +523,10 @@ use hive_core::id::SessionId;
 use hive_core::time::Timestamp;
 use hive_orch::timers::drive::{Answer as JobAnswer, Outside};
 use hive_orch::timers::plan::LOOK_EVERY;
-use hive_registry::file::{Disk as FilesOnDisk, Files, Whose as WhoseLinks};
+use hive_registry::file::{Files, Whose as WhoseLinks};
 use hive_store::contract::{Reader, Store, StoreError};
 use hive_store::ingest::Ingest;
-use hive_store::ingest::places::{Disk, Resolve};
+use hive_store::ingest::places::Resolve;
 use hive_store::log::writer::{GROUP_MOST, Log, Running};
 use hive_store::sqlite::local::Roots;
 use hive_store::sqlite::{OpenError, Opened, SqliteStore};
@@ -537,6 +537,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use super::command;
 use super::defined::{Defined, OfFiles, Watching};
 use super::diagnostics::Diagnostics;
+use super::disk::{FilesOnDisk, FoldersOnDisk};
 use super::ends::Ends;
 use super::holder::{self, Connection, OwnEnd};
 use super::home::{
@@ -552,6 +553,7 @@ use super::ids;
 use super::inbox::Looked;
 use super::inbox::confirmed::Declares;
 use super::inbox::sender::{Sender, UNASKED};
+use super::inbox::serve::CONFIRMS;
 use super::keep::QUEUE_OF_JOBS;
 use super::kept::{self, KEPT_FILE, Kept, Took, read_kept, write_kept};
 use super::launching::OfThisHome;
@@ -912,7 +914,7 @@ fn start_from(
                 home_ids,
                 Arc::clone(&clock),
                 Arc::new(FilesOnDisk),
-                Arc::new(Disk),
+                Arc::new(FoldersOnDisk),
                 std::env::home_dir(),
             )
             .keeping(&diagnostics, || Box::new(opened.store.reader()));
@@ -4965,12 +4967,11 @@ fn person_of(home: &Path, watching: Option<&Watching>) -> Person {
 
 /// The picture of the disk of this node, which is that of `person`.
 fn picture_of(person: Person, clock: &Arc<dyn Clock>) -> Picture {
-    let files = Arc::new(hive_registry::file::Disk);
     // Of the folder of a session nothing is needed but where it lies, which whoever looks asks for himself.
     let nothing_else = Arc::new(|_: &Path, _: &dyn Files, _: &dyn Resolve| ());
     Picture::new(
-        files,
-        Arc::new(Disk),
+        Arc::new(FilesOnDisk),
+        Arc::new(FoldersOnDisk),
         nothing_else,
         person,
         Arc::clone(clock),
@@ -4981,7 +4982,8 @@ fn picture_of(person: Person, clock: &Arc<dyn Clock>) -> Picture {
 /// which the rules ask the router: read before the hub takes the hook, on a thread that may block and
 /// with no lock held (`placing/laid.rs`). What is not read in the time that the hook has, which came at `since`,
 /// is late: the rules answer without it. The hub reads no file by itself. So it is for a launch, which waits
-/// for its files as long as [`laid::LAUNCH_WAITS`] says.
+/// for its files as long as [`laid::LAUNCH_WAITS`] says, and for a confirmation of the standing rules, which waits as long
+/// for its folders.
 async fn read_ahead<S>(
     hub: &Arc<Mutex<Hub<S>>>,
     owned: &Arc<Owned>,
@@ -5011,6 +5013,18 @@ where
             hub.reads_launch(&asked, &body)
         };
         on_the_hub(hub, reads).await??
+    } else if (owned.method.as_str(), owned.path.as_str()) == (CONFIRMS.0, CONFIRMS.1) {
+        let owned = Arc::clone(owned);
+        let reads = move |hub: &mut Hub<S>| {
+            hub.reads_falls(&Asked {
+                method: &owned.method,
+                path: &owned.path,
+                headers: &owned.headers(),
+            })
+        };
+        let falls = on_the_hub(hub, reads).await??;
+        let deadline = falls.deadline();
+        return Some(read_within(move |_| falls.read(), deadline).await);
     } else {
         return None;
     };
@@ -5018,15 +5032,22 @@ where
     let Some(reading) = ahead.reading else {
         return Some(Arc::new(Laid::Late));
     };
+    Some(read_within(move |so_far| reading.read(so_far), deadline).await)
+}
+
+/// What `reads` gives on a thread that may block, or what it has by `deadline`.
+async fn read_within(
+    reads: impl FnOnce(&SoFar) -> Laid + Send + 'static,
+    deadline: Deadline,
+) -> Arc<Laid> {
     let so_far = SoFar::default();
     let told = so_far.clone();
-    let read = tokio::task::spawn_blocking(move || reading.read(&told));
-    let laid = tokio::select! {
+    let read = tokio::task::spawn_blocking(move || reads(&told));
+    Arc::new(tokio::select! {
         biased;
         read = read => read.unwrap_or(Laid::Late),
         () = deadline => so_far.taken(),
-    };
-    Some(Arc::new(laid))
+    })
 }
 
 /// Serves the request `owned` with its body `body` on the hub: what the hub served, or the task
@@ -6612,6 +6633,7 @@ mod tests {
     mod aside;
     mod came;
     mod closed_folder;
+    mod confirmed;
     #[cfg(unix)]
     mod keyed;
     mod once;
@@ -15316,6 +15338,7 @@ mod tests {
             let key = key_of_the_hooks(&started);
             let (stop, served) = serving_within(started, bounds);
             taken(&home);
+            lock(&hub).asks_no_disk();
             Self {
                 home,
                 clock,
@@ -15698,6 +15721,11 @@ mod tests {
         assert_eq!(begins.recv_timeout(WAIT), Ok(true), "a read begins");
         let read = answer(&asked);
         assert!(read.contains("were not read in time"), "{read}");
+        assert!(
+            read.contains("the files of the project web, ")
+                && read.contains("Launch again once it does"),
+            "it names the project and says what to do: {read}"
+        );
         go.send(()).expect("the read still waits");
         stop_serving(over.stop, &over.served);
     }

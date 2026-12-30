@@ -99,13 +99,13 @@ use hive_orch::inbox::record::Inbox;
 use hive_orch::inbox::source::is_question;
 use hive_orch::inbox::way::{Way, way};
 use hive_store::contract::{Appended, Sanitizer, StoreError};
-use hive_store::ingest::places::Disk;
 use hive_store::projections::tree::Tree;
 use uuid::Uuid;
 
 use super::confirmed::Confirming;
 use super::send::{Looked, Sends};
 use super::{Around, Standing, Unwritten, Words, event};
+use crate::daemon::disk::FoldersOnDisk;
 use crate::daemon::parts::Serve;
 use crate::daemon::served::{Aside, Beside, Command, Decided, Deciding, Reading, Reply, Serving};
 
@@ -136,7 +136,13 @@ pub struct Shown<'a> {
     pub entropy: &'a Arc<dyn Entropy>,
     /// The answers on their way into the sessions, where a part takes them.
     pub sends: Option<&'a Sends>,
+    /// The folders that a confirmation takes from a project, as the disk said before the hub was asked, or `None` where it gave
+    /// no answer in time.
+    pub falls: Option<&'a [FallingFolder]>,
 }
+
+/// The method, the path and the id of the route that confirms the standing rules.
+pub const CONFIRMS: (&str, &str, &str) = ("POST", "/v1/inbox/rules/confirm", "inbox.rules.confirm");
 
 /// The routes of the inbox.
 #[derive(Default)]
@@ -201,7 +207,7 @@ fn answered(
                 return Ok(Reply::Whole(json(200, &declared)));
             };
             Ok(Reply::Aside(Aside::new(move || {
-                declared.item.falls = falling.told(&Disk);
+                declared.item.falls = falling.told(&FoldersOnDisk);
                 Beside::Whole(json(200, &declared))
             })))
         }
@@ -773,6 +779,9 @@ const SEEN_ANOTHER: &str = "Another confirmation of the rules is in force than t
 /// Why a confirmation is not taken whose sender was shown other folders that fall, or none.
 const FALLS_ELSEWHERE: &str = "This confirmation names other folders than those that it takes from a project now, or another project for one of them: read the rules again.";
 
+/// Why a confirmation is not taken where a drive gave no answer for a folder that it takes from a project.
+const NO_ANSWER: &str = "This confirmation takes a folder from a project, and the disk did not say in time what stands there, so nobody can say which rules would answer there. Nothing is confirmed. Bring the drive of that folder back, read the rules again and confirm them then.";
+
 /// Why no confirmation is taken where none would count.
 const NEVER_COUNTS: &str = "The log holds an event about the standing rules that this version of Hive does not read and that does not say when it happened, so no confirmation written by it would count: update Hive.";
 
@@ -825,7 +834,13 @@ fn confirm(serving: &Serving<'_>, request: &ConfirmRulesRequest) -> Result<Reply
     let (sanitizer, entropy) = (Arc::clone(shown.sanitizer), Arc::clone(shown.entropy));
     let conflict = problem(&Problem::new(ErrorCode::CommandConflict, CONFLICT), &[]);
     let known = shown.confirming.last();
-    let (falling, falls) = (shown.confirming.falling(), request.falls.clone());
+    // The hash of the rules says nothing of the disk, and the person read what it said then. The disk was asked again before the
+    // hub was: every session waits for this job, and a drive that gives no answer would hold up all of them.
+    let fall_now = match shown.confirming.falling() {
+        Some(_) => shown.falls,
+        None => Some(&[][..]),
+    };
+    let falls_as_read = fall_now.map(|now| FallingFolder::reference(now) == request.falls);
     Ok(Reply::Command(Command::deciding(
         move |deciding| {
             if let Some(refusal) = refusal {
@@ -842,15 +857,13 @@ fn confirm(serving: &Serving<'_>, request: &ConfirmRulesRequest) -> Result<Reply
                 let other = Problem::new(ErrorCode::CommandConflict, SEEN_ANOTHER);
                 return Ok(Decided::Refused(problem(&other, &[])));
             }
-            // The hash of the rules says nothing of the disk, and the person read what it said then. Nothing
-            // bounds how long a drive of this machine takes that does not answer (`docs/concepts/needs-you.md`,
-            // Standing rules).
-            let fall_now = falling
-                .map(|falling| falling.told(&Disk))
-                .unwrap_or_default();
-            if FallingFolder::reference(&fall_now) != falls {
-                let other = Problem::new(ErrorCode::CommandConflict, FALLS_ELSEWHERE);
-                return Ok(Decided::Refused(problem(&other, &[])));
+            let refused = match falls_as_read {
+                Some(true) => None,
+                Some(false) => Some((ErrorCode::CommandConflict, FALLS_ELSEWHERE)),
+                None => Some((ErrorCode::CommandRefused, NO_ANSWER)),
+            };
+            if let Some((code, why)) = refused {
+                return Ok(Decided::Refused(problem(&Problem::new(code, why), &[])));
             }
             let at = match counts {
                 Counts::Always => Some(at),

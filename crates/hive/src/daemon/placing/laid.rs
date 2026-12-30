@@ -43,6 +43,10 @@
 //! on which the launch may be placed, since a look may go through thousands of files. The job takes the answer for
 //! the profile on which it placed the launch ([`Looked`]).
 //!
+//! **A confirmation of the standing rules** has its folders asked for in the same way ([`Falls`]): those that it takes from a
+//! project, at each of which another rule may answer then. The person waits as long as for a launch, and where a drive gave no
+//! answer by then, nothing is confirmed.
+//!
 //! **The places of the other runs keep no call from its judge.** Where they are not read in that time, or
 //! another reading is at them, the router judges the worker by what is known ([`SoFar`]), and the coordinator
 //! reads that the budgets may lack what was spent there.
@@ -53,10 +57,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use hive_api::contract::inbox::FallingFolder;
 use hive_core::id::{ExternalId, NodeId, ProjectId, RunId, WorkspaceId};
 use hive_core::place::Folder;
 use hive_core::placement::Tier;
 use hive_store::contract::Reader;
+use hive_store::ingest::places::Resolve;
 use hive_store::projections::tree::places::Place;
 use serde::Deserialize;
 
@@ -66,6 +72,7 @@ use super::learning::Learning;
 use super::step::{ASKED, config_of};
 use super::types::Types;
 use super::worker::NoFacts;
+use crate::daemon::inbox::confirmed::Falling;
 use crate::daemon::sources::Deadline;
 #[cfg(test)]
 use crate::daemon::sources::Hand;
@@ -132,7 +139,8 @@ impl Call {
 /// The method, the path and the id of the route that launches a session.
 pub const LAUNCHES: (&str, &str, &str) = ("POST", "/v1/sessions", "sessions.launch");
 
-/// How long a launch waits for what the files of its project say. The person waits for its answer.
+/// How long a launch waits for what the files of its project say, and a confirmation of the standing rules for its folders. The
+/// person waits for its answer.
 pub const LAUNCH_WAITS: Duration = Duration::from_secs(5);
 
 /// The most readings that are under way at once. One that hangs, as on a disk that is away, holds a thread
@@ -160,6 +168,9 @@ pub trait Looks: Send + Sync {
     /// Whether one may on each profile on which a launch into `workspace` may be placed. `tier` is the one that the
     /// person named. It reads the disk.
     fn looks(&self, workspace: WorkspaceId, tier: Option<Tier>) -> Looked;
+
+    /// Whether the project files name the folders still that they named at that look. It asks no disk.
+    fn is_of_now(&self, looked: &Looked) -> bool;
 }
 
 /// What a look before a launch found.
@@ -167,9 +178,94 @@ pub trait Looks: Send + Sync {
 pub struct Looked {
     /// The workspace in which it looked.
     pub workspace: WorkspaceId,
+    /// The folders that the project files named as it looked, each with its project. A job that meets files which name others
+    /// goes by no such look.
+    pub named: Vec<(ProjectId, Folder)>,
+    /// Its folder, with the project whose file names it first, or `None` where no file on this node names one.
+    pub folder: Option<LaunchedIn>,
+    /// The folders that the files name for a profile and that are not there.
+    pub gone: BTreeSet<PathBuf>,
     /// Of each profile, by its folder, why no session may start on it there, in words for the person, or `None`
     /// where one may.
     pub on: BTreeMap<PathBuf, Option<String>>,
+}
+
+impl Looked {
+    /// One in `workspace` that found nothing.
+    pub fn nothing_in(workspace: WorkspaceId) -> Self {
+        Self {
+            workspace,
+            named: Vec::new(),
+            folder: None,
+            gone: BTreeSet::new(),
+            on: BTreeMap::new(),
+        }
+    }
+}
+
+/// The folder of a launch, as the look before it found it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LaunchedIn {
+    /// The project whose file names it.
+    pub project: ProjectId,
+    /// Its path.
+    pub path: PathBuf,
+    /// What stands there now.
+    pub stands: LaunchStands,
+}
+
+/// What stands now at the path of the folder of a launch, which was asked for when the files were read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LaunchStands {
+    /// That folder.
+    Itself,
+    /// Another one, to which a link leads.
+    Another,
+    /// None.
+    Nothing,
+}
+
+/// The folders that a confirmation of the standing rules takes from a project, to be asked for.
+pub struct Falls {
+    falling: Falling,
+    /// The disk that is asked.
+    pub places: Arc<dyn Resolve>,
+    /// `None` where too many readings are under way.
+    under_way: Option<UnderWay>,
+    /// What ends the wait of a test in the place of the time.
+    #[cfg(test)]
+    pub hand: Option<Hand>,
+}
+
+impl Falls {
+    /// Those of `falling` on the disk `places`, as one of the readings that `count` counts.
+    pub fn counted(falling: Falling, places: Arc<dyn Resolve>, count: &Arc<AtomicUsize>) -> Self {
+        let (one, fits) = UnderWay::one_of(count);
+        Self {
+            falling,
+            places,
+            under_way: fits.then_some(one),
+            #[cfg(test)]
+            hand: None,
+        }
+    }
+
+    /// The end of the wait for them, from now on.
+    pub fn deadline(&self) -> Deadline {
+        #[cfg(test)]
+        if let Some(hand) = &self.hand {
+            return hand.deadline();
+        }
+        Deadline::after(LAUNCH_WAITS)
+    }
+
+    /// Asks the disk for them.
+    pub fn read(self) -> Laid {
+        match self.under_way {
+            Some(_under_way) => Laid::Falls(self.falling.told(self.places.as_ref())),
+            None => Laid::Late,
+        }
+    }
 }
 
 /// Where the work runs whose files are to be read.
@@ -317,8 +413,11 @@ impl Reading {
             return Laid::Unknown { place, why };
         }
         let looks = self.looks.zip(place.as_ref());
-        let looked =
-            looks.map(|((looks, tier), place)| Arc::new(looks.looks(place.workspace, tier)));
+        let look = || {
+            let ((looks, tier), place) = looks.as_ref()?;
+            Some(Arc::new(looks.looks(place.workspace, *tier)))
+        };
+        let looked = look();
         let others = self
             .learning
             .and_then(|learning| learning.but_for(place.as_ref(), &stands));
@@ -345,6 +444,15 @@ impl Reading {
             if learnt.is_some() {
                 // What stands for the place knows the checkouts of every other one that was read then.
                 files.stands = self.grounds.stands(Some(&stood));
+            }
+            // A checkout that was read for them may hold a project file, which names folders that the look did not know. The job
+            // would refuse the launch for that, though nobody changed a file.
+            let is_of_now = |looked: &Looked| {
+                let looks = looks.as_ref();
+                looks.is_none_or(|((looks, _), _)| looks.is_of_now(looked))
+            };
+            if !files.looked.as_deref().is_none_or(is_of_now) {
+                files.looked = look();
             }
         }
         Laid::Read {
@@ -430,6 +538,8 @@ pub enum Laid {
     Late,
     /// No folder is one to launch in, and why.
     Nowhere(NoLaunch),
+    /// The folders that a confirmation of the standing rules takes from a project ([`Falls`]).
+    Falls(Vec<FallingFolder>),
 }
 
 impl Laid {
@@ -438,7 +548,7 @@ impl Laid {
         match self {
             Self::Read { place: of, .. } | Self::Unknown { place: of, .. } => of.as_ref() == place,
             Self::Late => true,
-            Self::Nowhere(_) => false,
+            Self::Nowhere(_) | Self::Falls(_) => false,
         }
     }
 
@@ -451,7 +561,15 @@ impl Laid {
         match self {
             Self::Read { files, .. } => Ok(files.as_ref()),
             Self::Unknown { why, .. } => Err(why.clone()),
-            Self::Late | Self::Nowhere(_) => Err(NoFacts::Late),
+            Self::Late | Self::Nowhere(_) | Self::Falls(_) => Err(NoFacts::Late),
+        }
+    }
+
+    /// The folders that a confirmation takes from a project, where they were asked for.
+    pub fn falls(&self) -> Option<&[FallingFolder]> {
+        match self {
+            Self::Falls(falls) => Some(falls),
+            _ => None,
         }
     }
 }

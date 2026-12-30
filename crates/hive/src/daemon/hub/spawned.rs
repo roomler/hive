@@ -642,8 +642,16 @@ impl Spawned {
             Some(Laid::Nowhere(no)) => return Ok(Became::refused_as(Kind::Folder, no.clone())),
             other => {
                 let why = other.and_then(|laid| laid.files().err());
-                let why = why.unwrap_or(NoFacts::Late);
-                return Ok(Became::refused_as(Kind::Unjudged, unjudged(&why)));
+                let no = match why.unwrap_or(NoFacts::Late) {
+                    NoFacts::Late => {
+                        let trees = taken.world.projects.iter().flat_map(|(_, tree)| tree);
+                        let projects: Vec<Project> =
+                            trees.chain(&taken.projects).cloned().collect();
+                        launch::late(&name_of(asked.project, &projects))
+                    }
+                    why => unjudged(&why),
+                };
+                return Ok(Became::refused_as(Kind::Unjudged, no));
             }
         };
         let desk = &self.placing.desk;
