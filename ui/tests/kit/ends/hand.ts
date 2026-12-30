@@ -18,6 +18,7 @@ export class Hand implements Machine {
   now(): number {
     return this.#now;
   }
+  tells(): void {}
   say(what: string): void {
     this.said.push(what);
   }

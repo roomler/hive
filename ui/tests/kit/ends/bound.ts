@@ -23,11 +23,18 @@
 // The start of a browser has a bound of its own within that of the flow, `START_MS`, and is tried once
 // more (`Bound.starts`).
 //
-// A flow that never gives the process its turn, as an endless loop with no `await`, is not ended by this.
+// Where the process began under a debugger, no flow has a bound, since a flow that is held at a breakpoint
+// stands on purpose.
+//
+// A flow that never gives the process its turn, as an endless loop with no `await` or a call of the system
+// that does not come back, holds this bound as well. A thread of its own ends it (`./watch.ts`).
 
 import { writeSync } from "node:fs";
+import { url } from "node:inspector";
 import { after, afterEach, beforeEach } from "node:test";
 import { inspect } from "node:util";
+
+import { type News, watch } from "./watch.ts";
 
 /** The bound of a flow, in milliseconds. The slowest flow takes 72 s in every engine, most of which it
  * waits on purpose, and the slowest of the others takes 50 s on a hosted runner of Windows. So the bound
@@ -45,6 +52,10 @@ export const START_MS = 30_000;
 /** The number of flows that are cut in one run before the run ends. */
 export const CUTS = 3;
 
+/** How long the flows may give their process no turn, in milliseconds: until a flow that does give it
+ * would have been cut, and the process ended. `HIVE_STILL_MS` sets it for the test of the watch. */
+const STILL_MS = Number(process.env.HIVE_STILL_MS ?? FLOW_MS + CUT_MS);
+
 /** What the bound needs of the process. */
 export interface Machine {
   /** Calls `act` once in `ms` milliseconds, where something else keeps the process alive for as long, and gives
@@ -52,14 +63,26 @@ export interface Machine {
   in(ms: number, act: () => void): () => void;
   /** The time since some moment, in milliseconds. */
   now(): number;
+  /** Is told of each flow and each step as it begins, and why a flow was red. */
+  tells(news: News): void;
   /** Says a sentence at once. */
   say(what: string): void;
   /** Ends the process with 1. */
   end(): void;
 }
 
+/** Whether a debugger may hold the flows. */
+const HELD = url() !== undefined;
+
+/** Tells the watch, which begins with the first flow. */
+let watched: ((news: News) => void) | null = null;
+
 const OWN: Machine = {
+  tells(news) {
+    if (!HELD) (watched ??= watch(STILL_MS))(news);
+  },
   in(ms, act) {
+    if (HELD) return () => undefined;
     const timer = setTimeout(act, ms);
     timer.unref();
     return () => clearTimeout(timer);
@@ -122,6 +145,7 @@ export class Bound {
     this.#begun = 0;
     this.#last = "none";
     this.#cut = null;
+    this.#machine.tells({ flow, step: this.#last });
     this.#off = this.#machine.in(FLOW_MS, () => this.#runsOut());
   }
 
@@ -129,7 +153,11 @@ export class Bound {
    * flow was cut, so that it is red whatever it waited for. */
   ends(part = "", error?: unknown): void {
     const cut = this.#cut;
-    if (cut === null && error !== undefined && error !== null) this.#reds.push(`The flow ${JSON.stringify(part)} was red: ${inspect(error)}`);
+    if (cut === null && error !== undefined && error !== null) {
+      const red = `The flow ${JSON.stringify(part)} was red: ${inspect(error)}`;
+      this.#reds.push(red);
+      this.#machine.tells({ red });
+    }
     this.#depth -= 1;
     if (this.#depth === 0) {
       this.#off();
@@ -163,6 +191,7 @@ export class Bound {
     const shown = name.length > NAME ? `${name.slice(0, NAME)}…` : name;
     this.#begun += 1;
     this.#last = shown;
+    if (this.#flow !== null) this.#machine.tells({ flow: this.#flow, step: shown });
     return new Promise<T>((done, fail) => {
       const step: Step = { name: shown, since: this.#machine.now(), fail };
       this.#steps.add(step);

@@ -1,9 +1,11 @@
 // Flows that stand, for the test of their bound (`./bound.test.ts`), which runs this file in a process
 // of its own with the timers in the hand of the test: a flow moves them on once it stands. The mock is
 // its stand-in, and no browser runs. `HIVE_STOOD` says which flows run: `goes-on`, `elsewhere`, `every`
-// or `left-open`.
+// or `left-open`, or `loops` or `blocks`, where a flow gives the process no turn, or `held`, where the
+// process runs under a debugger.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createServer } from "node:net";
 import { mock as made, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -54,10 +56,38 @@ async function closes(): Promise<void> {
   await server.stop();
 }
 
-if (what !== "goes-on") {
+if (what !== "goes-on" && what !== "held") {
   test("an ordinary flow is red", () => assert.fail("the words of an ordinary red flow"));
 }
-test("a flow waits for the mock", tells);
+
+if (what === "held") {
+  let threads = 0;
+  process.on("worker", () => (threads += 1));
+  test("a flow is held longer than its bound", async () => {
+    made.timers.tick(FLOW_MS);
+    made.timers.tick(CUT_MS);
+    await new Promise((done) => setImmediate(done));
+    assert.equal(threads, 0, "no thread watches it");
+  });
+}
+
+if (what === "loops" || what === "blocks") {
+  test("a flow gives no turn", async () => {
+    const server = await mock("stand-in", parts("--deaf"));
+    void server.tell!("a line without an answer");
+    try {
+      // The program ends with the watch. The limit is for the case that it does not.
+      if (what === "blocks") execFileSync(process.execPath, ["-e", "setInterval(() => undefined, 1e6)"], { stdio: ["ignore", "ignore", "inherit"], windowsHide: true, timeout: 60_000 });
+    } finally {
+      // Also once the program was ended, so that the process does not end but by the watch.
+      (function loops() {
+        for (;;);
+      })();
+    }
+  });
+}
+
+if (what !== "held") test("a flow waits for the mock", tells);
 
 if (what === "every") test("a flow waits for the start of the mock", starts);
 if (what === "goes-on" || what === "every") test("a flow waits on its own and then only closes", closes);
