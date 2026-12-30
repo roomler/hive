@@ -37,16 +37,19 @@
 //!    Where no answer comes, the daemon may have taken the launch, and a second one would be a second session
 //!    on the same files. So the command says that nobody knows it and where to look ([`MAY_STAND`]), as it
 //!    does of a prompt.
+//! 7. Once the launch is recorded the command follows it for a short time, and says whether the session started,
+//!    and on which model it runs where that is not the one of the question (`started.rs`).
 //!
 //! What the question says of the tier is what the files say, and no promise: a budget can lower it or refuse
-//! the session, and `hive why` shows what was decided. The words of the API name a workspace by an id that
-//! is made of the node and the folder, and no path.
+//! the session. No route says before the launch what the budgets would leave of it. The words of the API name
+//! a workspace by an id that is made of the node and the folder, and no path.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use hive_api::contract::command::Accepted;
 use hive_api::contract::door::BODY_MOST;
@@ -56,12 +59,13 @@ use hive_core::id::{ProjectId, SessionId, WorkspaceId};
 use hive_core::placement::Tier;
 use hive_registry::file::{Disk as FilesOnDisk, Files};
 use hive_registry::registry::Snapshot;
-use hive_router::contract::{For, Policy, Request};
+use hive_router::contract::{For, Request};
 use hive_router::rules::matcher::matched;
 use hive_router::shadow::writer::OfRoutes;
 
 use super::brought::{Brought, LINES, Nowhere};
 use super::session::{Daemon, confirmed, sent};
+use super::started::{self, follow};
 use crate::cli::client::{Client, Commanded};
 use crate::cli::code::Code;
 use crate::cli::look::{self, Look, named};
@@ -71,6 +75,7 @@ use crate::daemon::defined::{OfFiles, ProjectFolder, folder_there, path_of};
 use crate::daemon::ids::read_ids;
 use crate::daemon::launched::said::NO_YES;
 use crate::daemon::launched::spawn::{POLICY, policy_under};
+use crate::daemon::sources::pause;
 use crate::doctor::machine::{Machine as _, Real};
 
 /// The words of the tiers, as the files write them.
@@ -128,6 +133,8 @@ pub struct Here<'a> {
     /// Whether a terminal shows the question and gives the answer, so that a person may have read the one and
     /// typed the other.
     pub is_terminal: bool,
+    /// Waits between two looks at the session that was launched.
+    pub pause: &'a dyn Fn(Duration),
 }
 
 /// Runs the command with the words of `call`, against the daemon of its home.
@@ -147,6 +154,7 @@ pub fn run(call: &mut Call<'_, '_>) -> Code {
         managed: Real.managed_settings(),
         policy: &|| policy_under(POLICY),
         is_terminal: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+        pause: &pause,
     };
     match Client::find(call.home) {
         Ok(client) => launch(call, &client, &here),
@@ -155,7 +163,7 @@ pub fn run(call: &mut Call<'_, '_>) -> Code {
 }
 
 /// Says `words` on the standard error, and gives `code`.
-fn said(call: &mut Call<'_, '_>, words: &str, code: Code) -> Code {
+pub(super) fn said(call: &mut Call<'_, '_>, words: &str, code: Code) -> Code {
     let command = call.command();
     let _ = writeln!(call.errors, "{command}: {words}");
     code
@@ -208,6 +216,8 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
     if let Some(words) = ends {
         return said(call, words, Code::Failed);
     }
+    // What the question says, kept to be held against what the session gets.
+    let shown = given(&at, tier).ok().and_then(|given| given.dial);
     if !yes {
         let beside = match beside(&look, at.place.workspace) {
             Ok(beside) => beside,
@@ -255,14 +265,21 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
     let finds_no_yes =
         matches!(&commanded, Ok(Commanded::Refused(no)) if no.message.contains(NO_YES));
     let (newer, may_stand) = (look.is_newer(), Some(MAY_STAND));
+    let mut follows = None;
     let done = |accepted: &Accepted| {
         // The event names the session. Where it does not read, the launch stands all the same.
         let path = format!("/v1/events/{}", accepted.event);
         let event = look.ask("events.get", &path).ok();
         let session = event.and_then(|raw| raw["item"]["event"]["session"].as_str()?.parse().ok());
+        follows = session;
         launched(session, &accepted.event.to_string())
     };
     let code = sent(call, "sessions.launch", commanded, newer, may_stand, done);
+    if let Some(session) = follows
+        && code == Code::Done
+    {
+        return follow(call, &look, session, shown.as_deref(), here.pause);
+    }
     if finds_no_yes {
         return said(call, ANOTHER_BUILD, code);
     }
@@ -285,7 +302,7 @@ fn launched(session: Option<SessionId>, event: &str) -> String {
     };
     let id = named::shown(session);
     let mut words = format!(
-        "The launch is recorded as the event {event}, and the daemon now starts the session {session}. Where the start fails, the daemon's log says so.\n"
+        "The launch is recorded as the event {event}, and the daemon now starts the session {session}.\n"
     );
     for (command, does) in [
         ("hive sessions".to_owned(), "lists it once it has started"),
@@ -543,48 +560,54 @@ fn question(
     );
     words.push_str(list);
     words.push_str(
-        "It works there by itself, and asks you in the inbox where it needs a permission. A budget can lower its tier or refuse it. Where none holds it, only you stop what it spends, and the daemon's log says so.\nType yes to launch it: ",
+        "It works there by itself, and asks you in the inbox where it needs a permission. A budget can lower its tier or refuse it, and after your yes this command says what it runs on then. Where none holds it, only you stop what it spends, and the daemon's log says so.\nType yes to launch it: ",
     );
     words
 }
 
 /// The tier with its model and its effort, as the files give them now.
 fn runs_on(at: &Where, tier: Option<Tier>) -> String {
+    let given = match given(at, tier) {
+        Ok(given) => given,
+        Err(nothing) => return nothing,
+    };
+    let dial = match given.dial {
+        None => ", which has no model on Claude Code there".to_owned(),
+        Some(dial) => format!(": {dial}"),
+    };
+    format!("{}, {}{dial}", tier_name(given.tier), given.by)
+}
+
+/// What the files give a launch.
+struct Given {
+    tier: Tier,
+    /// What gave the tier, in words.
+    by: &'static str,
+    /// The model and the effort of the tier on the harness, where the files give it one.
+    dial: Option<String>,
+}
+
+/// What the files give a launch now, or why they give nothing, in words.
+fn given(at: &Where, tier: Option<Tier>) -> Result<Given, String> {
     let mut request = Request::new(For::Launch, at.place.project);
     request.workspaces = vec![at.place.workspace];
     let policy = match at.files.policy(&at.snapshot, &request, &at.place.folder) {
         OfRoutes::By(policy) => policy,
-        OfRoutes::NoRoutes => return "nothing: no file gives a tier".to_owned(),
+        OfRoutes::NoRoutes => return Err("nothing: no file gives a tier".to_owned()),
         OfRoutes::Waits(why) => {
-            return format!(
+            return Err(format!(
                 "nothing until a file is mended: {}",
                 printable(&why.to_string())
-            );
+            ));
         }
     };
     let (tier, by) = match tier {
         Some(tier) => (tier, "by your word"),
         None => (matched(&policy, &request).tier, "by your router file"),
     };
-    format!("{}, {by}{}", tier_name(tier), dial(&policy, tier))
-}
-
-/// The model and the effort of a tier on the harness.
-fn dial(policy: &Policy, tier: Tier) -> String {
-    match policy.dial(&hive_claude::adapter::harness(), tier) {
-        None => ", which has no model on Claude Code there".to_owned(),
-        Some(dial) => {
-            let model = dial.model.reported();
-            match &dial.effort {
-                Some(effort) => format!(
-                    ": the model {} at the effort {}",
-                    printable(&model),
-                    printable(&effort.reported())
-                ),
-                None => format!(": the model {}", printable(&model)),
-            }
-        }
-    }
+    let dial = policy.dial(&hive_claude::adapter::harness(), tier);
+    let dial = dial.map(|dial| started::dial(&dial.model, dial.effort.as_ref()));
+    Ok(Given { tier, by, dial })
 }
 
 /// The profile on whose login the session runs: the default one, as the daemon chooses it
@@ -611,7 +634,7 @@ fn tier_of(word: &str) -> Option<Tier> {
 }
 
 /// The word of a tier.
-fn tier_name(tier: Tier) -> &'static str {
+pub(super) fn tier_name(tier: Tier) -> &'static str {
     match tier {
         Tier::Deep => "deep",
         Tier::Standard => "standard",

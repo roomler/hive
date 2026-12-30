@@ -2,9 +2,11 @@
 //! definition files on the disk: what the question says of the session, what goes to the daemon, and what
 //! is refused before anything does.
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use hive_core::clock::Draw;
 use hive_core::id::{NodeId, RANDOM_BYTES, WorkspaceId};
@@ -32,6 +34,8 @@ use crate::daemon::launched::said::{self, NO_YES};
 use crate::setup::claude::files::OsFiles;
 use crate::setup::claude::{Context, OsDaemon, run as setup};
 
+mod started;
+
 /// The projects of the tests.
 const SHOP: &str = "019af463-8f9b-7001-8203-0405060708a1";
 const FARM: &str = "019af463-8f9b-7001-8203-0405060708a2";
@@ -41,6 +45,8 @@ struct At {
     home: TestHome,
     /// Whether a terminal shows the question and gives the answer.
     is_terminal: bool,
+    /// The pauses between the looks at a session that was launched, none of which waits.
+    pauses: RefCell<Vec<Duration>>,
 }
 
 impl At {
@@ -55,6 +61,7 @@ impl At {
         let at = Self {
             home: TestHome::new(label).expect("a home of the test"),
             is_terminal: true,
+            pauses: RefCell::default(),
         };
         std::fs::create_dir_all(at.hive()).expect("the home of Hive");
         let drawn = || Ok(Draw::given(Timestamp::MIN, [7; RANDOM_BYTES]));
@@ -128,6 +135,7 @@ impl At {
                 Err(error) => Err(error),
             },
             is_terminal: self.is_terminal,
+            pause: &|wait| self.pauses.borrow_mut().push(wait),
         };
         let words: Vec<&str> = ["steer", "launch"].iter().chain(words).copied().collect();
         called(&self.hive(), &words, input, |call| {
@@ -177,13 +185,18 @@ fn body(stub: &Stub) -> (String, Value) {
     )
 }
 
-/// A daemon that takes a launch and gives the event of it, which names the session [`SESSION`].
+/// A daemon that takes a launch and gives the event of it, which names the session [`SESSION`], and the log of that
+/// session, which started.
 fn takes() -> Stub {
     let mut stub = Stub::new(Then::Took);
     stub.fake = stub.fake.with(
         &format!("/v1/events/{EVENT}"),
         fake::one(json!({"state": "read", "event": {"session": SESSION}})),
     );
+    let log = started::page(&[started::launched(), started::started()]);
+    stub.fake = stub
+        .fake
+        .with(&format!("/v1/events?session={SESSION}"), log);
     stub
 }
 

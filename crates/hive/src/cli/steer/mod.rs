@@ -9,7 +9,8 @@
 //!   ([`switch`]).
 //! - `hive steer launch [<folder>]`: starts a session of Claude Code in a folder of a project, with the
 //!   person's brief, `sessions.launch`. It says what the session would run on, lists what its folder and its
-//!   profile bring into it, and asks once more, unless `--yes` gives the answer ([`launch`]).
+//!   profile bring into it, and asks once more, unless `--yes` gives the answer ([`launch`]). After the yes it
+//!   says whether the session started, and what it runs on where a budget lowered that ([`started`]).
 //! - `hive steer prompt <session> <text>`: gives a live session that Hive launched its next prompt,
 //!   `sessions.prompt` ([`launch::prompt`]).
 //! - `hive steer stop <session>`: stops a live session that Hive launched, `sessions.stop`. A stop
@@ -30,6 +31,7 @@ mod brought;
 pub mod launch;
 pub mod rules;
 pub mod session;
+pub mod started;
 pub mod switch;
 
 #[cfg(test)]
