@@ -44,6 +44,10 @@
 //! are one wait, of [`WAIT`] in all. No other request waits so: a hook goes to the spool instead, and
 //! a `503` with no such word is the answer of a daemon that serves and is busy.
 //!
+//! A command that sends something waits before it asks the person, and not again after that: the client
+//! that the door of such a command gives (`cli::look::started`) has no wait for a start left
+//! ([`Client::waits_no_more`]).
+//!
 //! # The proof
 //!
 //! Each request carries a fresh nonce, and the client takes an answer only where it carries the
@@ -130,7 +134,8 @@ pub struct Client {
     /// and The proof).
     home: Option<PathBuf>,
     /// The end of its wait for a daemon that starts, where it waited for the `api.json` of that
-    /// daemon already: a look waits [`WAIT`] for a start in all.
+    /// daemon already: a look waits [`WAIT`] for a start in all. It is long past where the client
+    /// waits for none any more ([`Client::waits_no_more`]).
     waits_until: Option<Timestamp>,
 }
 
@@ -425,8 +430,18 @@ impl Api for Client {
     /// since the file was read has a new token (the module doc, The proof). A daemon that says that
     /// it starts is asked again within the same wait (the module doc, The wait).
     fn get(&self, target: &str) -> io::Result<Answered> {
-        self.get_by(&SystemClock, &pause, target)
+        waiting(|clock, pause| self.get_by(clock, pause, target))
     }
+}
+
+/// Does `look` with what a wait for a daemon that starts is read through and passed by: the clock of
+/// the system and its pause, or those that a test moves by hand (`testing::by_hand`).
+fn waiting<T>(look: impl FnOnce(&dyn Clock, &dyn Fn(Duration)) -> T) -> T {
+    #[cfg(test)]
+    if let Some(hand) = testing::hand() {
+        return look(&hand.clock, &|by| hand.passes(by));
+    }
+    look(&SystemClock, &pause)
 }
 
 /// Whether an answer is `503 busy`, as the front of a daemon that starts gives it.
@@ -461,7 +476,17 @@ impl Client {
     /// starts, it waits for the file, [`WAIT`] at the most (the module doc, The wait). Where none
     /// came by then the error is [`Starts`].
     pub fn find_started(home: &Path) -> io::Result<Self> {
-        Self::find_started_by(home, &SystemClock, &pause)
+        waiting(|clock, pause| Self::find_started_by(home, clock, pause))
+    }
+
+    /// This client with its wait for a daemon that starts over: a daemon that starts from now on
+    /// answers it at once that it does. So a command that has asked the person sends what they said, or
+    /// says that it did not, and never holds their yes back until a daemon has started.
+    pub fn waits_no_more(self) -> Self {
+        Self {
+            waits_until: Some(Timestamp::MIN),
+            ..self
+        }
     }
 
     /// [`Client::find_started`], its wait read through `clock` and passed by `pause`.
@@ -1023,9 +1048,61 @@ pub fn read_answer(answer: &[u8]) -> Option<Answered> {
 /// What the tests of the command line need of a port at which nothing listens.
 #[cfg(test)]
 pub(crate) mod testing {
+    use std::cell::RefCell;
     use std::net::{Ipv4Addr, SocketAddr};
+    use std::rc::Rc;
+    use std::time::Duration;
 
+    use hive_core::clock::SimulatedClock;
     use socket2::{Domain, Socket, Type};
+
+    /// The clock of the waits for a daemon that starts, moved by a test, and what the test does at each
+    /// pause of such a wait.
+    pub(crate) struct Hand {
+        pub clock: SimulatedClock,
+        at_a_pause: Box<dyn Fn()>,
+    }
+
+    impl Hand {
+        /// Passes a pause: the clock moves by it, and nobody waits.
+        pub fn passes(&self, by: Duration) {
+            let by = hive_core::time::Duration::from_millis(super::whole_millis(by));
+            self.clock.advance(by.expect("a short time"));
+            (self.at_a_pause)();
+        }
+    }
+
+    thread_local! {
+        /// The hand that moves the waits of this thread, where a test has one.
+        static HAND: RefCell<Option<Rc<Hand>>> = const { RefCell::new(None) };
+    }
+
+    /// The hand of this thread.
+    pub(super) fn hand() -> Option<Rc<Hand>> {
+        HAND.with_borrow(Clone::clone)
+    }
+
+    /// Does `run`, whose waits for a daemon that starts are read through `clock` and pass at once, each
+    /// pause with `at_a_pause` done after it.
+    pub(crate) fn by_hand<T>(
+        clock: SimulatedClock,
+        at_a_pause: impl Fn() + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        /// Takes the hand away, also where the test fails.
+        struct Away;
+        impl Drop for Away {
+            fn drop(&mut self) {
+                HAND.set(None);
+            }
+        }
+        HAND.set(Some(Rc::new(Hand {
+            clock,
+            at_a_pause: Box::new(at_a_pause),
+        })));
+        let _away = Away;
+        run()
+    }
 
     /// A port of the loopback address at which nothing listens, for as long as the socket is held:
     /// it is bound and does not listen, so no connection to it is made, and the system gives the

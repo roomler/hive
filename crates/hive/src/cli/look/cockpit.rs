@@ -11,22 +11,29 @@
 //! - [`answered`] is a loaded page with no answer in it but the installation, which a command
 //!   fills with the answers that it asked;
 //! - [`page`] is the page of the answers at their own time: the command line reads no clock for
-//!   a figure.
+//!   a figure;
+//! - [`of_sanitizer`] is what the cockpit says of the sanitizer above the items that need the person.
 
 use std::collections::BTreeMap;
 
 use hive_api::contract::cost::{CostAmounts, CostTable};
 use hive_api::contract::cursor::Cursor;
 use hive_api::contract::routes::{Method, ROUTES};
-use hive_api::contract::views::Installation;
+use hive_api::contract::views::{Installation, SanitizerState};
 use hive_core::time::Timestamp;
 use hive_tui::load::{self, Asked, Loaded, More, Stamp};
 use hive_tui::page::zone::Zone;
-use hive_tui::page::{CardState, Page, RunRow, RunState};
+use hive_tui::page::{CardState, Page, RunRow, RunState, words};
 use serde_json::Value;
 
 use super::{Fault, Look};
-use crate::cli::out::{Mark, figure};
+use crate::cli::out::text::{WIDTH, printable};
+use crate::cli::out::{Mark, Style, figure};
+use crate::cli::router::report::wrap;
+
+/// The most secrets to rotate that are named. The text says how many more there are, and `hive status --json`
+/// holds those that the daemon names.
+const ROTATE_NAMED: usize = 3;
 
 /// The id of the route of `GET <target>`, as `runs.tree` for `/v1/runs/<id>/tree?a=b`, or
 /// `the API` where no route of the contract has its path.
@@ -161,6 +168,28 @@ pub fn answered(installation: &Installation, cursor: &Cursor, at: Timestamp) -> 
 /// installation.
 pub fn page(loaded: &Loaded) -> Page {
     Page::of(loaded, loaded.at, &Zone::or_utc(&loaded.installation.zone))
+}
+
+/// What stands above the items that need the person, in the words of the cockpit ([`words`]): what the
+/// sanitizer cannot do at `at`, and below it the first of the secrets to rotate, by their handles. Each is
+/// whole, in lines of at most [`WIDTH`] columns that are marked as an alarm. It is empty where the
+/// installation says nothing of either.
+pub fn of_sanitizer(state: Option<&SanitizerState>, at: Timestamp, style: Style) -> String {
+    let Some(state) = state else {
+        return String::new();
+    };
+    let rotate = state.rotate.as_ref().and_then(|secrets| {
+        let first = secrets.first.iter().take(ROTATE_NAMED);
+        let named: Vec<String> = first.map(|one| one.handle.as_str().to_owned()).collect();
+        words::rotate(secrets, &named)
+    });
+    let mut text = String::new();
+    for said in words::sanitizer(state, at).iter().chain(&rotate) {
+        for line in wrap(&printable(said), WIDTH - 1) {
+            text.push_str(&format!(" {}\n", style.marked(Mark::Alarm, &line)));
+        }
+    }
+    text
 }
 
 /// What a run's state reads as, in the words of the cockpit with its times in `zone`

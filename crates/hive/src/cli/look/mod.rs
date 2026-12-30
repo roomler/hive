@@ -44,6 +44,10 @@
 //! answer. The one reading of a clock is the deadline of a request (the module doc of
 //! [`super::client`], The wait).
 //!
+//! A command that is no look of the table finds the daemon itself. [`started`] is its one door: it
+//! waits for a daemon that starts as the dispatcher does, before the command asks the person or sends
+//! anything, and gives a client that waits for no start after that.
+//!
 //! A look that shows what the cockpit shows makes the cockpit's page of its answers ([`cockpit`]),
 //! so that a figure, a name and a state read alike on both.
 
@@ -51,6 +55,8 @@ pub mod cockpit;
 #[cfg(test)]
 pub mod fake;
 pub mod named;
+#[cfg(test)]
+pub mod starts;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -67,11 +73,11 @@ use hive_tui::narrow::{self, NotAProject};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::client::{Api, NoPort, NotTheDaemon, NothingListens, Silent, Starts, within};
+use super::client::{Api, Client, NoPort, NotTheDaemon, NothingListens, Silent, Starts, within};
 use super::code::Code;
 use super::out::text::printable;
 use crate::daemon::home::NotOwn;
-use crate::daemon::starting::Step;
+use crate::daemon::starting::{self, Step, Word};
 
 /// The first words of the message of a daemon that starts (`daemon/listen/front.rs`). It is said as it
 /// is: the daemon refused nothing that would not pass in a moment.
@@ -452,6 +458,35 @@ fn asked(error: &io::Error) -> Fault {
         };
     }
     Fault::Io(io::Error::new(error.kind(), error.to_string()))
+}
+
+/// The daemon of `home` for a command that finds it itself, once it serves: one that says that it starts is
+/// waited for as a look waits for it, up to ten seconds in all (the module doc of [`super::client`], The
+/// wait). It sends nothing but the question whether the start is over, and that only while one goes on.
+/// The client waits for no start after it ([`Client::waits_no_more`]), so a command asks the person behind
+/// this door, and what they said goes out at once or not at all.
+///
+/// # Errors
+///
+/// The fault of a look: how far the start is, where it goes on, and that no daemon runs, where none does or
+/// the one that started ended.
+pub fn started(home: &Path) -> Result<Client, Fault> {
+    let client = Client::find_started(home).map_err(|error| found(home, &error))?;
+    if starting::word(home).is_some() {
+        // The front of a daemon that starts answers every request that it does.
+        value_of(&client, "installation.get", "/v1/installation", false)
+            .map_err(|fault| of_a_start(fault, starting::word(home)))?;
+    }
+    Ok(client.waits_no_more())
+}
+
+/// `fault`, of a daemon whose word of its start is `word`. One that opened no port starts where the word says
+/// so: an `api.json` that an earlier daemon left names a port that this one does not hold yet.
+fn of_a_start(fault: Fault, word: Option<Word>) -> Fault {
+    match (fault, word) {
+        (Fault::NoPort { .. }, Some(word)) => Fault::Starts { step: word.step },
+        (fault, _) => fault,
+    }
 }
 
 /// The fault of a home whose daemon could not be found, from the error of reading its `api.json`:

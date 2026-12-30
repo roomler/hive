@@ -49,18 +49,31 @@ impl Fake {
 
     /// Answers every target that starts with `start` with `answer`, where no longer start given
     /// names it.
-    pub fn with(mut self, start: &str, answer: Value) -> Self {
-        self.answers.retain(|(given, ..)| given != start);
-        self.answers.push((start.to_owned(), 200, answer));
-        self
+    pub fn with(self, start: &str, answer: Value) -> Self {
+        self.answering(start, 200, answer)
     }
 
     /// Refuses every target that starts with `start` with `status` and the problem `error`.
-    pub fn refusing(mut self, start: &str, status: u16, error: &str) -> Self {
-        self.answers.retain(|(given, ..)| given != start);
+    pub fn refusing(self, start: &str, status: u16, error: &str) -> Self {
         let problem = json!({"error": error, "message": "refused by the test", "parameter": null, "cursor": null});
-        self.answers.push((start.to_owned(), status, problem));
+        self.answering(start, status, problem)
+    }
+
+    /// Answers every request to a target that starts with `start` with `status` and `answer`, as `202` to a command
+    /// that the daemon took.
+    pub fn answering(mut self, start: &str, status: u16, answer: Value) -> Self {
+        self.answers.retain(|(given, ..)| given != start);
+        self.answers.push((start.to_owned(), status, answer));
         self
+    }
+
+    /// The status and the body of its answer to `target`, or `None` where the test gave none.
+    pub fn answer(&self, target: &str) -> Option<(u16, Vec<u8>)> {
+        let given = self.answers.iter();
+        given
+            .filter(|(start, ..)| target.starts_with(start.as_str()))
+            .max_by_key(|(start, ..)| start.len())
+            .map(|(_, status, answer)| (*status, answer.to_string().into_bytes()))
     }
 
     /// What was asked, in its order.
@@ -78,16 +91,10 @@ impl Default for Fake {
 impl Api for Fake {
     fn get(&self, target: &str) -> io::Result<Answered> {
         self.asked.borrow_mut().push(target.to_owned());
-        let (_, status, answer) = self
-            .answers
-            .iter()
-            .filter(|(start, ..)| target.starts_with(start.as_str()))
-            .max_by_key(|(start, ..)| start.len())
+        let (status, body) = self
+            .answer(target)
             .ok_or_else(|| io::Error::other(format!("the test gave no answer for {target}")))?;
-        Ok(Answered {
-            status: *status,
-            body: answer.to_string().into_bytes(),
-        })
+        Ok(Answered { status, body })
     }
 }
 
