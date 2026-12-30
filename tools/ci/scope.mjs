@@ -17,6 +17,10 @@
 // those sources only for a change that touches a page outside crates/. `pagesRead` says what it
 // finds.
 //
+// A file outside ui/ that the web UI reads, in a test, a flow or the generator of its types, needs the
+// web UI beside its crate. The table names each such place, and tools/ci/ui-reads.test.mjs holds it
+// against the sources of the web UI.
+//
 // A pull request is judged by the merge of it that git holds. In the merge queue the whole
 // workspace is checked, unless the change is light. A push to the main branch checks all, and so
 // would a run on any other event. Where the change cannot be read, all is checked as well.
@@ -58,6 +62,11 @@ const TABLE = [
   // the test kit, so a change to either runs them, beside the crate of the kit.
   [/^crates\/(hive-testkit)\/src\/mock_api\//, "crate", "ui"],
   [/^crates\/(hive-testkit)\/logs\//, "crate", "ui"],
+  // The sources whose words, limits and examples a unit test of the web UI reads, to hold the page
+  // to them. Each file is named alone, since a file beside it needs its crate and no more.
+  [/^crates\/(hive-api)\/src\/contract\/(inbox|query)\.rs$/, "crate", "ui"],
+  [/^crates\/(hive-tui)\/src\/(actions\/start\/became|transcript\/words)\.rs$/, "crate", "ui"],
+  [/^crates\/(hive)\/src\/(cli\/steer\/started|daemon\/hub)\.rs$/, "crate", "ui"],
   [/^crates\/([^/]+)\/.+/, "crate"],
   [/^(Cargo\.lock|\.config\/deny\.toml)$/, "all", "deps"],
   [/^Cargo\.toml$/, "all", "deps"],
