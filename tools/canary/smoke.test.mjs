@@ -12,12 +12,15 @@ import { costOf } from "./hive.mjs";
 import {
   microDollars,
   agrees,
+  askReport,
+  checkedPage,
   compare,
   compareDays,
   federationOf,
   hiveNights,
   noComparison,
   providerStep,
+  providerToken,
   providerTotals,
   streak,
   windowOf,
@@ -35,13 +38,29 @@ const answer = (/** @type {string} */ name) => JSON.parse(fs.readFileSync(path.j
 /** The invented id of the canary's key, which the invented reports were asked for. */
 const KEY = "apikey_canary_0001";
 /** The invented ids of federation, as the variable of the repository names them. */
-const FEDERATION = JSON.stringify({ audience: "https://example.invalid/audience", organization: "org-invented-0001", rule: "rule-invented-0001", key: KEY });
+const FEDERATION = JSON.stringify({ audience: "https://example.invalid/audience", organization: "00000000-0000-4000-8000-0000000000a1", rule: "fdrl_invented0001", key: KEY });
 
 /** A folder of its own for a test, removed after it. */
 const scratch = (/** @type {import("node:test").TestContext} */ t) => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), "canary-smoke-"));
   t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
   return folder;
+};
+
+/** The row of a day in a report of the fixtures, which the provider ranks by what was spent. */
+const rowOf = (/** @type {any} */ report, /** @type {string} */ day) => {
+  const row = report.data.find((/** @type {any} */ one) => one.starting_at === `${day}T00:00:00Z`);
+  assert.ok(row, day);
+  return row;
+};
+
+/** A row of the first day of 2030 in a report, with the metrics given. */
+const rowWith = (/** @type {"cost" | "usage"} */ report, /** @type {unknown} */ metrics, group = { api_key_id: KEY }) => ({ starting_at: "2030-01-01T00:00:00Z", ending_at: "2030-01-02T00:00:00Z", group, [report]: metrics });
+
+/** Metrics of a row that hold every figure, each nothing. */
+const nil = {
+  cost: { currency: "USD", amount: "0.000000", list_amount: "0.000000", requests: 0 },
+  usage: { uncached_input_tokens: 0, cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 0 }, cache_read_input_tokens: 0, output_tokens: 0, total_tokens: 0, server_tool_use: { web_search_requests: 0 }, requests: 0 },
 };
 
 /** The provider's totals of each day of the reports, where they cover it. */
@@ -97,24 +116,78 @@ test("a day agrees where every total agrees", () => {
 
 test("the provider's totals of a day are read from its reports of cost and of tokens for one key", () => {
   const [cost, usage] = [answer("cost.json"), answer("usage.json")];
-  // The two amounts of the day are 3.10 and 0.400000 cents; the tokens are those of the session
-  // and of its sub-agent, and the writes to the cache are summed over their lifetimes.
+  // The amount is the one at list price, 3.500000 cents, and not the one after a discount; the writes
+  // to the cache are summed over their lifetimes.
   assert.deepEqual(providerTotals(cost, usage, "2030-01-01", KEY), { money: 35_000, input: 1_300, output: 250, cacheRead: 32_000, cacheWrite: 5_000 });
   assert.deepEqual(providerTotals(cost, usage, "2030-01-08", KEY), { money: 49_986, input: 1_377, output: 257, cacheRead: 32_700, cacheWrite: 5_000 });
   // A day that both reports cover and that holds nothing is nothing; a day before the reports too.
   const later = (/** @type {any} */ report) => ({ ...report, data_refreshed_at: "2030-01-10T05:00:00Z" });
   assert.deepEqual(providerTotals(later(cost), later(usage), "2030-01-09", KEY), { money: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
-  // A result of another key means that the filter did not hold, and is refused.
-  const other = structuredClone(cost);
-  other.data[0].results[1].api_key_id = "apikey_other_0002";
-  assert.throws(() => providerTotals(other, usage, "2030-01-01", KEY), /another key/);
+  // Every row of a day is summed: a day that the provider splits in two has the same totals.
+  const split = (/** @type {any} */ report, /** @type {(row: any) => void} */ first, /** @type {(row: any) => void} */ second) => {
+    const two = structuredClone(report);
+    const row = rowOf(two, "2030-01-01");
+    const other = structuredClone(row);
+    first(row);
+    second(other);
+    two.data.unshift(other);
+    return two;
+  };
+  const cost2 = split(cost, (row) => (row.cost.list_amount = "3.100000"), (row) => (row.cost.list_amount = "0.400000"));
+  const usage2 = split(usage, (row) => (row.usage = { ...nil.usage, uncached_input_tokens: 1_000, output_tokens: 250, cache_read_input_tokens: 32_000 }), (row) => (row.usage = { ...nil.usage, uncached_input_tokens: 300, cache_creation: { ephemeral_1h_input_tokens: 1_000, ephemeral_5m_input_tokens: 4_000 } }));
+  assert.deepEqual(providerTotals(cost2, usage2, "2030-01-01", KEY), providerTotals(cost, usage, "2030-01-01", KEY));
+});
+
+test("an answer of the provider of another form than its page describes is an error that says so, and never a total of nothing", () => {
+  const [cost, usage] = [answer("cost.json"), answer("usage.json")];
+  const totals = (/** @type {unknown} */ one, /** @type {unknown} */ other) => providerTotals(one, other, "2030-01-01", KEY);
+  // The form of the provider's older reports: a list of days, each with its results. Read as rows,
+  // it would hold no figure, and each day would be one without use.
+  const older = (/** @type {any} */ report, /** @type {"cost" | "usage"} */ name) => ({ ...report, data: report.data.map((/** @type {any} */ row) => ({ starting_at: row.starting_at, ending_at: row.ending_at, results: [{ api_key_id: KEY, ...row[name] }] })) });
+  assert.throws(() => totals(older(cost, "cost"), usage), /report of cost has not the form that its page describes: a row holds no group with an api_key_id/);
+  assert.throws(() => totals(cost, older(usage, "usage")), /report of usage has not the form that its page describes/);
+  /** @type {[RegExp, (report: any) => void][]} */
+  const altered = [
+    [/holds no list data/, (report) => delete report.data],
+    [/holds no list data/, (report) => (report.data = {})],
+    [/data_refreshed_at says neither/, (report) => delete report.data_refreshed_at],
+    [/data_refreshed_at says neither/, (report) => (report.data_refreshed_at = "soon")],
+    [/holds rows, and data_refreshed_at says that it was never made/, (report) => (report.data_refreshed_at = null)],
+    [/names no starting_at or no ending_at/, (report) => delete report.data[0].starting_at],
+    [/stands for no day of UTC, though it is asked for with time_bucket_width=1d/, (report) => (report.data[0].ending_at = report.data[0].starting_at.replace("T00", "T01"))],
+    [/no group with an api_key_id/, (report) => delete report.data[0].group.api_key_id],
+    [/another key than the canary's, or of none/, (report) => (report.data[0].group.api_key_id = "apikey_other_0002")],
+    [/another key than the canary's, or of none/, (report) => (report.data[0].group.api_key_id = null)],
+  ];
+  for (const [says, alter] of altered) {
+    for (const name of /** @type {const} */ (["cost", "usage"])) {
+      const report = structuredClone(name === "cost" ? cost : usage);
+      alter(report);
+      assert.throws(() => (name === "cost" ? totals(report, usage) : totals(cost, report)), says, `${name}: ${says}`);
+    }
+  }
+  // Each figure that a comparison reads has to be there, in the form of the page.
+  for (const row of MAPPING) {
+    for (const field of row.provider) {
+      const report = structuredClone(row.report === "cost" ? cost : usage);
+      const names = [row.report, ...field.split(".")];
+      const last = /** @type {string} */ (names.pop());
+      delete names.reduce((at, name) => at[name], report.data[0])[last];
+      assert.throws(() => (row.report === "cost" ? totals(report, usage) : totals(cost, report)), new RegExp(`a row holds no ${row.report}\\.${field}`), field);
+    }
+  }
+  const below = structuredClone(usage);
+  below.data.at(-1).usage.output_tokens = -1;
+  assert.throws(() => totals(cost, below), /a whole number from 0/);
   const euros = structuredClone(cost);
-  euros.data[0].results[0].currency = "EUR";
-  assert.throws(() => providerTotals(euros, usage, "2030-01-01", KEY), /US dollars/);
-  const hours = structuredClone(usage);
-  hours.data[0].ending_at = "2030-01-01T01:00:00Z";
-  assert.throws(() => providerTotals(cost, hours, "2030-01-01", KEY), /time_bucket_width=1d/);
-  assert.throws(() => providerTotals({ data: [] }, usage, "2030-01-01", KEY), /data_refreshed_at/);
+  euros.data[0].cost.currency = "EUR";
+  assert.throws(() => totals(euros, usage), /US dollars/);
+  // No text of the answer is in the error, which the log of a public job shows.
+  assert.throws(() => checkedPage("usage", { data: "words-of-the-answer" }, KEY), (/** @type {Error} */ error) => !error.message.includes("words-of-the-answer"));
+  // A report that the provider has not made for any of the days holds no row, and covers no day.
+  const never = { data: [], has_more: false, next_page: null, data_refreshed_at: null };
+  assert.equal(totals(never, usage), null);
+  assert.equal(totals(cost, never), null);
 });
 
 test("a day that the provider's report does not cover yet is compared the night after, and is no failure", () => {
@@ -135,14 +208,14 @@ test("a day that the provider's report does not cover yet is compared the night 
   const atTheEnd = (/** @type {any} */ report) => ({ ...report, data_refreshed_at: "2030-01-10T00:00:00Z" });
   assert.deepEqual(compareDays(windowOf("2030-01-10"), hive, atTheEnd(cost), atTheEnd(usage), KEY).uncovered, ["2030-01-09"]);
   // The night after, a later report covers 2030-01-09, which the window still holds.
-  const after = (/** @type {any} */ report, /** @type {unknown[]} */ results) => {
+  const after = (/** @type {any} */ report, /** @type {"cost" | "usage"} */ name, /** @type {unknown} */ metrics) => {
     const next = structuredClone(report);
     next.data_refreshed_at = "2030-01-10T05:00:00Z";
-    next.data[8].results = results;
+    next.data.push({ ...rowWith(name, metrics), starting_at: "2030-01-09T00:00:00Z", ending_at: "2030-01-10T00:00:00Z" });
     return next;
   };
-  const cost2 = after(cost, [{ api_key_id: KEY, currency: "USD", list_amount: "5" }]);
-  const usage2 = after(usage, [{ api_key_id: KEY, uncached_input_tokens: 1_400, output_tokens: 260, cache_read_input_tokens: 33_000, cache_creation: { ephemeral_5m_input_tokens: 5_000 } }]);
+  const cost2 = after(cost, "cost", { ...nil.cost, list_amount: "5.000000" });
+  const usage2 = after(usage, "usage", { ...nil.usage, uncached_input_tokens: 1_400, output_tokens: 260, cache_read_input_tokens: 33_000, cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 5_000 } });
   const second = compareDays(windowOf("2030-01-11"), hive, cost2, usage2, KEY);
   assert.deepEqual(second.days.map((day) => [day.day, day.agrees]), [["2030-01-08", true], ["2030-01-09", true]]);
   assert.deepEqual(second.uncovered, []);
@@ -185,10 +258,9 @@ test("a night on which Hive counted no request and the provider saw no use is no
   const totals = providerDays(cost, usage, days);
   const agreeing = new Map([...totals].filter(([day]) => day !== "2030-01-08").map(([day, provided]) => [day, [{ ...near(provided), requests: 3 }]]));
   agreeing.set("2030-01-08", [zero]);
-  const quiet = structuredClone(cost);
-  const still = structuredClone(usage);
-  quiet.data[7].results = [];
-  still.data[7].results = [];
+  // The provider gives no row for a day without use.
+  const without = (/** @type {any} */ report) => ({ ...report, data: report.data.filter((/** @type {any} */ one) => one !== rowOf(report, "2030-01-08")) });
+  const [quiet, still] = [without(cost), without(usage)];
   const row = compareDays(days, agreeing, quiet, still, KEY);
   assert.deepEqual(row.idle, ["2030-01-08"]);
   assert.deepEqual([row.last, row.streak], ["2030-01-07", 7]);
@@ -200,6 +272,9 @@ test("a night on which Hive counted no request and the provider saw no use is no
   const { requests, ...earlier } = zero;
   void requests;
   assert.deepEqual(compareDays(days, new Map([["2030-01-08", [earlier]]]), report, report, KEY).idle, ["2030-01-08"]);
+  // Where it holds tokens all the same, the day saw use, and the provider's nothing does not agree.
+  const used = compareDays(days, new Map([["2030-01-08", [{ ...earlier, output: 5 }]]]), report, report, KEY);
+  assert.deepEqual([used.idle, used.days.map((day) => [day.day, day.agrees])], [[], [["2030-01-08", false]]]);
 });
 
 test("a session that ran over midnight in UTC leaves out the days that it touched, and the comparison says so", async (t) => {
@@ -239,17 +314,19 @@ test("how Hive's totals map to the provider's is one table, which names where Hi
     for (const file of row.defined) assert.ok(fs.existsSync(path.join(root, ...file.split("/"))), `${row.total}: ${file}`);
   }
   // Each field that the table names is read, and none that it does not name.
-  const day = (/** @type {unknown[]} */ results) => ({ data_refreshed_at: "2030-01-02T05:00:00Z", data: [{ starting_at: "2030-01-01T00:00:00Z", ending_at: "2030-01-02T00:00:00Z", results }] });
+  const day = (/** @type {unknown[]} */ data) => ({ data_refreshed_at: "2030-01-02T05:00:00Z", data });
   for (const row of MAPPING) {
     for (const field of row.provider) {
-      const result = /** @type {any} */ ({ api_key_id: KEY, currency: "USD", list_amount: "0" });
+      const metrics = /** @type {any} */ (structuredClone(nil[row.report]));
       const names = field.split(".");
-      names.reduce((at, name, i) => (at[name] = i === names.length - 1 ? (row.report === "cost" ? "1" : 1) : {}), result);
-      const totals = providerTotals(day(row.report === "cost" ? [result] : []), day(row.report === "usage" ? [result] : []), "2030-01-01", KEY);
+      const last = /** @type {string} */ (names.pop());
+      names.reduce((at, name) => at[name], metrics)[last] = row.report === "cost" ? "1.000000" : 1;
+      const rows = [rowWith(row.report, metrics)];
+      const totals = providerTotals(day(row.report === "cost" ? rows : []), day(row.report === "usage" ? rows : []), "2030-01-01", KEY);
       assert.equal(totals?.[row.total], row.report === "cost" ? 10_000 : 1, `${row.total} from ${field}`);
     }
   }
-  const unnamed = providerTotals(day([]), day([{ api_key_id: KEY, input_tokens: 5, cache_creation: { ephemeral_24h_input_tokens: 5 } }]), "2030-01-01", KEY);
+  const unnamed = providerTotals(day([rowWith("cost", { ...nil.cost, amount: "5.000000" })]), day([rowWith("usage", { ...nil.usage, input_tokens: 5, total_tokens: 5 })]), "2030-01-01", KEY);
   assert.deepEqual(unnamed, { money: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
   // Hive's side of each token class is the field of the cost table that the table names.
   const table = answer("hive-cost.json");
@@ -292,6 +369,17 @@ test("the job provider skips and says why until the repository names the ids of 
   assert.match(federationOf("{").reason ?? "", /no JSON/);
   assert.match(federationOf(JSON.stringify({ audience: "a", organization: "o" })).reason ?? "", /names no rule, key$/);
   assert.deepEqual(federationOf(FEDERATION).ids, JSON.parse(FEDERATION));
+  // A rule that holds for more than one workspace needs the workspace named, and it is taken where it is.
+  const wider = JSON.stringify({ ...JSON.parse(FEDERATION), workspace: "wrkspc_invented0001" });
+  assert.deepEqual(federationOf(wider).ids, JSON.parse(wider));
+  // An id of another form is refused with what it should be, and nothing of the variable is quoted: a
+  // filter that names no key would match nothing at the provider, and give no error.
+  for (const [name, value, says] of [["key", "sk-invented-0001", /key is the id of the canary's key, apikey_/], ["rule", "rule-invented-0001", /rule is the id of a rule of federation, fdrl_/], ["organization", "org_invented0001", /organization is the UUID/], ["workspace", "default", /workspace is the id of a workspace/]]) {
+    const { ids, reason } = federationOf(JSON.stringify({ ...JSON.parse(FEDERATION), [String(name)]: value }));
+    assert.equal(ids, null);
+    assert.match(reason ?? "", /** @type {RegExp} */ (says));
+    assert.ok(!reason?.includes(String(value)) || value === "default", String(name));
+  }
   const folder = scratch(t);
   /** @type {string[]} */
   const printed = [];
@@ -303,7 +391,11 @@ test("the job provider skips and says why until the repository names the ids of 
   assert.deepEqual(fs.readdirSync(path.join(folder, "out")), [COMPARISON]);
   const smoke = JSON.parse(fs.readFileSync(path.join(folder, "out", COMPARISON), "utf8"));
   assert.deepEqual(smoke, noComparison(federationOf(undefined).reason, false));
-  assert.deepEqual(printed, [`the comparison with the provider is skipped: ${federationOf(undefined).reason}`]);
+  assert.deepEqual(printed, [`::warning title=The canary::the comparison with the provider is skipped: ${federationOf(undefined).reason}`]);
+  // A variable that is set and does not name the ids is a fault that a person mends, and no skip.
+  const faulty = scratch(t);
+  await assert.rejects(providerStep(faulty, { FEDERATION: "{" }, { today: "2030-01-10", fetch: never, gh: never, print: () => {} }), /CANARY_FEDERATION is no JSON/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(faulty, "out", COMPARISON), "utf8")), noComparison(null, true));
 });
 
 /**
@@ -347,7 +439,7 @@ const world = (today, how = {}) => {
     const at = new URL(url);
     fetched.push({ url: at, init });
     if (at.origin === "https://forge.invalid") return reply(200, { value: "forge-token-invented-0001" });
-    if (at.pathname === PROVIDER.token) return how.refuse ? reply(403, { error: "refused" }) : reply(200, { access_token: "provider-token-invented-0001", token_type: "bearer" });
+    if (at.pathname === PROVIDER.token) return how.refuse ? reply(401, { error: "refused" }) : reply(200, { access_token: "provider-token-invented-0001", token_type: "bearer" });
     if (at.pathname === PROVIDER.cost) {
       const second = at.searchParams.get("page") === "page-2";
       const half = Math.ceil(cost.data.length / 2);
@@ -375,16 +467,21 @@ test("the job provider sums the sessions of earlier nights, asks the provider fo
   const [token, exchange, ...reports] = fetched;
   assert.equal(token.url.searchParams.get("audience"), "https://example.invalid/audience");
   assert.equal(exchange.url.href, `${PROVIDER.base}${PROVIDER.token}`);
-  assert.deepEqual(JSON.parse(String(exchange.init?.body)), { grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: "forge-token-invented-0001", organization_id: "org-invented-0001", federation_rule_id: "rule-invented-0001" });
+  assert.deepEqual(JSON.parse(String(exchange.init?.body)), { grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: "forge-token-invented-0001", organization_id: "00000000-0000-4000-8000-0000000000a1", federation_rule_id: "fdrl_invented0001" });
+  assert.equal(/** @type {Record<string, string>} */ (exchange.init?.headers)["anthropic-version"], "2026-10-21");
   assert.deepEqual(reports.map((one) => [one.url.pathname, one.url.searchParams.get("page")]), [[PROVIDER.cost, null], [PROVIDER.cost, "page-2"], [PROVIDER.usage, null]]);
   for (const report of reports) {
     assert.deepEqual(report.url.searchParams.getAll("api_key_ids[]"), [KEY]);
+    assert.deepEqual(report.url.searchParams.getAll("group_by[]"), ["api_key_id"]);
+    assert.equal(report.url.searchParams.get("limit"), "1000");
     assert.equal(report.url.searchParams.get("time_bucket_width"), "1d");
     assert.equal(report.url.searchParams.get("starting_at"), "2030-01-01T00:00:00Z");
     assert.equal(report.url.searchParams.get("ending_at"), "2030-01-10T00:00:00Z");
     const headers = /** @type {Record<string, string>} */ (report.init?.headers);
     assert.equal(headers.authorization, "Bearer provider-token-invented-0001");
-    assert.equal(headers["anthropic-beta"], PROVIDER.beta);
+    // The values are written out, since the form of the answer is that of this version and no other.
+    assert.equal(headers["anthropic-beta"], "analytics-usage-cost-2026-08-24");
+    assert.equal(headers["anthropic-version"], "2026-10-21");
     assert.equal(report.init?.method ?? "GET", "GET");
   }
   // The comparison: the two nights whose sessions kept their totals agree; the session that
@@ -400,14 +497,91 @@ test("the job provider sums the sessions of earlier nights, asks the provider fo
   for (const secret of ["forge-token-invented-0001", "provider-token-invented-0001", "forge-request-invented-0001"]) assert.ok(!left.includes(secret), secret);
 });
 
+test("a job that compared no day is green and warns of it on the page of the run", async (t) => {
+  const { fetch, env } = world("2030-01-10");
+  /** @type {string[]} */
+  const printed = [];
+  const gh = () => JSON.stringify({ workflow_runs: [] });
+  assert.equal(await providerStep(scratch(t), env, { today: "2030-01-10", fetch, gh, print: (line) => printed.push(line) }), 0);
+  assert.equal(printed.length, 2);
+  assert.match(printed[0], /^::warning title=The canary::the comparison with the provider compared no day/);
+});
+
+test("a cursor that expired starts the report anew from its first page, and nothing is counted twice", async () => {
+  const usage = answer("usage.json");
+  const at = { token: "provider-token-invented-0001", key: KEY, from: "2030-01-01T00:00:00Z", to: "2030-01-10T00:00:00Z" };
+  /** @type {(string | null)[]} */
+  const pages = [];
+  /** Answers page by page, and the second page only once its cursor has expired so many times. */
+  const asked = (/** @type {number} */ expired) => {
+    pages.length = 0;
+    let left = expired;
+    const fetch = async (/** @type {string | URL} */ url) => {
+      const page = new URL(url).searchParams.get("page");
+      pages.push(page);
+      if (page === null) return new Response(JSON.stringify({ ...usage, data: usage.data.slice(0, 3), has_more: true, next_page: "page-2" }));
+      if (left-- > 0) return new Response("{}", { status: 410 });
+      return new Response(JSON.stringify({ ...usage, data: usage.data.slice(3), data_refreshed_at: "2030-01-09T09:00:00Z" }));
+    };
+    return askReport("usage", at, /** @type {any} */ ({ fetch }));
+  };
+  const whole = await asked(1);
+  assert.deepEqual(pages, [null, "page-2", null, "page-2"]);
+  assert.deepEqual(whole.data, usage.data);
+  assert.equal(whole.data_refreshed_at, "2030-01-09T05:00:00.000Z", "a report is as old as its oldest page");
+  // A report of which one page was never made is one that was never made, though the other pages were.
+  const half = async (/** @type {string | URL} */ url) =>
+    new Response(JSON.stringify(new URL(url).searchParams.has("page") ? { data: [], has_more: false, next_page: null, data_refreshed_at: null } : { ...usage, has_more: true, next_page: "page-2" }));
+  assert.equal((await askReport("usage", at, /** @type {any} */ ({ fetch: half }))).data_refreshed_at, null);
+  await assert.rejects(asked(9), /report of usage was refreshed between its pages 3 times/);
+  assert.equal(pages.length, 6);
+});
+
+test("a page that does not say whether another follows, or that names no cursor for it, and a refused question are errors", async () => {
+  const usage = answer("usage.json");
+  const at = { token: "provider-token-invented-0001", key: KEY, from: "2030-01-01T00:00:00Z", to: "2030-01-10T00:00:00Z" };
+  const asked = (/** @type {unknown} */ body, status = 200) => askReport("usage", at, /** @type {any} */ ({ fetch: async () => new Response(JSON.stringify(body), { status }) }));
+  await assert.rejects(asked({ ...usage, has_more: undefined }), /has_more does not say/);
+  await assert.rejects(asked({ ...usage, has_more: true, next_page: null }), /next_page names none/);
+  await assert.rejects(asked({ ...usage, has_more: true, next_page: "the-same" }), /more than 20 pages/);
+  await assert.rejects(asked({ buckets: [] }), /holds no list data/);
+  const page = askReport("usage", at, /** @type {any} */ ({ fetch: async () => new Response("apikey_0001 and more words") }));
+  await assert.rejects(page, (/** @type {Error} */ error) => /has not the form that its page describes: it is no JSON$/.test(error.message) && !error.message.includes("apikey_0001"));
+  await assert.rejects(asked({}, 410), /answered 410$/, "a first page has no cursor that could expire");
+  await assert.rejects(asked({}, 403), /answered 403: the rule of federation has to grant the scope org:admin, and its service account needs the role admin/);
+});
+
+test("a report of another form fails the job, and its comparison says so", async (t) => {
+  const folder = scratch(t);
+  const { gh, fetch, env } = world("2030-01-10");
+  const older = async (/** @type {string | URL} */ url, /** @type {RequestInit | undefined} */ init) =>
+    new URL(url).pathname === PROVIDER.usage ? new Response(JSON.stringify({ data: [{ starting_at: "2030-01-08T00:00:00Z", ending_at: "2030-01-09T00:00:00Z", results: [] }], has_more: false, next_page: null, data_refreshed_at: "2030-01-09T05:00:00Z" })) : fetch(url, init);
+  await assert.rejects(providerStep(folder, env, { today: "2030-01-10", fetch: older, gh, print: () => {} }), /report of usage has not the form/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(folder, "out", COMPARISON), "utf8")), noComparison(null, true));
+});
+
+test("the exchange asks for the workspace that the variable names, and for none where it names none", async () => {
+  const ids = JSON.parse(FEDERATION);
+  const asked = async (/** @type {any} */ given) => {
+    const { fetch, env, fetched } = world("2030-01-10");
+    await providerToken(given, env, /** @type {any} */ ({ fetch }));
+    return JSON.parse(String(fetched[1].init?.body));
+  };
+  assert.equal((await asked({ ...ids, workspace: "wrkspc_invented0001" })).workspace_id, "wrkspc_invented0001");
+  assert.ok(!("workspace_id" in (await asked(ids))));
+});
+
 test("a provider that refuses the exchange leaves a comparison that says the job failed, and no token", async (t) => {
   const folder = scratch(t);
   const { gh, fetch, env } = world("2030-01-10", { refuse: true });
-  await assert.rejects(providerStep(folder, env, { today: "2030-01-10", fetch, gh, print: () => {} }), /took no token of the forge under the rule: it answered 403/);
+  await assert.rejects(providerStep(folder, env, { today: "2030-01-10", fetch, gh, print: () => {} }), /took no token of the forge under the rule: it answered 401\. The rule may not match this run: its subject has to be the one that the forge gives this repository/);
   const written = fs.readFileSync(path.join(folder, "out", COMPARISON), "utf8");
   assert.deepEqual(JSON.parse(written), { skipped: null, failed: true, days: [], uncovered: [], crossed: [], idle: [], last: null, streak: 0 });
   assert.ok(!written.includes("forge-token-invented-0001"));
   assert.deepEqual(fs.readdirSync(folder), ["out"]);
+  // An answer that is no JSON is said to hold no token, and nothing of it is quoted.
+  const garbled = async (/** @type {string | URL} */ url, /** @type {RequestInit | undefined} */ init) => (new URL(url).pathname === PROVIDER.token ? new Response("token-words-0001") : fetch(url, init));
+  await assert.rejects(providerStep(scratch(t), env, { today: "2030-01-10", fetch: garbled, gh, print: () => {} }), (/** @type {Error} */ error) => /holds no access_token/.test(error.message) && !error.message.includes("token-words"));
   // A job without the right to ask the forge for its token says so.
   await assert.rejects(providerStep(scratch(t), { FEDERATION, GITHUB_REPOSITORY: "owner/name" }, { today: "2030-01-10", fetch, gh, print: () => {} }), /id-token: write/);
 });

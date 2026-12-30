@@ -16,7 +16,9 @@ release 0.2.0 every surface, with a run `canary` that holds all four. `night/` i
 night that changed nothing, which a test alters to seed a change of shape. Each run is scrubbed
 under the rules of its `scrubbed.json`, and holds no planted value.
 
-`provider/` holds the provider's reports of cost and of usage for the canary's key, a bucket a
-day, with their amounts in decimal cents and the time that each report was made, and
-`hive-cost.json`, Hive's answer of `GET /v1/cost?by=project` for a session of the first day, as
-the smoke compares them.
+`provider/` holds the provider's reports of cost and of usage for the canary's key, in the form of
+the examples of the provider's pages "Get Cost By Dimension" and "Get Token Usage By Dimension": a
+row for each day that has use, the greatest first, with its dimensions under `group`, of which only
+the key is asked for, and its figures under `cost` or `usage`, amounts in decimal cents, and the
+time that each report was made. Beside them lies `hive-cost.json`, Hive's answer of
+`GET /v1/cost?by=project` for a session of the first day, as the smoke compares them.
