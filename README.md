@@ -2,10 +2,16 @@
 
 Hive is a control plane for coding agents. It decides where each agent runs, on which account and at which model tier. It records what every agent does, and it shows the person the few places where they are needed. The agents themselves keep running inside existing harnesses, reached through adapters: Claude Code first, then every agent that speaks ACP, then oh-my-pi, with Codex, pi and OpenCode to follow.
 
-**Status: the first phase runs, as a candidate for a first release.** [Install it](docs/install.md) on Windows, macOS or Linux, and take it out again with one command.
+**Status: Hive observes your sessions of Claude Code, and once you turn `steer` on it also launches and steers sessions of its own.** [Install it](docs/install.md) on Windows, macOS or Linux, and take it out again with one command. The release candidates up to `0.1.0-rc.4` only observe. What follows describes the main branch.
 
-- **What runs today.** Hive observes the sessions of Claude Code that you start as you always do. It shows each run as a tree of its agents, with what every one of them does and costs, and the limits of your accounts. The cockpit stands in the terminal and in the browser. Hive changes nothing in a session: the router says what it would have chosen, and no more.
-- **What does not run yet.** Hive launches no session and steers none, no rule of yours acts in a session, no other harness than Claude Code is read, and each machine stands alone. The pages below describe the whole design, so they name much that is not built. The [build plan](docs/plan.md) says what each block of work brings, and the [table of the commands](docs/architecture.md#the-command-line) which of them the program has.
+- **From the start.** Hive observes the sessions of Claude Code that you start as you always do, and changes nothing in them. In the terminal and in the browser you see each run as a tree of its agents, what every one of them does and costs, the conversations, and the limits of your accounts.
+- **Once you turn it on with `hive steer on`.** You launch a session in a folder of a project, prompt it, interrupt it, stop it and answer what it asks, from the command line, the terminal UI or the web UI. Where the folder or the profile brings hooks, servers or plugins of its own, the first launch goes from the command line, which alone shows them and asks you. Hive acts in the sessions that it launched, and in no other:
+  - Your file of rules can refuse a call of a tool, or hold it until you answer.
+  - The sanitizer looks for the values in your vault and for known forms of secrets. A prompt or a call in which it finds one does not go on, and a result goes on masked. A secret that it does not recognise passes.
+  - The router chooses the model and the effort of a launch. Budgets work once you set the router to `advise` or `enforce`: a budget can lower both, and one that is reached refuses the launch and each new worker. Until then, Hive refuses to launch a session to which a budget applies ([the three levels](docs/concepts/router.md#three-levels-of-control)).
+- **Not yet.** No standing rule answers for you. A launch starts one session with your brief: there are no roles, swarms, workflows, planner, templates, schedules or loops. A session that ended is not taken up again, and no agent is rotated into a new session or to another account. The vault gives no secret to a session. Hive works with Claude Code alone, each machine stands alone, and there is no knowledge base.
+
+The pages below describe the whole design, so they name much that is not built. The [build plan](docs/plan.md) says what each block brings, and the [table of the commands](docs/architecture.md#the-command-line) which of them the program has.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how a change is made.
 
