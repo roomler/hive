@@ -9370,7 +9370,7 @@
         "type": "object"
       },
       "SanitizerState": {
-        "description": "What a person has to know now of the sanitizer of an installation (`docs/concepts/sanitizer.md`, the\nrules): that it is closed, and which secrets passed while it was.\n\nEach state is a name of its own, so that a client reads one that a later revision adds as a state\nof which it can say nothing, and not as a sanitizer that does all that it is for. Serialised as\n`{\"closed\":{\"since\":\"2026-12-23T17:00:00.000Z\",\"why\":\"...\"},\"rotate\":{\"count\":1,\"first\":[...]}}`.",
+        "description": "What a person has to know now of the sanitizer of an installation (`docs/concepts/sanitizer.md`, the\nrules): that it is closed, and which secrets have to be rotated.\n\nEach state is a name of its own, so that a client reads one that a later revision adds as a state\nof which it can say nothing, and not as a sanitizer that does all that it is for. Serialised as\n`{\"closed\":{\"since\":\"2026-12-23T17:00:00.000Z\",\"why\":\"...\"},\"rotate\":{\"count\":1,\"first\":[...]}}`.",
         "properties": {
           "closed": {
             "anyOf": [
@@ -9392,7 +9392,7 @@
                 "type": "null"
               }
             ],
-            "description": "The secrets whose value the sanitizer found in the log after it had passed, each until it is\nmarked as rotated or is removed. Left out where there is none."
+            "description": "The secrets to rotate: each secret whose value went where it cannot be taken back, into the log or\nto a model, until it is marked as rotated or is removed. Left out where there is none."
           }
         },
         "type": "object"
@@ -9553,7 +9553,7 @@
                 "type": "null"
               }
             ],
-            "description": "The first event that holds the value, and left out where the log names none."
+            "description": "The first event that holds the value, and left out where the log names none, as for a value that\nwent to a model alone."
           },
           "handle": {
             "$ref": "#/components/schemas/Handle",
@@ -9756,7 +9756,7 @@
         "type": "object"
       },
       "SecretsToRotate": {
-        "description": "The secrets that a person has to rotate, since their value stands in the log, which only grows.",
+        "description": "The secrets that a person has to rotate, since their value went where it cannot be taken back: into\nthe log, which only grows, or to a model, in a prompt that was sent, in the result of a call or in the\nwords with which a call failed. One that both hold is one entry.",
         "properties": {
           "count": {
             "description": "How many there are in all.",
@@ -12672,7 +12672,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.43.0"
+    "version": "1.44.0"
   },
   "openapi": "3.1.1",
   "paths": {
