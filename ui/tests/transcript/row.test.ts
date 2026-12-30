@@ -2,6 +2,7 @@
 // texts beside them; what is not shown, said with its true length; and the start of a long text.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import type { CallOutcome, ItemContent, SaidBy } from "../../src/api/generated.ts";
@@ -40,6 +41,24 @@ test("only a line that says so is the person's", () => {
   const who = SAID.map((by) => rowOf(item("1.0", { kind: "words", text: shown("x") }, by), null).who);
   assert.deepEqual(who, ["You", "The agent", "A tool", "The harness", "The agent that started this worker", "A prompt that does not say who gave it", "Somebody whom this page does not know"]);
   assert.equal(rowOf(item("1.0", { kind: "words", text: shown("x") }, "a_guest" as SaidBy), null).who, who.at(-1), "a name of a later revision");
+});
+
+test("a line of nobody named with the words of an interrupt alone is headed by what it says, as in the terminal", () => {
+  const terminal = readFileSync(new URL("../../../crates/hive-tui/src/transcript/words.rs", import.meta.url), "utf8");
+  const list = /^const INTERRUPTED: \[&str; [0-9]+\] = \[([^;]*)\];$/m.exec(terminal)![1]!;
+  const sentences = [...list.matchAll(/"([^"]*)"/g)].map((found) => found[1]!);
+  assert.deepEqual(sentences, ["[Request interrupted by user]", "[Request interrupted by user for tool use]"]);
+  const lead = /"(the turn was interrupted[^"]*)"\.clone_into\(&mut said\.lead\)/.exec(terminal)![1]!;
+  const heading = `T${lead.slice(1)}`;
+  const row = (text: string, by: SaidBy, more = {}) => rowOf(item("1.0", { kind: "words", text: shown(text, more) }, by), null);
+  const whoIs = (by: SaidBy): string => row("x", by).who;
+  for (const words of sentences) {
+    const { who, tone, parts } = row(words, "unstated");
+    assert.deepEqual([who, tone, parts[0]!.text.text], [heading, "unsure", words], "the words of the line stand under it");
+    for (const by of SAID.filter((by) => by !== "unstated")) assert.equal(row(words, by).who, whoIs(by), "a line that names its giver");
+    for (const more of [`${words} Go on.`, `Why ${words}`, `${words}\n`, `\n${words}`, words.toLowerCase()]) assert.equal(row(more, "unstated").who, whoIs("unstated"), more);
+    assert.equal(row(words, "unstated", { cut: true }).who, whoIs("unstated"), "its end is not seen");
+  }
 });
 
 test("what is not shown is said, with its true length", () => {
