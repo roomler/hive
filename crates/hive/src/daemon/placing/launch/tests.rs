@@ -536,8 +536,10 @@ fn in_shadow_a_launch_goes_without_a_budget_alone_and_says_so() {
             .words
             .contains("this session, and nothing would keep it to it");
         assert!(is_said, "{what}: {}", no.words);
-        let lines = "[router]\nlevel = \"";
-        assert!(no.words.contains(lines), "{what}: {}", no.words);
+        // How the two lines stand in the words is the refusal's own (`crate::enforce::launch`).
+        for line in ["[router]", "level = \"advise\""] {
+            assert!(no.words.contains(line), "{what}: {line}: {}", no.words);
+        }
         assert_eq!((no.record, no.since), (None, None), "{what}: {RULES}");
     }
     // A budget of a run that is none of its own holds nothing of it.
