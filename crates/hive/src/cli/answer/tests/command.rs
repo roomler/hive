@@ -1204,16 +1204,6 @@ fn what_the_daemon_did_not_take_says_why_and_whether_it_may_stand() {
         ),
         (
             Box::new(|| {
-                let nothing = NothingListens { port: 43_210 };
-                Err(io::Error::new(io::ErrorKind::ConnectionRefused, nothing))
-            }),
-            Code::NoDaemon,
-            format!(
-                "hive answer: No daemon answers at the port of the api.json of this home: hive daemon starts it.\n{may}"
-            ),
-        ),
-        (
-            Box::new(|| {
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     NoPort { wait: WAIT },
@@ -1241,6 +1231,30 @@ fn what_the_daemon_did_not_take_says_why_and_whether_it_may_stand() {
         assert!(ran.errors.ends_with(&says), "{says}: {}", ran.errors);
         assert_eq!(ran.sent.len(), 1, "{says}");
     }
+
+    // The command line writes the sentence of a missing daemon for every command, so its start alone is
+    // held here, and that it names the command of the daemon.
+    let ran = run_as(
+        At::Script(""),
+        inbox(&permission()),
+        &["answer", ITEM, "yes", "--yes"],
+        &|| {
+            let nothing = NothingListens { port: 43_210 };
+            Err(io::Error::new(io::ErrorKind::ConnectionRefused, nothing))
+        },
+    );
+    assert_eq!((ran.code, ran.output.as_str()), (Code::NoDaemon, ""));
+    let said = ran
+        .errors
+        .strip_suffix(&may)
+        .and_then(|before| before.lines().last())
+        .unwrap_or_else(|| panic!("{}", ran.errors));
+    assert!(
+        said.starts_with("hive answer: No daemon ") && said.contains(" hive daemon start"),
+        "{}",
+        ran.errors
+    );
+    assert_eq!(ran.sent.len(), 1);
 }
 
 #[test]
