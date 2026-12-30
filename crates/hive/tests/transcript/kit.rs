@@ -34,6 +34,10 @@ pub const WAIT: Duration = Duration::from_secs(60);
 /// The time from one look of a test for something to the next.
 const LOOKS: Duration = Duration::from_millis(20);
 
+/// The same where a test measures how long something takes, for the first hundred looks: each is a
+/// connection of its own, and a system has only so many.
+const CLOSE_LOOKS: Duration = Duration::from_millis(5);
+
 /// The harness's id of the invented session of the tests.
 pub const SESSION: &str = "7c1e2f3a-4b5d-4c6e-8f70-1a2b3c4d5e6f";
 
@@ -275,15 +279,28 @@ impl Serving {
 
     /// What `look` finds, looked for again until it does. The clock of the daemon moves with each
     /// look.
-    pub fn soon<T>(&self, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+    pub fn soon<T>(&self, what: &str, look: impl FnMut() -> Option<T>) -> T {
+        self.soon_by(what, |_| LOOKS, look)
+    }
+
+    /// The same, with the time `apart` after each look by its number.
+    fn soon_by<T>(
+        &self,
+        what: &str,
+        apart: impl Fn(u32) -> Duration,
+        mut look: impl FnMut() -> Option<T>,
+    ) -> T {
         let bound = Deadline::after(WAIT);
+        let mut looks = 0;
         loop {
             if let Some(found) = look() {
                 return found;
             }
             assert!(!bound.passed(), "within {WAIT:?}: {what}");
-            pause(LOOKS);
-            let moves = u64::try_from(LOOKS.as_millis()).unwrap_or(u64::MAX);
+            let apart = apart(looks);
+            looks += 1;
+            pause(apart);
+            let moves = u64::try_from(apart.as_millis()).unwrap_or(u64::MAX);
             let moves = hive_core::time::Duration::from_millis(moves).expect("a time");
             self.clock.advance(moves);
         }
@@ -316,12 +333,20 @@ impl Serving {
 
     /// The id of the one session of the log, once the importer has taken it in.
     pub fn session(&self) -> String {
-        self.soon("the importer takes the session in", || {
-            let (_, page) = self.get("/v1/sessions?limit=1000");
-            page["items"][0]["session"]["id"]
-                .as_str()
-                .map(str::to_owned)
-        })
+        self.soon("the importer takes the session in", || self.listed())
+    }
+
+    /// The same for a test that measures how long that takes, which looks more often.
+    pub fn session_at_once(&self) -> String {
+        let apart = |looks| if looks < 100 { CLOSE_LOOKS } else { LOOKS };
+        self.soon_by("the importer takes the session in", apart, || self.listed())
+    }
+
+    /// The id of the first session of the list, where it holds one.
+    fn listed(&self) -> Option<String> {
+        let (_, page) = self.get("/v1/sessions?limit=1000");
+        let id = page["items"][0]["session"]["id"].as_str();
+        id.map(str::to_owned)
     }
 
     /// The id of the one in-session worker of the log, once the importer has taken it in.
