@@ -332,12 +332,45 @@ fn a_reply_holds_no_more_than_its_point_can_take() {
                 can.add_context || !has("additionalContext"),
                 "{point:?}: {value}"
             );
+            let asks = specific.is_some_and(|specific| specific["permissionDecision"] == "ask");
             assert!(
-                !(stops && has("additionalContext")),
-                "{point:?}: a refusal or a hold is the whole reply: {value}"
+                asks || !(stops && (has("additionalContext") || has("updatedInput"))),
+                "{point:?}: a refusal is the whole reply: {value}"
             );
         }
     }
+}
+
+/// A call that is held runs once the person says yes. So the harness is given what the rules made of it
+/// beside the question, byte for byte as for a call that goes on. A rewrite that is no object would leave the
+/// person with another call than the rules meant, so that one is refused.
+#[test]
+fn a_call_that_waits_for_the_person_keeps_what_the_rules_made_of_it() {
+    let token = token();
+    let of = |answer: Answer| {
+        let bytes = reply(Point::ToolAboutToRun, &answer, Some(&token));
+        String::from_utf8(bytes).expect("UTF-8")
+    };
+    let waits = |given: Answer| Answer {
+        go: held("read it first").go,
+        ..given
+    };
+    let raw = r#"{"n":1.50,"model":"orchard"}"#;
+    assert_eq!(
+        of(waits(rewritten(raw, &["one", "two"]))),
+        format!(
+            r#"{{"hookSpecificOutput":{{"additionalContext":"one\n\ntwo","hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"read it first","updatedInput":{raw}}}}}"#
+        )
+    );
+    assert_eq!(
+        of(held("read it first")),
+        r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"read it first"}}"#
+    );
+    let refused = of(waits(rewritten("[]", &[])));
+    assert!(
+        refused.contains(r#""deny""#) && refused.contains(NOT_AN_INPUT),
+        "{refused}"
+    );
 }
 
 /// A refusal or a hold that its point cannot take is left out, and the rest of the answer is

@@ -147,7 +147,7 @@ A call of which more counts is not read. The two rules above let it pass, and th
 
 A hook never grants a permission. At the point where a permission is requested, a rule can refuse it, or hold it with a [needs-you item](needs-you.md). An answer that lets it go on says only that the rules did not decide, and the harness asks as it would without Hive. A rewrite is no answer there either: a rewritten request is a yes in the harness's own form, so the point takes none, whatever the harness lets a hook do.
 
-Before a call of a tool a hold makes the harness ask the person. In a permission mode in which it asks nobody, or of which that is not known, the answer of a rule that holds a call is a refusal, and it is recorded as one.
+Before a call of a tool a hold makes the harness ask the person. The question shows the call as the rules left it, and after a yes it runs like that, with the words that they add beside its result: a worker starts on the model that the router gave it. In the inbox stands the call that the harness asks about, and a yes lets that one run and no other. Claude Code takes a change beside a question since its release 2.1.0, so every release that Hive steers does. In a permission mode in which it asks nobody, or of which that is not known, the answer of a rule that holds a call is a refusal, and it is recorded as one.
 
 The yes is the answer to the needs-you item, given by the person or by a standing rule. It goes back through the adapter's command that answers a permission ([Harness](harness.md), the job steer), never through the reply of the hook. A harness that cannot answer a permission from outside shows the item as "attach to the terminal".
 
