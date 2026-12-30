@@ -83,6 +83,7 @@ pub mod local;
 pub mod moving;
 pub mod rollup;
 pub mod schema;
+mod seek;
 pub mod syncer;
 
 mod ahead;
@@ -91,6 +92,7 @@ mod append;
 mod bench;
 mod bodies;
 mod checkpoint;
+pub mod damaged;
 mod folded;
 #[cfg(test)]
 mod kill;
@@ -132,6 +134,7 @@ use crate::contract::{
 };
 pub use ahead::LogAhead;
 pub use checkpoint::Depth;
+use damaged::DamagedRows;
 use local::{NotLocal, Roots};
 use reread::{Again, Held, Now};
 use rollup::{NotRolled, RollUp, RolledUp};
@@ -173,6 +176,8 @@ pub struct SqliteStore {
     /// The connections of readers that were let go. They drop before the connection that writes,
     /// so that it is the last to close, and the close of the store takes them first.
     idle: Idle,
+    /// The rows of the log that do not read, as the store and its readers met them.
+    damaged: DamagedRows,
     /// The connection that writes, opened with `SQLITE_OPEN_READ_WRITE`.
     connection: Connection,
     /// The file of the lock of the writer, locked for the life of the store. It is the last field,
@@ -221,6 +226,8 @@ pub struct SqliteReader {
     connection: Mutex<Option<Connection>>,
     /// The connections that the store keeps for its readers.
     idle: Weak<Mutex<Vec<Connection>>>,
+    /// The rows of the log that do not read, which the readers of a store note in one place.
+    damaged: DamagedRows,
 }
 
 impl SqliteReader {
@@ -231,6 +238,7 @@ impl SqliteReader {
             file: self.file.clone(),
             connection: Mutex::new(None),
             idle: Weak::clone(&self.idle),
+            damaged: self.damaged.clone(),
         }
     }
 
@@ -275,6 +283,8 @@ pub struct Pinned {
     id: StoreId,
     /// The connection, with `BEGIN` run and the snapshot taken by a first read.
     connection: Mutex<Connection>,
+    /// The rows of the log that do not read, as for a [`SqliteReader`].
+    damaged: DamagedRows,
 }
 
 /// A store that was opened, with what the opening did.
@@ -536,7 +546,7 @@ impl SqliteStore {
             }
         };
         let reread = immediate(&connection, &file, |connection| {
-            let reread = reread(connection).map_err(failed)?;
+            let reread = reread(connection, &file).map_err(OpenError::Store)?;
             connection
                 .execute("UPDATE store SET clean = 0 WHERE one = 1", [])
                 .map_err(failed)?;
@@ -588,6 +598,7 @@ impl SqliteStore {
                 file,
                 group: None,
                 idle: Idle::default(),
+                damaged: DamagedRows::default(),
                 connection,
                 lock,
             },
@@ -603,6 +614,13 @@ impl SqliteStore {
         &self.file
     }
 
+    /// The rows of the log that do not read, as this store and each of its readers met them since the
+    /// opening ([`damaged`]). The handle goes on counting, also once the store is the writer thread's:
+    /// after a read of the whole log, as the start of the daemon makes it, the count is that of the log.
+    pub fn damaged_rows(&self) -> DamagedRows {
+        self.damaged.clone()
+    }
+
     /// A reader that sees the store as it stands now, for as long as it lives ([`Pinned`]). It
     /// sees what the writer committed, and nothing of a group that is open.
     pub fn pinned(&self) -> Result<Pinned, StoreError> {
@@ -613,6 +631,7 @@ impl SqliteStore {
         Ok(Pinned {
             id: self.id,
             connection: Mutex::new(connection),
+            damaged: self.damaged.clone(),
         })
     }
 
@@ -630,6 +649,7 @@ impl SqliteStore {
             file: self.file.clone(),
             connection: Mutex::new(Some(connection)),
             idle: Arc::downgrade(&self.idle),
+            damaged: self.damaged.clone(),
         })
     }
 
@@ -747,10 +767,14 @@ impl SqliteStore {
     /// Rolls the steps of one turn up into one summary ([`rollup`]), in the job of the group that
     /// is open or in a group of its own. A roll-up that is refused writes nothing.
     pub fn roll_up(&mut self, roll: RollUp) -> Result<RolledUp, NotRolled> {
-        let store = self.id;
+        let (store, damaged) = (self.id, self.damaged.clone());
         self.unit(NotRolled::Store, |connection, _| {
             savepoint(connection, "roll", |connection| {
-                rollup::roll(connection, store, &roll)
+                let of = read::Of {
+                    store,
+                    damaged: &damaged,
+                };
+                rollup::roll(connection, of, &roll)
             })
         })
     }
@@ -1475,6 +1499,7 @@ fn check(connection: &Connection, file: &Path) -> Result<backup::Integrity, Open
         schema,
         counts,
         problems: Vec::new(),
+        damaged: Vec::new(),
     })
 }
 
@@ -1526,8 +1551,8 @@ fn listed(schema: &Value) -> Vec<(&str, u64)> {
 /// them what the store derives from reading an event (D17 of B08). It runs inside the transaction
 /// of the opening, so a stop inside it leaves the old state with the old mark. Where the mark is
 /// this build's, it reads nothing.
-fn reread(connection: &Connection) -> rusqlite::Result<Reread> {
-    reread_by(connection, kinds(), read_held, reread::Means::here())
+fn reread(connection: &Connection, file: &Path) -> Result<Reread, StoreError> {
+    reread_by(connection, file, kinds(), read_held, reread::Means::here())
 }
 
 /// A held text as this build reads it: its event, where this build reads it in full. "Cannot
@@ -1544,7 +1569,8 @@ fn read_held(text: String) -> Option<ReadEvent> {
 /// another build.
 ///
 /// Each held event is marked as `read` reads it, both ways: unread where it cannot, and read where
-/// it can. `unread` and `contested` of the store's row start from nothing: `unread` counts the
+/// it can. A row that says "read" and whose text `read` cannot read is marked where the text is the one
+/// that came, by the check of its change. Otherwise the row is damaged, and it stays as it is. `unread` and `contested` of the store's row start from nothing: `unread` counts the
 /// held events that `read` cannot read, and `contested` the held starts of runs that it reads
 /// under a name that another run of the project holds. Each start that it reads claims its name
 /// in the order of the changes, as an append claims it. A name stays with the run that holds it,
@@ -1554,43 +1580,71 @@ fn read_held(text: String) -> Option<ReadEvent> {
 /// `kept_out`, `refused` and the records of differences are of texts as they came, which the
 /// store no longer holds, so they stay as they are. It then writes the mark.
 ///
+/// The log is read on a connection beside the one that writes. The rows of a damaged file that SQLite
+/// refuses are passed by (`seek`), and it lets no transaction write or commit in which it refused one.
+///
 /// The texts are decoded on the threads that `means` names, and what they give is written here, one
 /// event after the other in the order of the changes, as with no other thread ([`reread::in_order`]).
 fn reread_by(
     connection: &Connection,
+    file: &Path,
+    mark: &[u8; 32],
+    read: impl Fn(String) -> Option<ReadEvent> + Sync,
+    means: reread::Means,
+) -> Result<Reread, StoreError> {
+    let held: Option<Vec<u8>> = connection
+        .query_row("SELECT kinds FROM store WHERE one = 1", [], |row| {
+            row.get(0)
+        })
+        .map_err(StoreError::new)?;
+    if held.as_deref() == Some(mark.as_slice()) {
+        return Ok(Reread::default());
+    }
+    let log = reading(file)?;
+    placed(
+        &log,
+        reread_of(connection, &log, mark, read, means).map_err(StoreError::new),
+    )
+}
+
+/// [`reread_by`], which reads the log of `log`, a connection of its own, and writes on `connection`.
+fn reread_of(
+    connection: &Connection,
+    log: &Connection,
     mark: &[u8; 32],
     read: impl Fn(String) -> Option<ReadEvent> + Sync,
     means: reread::Means,
 ) -> rusqlite::Result<Reread> {
-    let held: Option<Vec<u8>> =
-        connection.query_row("SELECT kinds FROM store WHERE one = 1", [], |row| {
-            row.get(0)
-        })?;
     let mut done = Reread::default();
-    if held.as_deref() == Some(mark.as_slice()) {
-        return Ok(done);
-    }
-    let mut events = connection.prepare(read::REREAD)?;
     let mut set = connection.prepare("UPDATE events SET unread = ?2 WHERE change = ?1")?;
     let mut unread_now = 0_u64;
     let mut after = 0_i64;
     let most = i64::try_from(means.part).unwrap_or(i64::MAX);
+    let store: Vec<u8> =
+        log.query_row("SELECT id FROM store WHERE one = 1", [], |row| row.get(0))?;
+    let store = StoreId::from_uuid(Uuid::from_slice(&store).unwrap_or_default());
     // The events are read a part at a time, so that a store of many is never in memory whole.
     let next = || -> rusqlite::Result<Vec<Held>> {
-        let part = events
-            .query_map(params![after, most], |row| {
-                Ok(Held {
-                    change: row.get(0)?,
-                    text: row.get(1)?,
-                    unread: row.get(2)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<Held>>>()?;
+        let part = reread::held(log, store, after, most)?;
         after = part.last().map_or(after, |last| last.change);
         Ok(part)
     };
+    // Whether the log holds the text that came for a change.
+    let mut checks = append::Came::new(log, store);
+    let mut came = |change: i64, text: &str| -> rusqlite::Result<bool> {
+        Ok(checks.is_it(change, text)? == Some(true))
+    };
     let take = |again: Again| -> rusqlite::Result<()> {
-        if matches!(again.now, Now::Unread) {
+        if matches!(again.now, Now::Damaged) {
+            // The row stays as it is, and what its mark says is counted.
+            unread_now += u64::from(again.unread);
+            return Ok(());
+        }
+        if let Now::Unread(text) = &again.now {
+            if !again.unread && !came(again.change, text.get())? {
+                // The build before read the text that came, and this is another one: the row is damaged.
+                return Ok(());
+            }
             unread_now += 1;
             if !again.unread {
                 set.execute(params![again.change, true])?;
@@ -1656,6 +1710,40 @@ fn savepoint<T, E: From<StoreError>>(
     }
 }
 
+/// Runs a read in a savepoint of its own. SQLite commits no transaction in which it refused a row, also
+/// one that only reads, and the read may have passed that row by (`seek`): then what it gave stands, and
+/// the transaction, which wrote nothing, is rolled back.
+fn one_read<T>(
+    connection: &Connection,
+    read: impl FnOnce(&Connection) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let mut given = None;
+    let ended = savepoint(connection, "read", |connection| {
+        given = Some(read(connection)?);
+        Ok(())
+    });
+    match (ended, given) {
+        (Ok(()), Some(given)) => Ok(given),
+        (Err(error), Some(given)) if refused(&error) => {
+            if !connection.is_autocommit() {
+                connection
+                    .execute_batch("ROLLBACK")
+                    .map_err(StoreError::new)?;
+            }
+            Ok(given)
+        }
+        (Err(error), _) => Err(error),
+        (Ok(()), None) => unreachable!("a read that gives nothing is an error"),
+    }
+}
+
+/// Whether an error of the store is that SQLite refused what it found in the file.
+fn refused(error: &StoreError) -> bool {
+    std::error::Error::source(error)
+        .and_then(|error| error.downcast_ref::<rusqlite::Error>())
+        .is_some_and(seek::refused)
+}
+
 /// A connection that only reads the file of a store, and waits for no lock.
 fn reading(file: &Path) -> Result<Connection, StoreError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -1673,6 +1761,17 @@ trait Reads {
     /// The store read.
     fn id(&self) -> StoreId;
 
+    /// Where the rows that do not read are noted.
+    fn damaged(&self) -> &DamagedRows;
+
+    /// The store, as a read takes it.
+    fn of(&self) -> read::Of<'_> {
+        read::Of {
+            store: self.id(),
+            damaged: self.damaged(),
+        }
+    }
+
     /// Runs `read` on the connection, in one transaction of reading.
     fn reading<T>(
         &self,
@@ -1685,17 +1784,25 @@ impl Reads for SqliteStore {
         self.id
     }
 
+    fn damaged(&self) -> &DamagedRows {
+        &self.damaged
+    }
+
     fn reading<T>(
         &self,
         read: impl FnOnce(&Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        savepoint(&self.connection, "read", read)
+        one_read(&self.connection, read)
     }
 }
 
 impl Reads for SqliteReader {
     fn id(&self) -> StoreId {
         self.id
+    }
+
+    fn damaged(&self) -> &DamagedRows {
+        &self.damaged
     }
 
     fn reading<T>(
@@ -1714,7 +1821,7 @@ impl Reads for SqliteReader {
         let Some(open) = connection.as_ref() else {
             return Err(StoreError::new("the connection of a reader did not open"));
         };
-        let done = savepoint(open, "read", read);
+        let done = placed(open, one_read(open, read));
         if done.is_err() {
             // The next call opens the file again.
             *connection = None;
@@ -1726,6 +1833,10 @@ impl Reads for SqliteReader {
 impl Reads for Pinned {
     fn id(&self) -> StoreId {
         self.id
+    }
+
+    fn damaged(&self) -> &DamagedRows {
+        &self.damaged
     }
 
     fn reading<T>(
@@ -1742,7 +1853,20 @@ impl Reads for Pinned {
                 "the pinned reader lost its transaction, so it no longer reads one state of the store",
             ));
         }
-        savepoint(&connection, "read", read)
+        placed(&connection, one_read(&connection, read))
+    }
+}
+
+/// What a read gives, where SQLite refused a page of the file with the name of the file and of the
+/// command that says which page it is.
+fn placed<T>(connection: &Connection, read: Result<T, StoreError>) -> Result<T, StoreError> {
+    match read {
+        Err(error) if refused(&error) => Err(StoreError::new(format!(
+            "{} is damaged: {}. `hive db check` names the place, and a backup is the way back",
+            connection.path().unwrap_or("the file of the store"),
+            backup::cause(&error)
+        ))),
+        read => read,
     }
 }
 
@@ -1760,9 +1884,8 @@ macro_rules! reader {
                 after: Option<&Position>,
                 limit: NonZeroUsize,
             ) -> Result<Page, ReadError> {
-                let store = Reads::id(self);
-                match self.reading(|connection| read::page(connection, store, scope, after, limit))
-                {
+                let of = Reads::of(self);
+                match self.reading(|connection| read::page(connection, of, scope, after, limit)) {
                     Ok(Ok(page)) => Ok(page),
                     Ok(Err(stale)) => Err(ReadError::Stale(stale)),
                     Err(error) => Err(ReadError::Store(error)),
@@ -1775,9 +1898,9 @@ macro_rules! reader {
                 after: Option<&Position>,
                 limit: NonZeroUsize,
             ) -> Result<Page, ReadError> {
-                let store = Reads::id(self);
+                let of = Reads::of(self);
                 match self
-                    .reading(|connection| read::page_of_kind(connection, store, kind, after, limit))
+                    .reading(|connection| read::page_of_kind(connection, of, kind, after, limit))
                 {
                     Ok(Ok(page)) => Ok(page),
                     Ok(Err(stale)) => Err(ReadError::Stale(stale)),
@@ -1791,10 +1914,10 @@ macro_rules! reader {
                 after: Option<&Position>,
                 limit: NonZeroUsize,
             ) -> Result<Page, ReadError> {
-                let store = Reads::id(self);
-                match self.reading(|connection| {
-                    read::page_of_kinds(connection, store, kinds, after, limit)
-                }) {
+                let of = Reads::of(self);
+                match self
+                    .reading(|connection| read::page_of_kinds(connection, of, kinds, after, limit))
+                {
                     Ok(Ok(page)) => Ok(page),
                     Ok(Err(stale)) => Err(ReadError::Stale(stale)),
                     Err(error) => Err(ReadError::Store(error)),
@@ -1807,7 +1930,8 @@ macro_rules! reader {
                 until: u64,
                 _page: NonZeroUsize,
             ) -> Result<Vec<(Uuid, Option<SessionId>)>, StoreError> {
-                self.reading(|connection| read::ids_of(connection, scope, until))
+                let of = Reads::of(self);
+                self.reading(|connection| read::ids_of(connection, of, scope, until))
             }
 
             fn earlier(&self, id: Uuid, before: u64) -> Result<Vec<Earlier>, StoreError> {
@@ -1815,12 +1939,15 @@ macro_rules! reader {
             }
 
             fn get(&self, id: Uuid) -> Result<Option<Stored>, StoreError> {
-                let store = Reads::id(self);
-                self.reading(|connection| read::get(connection, store, id))
+                let of = Reads::of(self);
+                self.reading(|connection| read::get(connection, of, id))
             }
 
             fn counts(&self) -> Result<Counts, StoreError> {
-                self.reading(read::counts)
+                let mut counts = self.reading(read::counts)?;
+                // A row that does not read is unread, whether or not it says so itself.
+                counts.unread += Reads::damaged(self).unmarked();
+                Ok(counts)
             }
 
             fn difference(&self, id: Uuid) -> Result<Option<Difference>, StoreError> {
@@ -1875,11 +2002,15 @@ impl Writer for SqliteStore {
     }
 
     fn append(&mut self, batch: Vec<String>) -> Result<Vec<Appended>, StoreError> {
-        let store = self.id;
+        let (store, damaged) = (self.id, self.damaged.clone());
         self.unit(core::convert::identity, |connection, _| {
             let made = savepoint(connection, "batch", |connection| {
                 point!(BatchMarked);
-                append::batch(connection, store, &batch)
+                let of = read::Of {
+                    store,
+                    damaged: &damaged,
+                };
+                append::batch(connection, of, &batch)
             })?;
             point!(BatchReleased);
             Ok(made)
@@ -1927,6 +2058,7 @@ impl Store for SqliteStore {
             file: self.file.clone(),
             connection: Mutex::new(None),
             idle: Arc::downgrade(&self.idle),
+            damaged: self.damaged.clone(),
         }
     }
 }
@@ -2926,8 +3058,8 @@ mod tests {
         file.execute_batch("BEGIN IMMEDIATE")
             .expect("a transaction");
         let (read, means) = (read_by_the_later_build(version), reread::Means::here());
-        let reread =
-            reread_by(&file, &LATER, read, means).expect("the later build reads the events again");
+        let reread = reread_by(&file, &file_of(home), &LATER, read, means)
+            .expect("the later build reads the events again");
         file.execute_batch("COMMIT").expect("the opening commits");
         reread
     }
@@ -3149,6 +3281,7 @@ mod tests {
                 schema: schema::known(),
                 counts: Counts::default(),
                 problems: Vec::new(),
+                damaged: Vec::new(),
             })
         );
         again.store.close().expect("the store closes");

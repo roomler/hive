@@ -14,12 +14,16 @@
 //! ([`check`]), all in one transaction of reading.
 
 use core::fmt;
+use core::num::NonZeroU64;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Row};
 
+use super::damaged::{self, DamagedRow, NotRead};
+use super::seek::{self, Found};
 use super::{append, read, schema};
 use crate::contract::{Counts, StoreError};
 
@@ -30,6 +34,13 @@ pub struct Backup {
     pub bytes: u64,
     /// The version of its schema.
     pub schema: u32,
+    /// How many of its rows of the log do not read ([`damaged`]). They came as they are, so an older
+    /// copy may be the only one that holds them whole. The start over a damaged copy may count more, as a search by a change
+    /// finds a row that a read of the whole log passes.
+    pub unread: usize,
+    /// How many events the database gives and the copy does not, up to the last change of the copy. SQLite makes the
+    /// pages of a copy anew from the rows that it finds, so each event is held against the one of the database.
+    pub lacks: usize,
 }
 
 /// Why a copy was not made. No file of the name was written.
@@ -62,6 +73,11 @@ impl std::error::Error for NotCopied {}
 
 /// Copies the database of `file` into `into`, a new file in a folder that exists, as the store
 /// stood at one change. Where the copy fails, the file that it made is removed.
+///
+/// The copy is marked as a store that was closed, also where a daemon has the store open meanwhile: it is
+/// one whole state of the store, which no stop cut. The mark of a stop that was not clean would have the
+/// opening of the copy run SQLite's check, which refuses a file for a damaged row that every read gives as
+/// an unread event.
 pub fn backup(file: &Path, into: &Path) -> Result<Backup, NotCopied> {
     let connection = reading(file).map_err(NotCopied::Store)?;
     let Some(named) = into.to_str() else {
@@ -119,10 +135,60 @@ fn copy(
     connection
         .execute("VACUUM INTO ?1", [named])
         .map_err(|error| NotCopied::Store(failed(file, error)))?;
+    closed(into).map_err(|error| NotCopied::Store(failed(into, error)))?;
     let bytes = std::fs::metadata(into).map_err(NotCopied::Io)?.len();
     let copied = reading(into).map_err(NotCopied::Store)?;
     let schema = version(&copied, into).map_err(NotCopied::Store)?;
-    Ok(Backup { bytes, schema })
+    // Events may come to the database meanwhile, so it is read in one transaction.
+    let begun = connection.execute_batch("BEGIN");
+    begun.map_err(|error| NotCopied::Store(failed(file, error)))?;
+    let lost = lost_in(connection, &copied);
+    let _ = connection.execute_batch("COMMIT");
+    let (unread, lacks) = lost.map_err(|error| NotCopied::Store(failed(into, error)))?;
+    Ok(Backup {
+        bytes,
+        schema,
+        unread,
+        lacks,
+    })
+}
+
+/// Marks the store of a copy as closed, and syncs what it wrote as the copy was.
+fn closed(copy: &Path) -> rusqlite::Result<()> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let copy = Connection::open_with_flags(copy, flags)?;
+    copy.pragma_update(None, "synchronous", "FULL")?;
+    super::flushed(&copy)?;
+    copy.execute("UPDATE store SET clean = 1 WHERE one = 1", [])?;
+    copy.close().map_err(|(_, error)| error)
+}
+
+/// How many rows of the log of a copy do not read, where one that lost its check alone reads, and how many events the
+/// store gives that the copy does not give at their changes with their texts.
+///
+/// A copy that has every row that it states, each with the text that came for its change, lacks nothing, and the store
+/// is not read for it.
+pub(super) fn lost_in(store: &Connection, copy: &Connection) -> rusqlite::Result<(usize, usize)> {
+    let sql = "SELECT id, last, held FROM store WHERE one = 1";
+    let (id, last, held): (Vec<u8>, i64, i64) =
+        copy.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    let mut texts = Texts::new(copy, &id);
+    texts.read()?;
+    if texts.damaged.is_empty() && texts.problems.is_empty() && texts.rows == held {
+        return Ok((0, 0));
+    }
+    let unread = texts.damaged.iter();
+    let unread = unread.filter(|row| row.why != NotRead::NoCheck).count();
+    let given = |connection| -> rusqlite::Result<BTreeMap<i64, u32>> {
+        let mut texts = Texts::new(connection, &id);
+        texts.given = Some(BTreeMap::new());
+        texts.read()?;
+        Ok(texts.given.unwrap_or_default())
+    };
+    let of_copy = given(copy)?;
+    let lacks = given(store)?.into_iter();
+    let lacks = lacks.filter(|(change, text)| *change <= last && of_copy.get(change) != Some(text));
+    Ok((unread, lacks.count()))
 }
 
 /// How far a check reads.
@@ -133,7 +199,7 @@ pub enum Depth {
     Quick,
     /// `PRAGMA integrity_check`, and the rules of the schema besides: every event at a change that
     /// the store made, no change after the last, the counts of the store those of its rows, every
-    /// check a check of its change.
+    /// row of the log one that reads, every check a check of its change.
     Full,
 }
 
@@ -146,6 +212,9 @@ pub struct Integrity {
     pub counts: Counts,
     /// What is wrong, as SQLite and the rules of the schema say it. Empty where nothing is.
     pub problems: Vec<String>,
+    /// The rows of the log that do not read ([`damaged`]), each of which is one of the problems. A
+    /// [`Depth::Quick`] check reads no text and finds none.
+    pub damaged: Vec<DamagedRow>,
 }
 
 /// Checks the database of a file, on a connection that writes nothing, in one transaction of
@@ -192,14 +261,10 @@ fn checked(connection: &Connection, file: &Path, depth: Depth) -> Result<Integri
             cause(&failed(file, error))
         ));
     }
-    if depth == Depth::Full
-        && let Err(error) = rules(connection, &mut problems)
-    {
-        problems.push(format!(
-            "the rules of the schema cannot be read: {}",
-            cause(&failed(file, error))
-        ));
-    }
+    let damaged = match depth {
+        Depth::Quick => Vec::new(),
+        Depth::Full => rules(connection, file, &mut problems),
+    };
     let counts = read::counts(connection).unwrap_or_else(|error| {
         problems.push(format!(
             "the counts of the store cannot be read: {}",
@@ -211,42 +276,114 @@ fn checked(connection: &Connection, file: &Path, depth: Depth) -> Result<Integri
         schema,
         counts,
         problems,
+        damaged,
     })
 }
 
 /// The rules of Hive's schema that SQLite does not hold by itself, each broken one as a problem:
 /// one row of the store, the changes numbered from 1 to the last without a gap, every row that
 /// names a change at a change that the store made, the counts of the events that the store holds
-/// and of those it keeps unread as its row states them, and the check of every change whose
-/// event the store holds made from the change before it and the text of that event.
-fn rules(connection: &Connection, problems: &mut Vec<String>) -> rusqlite::Result<()> {
+/// and of those it keeps unread as its row states them, every row of the log one that reads, and the
+/// check of every change whose event the store holds made from the change before it and the text of
+/// that event. It gives the damaged rows, each of which is a problem too, and whose checks say nothing more.
+/// Where the table lost the change of a row, the index of the ids still names it (`seek`).
+///
+/// A rule that SQLite does not let be read to its end is one problem, and the next ones go on: what one row
+/// or one page lost hides nothing that the others say.
+fn rules(connection: &Connection, file: &Path, problems: &mut Vec<String>) -> Vec<DamagedRow> {
+    let stops = |rule: &str, error: rusqlite::Error| {
+        let why = cause(&failed(file, error));
+        format!("{rule} of the store cannot be held to the rules of the schema: {why}")
+    };
+    let store = match store_of(connection, problems) {
+        Ok(Some(store)) => store,
+        Ok(None) => return Vec::new(),
+        Err(error) => {
+            problems.push(stops("the row", error));
+            return Vec::new();
+        }
+    };
+    for (rule, held) in [
+        ("the counts", counted(connection, &store, problems)),
+        ("the changes", numbered(connection, &store, problems)),
+        ("the references", referred(connection, problems)),
+    ] {
+        if let Err(error) = held {
+            problems.push(stops(rule, error));
+        }
+    }
+    let mut texts = Texts::new(connection, &store.id);
+    let read = texts.read();
+    problems.append(&mut texts.problems);
+    if let Err(error) = read {
+        problems.push(stops("the events", error));
+    }
+    texts.damaged
+}
+
+/// What the one row of a store states of its log.
+struct Stated {
+    id: Vec<u8>,
+    last: i64,
+    held: i64,
+    unread: i64,
+}
+
+/// The rule that a store has one row, and that row where it has.
+fn store_of(
+    connection: &Connection,
+    problems: &mut Vec<String>,
+) -> rusqlite::Result<Option<Stated>> {
     let rows: i64 = connection.query_row("SELECT count(*) FROM store", [], |row| row.get(0))?;
     if rows != 1 {
         problems.push(format!(
             "the table store holds {rows} rows, where it holds one"
         ));
-        return Ok(());
+        return Ok(None);
     }
-    let (id, last, held, unread): (Vec<u8>, i64, i64, i64) = connection.query_row(
-        "SELECT id, last, held, unread FROM store WHERE one = 1",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    )?;
-    let (events, kept_unread): (i64, i64) = connection.query_row(
-        "SELECT count(*), coalesce(sum(unread), 0) FROM events",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    if held != events {
+    let sql = "SELECT id, last, held, unread FROM store WHERE one = 1";
+    let stated = connection.query_row(sql, [], |row| {
+        Ok(Stated {
+            id: row.get(0)?,
+            last: row.get(1)?,
+            held: row.get(2)?,
+            unread: row.get(3)?,
+        })
+    });
+    stated.map(Some)
+}
+
+/// The rule of the counts of the events that the store holds and of those that it keeps unread.
+fn counted(
+    connection: &Connection,
+    store: &Stated,
+    problems: &mut Vec<String>,
+) -> rusqlite::Result<()> {
+    let one = |sql: &str| connection.query_row(sql, [], |row| row.get::<_, i64>(0));
+    let events = one("SELECT count(*) FROM events")?;
+    if store.held != events {
         problems.push(format!(
-            "the store states that it holds {held} events, and the table events holds {events}"
+            "the store states that it holds {} events, and the table events holds {events}",
+            store.held
         ));
     }
-    if unread != kept_unread {
+    let unread = one("SELECT coalesce(sum(unread), 0) FROM events")?;
+    if store.unread != unread {
         problems.push(format!(
-            "the store states that it keeps {unread} events unread, and the table events marks {kept_unread}"
+            "the store states that it keeps {} events unread, and the table events marks {unread}",
+            store.unread
         ));
     }
+    Ok(())
+}
+
+/// The rule that the changes go from 1 to the last of the store without a gap.
+fn numbered(
+    connection: &Connection,
+    store: &Stated,
+    problems: &mut Vec<String>,
+) -> rusqlite::Result<()> {
+    let last = store.last;
     let (count, least, most): (i64, i64, i64) = connection.query_row(
         "SELECT count(*), coalesce(min(change), 0), coalesce(max(change), 0) FROM changes",
         [],
@@ -266,6 +403,11 @@ fn rules(connection: &Connection, problems: &mut Vec<String>) -> rusqlite::Resul
             "the changes have a gap: {count} changes from {least} to {most}"
         ));
     }
+    Ok(())
+}
+
+/// The rule that every row that names a row of another table names one that is there.
+fn referred(connection: &Connection, problems: &mut Vec<String>) -> rusqlite::Result<()> {
     let mut broken = connection.prepare("PRAGMA foreign_key_check")?;
     let mut rows = broken.query([])?;
     while let Some(row) = rows.next()? {
@@ -277,30 +419,204 @@ fn rules(connection: &Connection, problems: &mut Vec<String>) -> rusqlite::Resul
             at.map_or_else(|| "without a rowid".to_owned(), |at| at.to_string())
         ));
     }
-    let mut texts = connection.prepare(
-        r#"SELECT e.change, e.text, c."check", b."check" FROM events e JOIN changes c ON c.change = e.change LEFT JOIN changes b ON b.change = e.change - 1 ORDER BY e.change"#,
-    )?;
-    let mut rows = texts.query([])?;
-    while let Some(row) = rows.next()? {
-        let change: i64 = row.get(0)?;
-        let text: String = row.get(1)?;
-        let check: i64 = row.get(2)?;
-        let before = match (change, row.get::<_, Option<i64>>(3)?) {
-            (1, _) => id.clone(),
-            (_, Some(before)) => u32::try_from(before)
-                .unwrap_or_default()
-                .to_be_bytes()
-                .to_vec(),
-            // The change before is missing, which the rule of the gap names.
-            (_, None) => continue,
+    Ok(())
+}
+
+/// The held texts of the log, each with its check and the one of the change before it, from a change on
+/// (`seek::after`).
+const TEXTS: &str = r#"SELECT e.change, e.text, c."check", b."check", e.id, e.unread, e.first FROM events e LEFT JOIN changes c ON c.change = e.change LEFT JOIN changes b ON b.change = e.change - 1 WHERE e.change >= ?1 ORDER BY e.change LIMIT ?2"#;
+
+/// The held text of a change, as [`TEXTS`] selects it.
+const TEXT_AT: &str = r#"SELECT e.change, e.text, c."check", b."check", e.id, e.unread, e.first FROM events e LEFT JOIN changes c ON c.change = e.change LEFT JOIN changes b ON b.change = e.change - 1 WHERE e.change = ?1"#;
+
+/// How many events the store says it holds.
+const HELD: &str = "SELECT held FROM store WHERE one = 1";
+
+/// The rule of the rows of the log, and what breaks it.
+struct Texts<'c> {
+    connection: &'c Connection,
+    /// The id of the store, of which the check of the first change is made.
+    store: &'c [u8],
+    problems: Vec<String>,
+    damaged: Vec<DamagedRow>,
+    /// How many rows SQLite read.
+    rows: i64,
+    /// The changes whose rows read, each with the check of its text alone, where somebody asks for them.
+    given: Option<BTreeMap<i64, u32>>,
+}
+
+/// What a row says of itself.
+struct Judged {
+    /// What is damaged of it.
+    why: Option<NotRead>,
+    /// The check of its text alone, where the text reads and somebody asks for it.
+    text: Option<u32>,
+    /// Whether the text is the one that came for the change of the row, where the checks say so.
+    came: Option<bool>,
+    /// Whether the row stands at its own change (`Came::is_placed`).
+    placed: bool,
+}
+
+impl<'c> Texts<'c> {
+    fn new(connection: &'c Connection, store: &'c [u8]) -> Self {
+        Self {
+            connection,
+            store,
+            problems: Vec::new(),
+            damaged: Vec::new(),
+            rows: 0,
+            given: None,
+        }
+    }
+
+    /// Reads every held row of the log, in order where the table has each of them in order and
+    /// gives as many as the store holds, and else by the changes that the index of the ids names.
+    /// What it found before an error stays.
+    fn read(&mut self) -> rusqlite::Result<()> {
+        let mut placed = true;
+        let held: i64 = self.connection.query_row(HELD, [], |row| row.get(0))?;
+        let in_order = seek::after(self.connection, TEXTS, 0, -1, |row| {
+            let change = row.get(0)?;
+            let judged = self.judged(change, row)?;
+            placed = judged.placed;
+            self.takes(change, judged)?;
+            Ok(placed)
+        });
+        match in_order {
+            Ok(true) if placed && self.rows == held => Ok(()),
+            Err(error) if !seek::refused(&error) => Err(error),
+            // The table lost the change of a row, or a page of a text. Or a page names another one
+            // or states fewer rows than it has: what is left stands in order then.
+            Ok(_) | Err(_) => {
+                self.problems.clear();
+                self.damaged.clear();
+                self.rows = 0;
+                if let Some(given) = &mut self.given {
+                    given.clear();
+                }
+                self.read_by_index()
+            }
+        }
+    }
+
+    /// What the row of a change says.
+    fn judged(&self, change: i64, row: &Row<'_>) -> rusqlite::Result<Judged> {
+        let mut judged = Judged {
+            why: None,
+            text: None,
+            came: None,
+            placed: true,
         };
-        if i64::from(append::check_of(&before, &text)) != check {
-            problems.push(format!(
+        let (id, first) = (damaged::id_of(row, 4)?, damaged::number_of(row, 6)?);
+        let is_placed = |is_doubtful: bool| -> rusqlite::Result<bool> {
+            Ok(first == Some(change)
+                || !is_doubtful
+                || append::is_named(self.connection, change, id)?)
+        };
+        let text = match damaged::read_of(id, damaged::text_of(row, 1)?) {
+            Ok(text) => text,
+            Err(why) => {
+                judged.placed = is_placed(first.is_some())?;
+                judged.why = Some(why);
+                return Ok(judged);
+            }
+        };
+        let check = damaged::check_of(row, 2)?;
+        let before = match (change, damaged::check_of(row, 3)?) {
+            (1, _) => Some(self.store.to_vec()),
+            // The store may hold no check of the change before, which has a line of its own: the rule of
+            // the gap, or that of its row.
+            (_, before) => before.map(|before| before.to_be_bytes().to_vec()),
+        };
+        judged.came = (before.zip(check))
+            .map(|(before, check)| append::check_of(&before, text.get()) == check);
+        judged.placed = is_placed(judged.came == Some(false))?;
+        // Nothing says that this is the text that came, so where Hive read that one, it has to read this one too.
+        if judged.came != Some(true)
+            && damaged::read_before(row, 5)?
+            && let Err(why) = damaged::event_of(id, Ok(text.get().to_owned()), true)
+        {
+            judged.why = Some(why);
+            return Ok(judged);
+        }
+        if self.given.is_some() {
+            judged.text = Some(append::check_of(&[], text.get()));
+        }
+        if check.is_none() {
+            judged.why = Some(NotRead::NoCheck);
+        }
+        Ok(judged)
+    }
+
+    /// Takes in what the row of a change says.
+    fn takes(&mut self, change: i64, judged: Judged) -> rusqlite::Result<()> {
+        self.rows += 1;
+        if let Some((given, text)) = self.given.as_mut().zip(judged.text) {
+            given.insert(change, text);
+        }
+        if let Some(why) = judged.why {
+            return self.names(change, why);
+        }
+        if judged.came == Some(false) {
+            self.problems.push(format!(
                 "the check of the change {change} is not the check of its event: the text of the event or the check changed after the append"
             ));
         }
+        Ok(())
     }
-    Ok(())
+
+    /// Reads the row of each change that the index of the ids names. The rows on a page that SQLite refuses
+    /// are one problem together, and the others are read.
+    fn read_by_index(&mut self) -> rusqlite::Result<()> {
+        let mut changes = self.connection.prepare(read::CHANGES_ALL)?;
+        let changes: Vec<i64> = changes
+            .query_map([i64::MIN, -1], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut at = seek::At::new(self.connection, TEXT_AT)?;
+        let judged = |row: &Row<'_>| self.judged(row.get(0)?, row);
+        let mut found = at.rows(&changes, judged)?;
+        at.own(&changes, &mut found, judged, |row| Ok(row.placed))?;
+        let mut refused: Option<(i64, usize)> = None;
+        for (change, found) in changes.into_iter().zip(found) {
+            let why = match found {
+                Err(error) if seek::refused(&error) => {
+                    refused.get_or_insert((change, 0)).1 += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+                Ok(Found::Whole(judged)) => {
+                    self.takes(change, judged)?;
+                    continue;
+                }
+                Ok(Found::Torn(_)) => {
+                    self.rows += 1;
+                    NotRead::Torn
+                }
+                Ok(Found::Lost) => NotRead::Lost,
+            };
+            self.names(change, why)?;
+        }
+        if let Some((first, rows)) = refused {
+            self.problems.push(format!(
+                "SQLite reads no page of the table events that holds {rows} rows of the log, the first of them of the change {first}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Names the row of a change as damaged.
+    fn names(&mut self, change: i64, why: NotRead) -> rusqlite::Result<()> {
+        let Some(change) = u64::try_from(change).ok().and_then(NonZeroU64::new) else {
+            self.problems.push(format!(
+                "the table events holds the change {change}, which no store makes"
+            ));
+            return Ok(());
+        };
+        let found = damaged::found(self.connection, change, why)?;
+        self.problems.push(found.to_string());
+        self.damaged.push(found);
+        Ok(())
+    }
 }
 
 /// What an error of a store says, without the words that begin every error of a store.
@@ -431,8 +747,13 @@ mod tests {
     use crate::sqlite::local::Roots;
     use crate::sqlite::{FILE, SqliteStore, append, schema};
 
-    /// The texts of the events that a store of these tests holds, which no build reads.
-    const TEXTS: [&str; 3] = [r#"{"n":1}"#, r#"{"n":2}"#, r#"{"n":3}"#];
+    /// The texts of the events that a store of these tests holds, which no build reads: an id of the
+    /// bytes of its change, and a number.
+    const TEXTS: [&str; 3] = [
+        r#"{"id":"01010101-0101-0101-0101-010101010101","n":1}"#,
+        r#"{"id":"02020202-0202-0202-0202-020202020202","n":2}"#,
+        r#"{"id":"03030303-0303-0303-0303-030303030303","n":3}"#,
+    ];
 
     /// The draw that makes the id of a store.
     fn made() -> Draw {
@@ -511,7 +832,7 @@ mod tests {
 
     #[test]
     fn a_full_check_names_each_rule_of_the_schema_that_a_file_breaks() {
-        let broken: [(&str, &[&str]); 8] = [
+        let broken: [(&str, &[&str]); 14] = [
             (
                 "UPDATE store SET last = 2",
                 &["the change 3 comes after the last change of the store, 2"],
@@ -529,9 +850,48 @@ mod tests {
                 &["the row 9 of the table pruned names a row of changes that is not there"],
             ),
             (
-                r#"UPDATE events SET text = '{"n":5}' WHERE change = 2"#,
+                r#"UPDATE events SET text = '{"id":"02020202-0202-0202-0202-020202020202","n":5}' WHERE change = 2"#,
                 &[
                     "the check of the change 2 is not the check of its event: the text of the event or the check changed after the append",
+                ],
+            ),
+            (
+                r#"UPDATE events SET text = '{"n":2}' WHERE change = 2"#,
+                &[
+                    "the row of the change 2, 02020202-0202-0202-0202-020202020202, does not read: its text is no event",
+                ],
+            ),
+            (
+                "UPDATE events SET text = CAST(substr(CAST(text AS BLOB), 1, 9) AS TEXT) WHERE change > 1",
+                &[
+                    "the row of the change 2, 02020202-0202-0202-0202-020202020202, does not read: its text is no JSON",
+                    "the row of the change 3, 03030303-0303-0303-0303-030303030303, does not read: its text is no JSON",
+                ],
+            ),
+            (
+                "UPDATE events SET text = CAST(x'ff' AS TEXT) WHERE change = 1",
+                &[
+                    "the row of the change 1, 01010101-0101-0101-0101-010101010101, does not read: its text is no UTF-8",
+                ],
+            ),
+            (
+                "UPDATE events SET id = zeroblob(16) WHERE change = 3",
+                &[
+                    "the row of the change 3, 00000000-0000-0000-0000-000000000000, does not read: its text is an event of another id",
+                ],
+            ),
+            (
+                r#"PRAGMA ignore_check_constraints = ON; UPDATE changes SET "check" = 99999999999 WHERE change = 2"#,
+                &[
+                    "the row of the change 2, 02020202-0202-0202-0202-020202020202: the log holds no check of its change",
+                ],
+            ),
+            (
+                "DELETE FROM changes WHERE change = 2",
+                &[
+                    "the changes have a gap: 2 changes from 1 to 3",
+                    "the row 2 of the table events names a row of changes that is not there",
+                    "the row of the change 2, 02020202-0202-0202-0202-020202020202: the log holds no check of its change",
                 ],
             ),
             (

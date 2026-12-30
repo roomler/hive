@@ -80,7 +80,8 @@ fn wrote(
     read: impl Fn(String) -> Option<ReadEvent> + Sync,
 ) -> (Vec<String>, Reread) {
     connection.execute_batch("BEGIN").expect("a transaction");
-    let reread = reread_by(connection, &MARK, read, means).expect("the log is read again");
+    let file = std::path::Path::new(connection.path().expect("the store has a file"));
+    let reread = reread_by(connection, file, &MARK, read, means).expect("the log is read again");
     let wrote = (connection.prepare("SELECT what FROM wrote ORDER BY n"))
         .expect("a statement")
         .query_map([], |row| row.get(0))
@@ -213,7 +214,9 @@ fn rows(from: usize, to: usize) -> Vec<Held> {
         .map(|change| Held {
             change: count(change as u64),
             unread: false,
-            text: "text".to_owned(),
+            id: None,
+            first: None,
+            text: Ok("text".to_owned()),
         })
         .collect()
 }

@@ -202,8 +202,8 @@ fn the_store_on_sqlite_gives_the_earlier_places_of_an_id() {
 /// A read of a kind finds the rows by their column and judges them by their texts
 /// (`Reader::of_kind`), through the wrapper that the suite runs on. A row without a kind is given
 /// for the kind that its text states, and one that the column calls another kind is given for
-/// neither, since the append writes the column from the text. A row whose text is no event fails a
-/// read of every event, and of the reads of a kind that of its own alone.
+/// neither, since the append writes the column from the text. A row whose text is no event is an
+/// unread event of the kind of its column (`damaged`).
 #[test]
 fn the_store_on_sqlite_finds_a_kind_by_its_column_and_judges_it_by_its_text() {
     let mut on_disk = make();
@@ -245,12 +245,11 @@ fn the_store_on_sqlite_finds_a_kind_by_its_column_and_judges_it_by_its_text() {
     );
     assert_eq!(changes(&on_disk, one).expect("they read"), [1, 3, 6]);
     assert_eq!(changes(&on_disk, other).expect("they read"), [2, 5]);
+    // A row that does not read has no text to judge it by, and is what its columns say.
     row(&on_disk, "UPDATE events SET text = '[]' WHERE change = 5");
+    row(&on_disk, "UPDATE events SET text = '[]' WHERE change = 4");
     assert_eq!(changes(&on_disk, one).expect("they read"), [1, 3, 6]);
-    let failed = changes(&on_disk, other);
-    assert!(matches!(failed, Err(ReadError::Store(_))), "{failed:?}");
-    let whole = on_disk.reader().read(&Scope::All, None, NonZeroUsize::MAX);
-    assert!(matches!(whole, Err(ReadError::Store(_))), "{whole:?}");
+    assert_eq!(changes(&on_disk, other).expect("they read"), [2, 4, 5]);
 }
 
 // The store against the store in memory, which the suite holds to the contract: the same appends

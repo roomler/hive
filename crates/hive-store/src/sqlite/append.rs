@@ -10,7 +10,12 @@
 //! 3. looks up the event that its id holds ([`HELD`]). A text equal to the held one is kept out
 //!    and counted at once. Otherwise it compares the two by `differs` and records a difference
 //!    ([`DIFFERENCE`]), and where the held event comes first by `held_first`, the text is kept out
-//!    and counted. A text of an id that the store does not hold, whose event a roll-up removed
+//!    and counted. So it is too, whichever comes first, where a search misses the row that the index
+//!    of the ids names and a walk through the table finds it ([`HELD_AT`]), as SQLite removes no row
+//!    that it does not find. Where the held row does not read (`damaged`), the row stays as it is:
+//!    the text is kept out as one that differs, and the record of the difference keeps it where the
+//!    check of the change says that it is the text that the row lost, and otherwise the first that
+//!    came. A text of an id that the store does not hold, whose event a roll-up removed
 //!    ([`REMOVED`]), is kept out and counted too, as one that does not differ: the summary stands
 //!    for it, and no text of the removed event is left to compare;
 //! 4. otherwise takes the next change: its check ([`check_of`]), the row of the change
@@ -32,11 +37,15 @@ use hive_core::event::{Data, KindName, ReadEvent, Source, Stated, Version};
 use hive_core::id::{AgentId, NodeId, ProjectId, RunId, SessionId, TurnId};
 use hive_core::name::RunName;
 use hive_core::time::Timestamp;
-use rusqlite::{Connection, OptionalExtension as _, Statement, params};
+use rusqlite::{Connection, OptionalExtension as _, Row, Statement, params};
 use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
+use uuid::Uuid;
 
-use super::{id_of, read, signed};
+use super::damaged::{self, NotRead};
+use super::read::Of;
+use super::seek::Found;
+use super::{id_of, read, seek, signed};
 use crate::contract::{
     Appended, Candidate, Claim, Part, Position, Refusal, StoreError, StoreId, differs, held_first,
 };
@@ -46,10 +55,10 @@ use crate::contract::{
 /// batch is kept.
 pub fn batch(
     connection: &Connection,
-    store: StoreId,
+    of: Of<'_>,
     texts: &[String],
 ) -> Result<Vec<Appended>, StoreError> {
-    let mut batch = Batch::new(connection, store)?;
+    let mut batch = Batch::new(connection, of)?;
     let made = texts
         .iter()
         .map(|text| batch.one(text))
@@ -62,7 +71,7 @@ pub fn batch(
 /// it adds to the counts that the row of the store keeps.
 struct Batch<'c> {
     connection: &'c Connection,
-    store: StoreId,
+    of: Of<'c>,
     held: Statement<'c>,
     removed: Statement<'c>,
     difference: Statement<'c>,
@@ -86,21 +95,82 @@ struct Added {
     contested: i64,
 }
 
+/// What the row of an id holds, and its text where that reads.
+type HeldRow = (Old, Result<String, NotRead>);
+
 /// What the row of a replaced event held, which its replacement needs.
 struct Old {
     change: i64,
+    first: i64,
     run: Option<Vec<u8>>,
     session: Option<Vec<u8>>,
     unread: bool,
+    /// Whether a search by its change misses it. SQLite removes no such row, so nothing takes its
+    /// place.
+    hidden: bool,
+}
+
+impl Old {
+    /// What [`HELD`] and [`HELD_AT`] select, with the text and the id that the row holds. Of one
+    /// whose text does not read nothing but its change is asked.
+    fn of(
+        row: &Row<'_>,
+        hidden: bool,
+    ) -> rusqlite::Result<(Self, Result<String, NotRead>, Option<Uuid>)> {
+        let text = damaged::text_of(row, 5)?;
+        if text.is_err() {
+            return Ok((Self::at(row.get(0)?), text, None));
+        }
+        let change = row.get(0)?;
+        let columns = || -> rusqlite::Result<Self> {
+            Ok(Self {
+                change,
+                first: row.get(1)?,
+                run: row.get(2)?,
+                session: row.get(3)?,
+                unread: row.get(4)?,
+                hidden,
+            })
+        };
+        let id = damaged::id_of(row, 6)?;
+        let old = match columns() {
+            // SQLite finds no entry of its index for a row that holds no id, and takes no such row out.
+            Ok(old) => Self {
+                hidden: hidden || id.is_none(),
+                ..old
+            },
+            // A column is of another type than an append writes. The text is held all the same, and nothing takes the
+            // place of a row that is damaged.
+            Err(rusqlite::Error::InvalidColumnType(..)) => Self {
+                unread: !damaged::read_before(row, 4)?,
+                hidden: true,
+                ..Self::at(change)
+            },
+            Err(error) => return Err(error),
+        };
+        Ok((old, text, id))
+    }
+
+    /// That of a row of which nothing but its change is asked.
+    fn at(change: i64) -> Self {
+        Self {
+            change,
+            first: change,
+            run: None,
+            session: None,
+            unread: false,
+            hidden: false,
+        }
+    }
 }
 
 impl<'c> Batch<'c> {
-    fn new(connection: &'c Connection, store: StoreId) -> Result<Self, StoreError> {
+    fn new(connection: &'c Connection, of: Of<'c>) -> Result<Self, StoreError> {
         let prepare = |sql| connection.prepare(sql).map_err(StoreError::new);
         let (last, check) = read::last(connection)?;
         Ok(Self {
             connection,
-            store,
+            of,
             held: prepare(HELD)?,
             removed: prepare(REMOVED)?,
             difference: prepare(DIFFERENCE)?,
@@ -135,22 +205,7 @@ impl<'c> Batch<'c> {
             point!(NameClaimed);
         }
         let id = event.id();
-        let held = self
-            .held
-            .query_row([id.as_bytes()], |row| {
-                Ok((
-                    Old {
-                        change: row.get(0)?,
-                        run: row.get(2)?,
-                        session: row.get(3)?,
-                        unread: row.get(4)?,
-                    },
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })
-            .optional()
-            .map_err(StoreError::new)?;
+        let held = self.held_by(id)?;
         let new = Candidate {
             event: &event,
             stated: &stated,
@@ -166,17 +221,15 @@ impl<'c> Batch<'c> {
                 return Ok(Appended::Kept { differs: false });
             }
             None => (None, false, None),
-            Some((_, _, text)) if text == raw.get() => {
+            Some((_, Ok(text))) if text == raw.get() => {
                 self.added.kept_out += 1;
                 return Ok(Appended::Kept { differs: false });
             }
-            Some((old, first, text)) => {
-                let text = RawValue::from_string(text).map_err(StoreError::new)?;
-                let (event, stated) = ReadEvent::from_text_stated(text.clone()).map_err(|error| {
-                    StoreError::new(format!(
-                        "the text that {id} holds is no event, though it was one when it was stored: {error}"
-                    ))
-                })?;
+            Some((old, text)) => {
+                let (event, stated, text) = match damaged::event_of(Some(id), text, !old.unread) {
+                    Ok(held) => held,
+                    Err(why) => return self.kept_out_of(old.change, why, new),
+                };
                 let held = Candidate {
                     event: &event,
                     stated: &stated,
@@ -185,17 +238,17 @@ impl<'c> Batch<'c> {
                 let parts = differs(new, held);
                 if let Some(parts) = &parts {
                     self.difference
-                        .execute(params![id.as_bytes(), bits(parts), raw.get()])
+                        .execute(params![id.as_bytes(), bits(parts), raw.get(), false])
                         .map_err(StoreError::new)?;
                     point!(DifferenceRecorded);
                 }
-                if held_first(new, held).is_ge() {
+                if held_first(new, held).is_ge() || old.hidden {
                     self.added.kept_out += 1;
                     return Ok(Appended::Kept {
                         differs: parts.is_some(),
                     });
                 }
-                (Some(first), parts.is_some(), Some(old))
+                (Some(old.first), parts.is_some(), Some(old))
             }
         };
         let Some(next) = NonZeroU64::MIN.checked_add(self.last) else {
@@ -206,7 +259,7 @@ impl<'c> Batch<'c> {
         let change = signed(next.get())?;
         let check = match self.check {
             Some(before) => check_of(&before.to_be_bytes(), raw.get()),
-            None => check_of(self.store.as_uuid().as_bytes(), raw.get()),
+            None => check_of(self.of.store.as_uuid().as_bytes(), raw.get()),
         };
         self.change
             .execute(params![change, check])
@@ -227,7 +280,7 @@ impl<'c> Batch<'c> {
         self.last = next.get();
         self.check = Some(check);
         self.added.unread += i64::from(unread);
-        let position = Position::new(self.store, next, check);
+        let position = Position::new(self.of.store, next, check);
         Ok(match old {
             None => {
                 self.added.held += 1;
@@ -242,6 +295,78 @@ impl<'c> Batch<'c> {
                 }
             }
         })
+    }
+
+    /// What the row of an id holds, and its text. A row that a search by its change misses is
+    /// looked for in the table (`seek`), and no text can take its place. Where nothing is found, it
+    /// counts as one that does not read.
+    fn held_by(&mut self, id: Uuid) -> Result<Option<HeldRow>, StoreError> {
+        if let Some((change, why)) = self.of.damaged.refused(self.connection, id)? {
+            return Ok(Some((Old::at(change), Err(why))));
+        }
+        // The row of another id, which lost its change, may state the one of this id.
+        let is_of_it = |holds: &Option<Uuid>| holds.is_none_or(|holds| holds == id);
+        let held = self
+            .held
+            .query_row([id.as_bytes()], |row| Old::of(row, false));
+        let change = match held.optional().map_err(StoreError::new)? {
+            None => return Ok(None),
+            Some((old, Err(NotRead::Lost), _)) => old.change,
+            Some((old, text, holds)) if is_of_it(&holds) => return Ok(Some((old, text))),
+            Some((old, ..)) => old.change,
+        };
+        let row = |row: &Row<'_>| Old::of(row, true);
+        let found = seek::At::new(self.connection, HELD_AT).and_then(|mut at| {
+            let mut found = at.rows(&[change], row)?;
+            at.own(&[change], &mut found, row, |(_, _, holds)| {
+                Ok(is_of_it(holds))
+            })?;
+            found.pop().unwrap_or(Ok(Found::Lost))
+        });
+        Ok(Some(match found.map_err(StoreError::new)? {
+            Found::Whole((old, text, _)) => (old, text),
+            Found::Torn(_) | Found::Lost => (Old::at(change), Err(NotRead::Lost)),
+        }))
+    }
+
+    /// Keeps a text out of a held row that does not read, which stays as it is, and records the
+    /// difference: the parts in which the text differs from what the row still says, and the text
+    /// ([`Part::Text`]) in any case, so that the record holds a text for the row. It is the one that the
+    /// row lost, where one that came is that by the check of the change, and otherwise the first.
+    fn kept_out_of(
+        &mut self,
+        change: i64,
+        why: NotRead,
+        new: Candidate<'_>,
+    ) -> Result<Appended, StoreError> {
+        let change = u64::try_from(change).ok().and_then(NonZeroU64::new);
+        let change = change.ok_or_else(|| {
+            StoreError::new("the table events holds a change that no store makes")
+        })?;
+        let text = new.text.get();
+        let mut came = Came::new(self.connection, self.of.store);
+        let lost = came.is_it(signed(change.get()).unwrap_or(i64::MAX), text);
+        let lost = lost.map_err(StoreError::new)? == Some(true);
+        let stands = damaged::made(self.connection, self.of.damaged, change, why)?;
+        let (event, stated, text) = stands.text;
+        let held = Candidate {
+            event: &event,
+            stated: &stated,
+            text: &text,
+        };
+        let mut parts = differs(new, held).unwrap_or_default();
+        parts.insert(Part::Text);
+        self.difference
+            .execute(params![
+                new.stated.id.as_bytes(),
+                bits(&parts),
+                new.text.get(),
+                lost
+            ])
+            .map_err(StoreError::new)?;
+        point!(DifferenceRecorded);
+        self.added.kept_out += 1;
+        Ok(Appended::Kept { differs: true })
     }
 
     /// Writes what the batch adds to the counts, and the number of its last change.
@@ -270,6 +395,82 @@ impl<'c> Batch<'c> {
             .map_err(StoreError::new)?;
         point!(CountsWritten);
         Ok(())
+    }
+}
+
+/// Whether the index of the ids names a change for the id of a row. A page of it that SQLite refuses names none.
+pub(super) fn is_named(
+    connection: &Connection,
+    change: i64,
+    id: Option<Uuid>,
+) -> rusqlite::Result<bool> {
+    let Some(id) = id else {
+        return Ok(false);
+    };
+    let named = connection.query_row(damaged::CHANGE_OF, [id.as_bytes()], |row| {
+        row.get::<_, i64>(0)
+    });
+    match named.optional() {
+        Err(error) if seek::refused(&error) => Ok(false),
+        named => Ok(named? == Some(change)),
+    }
+}
+
+/// The checks of the changes of a store, which say whether a text is the one that came for a change.
+pub(super) struct Came<'c> {
+    connection: &'c Connection,
+    store: StoreId,
+    /// The question for a check, from the first row on that needs it: most reads meet none.
+    checks: Option<Statement<'c>>,
+}
+
+impl<'c> Came<'c> {
+    pub fn new(connection: &'c Connection, store: StoreId) -> Self {
+        Self {
+            connection,
+            store,
+            checks: None,
+        }
+    }
+
+    /// Whether the row of an id stands at its own change. It holds that change twice, as its key and as the first one
+    /// of its id, but where another event of its id came before. There the check says whether the text is the one of
+    /// the change, and where the text does not read or the check is damaged itself, the index of the ids.
+    pub fn is_placed(
+        &mut self,
+        change: i64,
+        id: Option<Uuid>,
+        first: Option<i64>,
+        text: Option<&str>,
+    ) -> rusqlite::Result<bool> {
+        if first == Some(change) {
+            return Ok(true);
+        }
+        let is_doubtful = match text {
+            Some(text) => self.is_it(change, text)? == Some(false),
+            None => first.is_some(),
+        };
+        Ok(!is_doubtful || is_named(self.connection, change, id)?)
+    }
+
+    /// Whether a text is the one that came for a change, by the check of the change and that of the one before it.
+    /// Where the log lacks one of the two, nothing says so and there is no answer.
+    pub fn is_it(&mut self, change: i64, text: &str) -> rusqlite::Result<Option<bool>> {
+        let before = match change - 1 {
+            0 => Some(self.store.as_uuid().as_bytes().to_vec()),
+            before => (self.check(before)?).map(|check| check.to_be_bytes().to_vec()),
+        };
+        let own = self.check(change)?;
+        Ok((before.zip(own)).map(|(before, own)| own == check_of(&before, text)))
+    }
+
+    fn check(&mut self, change: i64) -> rusqlite::Result<Option<u32>> {
+        let checks = match &mut self.checks {
+            Some(checks) => checks,
+            none => none.insert(self.connection.prepare(read::CHECK)?),
+        };
+        let check = checks.query_row([change], |row| damaged::check_of(row, 0));
+        Ok(check.optional()?.flatten())
     }
 }
 
@@ -395,7 +596,10 @@ pub fn parts_of(bits: i64) -> BTreeSet<Part> {
 
 /// The event that an id holds: its change, its first change, its run and session, whether this
 /// build left it unread, and its text.
-pub const HELD: &str = "SELECT change, first, run, session, unread, text FROM events WHERE id = ?1";
+pub const HELD: &str = "SELECT i.change, e.first, e.run, e.session, e.unread, e.text, e.id FROM events i LEFT JOIN events e ON e.change = i.change WHERE i.id = ?1";
+
+/// The same of the row of a change, which a search by it may miss.
+pub const HELD_AT: &str = "SELECT e.change, e.first, e.run, e.session, e.unread, e.text, e.id FROM events e WHERE e.change = ?1";
 
 /// Whether a roll-up removed the event of an id.
 pub const REMOVED: &str = "SELECT 1 FROM removed WHERE id = ?1";
@@ -407,8 +611,8 @@ pub const CLAIM: &str = "INSERT INTO names (project, name, run) VALUES (?1, ?2, 
 pub const NAME_HOLDER: &str = "SELECT run FROM names WHERE project = ?1 AND name = ?2";
 
 /// The record of a difference: made at the first, with the text that first differed, and counted
-/// and widened after.
-pub const DIFFERENCE: &str = "INSERT INTO differences (id, count, parts, first) VALUES (?1, 1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET count = count + 1, parts = parts | excluded.parts";
+/// and widened after. A text that a damaged row lost takes the place of the text of the record.
+pub const DIFFERENCE: &str = "INSERT INTO differences (id, count, parts, first) VALUES (?1, 1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET count = count + 1, parts = parts | excluded.parts, first = CASE WHEN ?4 THEN excluded.first ELSE first END";
 
 /// The row of a change.
 pub const CHANGE: &str = r#"INSERT INTO changes (change, "check") VALUES (?1, ?2)"#;
@@ -435,7 +639,7 @@ mod tests {
     use hive_testkit::runner::home::Home;
 
     use super::*;
-    use crate::contract::{MemoryStore, Reader, Scope, Writer};
+    use crate::contract::{MemoryStore, Reader, Scope, StoreId, Writer};
     use crate::sqlite::SqliteStore;
     use crate::sqlite::local::Roots;
 
