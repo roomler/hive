@@ -68,7 +68,7 @@ import { commands, setupStaysOnTheBench, scrub, costOf, checkOf } from "./hive.m
 import { callsOf, clearedOfKey, holdsKey, recordingFile, sessionOf, SURFACES, telemetryRelay, transcriptOf, wrapped } from "./record.mjs";
 import { PACKAGE, TESTED_FILE, newest, testedOf, standing, platformPackage, binaryIn } from "./release.mjs";
 import { reportStep, shapesStep, SAID } from "./report.mjs";
-import { byForce, capOfEach, flags, letGo, prompts, run, screenWords, statusLineCost, NIGHT_CAP, SESSION_CAP } from "./session.mjs";
+import { byForce, capOfEach, flags, letGo, prompts, refusalWords, run, screenWords, statusLineCost, NIGHT_CAP, SESSION_CAP } from "./session.mjs";
 import { providerStep } from "./smoke.mjs";
 
 /** The crons of the workflow: every night on Linux, and on Sunday on the three systems. */
@@ -114,6 +114,15 @@ export const COST_LIMIT_MS = 5_000;
  * step takes it, how often the step looks, and the longest that it waits.
  */
 export const SETTLE = { quiet: 5_000, every: 1_000, most: 120_000 };
+
+/**
+ * The longest that the step waits for Hive's cost of a session, in milliseconds. Where the provider refused
+ * each request, the harness reports no cost, and there is none to wait for.
+ * @param {import("./session.mjs").Ending} ending
+ * @param {number | null} statusLine the cost by the status line
+ * @returns {number}
+ */
+export const costWait = (ending, statusLine) => (ending.ended === "refused" && !statusLine ? SETTLE.quiet : SETTLE.most);
 
 /** The longest that the scrub of a recording may take, a build of the adapter's tests included. */
 export const SCRUB_LIMIT_MS = 2_400_000;
@@ -573,13 +582,14 @@ export async function costTable(daemon, day) {
 
 /**
  * Hive's cost once it has stayed the same for `SETTLE.quiet` with a request in it, or the last
- * that Hive gave within `SETTLE.most`, or null where it gave none.
+ * that Hive gave within `most`, or null where it gave none.
  * @param {{ port: number, token: string }} daemon
  * @param {string} day
+ * @param {number} most milliseconds
  * @returns {Promise<ReturnType<typeof costOf> | null>}
  */
-async function settled(daemon, day) {
-  const until = CLOCK.now() + SETTLE.most;
+async function settled(daemon, day, most) {
+  const until = CLOCK.now() + most;
   /** @type {ReturnType<typeof costOf> | null} */
   let last = null;
   let since = CLOCK.now();
@@ -669,7 +679,7 @@ export const annotation = (level, text) => `::${level} title=The canary::${text.
 
 /**
  * Why a session that ended measured nothing, in the canary's own words, or null where it measured
- * something: it did not run its script, or it ran it, or reached its cap, and Hive counted no request, or gave no figure.
+ * something: it did not run its script, the provider refused a request of it, or it ran its script, or reached its cap, and Hive counted no request, or gave no figure.
  * The step of the session fails for each of them, so that no night without a measurement is a green
  * job. The steps after it and the job `report` run all the same, and keep the one ticket of the
  * finding. A session that Hive measured up to its cap is no such night: its ticket is that of the cap. One that
@@ -684,6 +694,7 @@ export function nothingMeasured({ ending, cost }) {
     const awaited = ending.awaited === null ? "" : `, waiting for the point ${ending.awaited} of the hooks`;
     return `the session did not run its script: it ended by ${ending.ended} at the step ${ending.step}${awaited}${ending.screen ? `. The screen showed ${screenWords(ending.screen)}` : ""}`;
   }
+  if (ending.ended === "refused") return `${refusalWords(ending.refusal)} The session ended there, at the step ${ending.step}`;
   if (ending.ended !== "script" && ending.ended !== "cap") return null;
   const did = ending.ended === "cap" ? "the guard ended the session at its cap" : "the session ran its script";
   if (cost === null) return `${did}, and Hive gave no figure for it`;
@@ -898,7 +909,7 @@ async function recorded(bench, installed, env, key, cap, day, how) {
       // The census as the canary parsed it, in counts: no word that the check printed.
       process.stdout.write(`Hive's check of the transcripts ${check.passed ? "passed" : "did not pass"}: ${check.unknown.length} shapes that it does not know, over ${check.unknown.reduce((sum, one) => sum + one.count, 0)} lines\n`);
     }
-    return { ending, check, cost: await settled(daemon, day) };
+    return { ending, check, cost: await settled(daemon, day, costWait(ending, statusLineCost(textOf(status)))) };
   } finally {
     await daemon.stop();
   }

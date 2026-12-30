@@ -45,7 +45,7 @@ import { TESTED_FILE, raised, testedOf } from "./release.mjs";
 import { NO_LINE_SHAPE, OTHER_FORM, SHAPE_FORM } from "./hive.mjs";
 import { HEADERS_HELPER, STATUS_LINE } from "./record.mjs";
 import { compareNight, render } from "./shape.mjs";
-import { KINDS, STILL } from "./session.mjs";
+import { KINDS, STILL, refusalWords } from "./session.mjs";
 import { COMPARISON, NIGHTS } from "./smoke.mjs";
 
 /** The label of every ticket of the canary. */
@@ -61,16 +61,17 @@ export const LABEL = "canary";
  * - `smoke`: the cost is not filed under the project `hive`, or it is not priced, or Hive counted no
  *   request of the session, or gave no figure;
  * - `cap`: the guard ended the session at its cap;
+ * - `refused`: the provider refused a request of the session, which ended there;
  * - `broken`: the session did not run its script: a bound, a still screen, or a harness that did
  *   not start; or it left no night;
  * - `re-run`: an attempt of the run after its first, which starts no session, since the cap of one
  *   dollar is the night's. It measures
  *   nothing, so it keeps no ticket, and it is no green night either.
- * @typedef {"green" | "shapes" | "hive" | "smoke" | "cap" | "broken" | "re-run"} Verdict
+ * @typedef {"green" | "shapes" | "hive" | "smoke" | "cap" | "refused" | "broken" | "re-run"} Verdict
  */
 
 /** The kinds of finding of a session, from the worst to the least. */
-export const FINDINGS = /** @type {const} */ (["broken", "cap", "smoke", "hive", "shapes"]);
+export const FINDINGS = /** @type {const} */ (["broken", "refused", "cap", "smoke", "hive", "shapes"]);
 
 /** The marker of the ticket of each kind of finding, the first line of its text. */
 export const MARKERS = {
@@ -78,6 +79,7 @@ export const MARKERS = {
   hive: "<!-- canary: hive -->",
   smoke: "<!-- canary: smoke -->",
   cap: "<!-- canary: cap -->",
+  refused: "<!-- canary: refused -->",
   broken: "<!-- canary: broken -->",
   raise: "<!-- canary: raise -->",
   provider: "<!-- canary: provider -->",
@@ -162,8 +164,8 @@ const looseIn = (night) => night.calls?.failed.some((one) => one.loose === true)
 
 /**
  * What one session found: each kind of finding that it measured, true where it found it. A
- * session that did not run its script measured how it ended and nothing of what it recorded, but
- * a command of Hive's that the recorder let go, which it names as a finding of `hive` whatever
+ * session that did not run its script measured how it ended and nothing of what it recorded, and one that
+ * the provider refused a request not even whether it would have run its script, but a command of Hive's that the recorder let go, which it names as a finding of `hive` whatever
  * else made it red.
  * @param {Night} night
  * @returns {Map<(typeof FINDINGS)[number], boolean>}
@@ -172,7 +174,10 @@ export function foundIn(night) {
   /** @type {Map<(typeof FINDINGS)[number], boolean>} */
   const found = new Map();
   if (night.ending.ended === "re-run") return found;
-  found.set("broken", night.ending.ended !== "script" && night.ending.ended !== "cap");
+  const ran = night.ending.ended === "script" || night.ending.ended === "cap";
+  if (night.ending.ended === "refused") found.set("refused", true);
+  else found.set("broken", !ran);
+  if (ran) found.set("refused", false);
   found.set("cap", night.ending.ended === "cap");
   if (night.ending.ended === "script") {
     found.set("smoke", night.cost.hive === null || night.cost.hive === 0 || night.cost.requests === 0 || night.cost.unpriced || night.cost.elsewhere > 0);
@@ -465,7 +470,7 @@ const listed = (/** @type {string[]} */ words) => (words.length < 2 ? words.join
  */
 const screenOf = ({ ended, screen: seen }) => {
   if (!seen) return ["bound", "still", "harness"].includes(ended) ? " The screen showed nothing." : "";
-  const known = seen.kind === "field" ? "the harness had asked its questions, and waited or answered there" : seen.name === null ? "`SCREENS` of `session.mjs` does not know it" : `it is the known screen \`${seen.name}\`, which did not take the answer, did not show it, or showed a list that the canary does not know there`;
+  const known = seen.kind === "field" ? "the harness had asked its questions, and waited or answered there" : seen.name === null ? "`SCREENS` of `session.mjs` does not know it" : `it is the known screen \`${seen.name}\`, which did not take the answer, did not show it, or showed a row that the canary does not know`;
   const words = seen.words.map((row) => row.replace(/`/g, "'")).join("\n");
   return ` The screen showed ${KINDS[seen.kind]}; ${known}. Of its words, only those stand here that the program of the harness itself holds, with \`...\` for every other${words === "" ? ", and there is none.\n" : `:\n\n\`\`\`text\n${words}\n\`\`\``}`;
 };
@@ -480,6 +485,10 @@ const sectionOf = (/** @type {(typeof FINDINGS)[number]} */ kind, /** @type {str
     case "broken": {
       const still = night.ending.ended === "still" ? ` The screen showed something and did not change while the step waited, which is ${STILL}. Where the harness asked nothing, the hook of that point did not run or did not record, so the hooks are where to look; where it asked, \`SCREENS\` of \`session.mjs\` does not know the question.` : "";
       return `${head}${ending}${still}${screenOf(night.ending)}\n`;
+    }
+    case "refused": {
+      const said = refusalWords(night.ending.refusal);
+      return `${head}${said[0].toUpperCase()}${said.slice(1)} The session ended there, at the step \`${night.ending.step}\`, so the rest of its script was not run, and the night says nothing of the harness or of Hive.\n`;
     }
     case "cap":
       return `${head}${ending} The cost by the status line was ${night.cost.statusLine ?? "not read"} micro-dollars, and ${night.cost.hive === null ? "Hive gave no figure" : `by Hive ${night.cost.hive}`}.${night.cost.requests === 0 ? " Hive counted no request of the session." : ""}\n`;
@@ -543,6 +552,7 @@ const TITLES = {
     return `The canary: Hive did not file the cost of a session of Claude Code ${v} whole and priced under the project hive`;
   },
   cap: (/** @type {string} */ v) => `The canary: a session of Claude Code ${v} reached its cap`,
+  refused: (/** @type {string} */ v) => `The canary: the provider refused a request of a session of Claude Code ${v}`,
   broken: (/** @type {string} */ v) => `The canary: a session of Claude Code ${v} did not run its script`,
   raise: (/** @type {string} */ v) => `The canary: Claude Code ${v} is green, and the tested file may name it`,
   provider: () => "The canary: Hive's totals of its sessions differ from the provider's report",

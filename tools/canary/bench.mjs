@@ -172,6 +172,13 @@ export function keyOf(env) {
 }
 
 /**
+ * How often the harness sends a request again that the provider refused, before it says so at its hook
+ * `StopFailure`. Its own count is ten, with a pause that doubles up to 32 seconds, a refused key included:
+ * that takes as long as the bound of a step, and the night would not name the refusal.
+ */
+export const RETRIES = { name: "CLAUDE_CODE_MAX_RETRIES", count: 6 };
+
+/**
  * The environment of a process of the bench: the inherited variables of [`KEPT`] alone, and the
  * folders of the bench. Only the harness gets the key.
  * @param {Record<string, string | undefined>} inherited
@@ -192,6 +199,7 @@ export function environment(inherited, bench, who) {
     env[HARNESS_KEY] = who.key;
     env.DISABLE_AUTOUPDATER = "1";
     env.OTEL_LOGS_EXPORT_INTERVAL = "1000";
+    env[RETRIES.name] = String(RETRIES.count);
   }
   return env;
 }
