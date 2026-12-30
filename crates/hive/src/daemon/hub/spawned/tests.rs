@@ -50,6 +50,7 @@ use crate::daemon::ends::Ends;
 use crate::daemon::placing::door::testing::{by_the_files, by_the_places, waiting};
 use crate::daemon::placing::files::{self, Not, Stands, Worktrees};
 use crate::daemon::placing::laid::{Ahead, Call, Reading, SoFar};
+use crate::daemon::placing::lost::Lost;
 use crate::daemon::placing::types::{self, Types};
 use crate::daemon::placing::world::{self, World as Homely, model, project_id};
 use crate::daemon::ruled::stated_in;
@@ -63,6 +64,7 @@ use crate::rules::order::Settings;
 
 mod capped;
 mod launches;
+mod lost;
 
 /// Where the rules are stated.
 const RULES: &str = "the module doc of crates/hive/src/daemon/hub/spawned.rs";

@@ -70,6 +70,10 @@
 //! not read in time, but its facts are laid as well, by the files that were read before: the router decides
 //! nothing by them, and a worker that starts holds its price.
 //!
+//! **While events of the log are lost** the desk answers as ever, and the job asks the person after the whole list.
+//! The desk keeps for it how many are lost and about which calls the person was asked (`super::lost`). A call that
+//! waits for them holds its price meanwhile, as every call does that may start a worker.
+//!
 //! **The level** of the router is that of the rule in the list. The list does not say it, and a call to which
 //! nothing answered asked no rule. So the job has the rule say it before it asks the list
 //! ([`Desk::level_of`]).
@@ -91,6 +95,7 @@
 //! that was called before has no decision here, and shadow mode decides it.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroU64;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hive_core::event::placement::{Decided, Level};
@@ -102,6 +107,7 @@ use hive_rules::contract::{Ask, Rule, SaidBy, StartsOn};
 
 use super::item::Estimated;
 use super::launch::{self, Listed};
+use super::lost::{Lost, Questions};
 use super::runs::Runs;
 use super::spent::{Holder, Holds};
 use super::worker::Facts;
@@ -134,6 +140,10 @@ struct State {
     open: Option<Open>,
     /// The spawn of an ask that is open and of which the daemon has no facts, and why it has none.
     unknown: Option<(Spawn, String)>,
+    /// How many events of the log are lost.
+    lost: Lost,
+    /// The calls about which the person was asked since.
+    questions: Questions,
     /// The spawn whose level a job asks for just now, by its session and its time, with the level once the rule
     /// said it. The rule says the level of other calls too, as of one that it answers too late.
     level: Option<((SessionId, Timestamp), Option<Level>)>,
@@ -351,6 +361,31 @@ impl Desk {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Has the workers and the launches ask `lost` how many events of the log are lost.
+    pub fn counts_lost(&self, lost: Lost) {
+        self.state().lost = lost;
+    }
+
+    /// How many events of the log are lost.
+    pub fn lost(&self) -> Lost {
+        self.state().lost.clone()
+    }
+
+    /// The person is asked about the call `call` of `session`, since `events` events of the log are lost.
+    pub fn asked(&self, session: SessionId, call: ExternalId, events: NonZeroU64) {
+        self.state().questions.asked(session, call, events);
+    }
+
+    /// The harness got no answer to the hook of the call `call` of `session`, so the person was not asked about it.
+    pub fn not_asked(&self, session: SessionId, call: &ExternalId) {
+        self.state().questions.not_asked(session, call);
+    }
+
+    /// The calls of `session` about which the person was asked while at least `events` events were lost.
+    pub fn asked_of(&self, session: SessionId, events: NonZeroU64) -> Vec<ExternalId> {
+        self.state().questions.of(session, events)
+    }
+
     /// Has what is held stand in the budgets of the runs that its work counts in by `runs`, before the next work is
     /// weighed (`super::spent`).
     pub fn follow(&self, runs: Runs<'_>) {
@@ -376,6 +411,7 @@ impl Desk {
             state.ends(session, &call);
         }
         let stays = |session, called: &Called| !too_long(called) && !is_over(session);
+        state.questions.keep(|session| !is_over(session));
         (state.aside).retain(|(session, _), aside| stays(*session, &aside.called));
         state.holds.settle(now, |session, agent| {
             is_over(session) || done(session, agent)

@@ -571,6 +571,7 @@ use super::paths::Own;
 use super::picture::{self, EndsWith, Person, Picture, Reported};
 use super::placing::desk::Desk;
 use super::placing::laid::{self, Call, Laid, SoFar};
+use super::placing::lost::{self, Lost};
 use super::placing::step::holds_from;
 use super::readings;
 use super::ruled::{AskedBefore, Pause, Since, stated_in, waited_by_the_shim};
@@ -913,6 +914,7 @@ fn start_from(
     for line in opened_lines(&opened) {
         diagnostics.say(line);
     }
+    let damaged = opened.store.damaged_rows();
     // The sanitizer of the home, which the rules ask and every text of the hub passes.
     let guard = (beside.as_ref())
         .and_then(|beside| beside.guard.clone())
@@ -1092,6 +1094,12 @@ fn start_from(
     if let Err(error) = followed(&mut hub, &config.home, || pause(FOLD_PAUSE)) {
         closing.store = hub.into_store();
         return Err(error);
+    }
+    // The whole log was read, so each of its rows that does not is counted (`placing/lost.rs`).
+    let lost = Lost::of(damaged.clone());
+    let off = hub.counts_lost(lost, &steered::Here::of(&config.home));
+    for line in lost::said(&damaged).into_iter().chain(off) {
+        said.say(line);
     }
     begun.starting().says(Step::Readies);
     // The hooks that the daemons of the home took, before the hub takes one, each held where the

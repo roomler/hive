@@ -571,6 +571,8 @@ impl Facts {
 /// not be, since nobody can say whether a value of the vault stands in them (`crate::daemon::through`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
+    /// Events of the log are lost, and the person did not say yes to that (`super::lost`).
+    Lost,
     /// There is no folder to launch in ([`folder`]).
     Folder,
     /// Nobody could judge it ([`unjudged`]).
@@ -603,6 +605,9 @@ impl Kind {
     /// The kind in words, which name nothing of the launch, of a file or of a person.
     pub const fn says(self) -> &'static str {
         match self {
+            Self::Lost => {
+                "Hive launched nothing, since what some events of its log said is lost. The command hive db check names them."
+            }
             Self::Folder => {
                 "Hive launched nothing, since its project has no folder here to launch in, or more than one."
             }

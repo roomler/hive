@@ -6,7 +6,7 @@
 //! byte of the words of an item reaches the store.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hive_adapter::{Adapter, Asked, Cx, HarnessVersion, Input, Observed, Tree};
@@ -38,11 +38,13 @@ use crate::daemon::inbox::held::Holds;
 use crate::daemon::inbox::refused::Settled;
 use crate::daemon::inbox::{InForce, Raised, WITHHELD, asked, given, reports};
 use crate::daemon::launched::part::Begins;
+use crate::daemon::placing::lost::Lost;
 use crate::daemon::ruled::{Launches, Since};
 use crate::daemon::served::Handing;
 use crate::daemon::sources::{Process, Seen, Shown};
 use crate::daemon::spool::Note;
 use crate::daemon::stamp::STAMP;
+use crate::daemon::steered;
 use crate::daemon::watch::{HARNESS_PROCESS, Held, Processes};
 use hive_orch::inbox::item::State;
 use hive_orch::inbox::record::Inbox;
@@ -857,6 +859,37 @@ fn a_rule_takes_the_recommendation_on_the_tick_after_thirty_minutes_and_the_item
     assert!(hubbed.hub.fall_due().is_none(), "taken once");
     let start = r#","source":"startup""#;
     post(&mut hubbed, 91 * 60_000, 1, "SessionStart", start);
+    assert_eq!(of_kind(&hubbed, "needs_you.answered").len(), 1);
+}
+
+/// One of the lost events may have been a word of the person that no rule goes past. A surface shows no rule then either.
+#[test]
+fn no_rule_takes_anything_while_an_event_of_the_log_is_lost() {
+    let (mut hubbed, clock) = hubbed(true, None);
+    let rules = in_force(vec![after_half_an_hour(Scope::Everywhere)], &[]);
+    hubbed.hub.put_in_force(Arc::new(rules));
+    let many = Arc::new(AtomicU64::new(1));
+    let lost = {
+        let many = Arc::clone(&many);
+        Lost::counted(move || many.load(Ordering::SeqCst))
+    };
+    let here = steered::Here::of(std::path::Path::new("no-such-home"));
+    // The log holds no turn of steer, so it is not on by the log, and that is said.
+    assert!(hubbed.hub.steer_is_on());
+    let said = hubbed.hub.counts_lost(lost, &here);
+    assert_eq!(
+        said, None,
+        "nobody ever turned it, so there is nothing to say"
+    );
+    assert!(!hubbed.hub.steer_is_on());
+    hubbed.hub.steers();
+    let (text, item) = recommending(&hubbed, &clock, None, None);
+    hubbed.hub.grow(launched(text)).expect("the log grows");
+    clock.advance(ms(31 * 60_000));
+    assert!(hubbed.hub.fall_due().is_none(), "the tick writes nothing");
+    assert_eq!(stands(&hubbed, item), State::Open);
+    many.store(0, Ordering::SeqCst);
+    ticks(&mut hubbed);
     assert_eq!(of_kind(&hubbed, "needs_you.answered").len(), 1);
 }
 

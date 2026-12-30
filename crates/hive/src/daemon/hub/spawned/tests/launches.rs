@@ -24,6 +24,7 @@ use crate::daemon::once::{self, Acted, Once};
 use crate::daemon::parts::Serve;
 use crate::daemon::placing::door::testing::by_the_places;
 use crate::daemon::placing::laid::{LAUNCHES, Looked, Looks, OtherFiles, Said};
+use crate::daemon::placing::lost::Lost;
 use crate::daemon::placing::world::{
     UNFILED, account_id, agent_id, at, declares, held, link_to_folder, run_id, session_id, unlink,
 };
@@ -2321,5 +2322,27 @@ fn a_launch_is_looked_at_once_more_where_another_checkout_was_read_for_it() {
         assert!(notes.is_of_now(&looked), "{names}: {RULES}");
         let times = notes.times.load(Ordering::SeqCst);
         assert_eq!(times, 1 + usize::from(names), "{names}: {RULES}");
+    }
+}
+
+/// The refusal comes before every other, at every level, and the log gets nothing of it.
+#[test]
+fn while_an_event_of_the_log_is_lost_a_launch_without_a_yes_to_that_is_refused() {
+    for level in [None, Some(Level::Advise), Some(Level::Enforce)] {
+        let mut hive = Hive::over(for_one_session("launch-lost"), level);
+        hive.played.desk.counts_lost(Lost::counted(|| 1));
+        let before = hive.played.events().len();
+        let (status, text) = hive.launches(None);
+        assert_eq!(status, 422, "{level:?}: {text}");
+        for says in [
+            "What one event of Hive's log said is lost",
+            "hive db check",
+            "hive steer launch",
+        ] {
+            assert!(text.contains(says), "{level:?}: {text}");
+        }
+        assert_eq!(hive.launched(), [], "{level:?}: {RULES}");
+        assert_eq!(hive.held(), 0, "{level:?}: {RULES}");
+        assert_eq!(hive.played.events().len(), before, "{level:?}: {RULES}");
     }
 }
