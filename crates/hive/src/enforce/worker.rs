@@ -98,7 +98,7 @@
 //!   type alone, and workers of one type start side by side, so the caller keeps the record by the id
 //!   of the call and pairs no start with it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use hive_adapter::Declaration;
@@ -473,16 +473,16 @@ impl Asks<'_> {
     }
 
     /// The problems of the project files where the limits are not known ([`apart`]).
-    fn problems(&self) -> (Vec<&Problem>, Vec<&Problem>) {
+    fn problems(&self) -> Apart<'_> {
         match self.known.limits.line {
             Line::Unread { problems, .. } => apart(problems),
-            Line::Read(_) => (Vec::new(), Vec::new()),
+            Line::Read(_) => Apart::default(),
         }
     }
 
     /// Why nobody knows the routes of the project ([`Known::router`]).
     fn why_no_routes(&self) -> &'static str {
-        if self.problems().0.is_empty() {
+        if self.problems().left_out.is_empty() {
             "nobody knows the routes of its project, since a file of them does not read, or the checkout of its session is of another project now"
         } else {
             "nobody knows the routes of its project, since its project files disagree"
@@ -498,7 +498,11 @@ impl Asks<'_> {
             OfLists::Asked => {}
             OfLists::Unknown => of_account.push("the accounts that its project allows"),
             OfLists::Unread => {
-                let (left_out, unread) = self.problems();
+                let Apart {
+                    left_out,
+                    unread,
+                    more,
+                } = self.problems();
                 said.extend(left_out.iter().map(|one| {
                     format!(
                         "{} So the worker was held to what each project file says that reads, and nobody knows whether more holds it. Who changed the file corrects it.",
@@ -545,6 +549,7 @@ impl Asks<'_> {
                         whys.collect::<String>()
                     ));
                 }
+                said.extend(not_named(more));
             }
         }
         if self.holding.account == OfAccount::Unknown {
@@ -930,9 +935,14 @@ impl Asks<'_> {
         let said = format!("{why}, so nobody knows which rule holds this work.");
         if self.known.level == Level::Enforce && self.known.only_advised().is_none() {
             let mut words = vec![format!("Hive starts no worker here yet: {said}")];
-            let (left_out, unread) = self.problems();
+            let Apart {
+                left_out,
+                unread,
+                more,
+            } = self.problems();
             words.extend(left_out.iter().copied().map(out_of_the_tree));
             words.extend(not_loaded(&unread));
+            words.extend(not_named(more));
             let check = check(&unread);
             words.extend((!check.is_empty()).then(|| check.trim_start().to_owned()));
             let leaves_its_project_open = match why {
@@ -969,13 +979,29 @@ impl Asks<'_> {
     }
 }
 
+/// How many files of each kind the words name. The person may have many old clones of a project.
+const MOST_NAMED: usize = 5;
+
+/// The problems of project files that the words say ([`apart`]).
+#[derive(Default)]
+pub(super) struct Apart<'a> {
+    /// Those of the files that the tree of the projects leaves out.
+    pub left_out: Vec<&'a Problem>,
+    /// Those of the files that do not load.
+    pub unread: Vec<&'a Problem>,
+    /// How many files more there are, of which the words say nothing else.
+    pub more: usize,
+}
+
 /// The problems of project files: of the files that the tree of the projects leaves out, since they
 /// disagree with another one or name a parent that none declares, one of each code for a file, and of
 /// those that do not load, each once.
 ///
 /// A tag that is written twice has the code of two projects at one path. The tree knows only files that load,
 /// so where a file has an error of another kind as well, that code is of a file that does not.
-pub(super) fn apart(problems: &[Problem]) -> (Vec<&Problem>, Vec<&Problem>) {
+///
+/// Of each of the two it gives the files that come first, at most [`MOST_NAMED`]: those of the checkout of the work do.
+pub(super) fn apart(problems: &[Problem]) -> Apart<'_> {
     let (mut left_out, mut unread): (Vec<&Problem>, Vec<&Problem>) = Default::default();
     let is_of_the_tree = |one: &Problem| {
         matches!(
@@ -998,12 +1024,42 @@ pub(super) fn apart(problems: &[Problem]) -> (Vec<&Problem>, Vec<&Problem>) {
             unread.push(one);
         }
     }
-    (left_out, unread)
+    let files = |of: &[&Problem]| {
+        let files: BTreeSet<String> = of.iter().map(|one| one.file.clone()).collect();
+        files
+    };
+    let all = &files(&left_out) | &files(&unread);
+    for of in [&mut left_out, &mut unread] {
+        let mut said: Vec<&str> = Vec::new();
+        of.retain(|one| {
+            let is_new = !said.contains(&one.file.as_str());
+            if is_new && said.len() < MOST_NAMED {
+                said.push(&one.file);
+            }
+            said.contains(&one.file.as_str())
+        });
+    }
+    let said = &files(&left_out) | &files(&unread);
+    Apart {
+        left_out,
+        unread,
+        more: all.len() - said.len(),
+    }
 }
 
-/// Where a person reads every problem of a file that does not load, in whole words within a sentence. It promises
-/// no more than that: a file that the tree of the projects leaves out may stand beside it, or one of another checkout.
-const CHECK: &str = "`hive check`, run in the folder of the project, shows every problem of a file that does not load there, with its line";
+/// The sentence of the files that the words do not name, or `None` where they name each.
+pub(super) fn not_named(more: usize) -> Option<String> {
+    match more {
+        0 => None,
+        1 => Some("1 more project file is not named here.".to_owned()),
+        more => Some(format!("{more} more project files are not named here.")),
+    }
+}
+
+/// Where a person reads every problem of a file that does not load, in whole words within a sentence. The file may lie
+/// in another checkout than the work does, and in that of the work the command shows nothing of it. A file that the
+/// tree of the projects leaves out may stand beside it, of which the sentence promises nothing.
+const CHECK: &str = "`hive check`, run in the folder of the checkout that such a file lies in, shows every problem of it, with its line";
 
 /// [`CHECK`] as a sentence behind others, where `unread` has a file in which something is wrong. That command
 /// reads the home and one checkout. So it shows nothing of two checkouts that disagree, nor of a checkout that is
@@ -1201,6 +1257,7 @@ pub(super) fn stands(what: &str, files: &[&str]) -> String {
     if files.is_empty() {
         String::new()
     } else {
+        let files: Vec<String> = files.iter().copied().map(printable).collect();
         format!(" {what} {}.", files.join(" and "))
     }
 }
@@ -1287,7 +1344,10 @@ pub(super) fn of(about: &About<'_>, standing: &Standing) -> String {
     };
     let mut files = about.files.iter().filter(|one| one.project == project);
     let file = files.find_map(|one| one.files.first());
-    let named = file.map_or_else(|| project.to_string(), |one| format!("of {}", one.file));
+    let named = file.map_or_else(
+        || project.to_string(),
+        |one| format!("of {}", printable(&one.file)),
+    );
     format!("the budget of the day of the project {named}")
 }
 

@@ -201,7 +201,14 @@ pub fn limited(
     let line = files.line(project);
     let of_own = files.not_loaded(own);
     if of_own.is_empty() {
-        return line;
+        // Where files disagree the one of the work goes first too, for words that name a few.
+        let of_own = files.loaded.iter().find(|one| Some(&one.origin) == own);
+        let of_own = of_own.and_then(|one| snapshot.shown(&one.origin, &one.path));
+        return line.map_err(|mut unread| {
+            let is_another = |one: &Problem| Some(one.file.as_str()) != of_own;
+            unread.problems.sort_by_key(is_another);
+            unread
+        });
     }
     let mut problems = of_own;
     let line = line.unwrap_or_else(|unread| {
@@ -211,6 +218,22 @@ pub fn limited(
         unread.line
     });
     Err(Unread { line, problems })
+}
+
+/// The problems for which nobody knows what the project files of `checkouts` say, each once. It is what [`limited`]
+/// says of a checkout that it is given, without the line of a project, so that many are asked for at the cost of one.
+pub fn not_loaded(snapshot: &Snapshot, checkouts: &[Origin]) -> Vec<Problem> {
+    let files = Projects {
+        snapshot,
+        loaded: snapshot.all::<ProjectKind>(),
+    };
+    let mut problems: Vec<Problem> = Vec::new();
+    for one in checkouts.iter().flat_map(|one| files.not_loaded(Some(one))) {
+        if !problems.contains(&one) {
+            problems.push(one);
+        }
+    }
+    problems
 }
 
 /// The project files of a snapshot.

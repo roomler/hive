@@ -69,8 +69,8 @@ use hive_router::rules::ways::Why;
 
 use super::record::{self, Refusal, limits_of};
 use super::worker::{
-    About, Reader, amounts, apart, check, not_loaded, nowhere, of, out_of_the_tree, since_when,
-    stands, unpriced, weighed_tier, why, why_it_waits,
+    About, Apart, Reader, amounts, apart, check, not_loaded, not_named, nowhere, of,
+    out_of_the_tree, since_when, stands, unpriced, weighed_tier, why, why_it_waits,
 };
 use crate::rules::file::FILE;
 
@@ -721,9 +721,13 @@ fn unread(problems: &[Problem]) -> NoLaunch {
 /// A sentence for each file of `problems`, those that the tree of the projects leaves out first, and where a person
 /// reads the rest, each behind a space.
 fn of_files(problems: &[Problem]) -> String {
-    let (left_out, unread) = apart(problems);
+    let Apart {
+        left_out,
+        unread,
+        more,
+    } = apart(problems);
     let left_out = left_out.into_iter().map(out_of_the_tree);
-    let each = left_out.chain(not_loaded(&unread));
+    let each = left_out.chain(not_loaded(&unread)).chain(not_named(more));
     let each: String = each.map(|one| format!(" {one}")).collect();
     each + &check(&unread)
 }
