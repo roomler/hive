@@ -27,7 +27,7 @@ const green = {
   ending: { ended: "script", step: null, awaited: null, code: 0 },
   changes: [],
   check: { passed: true, unknown: [] },
-  cost: { statusLine: 41_000, hive: 40_500, unpriced: false, elsewhere: 0 },
+  cost: { statusLine: 41_000, hive: 40_500, unpriced: false, elsewhere: 0, requests: 9 },
   like: "2.1.347",
   calls: { ran: 24, failed: [] },
 };
@@ -110,7 +110,14 @@ test("a night has one verdict, the worst that it found", () => {
   assert.equal(verdict({ ...green, check: { passed: false, unknown: [{ shape: "system/compact", count: 1 }] } }), "hive");
   assert.equal(verdict({ ...green, cost: { ...green.cost, elsewhere: 1 } }), "smoke");
   assert.equal(verdict({ ...green, cost: { ...green.cost, unpriced: true } }), "smoke");
+  const uncounted = { ...green, cost: { ...green.cost, requests: 0 } };
+  assert.equal(verdict(uncounted), "smoke", "money without a request is the harness's own figure, and no measurement of Hive's");
+  assert.match(ticketsOf(new Map([["linux", uncounted]]), run).get("smoke")?.body ?? "", /It counted no request of the session, so what it filed is the harness's own figure\./);
+  assert.equal(verdict({ ...green, cost: { ...green.cost, requests: 9 } }), "green");
   assert.equal(verdict({ ...green, ending: { ended: "cap", step: "sub-agent", awaited: "Stop", code: null } }), "cap");
+  const capped = (/** @type {number} */ requests) => ticketsOf(new Map([["linux", { ...green, cost: { ...green.cost, requests }, ending: { ended: /** @type {const} */ ("cap"), step: "sub-agent", awaited: "Stop", code: 1 } }]]), run).get("cap")?.body ?? "";
+  assert.match(capped(0), /Hive counted no request of the session\./, "the ticket of the cap says that Hive measured nothing");
+  assert.doesNotMatch(capped(9), /counted no request/);
   assert.equal(verdict({ ...green, ending: { ended: "still", step: "read", awaited: "Stop", code: null } }), "broken");
   const both = { ...green, changes: [{ change: /** @type {const} */ ("new kind"), surface: "hooks", kind: "Elicitation", place: null, was: null, now: null }], check: { passed: false, unknown: [] } };
   assert.equal(verdict(both), "hive", "the shapes and Hive's check both failed, and Hive's check is the worse");
@@ -378,6 +385,20 @@ test("a still screen's ticket names the point that the session waited for, and w
   assert.match(body, /the hook of that point did not run or did not record, so the hooks are where to look/);
 });
 
+test("the ticket of a session that broke names its screen by its kind and by the program's own words", () => {
+  const broken = (/** @type {import("./session.mjs").Seen | undefined} */ screen) => ticketsOf(new Map([["linux", { ...green, ending: { ended: /** @type {const} */ ("bound"), step: "start", awaited: "SessionStart", code: 1, screen } }]]), run).get("broken")?.body ?? "";
+  const unknown = broken({ kind: "list", name: null, words: ["A question of the program", "Go `on`", "Stop"] });
+  assert.match(unknown, /The screen showed a list of answers with a pointer at one; `SCREENS` of `session\.mjs` does not know it\./);
+  assert.ok(unknown.includes("\n\n```text\nA question of the program\nGo 'on'\nStop\n```\n"), "its words, in a block that they cannot end");
+  assert.match(broken({ kind: "list", name: "trust", words: [] }), /it is the known screen `trust`, which did not take the answer, did not show it, or showed a list that the canary does not know there\. .*, and there is none\./);
+  assert.match(broken({ kind: "field", name: null, words: ["Invalid API key now"] }), /The screen showed the field in which a prompt is typed; the harness had asked its questions, and waited or answered there\./);
+  assert.match(broken(undefined), /The screen showed nothing\./);
+  const keyed = ticketsOf(new Map([["linux", { ...green, ending: { ended: /** @type {const} */ ("key"), step: "end", awaited: null, code: 0 } }]]), run).get("broken")?.body ?? "";
+  assert.match(keyed, /The session ended by `key` at the step `end`/);
+  assert.doesNotMatch(keyed, /The screen/, "nobody looked at the screen of a session in which the key was found");
+  assert.equal(unknown.split("\n", 1)[0], MARKERS.broken, "the marker of the one ticket of its kind, which each night updates");
+});
+
 test("a re-run of a night measures nothing: it keeps no ticket, proposes no raise, and says so", async (t) => {
   const rerun = { ...green, ending: { ended: /** @type {const} */ ("re-run"), step: null, awaited: null, code: null }, changes: null, check: { passed: false, unknown: [] }, cost: { statusLine: null, hive: 0, unpriced: false, elsewhere: 0 } };
   assert.equal(verdict(rerun), "re-run");
@@ -472,7 +493,7 @@ test("the step of the shapes leaves the night in out/ beside what the session an
     fs.writeFileSync(path.join(bench.out, "session.json"), JSON.stringify({ ...session, check: none, cost: none }));
     shapesStep(step);
     const unanswered = JSON.parse(fs.readFileSync(path.join(bench.out, "night.json"), "utf8"));
-    assert.deepEqual([unanswered.check, unanswered.cost, verdict(unanswered)], [{ passed: false, unknown: [] }, { statusLine: 41_000, hive: null, unpriced: false, elsewhere: 0 }, "smoke"]);
+    assert.deepEqual([unanswered.check, unanswered.cost, verdict(unanswered)], [{ passed: false, unknown: [] }, { statusLine: 41_000, hive: null, unpriced: false, elsewhere: 0, requests: null }, "smoke"]);
   }
   // Without session.json, there is no night.
   fs.rmSync(path.join(bench.out, "session.json"));

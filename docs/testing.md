@@ -575,6 +575,8 @@ Hive's commands under the canary run with the key stripped from their environmen
 
 A harness version that the canary has not seen is observed and never steered, as the [harness](concepts/harness.md#capabilities) page says. The supported range is `crates/hive-claude/src/versions/tested.txt`. A green canary on a release that it does not name uploads a patch that adds the line, while no open ticket of a finding names that release, and the patch lands in the name of block B12. A ticket of the canary carries the label `canary`, and one is kept per kind of finding; it names the systems that found it, and a night closes it only where it ran every one of them.
 
+A night that measured nothing is no green job. The step of the session fails where the session did not run its script. It fails too where Hive counted no request of the session or gave no figure for it, whether the session ran its script or the guard ended it at its cap. The page of the run says which. A session that Hive measured up to its cap fails no step: the page of the run warns of it, and its ticket is that of the cap. The job `report` runs all the same and keeps the one ticket of the finding, so no night opens another. What the session showed when it stopped is named by the kind of the screen, by its name where the canary knows it, and by those of its words that the program of the harness itself holds, as the registry gives it to everyone. Nothing else of a screen leaves the runner.
+
 <!-- generated:live -->
 | Phase | Block | Live |
 |---|---|---|

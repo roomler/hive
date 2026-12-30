@@ -58,6 +58,14 @@ test("the key of the API account is in one step of one job, and that job may wri
   for (const [name, body] of jobs()) if (name !== "session") assert.doesNotMatch(body, /environment: canary$/m, name);
 });
 
+test("what a session found reaches the report though its step failed: each step after it runs unless the run is cancelled", () => {
+  const steps = (jobs().get("session") ?? "").split(/\n(?= {6}- )/);
+  const at = steps.findIndex((step) => step.includes("main.mjs session "));
+  const after = steps.slice(at + 1);
+  assert.deepEqual(after.map((step) => /main\.mjs (\w+) |uses: actions\/([\w-]+)@/.exec(step)?.slice(1).find(Boolean)), ["scrub", "shapes", "upload-artifact"]);
+  for (const step of after) assert.match(step, /^ {8}if: \$\{\{ !cancelled\(\) \}\}$/m, step.split("\n", 1)[0]);
+});
+
 test("a session keeps only the folder out of its bench, and no checkout keeps a credential", () => {
   const session = jobs().get("session") ?? "";
   const paths = [...session.matchAll(/^ {10}path: (.*)$/gm)].map((m) => m[1]);
