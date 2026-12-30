@@ -317,6 +317,8 @@ const FORMS: &[(&str, Asks)] = &[
     ("steer off", Asks::Left("it turns the setting steer")),
     ("steer stop", Asks::Left("it stops a session")),
     ("steer pause", Asks::Left("it interrupts a turn")),
+    // With a session it asks the person at a terminal, and without one it lists.
+    ("steer over", Asks::With(&["steer over"])),
     // With `--confirm` it writes, so that is not run.
     ("steer rules", Asks::Once(Resource::Inbox, &["steer rules"])),
     (
