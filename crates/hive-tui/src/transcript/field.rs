@@ -11,9 +11,15 @@
 //! ([`Does::Reads`]), and says in its own rows how to leave it. While the person reads, the keys of the
 //! view go before those of the field, and the field hears of what the view does not bind.
 //!
+//! **What the daemon recorded of a call.** The daemon answers a command with the event that holds it, and the
+//! field hears of that before it hears how the call ended ([`Field::recorded`]). What became of the call since is
+//! in the log, so a field may read for it: it names a route ([`Field::reads`]), which the cockpit asks with `GET`
+//! alone, and it is handed the answer ([`Field::read`]).
+//!
 //! A field outlives its view: the cockpit keeps the one of a conversation that was closed, so that words
 //! that were typed and not sent stand there when it is opened again.
 
+use hive_api::contract::command::Accepted;
 use hive_api::contract::transcripts::TranscriptItem;
 use hive_core::time::Timestamp;
 
@@ -21,6 +27,7 @@ use super::view::State;
 use crate::cockpit::Undone;
 use crate::draw::paint::Piece;
 use crate::extend::{Ask, Panel};
+use crate::load::Asked;
 use crate::page::Page;
 use crate::view::keys::Key;
 
@@ -89,6 +96,29 @@ pub trait Field: Send {
         false
     }
 
+    /// Hears what the daemon recorded of the call of the name `what`, which the field asked for and the daemon took:
+    /// the event that holds it, and the place of the log right after it. It comes before [`Field::answered`], and not
+    /// at all for a call that is no command.
+    fn recorded(&mut self, what: &str, accepted: &Accepted) {
+        let _ = (what, accepted);
+    }
+
+    /// The route that the field wants to read now, a path with its query, or `None` for none. The cockpit asks for
+    /// it with `GET`, so it is one that changes nothing, one at a time and behind what a panel reads. It calls this
+    /// while the conversation is open: after a call of the field ended, after items, after what the event log knows
+    /// of the session ([`Field::state`]), which comes after each load, after a change of the page, and after each
+    /// [`Field::read`]. So a field names its route once for each time that it wants it read.
+    fn reads(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Takes the body of the answer to its last read, or why there is none, also where the conversation was closed
+    /// meanwhile and the field was kept ([`Field::is_idle`]). Gives whether the field changed.
+    fn read(&mut self, answer: Result<Vec<u8>, Asked>) -> bool {
+        let _ = answer;
+        false
+    }
+
     /// Hears how the call of the name `what` ended, which the field asked for.
     fn answered(&mut self, what: &str, answer: &Result<(), Undone>) {
         let _ = (what, answer);
@@ -100,7 +130,9 @@ pub trait Field: Send {
         false
     }
 
-    /// Whether it holds nothing that is worth to be kept for the next time that the conversation opens.
+    /// Whether it holds nothing that is worth to be kept for the next time that the conversation opens. One that is
+    /// idle goes as its conversation closes, and the answer to a read that is under way goes with it: a field that
+    /// has to have the answer is not idle.
     fn is_idle(&self) -> bool {
         !self.holds_words()
     }

@@ -808,3 +808,20 @@ fn a_field_hears_of_the_items_of_a_page_of_those_that_come_and_of_the_state() {
     assert_eq!(told, ["1.0 true", "2.0 true", "3.0 false", "Some(false)"]);
     assert!(view.into_field().is_some(), "the field outlives its view");
 }
+
+/// A field that names no route is asked for none, and nothing that comes changes it.
+#[test]
+fn a_field_that_wants_to_read_nothing_names_no_route_and_does_not_change() {
+    let mut view = with_field(end(lines(1, 2), None));
+    let before = drawn(&view);
+    let accepted = json!({"command": "019af463-8f9b-7004-8203-040506070809",
+        "event": "019af463-8f9b-7004-8203-040506070809", "cursor": "m1.ab.9"});
+    let field = view.field().expect("a field");
+    field.recorded(
+        "prompt",
+        &serde_json::from_value(accepted).expect("an answer"),
+    );
+    assert_eq!(field.reads(), None);
+    assert!(!field.read(Err(crate::load::Asked::NoDaemon)));
+    assert_eq!(drawn(&view), before);
+}
