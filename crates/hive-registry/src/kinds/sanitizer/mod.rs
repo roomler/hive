@@ -16,12 +16,18 @@
 //! print = "5a9563c35b91025370af094b7a812fa0ac8bd85ac6c5edcf70c58b0e2342e07a"
 //! at = "2026-12-24T22:40:00.000Z"
 //! note = "the database of the tests"
+//!
+//! [[allow_file]]                         # a file of one project that its sessions may read
+//! path = "/srv/shop/.env.test"
+//! project = "019af463-8f9b-7001-8203-040506070809"
+//! at = "2026-12-24T22:40:00.000Z"
+//! note = "the settings of the tests"
 //! ```
 //!
 //! # Rules of the file
 //!
-//! - **The file only adds**, but for `[[allow]]`. What ships with Hive holds in every project, and no other key takes
-//!   any of it away.
+//! - **The file only adds**, but for `[[allow]]` and `[[allow_file]]`. What ships with Hive holds in every project, and
+//!   no other key takes any of it away.
 //! - A `[[pattern]]` has a `name`, unique in the file and none that ships with Hive, and a `match`: the form of the
 //!   secret, which begins with signs that stand for themselves and has an end ([`Form`]). It is a small part of what
 //!   a regular expression writes, and the problem says what does not read.
@@ -32,12 +38,16 @@
 //! - An `[[allow]]` is a text of which the person said that it is no secret, though a pattern takes it for one: by the
 //!   name of the pattern and by its print ([`TextPrint`]), never as it is, with the time at which the person said it
 //!   and a note. One without a time does not hold, since nobody can say when it was allowed, and so whether it was.
+//! - An `[[allow_file]]` is one file that a rule of Hive keeps from a session and that the sessions of one project may
+//!   read, since the person said that it holds no secret: by its whole path, letter for letter ([`AllowedPath`]), and by
+//!   the id of the project, with the time and a note as a text has them. Of most rules no file can be allowed, and an
+//!   entry with such a path is a problem.
 //! - **Each entry stands by itself.** One that reads holds, and one that does not is a problem at its line and takes
 //!   none of the others away: a file that added less than it says, without a word, would be worse than none.
 //! - **What the file costs has an end**: a text is searched by its patterns, and a call is held against its paths and
 //!   its commands, while a session waits. So there are [`PATTERNS`], [`PATHS`] and [`COMMANDS`] at the most, and
-//!   what they take together is bounded by [`COST`] and [`NAMES`]. It allows [`ALLOWED`] texts at the most. An entry
-//!   past a bound is a problem as any other.
+//!   what they take together is bounded by [`COST`] and [`NAMES`]. It allows [`ALLOWED`] texts and [`FILES`] files at
+//!   the most. An entry past a bound is a problem as any other.
 //! - **A file that does not read at all is no empty one.** Whoever takes what the file adds is told so
 //!   ([`in_force`]), and holds back what nobody can check.
 //! - **A project has no such file yet.** One that stands in the folder of a project is a problem, and nothing of it
@@ -52,8 +62,9 @@
 use std::fmt;
 
 use hive_core::handle::PatternName;
+use hive_core::id::ProjectId;
 use hive_core::time::Timestamp;
-use hive_rules::sanitizer::denied::{DeniedCommand, DeniedPath};
+use hive_rules::sanitizer::denied::{AllowedPath, DeniedCommand, DeniedPath};
 use hive_rules::sanitizer::patterns::{Form, Patterns, TextPrint};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -103,7 +114,10 @@ pub const NAMES: usize = 512;
 /// The most texts that it allows.
 pub const ALLOWED: usize = 256;
 
-/// The most bytes of the note of one.
+/// The most files that it allows.
+pub const FILES: usize = 64;
+
+/// The most bytes of the note of a text or a file that it allows.
 pub const NOTE: usize = 256;
 
 /// The most entries of one list that are read. A file can hold tens of thousands, and each that does not hold would be a
@@ -128,6 +142,10 @@ pub struct SanitizerFile {
     #[serde(default)]
     #[schemars(length(max = 256))]
     pub allow: Vec<AllowEntry>,
+    /// The files that hold no secret, though a rule keeps them from a session.
+    #[serde(default)]
+    #[schemars(length(max = 64))]
+    pub allow_file: Vec<AllowFileEntry>,
 }
 
 /// A `[[pattern]]` as it is written.
@@ -176,6 +194,25 @@ pub struct AllowEntry {
     pub note: String,
 }
 
+/// An `[[allow_file]]` as it is written.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AllowFileEntry {
+    /// The whole path of the file, as the system spells it.
+    #[schemars(length(min = 1, max = 1024))]
+    pub path: String,
+    /// The project whose sessions may read it, by its id.
+    #[schemars(with = "ProjectId")]
+    pub project: String,
+    /// When the person allowed it, as `2026-12-24T22:40:00.000Z`. The command writes it. An entry that has none is
+    /// read, so that its problem can say so.
+    #[schemars(with = "Timestamp")]
+    pub at: Option<String>,
+    /// What it is, for whoever reads the file.
+    #[schemars(length(min = 1, max = 256))]
+    pub note: String,
+}
+
 /// A text of which the person said that it is no secret.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct AllowedText {
@@ -183,6 +220,21 @@ pub struct AllowedText {
     pub pattern: PatternName,
     /// Its print under the key of the home.
     pub print: TextPrint,
+    /// When the person said it.
+    pub at: Timestamp,
+    /// What it is, in the words of the entry.
+    pub note: String,
+    /// The line at which its entry begins.
+    pub line: u32,
+}
+
+/// A file of which the person said that the sessions of a project may read it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AllowedFile {
+    /// Its path.
+    pub path: AllowedPath,
+    /// The project.
+    pub project: ProjectId,
     /// When the person said it.
     pub at: Timestamp,
     /// What it is, in the words of the entry.
@@ -202,6 +254,8 @@ pub struct SanitizerDefinition {
     pub execute: Vec<DeniedCommand>,
     /// The texts that are no secret.
     pub allowed: Vec<AllowedText>,
+    /// The files that a session may read.
+    pub files: Vec<AllowedFile>,
     /// Why the other entries do not hold, each at its line. Of more than a few dozen the last says how many more there
     /// are.
     pub problems: Vec<Problem>,
@@ -334,23 +388,10 @@ impl Reading<'_> {
             if let Err(why) = &print {
                 self.says(&Places::key(&at, "print"), Code::WrongValue, why);
             }
-            if entry.note.trim().is_empty() || entry.note.len() > NOTE {
-                let why = format!("a note says what the text is, in {NOTE} bytes at the most");
-                self.says(&Places::key(&at, "note"), Code::WrongValue, why);
-            }
-            let said = entry.at.as_ref().map(|at| at.parse::<Timestamp>());
-            match &said {
-                None => {
-                    let why = "it has no `at`, the time at which it was allowed, so it allows nothing: `hive sanitize <file> --allow <line:character> --note <words>` allows a text and writes the time";
-                    self.says(&at, Code::MissingKey, why);
-                }
-                Some(Err(why)) => {
-                    let why = format!("it is no time as the command writes it: {why}");
-                    self.says(&Places::key(&at, "at"), Code::WrongValue, why);
-                }
-                Some(Ok(_)) => {}
-            }
-            let (Ok(pattern), Ok(print), Some(Ok(said)), true) =
+            self.note(&at, &entry.note, "text");
+            let untimed = "it has no `at`, the time at which it was allowed, so it allows nothing: `hive sanitize <file> --allow <line:character> --note <words>` allows a text and writes the time";
+            let said = self.time(&at, entry.at.as_deref(), untimed);
+            let (Ok(pattern), Ok(print), Some(said), true) =
                 (pattern, print, said, before == self.said)
             else {
                 continue;
@@ -368,6 +409,63 @@ impl Reading<'_> {
                 self.made.allowed.push(one);
             }
         }
+    }
+
+    fn files(&mut self, entries: &[AllowFileEntry]) {
+        for (_, at, entry) in self.each("allow_file", entries) {
+            let before = self.said;
+            let path = entry.path.parse::<AllowedPath>();
+            if let Err(why) = &path {
+                self.says(&Places::key(&at, "path"), Code::WrongValue, why);
+            }
+            let project = entry.project.parse::<ProjectId>();
+            if project.is_err() {
+                let why = "it is no id of a project, as the file of the project has it: a name can go to another project";
+                self.says(&Places::key(&at, "project"), Code::WrongValue, why);
+            }
+            self.note(&at, &entry.note, "file");
+            let untimed = "it has no `at`, the time at which it was allowed, so it allows nothing";
+            let said = self.time(&at, entry.at.as_deref(), untimed);
+            let (Ok(path), Ok(project), Some(said), true) =
+                (path, project, said, before == self.said)
+            else {
+                continue;
+            };
+            if self.made.files.len() == FILES {
+                self.says(&at, Code::WrongValue, over(FILES, "allowed files"));
+            } else {
+                let one = AllowedFile {
+                    path,
+                    project,
+                    at: said,
+                    note: entry.note.clone(),
+                    line: self.file.problem(&at, Code::WrongValue, "").line,
+                };
+                self.made.files.push(one);
+            }
+        }
+    }
+
+    /// Says where the `note` of the entry `at` is none, which allows a `what`.
+    fn note(&mut self, at: &str, note: &str, what: &str) {
+        if note.trim().is_empty() || note.len() > NOTE {
+            let why = format!("a note says what the {what} is, in {NOTE} bytes at the most");
+            self.says(&Places::key(at, "note"), Code::WrongValue, why);
+        }
+    }
+
+    /// The time `said` of the entry `at`, or `None` and why it has none: by `untimed` where nothing is said.
+    fn time(&mut self, at: &str, said: Option<&str>, untimed: &str) -> Option<Timestamp> {
+        let Some(said) = said else {
+            self.says(at, Code::MissingKey, untimed);
+            return None;
+        };
+        let time = said.parse::<Timestamp>();
+        if let Err(why) = &time {
+            let why = format!("it is no time as the command writes it: {why}");
+            self.says(&Places::key(at, "at"), Code::WrongValue, why);
+        }
+        time.ok()
     }
 }
 
@@ -408,6 +506,7 @@ impl Kind for SanitizerKind {
         reading.paths(&fields.deny.read);
         reading.commands(&fields.deny.execute);
         reading.texts(&fields.allow);
+        reading.files(&fields.allow_file);
         Ok(reading.ends())
     }
 

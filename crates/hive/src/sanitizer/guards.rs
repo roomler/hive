@@ -39,6 +39,7 @@ use hive_rules::sanitizer::denied::Judged;
 use hive_rules::sanitizer::rules::{
     self, CALL, Guards, Look, OfText, PROMPT, RESULT, Seen, Unchecked, Unsearched, seen,
 };
+use hive_store::projections::tree::Tree;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -216,6 +217,17 @@ pub struct Beside {
     pub project: Option<ProjectId>,
     /// What was seen in the text of the ask before it, or `None` where nobody searched it.
     pub before: Option<SeenBefore>,
+}
+
+impl Beside {
+    /// What `tree` says beside `ask`, in whose text `before` was seen.
+    pub fn of(tree: &Tree, ask: &Ask, before: Option<SeenBefore>) -> Self {
+        let run = ask.run.and_then(|run| tree.run(run));
+        Self {
+            project: run.map(|run| run.project),
+            before,
+        }
+    }
 }
 
 /// What a job is about to ask about ([`HomeGuards::put`]).

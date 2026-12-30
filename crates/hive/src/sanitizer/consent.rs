@@ -113,6 +113,30 @@ impl Asking {
         }
     }
 
+    /// The line of the file at which its entry stands now.
+    pub fn line(&self) -> u32 {
+        self.entry.line
+    }
+
+    /// The parts of its question that whoever wrote the entry wrote. The rest are words of Hive.
+    pub fn from_the_file(&self) -> Vec<&str> {
+        vec![&self.entry.note, self.entry.pattern.as_str()]
+    }
+
+    /// Its answers and what follows each, the yes in the place [`YES`].
+    pub fn options(&self) -> [(&'static str, &'static str); 2] {
+        OPTIONS
+    }
+
+    /// The event that records the yes that the person `by` gave to it at `at` on `node`.
+    ///
+    /// # Errors
+    ///
+    /// Where nobody of that kind can say yes.
+    pub fn given(&self, by: (Actor, Timestamp), node: NodeId) -> Result<Event, EventError> {
+        given((&self.entry, self.yes), by, node)
+    }
+
     /// What one of its items says that asked `asked` and has the answer `answer`: who gave it, and which option.
     pub fn says(&self, asked: &BodyRef, answer: Option<(&Decider, Option<u32>)>) -> Says {
         let is_yes = answer.is_some_and(|(by, choice)| is_yes(by, choice));
