@@ -171,6 +171,13 @@
 //! [`run_bounded`]. A walk through pages ends where a `next` names a place that the walk read
 //! before, and after as many pages as the list has items.
 //!
+//! # Whose the followers are
+//!
+//! The followers and the narrowed reads of the log ask with the credential of the page that the check opens for
+//! the door, as the web UI follows the log, and every other case asks with the token. A server may ask its
+//! system who sent a request with the token, which takes some milliseconds, and these are most of the requests
+//! of a run.
+//!
 //! # The connections of a run
 //!
 //! A run asks 11,067 requests and streams of the mock, which names no conversations, and 11,082 of
@@ -662,6 +669,10 @@ struct Check {
     /// The credential of a page, with which it asks what the commands on the order of the accounts are
     /// refused with, where the server serves them.
     page: Option<Token>,
+    /// The credential of the page that it opened for the door, or `None` before that.
+    opened: Option<Token>,
+    /// Whether it asks with `opened` and not with the token (the module doc, "Whose the followers are").
+    by_page: bool,
 }
 
 impl Check {
@@ -687,6 +698,8 @@ impl Check {
             unserved: BTreeSet::new(),
             left_out: BTreeSet::new(),
             page: None,
+            opened: None,
+            by_page: false,
         }
     }
 
@@ -1234,9 +1247,13 @@ impl Check {
 
     /// The headers of a request that passes the door.
     fn passing(&self) -> Vec<(&'static str, String)> {
+        let bearer = match &self.opened {
+            Some(page) if self.by_page => page.as_str(),
+            _ => &self.token,
+        };
         vec![
             ("Host", self.address.clone()),
-            ("Authorization", format!("Bearer {}", self.token)),
+            ("Authorization", format!("Bearer {bearer}")),
         ]
     }
 
@@ -1475,8 +1492,10 @@ impl Check {
         self.again(&whole);
         self.cursors(&whole);
         self.refusals(&whole);
+        self.by_page = true;
         self.narrowing(&whole);
         self.follow(&whole);
+        self.by_page = false;
         self.stream(&whole);
     }
 
@@ -1685,6 +1704,7 @@ impl Check {
         let Some(page) = self.open_page() else {
             return;
         };
+        self.opened = Some(page.clone());
         let door_codes = [
             ErrorCode::HostRefused,
             ErrorCode::OriginRefused,
