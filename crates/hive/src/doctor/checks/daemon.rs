@@ -18,7 +18,11 @@
 //!   daemon whose part that holds the launched sessions did not start (`daemon/launching/off.rs`): a
 //!   `warn` that says why, beside what else it found, since the daemon serves on without that part:
 //!   until its next start, or until the folder of the sessions lists where that is the reason, for
-//!   which the daemon asks it again by itself.
+//!   which the daemon asks it again by itself. Of a daemon of this build, each session of which it knows no
+//!   process and which holds up a launch or the turn of steer on (`GET /daemon/over`, `daemon/hub/over.rs`): a
+//!   `warn` that names it with its folder and how long it is silent, beside what else it found. Once steer is on,
+//!   one that holds up no launch holds up nothing, and is not named. While the daemon still learns which sessions
+//!   run, right after its start, the check says that and warns of none.
 //! - `web`: `GET /` of the daemon answers 200 with an HTML page, the embedded web UI (block
 //!   B17). A `404` is a build without the web UI, a `warn` that says so. `skip` where `daemon`
 //!   failed.
@@ -50,14 +54,16 @@ use hive_api::contract::views::Installation;
 use hive_api::contract::{MAJOR, REVISION};
 use hive_claude::adapter::HARNESS;
 use hive_claude::setup::{HOME_WORD, HOOK_ARGS, TIMEOUT};
+use hive_tui::page::words;
 
 use super::{Given, needs};
 use crate::cli::client::{Answered, Client, NotTheDaemon};
 use crate::daemon::home::{HOME_VAR, NotOwn};
 use crate::daemon::hub::HOOKS;
+use crate::daemon::hub::over::Listed;
 use crate::daemon::launching::off;
 use crate::daemon::once;
-use crate::daemon::paths::STEER;
+use crate::daemon::paths::{OVER, STEER};
 use crate::daemon::ruled::late;
 use crate::daemon::starting;
 use crate::daemon::steered::{self, Told};
@@ -277,7 +283,7 @@ pub fn daemon(given: &Given<'_>, done: &[Check]) -> Check {
         "the daemon of the home answers with its proof: build {}, API {major}.{revision}",
         installation.build
     );
-    without_a_part(given, as_it_serves(given, says))
+    without_a_part(given, held_up(given, as_it_serves(given, says)))
 }
 
 /// The finding of a daemon that answers as it should, as `says` tells it, with how the setting steer stands: a `warn`
@@ -307,6 +313,58 @@ fn as_it_serves(given: &Given<'_>, mut says: String) -> Check {
         );
     }
     unanswered(given, says)
+}
+
+/// `found`, the finding of a daemon that answers as it should, or a `warn` that names beside it each session of which
+/// the daemon knows no process and which holds up a launch or the turn of steer on. While the daemon still learns which
+/// sessions run, `found` says that beside it and is no worse for it.
+fn held_up(given: &Given<'_>, found: Check) -> Check {
+    let listed = ask(given, Id::Daemon, "GET", OVER, b"").map(|answered| answered.body);
+    match listed.map(|body| serde_json::from_slice(&body)) {
+        Ok(Ok(listed)) => with_the_silent(found, listed, steers(given)),
+        _ => found,
+    }
+}
+
+/// [`held_up`] by what the daemon `listed`, and by whether steer is on in it or from its next start on (`steers`).
+fn with_the_silent(mut found: Check, listed: Listed, steers: bool) -> Check {
+    let (now, mut held) = (listed.silents.now, listed.silents.sessions);
+    // What holds up the turn on alone holds up nothing once it is turned on.
+    if steers {
+        let launch = listed.hold_a_launch.unwrap_or_default();
+        held.retain(|one| launch.contains(&one.session));
+    }
+    if held.is_empty() {
+        return found;
+    }
+    if listed.silents.learns {
+        let learns = "It started a short time ago and still learns which sessions run";
+        found.says = format!("{}. {learns}", found.says);
+        return found;
+    }
+    let named: Vec<_> = (held.iter())
+        .map(|one| {
+            let folder = one
+                .folder
+                .as_deref()
+                .unwrap_or("a folder that is not known");
+            let silent = words::since(one.last, now);
+            format!("{} in {folder}, silent for {silent}", one.session)
+        })
+        .collect();
+    let mend = "say of each that you know to be over that it is, in a terminal with hive steer over <session>";
+    Check::warn(
+        Id::Daemon,
+        format!(
+            "{}. Hive knows no process of these sessions, and refuses a launch or the turn of steer on as long as they count as running: {}",
+            found.says,
+            named.join("; ")
+        ),
+        match found.advice {
+            Some(advice) => format!("{mend}; {advice}"),
+            None => mend.to_owned(),
+        },
+    )
 }
 
 /// `found`, the finding of a daemon that answers as it should, or a `warn` that says beside it why the
@@ -526,6 +584,59 @@ mod tests {
         for body in ["", "{}", r#"{"holds": "true"}"#] {
             assert!(!is_on(body.as_bytes()), "{body}");
         }
+    }
+
+    /// Each session that holds something up is named, and none that holds up nothing: once steer is on, that is one that
+    /// holds up its turn on alone. A daemon that still learns which sessions run warns of none.
+    #[test]
+    fn a_session_is_named_where_it_holds_something_up() {
+        let (older, other) = (
+            "01a2c7cd-0000-7000-8000-000000000001",
+            "01a2c7cd-0000-7000-8000-000000000002",
+        );
+        let project = "01a2c7cd-0000-7000-8000-000000000003";
+        let listed = |learns: bool| -> Listed {
+            let one = |session: &str, folder: Option<&str>, last: &str| serde_json::json!({"session": session, "project": project, "folder": folder, "last": last});
+            serde_json::from_value(serde_json::json!({
+                "now": "2030-01-04T12:00:00.000Z",
+                "learns": learns,
+                "sessions": [
+                    one(older, Some("/work/shop"), "2030-01-01T12:00:00.000Z"),
+                    one(other, None, "2030-01-04T11:30:00.000Z"),
+                ],
+                "hold_a_launch": [other],
+            }))
+            .expect("the list reads")
+        };
+        let found = || Check::pass(Id::Daemon, "it answers");
+
+        let off = with_the_silent(found(), listed(false), false);
+        assert_eq!(off.state, State::Warn, "{off:?}");
+        for says in [
+            format!("{older} in /work/shop, silent for 72h00m"),
+            format!("{other} in a folder that is not known, silent for 30m"),
+        ] {
+            assert!(off.says.contains(&says), "{says}: {off:?}");
+        }
+        let on = with_the_silent(found(), listed(false), true);
+        assert_eq!(on.state, State::Warn, "{on:?}");
+        assert!(
+            !on.says.contains(older) && on.says.contains(other),
+            "{on:?}"
+        );
+
+        let learns = with_the_silent(found(), listed(true), false);
+        assert_eq!(learns.state, State::Pass, "{learns:?}");
+        assert!(learns.says.contains("still learns"), "{learns:?}");
+
+        let mut none = listed(true);
+        none.silents.sessions.clear();
+        assert_eq!(with_the_silent(found(), none, false), found());
+        let advised = Check::warn(Id::Daemon, "it answers", "do this");
+        let both = with_the_silent(advised, listed(false), false).advice;
+        assert!(both.is_some_and(
+            |advice| advice.contains("hive steer over") && advice.ends_with("; do this")
+        ));
     }
 
     /// A home whose daemon is in its start is no home without one: the check says how far it is, and
