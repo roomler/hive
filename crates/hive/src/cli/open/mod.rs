@@ -1,9 +1,9 @@
 //! `hive open [--print]`: the web UI in the browser, opened with a code that is used once, so that
 //! the token is never in an address.
 //!
-//! The command finds the daemon of the home, asks it for a one-time code with the token of
-//! `api.json` (`POST /v1/codes`), and writes the address of the page with the code in its
-//! fragment, `http://127.0.0.1:<port>/ui/cockpit#code=<code>`. The fragment never reaches a
+//! The command finds the daemon of the home, and waits for one that starts ([`look::started`]). It asks it
+//! for a one-time code with the token of `api.json` (`POST /v1/codes`), and writes the address of the page with
+//! the code in its fragment, `http://127.0.0.1:<port>/ui/cockpit#code=<code>`. The fragment never reaches a
 //! server, and the page takes it out of its address before its first request.
 //!
 //! The address is no argument of any program. A program's arguments are open to every user of the
@@ -75,7 +75,7 @@ use hive_api::contract::routes::route;
 use hive_core::id::ProjectId;
 
 use super::client::{Client, NotTheDaemon};
-use crate::daemon::home::{NotOwn, read_api_file};
+use super::look::{self, Fault};
 use crate::daemon::opened::CodeUsed;
 use crate::daemon::paths::CODE;
 use crate::daemon::sources::pause;
@@ -341,8 +341,10 @@ pub fn ended_within(mut child: Child, wait: Duration) -> io::Result<()> {
 /// Why the command did not open the page.
 #[derive(Debug)]
 pub enum NotOpened {
-    /// No daemon of the user's own runs for the home, or it did not answer.
-    NoDaemon(io::Error),
+    /// No daemon of the user's own runs for the home, or it still starts.
+    NoDaemon(Fault),
+    /// The daemon did not answer.
+    NoAnswer(io::Error),
     /// The daemon did not make a code: its status and its body.
     Refused(u16, Vec<u8>),
     /// The file of the page was not written, or the address was not printed.
@@ -401,15 +403,13 @@ pub fn open(
     opener: &mut dyn Opener,
     output: &mut dyn Write,
 ) -> Result<(), NotOpened> {
-    // At the join with the command line (B15), `Client::port()` gives the port and the file is
-    // read once.
-    let port = read_api_file(home).map_err(NotOpened::NoDaemon)?.port;
-    let client = Client::find(home).map_err(NotOpened::NoDaemon)?;
+    let client = look::started(home).map_err(NotOpened::NoDaemon)?;
+    let port = client.port();
     // The client asks on one connection, which it closes before it gives the answer, so no socket
     // is held while the browser starts.
     let answered = client
         .ask("POST", CODES_PATH, b"", super::tree::WAIT)
-        .map_err(NotOpened::NoDaemon)?;
+        .map_err(NotOpened::NoAnswer)?;
     if made_status() != Some(answered.status) {
         return Err(NotOpened::Refused(answered.status, answered.body));
     }
@@ -525,22 +525,13 @@ fn write_file(folder: &Path, name: &str, text: &str) -> io::Result<PathBuf> {
 /// The words that the command says where it did not open the page.
 fn says(home: &Path, why: &NotOpened) -> String {
     match why {
-        NotOpened::NoDaemon(error) => {
-            if let Some(why) = NotOwn::of(error) {
-                format!(
-                    "The api.json of {} is not this user's own: {why}.",
-                    home.display()
-                )
-            } else if let Some(NotTheDaemon { port }) = NotTheDaemon::of(error) {
-                format!(
-                    "The server at 127.0.0.1:{port} is not the daemon of this home: its answer does not carry the proof of api.json."
-                )
-            } else if error.kind() == io::ErrorKind::NotFound {
-                "No daemon runs in this home.".to_owned()
-            } else {
-                format!("The daemon did not answer: {error}.")
-            }
-        }
+        NotOpened::NoDaemon(fault) => fault.sentence(),
+        NotOpened::NoAnswer(error) => match NotTheDaemon::of(error) {
+            Some(NotTheDaemon { port }) => format!(
+                "The server at 127.0.0.1:{port} is not the daemon of this home: its answer does not carry the proof of api.json."
+            ),
+            None => format!("The daemon did not answer: {error}."),
+        },
         NotOpened::Refused(status, body) => match serde_json::from_slice::<Problem>(body) {
             Ok(problem) => format!(
                 "The daemon made no code: {}: {}",
@@ -782,6 +773,9 @@ mod tests {
     use hive_testkit::runner::home::Home;
 
     use super::*;
+    use crate::cli;
+    use crate::cli::look::fake::Fake;
+    use crate::cli::look::starts;
     use crate::daemon::home::write_api_file;
 
     /// The most that a test waits for its daemon, a channel timeout: far past what it takes.
@@ -1882,6 +1876,18 @@ mod tests {
         );
     }
 
+    /// The command waits for a daemon that starts, and asks it for one code once it serves.
+    #[test]
+    fn open_waits_for_a_daemon_that_starts() {
+        let made: serde_json::Value = serde_json::from_str(&made("secret")).expect("JSON");
+        let daemon = || Fake::new().answering(CODES_PATH, created(), made.clone());
+        let ran = starts::waits(daemon, &["open", "--print"], cli::code::Code::Failed);
+        assert_eq!(ran.code, ExitCode::SUCCESS, "{ran:?}");
+        assert!(ran.output.ends_with("/ui/cockpit#code=secret\n"), "{ran:?}");
+        let codes = ran.asked.iter().filter(|line| *line == "POST /v1/codes");
+        assert_eq!(codes.count(), 1, "{ran:?}");
+    }
+
     #[test]
     fn open_without_a_daemon_says_so() {
         let test = Home::new("open").expect("a home of the test");
@@ -1891,7 +1897,10 @@ mod tests {
             (
                 ExitCode::FAILURE,
                 String::new(),
-                "hive open: No daemon runs in this home.\n".to_owned()
+                format!(
+                    "hive open: No daemon runs in the home {}: start it with hive daemon start.\n",
+                    test.folder().display()
+                )
             )
         );
         assert!(!test.folder().join(PAGE_FILE).exists());
