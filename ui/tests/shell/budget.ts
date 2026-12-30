@@ -86,24 +86,69 @@ function unescaped(text: string): string {
   return text.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
 }
 
+/** An attribute of a tag as a browser reads it: its value in quotes of either kind or in none, with blanks
+ * around the sign, and after a blank, a slash or the attribute before it. */
+const ATTRIBUTE = /[\t\n\f\r /]*([^\t\n\f\r />][^\t\n\f\r />=]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r >"'][^\t\n\f\r >]*)))?/y;
+
+/** The end of a script element, whatever stands in the tag after its name. */
+const SCRIPT_ENDS = /<\/script(?=[\t\n\f\r />])[^>]*>/i;
+
+/** A comment, up to its end or to that of the page. */
+const COMMENT = /<!--(?:-?>|[\s\S]*?(?:--!?>|$))/g;
+
+/** A tag that opens an element, with its names in lower case. */
+interface Tag {
+  name: string;
+  /** Where the tag starts. */
+  at: number;
+  /** What follows the tag. */
+  rest: string;
+  attributes: Map<string, string>;
+}
+
+/** Every tag of a page that opens an element. One in a comment or in the value of an attribute counts too, so
+ * that no breach is missed. */
+function tagsOf(html: string): Tag[] {
+  return [...html.matchAll(/<([a-z][^\t\n\f\r />]*)/gi)].map((opens) => {
+    const attributes = new Map<string, string>();
+    let end = opens.index + opens[0].length;
+    for (;;) {
+      ATTRIBUTE.lastIndex = end;
+      const found = ATTRIBUTE.exec(html);
+      if (found === null) break;
+      end = ATTRIBUTE.lastIndex;
+      // Of two with one name a browser takes the first.
+      const name = found[1]!.toLowerCase();
+      if (!attributes.has(name)) attributes.set(name, found[2] ?? found[3] ?? found[4] ?? "");
+    }
+    const closes = html.indexOf(">", end);
+    return { name: opens[1]!.toLowerCase(), at: opens.index, rest: closes === -1 ? "" : html.slice(closes + 1), attributes };
+  });
+}
+
 /** What `index.html` breaks of the policy. */
 function policyBreaches(html: string): string[] {
   const breaches: string[] = [];
-  const head = /<head>([\s\S]*?)<\/head>/i.exec(html)?.[1] ?? "";
-  const meta = /<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]*)"\s*\/?>/i.exec(head);
-  if (meta === null) breaches.push("index.html carries no policy");
+  const tags = tagsOf(html);
+  const head = html.search(/<\/head>/i);
+  // A policy in a comment is none.
+  const comments = [...html.matchAll(COMMENT)].map((one) => [one.index, one.index + one[0].length] as const);
+  const policy = tags.find((tag) => tag.name === "meta" && tag.at < head && !comments.some(([from, to]) => from < tag.at && tag.at < to) && tag.attributes.get("http-equiv")?.toLowerCase() === "content-security-policy");
+  if (policy === undefined) breaches.push("index.html carries no policy");
   else {
-    if (unescaped(meta[1]!) !== PAGE_POLICY) breaches.push("the policy of index.html is not PAGE_POLICY");
-    const loads = head.search(/<(script|link|style)\b/i);
-    if (loads !== -1 && loads < meta.index) breaches.push("index.html loads something before its policy");
+    if (unescaped(policy.attributes.get("content") ?? "") !== PAGE_POLICY) breaches.push("the policy of index.html is not PAGE_POLICY");
+    if (tags.some((tag) => tag.at < policy.at && ["script", "link", "style"].includes(tag.name))) breaches.push("index.html loads something before its policy");
   }
-  for (const script of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
-    if (!/\bsrc=/i.test(script[1]!) || script[2]!.trim() !== "") breaches.push("index.html holds an inline script");
-  }
-  if (/<style\b|\sstyle=/i.test(html)) breaches.push("index.html holds an inline style");
-  if (/\son[a-z]+=/i.test(html)) breaches.push("index.html holds a handler of an event in an attribute");
-  for (const loaded of html.matchAll(/\s(?:src|href)="([^"]*)"/gi)) {
-    if (!loaded[1]!.startsWith("/assets/")) breaches.push(`index.html loads ${loaded[1]}, which is not under /assets/`);
+  for (const { name, rest, attributes } of tags) {
+    if (name === "script") {
+      const ends = rest.search(SCRIPT_ENDS);
+      if (!attributes.has("src") || ends === -1 || rest.slice(0, ends).trim() !== "") breaches.push("index.html holds an inline script");
+    }
+    if (name === "style" || attributes.has("style")) breaches.push("index.html holds an inline style");
+    if ([...attributes.keys()].some((attribute) => /^on[a-z]/.test(attribute))) breaches.push("index.html holds a handler of an event in an attribute");
+    for (const loaded of [attributes.get("src"), attributes.get("href")]) {
+      if (loaded !== undefined && !loaded.startsWith("/assets/")) breaches.push(`index.html loads ${loaded}, which is not under /assets/`);
+    }
   }
   return breaches;
 }
