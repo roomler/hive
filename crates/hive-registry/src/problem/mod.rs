@@ -121,6 +121,9 @@ pub enum Code {
     /// A folder that a file names lies on another machine than the file, or names a device. It is
     /// not asked for.
     Elsewhere,
+    /// A budget, a landscape or a handle of a project file is wider than a project above it allows. The
+    /// file loads, and its other values count: the narrower limit above holds, so this one gives nothing.
+    WiderLimit,
     /// The price table does not hold together: two prices of one key from one time, a lifetime
     /// that is none, or a table that cannot be laid over the shipped one.
     Prices,
@@ -146,6 +149,14 @@ pub struct Problem {
 }
 
 impl Problem {
+    /// Whether the file loads all the same, though the problem is an error: what it says counts, but for
+    /// the value at which the problem stands. Of any other error the file does not load, or what it says
+    /// is open, so whoever asks whether a file was read asks this and not [`Severity`] alone. A warning
+    /// holds nothing back by itself, and is not asked about here.
+    pub fn is_of_a_file_that_loads(&self) -> bool {
+        self.severity == Severity::Error && self.code == Code::WiderLimit
+    }
+
     /// An error at a place of a file.
     pub fn error(
         file: &str,
@@ -336,6 +347,37 @@ mod tests {
             error.to_string(),
             "router.toml:1:1: error: x [never_matches]"
         );
+    }
+
+    /// Whoever asks whether a file was read must not take a file with a wider limit for one that was not.
+    #[test]
+    fn an_error_of_a_wider_limit_alone_is_of_a_file_that_loads() {
+        let of = |code| Problem::error("project.toml", 5, 1, code, "x");
+        let wider = of(Code::WiderLimit);
+        assert_eq!(
+            wider.to_string(),
+            "project.toml:5:1: error: x [wider_limit]"
+        );
+        assert!(wider.is_of_a_file_that_loads());
+        for code in [
+            Code::Unreadable,
+            Code::TooLarge,
+            Code::NotText,
+            Code::Syntax,
+            Code::UnknownKey,
+            Code::MissingKey,
+            Code::WrongValue,
+            Code::NotAHandle,
+            Code::NoId,
+            // What such a file says is open.
+            Code::DuplicateId,
+            Code::DuplicateName,
+            Code::UnknownParent,
+            // It may leave out an error of any code.
+            Code::LeftOut,
+        ] {
+            assert!(!of(code).is_of_a_file_that_loads(), "{code:?}");
+        }
     }
 
     #[test]
