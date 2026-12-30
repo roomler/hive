@@ -27,7 +27,7 @@ fn http() -> Entries {
 
 /// In the form `http` each point but the start and the points that a rule can close gets a hook of
 /// the type `http` with the key in its header and no `async`, with a timeout of one second but at
-/// the points that hand the spool ahead, and none at the end of a session; the start, the points
+/// the points that hand the spool ahead and at the end of a session; the start, the points
 /// that a rule can close and the status line stay commands.
 #[test]
 fn the_form_http_posts_where_no_rule_can_close_and_the_start_and_the_status_line_stay_commands() {
@@ -64,8 +64,7 @@ fn the_form_http_posts_where_no_rule_can_close_and_the_start_and_the_status_line
             "headers": {"Authorization": "Bearer an-invented-key-of-forty-three-characters-0"},
         });
         match point {
-            HookPoint::SessionEnd => {}
-            HookPoint::StopFailure | HookPoint::Interrupt => {
+            HookPoint::SessionEnd | HookPoint::StopFailure | HookPoint::Interrupt => {
                 expected["timeout"] = Value::from(TIMEOUT);
             }
             _ => expected["timeout"] = Value::from(HTTP_TIMEOUT),
@@ -200,9 +199,7 @@ fn group_text(point: HookPoint, base: &str, step: &str, newline: &str) -> String
     if !point.waits() {
         members.push(format!("{}\"async\": true", at(3)));
     }
-    if point != HookPoint::SessionEnd {
-        members.push(format!("{}\"timeout\": 5", at(3)));
-    }
+    members.push(format!("{}\"timeout\": 5", at(3)));
     [
         "{".to_owned(),
         format!("{}\"hooks\": [", at(1)),
@@ -278,8 +275,8 @@ fn each_point_read_gets_one_group_of_hive_that_is_async_but_where_the_harness_wa
         assert_eq!(handler["args"], serde_json::json!(["hook", "claude-code"]));
         assert_eq!(
             handler.get("timeout"),
-            (*point != HookPoint::SessionEnd).then_some(&Value::from(TIMEOUT)),
-            "{}: a timeout of Hive's but at the end of a session",
+            Some(&Value::from(TIMEOUT)),
+            "{}: a timeout of Hive's, at the end of a session as well",
             point.name()
         );
         assert_eq!(

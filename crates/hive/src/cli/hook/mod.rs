@@ -214,9 +214,10 @@ pub const KEEP_ROOM: Duration = Duration::from_millis(500);
 pub const END_ROOM: Duration = Duration::from_millis(200);
 
 /// The budget of a hook at the point `point`, which the harness waits for, from the moment the
-/// system made the shim's process: the hooks of `SessionEnd` share 1.5 seconds (the page "Hooks
-/// reference" of Claude Code, "Timeouts"), and setup gives the hook of each other point
-/// [`TIMEOUT`] seconds.
+/// system made the shim's process: setup gives the hook of each point [`TIMEOUT`] seconds. At the end of a session
+/// builds before 2026-12-30 gave it none, and the hooks of `SessionEnd` that name none share 1.5 seconds (the page
+/// "Hooks reference" of Claude Code, "Timeouts"). The shim does not know which build set the profile up, so it keeps to
+/// those.
 ///
 /// The hook of a launch has longer at a call and at a prompt (`hive_claude::launch::rules`, `STOPS_AFTER`). It
 /// reckons with [`TIMEOUT`] there too: a session that was started by an earlier build has that limit in its file,

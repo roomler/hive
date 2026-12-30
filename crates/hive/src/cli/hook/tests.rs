@@ -836,8 +836,8 @@ fn a_text_that_is_searched_at_a_closed_point_has_the_longer_wait() {
 
 /// The wait at a point that the harness waits for stays within the budget of the hook, counted
 /// from the moment the system made the shim's process: it ends [`KEEP_ROOM`] before the 1.5
-/// seconds that the hooks of `SessionEnd` share, and before the five seconds that setup gives the
-/// hook of each other such point, and it is never shorter than the wait at an `async` point.
+/// seconds that the hooks of `SessionEnd` share where they name no time, and before the five seconds that setup gives
+/// the hook of each other such point, and it is never shorter than the wait at an `async` point.
 #[test]
 fn the_wait_at_a_point_that_the_harness_waits_for_leaves_room_in_the_budget_of_the_hook() {
     let made = stamp(0).at;

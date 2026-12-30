@@ -10,7 +10,7 @@
 //! - `hooks.<point>` for each point of [`HookPoint::READ`]: it adds one group at the end of the
 //!   point's list, `{"hooks":[{"type":"command","command":"<the binary>","args":["hook",
 //!   "claude-code"],"async":true,"timeout":5}]}`, with no `async` for a point that the harness
-//!   waits for ([`HookPoint::waits`]), and no `timeout` at the end of a session ([`TIMEOUT`]).
+//!   waits for ([`HookPoint::waits`]).
 //!   The `args` make it the form with no shell (the page "Hooks reference",
 //!   <https://code.claude.com/docs/en/hooks>, "Exec form and shell form"), so no shell, no
 //!   execution policy and no quoting of a path lies on the path of a hook. The words after the
@@ -32,7 +32,7 @@
 //! "headers":{"Authorization":"Bearer <key>"},"timeout":1}`, which the harness posts itself, with
 //! the key of the daemon that admits the path of a hook alone. Its `timeout` is [`HTTP_TIMEOUT`],
 //! and [`TIMEOUT`] at the failed end of a turn and an interrupt, which hand the spool of their
-//! session ahead; there is none at the end of a session, as in the command. Such a hook has no
+//! session ahead, and at the end of a session. Such a hook has no
 //! `async`: the harness waits for each, whatever it says. The start of a session stays the command,
 //! as the status line does, since the harness takes no hook of the type `http` there and the start
 //! names the process of the harness. The points that a rule can close ([`HookPoint::closable`])
@@ -97,11 +97,15 @@ use crate::hooks::point::HookPoint;
 /// The words after the binary in every hook that setup writes: `hive hook claude-code`.
 pub const HOOK_ARGS: [&str; 2] = ["hook", HARNESS];
 
-/// The seconds that the harness gives Hive's hook before it cancels it, at every point but the end
-/// of a session. The hooks of the end of a session share 1.5 seconds where no hook names more (the
-/// page "Hooks reference", "Timeouts"), so Hive's hook names none there: a `timeout` of Hive's would
-/// raise the budget of the person's own hooks at that point, and the exit of the harness would wait
-/// longer for them. The shim needs less than the shared budget (`crates/hive/src/cli/hook`).
+/// The seconds that the harness gives Hive's hook before it cancels it, at every point.
+///
+/// At the end of a session a hook that names none has 1.5 seconds (the page "Hooks reference", "SessionEnd", read on
+/// 2026-12-30), the start of its process among them. That start alone can take longer on a busy machine, and where a
+/// scanner looks at a new program, and an end that the harness cancelled so is lost: the session then counts as running.
+/// A `timeout` there raises the budget of the point to it, and a hook of the person that names none keeps the 1.5
+/// seconds, so none of them gets longer by Hive's. The exit of the harness waits for Hive's hook no longer than the hook
+/// takes: the shim itself still keeps to the 1.5 seconds (`crates/hive/src/cli/hook`), since the hooks of a profile that
+/// an earlier build set up name no `timeout` there.
 pub const TIMEOUT: u32 = 5;
 
 /// The word before the home of Hive in the words of a hook and of the status line, where setup
@@ -146,8 +150,8 @@ pub const STATUS_WORDS: &str = " statusline --profile ";
 const HOOK_PATH: &str = "/hooks/claude-code";
 
 /// The seconds that the harness gives a hook of the form `http` before it cancels it, at every
-/// point but the ends of a turn and an interrupt, which take [`TIMEOUT`], and the end of a session,
-/// which names none (the module doc, The form `http`). It bounds the wait of the person for a
+/// point but the ends of a turn and of a session and an interrupt, which take [`TIMEOUT`]
+/// (the module doc, The form `http`). It bounds the wait of the person for a
 /// daemon that takes the connection and never answers, and for a connect that Windows refuses
 /// only after its tries.
 pub const HTTP_TIMEOUT: u32 = 1;
@@ -470,10 +474,8 @@ fn handler(point: HookPoint, entries: &Entries) -> Write {
                     )]),
                 ),
             ];
-            if point != HookPoint::SessionEnd {
-                let timeout = if point.waits() { TIMEOUT } else { HTTP_TIMEOUT };
-                members.push(("timeout".to_owned(), Write::Plain(timeout.to_string())));
-            }
+            let timeout = if point.waits() { TIMEOUT } else { HTTP_TIMEOUT };
+            members.push(("timeout".to_owned(), Write::Plain(timeout.to_string())));
             return Write::Object(members);
         }
         Form::Command | Form::Http { .. } => {
@@ -492,9 +494,7 @@ fn handler(point: HookPoint, entries: &Entries) -> Write {
             members
         }
     };
-    if point != HookPoint::SessionEnd {
-        members.push(("timeout".to_owned(), Write::Plain(TIMEOUT.to_string())));
-    }
+    members.push(("timeout".to_owned(), Write::Plain(TIMEOUT.to_string())));
     Write::Object(members)
 }
 
