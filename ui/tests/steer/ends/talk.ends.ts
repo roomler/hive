@@ -64,15 +64,15 @@ const commands = (tab: Tab): string[] => tab.requests().filter((sent: Sent) => s
 /** Writes a text into the field, as a paste does. */
 async function writes(tab: Tab, text: string): Promise<void> {
   await tab.click(FIELD);
-  await tab.run(`{ const field = document.querySelector(${JSON.stringify(FIELD)}); field.value = ${JSON.stringify(text)}; field.dispatchEvent(new Event("input", { bubbles: true })); null }`);
+  await tab.run(([at, text]) => { const field = document.querySelector<HTMLTextAreaElement>(at)!; field.value = text; field.dispatchEvent(new Event("input", { bubbles: true })); }, [FIELD, text]);
   await tab.wait(`${SEND}:not([aria-disabled])`);
 }
-const written = (tab: Tab): Promise<string> => tab.run(`document.querySelector(${JSON.stringify(FIELD)}).value`);
+const written = (tab: Tab): Promise<string> => tab.run((field) => document.querySelector<HTMLTextAreaElement>(field)!.value, FIELD);
 const says = (tab: Tab, selector: string, words: string): Promise<void> => tab.waitFor(([selector, words]) => [...document.querySelectorAll(selector!)].some((one) => one.textContent?.trim() === words), [selector, words]);
 
 /** Presses a control until its command is answered: it takes no press in the first half second, and says so. */
 async function meant(tab: Tab, path: string, press: () => Promise<void>): Promise<void> {
-  const answered = (): Promise<number> => tab.run(`performance.getEntriesByType("resource").filter((one) => one.name.endsWith(${JSON.stringify(path)})).length`);
+  const answered = (): Promise<number> => tab.run((path) => performance.getEntriesByType("resource").filter((one) => one.name.endsWith(path)).length, path);
   const before = await answered();
   do {
     await press();
@@ -83,15 +83,15 @@ async function meant(tab: Tab, path: string, press: () => Promise<void>): Promis
 /** The items of the inbox say these words in the page from its next read on, in the place of those of the mock, which
  * holds no question of a session. */
 async function saying(tab: Tab, question: string, first: string): Promise<void> {
-  await tab.run(`{
-    const json = Response.prototype.json, write = JSON.stringify;
-    globalThis.bodies = [];
-    JSON.stringify = (value, ...rest) => { if (value !== null && typeof value === "object" && "choice" in value) globalThis.bodies.push(write(value)); return write(value, ...rest); };
-    const text = (words) => ({ text: words, cut: false });
-    const other = (item) => { if (item?.said) item.said = { ...item.said, question: text(${JSON.stringify(question)}), options: [{ text: text(${JSON.stringify(first)}), then: text("It goes on.") }, { text: text("deny"), then: text("It is told so.") }] }; };
-    Response.prototype.json = async function () { const body = await json.call(this); if (new URL(this.url).pathname.startsWith("/v1/inbox")) { other(body.item); (body.items ?? []).forEach(other); } return body; };
-    null
-  }`);
+  await tab.run(([question, first]) => {
+    const json = Response.prototype.json, write = JSON.stringify as (...all: unknown[]) => string;
+    const bodies: string[] = [];
+    Object.assign(globalThis, { bodies });
+    JSON.stringify = (value: unknown, ...rest: unknown[]) => { if (value !== null && typeof value === "object" && "choice" in value) bodies.push(write(value)); return write(value, ...rest); };
+    const text = (words: string) => ({ text: words, cut: false });
+    const other = (item?: { said?: object | null }) => { if (item?.said) item.said = { ...item.said, question: text(question), options: [{ text: text(first), then: text("It goes on.") }, { text: text("deny"), then: text("It is told so.") }] }; };
+    Response.prototype.json = async function () { const body = await json.call(this); if (new URL(this.url).pathname.startsWith("/v1/inbox")) { other(body.item); for (const item of body.items ?? []) other(item); } return body; };
+  }, [question, first]);
 }
 
 test("Enter sends a prompt of several lines once, a refusal gives the words back with its reason, and the keys of the field are its own", async () => {
@@ -129,29 +129,28 @@ test("a prompt that was sent stands after the last line, also as taken up, until
     const page = (await running.ask(`/v1/transcripts/${SESSION}?limit=50`)) as TranscriptPage;
     const next = "Count the invoices once more.\nThen say which one is late.";
     // The daemon takes the prompt, and its log says that the session took it up once the test lets it.
-    await tab.run(`{
-      const ok = Object.getOwnPropertyDescriptor(Response.prototype, "ok").get, json = Response.prototype.json, parse = JSON.parse;
-      window.takenUp = false;
-      const answers = [
+    await tab.run(({ later, round, next }) => {
+      const ok = Object.getOwnPropertyDescriptor(Response.prototype, "ok")!.get!, json = Response.prototype.json, parse = JSON.parse;
+      const page = Object.assign(window, { takenUp: false });
+      const answers: [(url: string) => boolean, object][] = [
         [(url) => url.endsWith("/prompt"), { command: "c", event: "e", cursor: "m1.ab.9" }],
         [(url) => url.endsWith("/v1/events/e"), { item: { state: "read", event: { kind: "session.prompted", data: { prompt: "p1" } } } }],
-        [(url) => window.takenUp && url.includes("prompt_reached"), { items: [{ state: "read", event: { kind: "session.prompt_reached", data: { harness_id: "p1" } } }], next: null }],
+        [(url) => page.takenUp && url.includes("prompt_reached"), { items: [{ state: "read", event: { kind: "session.prompt_reached", data: { harness_id: "p1" } } }], next: null }],
       ];
-      const given = (answer) => answers.find(([is]) => is(answer.url))?.[1];
-      Object.defineProperty(Response.prototype, "ok", { get() { return given(this) !== undefined || ok.call(this); } });
+      const given = (answer: Response) => answers.find(([is]) => is(answer.url))?.[1];
+      Object.defineProperty(Response.prototype, "ok", { get(this: Response) { return given(this) !== undefined || ok.call(this); } });
       Response.prototype.json = async function () { const body = await json.call(this); return given(this) ?? body; };
       // The lines of the mock are older than its log, so those that come are moved up to the time of its daemon. The
       // words of the next round are those of the prompt.
       JSON.parse = (text, ...rest) => {
         const value = parse(text, ...rest);
         for (const item of value?.items ?? []) {
-          if (item.at) item.at = new Date(Date.parse(item.at) + ${Date.parse(page.at) - Date.parse(page.items.filter((item) => item.at != null).at(-1)!.at!)}).toISOString();
-          if (item.by === "person" && item.content.text?.text.startsWith("Round ${rounds + 1}:")) item.content.text = { text: ${JSON.stringify(next)}, bytes: ${next.length}, cut: false, masked: 0 };
+          if (item.at) item.at = new Date(Date.parse(item.at) + later).toISOString();
+          if (item.by === "person" && item.content.text?.text.startsWith(round)) item.content.text = { text: next, bytes: next.length, cut: false, masked: 0 };
         }
         return value;
       };
-      null
-    }`);
+    }, { later: Date.parse(page.at) - Date.parse(page.items.filter((item) => item.at != null).at(-1)!.at!), round: `Round ${rounds + 1}:`, next });
     await writes(tab, next);
     await meant(tab, "/prompt", () => tab.press("Enter"));
     await tab.wait(`${ON_THE_WAY}[data-sent=sent]`);
@@ -164,7 +163,7 @@ test("a prompt that was sent stands after the last line, also as taken up, until
     assert.ok(taken!.includes(next) && taken!.includes("Taken up. The agent has it.") && !taken!.includes("Sent."), taken);
     await running.tell!("append 1");
     await tab.waitFor((selector) => document.querySelector(selector) === null, ON_THE_WAY);
-    const holds = await tab.run<number>(`[...document.querySelectorAll(".conversation .text > p")].filter((one) => one.textContent === ${JSON.stringify(next)}).length`);
+    const holds = await tab.run((next) => [...document.querySelectorAll(".conversation .text > p")].filter((one) => one.textContent === next).length, next);
     assert.equal(holds, 1);
   });
 });
@@ -240,16 +239,16 @@ test("a question of the session is answered with a choice as text, from the keyb
     };
     await reaches("Choose 1 of question 1");
     await tab.press("Enter");
-    assert.equal(await tab.run(`document.querySelector("${DIALOG}.item textarea").value`), "Red");
+    assert.equal(await tab.run((field) => document.querySelector<HTMLTextAreaElement>(field)!.value, `${DIALOG}.item textarea`), "Red");
     // Every line rests in sight before an answer.
-    await tab.run(`(async () => {
-      const body = document.querySelector("${DIALOG} > .body");
+    await tab.run(async (open) => {
+      const body = document.querySelector(open)!;
       for (let top = 0; ; top += body.clientHeight / 2) {
         body.scrollTop = top;
         await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 400)));
-        if (top >= body.scrollHeight - body.clientHeight) return null;
+        if (top >= body.scrollHeight - body.clientHeight) return;
       }
-    })()`);
+    }, `${DIALOG} > .body`);
     await reaches("Send");
     await tab.wait(`${DIALOG}.item .own .send > button:not([aria-disabled=true])`);
     await meant(tab, "/answer", () => tab.press("Enter"));
@@ -270,7 +269,7 @@ test("the field and what stands over it hold their contrast and stay in the wind
         assert.deepEqual(await tab.contrast(), [], `${width} pixels, ${scheme}`);
       }
       assert.deepEqual(await tab.overflow(".conversation .foot, .talk-asks", ".talk .send button"), [], `${width} pixels`);
-      const inSight = await tab.run<boolean>(`[${JSON.stringify(FIELD)}, ${JSON.stringify(SEND)}].every((one) => { const box = document.querySelector(one).getBoundingClientRect(); return box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth; })`);
+      const inSight = await tab.run((both) => both.every((one) => { const box = document.querySelector(one)!.getBoundingClientRect(); return box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth; }), [FIELD, SEND]);
       assert.ok(inSight, `the field and its button at ${width} pixels`);
       const pictures = process.env.HIVE_PICTURES;
       if (pictures !== undefined && pictures !== "") await tab.picture(`${pictures}/talk-${width}.png`);
@@ -290,7 +289,7 @@ test("a new session is asked for from the Cockpit with its project and its brief
     await tab.press("Enter");
     const form = "dialog.launches";
     await tab.wait(`${form}[open] textarea`);
-    const chosen = await tab.run<string>(`{ const select = document.querySelector("${form} select"); select.value = select.options[1].value; select.dispatchEvent(new Event("change", { bubbles: true })); select.value }`);
+    const chosen = await tab.run((at) => { const select = document.querySelector<HTMLSelectElement>(at)!; select.value = select.options[1]!.value; select.dispatchEvent(new Event("change", { bubbles: true })); return select.value; }, `${form} select`);
     await tab.click(`${form} textarea`);
     for (const key of ["a", "Enter", "b"]) await tab.press(key);
     assert.deepEqual(commands(tab), [], "Enter begins a line of the brief");
@@ -299,7 +298,7 @@ test("a new session is asked for from the Cockpit with its project and its brief
     const pictures = process.env.HIVE_PICTURES;
     if (pictures !== undefined && pictures !== "") await tab.picture(`${pictures}/launch.png`);
     // A folder that is no path is said, and an empty one leaves it to the daemon.
-    const written = (value: string): Promise<void> => tab.run(`{ const field = document.querySelector("${form} input"); field.value = ${JSON.stringify(value)}; field.dispatchEvent(new Event("input", { bubbles: true })); null }`);
+    const written = (value: string): Promise<void> => tab.run(([at, value]) => { const field = document.querySelector<HTMLInputElement>(at)!; field.value = value; field.dispatchEvent(new Event("input", { bubbles: true })); }, [`${form} input`, value]);
     const launches = `${form} .send > button`;
     await written("shop");
     await says(tab, `${form} .why`, "The folder is not a whole path. Write it as the project file names it, or leave it empty.");
@@ -314,6 +313,6 @@ test("a new session is asked for from the Cockpit with its project and its brief
     await says(tab, ".cockpit .new-session > p > span", `Not launched. ${OFF}`);
     await tab.press("Enter");
     await tab.wait(`${form}[open] textarea`);
-    assert.deepEqual(await tab.run(`[document.querySelector("${form} select").value, document.querySelector("${form} textarea").value]`), [chosen, "a\nb"]);
+    assert.deepEqual(await tab.run((fields) => fields.map((one) => document.querySelector<HTMLSelectElement | HTMLTextAreaElement>(one)!.value), [`${form} select`, `${form} textarea`]), [chosen, "a\nb"]);
   });
 });

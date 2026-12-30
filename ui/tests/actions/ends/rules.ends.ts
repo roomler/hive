@@ -24,9 +24,9 @@ const confirmed = (tab: Tab): Sent[] => tab.requests().filter((sent) => sent.met
  * scrolls to what it has not seen, in steps that leave no line out. It sets no place by itself, since the
  * engine may still be moving the rules after a key. */
 async function reads(tab: Tab): Promise<void> {
-  await tab.run(`(async () => {
-    const body = document.querySelector(${JSON.stringify(`${OPEN} > .body`)});
-    const why = document.querySelector(${JSON.stringify(`${OPEN} .foot > p`)});
+  await tab.run(async ([open, said]) => {
+    const body = document.querySelector(open)!;
+    const why = document.querySelector(said)!;
     const drawn = () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
     const step = Math.max(12, body.clientHeight - 80);
     for (let more = 1000; more > 0 && why.textContent !== ""; more -= 1) {
@@ -34,8 +34,7 @@ async function reads(tab: Tab): Promise<void> {
       if (why.textContent.includes("Scroll down")) body.scrollTop += step;
       await drawn();
     }
-    return null;
-  })()`);
+  }, [`${OPEN} > .body`, `${OPEN} .foot > p`]);
 }
 
 /** Presses the control that sends until it takes the press: it takes none in its first half second. */
@@ -66,7 +65,7 @@ test("the person reads the standing rules to their end and confirms them, and no
       await tab.press("Enter");
       assert.deepEqual(await tab.texts(YES), [], "no question before the rules were seen");
       // What only flew past was not read.
-      await tab.run(`{ const body = document.querySelector(${JSON.stringify(`${OPEN} > .body`)}); body.scrollTop = body.scrollHeight; null }`);
+      await tab.run((open) => { const body = document.querySelector(open)!; body.scrollTop = body.scrollHeight; }, `${OPEN} > .body`);
       await tab.waitFor((foot) => document.querySelector(foot)?.textContent?.includes("Scroll up") ?? false, `${OPEN} .foot`);
       assert.equal(await tab.attribute(ASKS, "aria-disabled"), "true");
 
@@ -88,7 +87,7 @@ test("the person reads the standing rules to their end and confirms them, and no
       assert.equal(await tab.run("document.activeElement.className"), "of");
       await reads(tab);
       // A question that does not fit whole takes no yes, since what is cut off may be what it counts.
-      const pads = (by: string) => tab.run(`{ document.querySelector(${JSON.stringify(`${OPEN} > .foot`)}).style.paddingBottom = ${JSON.stringify(by)}; null }`);
+      const pads = (by: string) => tab.run(([foot, by]) => { document.querySelector<HTMLElement>(foot)!.style.paddingBottom = by; }, [`${OPEN} > .foot`, by]);
       await pads("200vh");
       await tab.focus(ASKS);
       await tab.press("Enter");
@@ -149,8 +148,7 @@ test("the person reads the standing rules to their end and confirms them, and no
       await tab.size(320, 800);
       assert.deepEqual(await tab.overflow(OPEN, `${OPEN} button`), []);
       // A row that goes on with a text stands further in than the first, so it is not read as the next text.
-      const rows = `[...document.querySelectorAll(${JSON.stringify(`${OPEN} > .body > .text`)})].map((text) => { const all = document.createRange(); all.selectNodeContents(text); return [...new Set([...all.getClientRects()].map((row) => Math.round(row.left)))]; }).filter((lefts) => lefts.length > 1)`;
-      const lefts = (await tab.run(rows)) as number[][];
+      const lefts = await tab.run((texts) => [...document.querySelectorAll(texts)].map((text) => { const all = document.createRange(); all.selectNodeContents(text); return [...new Set([...all.getClientRects()].map((row) => Math.round(row.left)))]; }).filter((lefts) => lefts.length > 1), `${OPEN} > .body > .text`);
       assert.ok(lefts.length > 0 && lefts.every(([first, ...more]) => more.every((left) => left > first!)), JSON.stringify(lefts));
       for (const scheme of ["light", "dark"] as const) {
         await tab.scheme(scheme);
