@@ -2,7 +2,7 @@
 
 Hive is a control plane for coding agents. It sits above existing agent harnesses (Claude Code first, then others through adapters). It decides where each agent runs, on which account and at which model tier. It records everything agents do as one stream of events, and it shows the person a live picture with the few places where they are needed.
 
-This page describes the whole. Each concept has its own page under [`concepts/`](concepts/README.md), and each term has one meaning, fixed in the [glossary](../GLOSSARY.md). Nothing here is built yet. This is the design to agree on before building.
+This page describes the whole. Each concept has its own page under [`concepts/`](concepts/README.md), and each term has one meaning, fixed in the [glossary](../GLOSSARY.md). Part of this design is built: the [README](../README.md) says what runs today, and the [build plan](plan.md) what each block brings.
 
 - [1. Two lessons](#1-two-lessons)
 - [2. Principles](#2-principles)
