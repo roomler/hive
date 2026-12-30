@@ -149,7 +149,8 @@ fn a_sealed_project_may_list_what_it_needs_and_may_not_raise_a_budget() {
     assert_eq!(claimed, of_one);
 }
 
-/// The look-up says of an entry and a list what [`is_within`] says of the entry and each of the list.
+/// The look-up says of an entry and a list what [`is_within`] says of the entry and each of the list, in
+/// whichever order the list is written.
 #[test]
 fn a_handle_is_covered_by_a_list_where_it_is_within_an_entry_of_it() {
     let texts = [
@@ -169,8 +170,8 @@ fn a_handle_is_covered_by_a_list_where_it_is_within_an_entry_of_it() {
     ];
     let all = texts.map(|text| HandlePattern::new(text).expect("a pattern of a test"));
     let mut covered = 0;
-    for (n, one) in all.iter().enumerate() {
-        for other in &all[n..] {
+    for one in &all {
+        for other in &all {
             let limits = LimitsDefinition {
                 handles: vec![one.clone(), other.clone()],
                 ..LimitsDefinition::default()
@@ -188,7 +189,7 @@ fn a_handle_is_covered_by_a_list_where_it_is_within_an_entry_of_it() {
         }
     }
     assert!(
-        (100..900).contains(&covered),
+        (200..1800).contains(&covered),
         "both answers stand: {covered}"
     );
     let none = LimitsDefinition::default();
@@ -244,18 +245,22 @@ fn a_list_names_the_nearest_file_above_that_lacks_the_entry() {
     );
 }
 
-/// Each checkout of the project above is asked, also where another one of it allows the entry, and where a
-/// third writes the same as the first.
+/// Each checkout of the project above is asked, also where another one of it allows the entry, where a third
+/// writes the same as the first, and where two differ in one of their two lists alone.
 #[test]
 fn each_checkout_of_the_project_above_is_asked_with_its_own_lists() {
     let wide = "name = \"shop\"\nparent = \"top\"\n[limits]\nlandscapes = [\"a\", \"c\"]\nhandles = [\"vault:a/*\", \"vault:c/*\"]\n";
     let narrow = "name = \"shop\"\nparent = \"top\"\n[limits]\nlandscapes = [\"a\"]\nhandles = [\"vault:a/*\"]\n";
+    let narrow_handles = "name = \"shop\"\nparent = \"top\"\n[limits]\nlandscapes = [\"a\", \"c\"]\nhandles = [\"vault:a/*\"]\n";
+    let narrow_landscapes = "name = \"shop\"\nparent = \"top\"\n[limits]\nlandscapes = [\"a\"]\nhandles = [\"vault:a/*\", \"vault:c/*\"]\n";
     let below = "name = \"below\"\nparent = \"top/shop\"\n[limits]\nlandscapes = [\"c\"]\nhandles = [\"vault:c/d\"]\n";
     // The snapshot has the checkouts by their paths.
     for texts in [
         [wide, narrow, narrow],
         [wide, wide, narrow],
         [narrow, wide, wide],
+        [wide, narrow_handles, narrow_landscapes],
+        [wide, narrow_landscapes, narrow_handles],
     ] {
         let snapshot = world(&[
             ("projects/top", 1, ""),
@@ -264,11 +269,12 @@ fn each_checkout_of_the_project_above_is_asked_with_its_own_lists() {
             ("shop-c", 2, texts[2]),
             ("under", 3, below),
         ]);
-        let first = ["shop-a", "shop-b", "shop-c"]
-            .into_iter()
-            .zip(texts)
-            .find(|(_, text)| *text == narrow)
-            .map(|(folder, _)| checkout(folder));
+        // The first whose text holds a list without the entry.
+        let first = |list: &str| {
+            let mut files = ["shop-a", "shop-b", "shop-c"].into_iter().zip(texts);
+            let file = files.find(|(_, text)| text.contains(list));
+            file.map(|(folder, _)| checkout(folder))
+        };
         let found = wider(&snapshot);
         let said: Vec<_> = (found.iter())
             .map(|one| (one.at(), Some(one.above.origin.clone())))
@@ -276,8 +282,8 @@ fn each_checkout_of_the_project_above_is_asked_with_its_own_lists() {
         assert_eq!(
             said,
             [
-                ("limits.landscapes[0]".to_owned(), first.clone()),
-                ("limits.handles[0]".to_owned(), first),
+                ("limits.landscapes[0]".to_owned(), first("[\"a\"]")),
+                ("limits.handles[0]".to_owned(), first("[\"vault:a/*\"]")),
             ]
         );
     }
