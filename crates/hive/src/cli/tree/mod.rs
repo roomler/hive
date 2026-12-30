@@ -995,7 +995,7 @@ mod tests {
         assert_eq!(
             errors,
             format!(
-                "hive tree: No daemon runs in the home {}: hive daemon starts it.\n",
+                "hive tree: No daemon runs in the home {}: start it with hive daemon start.\n",
                 home.folder().display()
             )
         );

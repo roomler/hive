@@ -168,11 +168,11 @@ impl Fault {
     pub fn sentence(&self) -> String {
         match self {
             Self::NoDaemon { home } if home.as_os_str().is_empty() => {
-                "No daemon answers at the port of the api.json of this home: hive daemon starts it."
+                "No daemon answers at the port of the api.json of this home: start it with hive daemon start."
                     .to_owned()
             }
             Self::NoDaemon { home } => format!(
-                "No daemon runs in the home {}: hive daemon starts it.",
+                "No daemon runs in the home {}: start it with hive daemon start.",
                 printable(&home.display().to_string())
             ),
             Self::NotTheDaemon { port } => format!(
@@ -777,6 +777,64 @@ mod tests {
             fault.sentence(),
             "The daemon of this home runs, and opened no port within 10 s."
         );
+    }
+
+    /// `hive daemon` alone serves in the window in which it is typed and ends with it, so a sentence that
+    /// names it names the word after it too.
+    #[test]
+    fn no_sentence_names_the_daemon_that_ends_with_its_window_as_the_way_to_start_one() {
+        let wait = Duration::from_secs(10);
+        let home = || PathBuf::from("home");
+        let none = [PathBuf::new(), home()].map(|home| Fault::NoDaemon { home }.sentence());
+        for said in &none {
+            assert!(
+                said.starts_with("No daemon ")
+                    && said.ends_with(": start it with hive daemon start."),
+                "{said}"
+            );
+        }
+        let others = [
+            Fault::NotTheDaemon { port: 9 },
+            Fault::NoPort { wait },
+            Fault::Starts { step: Step::Opens },
+            Fault::NotOwn {
+                home: home(),
+                why: "others may write it".to_owned(),
+            },
+            Fault::Refused {
+                status: 500,
+                problem: serde_json::from_value(json!({
+                    "error": "internal", "message": "said by the test", "parameter": null, "cursor": null,
+                }))
+                .expect("a problem"),
+            },
+            Fault::Version {
+                daemon: ApiVersion {
+                    major: MAJOR + 1,
+                    revision: 0,
+                },
+            },
+            Fault::Unread {
+                route: "runs.list",
+                newer: true,
+            },
+            Fault::Unread {
+                route: "runs.list",
+                newer: false,
+            },
+            Fault::NotAProject("media".to_owned()),
+            Fault::Silent { port: 9, wait },
+            Fault::Io(io::Error::other("the pipe broke")),
+        ];
+        for said in none.into_iter().chain(others.iter().map(Fault::sentence)) {
+            for after in said.split(" hive daemon").skip(1) {
+                let word = after.split_whitespace().next().unwrap_or_default();
+                assert!(
+                    ["start", "restart"].contains(&word.trim_end_matches('.')),
+                    "{said}"
+                );
+            }
+        }
     }
 
     #[test]
