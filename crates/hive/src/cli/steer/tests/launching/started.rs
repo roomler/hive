@@ -7,7 +7,9 @@ use std::io;
 use serde_json::{Value, json};
 
 use super::super::super::session::Daemon;
-use super::super::super::started::{PAUSE_MS, STARTED, STARTS_WITHIN, STOPPED};
+use hive_tui::actions::start::became::STOPPED;
+
+use super::super::super::started::{PAUSE_MS, STARTED, STARTS_WITHIN};
 use super::super::{Ran, SESSION, Stub, Then, fake, nothing};
 use super::{At, takes};
 use crate::cli::client::{Answered, Api, Commanded};
@@ -287,7 +289,9 @@ fn a_start_that_failed_is_said_with_where_the_reason_stands() {
         assert_eq!((ran.code, looks), (Code::Failed, 2), "{}", ran.errors);
         let says = "hive steer launch: The session did not start. ";
         assert!(ran.errors.contains(says), "{}", ran.errors);
-        assert!(ran.errors.contains(&log), "{}", ran.errors);
+        for part in [log.as_str(), "the file harness.err"] {
+            assert!(ran.errors.contains(part), "{part}: {}", ran.errors);
+        }
         assert!(!ran.output.contains(STARTED), "{}", ran.output);
         let names = format!(" hive why {SESSION} names the budget.\n");
         assert!(ran.output.ends_with(&names), "{}", ran.output);

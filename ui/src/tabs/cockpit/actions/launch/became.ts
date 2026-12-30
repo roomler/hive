@@ -1,16 +1,17 @@
-// What a launch from the page became where a budget lowered its tier, in the words that `hive steer launch` says after
-// the yes (`crates/hive-tui/src/actions/start/became.rs`). The form names the tier that the person gave or leaves it to the
-// rules, and the answer to the launch says nothing of it. The log does: the decision of the router is written with the
-// launch, so it stands there as soon as the event that records the launch does.
+// What a launch from the page became where a budget lowered its tier or the session did not start, in the words that
+// `hive steer launch` says after the yes (`crates/hive-tui/src/actions/start/became.rs`). The form names the tier that
+// the person gave or leaves it to the rules, and the answer to the launch says nothing of it. The log does: the decision
+// of the router is written with the launch, so it stands there as soon as the event that records the launch does.
 //
 // The page goes to the conversation of the new session as soon as the daemon knows it, so the line is held for the page
 // and stands over the field there (`../talk/Launched.vue`), and beside the launch in the Cockpit (`New.vue`), until the
-// person puts it away.
+// person puts it away. A start that failed is recorded as the end of a session that has no start, and that is said in
+// the place of both.
 
 import { type ShallowRef, shallowRef } from "vue";
 
 import type { Api } from "../../../../api/client.ts";
-import type { Chosen, EventPage, SessionId } from "../../../../api/generated.ts";
+import type { Chosen, EndCause, EventPage, SessionId } from "../../../../api/generated.ts";
 import { visible } from "../../../../shell/visible.ts";
 import { type Given, inTime } from "../follow.ts";
 
@@ -42,6 +43,37 @@ export function loweredOf(session: SessionId, { items }: Pick<EventPage, "items"
 
 /** What is said where the daemon did not say what the router decided. */
 export const notTold = (session: SessionId): string => `It is not known whether a budget lowered the tier. hive why ${session} says what the session runs on.`;
+
+/** Why the session of a launch never started: its start failed, or somebody stopped it before. */
+export type NoStart = "failed" | "stopped";
+
+const STARTED = "session.started", ENDED = "session.ended";
+
+/** Why a session never started by its events, or `null` where they do not say that it did not. */
+export function noStartOf({ items }: Pick<EventPage, "items">): NoStart | null {
+  let ended: NoStart | null = null;
+  for (const item of items) {
+    if (item.state !== "read") continue;
+    if (item.event.kind === STARTED) return null;
+    if (item.event.kind === ENDED) ended = (item.event.data.cause as EndCause).kind === "stopped" ? "stopped" : "failed";
+  }
+  return ended;
+}
+
+/** Asks why a session that the daemon does not list never started. `null` where that is not known. */
+export async function readNoStart({ api, clock }: Pick<Given, "api" | "clock">, session: SessionId): Promise<NoStart | null> {
+  try {
+    return noStartOf(await inTime(clock, api.get("events.list", { query: { session, kind: [STARTED, ENDED], limit: MOST } })));
+  } catch {
+    return null;
+  }
+}
+
+/** What is said of a session that never started. */
+export const saidOfNoStart = (why: NoStart): string => (why === "stopped" ? "The session was stopped before it started." : "The session did not start. The daemon's log says why, or names the file harness.err in which the harness said it. The log is logs/daemon.log in the home of Hive (~/.hive, where HIVE_HOME names no other), or the window in which hive daemon runs.");
+
+/** What is said after that where the start failed, since the form still holds what the launch was sent with. */
+export const GIVEN_BACK = "What you wrote is kept for the form of a new session.";
 
 /** The lines of the launches of a page, by their sessions. */
 export class Lowered {

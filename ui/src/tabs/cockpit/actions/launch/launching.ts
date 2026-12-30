@@ -1,13 +1,19 @@
 // The launch of a session that the person asks for in the Cockpit: what they wrote for it, and what became of it. It
-// is held for the page, so the brief stands until the launch was recorded, also after a move to another place.
+// is held for the page, so the brief stands until its session is there, also after a move to another place.
 //
 // A launch is a command of the API with the person as its actor (`sessions.launch`). The client sends it once more
 // under the same id where no answer came, so the daemon does it once, and the page sends none again by itself. The
 // answer says that the launch is recorded, and names the event that records it. That event names the session, and the
 // daemon starts it after that. So the page asks for the session until the daemon knows it, and then leads to its
-// conversation. Where the daemon does not come to know it, the page says that, since a start that fails is said in
-// the log of the daemon alone. As soon as it knows the id of the session it also asks whether a budget lowered its tier
-// (`became.ts`).
+// conversation. While the daemon knows none, the page asks the events of the session whether its start failed, and says
+// that. Where they do not say so either, it says after some minutes that no session came. From then on it asks as an
+// event comes alone, and once a minute at the most. As soon as it knows the id of the session it also asks whether a
+// budget lowered its tier (`became.ts`).
+//
+// The form holds what the launch was sent with, and takes no word, until one of these is known. So what the person wrote
+// stands there after a start that failed, and nothing is ever put into a form that they write in. Where the form was left
+// for others by then, after those minutes, by the person who put the launch away, or by an answer that came too late, the
+// brief waits for the next form that is opened as the launch left it.
 
 import { type ShallowRef, shallowRef } from "vue";
 
@@ -16,9 +22,9 @@ import type { LaunchBody, NodeId, ProjectView, SessionId, Tier, WorkspaceId } fr
 import type { Press } from "../../../../api/press.ts";
 import type { Shell } from "../../../../shell/context.ts";
 import { FOLLOW_MINUTES, SEND_MS } from "../commands.ts";
-import { Follow, type Given, inTime, sessionOf } from "../follow.ts";
+import { AGAIN_MOST_MS, Follow, type Given, inTime, sessionOf } from "../follow.ts";
 import { type Failed, fits, standOf } from "../words.ts";
-import { type Lowered, loweredIn } from "./became.ts";
+import { GIVEN_BACK, type Lowered, loweredIn, type NoStart, readNoStart, saidOfNoStart } from "./became.ts";
 import { isWhole, workspaceOf } from "./folder.ts";
 
 /** What the person writes for a new session. */
@@ -41,12 +47,15 @@ export type Named = { at: "none" } | { at: "making" } | { at: "unmade" } | { at:
 export type LaunchStand =
   | { at: "sending" }
   | Failed
-  /** The daemon recorded it and starts the session, which `session` names as soon as the page knows its id. */
-  | { at: "recorded"; session: SessionId | null }
+  /** The daemon recorded it and starts the session, which `session` names as soon as the page knows its id. `aside`
+   * is one whose answer came so late that the form holds other words by then. */
+  | { at: "recorded"; session: SessionId | null; aside?: true }
   /** The daemon knows the session. */
   | { at: "there"; session: SessionId }
+  /** The session never started. */
+  | { at: "ended"; session: SessionId; why: NoStart }
   /** The daemon did not come to know the session in the time in which the page asked for it. */
-  | { at: "away" };
+  | { at: "away"; session: SessionId | null };
 
 const NOTHING: Draft = { project: null, folder: "", tier: null, brief: "" };
 
@@ -82,7 +91,8 @@ export const TURNS_ON = "You turn it on with hive steer on, in a terminal.";
 
 /** Why the launch is not sent now, or `null` where it may be. */
 export function launchWaits(draft: Draft, projects: readonly ProjectView[], stand: LaunchStand | null, named: Named): string | null {
-  if (stand?.at === "sending") return "Sending the launch.";
+  if (stand?.at === "recorded" && stand.aside) return "Wait until it is known what became of the launch before, or close the form and put it away.";
+  if (stand?.at === "sending" || stand?.at === "recorded") return saidOfLaunch(stand);
   if (projects.length === 0) return NO_PROJECT;
   if (!projects.some((view) => view.project.id === draft.project)) return "Choose the project in whose folder the session runs.";
   if (draft.folder.trim() !== "" && !isWhole(draft.folder.trim())) return "The folder is not a whole path. Write it as the project file names it, or leave it empty.";
@@ -102,13 +112,18 @@ export function saidOfLaunch(stand: LaunchStand): string {
     case "unknown":
       return `It is not known whether the session was launched. ${stand.why} Look at the list of sessions before you launch it again.`;
     case "recorded":
-      return "The launch is recorded, and the daemon now starts the session.";
+      return stand.aside ? "The launch before is recorded after all, and the daemon now starts its session. What stands in the form is no part of it." : "The launch is recorded, and the daemon now starts the session.";
     case "there":
       return "The session is there.";
+    case "ended":
+      return `${saidOfNoStart(stand.why)}${stand.why === "failed" ? ` ${GIVEN_BACK}` : ""}`;
     case "away":
-      return `The launch was recorded, and Hive knows no session of it after ${FOLLOW_MINUTES} minutes. The daemon's log says why.`;
+      return `The launch was recorded, and Hive knows no session of it after ${FOLLOW_MINUTES} minutes. Nothing says that it failed, so it may still run on the files of the project. Look for its run in Runs, and do not launch again before you know why its session stays away.`;
   }
 }
+
+/** Whether two drafts hold the same. */
+const isSame = (one: Draft, other: Draft): boolean => one.project === other.project && one.folder === other.folder && one.tier === other.tier && one.brief === other.brief;
 
 /** The launch of a page. */
 export class Launching {
@@ -117,12 +132,26 @@ export class Launching {
   readonly named: ShallowRef<Named> = shallowRef({ at: "none" });
   /** Whether the form is open. */
   readonly open: ShallowRef<boolean> = shallowRef(false);
+  /** The session that came while the form was locked for it, so that the page may lead to its conversation. One that comes
+   * later leads nobody away from what they write by then. */
+  readonly leads: ShallowRef<SessionId | null> = shallowRef(null);
   readonly #given: Given;
   readonly #follow: Follow;
   readonly #lowered: Lowered;
   readonly #node: () => NodeId;
   #event: string | null = null;
+  /** The launch that is asked of, which goes on where the person put away what is said of it. */
+  #asks: { at: "recorded" | "away"; session: SessionId | null } | null = null;
+  /** Whether the person put it away before it was known what became of it. A failure is said still. */
+  #isQuiet = false;
   #until = 0;
+  /** When it was asked for last. */
+  #asked = 0;
+  /** What the last launch was sent with, and what the page left in the form after it. */
+  #sent: Draft = NOTHING;
+  #left: Draft = NOTHING;
+  /** What launches were sent with whose start failed when the form held it no more, with their sessions. */
+  readonly #back: { draft: Draft; session: SessionId }[] = [];
   /** Which launch of the page it is. What comes of one before it says nothing any more. */
   #nth = 0;
 
@@ -136,9 +165,18 @@ export class Launching {
 
   /** The person opens the form. `project` is the one that is chosen where they chose none in it yet. */
   opens(project: string | null): void {
-    if (this.draft.value.project === null) this.writes({ project });
-    // What became of the launch before is seen, unless its words still wait for the person.
-    if (this.stand.value?.at === "there" || this.stand.value?.at === "away") this.stand.value = null;
+    const { draft } = this;
+    const { value } = this.stand;
+    // What became of the launch before is seen, unless its words still wait for the person or it is not known yet.
+    if (value?.at === "there" || (value?.at === "ended" && value.why !== "failed")) this.stand.value = null;
+    if (!this.open.value && isSame(draft.value, this.#left) && (this.stand.value === null || this.stand.value.at === "ended")) {
+      const back = this.#back.shift();
+      if (back !== undefined) {
+        this.writes(back.draft);
+        this.stand.value = { at: "ended", session: back.session, why: "failed" };
+      }
+    }
+    if (draft.value.project === null) this.writes({ project });
     this.open.value = true;
   }
 
@@ -168,11 +206,23 @@ export class Launching {
     if (this.named.value === making) this.named.value = named;
   }
 
-  /** The person needs what became of the launch no more. */
+  /** The person needs what is said of the launch no more. One that still starts leaves the form free, and is asked of on. */
   putAway(): void {
-    if (this.stand.value?.at === "sending") return;
-    this.#follow.ends();
+    const at = this.stand.value?.at;
+    if (at === "sending") return;
     this.stand.value = null;
+    if (at === "recorded") {
+      this.#isQuiet = true;
+      if (this.#holdsSent()) this.#launched();
+      return;
+    }
+    // What became of another one may stand while this one is asked of.
+    if (!this.#isQuiet) this.#asksNoMore();
+  }
+
+  #asksNoMore(): void {
+    this.#asks = null;
+    this.#follow.ends();
   }
 
   /** The person puts away what became of the launch, with what is said of its tier. */
@@ -182,13 +232,26 @@ export class Launching {
     this.putAway();
   }
 
+  /** Whether the form holds what was launched, and not what was written since. */
+  #holdsSent(): boolean {
+    return isSame(this.draft.value, this.#sent);
+  }
+
+  /** What was written has its launch. The next one is for the same place, and its tier is chosen anew. */
+  #launched(): void {
+    this.writes({ brief: "", tier: null });
+    this.#left = this.draft.value;
+  }
+
   /** Sends what the person wrote. The press sends in the turn of its handler alone. */
   async send(press: Press, projects: readonly ProjectView[]): Promise<void> {
     const body = bodyOf(this.draft.value, this.named.value);
     if (body === null || launchWaits(this.draft.value, projects, this.stand.value, this.named.value) !== null) return;
     const { api, clock } = this.#given;
-    this.#follow.ends();
+    this.#asksNoMore();
+    this.#isQuiet = false;
     const nth = (this.#nth += 1);
+    this.#sent = this.draft.value;
     this.stand.value = { at: "sending" };
     const cancel = clock.after(SEND_MS, () => {
       press.giveUp();
@@ -197,9 +260,7 @@ export class Launching {
     try {
       const { event } = await api.command(press, "sessions.launch", {}, body);
       if (nth !== this.#nth) return;
-      // The next one is for the same place, and its tier is chosen anew.
-      this.writes({ brief: "", tier: null });
-      this.stand.value = { at: "recorded", session: null };
+      this.#goesOn("recorded", null);
       this.#event = event;
       this.#until = clock.now() + FOLLOW_MINUTES * 60_000;
       this.#follow.renews();
@@ -211,33 +272,63 @@ export class Launching {
     }
   }
 
+  /** It is asked of this launch from now on, and said, unless the person put it away. */
+  #goesOn(at: "recorded" | "away", session: SessionId | null): void {
+    this.#asks = { at, session };
+    if (this.#isQuiet) return;
+    this.stand.value = at === "away" || this.#holdsSent() ? { at, session } : { at, session, aside: true };
+  }
+
   /** Asks which session the launch is of, and whether the daemon knows it. */
   async #look(): Promise<number | null> {
     const { api, clock } = this.#given;
-    const stand = this.stand.value;
-    if (stand?.at !== "recorded" || this.#event === null) return null;
-    let { session } = stand;
+    const asks = this.#asks;
+    if (asks === null || this.#event === null) return null;
+    const due = this.#asked + AGAIN_MOST_MS;
+    if (asks.at === "away" && clock.now() < due) return due;
+    this.#asked = clock.now();
+    let { session } = asks;
     if (session === null) {
       try {
         const { item } = await inTime(clock, api.get("events.get", { values: { event: this.#event } }));
         session = item.state === "read" ? (item.event.session ?? null) : null;
-        if (session !== null && this.stand.value === stand) void this.#lowered.reads(session);
+        if (session !== null && this.#asks === asks && !this.#isQuiet) void this.#lowered.reads(session);
       } catch {
         // It is asked for again.
       }
     }
     const view = session === null ? null : await sessionOf(this.#given, session);
-    if (this.stand.value !== stand) return null;
-    if (session !== null && view !== null && view !== "gone") this.stand.value = { at: "there", session };
-    else if (clock.now() >= this.#until) this.stand.value = { at: "away" };
-    else {
-      this.stand.value = { at: "recorded", session };
+    const why = session !== null && view === "gone" ? await readNoStart(this.#given, session) : null;
+    if (this.#asks !== asks) return null;
+    // Whether the form is locked for it.
+    const isWaited = asks.at === "recorded" && !this.#isQuiet && this.#holdsSent();
+    if (session !== null && view !== null && view !== "gone") {
+      if (!this.#isQuiet) this.stand.value = { at: "there", session };
+      if (isWaited) {
+        this.leads.value = session;
+        this.#launched();
+      }
+    } else if (session !== null && why !== null) {
+      // It runs on nothing, so the line of its tier goes too.
+      this.#lowered.putAway(session);
+      if (why === "failed" && !this.#holdsSent()) this.#back.push({ draft: this.#sent, session });
+      if (why === "failed" || !this.#isQuiet) this.stand.value = { at: "ended", session, why };
+      if (why !== "failed" && isWaited) this.#launched();
+    } else if (clock.now() >= this.#until) {
+      this.#goesOn("away", session);
+      if (isWaited) this.#launched();
+      return null;
+    } else {
+      this.#goesOn("recorded", session);
       return this.#until;
     }
-    this.#follow.ends();
+    this.#asksNoMore();
     return null;
   }
 }
+
+/** Whether what became of a launch is that no session came of it, as far as the page knows. */
+export const isFailed = (stand: LaunchStand | null): boolean => stand !== null && ["refused", "unknown", "ended", "away"].includes(stand.at);
 
 /** The launch of each shell. */
 const OF = new WeakMap<Api, Launching>();

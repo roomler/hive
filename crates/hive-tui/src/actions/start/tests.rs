@@ -15,7 +15,9 @@ use crate::view::tests::page;
 /// The form after its two reads, over the projects of the sample, with nothing written before.
 fn form() -> Start {
     DRAFT.set(Draft::default());
+    BESIDE.take();
     SENT.take();
+    NAMED.take();
     opened()
 }
 
@@ -469,7 +471,10 @@ fn the_project_for_unfiled_work_is_offered_to_nobody() {
 
 /// The cockpit with "Go now" written in the brief, by a person at their pace.
 fn written() -> (Cockpit, Timestamp) {
+    DRAFT.take();
+    BESIDE.take();
     SENT.take();
+    NAMED.take();
     let (mut cockpit, mut now) = open_in_the_cockpit();
     for _ in 0..3 {
         after(&mut cockpit, &mut now, 1_000, Key::Enter);
@@ -621,6 +626,18 @@ fn every_sentence_stands_whole_in_a_window_of_twenty_rows() {
     assert!(matches!(form.on_key(Key::Enter), PanelStep::Settle) && lines(&form) <= most);
     form.passed(Key::Enter);
     assert!(lines(&form) <= most, "{}", shown(&form));
+    let alone = opened();
+    let failed = || Draft {
+        failed: true,
+        ..Draft::default()
+    };
+    keeps_beside(failed());
+    let said = shown(&alone);
+    assert!(
+        flat(&said).contains(says::BESIDE) && lines(&alone) <= most,
+        "{said}"
+    );
+    BESIDE.take();
     let name = sent_name(&mut form);
     for end in [
         End::UnderWay,
@@ -630,6 +647,15 @@ fn every_sentence_stands_whole_in_a_window_of_twenty_rows() {
     ] {
         SENT.with_borrow_mut(|sent| sent[0].end = end.clone());
         assert!(lines(&form) <= most, "{name} {end:?}: {}", shown(&form));
+        keeps_beside(failed());
+        let shown = shown(&form);
+        assert!(
+            flat(&shown).contains(says::BESIDE)
+                && flat(&shown).contains(says::EARLIER_FAILED)
+                && lines(&form) <= most,
+            "{end:?}: {shown}"
+        );
+        BESIDE.take();
     }
     form.on_key(Key::Enter);
     form.passed(Key::Enter);
@@ -1023,24 +1049,52 @@ fn launched() -> (
     (cockpit, now, what, read)
 }
 
-/// The page of the log with these decisions of the router, each by its level and the tier that was asked for.
-fn decisions(all: &[(&str, Option<&str>)]) -> Vec<u8> {
+/// A decision of the router, by its level and the tier that was asked for.
+fn decision(level: &str, from: Option<&str>) -> (&'static str, Value) {
     let by = json!({"kind": "person", "person": SESSION});
-    let items = all.iter().map(|(level, from)| {
-        let reason = json!({"harness": {"kind": "default"}, "tier": by, "downgraded_from": from,
-            "account": null, "node": {"kind": "fit"}, "workspace": {"kind": "kept"}});
-        let placement = json!({"harness": "claude-code", "node": SESSION, "workspace": SESSION,
-            "tier": "standard", "model": "middle%1B[2J", "effort": "medium", "account": null, "reason": reason});
+    let reason = json!({"harness": {"kind": "default"}, "tier": by, "downgraded_from": from,
+        "account": null, "node": {"kind": "fit"}, "workspace": {"kind": "kept"}});
+    let placement = json!({"harness": "claude-code", "node": SESSION, "workspace": SESSION,
+        "tier": "standard", "model": "middle%1B[2J", "effort": "medium", "account": null, "reason": reason});
+    let data = json!({"placement": placement, "level": level});
+    ("placement.decided", data)
+}
+
+/// The start of a session, and its end for this cause.
+fn started() -> (&'static str, Value) {
+    let data = json!({"harness": "claude-code", "workspace": SESSION, "harness_id": "one"});
+    ("session.started", data)
+}
+fn ended(cause: &str) -> (&'static str, Value) {
+    let data = json!({"cause": {"kind": cause}, "harness_id": null});
+    ("session.ended", data)
+}
+
+/// The page of the log with these events of the session, each by its kind and its data.
+fn log(events: &[(&str, Value)]) -> Vec<u8> {
+    let items = events.iter().map(|(kind, data)| {
+        // An end that Hive caused names who asked for it, and reads as no event without.
+        let is_stop = data["cause"]["kind"] == "stopped";
+        let actor = is_stop.then(|| json!({"kind": "person", "person": SESSION}));
         json!({"state": "read", "cursor": "m1.ab.9", "again": false, "stored_version": 1, "event": {
             "id": EVENT, "at": "2026-12-06T10:00:00.000Z", "node": SESSION, "source": "hive", "run": SESSION,
-            "agent": SESSION, "session": SESSION, "turn": null, "actor": null,
-            "kind": became::DECIDED, "version": 1, "data": {"placement": placement, "level": level},
+            "agent": SESSION, "session": SESSION, "turn": null, "actor": actor,
+            "kind": kind, "version": 1, "data": data,
         }})
     });
     let items: Vec<Value> = items.collect();
     let page = json!({"cursor": "m1.ab.9", "at": "2026-12-06T10:00:00.000Z", "narrowed": null,
         "items": items, "next": null});
     page.to_string().into_bytes()
+}
+
+/// The page of the log with these decisions of the router.
+fn decisions(all: &[(&str, Option<&str>)]) -> Vec<u8> {
+    let all: Vec<_> = all
+        .iter()
+        .map(|(level, from)| decision(level, *from))
+        .collect();
+    log(&all)
 }
 
 /// What is said over the page, with its name.
@@ -1079,39 +1133,122 @@ fn a_launch_whose_tier_a_budget_lowered_says_so_under_its_name_and_no_other_says
             .expect("the decision is read");
         assert_eq!(
             target,
-            format!("/v1/events?session={SESSION}&kind=placement.decided&limit=100")
+            format!(
+                "/v1/events?session={SESSION}&kind={}&limit=100",
+                became::KINDS
+            )
         );
         let effects = cockpit.on(Input::Read(number, Ok(decisions(all))), now);
-        assert_eq!(route(&effects), None, "it asks once");
+        assert_eq!(
+            route(&effects),
+            None,
+            "it asks once until something happens"
+        );
         let said = says.map_or(recorded, |line| (what, line.clone()));
         assert_eq!(outcome(&cockpit), said, "{all:?}");
     }
 }
 
+/// An answer that does not say it is one that says it no more. A read without an answer is made again as something
+/// happens, and nothing is said of it, however often it fails.
 #[test]
-fn a_launch_of_which_nobody_says_what_was_decided_says_that() {
-    let refused = || {
-        Err(Asked::Refused {
-            status: 503,
-            title: "busy".to_owned(),
-        })
+fn a_launch_of_which_nobody_says_what_was_decided_says_that_once() {
+    let refused = |status| {
+        let title = "no".to_owned();
+        Err(Asked::Refused { status, title })
     };
-    for answer in [refused(), Ok(b"{}".to_vec())] {
-        let (mut cockpit, now, what, read) = launched();
-        let number = read.expect("the event is read").0;
-        let effects = cockpit.on(Input::Read(number, answer), now);
-        assert_eq!(route(&effects), None);
-        assert_eq!(outcome(&cockpit), (what, says::TIER_NOT_KNOWN.to_owned()));
+    let session = SESSION.parse().expect("an id");
+    for (is_event, says) in [
+        (true, says::TIER_NOT_KNOWN.to_owned()),
+        (false, became::not_told(session)),
+    ] {
+        for (answer, is_answer) in [
+            (refused(499), true),
+            (Ok(b"{}".to_vec()), true),
+            (refused(500), false),
+            (Err(Asked::NoDaemon), false),
+        ] {
+            let (mut cockpit, now, what, read) = launched();
+            let (mut number, mut target) = read.expect("the event is read");
+            if !is_event {
+                let effects = cockpit.on(Input::Read(number, Ok(event())), now);
+                (number, target) = route(&effects).expect("the decision is read");
+            }
+            let case = format!("{is_event} {answer:?}");
+            let stand = |cockpit: &Cockpit| cockpit.shown(&[]).outcome.map(|shown| shown.more);
+            for nth in 0..5 {
+                let before = stand(&cockpit);
+                let effects = cockpit.on(Input::Read(number, answer.clone()), now);
+                assert_eq!(route(&effects), None, "{case}: not at once");
+                let is_said = is_answer && nth == 0;
+                assert_eq!(stand(&cockpit) != before, is_said, "{case} {nth}");
+                if is_said {
+                    assert_eq!(outcome(&cockpit), (what.clone(), says.clone()));
+                }
+                let read = happens(&mut cockpit, now);
+                if is_event && is_answer {
+                    assert_eq!(read, None, "{case}: it never names the session");
+                    break;
+                }
+                let read = read.expect("it is read again");
+                assert_eq!(read.1, target);
+                number = read.0;
+            }
+        }
     }
-    for answer in [refused(), Ok(b"{}".to_vec())] {
-        let (mut cockpit, now, what, read) = launched();
+}
+
+/// One sentence is said of the tier of a launch: what the router decided as soon as it is read, however many reads had
+/// no answer, and nothing after an answer that did not say it. So none that was said before comes up again behind it.
+#[test]
+fn of_the_tier_of_a_launch_one_sentence_is_said_and_none_that_a_later_one_takes_back() {
+    let not_known = became::not_told(SESSION.parse().expect("an id"));
+    for (answer, from, says) in [
+        (
+            Err(Asked::NoDaemon),
+            Some("deep"),
+            Some("A budget lowered it from deep"),
+        ),
+        (Err(Asked::NoDaemon), None, None),
+        (Ok(b"{}".to_vec()), Some("deep"), Some(not_known.as_str())),
+        (Ok(b"{}".to_vec()), None, Some(&not_known)),
+    ] {
+        let (mut cockpit, mut now, what, read) = launched();
         let number = read.expect("the event is read").0;
-        let effects = cockpit.on(Input::Read(number, Ok(event())), now);
-        let number = route(&effects).expect("the decision is read").0;
-        cockpit.on(Input::Read(number, answer), now);
-        let session = SESSION.parse().expect("an id");
-        assert_eq!(outcome(&cockpit), (what, became::not_told(session)));
+        let read = route(&cockpit.on(Input::Read(number, Ok(event())), now));
+        let mut number = read.expect("what became of it is read").0;
+        for _ in 0..4 {
+            cockpit.on(Input::Read(number, answer.clone()), now);
+            number = happens(&mut cockpit, now).expect("it is read again").0;
+        }
+        let decided = Ok(log(&[decision("enforce", from)]));
+        cockpit.on(Input::Read(number, decided), now);
+        goes_on(&mut cockpit, now, &[decision("enforce", from)]);
+        let said = all_said(&mut cockpit, &mut now);
+        let mut of = said.iter().filter(|(of, _)| *of == what);
+        if let Some(says) = says {
+            let (_, first) = of.next().expect("the tier");
+            assert!(first.starts_with(says), "{answer:?} {from:?}: {said:?}");
+        }
+        let left: Vec<&str> = of.map(|(_, said)| said.as_str()).collect();
+        assert_eq!(left, [says::LAUNCHED], "{answer:?} {from:?}");
     }
+}
+
+/// All that is said over the page, each with its name, in the order in which the keys of a person bring it up.
+fn all_said(cockpit: &mut Cockpit, now: &mut Timestamp) -> Vec<(String, String)> {
+    let mut said = Vec::new();
+    while let Some(shown) = cockpit.shown(&[]).outcome.cloned() {
+        said.push((shown.what, shown.said));
+        let drawn = Drawn {
+            page: true,
+            open: false,
+            completes: false,
+        };
+        cockpit.drawn(*now, drawn);
+        after(cockpit, now, 1_000, Key::Esc);
+    }
+    said
 }
 
 #[test]
@@ -1180,7 +1317,13 @@ fn of_two_launches_each_has_its_own_line_whichever_was_recorded_first() {
             said.push(outcome(&cockpit));
         }
     }
-    assert_eq!(asked.len(), 4, "{asked:?}");
+    asked.sort();
+    asked.dedup();
+    assert_eq!(
+        asked.len(),
+        4,
+        "each its event and what became of it: {asked:?}"
+    );
     for (n, from) in ["deep", "max"].into_iter().enumerate() {
         let is = |(what, line): &(String, String)| {
             what == calls[n]
@@ -1189,4 +1332,438 @@ fn of_two_launches_each_has_its_own_line_whichever_was_recorded_first() {
         };
         assert!(said.iter().any(is), "{n}: {said:?}");
     }
+}
+
+/// The cockpit after a launch whose tier a budget lowered, before anything says that its session started.
+fn lowered() -> (Cockpit, Timestamp, String) {
+    let (mut cockpit, now, what, read) = launched();
+    let number = read.expect("the event is read").0;
+    let read = route(&cockpit.on(Input::Read(number, Ok(event())), now));
+    let number = read.expect("what became of it is read").0;
+    let answer = Ok(log(&[decision("enforce", Some("deep"))]));
+    let effects = cockpit.on(Input::Read(number, answer), now);
+    assert_eq!(route(&effects), None);
+    assert!(outcome(&cockpit).1.contains("it runs on"));
+    (cockpit, now, what)
+}
+
+/// Something happens, and gives what is read then.
+fn happens(cockpit: &mut Cockpit, now: Timestamp) -> Option<(crate::cockpit::Reading, String)> {
+    let what = "another call".to_owned();
+    let answer = Ok(());
+    route(&cockpit.on(Input::Answered { what, answer }, now))
+}
+
+/// Something happens, and what is read then is answered with these events.
+fn goes_on(cockpit: &mut Cockpit, now: Timestamp, events: &[(&str, Value)]) {
+    let read = happens(cockpit, now);
+    let (number, target) = read.expect("it is asked for again");
+    // As the daemon does, it gives the kinds alone that are asked for.
+    let kinds = target
+        .split(['?', '&'])
+        .find_map(|one| one.strip_prefix("kind="));
+    let kinds: Vec<&str> = kinds.expect("the kinds").split(',').collect();
+    let of_these = |(kind, _): &&(&str, Value)| kinds.contains(kind);
+    let events: Vec<(&str, Value)> = events.iter().filter(of_these).cloned().collect();
+    let effects = cockpit.on(Input::Read(number, Ok(log(&events))), now);
+    assert_eq!(route(&effects), None);
+}
+
+#[test]
+fn a_start_that_failed_stands_in_the_place_of_what_was_said_of_the_launch() {
+    let decided = decision("enforce", Some("deep"));
+    let given_back = format!("{} {}", became::NOT_STARTED, became::GIVEN_BACK);
+    for (cause, says) in [
+        ("lost", given_back.as_str()),
+        ("crashed", &given_back),
+        ("stopped", became::STOPPED),
+    ] {
+        let (mut cockpit, mut now, what) = lowered();
+        goes_on(&mut cockpit, now, &[decided.clone(), ended(cause)]);
+        let shown = cockpit.shown(&[]).outcome.cloned().expect("it is said");
+        assert_eq!((shown.what, shown.said.as_str()), (what, says));
+        assert!(flat(&screen(&cockpit)).contains(says), "to its end");
+        assert!(shown.bad, "the person has to see to it");
+        assert_eq!(shown.more, 1, "the other call alone stands behind it");
+        cockpit.drawn(
+            now,
+            Drawn {
+                page: true,
+                open: false,
+                completes: false,
+            },
+        );
+        after(&mut cockpit, &mut now, 1_000, Key::Esc);
+        assert_eq!(outcome(&cockpit).0, "another call");
+        ends(&mut cockpit, now, "a third", Ok(()));
+        ASKED_OF.with_borrow(|all| assert!(all.is_empty(), "nothing more is asked"));
+    }
+}
+
+#[test]
+fn a_session_that_started_is_asked_of_no_more_and_its_line_stands() {
+    let decided = || decision("enforce", Some("deep"));
+    for events in [
+        vec![decided(), started()],
+        vec![decided(), started(), ended("crashed")],
+    ] {
+        let (mut cockpit, mut now, what) = lowered();
+        // Nothing more yet: it is asked of again, and the line is not said a second time.
+        goes_on(&mut cockpit, now, &[decided()]);
+        goes_on(&mut cockpit, now, &events);
+        let another = "another".to_owned();
+        let effects = cockpit.on(
+            Input::Answered {
+                what: another,
+                answer: Ok(()),
+            },
+            now,
+        );
+        assert_eq!(route(&effects), None);
+        let mut said = Vec::new();
+        while let Some(shown) = cockpit.shown(&[]).outcome.cloned() {
+            said.push((shown.what, shown.said));
+            cockpit.drawn(
+                now,
+                Drawn {
+                    page: true,
+                    open: false,
+                    completes: false,
+                },
+            );
+            after(&mut cockpit, &mut now, 1_000, Key::Esc);
+        }
+        let of = said.into_iter().filter(|(of, _)| *of == what);
+        let of: Vec<String> = of.map(|(_, said)| said).collect();
+        assert_eq!(of.len(), 2, "{of:?}");
+        assert!(
+            of[0].starts_with("A budget lowered it") && of[1] == says::LAUNCHED,
+            "{of:?}"
+        );
+    }
+}
+
+/// Writes another brief in the form that is opened again, and launches it. Gives the name of the launch.
+fn launches_another(cockpit: &mut Cockpit, now: &mut Timestamp) -> String {
+    reopens(cockpit, now);
+    for letter in "again".chars() {
+        after(cockpit, now, 150, Key::Char(letter));
+    }
+    launches(cockpit, now).expect("it goes out").what
+}
+
+#[test]
+fn the_name_of_a_launch_is_never_given_again() {
+    for is_started in [false, true] {
+        let (mut cockpit, mut now, what) = lowered();
+        if is_started {
+            goes_on(&mut cockpit, now, &[started()]);
+        }
+        let next = launches_another(&mut cockpit, &mut now);
+        assert_eq!(next, format!("{what} (2)"), "started: {is_started}");
+    }
+}
+
+#[test]
+fn a_start_that_failed_is_said_also_where_the_first_read_of_its_event_failed() {
+    let (mut cockpit, now, what, read) = launched();
+    let mut number = read.expect("the event is read").0;
+    for _ in 0..4 {
+        let effects = cockpit.on(Input::Read(number, Err(Asked::NoDaemon)), now);
+        assert_eq!(route(&effects), None, "not at once");
+        number = happens(&mut cockpit, now).expect("it is read again").0;
+    }
+    let read = route(&cockpit.on(Input::Read(number, Ok(event())), now));
+    let number = read.expect("what became of it is read").0;
+    let answer = Ok(log(&[ended("crashed")]));
+    cockpit.on(Input::Read(number, answer), now);
+    let (of, said) = outcome(&cockpit);
+    assert_eq!(of, what);
+    assert!(said.starts_with(became::NOT_STARTED), "{said}");
+}
+
+/// The brief of the call that goes out.
+fn brief_of(ask: &Ask) -> String {
+    let body: Value = serde_json::from_slice(&ask.body).expect("JSON");
+    body["brief"].as_str().expect("a brief").to_owned()
+}
+
+/// Types words into the brief of the open form, at the pace of a person.
+fn writes(cockpit: &mut Cockpit, now: &mut Timestamp, words: &str) {
+    for letter in words.chars() {
+        let key = if letter == ' ' {
+            Key::Space
+        } else {
+            Key::Char(letter)
+        };
+        after(cockpit, now, 150, key);
+    }
+}
+
+/// The row of the project of the open form.
+fn project_of(cockpit: &Cockpit) -> String {
+    let shown = screen(cockpit);
+    let row = shown.lines().find(|row| row.contains(" project "));
+    let row = row.expect("the form is open");
+    row.trim_matches(|letter: char| "| >".contains(letter))
+        .to_owned()
+}
+
+/// What a launch was sent with stands in the next form that is opened with nothing written, once its start failed.
+/// What somebody stopped does not.
+#[test]
+fn a_form_that_is_opened_empty_holds_the_brief_again_once_its_start_failed() {
+    for cause in ["crashed", "stopped"] {
+        let (mut cockpit, mut now, _) = lowered();
+        goes_on(&mut cockpit, now, &[ended(cause)]);
+        let is_back = cause == "crashed";
+        let words = is_back.then_some("for a new session");
+        assert_eq!(holds_words(), words, "who quits is told of it");
+        let shown = reopens(&mut cockpit, &mut now);
+        assert_eq!(shown.contains("Go now"), is_back, "{cause}: {shown}");
+        assert!(!shown.contains("ctrl+t"), "it is in the form: {shown}");
+        let is_said = |shown: &str| flat(shown).contains(says::EARLIER_FAILED);
+        assert_eq!(is_said(&shown), is_back, "with the reason: {shown}");
+        after(&mut cockpit, &mut now, 1_000, Key::Esc);
+        let shown = reopens(&mut cockpit, &mut now);
+        assert_eq!(is_said(&shown), is_back, "each time: {shown}");
+        assert_eq!(holds_words(), words, "also before a key changed it");
+        after(&mut cockpit, &mut now, 1_000, Key::Char('!'));
+        let ask = launches(&mut cockpit, &mut now).expect("it goes out");
+        let brief = if is_back { "Go now!" } else { "!" };
+        assert_eq!(brief_of(&ask), brief, "{cause}");
+        let why = Undone::Refused(422, "No.".to_owned());
+        ends(&mut cockpit, now, &ask.what, Err(why));
+        let shown = screen(&cockpit);
+        assert!(shown.contains("Not launched. No."), "{shown}");
+        assert!(!is_said(&shown), "it was launched since: {shown}");
+    }
+    let (mut cockpit, mut now, _) = lowered();
+    goes_on(&mut cockpit, now, &[ended("crashed")]);
+    reopens(&mut cockpit, &mut now);
+    for _ in "Go now".chars() {
+        after(&mut cockpit, &mut now, 1_000, Key::Backspace);
+    }
+    after(&mut cockpit, &mut now, 1_000, Key::Esc);
+    let shown = reopens(&mut cockpit, &mut now);
+    assert!(!shown.contains("Go"), "what is erased stays so: {shown}");
+}
+
+/// A person writes a second launch while the first one fails. Nothing of the first comes into it, whether they wrote
+/// something already or chose a project alone, and the first is not lost.
+#[test]
+fn a_second_launch_that_is_written_while_the_first_fails_goes_out_as_it_was_written() {
+    for before in ["", "Count the "] {
+        let (mut cockpit, mut now, what) = lowered();
+        let first = project_of(&open_in_the_cockpit().0);
+
+        reopens(&mut cockpit, &mut now);
+        // To the project and back to the brief.
+        after(&mut cockpit, &mut now, 1_000, Key::Tab);
+        after(&mut cockpit, &mut now, 1_000, Key::Right);
+        after(&mut cockpit, &mut now, 1_000, Key::BackTab);
+        writes(&mut cockpit, &mut now, before);
+        let form = screen(&cockpit);
+        let project = project_of(&cockpit);
+        assert_ne!(project, first, "another one is chosen");
+        goes_on(&mut cockpit, now, &[ended("crashed")]);
+        let shown = screen(&cockpit);
+        let both = format!("{} {}", says::EARLIER_FAILED, says::BESIDE);
+        assert!(flat(&shown).contains(&both), "why, and what waits: {shown}");
+        assert!(!shown.contains("Go now"), "{shown}");
+        assert_eq!(project_of(&cockpit), project);
+        assert_eq!(shown.contains("Count the"), form.contains("Count the"));
+        writes(&mut cockpit, &mut now, "pears");
+        assert_eq!(project_of(&cockpit), project);
+        assert_eq!(call(after(&mut cockpit, &mut now, 2_000, Key::Enter)), None);
+        let asked = screen(&cockpit);
+        assert!(
+            !flat(&asked).contains(says::BESIDE),
+            "a key goes back there"
+        );
+        let ask = call(after(&mut cockpit, &mut now, 2_000, Key::Enter)).expect("it goes out");
+        assert_eq!(brief_of(&ask), format!("{before}pears"));
+        assert!(
+            !flat(&screen(&cockpit)).contains(says::BESIDE),
+            "no key now"
+        );
+        ends(&mut cockpit, now, &ask.what, Ok(()));
+        after(&mut cockpit, &mut now, 1_000, Key::Esc);
+        let said = all_said(&mut cockpit, &mut now);
+        assert!(said.iter().any(|(of, _)| *of == what), "{said:?}");
+        let shown = reopens(&mut cockpit, &mut now);
+        assert!(shown.contains("Go now"), "the first one is there: {shown}");
+        assert_eq!(project_of(&cockpit), first, "with its own project");
+    }
+}
+
+/// The key swaps what stands in the form for what waits beside it, with the project of each, and loses neither. The
+/// letters that narrow the projects were typed for the one that goes.
+#[test]
+fn a_key_swaps_what_stands_in_the_form_for_what_waits_beside_it() {
+    let (mut cockpit, mut now, _) = lowered();
+    reopens(&mut cockpit, &mut now);
+    writes(&mut cockpit, &mut now, "Rest");
+    after(&mut cockpit, &mut now, 1_000, Key::Tab);
+    let mine = |cockpit: &Cockpit| (project_of(cockpit), screen(cockpit).contains("Rest"));
+    after(&mut cockpit, &mut now, 1_000, Key::Char('o'));
+    assert!(project_of(&cockpit).contains("with \"o\""));
+    goes_on(&mut cockpit, now, &[ended("crashed")]);
+    after(&mut cockpit, &mut now, 1_000, Key::Ctrl('t'));
+    let shown = screen(&cockpit);
+    assert!(
+        shown.contains("Go now") && !shown.contains("Rest"),
+        "{shown}"
+    );
+    assert!(!project_of(&cockpit).contains("with"), "{shown}");
+    assert!(flat(&shown).contains(says::BESIDE), "the other waits now");
+    let is_said = |cockpit: &Cockpit| flat(&screen(cockpit)).contains(says::EARLIER_FAILED);
+    assert!(is_said(&cockpit), "why it is here again: {shown}");
+    let (given, _) = mine(&cockpit);
+    // A paste that comes as keys takes back what its first letter did, and nothing before that.
+    after(&mut cockpit, &mut now, 1_000, Key::Char('s'));
+    after(&mut cockpit, &mut now, 1, Key::Char('h'));
+    assert_eq!(project_of(&cockpit), given);
+    after(&mut cockpit, &mut now, 1_000, Key::Ctrl('t'));
+    let shown = screen(&cockpit);
+    assert!(
+        shown.contains("Rest") && !shown.contains("Go now"),
+        "{shown}"
+    );
+    after(&mut cockpit, &mut now, 1_000, Key::Ctrl('t'));
+    for _ in 0..3 {
+        after(&mut cockpit, &mut now, 1_000, Key::Tab);
+    }
+    let ask = launches(&mut cockpit, &mut now).expect("it goes out");
+    assert_eq!(brief_of(&ask), "Go now");
+    ends(&mut cockpit, now, &ask.what, Ok(()));
+    after(&mut cockpit, &mut now, 1_000, Key::Esc);
+    all_said(&mut cockpit, &mut now);
+    let shown = reopens(&mut cockpit, &mut now);
+    assert!(shown.contains("Rest"), "{shown}");
+    let shown = flat(&shown);
+    assert!(!shown.contains(says::BESIDE), "nothing is left: {shown}");
+}
+
+/// Each launch that failed keeps its brief, once, and one that waits goes as a launch of the same is recorded.
+#[test]
+fn all_that_waits_beside_the_form_comes_back_once_and_goes_as_it_is_launched() {
+    form();
+    let of = |words: &str| {
+        let mut draft = Draft::default();
+        assert!(draft.brief.insert(words));
+        draft
+    };
+    for words in ["one", "two", "one"] {
+        keeps_beside(of(words));
+    }
+    // It is kept from the first frame on, before a key or an answer comes.
+    drop(Start::new(None, &page(Vec::new(), Vec::new())));
+    assert!(DRAFT.with_borrow(|kept| kept.is(&of("one"))));
+    let mut form = opened();
+    assert_eq!(form.draft.brief.as_str(), "one");
+    form.on_key(Key::Ctrl('t'));
+    assert_eq!(form.draft.brief.as_str(), "two");
+    // One that was swapped while it was under way fails then.
+    let mut failed = of("one");
+    failed.failed = true;
+    keeps_beside(failed);
+    assert!(flat(&shown(&form)).contains(says::EARLIER_FAILED));
+    form.on_key(Key::Ctrl('t'));
+    assert_eq!(form.draft.brief.as_str(), "one");
+    assert!(form.draft.failed, "with its reason");
+    // The same words in the form are no other brief, and an empty form leaves nothing behind.
+    form.draft = of("two");
+    assert!(!shown(&form).contains(says::BESIDE));
+    form.draft = Draft::default();
+    form.on_key(Key::Ctrl('t'));
+    assert_eq!(form.draft.brief.as_str(), "two");
+    assert_eq!(BESIDE.with_borrow(Vec::len), 0);
+    // What stands in the form is kept beside it no more as soon as it is changed, by a paste too.
+    form.draft = of("two");
+    keeps_beside(of("two"));
+    form.on_paste("!");
+    assert_eq!(BESIDE.with_borrow(Vec::len), 0);
+    form.draft = of("two");
+    // One that is under way is swapped, and is recorded meanwhile.
+    let project = form.projects()[0].1;
+    form.draft.project = Some(project);
+    form.part = Part::Brief;
+    form.on_key(Key::Enter);
+    let what = sent_name(&mut form);
+    keeps_beside(of("three"));
+    form.on_key(Key::Ctrl('t'));
+    assert_eq!(BESIDE.with_borrow(Vec::len), 1);
+    answered(&what, &Ok(()));
+    assert_eq!(BESIDE.with_borrow(Vec::len), 0, "it has its session");
+    // One that was recorded in the form is kept no more.
+    let mut recorded = of("two");
+    recorded.project = Some(project);
+    form.draft = recorded;
+    keeps_beside(of("three"));
+    form.on_key(Key::Ctrl('t'));
+    assert_eq!(BESIDE.with_borrow(Vec::len), 0);
+}
+
+/// The key may come before the list of the projects does. What it brought goes to no other project then.
+#[test]
+fn a_brief_that_is_swapped_in_before_the_projects_are_read_goes_to_its_own_alone() {
+    form();
+    let table = Table::new();
+    let answer = |target: &str| Ok(table.answers[target].to_string().into_bytes());
+    for is_there in [true, false] {
+        DRAFT.take();
+        let mut form = Start::new(None, &page(Vec::new(), Vec::new()));
+        let mut draft = opened().draft;
+        if !is_there {
+            draft.project = Some(SESSION.parse().expect("an id"));
+        }
+        let project = draft.project.filter(|_| is_there);
+        assert!(draft.brief.insert("Go now"));
+        keeps_beside(draft);
+        form.on_key(Key::Ctrl('t'));
+        form.read(answer(PROJECTS));
+        form.read(answer(INSTALLATION));
+        assert_eq!(form.draft.project, project);
+        assert_eq!(form.draft.brief.as_str(), "Go now");
+        let kept = DRAFT.with_borrow(|kept| kept.is(&form.draft));
+        assert!(kept, "for a later form");
+    }
+}
+
+#[test]
+fn a_form_that_stands_open_lets_a_launch_whose_start_failed_go_out_again() {
+    ASKED_OF.take();
+    let (mut cockpit, mut now) = written();
+    let what = launches(&mut cockpit, &mut now).expect("it goes out").what;
+    after(&mut cockpit, &mut now, 1_000, Key::Esc);
+    reopens(&mut cockpit, &mut now);
+    let recorded = Input::Recorded {
+        what: what.clone(),
+        accepted: accepted(),
+    };
+    cockpit.on(recorded, now);
+    let answered = Input::Answered {
+        what: what.clone(),
+        answer: Ok(()),
+    };
+    let read = route(&cockpit.on(answered, now));
+    let number = read.expect("the event is read").0;
+    let read = route(&cockpit.on(Input::Read(number, Ok(event())), now));
+    let number = read.expect("what became of it is read").0;
+    assert!(flat(&screen(&cockpit)).contains(says::RECORDED));
+    let answer = Ok(log(&[ended("crashed")]));
+    cockpit.on(Input::Read(number, answer), now);
+    let shown = flat(&screen(&cockpit));
+    assert!(!shown.contains(says::RECORDED), "{shown}");
+    assert!(shown.contains(says::EARLIER_FAILED), "{shown}");
+    assert!(!shown.contains(says::BESIDE), "it is in the form: {shown}");
+    // It is mended there, so it does not wait beside the form as it was.
+    after(&mut cockpit, &mut now, 1_000, Key::Char('!'));
+    let shown = flat(&screen(&cockpit));
+    assert!(!shown.contains(says::BESIDE), "{shown}");
+    assert!(shown.contains(says::EARLIER_FAILED), "{shown}");
+    after(&mut cockpit, &mut now, 1_000, Key::Backspace);
+    let again = launches(&mut cockpit, &mut now).expect("it goes out again");
+    assert_eq!(again.what, format!("{what} (2)"));
 }

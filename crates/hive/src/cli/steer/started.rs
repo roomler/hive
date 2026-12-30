@@ -13,33 +13,33 @@
 //!    it another than the question showed. It names the whole id of the session: `hive why` finds a session by the
 //!    end of its id only once that has started, and the start may fail.
 //! 2. **Whether it starts.** `session.started` says that it did. An end of the session before any start says that
-//!    it did not. The daemon's log says why, and the words name its file.
+//!    it did not. The daemon's log says why, or in which file the harness said it, and the words name both files.
 //!
 //! The command looks again after each pause of [`PAUSE_MS`], [`STARTS_WITHIN`] times at the most, and says it where
 //! neither came by then. It reads no clock and counts the pauses alone, so a daemon that is slow to answer makes the
 //! wait longer. Where a look fails it ends the wait and says what is not known. The launch stands in both cases, so
 //! the command ends with 0, and with 1 where the session did not start.
 //!
-//! The words for a tier that a budget lowered are those of the terminal UI ([`became`]).
+//! The words for a tier that a budget lowered and for a stop before the start are those of the terminal UI ([`became`]).
 //!
 //! With `--json` the answer of the daemon is printed alone, and nothing is waited for.
 
 use std::path::Path;
 use std::time::Duration;
 
-use hive_api::contract::live::{EventItem, EventPage};
-use hive_core::event::placement::{Chosen, Level};
-use hive_core::event::{Data, ReadEvent};
+use hive_api::contract::live::EventPage;
+use hive_core::event::placement::Chosen;
 use hive_core::id::SessionId;
 use hive_core::placement::DialSetting;
 use hive_core::spine::EndCause;
-use hive_tui::actions::start::became::{self, not_told};
+use hive_tui::actions::start::became::{self, KINDS, STOPPED, Stands, not_told};
 
 use super::launch::said;
 use crate::cli::code::Code;
 use crate::cli::look::{Fault, Look, named};
 use crate::cli::out::text::printable;
 use crate::cli::words::Call;
+use crate::daemon::launched::keeper::ERRORS;
 use crate::daemon::logs::{LOG_FILE, LOGS};
 
 /// The pause between two looks at the events of the session.
@@ -47,9 +47,6 @@ pub const PAUSE_MS: u64 = 500;
 
 /// How many pauses a session has to start: 20 seconds, and beside them what the looks take.
 pub const STARTS_WITHIN: usize = 40;
-
-/// The kinds of the events that are read.
-const KINDS: &str = "placement.decided,session.launched,session.started,session.ended";
 
 /// The most events of one look. A session that just started has a few of these kinds.
 const MOST: usize = 100;
@@ -62,18 +59,6 @@ pub fn dial(model: &DialSetting, effort: Option<&DialSetting>) -> String {
     became::dial(model, effort, |name| printable(name).into_owned())
 }
 
-/// What the events of a session say of its launch.
-#[derive(Default)]
-struct Stands {
-    /// Whether the record of the launch was read, so that a decision made for it was read too.
-    launched: bool,
-    /// What the router decided for the launch, where it is on.
-    decided: Option<Chosen>,
-    started: bool,
-    /// How the session ended.
-    ended: Option<EndCause>,
-}
-
 /// What the events of `session` say now.
 fn stands(look: &Look<'_>, session: SessionId) -> Result<Stands, Fault> {
     let params = [
@@ -82,28 +67,7 @@ fn stands(look: &Look<'_>, session: SessionId) -> Result<Stands, Fault> {
         ("limit", MOST.to_string()),
     ];
     let page = look.get::<EventPage>("events.list", "/v1/events", &params)?;
-    let mut stands = Stands::default();
-    for item in &page.typed.items {
-        let EventItem::Read { event, .. } = item else {
-            continue;
-        };
-        let Ok(ReadEvent::Read(event)) = event.read() else {
-            continue;
-        };
-        match event.into_fields().data {
-            Data::SessionLaunched(_) => stands.launched = true,
-            // The first one is that of the launch. A later one is of a worker of the session.
-            Data::PlacementDecided(decided)
-                if decided.level != Level::Shadow && stands.decided.is_none() =>
-            {
-                stands.decided = Some(decided.placement);
-            }
-            Data::SessionStarted(_) => stands.started = true,
-            Data::SessionEnded(ended) => stands.ended = Some(ended.cause),
-            _ => {}
-        }
-    }
-    Ok(stands)
+    Ok(Stands::of(&page.typed))
 }
 
 /// The line that says what the session runs on, where that is not `shown`, the model and the effort that the
@@ -174,9 +138,6 @@ pub fn follow(
     }
 }
 
-/// What the command says of a session that somebody stopped before it started.
-pub const STOPPED: &str = "The session was stopped before it started.";
-
 /// What it says of one that started and ended before the command saw it start.
 pub fn ended(session: SessionId) -> String {
     format!(
@@ -211,7 +172,7 @@ pub fn not_known(session: SessionId, home: &Path) -> String {
 fn why(session: SessionId, home: &Path) -> String {
     let file = home.join(LOGS).join(LOG_FILE).display().to_string();
     format!(
-        "Why a start failed stands in the daemon's log, in the lines that name the session {session}: in the file {}, or in the window in which hive daemon runs.",
+        "Why a start failed stands in the daemon's log, in the lines that name the session {session}: in the file {}, or in the window in which hive daemon runs. They name the file {ERRORS} where the harness itself said why.",
         printable(&file)
     )
 }

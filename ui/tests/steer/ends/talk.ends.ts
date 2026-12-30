@@ -407,6 +407,52 @@ test("a launch whose tier a budget lowered leads to its conversation, and says i
   });
 });
 
+test("a launch that did not start keeps its brief in the form, which takes no key before that is known", async () => {
+  await within(20, async (_running, tab) => {
+    // The daemon takes the launch, whose session it never lists, and the start of that one failed.
+    await tab.run((session) => {
+      const ok = Object.getOwnPropertyDescriptor(Response.prototype, "ok")!.get!, json = Response.prototype.json;
+      const answers: [(url: string) => boolean, object][] = [
+        [(url) => url.endsWith("/v1/sessions"), { command: "c", event: "e", cursor: "m1.ab.9" }],
+        [(url) => url.endsWith("/v1/events/e"), { item: { state: "read", event: { kind: "session.launched", session, data: {} } } }],
+        [(url) => url.includes("placement.decided"), { items: [], next: null }],
+        [(url) => url.includes("session.ended"), { items: [{ state: "read", event: { kind: "session.ended", session, data: { cause: { kind: "crashed" }, harness_id: null } } }], next: null }],
+      ];
+      const given = (answer: Response) => answers.find(([is]) => is(answer.url))?.[1];
+      Object.defineProperty(Response.prototype, "ok", { get(this: Response) { return given(this) !== undefined || ok.call(this); } });
+      const waits: Waits = window;
+      waits.held = new Promise((done) => { waits.comes = done; });
+      Response.prototype.json = async function () {
+        const body = await json.call(this);
+        if (this.url.endsWith("/v1/events/e")) await waits.held;
+        return given(this) ?? body;
+      };
+    }, "019af463-8f9b-7001-8203-0405060708aa");
+    await tab.click('nav a[href^="/ui/cockpit"]');
+    await tab.wait(".cockpit .new-session > button");
+    await tab.click(".cockpit .new-session > button");
+    const form = "dialog.launches";
+    await tab.wait(`${form}[open] textarea`);
+    await tab.click(`${form} textarea`);
+    await tab.press("a");
+    const launches = `${form} .send > button`;
+    await tab.wait(`${launches}:not([aria-disabled])`);
+    await meant(tab, "/v1/sessions", () => tab.click(launches));
+    await says(tab, `${form} .stand`, "The launch is recorded, and the daemon now starts the session.");
+    const brief = (): Promise<string> => tab.run((at) => document.querySelector<HTMLTextAreaElement>(at)!.value, `${form} textarea`);
+    await tab.click(`${form} textarea`);
+    await tab.press("x");
+    assert.equal(await brief(), "a", "what was launched stands there, and no key comes to it");
+    await tab.run("comes()");
+    await tab.wait(`${form} .stand.alarm`);
+    assert.match((await tab.texts(`${form} .stand`))[0]!, /^The session did not start\. .* What you wrote is kept for the form of a new session\.$/);
+    await tab.press("b");
+    assert.equal(await brief(), "ab", "the person goes on with it");
+    await tab.wait(`${launches}:not([aria-disabled])`);
+    assert.deepEqual(commands(tab), ["/v1/sessions"]);
+  });
+});
+
 test("the field and what stands over it hold their contrast and stay in the window of a phone, and a reader finds each by its name", async () => {
   await within(60, async (_running, tab) => {
     await writes(tab, "A prompt of one word that is longer than the window: " + "x".repeat(200));

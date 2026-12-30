@@ -10,7 +10,7 @@ import { useViews } from "../../../../shell/views.ts";
 import Door from "../../../../transcript/Door.vue";
 import { view } from "../../../../transcript/view.ts";
 import { loweredIn } from "./became.ts";
-import { launchable, launchingOf, onlyOne, saidOfLaunch } from "./launching.ts";
+import { isFailed, launchable, launchingOf, onlyOne, saidOfLaunch } from "./launching.ts";
 
 const Form = defineAsyncComponent(() => import("./Form.vue"));
 
@@ -23,7 +23,7 @@ const projects = computed(() => launchable(shell.projects.value));
 /** The session of the launch, as soon as the page knows its id. */
 const session = computed(() => (stand.value?.at === "recorded" || stand.value?.at === "there" ? stand.value.session : null));
 const line = computed(() => (session.value === null ? null : (lowered.lines.value.get(session.value) ?? null)));
-const failed = computed(() => stand.value?.at === "refused" || stand.value?.at === "unknown" || stand.value?.at === "away");
+const failed = computed(() => isFailed(stand.value));
 
 function opens(event: Event): void {
   // A press of the mouse gives a button no focus in WebKit, and the form gives it back to the button.
@@ -31,11 +31,11 @@ function opens(event: Event): void {
   launching.opens(onlyOne(projects.value, shell.chosen.value));
 }
 
-watch(stand, (now) => {
-  if (now?.at !== "there" || !open.value || views?.shows(view.name) !== true) return;
+watch(launching.leads, (session) => {
+  if (session === null || !open.value || views?.shows(view.name) !== true) return;
   launching.closes();
   launching.putAway();
-  views.open(view.name, [now.session]);
+  views.open(view.name, [session]);
 });
 </script>
 
