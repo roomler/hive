@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { RETRIES, benchAt, environment, data, holdsPlanted, planted, spellingsOf, keyOf, MARK, KEY_VARIABLE, HARNESS_KEY, ABOVE } from "./bench.mjs";
+import { benchAt, environment, data, holdsPlanted, planted, spellingsOf, keyOf, MARK, KEY_VARIABLE, HARNESS_KEY, ABOVE } from "./bench.mjs";
 import { holdsKey } from "./record.mjs";
 import { prompts } from "./session.mjs";
 
@@ -105,8 +105,7 @@ test("a process of the bench gets the runner's variables of a list alone, and no
   };
   for (const who of [{ harness: false }, { harness: true, key: "the-key" }]) {
     const env = environment(runner, bench, who);
-    assert.deepEqual(Object.keys(env).filter((name) => !["HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "HIVE_HOME", HARNESS_KEY, "DISABLE_AUTOUPDATER", "OTEL_LOGS_EXPORT_INTERVAL", RETRIES.name].includes(name)), ["PATH", "Path", "SystemRoot", "LANG", "TERM"]);
-    assert.equal(env[RETRIES.name], who.harness ? "6" : undefined, "the harness gives up on a refused request within the bound of a step");
+    assert.deepEqual(Object.keys(env).filter((name) => !["HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "HIVE_HOME", HARNESS_KEY, "DISABLE_AUTOUPDATER", "OTEL_LOGS_EXPORT_INTERVAL"].includes(name)), ["PATH", "Path", "SystemRoot", "LANG", "TERM"]);
   }
 });
 

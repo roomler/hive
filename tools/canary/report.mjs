@@ -61,7 +61,8 @@ export const LABEL = "canary";
  * - `smoke`: the cost is not filed under the project `hive`, or it is not priced, or Hive counted no
  *   request of the session, or gave no figure;
  * - `cap`: the guard ended the session at its cap;
- * - `refused`: the provider refused a request of the session, which ended there;
+ * - `refused`: the provider refused a request of the session, or it failed otherwise, and the session
+ *   ended there;
  * - `broken`: the session did not run its script: a bound, a still screen, or a harness that did
  *   not start; or it left no night;
  * - `re-run`: an attempt of the run after its first, which starts no session, since the cap of one
@@ -164,9 +165,10 @@ const looseIn = (night) => night.calls?.failed.some((one) => one.loose === true)
 
 /**
  * What one session found: each kind of finding that it measured, true where it found it. A
- * session that did not run its script measured how it ended and nothing of what it recorded, and one that
- * the provider refused a request not even whether it would have run its script, but a command of Hive's that the recorder let go, which it names as a finding of `hive` whatever
- * else made it red.
+ * session that did not run its script and did not reach its cap measured how it ended and nothing else, not
+ * what the script costs either, and one of which a request failed not even whether it would have run its
+ * script. But a command of Hive's that the recorder let go is a finding of `hive` whatever else made the
+ * night red.
  * @param {Night} night
  * @returns {Map<(typeof FINDINGS)[number], boolean>}
  */
@@ -177,8 +179,10 @@ export function foundIn(night) {
   const ran = night.ending.ended === "script" || night.ending.ended === "cap";
   if (night.ending.ended === "refused") found.set("refused", true);
   else found.set("broken", !ran);
-  if (ran) found.set("refused", false);
-  found.set("cap", night.ending.ended === "cap");
+  if (ran) {
+    found.set("refused", false);
+    found.set("cap", night.ending.ended === "cap");
+  }
   if (night.ending.ended === "script") {
     found.set("smoke", night.cost.hive === null || night.cost.hive === 0 || night.cost.requests === 0 || night.cost.unpriced || night.cost.elsewhere > 0);
     found.set("hive", !night.check.passed || night.calls === undefined || night.calls === null || night.calls.failed.length > 0);
@@ -552,7 +556,7 @@ const TITLES = {
     return `The canary: Hive did not file the cost of a session of Claude Code ${v} whole and priced under the project hive`;
   },
   cap: (/** @type {string} */ v) => `The canary: a session of Claude Code ${v} reached its cap`,
-  refused: (/** @type {string} */ v) => `The canary: the provider refused a request of a session of Claude Code ${v}`,
+  refused: (/** @type {string} */ v) => `The canary: a request of a session of Claude Code ${v} was refused or failed`,
   broken: (/** @type {string} */ v) => `The canary: a session of Claude Code ${v} did not run its script`,
   raise: (/** @type {string} */ v) => `The canary: Claude Code ${v} is green, and the tested file may name it`,
   provider: () => "The canary: Hive's totals of its sessions differ from the provider's report",

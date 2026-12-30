@@ -403,16 +403,17 @@ test("a request that the provider refused has a ticket of its own, with the kind
   const refused = (/** @type {string | null} */ refusal) => ({ ...green, ending: { ended: /** @type {const} */ ("refused"), step: "read", awaited: "Stop", code: 1, refusal } });
   assert.equal(verdict(refused("billing_error")), "refused");
   const ticket = ticketsOf(new Map([["linux", refused("billing_error")]]), run).get("refused");
-  assert.equal(ticket?.title, "The canary: the provider refused a request of a session of Claude Code 2.1.348");
+  assert.equal(ticket?.title, "The canary: a request of a session of Claude Code 2.1.348 was refused or failed");
   assert.match(ticket?.body ?? "", /^<!-- canary: refused -->\n<!-- canary: on 2\.1\.348 by linux -->\n[^]*### linux\n\nThe provider refused the request: billing_error\. The account of the canary's key has no credit left: add credit to it\. The session ended there, at the step `read`, so the rest of its script was not run, and the night says nothing of the harness or of Hive\.\n/);
-  assert.match(ticketsOf(new Map([["linux", refused(null)]]), run).get("refused")?.body ?? "", /The provider refused the request: a kind that the canary does not know\. The session/);
-  // It says nothing of the other kinds but that of the cap, so their tickets stay as they are, that of a broken session with them.
-  const open = [{ number: 5, body: `${MARKERS.broken}\nBroken.` }, { number: 6, body: `${MARKERS.refused}\nRefused.` }, { number: 7, body: `${MARKERS.shapes}\nThe shapes.` }];
+  assert.match(ticketsOf(new Map([["linux", refused(null)]]), run).get("refused")?.body ?? "", /The request failed: a kind that the canary does not know\. The session/);
+  // It says nothing of the other kinds, so their tickets stay as they are, that of a broken session and that of the cap with them.
+  const open = [{ number: 4, body: `${MARKERS.cap}\nThe cap.` }, { number: 5, body: `${MARKERS.broken}\nBroken.` }, { number: 6, body: `${MARKERS.refused}\nRefused.` }, { number: 7, body: `${MARKERS.shapes}\nThe shapes.` }];
   const night = standIn(open);
   assert.deepEqual(await keepTickets(night.forge, ticketsOf(new Map([["linux", refused("rate_limit")]]), run), "2030-01-07"), ["refused: updated #6"]);
-  // A session that ran closes it, and one that broke before a request was answered does not.
+  // A session that ran closes them, and one that broke before a request was answered does not.
   const ran = standIn(open);
-  assert.ok((await keepTickets(ran.forge, ticketsOf(new Map([["linux", { ...green, standing: "tested" }]]), { ...run, standing: "tested" }), "2030-01-07")).includes("refused: closed #6"));
+  const closed = await keepTickets(ran.forge, ticketsOf(new Map([["linux", { ...green, standing: "tested" }]]), { ...run, standing: "tested" }), "2030-01-07");
+  for (const one of ["refused: closed #6", "cap: closed #4"]) assert.ok(closed.includes(one), one);
   const broke = standIn(open);
   assert.deepEqual(await keepTickets(broke.forge, ticketsOf(new Map([["linux", { ...green, ending: { ended: "still", step: "read", awaited: "Stop", code: 1 } }]]), run), "2030-01-07"), ["broken: updated #5"]);
 });

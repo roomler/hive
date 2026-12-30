@@ -153,22 +153,23 @@ export function expectedKinds(script) {
  *   the step drew is the harness's own. In a later step the screen holds the model's text and the
  *   commands that it ran, and nothing tells a question without a command from them, so the canary
  *   knows no such question there.
- * - A screen with a command is drawn as a header, the model's description of the command, the
- *   command, the question and its answers. The header is the last row that is the first of `holds`
- *   alone, the question the last row that is the second, and the command the row right above the
- *   question. Whatever else stands between the header and the command must be the description, and
- *   what holds the two is the call of the hooks that waits for the question: the newest
- *   `PreToolUse` that the recording holds since the step's last answer, where no `PostToolUse` of
- *   its id follows it, is a call of `Bash` with that command whole and that description
- *   ([`waitingCall`], [`answerOf`]). So a command of several rows, one that is cut, a row that says
- *   why the harness asks, and a question that the model's text draws are none that the canary
- *   answers. The harness gives its hooks the call before it asks, though the line of a hook that
- *   does not hold the harness may reach the recording after the question shows: the canary then
- *   waits for it within the bound of the step, and answers nothing. A call that ran without a
- *   question, as an allow rule or the harness's own list of commands that only read lets one, has
- *   its `PostToolUse`, so no later question is answered against it. The recording cannot tell such
- *   a call from the call of a question only where the line of its `PostToolUse` has not reached it
- *   yet when the next question of the same turn shows, before the line of that question's own call.
+ * - A screen with a command is drawn as a line across the screen, a header, the model's description
+ *   of the command, a dashed line, the command, a dashed line, the question and its answers. The
+ *   header is the one row of the screen that is the first of `holds` alone, and the question the last
+ *   row that is the second. The lines begin at the left edge, where the harness draws no row of a
+ *   command. So the canary sees the top of the question and both ends of the command ([`questionOf`]).
+ *   They must be those of the call that waits for the question: the newest `PreToolUse` that the
+ *   recording holds since the step's last answer, where no `PostToolUse` of its id follows it, is a
+ *   call of `Bash` with that command whole and that description ([`waitingCall`], [`answerOf`]). So a command of several rows, whatever they say, one
+ *   that is cut, one whose top is not on the screen, a row that says why the harness asks, and a
+ *   question that the model's text draws are none that the canary answers. The harness gives its hooks
+ *   the call before it asks, though the line of a hook that does not hold the harness may reach the
+ *   recording after the question shows: the canary then waits for it within the bound of the step, and
+ *   answers nothing. A call that ran without a question, as an allow rule or the harness's own list of
+ *   commands that only read lets one, has its `PostToolUse`, so no later question is answered against
+ *   it. The recording cannot tell such a call from the call of a question only where the line of its
+ *   `PostToolUse` has not reached it yet when the next question of the same turn shows, before the line
+ *   of that question's own call.
  * @typedef {{ name: string, holds: string[], above: Row[], answers?: string[], choose?: string[], below: Row[], more?: boolean, steps: string[], command?: string }} Screen
  */
 
@@ -288,18 +289,29 @@ const squeezed = (/** @type {string} */ text) => text.replace(/\s+/g, "").toLowe
  */
 const rowsOf = (plain) => plain.split("\n").map((row) => row.trim()).filter((row) => !/^[\s\u2500-\u257f]*$/.test(row));
 
+/** The line that opens the question of a command, and the one on each side of the command, both from the left edge on. */
+const OPENS = /^\u2500{20,}\s*$/;
+const DASHED = /^\u254c{20,}\s*$/;
+
 /**
- * The question of a command as a screen shows it ([`Screen`]): the command, which is the row right above the
- * question, what stands between the header and it, without white space and in lower case, and the rows from
- * the question on. Null where the screen shows no header with a command and a question below it.
- * @param {string[]} rows
+ * The question of a command as a screen shows it ([`Screen`]): the command, which is the one row between the
+ * two dashed lines, the description between the header and the first of them, without white space and in
+ * lower case, and the rows from the question on. Null where the screen shows a row that is the header alone
+ * more than once or not at all, where no line opens the question right above it, and where anything else
+ * than the description and the one row of the command stands between it and the question.
+ * @param {string} plain the text of the screen, as [`plainOf`] gives it
  * @param {Screen} screen
  * @returns {{ command: string, description: string, rows: string[] } | null}
  */
-const questionOf = (rows, screen) => {
-  const [header, question] = screen.holds.map((one) => rows.lastIndexOf(one));
-  if (header < 0 || question < header + 2) return null;
-  return { command: rows[question - 1], description: squeezed(rows.slice(header + 1, question - 1).join("")), rows: rows.slice(question) };
+const questionOf = (plain, screen) => {
+  const lines = plain.split("\n");
+  const said = lines.map((line) => line.trim());
+  const [header, question] = screen.holds.map((one) => said.lastIndexOf(one));
+  if (header < 1 || said.indexOf(screen.holds[0]) !== header || !OPENS.test(lines[header - 1])) return null;
+  const between = lines.slice(header + 1, Math.max(header, question)).filter((line) => line.trim() !== "");
+  const [above, command, below] = between.slice(-3);
+  if (between.length < 3 || !DASHED.test(above) || !DASHED.test(below)) return null;
+  return { command: command.trim(), description: squeezed(between.slice(0, -3).join("")), rows: rowsOf(lines.slice(question).join("\n")) };
 };
 
 /**
@@ -321,7 +333,7 @@ export function screenOf(text, screens, step, call = null) {
   const fits = (/** @type {Screen} */ screen) => {
     if (step === null || !screen.steps.includes(step)) return false;
     if (screen.command === undefined) return screen.holds.every((one) => squeezed(plain).includes(squeezed(one)));
-    const question = questionOf(rowsOf(plain), screen);
+    const question = questionOf(plain, screen);
     return question !== null && question.command === screen.command && call?.command === screen.command && question.description === squeezed(call.description ?? "");
   };
   return screens.find(fits) ?? null;
@@ -378,7 +390,7 @@ export function answerOf(text, screens, step, calls, answered) {
   const call = waitingCall(calls.slice(answered.calls));
   const screen = screenOf(text, open, step, call);
   if (screen !== null) return { screen, waiting: false };
-  const waiting = call === null && open.some((one) => one.command !== undefined && one.steps.includes(step) && questionOf(rowsOf(plainOf(text)), one)?.command === one.command);
+  const waiting = call === null && open.some((one) => one.command !== undefined && one.steps.includes(step) && questionOf(plainOf(text), one)?.command === one.command);
   return { screen: null, waiting };
 }
 
@@ -436,9 +448,10 @@ const ANSWERED = /^(?:([\u276f>])\s+)?(?:[\u2713\u2714\u221a]\s+)?(.*?)(?:\s+[\u
  */
 export function nextKey(text, screen, asked = null) {
   const { above, answers = [], choose = [], below } = screen;
-  const all = rowsOf(plainOf(text));
+  const plain = plainOf(text);
+  const all = rowsOf(plain);
   const from = screen.command === undefined ? all.findIndex((row) => !WELCOME.test(row)) : 0;
-  const rows = screen.command === undefined ? all.slice(from) : (questionOf(all, screen)?.rows ?? []);
+  const rows = screen.command === undefined ? all.slice(from) : (questionOf(plain, screen)?.rows ?? []);
   const known = [...above, ...answers, ...below];
   if (from < 0 || rows.length < known.length || (rows.length > known.length && screen.more !== true)) return null;
   const listed = rows.slice(above.length, above.length + answers.length).map((row) => ANSWERED.exec(row));
@@ -541,9 +554,13 @@ export const screenWords = (seen) =>
 /**
  * The bounds of the waits of a session, in milliseconds. `question` is how long a known question stands
  * before the canary presses its first key there: the harness takes no key at a question of permission that it
- * has only just drawn, and says nothing of one that it dropped.
+ * has only just drawn, and says nothing of one that it dropped. Within `step` the harness gives up on a
+ * request by itself, and then names the kind at its hook `StopFailure`: it sends one that was refused for a
+ * limit, for an error of the server or for its key again up to ten times, with a pause of half a second that
+ * doubles up to 32 seconds, 160 seconds in all, and about 200 with what it adds by chance. `session` holds
+ * the first screen and every step of the script at its bound.
  */
-export const BOUNDS = { question: 2_000, firstScreen: 60_000, step: 180_000, stillScreen: 20_000, session: 900_000, ending: 10_000 };
+export const BOUNDS = { question: 2_000, firstScreen: 60_000, step: 300_000, stillScreen: 20_000, session: 1_320_000, ending: 10_000 };
 
 /** How often a session looks at its recording, its screen and its bounds, in milliseconds. */
 export const TICK = 250;
@@ -623,22 +640,26 @@ export function capOfEach(night, sessions) {
 }
 
 /**
- * The kinds of a refusal of the provider that the harness names at the point `StopFailure`, as its own page
- * of the hooks lists them. A kind that is none of them is not named, since a text of the harness may hold
- * more than a kind.
+ * The kinds of a request that failed, most of them a refusal of the provider, that the harness names at
+ * the point `StopFailure`, as its own page of the hooks lists them. A kind that is none of them is not
+ * named, since a text of the harness may hold more than a kind.
  */
 export const REFUSALS = ["rate_limit", "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error", "invalid_request", "model_not_found", "server_error", "max_output_tokens", "cloud_credential_error", "unknown"];
+
+/** The kinds that do not say that the provider refused: an answer that grew too long, and one that the harness does not know. */
+const FAILURES = ["max_output_tokens", "unknown"];
 
 /** What a refusal asks of a person, where the canary can say it. */
 const REMEDIES = /** @type {Record<string, string>} */ ({ billing_error: "The account of the canary's key has no credit left: add credit to it." });
 
 /**
- * What a session that ended at a refusal says of it: that the provider refused the request, the kind, and
- * what to do where the canary knows it.
+ * What a session that ended at the point `StopFailure` says of it: that the provider refused the request, or
+ * only that the request failed where the kind says no more or is not known, the kind, and what to do where
+ * the canary knows it.
  * @param {string | null | undefined} kind
  * @returns {string}
  */
-export const refusalWords = (kind) => `the provider refused the request: ${kind ?? "a kind that the canary does not know"}.${kind && REMEDIES[kind] ? ` ${REMEDIES[kind]}` : ""}`;
+export const refusalWords = (kind) => `${kind && !FAILURES.includes(kind) ? "the provider refused the request" : "the request failed"}: ${kind ?? "a kind that the canary does not know"}.${kind && REMEDIES[kind] ? ` ${REMEDIES[kind]}` : ""}`;
 
 /**
  * How a session ended: by its script, at its cap, at a bound, at a still screen ([`STILL`]), at a request
