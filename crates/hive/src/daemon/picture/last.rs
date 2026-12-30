@@ -36,7 +36,7 @@ struct Last {
 
 impl Lasts {
     /// Takes what became of one question of a place, where no later one was brought before. Where the place gives no
-    /// answer to whoever asks so, what is known stands as it is.
+    /// answer to whoever asks so, what is known stands as it is. Where nobody knows it already, the newest word says why.
     pub(super) fn takes(&mut self, place: u64, brought: Brought) {
         let Brought {
             question,
@@ -68,7 +68,9 @@ impl Lasts {
                 last.answer = Some((answer, at));
                 last.why = None;
             }
-            Err(why) if answers || last.answer.is_none() => last.why = Some(why),
+            Err(why) if answers || last.answer.is_none() || last.why.is_some() => {
+                last.why = Some(why);
+            }
             Err(_) => {}
         }
     }

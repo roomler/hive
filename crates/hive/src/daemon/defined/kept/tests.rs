@@ -59,6 +59,16 @@ pub(in crate::daemon::defined) fn id(number: u8) -> ProjectId {
     text.parse().expect("an id")
 }
 
+/// Has a daemon keep `checkout` from before its start, and asks for it by nobody.
+pub(in crate::daemon::defined) fn keeps(remembered: &Remembered, checkout: &Folder) {
+    let away = Away {
+        from: None,
+        key: Spelling::of(System::MacOs, checkout).key().to_owned(),
+    };
+    let path = PathBuf::from(checkout.as_str());
+    Arc::make_mut(&mut locked(remembered)).insert(path, away);
+}
+
 pub(in crate::daemon::defined) const CLIENTS: u8 = 1;
 pub(in crate::daemon::defined) const SHOP: u8 = 2;
 

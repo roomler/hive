@@ -490,7 +490,9 @@ fn a_folder_that_holds_a_value_is_known_as_it_came() {
         let asked: Arc<dyn Resolve> = Arc::clone(&places) as _;
         let door = through.clone().resolving(&asked).beside(file);
         assert_eq!(door.resolve(&known).resolved.as_ref(), Some(&came));
-        assert_eq!(door.asked(&known).as_ref(), Some(&came));
+        assert_eq!(door.leads_to(&known).as_ref(), Some(&came));
+        let below = door.asked(&known).expect("the disk says it");
+        assert_eq!(below, Some(Reported::by_a_hook(came.clone())));
         let asked = places.asked();
         assert!(asked.contains(&came.as_str().to_owned()), "{asked:?}");
         assert!(asked.iter().all(|path| !path.contains('[')), "{asked:?}");
@@ -498,7 +500,7 @@ fn a_folder_that_holds_a_value_is_known_as_it_came() {
     // What a file names on another machine is asked for by nobody.
     let door = through.beside(Some(folder("C:/work")));
     let door = door.resolving(&(Arc::new(Noted::new(System::Windows, &[])) as _));
-    assert_eq!(door.asked(&folder("//box/share/src")), None);
+    assert_eq!(door.asked(&folder("//box/share/src")), Ok(None));
 }
 
 /// The person decides on what a request asks in the very words of the harness. Where the two readings
@@ -628,14 +630,14 @@ fn a_door_is_made_of_the_sanitizer_of_the_home() {
         ]),
         [
             "daemon/hub.rs: AsRead::posted(self.through(), (harness, request.body), &self.launches)",
-            "daemon/hub.rs: Doors::new(self.guard.clone(), self.says.clone(), launches).seeing(self.picture_and_waits())",
+            "daemon/hub.rs: Doors::new(self.guard.clone(), self.says.clone(), launches).seeing(self.picture_and_waits()).looking_for(self.checkouts.clone())",
             "daemon/hub.rs: JobDoor::of(self.guard.as_ref()).saying(&self.says).resolving(&self.resolve)",
             "daemon/hub.rs: None => AsRead::of(self.through(), request.body),",
             "daemon/served.rs: Appends::new(self.writer, &Open)",
             "daemon/served.rs: use hive_store::ingest::door::Open;",
             "daemon/through.rs: AsRead::of(self.door(), input)",
             "daemon/through.rs: AsRead::posted(self.door(), (harness, input), &self.launches)",
-            "daemon/through.rs: JobDoor::of(self.sanitizer.as_ref()).saying(&self.said)",
+            "daemon/through.rs: let door = JobDoor::of(self.sanitizer.as_ref()).saying(&self.said);",
             "daemon/through.rs: use hive_store::ingest::door::{Door, Passed};",
         ]
     );

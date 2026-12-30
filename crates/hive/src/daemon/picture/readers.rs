@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak, mpsc};
 
 use super::asked::{Answers, Own, Question, Read, Reading, made};
 use super::places::State;
+use super::tape::Searches;
 use super::world::World;
 use super::{Kept, LANES, Reads, lock};
 
@@ -24,6 +25,7 @@ pub(super) struct Job {
     /// The link that led to it or through it, where one did.
     link: Option<Own>,
     whole: Option<Reads>,
+    searches: Option<Arc<dyn Searches>>,
     questions: Vec<Question>,
     /// How the thread is handed the next one. The thread keeps no way to itself, so it ends with the picture.
     next: mpsc::Sender<Job>,
@@ -146,13 +148,16 @@ impl Job {
         };
         let of = (&self.own, self.link.as_ref());
         let reading = Reading::new(&self.world, &self.count, of, &tells);
+        let reading = reading.searching(self.searches);
         if let Some(reads) = &self.whole {
             // What was not told is asked again, and nobody waits for more.
             let _ = made(&reading, |files, places| {
                 reads(self.own.folder(), files, places);
             });
         }
-        for question in self.questions {
+        let also: Vec<Question> = self.questions.iter().filter_map(Question::also).collect();
+        let also = also.into_iter().filter(|one| !self.questions.contains(one));
+        for question in also.chain(self.questions.iter().cloned()) {
             let _ = reading.answer(question);
         }
         ends.read = reading.ends();
@@ -178,6 +183,7 @@ impl Kept {
                     own: begun.own,
                     link: begun.link,
                     whole: begun.wants.whole.map(|_| Arc::clone(&self.reads)),
+                    searches: lock(&self.searches).clone(),
                     questions: begun.wants.questions.into_iter().collect(),
                     next: next.clone(),
                 };

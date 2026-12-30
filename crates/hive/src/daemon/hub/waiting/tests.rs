@@ -37,8 +37,9 @@ use crate::daemon::hub::{
 };
 use crate::daemon::keep::{Busy, InMemory, Keeper};
 use crate::daemon::picture::tests::{BROKEN, Case, Does};
-use crate::daemon::picture::{AGAIN, LATELY, MISSES, NotRead, Reported};
+use crate::daemon::picture::{AGAIN, LATELY, MISSES, NotRead, Reported, Unread};
 use crate::daemon::quiet::Look;
+use crate::daemon::router::{NoPolicies, Policies};
 use crate::daemon::ruled::Launches;
 use crate::daemon::served::Handing;
 use crate::daemon::spool::Note;
@@ -494,6 +495,77 @@ impl Launches for Launch {
 
     fn tree(&self, _: &str, session: &str) -> Option<Tree> {
         (session == SESSION).then_some(self.0)
+    }
+}
+
+/// The checkouts of a node of which nobody knows any.
+struct NobodyKnows;
+
+impl Checkouts for NobodyKnows {
+    fn below(&self, _: &Folder) -> Option<Arc<dyn Declarations>> {
+        None
+    }
+
+    fn policies(&self) -> Arc<dyn Policies> {
+        Arc::new(NoPolicies)
+    }
+
+    fn known_below(
+        &self,
+        folder: &Reported,
+        since: Option<Timestamp>,
+    ) -> Result<Option<Arc<dyn Declarations>>, NotRead> {
+        self.is_known(folder, since).map_err(|unread| unread.not)?;
+        Ok(None)
+    }
+
+    fn is_known(&self, folder: &Reported, _: Option<Timestamp>) -> Result<(), Unread> {
+        Err(Unread::waits(folder.folder().as_str().into(), false))
+    }
+}
+
+/// The checkouts of a node that holds none, and of which it knows by when a session began.
+struct Says {
+    /// Whether they are known for a session that began then.
+    knows: fn(Option<Timestamp>) -> bool,
+    /// Whether they are still once the job asks for them.
+    has: bool,
+    /// The beginnings for which they were asked for.
+    since: Mutex<Vec<Option<Timestamp>>>,
+}
+
+impl Says {
+    fn new(knows: fn(Option<Timestamp>) -> bool, has: bool) -> Arc<Self> {
+        Arc::new(Self {
+            knows,
+            has,
+            since: Mutex::default(),
+        })
+    }
+}
+
+impl Checkouts for Says {
+    fn below(&self, _: &Folder) -> Option<Arc<dyn Declarations>> {
+        None
+    }
+
+    fn policies(&self) -> Arc<dyn Policies> {
+        Arc::new(NoPolicies)
+    }
+
+    fn known_below(
+        &self,
+        folder: &Reported,
+        _: Option<Timestamp>,
+    ) -> Result<Option<Arc<dyn Declarations>>, NotRead> {
+        let not = || Unread::waits(folder.folder().as_str().into(), false).not;
+        self.has.then_some(None).ok_or_else(not)
+    }
+
+    fn is_known(&self, folder: &Reported, since: Option<Timestamp>) -> Result<(), Unread> {
+        lock(&self.since).push(since);
+        let not = || Unread::waits(folder.folder().as_str().into(), false);
+        (self.knows)(since).then_some(()).ok_or_else(not)
     }
 }
 
@@ -1409,6 +1481,7 @@ fn a_file_keeps_its_place_until_the_store_kept_its_job() {
         let of = Of {
             tree,
             through: &through,
+            checkouts: None,
             node: hub.installation.node,
             runs: &in_the_run,
         };
@@ -1722,8 +1795,11 @@ fn a_session_whose_run_folded_waits_for_no_dead_folder() {
     node.asks_again();
     assert_eq!(node.case.picture.silent().len(), 1, "the premise");
     assert!(!node.leaves(&lines), "{RULES}");
+    node.hub.hub.watch_checkouts(Arc::new(NobodyKnows));
     node.case.disk.turns(AWAY, None);
-    node.case.is_at_rest();
+    node.case.is_back(AWAY);
+    assert_eq!(node.case.picture.silent().len(), 0, "the premise");
+    assert!(!node.leaves(&lines), "nor for a checkout there: {RULES}");
 }
 
 /// The log holds the run already, so no file of the session says any more whose it is, and none waits for another.
@@ -1741,6 +1817,7 @@ fn a_file_of_a_session_that_goes_on_waits_for_no_other_one() {
 #[test]
 fn a_transcript_of_a_launched_session_waits_for_no_dead_folder() {
     let mut node = Node::new(Some(Does::Hangs));
+    node.hub.hub.watch_checkouts(Arc::new(NobodyKnows));
     node.launches(true);
     let away = Reported::by_a_hook(Folder::new(AWAY).expect("a folder"));
     node.case.picture.look_at(&away, LATELY);
@@ -2075,12 +2152,69 @@ fn no_run_is_opened_without_the_folder_of_which_nobody_knows() {
         let of = Of {
             tree: &viewed.tree,
             through: &through,
+            checkouts: None,
             node: hub.installation.node,
             runs: &runs,
         };
         let mut seen = [seen_in(AWAY, of.node)];
         goes_on(&mut seen, &of);
         assert_eq!(seen[0].folder.is_some(), stays, "{RULES}");
+    }
+}
+
+/// The checkouts of a session were known as its job began, and nobody knows them any more once it opens the run. The store takes back
+/// what the job wrote, as the run would have no project for good.
+#[test]
+fn no_run_is_opened_by_checkouts_that_nobody_knows_any_more() {
+    let mut node = Node::new(None);
+    node.knows(HERE);
+    node.hub.hub.watch_checkouts(Says::new(|_| true, false));
+    let before = node.log();
+    let answer = node.posts(1, &starts(HERE));
+    assert_eq!(node.log(), before, "{}: {RULES}", answer.status);
+    // The shim sets it aside then, and it comes again.
+    assert_eq!(answer.status, 500, "{RULES}");
+}
+
+/// A hook says by its stamp when its session began. What is known of the checkouts from before that does not count, so it waits.
+#[test]
+fn a_session_begins_with_the_stamp_of_its_hook() {
+    let mut node = Node::new(None);
+    node.knows(HERE);
+    let checkouts = Says::new(|since| since.is_none(), true);
+    node.hub.hub.watch_checkouts(Arc::clone(&checkouts) as _);
+    assert_eq!(node.posts(1, &starts(HERE)).status, 200, "{RULES}");
+    assert_eq!(node.waits().0, 1, "{RULES}");
+    let since = lock(&checkouts.since).clone();
+    assert!(since.contains(&Some(stamp(1).at)), "{since:?}: {RULES}");
+}
+
+/// Two sessions of one input begin in one folder. What was read before the later one counts for neither.
+#[test]
+fn of_two_sessions_that_begin_in_one_folder_the_later_one_counts() {
+    let node = Node::new(None);
+    let hub = &node.hub.hub;
+    let viewed = lock(&hub.viewed);
+    let here = hub.installation.node;
+    let other: SessionId = "019af463-8f9b-7007-8203-040506070810"
+        .parse()
+        .expect("an id");
+    let first = seen_in(HERE, here);
+    let mut second = first.clone();
+    second.session = other;
+    let since = |session| Some(stamp(if session == other { 2 } else { 1 }).at);
+    for seen in [[first.clone(), second.clone()], [second, first]] {
+        let through = hub.through();
+        let of = Of {
+            tree: &viewed.tree,
+            through: &through,
+            checkouts: None,
+            node: here,
+            runs: &Runs::new(),
+        };
+        of.begin(&seen, since);
+        let folder = Folder::new(HERE).expect("a folder");
+        assert_eq!(through.began(&folder), Some(stamp(2).at), "{RULES}");
     }
 }
 
@@ -2101,6 +2235,7 @@ fn nobody_waits_for_a_folder_of_another_node() {
         let of = Of {
             tree: &viewed.tree,
             through: &through,
+            checkouts: None,
             node: here,
             runs: &Runs::new(),
         };
@@ -2112,11 +2247,13 @@ fn nobody_waits_for_a_folder_of_another_node() {
 
 /// The run of a session that Hive launched has an id of the launch. The log holds it, so neither the hooks of the session nor the
 /// first line of its stream wait for a folder that gives no answer, and none is refused where nobody asked for the folder yet.
+/// Nor do they wait for its checkouts.
 #[test]
 fn a_launched_session_waits_for_nothing() {
     for does in [None, Some(GIVES_UP)] {
         for streams_first in [true, false] {
             let mut node = Node::new(does);
+            node.hub.hub.watch_checkouts(Arc::new(NobodyKnows));
             let tree = node.launches(true);
             let before = node.log().len();
             let case = format!("{does:?}, its stream first: {streams_first}: {RULES}");

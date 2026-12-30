@@ -722,6 +722,7 @@ fn kind(asked: &Question) -> &'static str {
         Question::Reported(_) => "Reported",
         Question::Named(..) => "Named",
         Question::Stands(_) => "Stands",
+        Question::Search(_) => "Search",
     }
 }
 
@@ -781,8 +782,8 @@ impl Case {
                 }
                 return;
             }
-            // What stands there is asked beside itself.
-            Question::Stands(_) => return,
+            // What stands there is asked beside itself, and a search is held where somebody makes it.
+            Question::Stands(_) | Question::Search(_) => return,
         };
         let itself = itself.map_err(|_| NotRead {
             at: path.to_owned(),
@@ -1122,7 +1123,7 @@ fn is_less(given: &Answer, before: &Result<Answer, NotRead>) -> bool {
         Answer::Stands(stands) => matches!(stands, Stands::Nothing | Stands::Other),
         Answer::Resolution(given) => *given == Resolution::default(),
         Answer::Refused(_) => true,
-        Answer::Standing(_) | Answer::Path(_) | Answer::Bytes(_) => false,
+        Answer::Standing(_) | Answer::Path(_) | Answer::Bytes(_) | Answer::Tape(_) => false,
     }
 }
 

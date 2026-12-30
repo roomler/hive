@@ -24,6 +24,9 @@
 //! The folder that a session has in its transcript is one of those, and no other path in that file is. The ingest asks for it
 //! beside the file, and also where the system gave up on the way, as for a worktree whose repository lies on a share that is
 //! away. It asks so today for each line of a transcript, so nobody is asked who was not asked before.
+//!
+//! A search ([`Search`](super::super::tape::Search)) is asked by its own texts as well ([`Steps::disk`]), since it is that of
+//! the scan, by whose rules it asks. It is made for a folder that is asked for here before it.
 
 use std::ffi::OsStr;
 use std::io;
@@ -274,6 +277,12 @@ impl Steps<'_> {
             self.ends_at(here)?;
         }
         Ok(self.world.disk.places.resolve_where(&folder, &may))
+    }
+
+    /// The files and the places themselves, for a search, which judges by itself for what it asks (the module doc).
+    pub(in super::super) fn disk(&self) -> (&dyn Files, &dyn Resolve) {
+        let Disk { files, places } = &self.world.disk;
+        (&**files, &**places)
     }
 
     /// Where the search of the ingest finds a folder that a session reports, whatever lies on the way there, once `why` nobody

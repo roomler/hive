@@ -549,6 +549,7 @@ use super::hub::{
     lend, not_written, step_apart, with_the_log_followed, with_the_turn,
 };
 use super::ids;
+use super::inbox::Looked;
 use super::inbox::confirmed::Declares;
 use super::inbox::sender::{Sender, UNASKED};
 use super::keep::QUEUE_OF_JOBS;
@@ -560,7 +561,7 @@ use super::logs::{Rotating, Rotation, Stamped, says};
 use super::memory::GivesBack;
 use super::parts::{self, Part, Stands, With};
 use super::paths::Own;
-use super::picture::{self, NotRead, Person, Picture, Reported, Why};
+use super::picture::{self, EndsWith, Person, Picture, Reported};
 use super::placing::desk::Desk;
 use super::placing::laid::{self, Call, Laid, SoFar};
 use super::placing::step::holds_from;
@@ -1105,7 +1106,7 @@ fn start_from(
     // A session that starts below a checkout has the registry add the checkout before its run is
     // filed (`defined.rs`, A checkout that a session starts in).
     if let Some(watching) = &watching {
-        hub.watch_checkouts(watching.checkouts(std::env::home_dir()));
+        hub.watch_checkouts(watching.checkouts_by(std::env::home_dir(), &picture));
         hub.place_workers(desk, watching.grounds(std::env::home_dir()));
     }
     // The writer thread of the store takes the store from the hub, which writes through it from
@@ -1645,6 +1646,7 @@ pub fn serve_within(
                 runtime.spawn(scan_on_the_clock(
                     watching.while_stands(Arc::clone(&of_the_scans)),
                     of_the_scans,
+                    tick.clone(),
                     rules,
                     Arc::clone(&hub),
                     diagnostics.clone(),
@@ -2122,8 +2124,8 @@ impl Drain {
         drained
     }
 
-    /// Hands the inputs of each session that waited for its folder to the keeper, where the folder answers now, where the log holds
-    /// the run of the session already, or where nothing is there and the wait is over (`waits.rs`). The question for it is asked
+    /// Hands the inputs of each session that waited for its folder to the keeper, where the folder and its checkouts are known now,
+    /// where the log holds the run of the session already, or where nothing is there and the wait is over (`waits.rs`). The question for it is asked
     /// again in each pass of the picture, so it is read again until it does. No scan goes by the picture, so its pass is begun
     /// here, also while nobody waits: what the last one was asked is read anew, and what nobody asks for any more is forgotten.
     fn waited(&self) {
@@ -2132,23 +2134,37 @@ impl Drain {
         };
         let waits = &**waits;
         leaving.asks_again();
+        // Where nothing came of it the hub is not asked, so that a pass with nothing to hand waits for no call on it.
+        if leaving.has_shadow_know_more() {
+            with_the_turn(&self.hub, |_| false, Hub::shadow_knows_more);
+        }
         for line in locked(waits).reads_again() {
             self.diagnostics.say(format!("hive daemon: {line}"));
         }
-        let waiting = locked(waits).waiting();
+        let mut waiting = locked(waits).waiting();
+        // One that began after now has a stamp from before the clock was set back, and what was read before this pass may be from
+        // before it. So the folder is read anew for it.
+        let began = picture.now();
+        for one in &mut waiting {
+            one.since = one.since.min(began);
+        }
         let heard =
             std::mem::take(&mut *self.nowhere.lock().unwrap_or_else(PoisonError::into_inner));
         let mut filed = None;
         for one in &waiting {
             let folder = Reported::by_a_hook(one.folder.clone());
-            let known = picture.reported(&folder).or_else(|not| {
+            let known = picture.reported_since(&folder, Some(one.since));
+            let known = known.or_else(|not| {
                 // Where the last pass is longer ago than an answer counts, the one that it had brought is too old, and so would be
                 // the one of each pass behind it. One that gives no answer is waited for by nobody.
                 if not.why.is_none() {
-                    picture.look_at(&folder, picture::WITHIN);
+                    picture.look_all_over(&folder, picture::WITHIN);
                 }
-                picture.reported(&folder)
+                picture.reported_since(&folder, Some(one.since))
             });
+            let known = known.or_else(|_| picture.reported_or_not(&folder, Some(one.since)));
+            // A folder that gives no answer now is known by its last one, from before the session too, and its checkouts are not.
+            let known = known.and_then(|_| leaving.is_known(&folder, one.since));
             let mut is_filed = |session: SessionId| {
                 let filed = filed.get_or_insert_with(|| {
                     let sessions = waiting.iter().map(|one| one.session);
@@ -2157,11 +2173,11 @@ impl Drain {
                 filed.contains(&session)
             };
             let ends = match known {
-                Ok(_) => EndsBy::Answered,
+                Ok(()) => EndsBy::Answered,
                 // A part of what waited went there before a stop.
-                Err(_) if is_filed(one.session) => EndsBy::Filed,
-                Err(not) if self.is_over(waits, one.session, &not, &heard) => EndsBy::Over,
-                Err(_) => continue,
+                _ if is_filed(one.session) => EndsBy::Filed,
+                Err(unread) if self.is_over(waits, one.session, &unread, &heard) => EndsBy::Over,
+                _ => continue,
             };
             if let Err(error) = self.goes_on(waits, one, ends) {
                 self.diagnostics.say(format!(
@@ -2172,17 +2188,18 @@ impl Drain {
         }
     }
 
-    /// Whether a session waits no more for a folder of which nobody knows. The disk says then that nothing is there, or gives an
-    /// error that may stay ([`Why::has_an_end`]), and did so in each pass for as long as two questions take that go out one after
-    /// the other: a drive that comes back may say it for a moment. `heard` is what the pass before noted.
+    /// Whether a session waits no more for a folder of which nobody knows, or for its checkouts. It waited for a day, and not for a
+    /// drive that gives no answer ([`Unread::ends`](picture::Unread::ends)). That was so in each pass for as long as two questions take
+    /// that go out one after the other: a drive that comes back may say something else for a moment. `heard` is what the pass before
+    /// noted.
     fn is_over(
         &self,
         waits: &Mutex<Waits>,
         session: SessionId,
-        not: &NotRead,
+        unread: &picture::Unread,
         heard: &BTreeMap<SessionId, Timestamp>,
     ) -> bool {
-        if !not.why.as_ref().is_some_and(Why::has_an_end) {
+        if unread.ends() == EndsWith::WithAnAnswer {
             return false;
         }
         let now = self.clock.now();
@@ -2240,7 +2257,7 @@ impl Drain {
             let step = InOrder::new(is_over);
             let given = until_no_room(&inputs, |input| {
                 // The sanitizer reads it with no lock held, as every hook (`through.rs`).
-                let reading = self.doors.read(&input.body);
+                let reading = self.doors.read(&input.body).since(Some(of.since));
                 let mut hub = self.hub.lock().unwrap_or_else(PoisonError::into_inner);
                 let of = (of.harness.as_str(), of.session);
                 let served = hub.serve_waiting(of, input, Some(&reading), &step);
@@ -2383,11 +2400,11 @@ impl Drain {
         let stamp = hook.stamp.text();
         let path = format!("/hooks/{}", hook.harness);
         let laid = self.reads_ahead(hook, body);
-        self.doors.looks(body);
+        let came = self.doors.looks(body);
         #[cfg(test)]
         seam::hands(&self.home);
         // The sanitizer reads the hook with no lock held (`through.rs`).
-        let reading = self.doors.read(body);
+        let reading = self.doors.read(body).since(came);
         // The lock of the hub first, and then that of the flight (the order of `Drain`). The hub
         // admits the token of the daemon and hands the hook to its writer, which needs no
         // projections and so not the turn at them (`hub/turn.rs`).
@@ -2864,7 +2881,7 @@ fn waited_line(of: &waits::Waiting, (lost, aside): (u64, u64), ends: EndsBy) -> 
             "hive daemon: the log held a part of session {session} already, and what waited of it is there too{lost}"
         ),
         EndsBy::Over => format!(
-            "hive daemon: the folder of session {session} did not come back, and its wait is over, so what came of it is in the log without a project{lost}"
+            "hive daemon: the folder of session {session} is not known, or a checkout that holds it is not, and its wait is over, so what came of it is in the log without a project{lost}"
         ),
     }
 }
@@ -3329,6 +3346,43 @@ fn ticks_on_answer(picture: &Picture, tick: &mpsc::SyncSender<()>) {
     });
 }
 
+/// Has the standing rules answer what falls due, by the folders as they are read right before.
+pub(super) async fn rules_answer<S>(hub: &Arc<Mutex<Hub<S>>>)
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let looked = look_before_the_rules(hub).await;
+    if let Some(Some(waiting)) = on_the_hub(hub, move |hub| hub.fall_due_by(looked)).await {
+        once_kept(hub, waiting, Hub::fell_due).await;
+    }
+}
+
+/// Has the folders read that say whether a standing rule may answer what falls due now, before the job that asks it, and gives
+/// since when. What the first ones say decides which others count, so it asks a few times. The hub is free meanwhile.
+async fn look_before_the_rules<S>(hub: &Arc<Mutex<Hub<S>>>) -> Looked
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let mut looked = Looked(None);
+    for _ in 0..LOOKS_BEFORE_THE_RULES {
+        let ahead = on_the_hub(hub, move |hub| hub.looks_ahead(looked)).await;
+        let Some(Some((picture, folders))) = ahead else {
+            break;
+        };
+        looked.0.get_or_insert_with(|| picture.now());
+        let reads = move || picture.brings(&folders, picture::WITHIN);
+        if tokio::task::spawn_blocking(reads).await.is_err() {
+            break;
+        }
+    }
+    looked
+}
+
+/// How often [`look_before_the_rules`] asks: for the folder of the session, for that of the list, and once more.
+const LOOKS_BEFORE_THE_RULES: usize = 3;
+
 /// How long each pass has to hear that nothing is at the folder of a session before it waits no more: two questions for it.
 const NOWHERE_FOR: Duration = Duration::from_secs(2 * picture::AGAIN.as_secs());
 
@@ -3540,9 +3594,7 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
         once_kept(hub, waiting, Hub::lost_quiet).await;
     }
     settle_rules(hub).await;
-    if let Some(Some(waiting)) = on_the_hub(hub, Hub::fall_due).await {
-        once_kept(hub, waiting, Hub::fell_due).await;
-    }
+    rules_answer(hub).await;
     // The groups that ended past the hold fold a step at a time, each step one turn at the
     // projections with the hub free while it works, and the job of each step's rows is waited for
     // outside both, behind the jobs of the hooks handed before it, before the next step
@@ -3715,17 +3767,23 @@ async fn asked(hub: Arc<Mutex<Hub<SqliteStore>>>, firing: Outside, seams: Arc<dy
 /// under no project (`defined/kept.rs`), at most once a minute. `rules` take their file again on the same
 /// thread, with no lock of the hub held, as they write their table, and what they say of it is said
 /// ([`scanned`]). It runs until the runtime of the serving ends;
-/// a scan that panicked ends it, and the panic is said as every panic is.
+/// a scan that panicked ends it, and the panic is said as every panic is, with what that means ([`no_more_scans`]).
 /// A home that is not the daemon's any more, as `stands` says, ends it as well ([`scanned_at_home`]).
+///
+/// A session that waits for the next scan, since its checkout is back (`defined/below.rs`), has it run at once, and the
+/// drain is woken behind it.
 async fn scan_on_the_clock(
     mut watching: Watching,
     stands: Stands,
+    drain: mpsc::SyncSender<()>,
     rules: Option<Arc<Rules>>,
     hub: Arc<Mutex<Hub<SqliteStore>>>,
     diagnostics: Diagnostics,
 ) {
     let mut first = true;
+    let rounds = watching.rounds();
     loop {
+        let mut is_wanted = false;
         // Also after a scan, since the list may hold the router from then on.
         let learns = |hub: &mut Hub<SqliteStore>| hub.learns_ahead();
         let learning = on_the_hub_where(&hub, Hub::asks_the_router, learns).await;
@@ -3735,7 +3793,11 @@ async fn scan_on_the_clock(
         // The rules that the person confirmed answer nothing before their folders are read, so the
         // first scan waits for no time.
         if !first {
-            Deadline::after(watching.due_in()).await;
+            let mut due = Deadline::after(watching.due_in());
+            tokio::select! {
+                () = &mut due => {}
+                () = rounds.wanted() => is_wanted = true,
+            }
         }
         let folders = on_the_hub(&hub, |hub| hub.folders_to_load())
             .await
@@ -3753,7 +3815,11 @@ async fn scan_on_the_clock(
                 scanned_at_home(&mut watching, folders.as_deref(), rules.as_deref(), &stands)?;
             Some((watching, scan))
         };
-        let Ok(Some((back, scan))) = tokio::task::spawn_blocking(job).await else {
+        let scanned = tokio::task::spawn_blocking(job).await;
+        if let Some(line) = scanned.as_ref().err().and_then(no_more_scans) {
+            diagnostics.say(line);
+        }
+        let Ok(Some((back, scan))) = scanned else {
             return;
         };
         watching = back;
@@ -3772,12 +3838,22 @@ async fn scan_on_the_clock(
         if let Some(defined) = defined {
             take_defined(&hub, defined).await;
         }
+        if is_wanted {
+            // The drain hands on what waited for this scan.
+            let _ = drain.try_send(());
+        }
         if std::mem::take(&mut first) {
             let _ = on_the_hub(&hub, Hub::folders_were_read).await;
             // An entry that went while no daemon ran was found as the hub was made.
             end_yeses(&hub).await;
         }
     }
+}
+
+/// What the daemon says where a scan ended by a panic, as none comes after it: `None` where the runtime ended it.
+fn no_more_scans(ended: &tokio::task::JoinError) -> Option<String> {
+    let line = "hive daemon: the scan of the definition files panicked, so no change of a file is read until the daemon starts again, and a session in a checkout that was gone and is back waits until then, but for a day at most, and has no project after that";
+    ended.is_panic().then(|| line.to_owned())
 }
 
 /// What a scan gives the hub.
@@ -5104,8 +5180,8 @@ fn before_the_lock(doors: &Doors, asking: &Owned, body: &[u8]) -> Option<AsRead>
         return None;
     }
     if let Some(harness) = (INPUTS.iter()).find_map(|path| asking.path.strip_prefix(path)) {
-        doors.looks(body);
-        return Some(doors.read_posted(harness, body));
+        let came = doors.looks(body);
+        return Some(doors.read_posted(harness, body).since(came));
     }
     doors.ready();
     None

@@ -206,6 +206,61 @@ fn a_session_behind_a_link_to_nothing_waits() {
     case.follows_for_the_search(all);
 }
 
+/// Many links lead to a share. The disk says of each that nothing is there, and then the share is there and hangs. Few of them
+/// are asked from then on. What the disk said before is no reason any more for any of them, asked or not, so whoever waits for
+/// one waits until the share answers. Once it says again that nothing is there, each has that reason again, in its turn, but for
+/// one that hangs on.
+#[test]
+fn what_a_share_said_before_it_hung_is_no_reason_for_any_of_its_folders() {
+    let share = "/Volumes/Share";
+    let case = Case::with(["/work/till"]);
+    let mut all = Vec::new();
+    for n in 0..3 * LATE {
+        let link = format!("/work/all/shop-{n}");
+        case.disk.leads(&link, &format!("{share}/shop-{n}"));
+        all.push(reported(&link));
+    }
+    let ends = || {
+        case.passes_by(AGAIN);
+        case.picture.pass();
+        case.has_told();
+        let ends = |of: &Reported| {
+            let known = case.picture.reported_or_not(of, None);
+            let unread = known.expect_err(REPORTED);
+            let why = unread.not.why.as_ref();
+            (unread.ends(), why.is_some_and(Why::leads_to_nothing))
+        };
+        all.iter().map(ends).collect::<Vec<_>>()
+    };
+    let is_gone = |one: &(EndsWith, bool)| *one == (EndsWith::WithADay, true);
+    let waits_on = |one: &(EndsWith, bool)| one.0 == EndsWith::WithAnAnswer;
+    let (gone, hangs) = (
+        Some(Does::GivesUp(io::ErrorKind::NotFound)),
+        Some(Does::Hangs),
+    );
+    case.disk.turns(share, gone);
+    let each_is_gone = || (0..4 * all.len()).any(|_| ends().iter().all(is_gone));
+    assert!(each_is_gone(), "the premise");
+    case.disk.turns(share, hangs);
+    // The first of them that are asked say so for all.
+    ends();
+    for minute in 0..150 {
+        assert!(ends().iter().all(waits_on), "{minute}: {REPORTED}");
+    }
+    // What stands first counts, so the share says it of each other one.
+    let one = format!("{share}/shop-3");
+    case.disk.turns(&one, hangs);
+    case.disk.turns(share, gone);
+    let but_one = |all: &Vec<_>| {
+        let mut others = all.iter().enumerate();
+        others.all(|(n, one)| if n == 3 { waits_on(one) } else { is_gone(one) })
+    };
+    assert!((0..4 * all.len()).any(|_| but_one(&ends())), "{REPORTED}");
+    case.disk.turns(&one, gone);
+    assert!(each_is_gone(), "{REPORTED}");
+    case.follows_for_the_search("/work/all");
+}
+
 /// A session runs in a folder that is there. The file of git in it names a repository behind a link, and nothing is where that
 /// leads. The disk said all that it knows: the session has its folder and no checkout, and does not wait for that drive.
 #[test]

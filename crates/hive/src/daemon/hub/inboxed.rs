@@ -3897,6 +3897,7 @@ fn spool(hubbed: &mut Hubbed, ms: u64, seed: u8, point: &str, more: &str, note: 
     assert_eq!(hubbed.hub.answer_kept(kept).status, 200, "{input}");
 }
 
+mod by_the_picture;
 mod confirmed;
 mod folders;
 mod launched;

@@ -21,10 +21,12 @@
 //!   folder one of no project, whatever stands above it.
 //!
 //! What cannot be read is told as nothing, and the person is asked.
+//!
+//! The answers of the rules are written by the writer of the log, which asks no disk. So a reader looks at the folder, at all
+//! that stands above it, and at what git names there ([`OfAPlace`]), and the writer asks what that one met (`inbox.rs`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -34,11 +36,20 @@ use hive_core::place::links::Stands;
 use hive_core::place::{Spelling, System};
 use hive_orch::inbox::confirm::list::{Checkout, Found, Git, Links, resolved};
 use hive_orch::inbox::confirm::place::Where;
-use hive_store::ingest::places::{Resolution, Resolve};
+use hive_registry::file::{Disk as FilesOnDisk, Files};
+use hive_store::ingest::places::{Disk, Resolution, Resolve};
+
+use super::super::picture::{Search, Searches};
 
 /// The most bytes that are read of a link of git: a path of the longest that Windows reads, with
 /// what stands before it.
-const LINK_MOST: u64 = 128 * 1024;
+const LINK_MOST: usize = 128 * 1024;
+
+/// The files, by which a link of git is read, and the folders.
+pub type By<'a> = (&'a dyn Files, &'a dyn Resolve);
+
+/// The disk of this node.
+pub const ON_DISK: By<'static> = (&FilesOnDisk, &Disk);
 
 /// The disk of one look at many folders, on which what stands at a path is asked once. Each folder is walked
 /// from its root one name at a time, and the thousands that a project file may name share most of that way.
@@ -125,11 +136,11 @@ fn ends_in_a_sign_that_goes(name: &OsStr) -> bool {
 }
 
 /// What stands at `path`, or `None` where no folder does.
-pub fn found(places: &dyn Resolve, path: &Path) -> Option<Found> {
-    let real = real(places, path)?;
+pub fn found(by: By<'_>, path: &Path) -> Option<Found> {
+    let real = real(by.1, path)?;
     Some(Found {
         real: text_of(&real)?,
-        gits: gits(places, &real),
+        gits: gits(by, &real),
     })
 }
 
@@ -137,34 +148,32 @@ pub fn found(places: &dyn Resolve, path: &Path) -> Option<Found> {
 /// it that holds `.git`. That is the checkout which holds the repository, or a worktree where the
 /// worktree and the repository name each other. `None` outside of every one, and where one of the links
 /// does not read or names something else.
-pub fn repository(places: &dyn Resolve, folder: &Path) -> Option<Checkout> {
+pub fn repository(by: By<'_>, folder: &Path) -> Option<Checkout> {
     let mut above = folder.ancestors();
-    checkout_at(
-        places,
-        above.find(|above| is_there(places, &above.join(".git")))?,
-    )
+    checkout_at(by, above.find(|above| is_there(by.1, &above.join(".git")))?)
 }
 
 /// Each `.git` that stands in the resolved `folder` or in one above it, the nearest first, by what it says. Each
 /// may name a path of thousands of names, so what stands on the way is asked once for all of them.
-pub fn gits(places: &dyn Resolve, folder: &Path) -> Vec<Git> {
+pub fn gits((files, places): By<'_>, folder: &Path) -> Vec<Git> {
     let places = &Once::new(places);
     let above = folder.ancestors();
     let above = above.filter(|at| is_there(places, &at.join(".git")));
-    above.map(|at| git_at(places, at)).collect()
+    above.map(|at| git_at((files, places), at)).collect()
 }
 
 /// What the `.git` says that stands in the resolved folder `at`: by both sides, by its own side alone, or
 /// nothing that anybody can read. What it names is resolved as far as it stands, since the repository may
 /// have been moved away, or may have forgotten the worktree, and one on another machine is told as it is
 /// written.
-fn git_at(places: &dyn Resolve, at: &Path) -> Git {
-    if let Some(checkout) = checkout_at(places, at) {
+fn git_at(by: By<'_>, at: &Path) -> Git {
+    let places = by.1;
+    if let Some(checkout) = checkout_at(by, at) {
         return Git::Both(checkout);
     }
     let link = at.join(".git");
     let names = real(places, &link).or_else(|| {
-        let text = line(places, &link)?;
+        let text = line(by, &link)?;
         let text = text.strip_prefix("gitdir: ")?;
         let named = named(at, text);
         let is_asked = named.is_some();
@@ -183,24 +192,25 @@ fn git_at(places: &dyn Resolve, at: &Path) -> Git {
 }
 
 /// The checkout at the resolved folder `checkout`, where it is one.
-fn checkout_at(places: &dyn Resolve, checkout: &Path) -> Option<Checkout> {
+fn checkout_at(by: By<'_>, checkout: &Path) -> Option<Checkout> {
     let link = checkout.join(".git");
-    match stands(places, &link) {
-        Stands::Folder => Checkout::whole(checkout, &real(places, &link)?),
-        Stands::File => worktree(places, checkout, &link),
+    match stands(by.1, &link) {
+        Stands::Folder => Checkout::whole(checkout, &real(by.1, &link)?),
+        Stands::File => worktree(by, checkout, &link),
         Stands::Nothing | Stands::Link(_) | Stands::Other => None,
     }
 }
 
 /// The worktree `checkout`, whose file `link` names the folder that git keeps of it in the repository,
 /// where that folder names the file back.
-fn worktree(places: &dyn Resolve, checkout: &Path, link: &Path) -> Option<Checkout> {
-    let names = named(checkout, line(places, link)?.strip_prefix("gitdir: ")?)?;
+fn worktree(by: By<'_>, checkout: &Path, link: &Path) -> Option<Checkout> {
+    let places = by.1;
+    let names = named(checkout, line(by, link)?.strip_prefix("gitdir: ")?)?;
     let names = real(places, &names)?;
-    let common = named(&names, &line(places, &names.join("commondir"))?)?;
+    let common = named(&names, &line(by, &names.join("commondir"))?)?;
     let common = real(places, &common)?;
     // The file itself is not resolved: a link in its place would name another one.
-    let back = named(&names, &line(places, &names.join("gitdir"))?)?;
+    let back = named(&names, &line(by, &names.join("gitdir"))?)?;
     let names_back = real(places, back.parent()?)?.join(back.file_name()?);
     let links = Links {
         names: &names,
@@ -235,27 +245,27 @@ pub struct Folders {
 impl Folders {
     /// Where a session asks that works in `folder`, as the disk says it now, or `None` where no folder
     /// stands there.
-    pub fn place(&self, places: &dyn Resolve, folder: &Path) -> Option<Where> {
-        Some(self.at(places, real(places, folder)?))
+    pub fn place(&self, by: By<'_>, folder: &Path) -> Option<Where> {
+        Some(self.at(by, real(by.1, folder)?))
     }
 
     /// As [`Folders::place`], and for a folder that is gone where a session would ask if somebody made it
     /// again, with nothing in it: below the nearest folder above it that stands. A session can take a folder
     /// away and make it again, so what the person is told of one does not go by whether it stands as they look.
-    pub fn place_once_made(&self, places: &dyn Resolve, folder: &Path) -> Option<Where> {
+    pub fn place_once_made(&self, by: By<'_>, folder: &Path) -> Option<Where> {
         let mut above = folder.ancestors();
-        let (above, stands) = above.find_map(|at| Some((at, real(places, at)?)))?;
+        let (above, stands) = above.find_map(|at| Some((at, real(by.1, at)?)))?;
         let below = folder.strip_prefix(above).ok()?;
         let folder = (below.iter()).fold(stands, |at, name| at.join(name));
-        Some(self.at(places, folder))
+        Some(self.at(by, folder))
     }
 
     /// Where a session asks that works in the resolved `folder`.
-    fn at(&self, places: &dyn Resolve, folder: PathBuf) -> Where {
-        let declares = self.declares(places, &folder);
+    fn at(&self, by: By<'_>, folder: PathBuf) -> Where {
+        let declares = self.declares(by.1, &folder);
         Where {
             declares: declares.map(|(at, project)| (at.to_owned(), project)),
-            gits: gits(places, &folder),
+            gits: gits(by, &folder),
             folder,
         }
     }
@@ -325,28 +335,36 @@ fn is_there(places: &dyn Resolve, path: &Path) -> bool {
 
 /// The one line of a link of git, without its end. Whoever writes in a repository can put a link in the place
 /// of the file, which could lead anywhere, so only a file is opened. They can put a FIFO there as well, whose
-/// open waits for a writer. So the open does not wait (`O_NONBLOCK`), and what was opened is asked again.
-fn line(places: &dyn Resolve, file: &Path) -> Option<String> {
+/// open waits for a writer. So the files are asked for it by its own name, which is not followed and not waited for
+/// ([`Files::read_here`]).
+fn line((files, places): By<'_>, file: &Path) -> Option<String> {
     if stands(places, file) != Stands::File {
         return None;
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW);
-    }
-    let held = options.open(file).ok()?;
-    if !held.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut text = String::new();
-    held.take(LINK_MOST + 1).read_to_string(&mut text).ok()?;
+    let text = files.read_here(file).ok()?;
+    let text = String::from_utf8(text)
+        .ok()
+        .filter(|text| text.len() <= LINK_MOST)?;
     let line = text.strip_suffix('\n').unwrap_or(&text);
     let line = line.strip_suffix('\r').unwrap_or(line);
-    let whole = text.len() as u64 <= LINK_MOST;
-    (whole && !line.contains(['\n', '\r', '\0'])).then(|| line.to_owned())
+    (!line.contains(['\n', '\r', '\0'])).then(|| line.to_owned())
+}
+
+/// The search for what stands at a folder and above it, for whoever asks where a session asks that works there
+/// ([`Folders::place`]), or what stands at a folder that the person confirmed ([`found`]). It asks for all that either may ask,
+/// whatever the files declare as it is made: they may declare something else once somebody asks.
+pub struct OfAPlace;
+
+impl Searches for OfAPlace {
+    fn search(&self, of: &Search, files: &dyn Files, places: &dyn Resolve) {
+        let Some(folder) = real(places, Path::new(of.folder().as_str())) else {
+            return;
+        };
+        for above in folder.ancestors() {
+            declares_itself(places, above);
+        }
+        gits((files, places), &folder);
+    }
 }
 
 fn text_of(path: &Path) -> Option<String> {
@@ -359,7 +377,6 @@ pub(crate) mod tests {
 
     use hive_core::id::RANDOM_BYTES;
     use hive_core::time::Timestamp;
-    use hive_store::ingest::places::Disk;
     use hive_store::ingest::places::disk::canonical;
     use hive_testkit::runner::home::Home;
 
@@ -414,7 +431,7 @@ pub(crate) mod tests {
 
         /// The common folder of the repository of `path` and its checkout.
         fn repository(&self, path: &str) -> Option<(PathBuf, PathBuf)> {
-            let found = repository(&Disk, &self.path(path))?;
+            let found = repository(ON_DISK, &self.path(path))?;
             Some((
                 found.of().common.clone().into(),
                 found.of().checkout.clone().into(),
@@ -561,19 +578,30 @@ pub(crate) mod tests {
         let away = work.path("shop/data");
         let watched = Watched::with_links_away(from_ref(&away));
         for path in [away.clone(), away.join("part").join("deep")] {
-            assert_eq!(found(&watched, &path), None, "{}", path.display());
+            assert_eq!(
+                found((&FilesOnDisk, &watched), &path),
+                None,
+                "{}",
+                path.display()
+            );
             assert_eq!(watched.asked_elsewhere(), Vec::<String>::new());
         }
         let shop = work.path("shop");
-        assert!(found(&watched, &shop).is_some(), "the folder around it");
+        assert!(
+            found((&FilesOnDisk, &watched), &shop).is_some(),
+            "the folder around it"
+        );
         // Nor for the folder of a session that works there, which no confirmation covers then.
         let folders = Folders::default();
-        assert_eq!(folders.place(&watched, &away.join("part")), None);
+        assert_eq!(
+            folders.place((&FilesOnDisk, &watched), &away.join("part")),
+            None
+        );
         assert_eq!(watched.asked_elsewhere(), Vec::<String>::new());
         // A link that leads to a folder of this node is followed as before.
         let near = work.path("near");
         link(&shop, &near);
-        let near = found(&watched, &near.join("src")).expect("a folder");
+        let near = found((&FilesOnDisk, &watched), &near.join("src")).expect("a folder");
         assert_eq!(Path::new(&near.real), shop.join("src"));
     }
 
@@ -612,8 +640,8 @@ pub(crate) mod tests {
     fn nobody_asks_for_a_machine_with_the_name_of_a_folder_of_git() {
         let watched = Watched::default();
         let shop = Path::new("/net/server.invalid/share/shop");
-        gits(&watched, shop);
-        repository(&watched, shop);
+        gits((&FilesOnDisk, &watched), shop);
+        repository((&FilesOnDisk, &watched), shop);
         Folders::default().declares(&watched, shop);
         let looked = watched.looked_at();
         let has = |path: &str| looked.iter().any(|one| one == path);
@@ -623,7 +651,7 @@ pub(crate) mod tests {
         );
         assert!(!has("/net/.git") && !has("/net/.hive"), "{looked:?}");
         assert!(!declares_itself(&watched, Path::new("/net")));
-        assert_eq!(gits(&watched, Path::new("/net")), []);
+        assert_eq!(gits((&FilesOnDisk, &watched), Path::new("/net")), []);
         assert_eq!(watched.asked_elsewhere(), Vec::<String>::new());
     }
 
@@ -654,16 +682,22 @@ pub(crate) mod tests {
         ] {
             work.linked("one", "one");
             let watched = Watched::with_links_away(from_ref(&away));
-            assert!(repository(&watched, &one).is_some(), "the premise");
+            assert!(
+                repository((&FilesOnDisk, &watched), &one).is_some(),
+                "the premise"
+            );
             work.file(&file, &text);
-            assert_eq!(repository(&watched, &one), None, "{file}");
-            assert_eq!(gits(&watched, &one), [says], "{file}");
+            assert_eq!(repository((&FilesOnDisk, &watched), &one), None, "{file}");
+            assert_eq!(gits((&FilesOnDisk, &watched), &one), [says], "{file}");
             assert_eq!(watched.asked_elsewhere(), Vec::<String>::new(), "{file}");
         }
         // The folder `.git` itself may be the link.
         let watched = Watched::with_links_away(&[work.path("shop/.git")]);
         let shop = work.path("shop");
-        assert_eq!(gits(&watched, &shop), [Git::None(shop.clone())]);
+        assert_eq!(
+            gits((&FilesOnDisk, &watched), &shop),
+            [Git::None(shop.clone())]
+        );
         assert_eq!(watched.asked_elsewhere(), Vec::<String>::new());
     }
 
@@ -677,9 +711,9 @@ pub(crate) mod tests {
             let (one, link) = (work.path("one"), work.path(&file));
             assert_eq!(work.repository("one"), work.of("one"), "the premise");
             let watched = Watched::with_links_away(from_ref(&link));
-            assert_eq!(line(&watched, &link), None, "{file}");
-            assert_eq!(repository(&watched, &one), None, "{file}");
-            gits(&watched, &one);
+            assert_eq!(line((&FilesOnDisk, &watched), &link), None, "{file}");
+            assert_eq!(repository((&FilesOnDisk, &watched), &one), None, "{file}");
+            gits((&FilesOnDisk, &watched), &one);
             assert_eq!(watched.asked_elsewhere(), Vec::<String>::new(), "{file}");
             // A link of the disk to a file that says the same, beside it on this node.
             #[cfg(unix)]
@@ -687,9 +721,9 @@ pub(crate) mod tests {
                 let beside = work.path("a file");
                 std::fs::rename(&link, &beside).expect("it moves");
                 std::os::unix::fs::symlink(&beside, &link).expect("a link of the test");
-                assert_eq!(line(&Disk, &link), None, "{file}");
-                assert!(line(&Disk, &beside).is_some(), "the premise: {file}");
-                assert_eq!(repository(&Disk, &one), None, "{file}");
+                assert_eq!(line(ON_DISK, &link), None, "{file}");
+                assert!(line(ON_DISK, &beside).is_some(), "the premise: {file}");
+                assert_eq!(repository(ON_DISK, &one), None, "{file}");
             }
         }
     }
@@ -737,8 +771,8 @@ pub(crate) mod tests {
             assert_eq!(work.repository("one"), work.of("one"), "the premise");
             work.file(&link, &text);
             let watched = Watched::default();
-            assert_eq!(repository(&watched, &one), None, "{link}");
-            assert_eq!(gits(&watched, &one), [own], "{link}");
+            assert_eq!(repository((&FilesOnDisk, &watched), &one), None, "{link}");
+            assert_eq!(gits((&FilesOnDisk, &watched), &one), [own], "{link}");
             let asked = watched.all_asked();
             assert!(!asked.is_empty(), "the premise: the folders of this node");
             let there = asked.iter().find(|path| path.contains("server"));
@@ -760,10 +794,15 @@ pub(crate) mod tests {
         let watched = Watched::default();
         for path in paths {
             assert!(path.is_dir(), "the premise: {}", path.display());
-            assert_eq!(found(&watched, &path), None, "{}", path.display());
+            assert_eq!(
+                found((&FilesOnDisk, &watched), &path),
+                None,
+                "{}",
+                path.display()
+            );
             assert_eq!(watched.all_asked(), Vec::<String>::new());
         }
-        assert!(found(&watched, &here.join("src")).is_some());
+        assert!(found((&FilesOnDisk, &watched), &here.join("src")).is_some());
     }
 
     /// Of a link of git no more is read than the longest path holds. What stands in a longer one is not known,
@@ -771,11 +810,11 @@ pub(crate) mod tests {
     #[test]
     fn a_link_that_is_longer_than_any_path_says_nothing() {
         let work = Work::new("place-longer");
-        let most = usize::try_from(LINK_MOST).expect("a length");
+        let most = LINK_MOST;
         for (bytes, reads) in [(most, true), (most + 1, false), (most + 9, false)] {
             let text = "a".repeat(bytes);
             work.file("a link", &text);
-            let read = line(&Disk, &work.path("a link"));
+            let read = line(ON_DISK, &work.path("a link"));
             assert_eq!(read.is_some(), reads, "a link of {bytes} bytes");
         }
     }
@@ -789,7 +828,10 @@ pub(crate) mod tests {
         work.file("one/.git", &format!("gitdir: {}\n", names.display()));
         let watched = Watched::default();
         let names: PathBuf = names.components().collect();
-        assert_eq!(gits(&watched, &one), [Git::own(&one, &names)]);
+        assert_eq!(
+            gits((&FilesOnDisk, &watched), &one),
+            [Git::own(&one, &names)]
+        );
         let asked = watched.all_asked();
         let way = work.path("shop").display().to_string();
         assert!(asked.contains(&way), "the premise: {asked:?}");
@@ -815,14 +857,14 @@ pub(crate) mod tests {
         // Each of them is told, the nearest first, also one that says nothing.
         work.file("shop/part/deep/.git", "no link\n");
         let both = |folder: &str| {
-            let checkout = repository(&Disk, &work.path(folder));
+            let checkout = repository(ON_DISK, &work.path(folder));
             Git::Both(checkout.expect("a checkout"))
         };
         let deep = work.path("shop/part/deep");
         let all = [Git::None(deep.clone()), both("shop/part"), both("shop")];
-        assert_eq!(gits(&Disk, &deep), all);
-        assert_eq!(gits(&Disk, &work.path("one/src")), [both("one")]);
-        assert_eq!(gits(&Disk, &work.path("beside")), []);
+        assert_eq!(gits(ON_DISK, &deep), all);
+        assert_eq!(gits(ON_DISK, &work.path("one/src")), [both("one")]);
+        assert_eq!(gits(ON_DISK, &work.path("beside")), []);
     }
 
     /// A worktree of which the repository says nothing any more still says itself whose it is, also once
@@ -833,30 +875,34 @@ pub(crate) mod tests {
         let one = work.path("one");
         let own = |names: &str| Git::own(&one, &work.path(names));
         let of_shop = own("shop/.git");
-        assert_ne!(gits(&Disk, &one), from_ref(&of_shop), "the premise: both");
+        assert_ne!(gits(ON_DISK, &one), from_ref(&of_shop), "the premise: both");
         let back = "shop/.git/worktrees/one/gitdir";
         work.file(back, "nowhere/.git\n");
-        assert_eq!(gits(&Disk, &one), from_ref(&of_shop), "the link back");
+        assert_eq!(gits(ON_DISK, &one), from_ref(&of_shop), "the link back");
         std::fs::remove_dir_all(work.path("shop/.git/worktrees")).expect("it goes");
-        assert_eq!(gits(&Disk, &one), from_ref(&of_shop), "it is forgotten");
+        assert_eq!(gits(ON_DISK, &one), from_ref(&of_shop), "it is forgotten");
         work.file("one/.git", "gitdir: ../shop/.git/worktrees/one\n");
-        assert_eq!(gits(&Disk, &one), from_ref(&of_shop), "a relative link");
+        assert_eq!(gits(ON_DISK, &one), from_ref(&of_shop), "a relative link");
         std::fs::rename(work.path("shop"), work.path("moved")).expect("it moves");
         assert_eq!(
-            gits(&Disk, &one),
+            gits(ON_DISK, &one),
             from_ref(&of_shop),
             "the repository moved"
         );
         let kept = work.path("shop/.git/worktrees/one").display().to_string();
         let kept = kept.replace('\\', "/");
         work.file("one/.git", &format!("gitdir: {kept}\n"));
-        assert_eq!(gits(&Disk, &one), [of_shop], "as git writes it on Windows");
+        assert_eq!(
+            gits(ON_DISK, &one),
+            [of_shop],
+            "as git writes it on Windows"
+        );
         work.file("one/.git", "gitdir: ../moved/.git/modules/one\n");
-        assert_eq!(gits(&Disk, &one), [own("moved/.git/modules/one")]);
+        assert_eq!(gits(ON_DISK, &one), [own("moved/.git/modules/one")]);
         // A link in the place of the `.git` names the folder to which it leads.
         std::fs::remove_file(one.join(".git")).expect("it goes");
         link(&work.path("moved/.git"), &one.join(".git"));
-        assert_eq!(gits(&Disk, &one), [own("moved/.git")]);
+        assert_eq!(gits(ON_DISK, &one), [own("moved/.git")]);
     }
 
     /// Whoever writes in a folder of their own writes one link and not the other.
@@ -956,7 +1002,7 @@ pub(crate) mod tests {
             crate::daemon::home::testing::fifo::make(&fifo);
             let (told, tells) = std::sync::mpsc::channel();
             let one = work.path("one");
-            std::thread::spawn(move || told.send(repository(&Disk, &one).is_none()));
+            std::thread::spawn(move || told.send(repository(ON_DISK, &one).is_none()));
             let none = tells.recv_timeout(std::time::Duration::from_secs(20));
             assert_eq!(none, Ok(true), "the daemon waits at the FIFO {link}");
         }
@@ -970,7 +1016,7 @@ pub(crate) mod tests {
         let work = Work::new("place-real");
         let shop = work.path("shop");
         link(&shop, &work.path("by-a-link"));
-        let by_a_link = found(&Disk, &work.path("by-a-link/src")).expect("a folder");
+        let by_a_link = found(ON_DISK, &work.path("by-a-link/src")).expect("a folder");
         assert_eq!(Path::new(&by_a_link.real), shop.join("src"));
         assert!(
             matches!(&by_a_link.gits[..], [Git::Both(of)] if Path::new(&of.of().checkout) == shop)
@@ -983,9 +1029,9 @@ pub(crate) mod tests {
             Some(real) if !cfg!(target_os = "linux") => assert_eq!(real, shop),
             Some(real) => panic!("{real:?} is another folder on this system"),
         }
-        assert!(found(&Disk, &work.path("gone")).is_none());
+        assert!(found(ON_DISK, &work.path("gone")).is_none());
         work.file("file", "no folder");
-        assert!(found(&Disk, &work.path("file")).is_none());
+        assert!(found(ON_DISK, &work.path("file")).is_none());
         // Windows alone takes a dot and a blank from the end of a name.
         for name in ["shop.", "shop "] {
             let beside = work.at.join(name);

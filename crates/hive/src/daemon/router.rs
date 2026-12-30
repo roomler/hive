@@ -46,7 +46,9 @@
 //! workspace in a run of the daemon (`Checkouts::below`): so a session that starts below a checkout, a
 //! worker in it, and a session that the start decides after a restart, before any hook made that
 //! checkout a root of the registry again, are each decided by the files of that checkout and never by a
-//! part of the files. The log names the folder, and a transcript may have named it before, so the
+//! part of the files. The pass asks no disk for that: it goes by the picture (`defined/below.rs`), and while nobody knows
+//! that checkout, or a folder that the files name, it decides nothing and is made again once somebody does
+//! ([`knows_more`]). The log names the folder, and a transcript may have named it before, so the
 //! writer reads the way to it anew, and asks for no folder on another machine: beside itself where the
 //! folder resolved when it was recorded, and on this node alone where it did not ([`Asks`]). It asks for
 //! none behind a link of a repository either, which a pull may have put there since. The
@@ -108,6 +110,8 @@ impl Routing {
                 shadow: Shadow::new(),
                 policies,
                 unknown: None,
+                unread: BTreeSet::new(),
+                is_read: false,
             })),
             spellings: files::spellings(),
         }
@@ -209,6 +213,41 @@ pub struct Writing {
     /// How many folders were known as they came ([`Came::count`]) at the last pass that decided nothing of a subject
     /// since nobody knew its folder, or `None` where there is no such subject.
     unknown: Option<usize>,
+    /// What the last pass did not know of the disk, so that it decided nothing of a subject.
+    unread: BTreeSet<Unread>,
+    /// Whether some of it came to be known since.
+    is_read: bool,
+}
+
+/// What a pass did not know of the disk.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(in crate::daemon) enum Unread {
+    /// The checkouts of a folder of the log, beside another.
+    Checkouts(Folder, Folder),
+    /// What the files define of the policies.
+    Policies,
+}
+
+impl Unread {
+    fn is_known(&self, checkouts: &dyn Checkouts) -> bool {
+        match self {
+            Self::Checkouts(folder, beside) => checkouts.knows_of_the_log(folder, beside),
+            Self::Policies => checkouts.known_policies().is_ok(),
+        }
+    }
+}
+
+/// Whether the disk answered since for something of which the last pass of `writing` knew nothing. The next pass asks again
+/// then ([`decisions`]). It asks no disk, and holds the lock of `writing` for no question.
+pub fn knows_more(writing: &Mutex<Writing>, checkouts: &dyn Checkouts) -> bool {
+    let of = || writing.lock().unwrap_or_else(PoisonError::into_inner);
+    let unread = of().unread.clone();
+    // Each is asked for, so that one pass of the picture brings them all.
+    let known = unread.iter().filter(|one| one.is_known(checkouts)).count();
+    if known > 0 {
+        of().is_read = true;
+    }
+    known > 0
 }
 
 impl fmt::Debug for Writing {
@@ -246,19 +285,12 @@ impl Asks<'_> {
     /// where one does. The log names the folder, so it is asked for through the links on its way as they
     /// are now: beside itself where it resolved when it was recorded, and otherwise on this node alone,
     /// since it was gone then, or a transcript named it. A link of a repository that took its place since is not
-    /// followed, and what is behind it is no root for the word of the log (`Moves::reaches`).
-    pub(in crate::daemon) fn ask(&self, place: &Place) {
+    /// followed, and what is behind it is no root for the word of the log (`Moves::reaches_by`).
+    pub(in crate::daemon) fn ask(&self, place: &Place) -> Result<(), Unread> {
         let here = Folder::new(".").expect("a folder");
         let beside = if place.resolved { &place.folder } else { &here };
-        let system = self.places.system();
-        let moves = self.checkouts.moves();
-        if moves.is_some_and(|moves| !moves.reaches(system, &place.folder, beside)) {
-            return;
-        }
-        let said = self.places.resolve_named(&place.folder, beside);
-        if let Some(folder) = said.resolved {
-            self.checkouts.below(&folder);
-        }
+        let asked = (self.checkouts).of_the_log(&place.folder, beside, self.places);
+        asked.map_err(|_| Unread::Checkouts(place.folder.clone(), beside.clone()))
     }
 }
 
@@ -273,6 +305,10 @@ impl Asks<'_> {
 /// decided of it. Once one more folder is known as it came, the writer forgets as after a change of a file, and asks
 /// again. So it does not matter whether the pass came before the hook that named the folder, or before the disk said
 /// where that one leads.
+///
+/// **Nothing is decided of a subject of whose files nobody knows yet**: neither where the checkouts of its folder are not
+/// known, as on a drive that is away, nor while a folder that the files name was not asked for. The writer asks again once
+/// that is known ([`knows_more`]).
 ///
 /// It gives the texts with the decisions that they write, which the caller gives back to the writer
 /// where it does not write the texts (`Shadow::unwritten`).
@@ -294,11 +330,17 @@ pub fn decisions(
         shadow,
         policies,
         unknown,
+        unread,
+        is_read,
     } = writing;
     // The count is read before any folder is asked for: one that comes to be known meanwhile makes the next pass ask.
     let known = checkouts.map_or(0, |recorded| recorded.came.count());
     if unknown.is_some_and(|before| before != known) {
         *unknown = None;
+        shadow.forget();
+    }
+    if std::mem::take(is_read) {
+        unread.clear();
         shadow.forget();
     }
     let decided = shadow.decide(ledger, &mut |facts| {
@@ -313,11 +355,19 @@ pub fn decisions(
             return OfRoutes::NoRoutes;
         };
         if let Some(place) = &place
-            && asked.insert(workspace)
+            && !asked.contains(&workspace)
         {
-            recorded.ask(place);
+            if let Err(not) = recorded.ask(place) {
+                unread.insert(not);
+                return OfRoutes::NoRoutes;
+            }
+            asked.insert(workspace);
         }
-        (recorded.checkouts.policies()).policy(facts, place.as_ref().map(|place| &place.folder))
+        let Ok(policies) = recorded.checkouts.known_policies() else {
+            unread.insert(Unread::Policies);
+            return OfRoutes::NoRoutes;
+        };
+        policies.policy(facts, place.as_ref().map(|place| &place.folder))
     });
     let texts = decided
         .iter()

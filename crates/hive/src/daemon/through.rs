@@ -52,7 +52,8 @@
 //! name, so what hangs on it is skipped and not taken for something else, and the daemon says what was
 //! left out, in the same words. The rules are asked about the input as it came all the same.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -77,7 +78,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::diagnostics::Diagnostics;
-use super::picture::{NotRead, Picture, Reported};
+use super::hub::Checkouts;
+use super::picture::{EndsWith, NotRead, Picture, Reported, Unread};
 use super::placing::came::Came;
 use super::ruled::{self, LaunchesNow};
 use super::stamp::Stamp;
@@ -115,6 +117,12 @@ pub(crate) struct JobDoor {
     is_of_a_session: bool,
     /// Whether the session waited long enough for a folder of which the disk says that nothing is there.
     is_over: bool,
+    /// When the look at the folder of the input began, where somebody looked.
+    came: Option<Timestamp>,
+    /// When the sessions began that the log does not hold ([`JobDoor::begin`]).
+    begun: Arc<OnceLock<BTreeMap<Folder, Timestamp>>>,
+    /// The sessions whose run the log holds ([`JobDoor::filed`]).
+    sessions: Arc<Mutex<Filed>>,
     /// The folder of the file out of which the input comes: a folder that the input names is asked for
     /// beside it alone. `None` for what a session says that runs on this node.
     file: Option<Folder>,
@@ -379,6 +387,9 @@ impl JobDoor {
             unknown: Arc::default(),
             is_of_a_session: false,
             is_over: false,
+            came: None,
+            begun: Arc::default(),
+            sessions: Arc::default(),
             file: None,
             said: None,
             unchecked: OnceLock::new(),
@@ -392,6 +403,12 @@ impl JobDoor {
         self
     }
 
+    /// This door, whose job notes in `filed` the sessions whose run the log holds.
+    fn noting(mut self, filed: &Arc<Mutex<Filed>>) -> Self {
+        self.sessions = Arc::clone(filed);
+        self
+    }
+
     /// This door, which asks `places` about the folders, and not the file system of this node.
     pub(crate) fn resolving(mut self, places: &Arc<dyn Resolve>) -> Self {
         self.places = Arc::clone(places);
@@ -402,7 +419,30 @@ impl JobDoor {
     pub(crate) fn seeing(mut self, picture: Option<&Picture>) -> Self {
         self.picture = picture.cloned();
         self.unknown = Arc::default();
+        self.begun = Arc::default();
         self
+    }
+
+    /// When the look at the folder of the input began, where somebody looked ([`Doors::looks`]).
+    pub(crate) fn came(&self) -> Option<Timestamp> {
+        self.came
+    }
+
+    /// Says that the log holds the run of the session that a harness calls `name`: nobody looks for its checkouts any more.
+    pub(crate) fn filed(&self, name: &str) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.takes(number_of(name));
+    }
+
+    /// Says when the sessions of the input began that the log does not hold, each by its folder as the log holds that. What was
+    /// read before counts for none of them: whoever makes a checkout and starts a session in it asks for what stands there now.
+    pub(crate) fn begin(&self, begun: BTreeMap<Folder, Timestamp>) {
+        let _ = self.begun.set(begun);
+    }
+
+    /// When the session of `folder`, as the log holds that, began, where it is one that the log does not hold.
+    pub(crate) fn began(&self, folder: &Folder) -> Option<Timestamp> {
+        self.begun.get()?.get(folder).copied()
     }
 
     /// This door for what a running session says of itself, as by a hook. The one folder that it names is the one in which its
@@ -416,6 +456,11 @@ impl JobDoor {
     pub(crate) fn past_its_wait(mut self, is_over: bool) -> Self {
         self.is_over = is_over;
         self
+    }
+
+    /// Whether nobody waits any more for what `unread` says.
+    pub(crate) fn is_past(&self, unread: &Unread) -> bool {
+        self.is_over && unread.ends() == EndsWith::WithADay
     }
 
     /// Whether everything is known that the job asked for through this door or a copy of it. What it made of the rest is
@@ -439,11 +484,12 @@ impl JobDoor {
     /// there still when one comes. A folder that the system gave up, or where nothing is, is placed by its text, as an input of
     /// that kind has nobody who waits for it.
     pub(crate) fn placed(&self, folder: &Folder) -> Result<Resolution, NotRead> {
+        let began = self.began(folder);
         let folder = self.real(folder);
         let said = match (&self.picture, &self.file) {
             (Some(picture), Some(file)) => {
                 let folder = Reported::in_a_transcript(folder.clone(), file.clone());
-                match picture.reported(&folder) {
+                match picture.reported_since(&folder, began) {
                     Ok(known) => known.given,
                     // The search of the ingest has no error: of such a folder it says that none is there.
                     Err(NotRead { why: Some(why), .. }) if why.is_of_the_disk() => {
@@ -454,13 +500,13 @@ impl JobDoor {
             }
             (Some(picture), None) if self.is_of_a_session => {
                 let folder = Reported::by_a_hook(folder.clone());
-                match picture.reported(&folder) {
+                match picture.reported_or_not(&folder, began) {
+                    // What it said last is of no account where nothing is there and nobody waits any more.
+                    Ok(known) if self.is_over && known.is_silent => Resolution::default(),
                     Ok(known) => known.given,
                     // The search of the ingest finds nothing there either.
-                    Err(NotRead { why: Some(why), .. }) if self.is_over && why.has_an_end() => {
-                        Resolution::default()
-                    }
-                    Err(not) => return Err(not),
+                    Err(unread) if self.is_past(&unread) => Resolution::default(),
+                    Err(unread) => return Err(unread.not),
                 }
             }
             (Some(picture), None) => picture.placed(folder)?.given,
@@ -814,8 +860,25 @@ impl JobDoor {
 
     /// The folder that the checkouts are asked about for `folder`, a folder as the log holds it: the one that
     /// came, and for one that a file names the one to which it leads beside that file, or `None` where it
-    /// may not be asked for or leads to none.
-    pub(crate) fn asked(&self, folder: &Folder) -> Option<Folder> {
+    /// may not be asked for or leads to none. A folder that is placed by its text ([`JobDoor::placed`]) is in none either.
+    ///
+    /// # Errors
+    ///
+    /// Where nobody knows it.
+    pub(crate) fn asked(&self, folder: &Folder) -> Result<Option<Reported>, NotRead> {
+        let real = self.real(folder);
+        Ok(match (&self.picture, &self.file) {
+            (Some(_), Some(file)) => (self.placed(folder)?.resolved)
+                .map(|_| Reported::in_a_transcript(real.clone(), file.clone())),
+            (Some(_), None) if self.is_over && self.placed(folder)?.resolved.is_none() => None,
+            (None, Some(_)) => (self.placed(folder)?.resolved).map(Reported::by_a_hook),
+            (_, None) => Some(Reported::by_a_hook(real.clone())),
+        })
+    }
+
+    /// The folder to which `folder` leads, a folder as the log holds it: the one that came, and for one that a file names the
+    /// one beside that file, where it leads to one.
+    pub(crate) fn leads_to(&self, folder: &Folder) -> Option<Folder> {
         match self.file {
             Some(_) => self.resolve(folder).resolved,
             None => Some(self.real(folder).clone()),
@@ -962,6 +1025,42 @@ pub struct Doors {
     launches: LaunchesNow,
     /// What is known of the disk, with the sessions that wait for it.
     folders: Option<(Picture, Arc<Mutex<Waits>>)>,
+    checkouts: Option<Arc<dyn Checkouts>>,
+    filed: Arc<Mutex<Filed>>,
+}
+
+/// The last sessions of which a job said that the log holds their run, by the numbers of their names, the oldest first.
+///
+/// The checkouts of each other one are looked for with each input. The first of them may open no run, as a status line that says
+/// nothing new, and the one that does is filed by what stands there as it comes.
+#[derive(Default)]
+struct Filed {
+    all: HashSet<u64>,
+    by_age: VecDeque<u64>,
+}
+
+/// How many of them are known. The checkouts of one that is forgotten are looked for once more.
+const FILED_MOST: usize = 4096;
+
+impl Filed {
+    fn takes(&mut self, session: u64) {
+        if !self.all.insert(session) {
+            return;
+        }
+        self.by_age.push_back(session);
+        if self.by_age.len() > FILED_MOST
+            && let Some(oldest) = self.by_age.pop_front()
+        {
+            self.all.remove(&oldest);
+        }
+    }
+}
+
+/// The number of the name that a harness gives a session.
+fn number_of(name: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// How long a hook waits for its folder. In a test it is as long as its own disk takes, so that no test
@@ -979,12 +1078,20 @@ impl Doors {
             said,
             launches,
             folders: None,
+            checkouts: None,
+            filed: Arc::default(),
         }
     }
 
     /// These doors, of a daemon whose jobs go by what the picture knows of the disk.
     pub(crate) fn seeing(mut self, folders: Option<(Picture, Arc<Mutex<Waits>>)>) -> Self {
         self.folders = folders;
+        self
+    }
+
+    /// These doors, which have the checkouts of a session that begins looked for too.
+    pub(crate) fn looking_for(mut self, checkouts: Option<Arc<dyn Checkouts>>) -> Self {
+        self.checkouts = checkouts;
         self
     }
 
@@ -996,26 +1103,47 @@ impl Doors {
     /// answers goes to the log at once, by what stands there now and not by what an earlier hook found. A harness waits
     /// meanwhile, so it is waited for [`LOOK`] at most, and not at all where the folder is known to give no answer. No lock
     /// is held.
-    pub(crate) fn looks(&self, input: &[u8]) {
+    ///
+    /// While the log does not hold the run of the session, the checkouts that hold its folder are looked for as well, in the same
+    /// time, as the run is filed by them. One that goes on has its project, and waits for its folder alone.
+    ///
+    /// It gives the time at which the look began, for an input that does not say when it was made.
+    pub(crate) fn looks(&self, input: &[u8]) -> Option<Timestamp> {
         #[derive(Deserialize)]
         struct Names {
             cwd: Option<Folder>,
+            #[serde(default)]
+            session_id: serde_json::Value,
             /// What the harness gave its status line, in the envelope of the command that posts it. In a hook it may be anything.
             #[serde(default)]
             status: serde_json::Value,
         }
 
-        let Some((picture, _)) = &self.folders else {
-            return;
-        };
-        let names = serde_json::from_slice(input).ok();
-        let folder = names.and_then(|names: Names| {
-            let of_the_status = || Folder::new(names.status["cwd"].as_str()?).ok();
-            names.cwd.or_else(of_the_status)
-        });
-        if let Some(folder) = folder.map(Reported::by_a_hook) {
-            picture.look_at(&folder, LOOK);
+        let (picture, _) = self.folders.as_ref()?;
+        let began = picture.now();
+        let names: Names = serde_json::from_slice(input).ok()?;
+        let of_the_status = || Folder::new(names.status["cwd"].as_str()?).ok();
+        let folder = names.cwd.or_else(of_the_status);
+        let folder = Reported::by_a_hook(folder?);
+        let session = [&names.session_id, &names.status["session_id"]];
+        let is_filed = session
+            .iter()
+            .find_map(|name| name.as_str())
+            .is_some_and(|name| {
+                let filed = self.filed.lock().unwrap_or_else(PoisonError::into_inner);
+                filed.all.contains(&number_of(name))
+            });
+        match &self.checkouts {
+            Some(checkouts) if !is_filed => {
+                picture.look_all_over(&folder, LOOK);
+                let known = || checkouts.is_known(&folder, Some(began));
+                picture.until((began, LOOK), known);
+            }
+            _ => {
+                picture.look_at(&folder, LOOK);
+            }
         }
+        Some(began)
     }
 
     /// Has the sanitizer make its matcher, so that the job of a text that comes next finds the values
@@ -1063,7 +1191,8 @@ impl Doors {
     /// The door of a job, once the values are known.
     fn door(&self) -> JobDoor {
         self.ready();
-        JobDoor::of(self.sanitizer.as_ref()).saying(&self.said)
+        let door = JobDoor::of(self.sanitizer.as_ref()).saying(&self.said);
+        door.noting(&self.filed)
     }
 }
 
@@ -1087,6 +1216,12 @@ pub struct AsRead {
 }
 
 impl AsRead {
+    /// The same of an input whose folder was looked at from `came` on ([`Doors::looks`]).
+    pub(crate) fn since(mut self, came: Option<Timestamp>) -> Self {
+        self.through.came = came;
+        self
+    }
+
     /// Reads `input` for the door of its job, by what the sanitizer knows now.
     pub(crate) fn of(mut through: JobDoor, input: &[u8]) -> Self {
         let masked = through.input(input);

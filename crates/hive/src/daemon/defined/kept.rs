@@ -468,10 +468,14 @@ fn has_its_file(files: &dyn Files, (home, person): Not<'_>, at: &Path) -> bool {
     repository_of(files, at, home, person).as_deref() == Some(at) && reads()
 }
 
-/// Notes that `checkout` is one again where it was gone with its folder and has a project file now ([`has_its_file`]),
-/// and says whether it was so.
+/// Whether `checkout` was gone with its folder and has a project file now ([`has_its_file`]).
+pub(super) fn is_back(since: &Since, files: &dyn Files, not: Not<'_>, checkout: &Path) -> bool {
+    went(since, checkout).is_some() && has_its_file(files, not, checkout)
+}
+
+/// Notes that `checkout` is one again where that is so ([`is_back`]), and says whether it was so.
 pub(super) fn came_back(since: &Since, files: &dyn Files, not: Not<'_>, checkout: &Path) -> bool {
-    let is_back = went(since, checkout).is_some() && has_its_file(files, not, checkout);
+    let is_back = is_back(since, files, not, checkout);
     if is_back {
         stands_again(since, checkout);
     }
@@ -837,7 +841,11 @@ pub(super) fn away(remembered: &Remembered) -> Arc<BTreeMap<PathBuf, Away>> {
 
 /// The kept checkout nearest above `folder` that the registry was not given yet.
 pub(super) fn nearest(remembered: &Remembered, folder: &Path) -> Option<PathBuf> {
-    let kept = locked(remembered);
+    nearest_of(&away(remembered), folder)
+}
+
+/// The same of those in `kept`.
+pub(super) fn nearest_of(kept: &BTreeMap<PathBuf, Away>, folder: &Path) -> Option<PathBuf> {
     let mut above = folder.ancestors();
     above
         .find(|above| kept.contains_key(*above))

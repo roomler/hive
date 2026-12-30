@@ -1,7 +1,8 @@
 //! What the jobs of the hub do with a session whose folder gives no answer (`waits.rs`).
 //!
 //! A job of the writer asks no disk. It goes by what was read last (`picture.rs`), and where nobody knows the folder of a
-//! session whose run it would open, the input waits in the place of the log. What is decided of it is decided before, as
+//! session whose run it would open, or the checkouts by which that run is filed (`defined/below.rs`), the input waits in the
+//! place of the log. What is decided of it is decided before, as
 //! ever, so whoever asked has an answer. A session that the log holds already waits for nothing: its run has its project,
 //! and only the record of a folder that nobody knows is left to a later input, where one comes.
 //!
@@ -14,13 +15,18 @@
 //! until the log holds what stood in it ([`InItsJob`]). No job that fails takes it away, for whatever reason, since the importer
 //! hands the lines again.
 //!
+//! **An answer counts from the moment on at which the session began.** A repository may be cloned, or a worktree added, and a
+//! session begins there at once, where a look a moment before found nothing. So its folder and its checkouts are looked at
+//! once more: before the job of its first hook, or behind the first look of the importer. A hook says when its session
+//! began by its stamp, and a transcript by its first line.
+//!
 //! A job that met such a folder in any other way fails, and the store takes back what it wrote ([`JobDoor::is_known`]).
 //! So nothing in the log rests on a folder of which nobody knows.
 //!
 //! **What was left is asked for in each pass of the drain** ([`Leaving::asks_again`]). An answer counts for a minute, and the
 //! importer asks for a transcript that rests once in twelve of its ticks, which take a minute and what each of them did. If
 //! nobody asked in between, the answer to its last look would be too old at each look, and the transcript would never be read. So
-//! what is known of the folder is no older than a pass whenever the importer comes. That ends once the lines were taken. It
+//! what is known of the folder and its checkouts is no older than a pass whenever the importer comes. That ends once the lines were taken. It
 //! ends too where no look of the importer came to them for [`FORGOTTEN_AFTER`] looks, as their file is gone or is not read any
 //! more. Where it comes back, the first look asks anew.
 
@@ -34,17 +40,19 @@ use hive_core::event::Event;
 use hive_core::event::workspace::Folder;
 use hive_core::id::{NodeId, RunId, SessionId};
 use hive_core::name::HarnessName;
+use hive_core::time::Timestamp;
 use hive_rules::sanitizer::rules::seen_in;
 use hive_store::contract::StoreError;
 use hive_store::ingest::Seen;
 use hive_store::projections::tree::Tree;
 
 use super::super::diagnostics::Diagnostics;
-use super::super::picture::{NotRead, Picture, Reported};
+use super::super::picture::{EndsWith, NotRead, Picture, Reported, Unread, WITHIN, Why};
+use super::super::router::{Writing, knows_more};
 use super::super::stamp::Stamp;
 use super::super::through::JobDoor;
 use super::super::waits::{Input, Kept, Life, Waits};
-use super::{Viewed, lock};
+use super::{Checkouts, Viewed, lock};
 use crate::import::importer::HEAD_TICKS;
 use crate::sanitizer::Known;
 
@@ -229,6 +237,8 @@ fn number_of_the_first(lines: &[u8]) -> u64 {
 pub struct Leaving {
     pub(super) folders: Folders,
     pub(super) viewed: Arc<Mutex<Viewed>>,
+    pub(super) checkouts: Option<Arc<dyn Checkouts>>,
+    pub(super) shadow: Arc<Mutex<Writing>>,
     pub(super) node: NodeId,
 }
 
@@ -251,6 +261,7 @@ impl Leaving {
         let of = Of {
             tree: &viewed.tree,
             through: &left.through,
+            checkouts: self.checkouts.as_deref(),
             node: self.node,
             runs: &left.runs,
         };
@@ -259,7 +270,8 @@ impl Leaving {
     }
 
     /// Begins a pass of the picture, as no scan goes by it: what the last pass was asked is read anew, and what nobody asks for
-    /// any more is forgotten. Each folder of what was left is asked for in it (the module doc). It waits for no disk.
+    /// any more is forgotten. Each folder of what was left is asked for in it, and its checkouts (the module doc). It waits
+    /// for no disk.
     pub fn asks_again(&self) {
         self.folders.picture.asks_again();
         let all = lock(&self.folders.left);
@@ -268,9 +280,46 @@ impl Leaving {
         for left in left {
             for folder in left.seen.iter().filter_map(|seen| here(seen, self.node)) {
                 let _ = left.through.placed(folder);
+                let _ = knows(self.checkouts.as_deref(), &left.through, folder);
             }
         }
     }
+
+    /// Whether the disk answered since for something that kept the last pass of the writer of shadow mode from a decision
+    /// ([`knows_more`]).
+    pub fn has_shadow_know_more(&self) -> bool {
+        let checkouts = self.checkouts.as_deref();
+        checkouts.is_some_and(|checkouts| knows_more(&self.shadow, checkouts))
+    }
+
+    /// Whether everything is known by which the run of a session is filed that waits in `folder` since `since`. What nobody
+    /// knows yet is waited for, for as long as the picture waits for an answer.
+    ///
+    /// # Errors
+    ///
+    /// The first thing of which nobody knows.
+    pub fn is_known(&self, folder: &Reported, since: Timestamp) -> Result<(), Unread> {
+        let Some(checkouts) = &self.checkouts else {
+            return Ok(());
+        };
+        let picture = &self.folders.picture;
+        let known = || checkouts.is_known(folder, Some(since));
+        picture.until((picture.now(), WITHIN), known);
+        known()
+    }
+}
+
+/// Whether the checkouts that hold `folder`, a folder as the log holds it, are known, for a session whose run is opened.
+fn knows(
+    checkouts: Option<&dyn Checkouts>,
+    through: &JobDoor,
+    folder: &Folder,
+) -> Result<(), NotRead> {
+    let (Some(checkouts), Some(asked)) = (checkouts, through.asked(folder)?) else {
+        return Ok(());
+    };
+    let known = checkouts.is_known(&asked, through.began(folder));
+    known.map_err(|unread| unread.not)
 }
 
 /// The folder of a session, where it is one of the node `node`. That of another is asked about by nobody.
@@ -294,14 +343,49 @@ pub(super) fn runs_of(events: &[Event]) -> Runs {
 pub(super) struct Of<'a> {
     pub(super) tree: &'a Tree,
     pub(super) through: &'a JobDoor,
+    pub(super) checkouts: Option<&'a dyn Checkouts>,
     pub(super) node: NodeId,
     pub(super) runs: &'a Runs,
 }
 
 impl Of<'_> {
-    /// Why nobody knows the folder of a session, where nobody does.
+    /// Says to the door when each session of `seen` began whose run the log does not hold ([`JobDoor::begin`]). `since` says it
+    /// of a session. Where two begin in one folder, what was read before the later one counts for neither.
+    pub(super) fn begin(&self, seen: &[Seen], since: impl Fn(SessionId) -> Option<Timestamp>) {
+        let mut begun = BTreeMap::new();
+        for one in seen.iter().filter(|one| !self.is_filed(one.session)) {
+            if let Some(((folder, _), since)) = one.folder.as_ref().zip(since(one.session)) {
+                let known = begun.entry(folder.clone()).or_insert(since);
+                *known = since.max(*known);
+            }
+        }
+        self.through.begin(begun);
+    }
+
+    /// Says to the door which sessions of `seen` have a run that the log holds, or gets with the events of this input.
+    pub(super) fn files(&self, seen: &[Seen]) {
+        let is_filed =
+            |one: &&Seen| self.is_filed(one.session) || self.runs.contains_key(&one.session);
+        for one in seen.iter().filter(is_filed) {
+            self.through.filed(one.harness_id.as_str());
+        }
+    }
+
+    /// Why nobody knows the folder of a session, where nobody does, or for one whose run the job opens the checkouts by which
+    /// that is filed.
     fn unknown(&self, seen: &Seen) -> Option<NotRead> {
-        self.through.placed(here(seen, self.node)?).err()
+        self.unknown_of(seen, self.is_filed(seen.session))
+    }
+
+    /// The same of a session whose run the log holds, or held, where `is_filed`.
+    fn unknown_of(&self, seen: &Seen, is_filed: bool) -> Option<NotRead> {
+        let folder = here(seen, self.node)?;
+        let known = self.through.placed(folder).map(drop);
+        let known = known.and_then(|()| match is_filed {
+            true => Ok(()),
+            false => knows(self.checkouts, self.through, folder),
+        });
+        known.err()
     }
 
     /// The folder of a session as its input named it.
@@ -319,7 +403,7 @@ impl Of<'_> {
     /// Whether the log holds the run of the session: the one that the input names, or that the ingest opens around it. Where no event
     /// is made of the input it names none, and Hive may have launched the session into one of another id. A launch alone says
     /// nothing where the input names a run: that of a session which never began holds none.
-    fn is_filed(&self, session: SessionId) -> bool {
+    pub(super) fn is_filed(&self, session: SessionId) -> bool {
         match self.runs.get(&session) {
             Some(run) => self.tree.run(*run).is_some(),
             None => self.tree.run(RunId::derived(session)).is_some() || self.tree.launched(session),
@@ -476,11 +560,30 @@ impl Folders {
         }
     }
 
-    /// Whether the disk says of the folder for which a session waits what gives its wait an end (`waits.rs`).
-    fn has_an_end(&self, folder: &str) -> bool {
+    /// Why a session waits that began at `since` in `folder`: that of the folder, or of the checkouts that hold it. It waits for
+    /// neither where both are known by now.
+    fn waits_for(
+        &self,
+        checkouts: Option<&dyn Checkouts>,
+        folder: &str,
+        since: Timestamp,
+    ) -> Option<Unread> {
         let folder = Folder::new(folder.to_owned()).map(Reported::by_a_hook);
-        let known = folder.map(|folder| self.picture.reported(&folder));
-        matches!(known, Ok(Err(NotRead { why: Some(why), .. })) if why.has_an_end())
+        let (folder, since) = (folder.ok()?, Some(since));
+        let known = self.picture.reported_or_not(&folder, since).map(drop);
+        let known = known.and_then(|()| {
+            checkouts.map_or(Ok(()), |checkouts| checkouts.is_known(&folder, since))
+        });
+        known.err()
+    }
+
+    /// Whether the folder for which a session waits answers, so that it waits for the checkouts that hold it.
+    fn is_there(&self, folder: &str) -> bool {
+        let folder = Folder::new(folder.to_owned()).map(Reported::by_a_hook);
+        matches!(
+            folder.map(|folder| self.picture.reported(&folder)),
+            Ok(Ok(_))
+        )
     }
 
     /// Keeps an input of a session that waits. One whose wait has an end loses nothing, and one that is posted goes behind what waits
@@ -490,6 +593,7 @@ impl Folders {
         waits: &mut Waits,
         (harness, session): (&str, SessionId),
         mut input: Input,
+        checkouts: Option<&dyn Checkouts>,
     ) -> Result<Kept, StoreError> {
         let behind = |own| {
             let behind = waits.behind(session);
@@ -499,16 +603,26 @@ impl Folders {
         input.said.order = kept.or(input.said.order.map(behind));
         let input = &input;
         let waits_for = waits.folder_of(session);
-        let has_an_end = self.has_an_end(waits_for.as_ref().unwrap_or(&input.said.folder));
-        let kept = if has_an_end {
+        let folder = waits_for.as_ref().unwrap_or(&input.said.folder);
+        let since = waits.since(session).unwrap_or(input.stamp.at);
+        let unread = self.waits_for(checkouts, folder, since);
+        let is_told = |unread: &Unread| unread.not.why.as_ref().is_some_and(Why::is_gone_or_broken);
+        let is_nowhere = unread.as_ref().is_some_and(is_told);
+        let is_for_a_day = unread.is_some_and(|unread| unread.ends() == EndsWith::WithADay);
+        let kept = if is_for_a_day {
             waits.keep_past_the_bound((harness, session), input)
         } else {
             waits.keep((harness, session), input)
         };
         if waits_for.is_none() && matches!(kept, Ok(Kept::Waits)) {
-            self.said.say(if has_an_end {
+            self.said.say(if is_nowhere {
                 format!(
                     "hive daemon: nothing is at the folder of session {session}, or its disk is broken. It may come back, so what comes of it waits for a day at most"
+                )
+            } else if self.is_there(&input.said.folder) {
+                let at_most = if is_for_a_day { ", or after a day" } else { "" };
+                format!(
+                    "hive daemon: nobody knows yet which checkout the folder of session {session} is in, so what comes of it waits and goes to the log once that is known{at_most}"
                 )
             } else {
                 format!(
@@ -557,7 +671,7 @@ impl Folders {
             goes_on(seen, of);
             return Ok(None);
         };
-        let kept = self.keeps_one(&mut waits, (harness, session), input(folder)?)?;
+        let kept = self.keeps_one(&mut waits, (harness, session), input(folder)?, of.checkouts)?;
         let lost = waits.lost(session);
         drop(waits);
         if lost == 1 && kept == Kept::Lost {
@@ -589,11 +703,12 @@ impl Folders {
     ) -> bool {
         let waits = lock(&self.waits);
         let is_left = |one: &&Seen| {
-            let is_known = of.unknown(one).is_none();
+            let is_filed = of.is_filed(one.session) || filed.contains(&one.session);
+            let is_known = of.unknown_of(one, is_filed).is_none();
             if waits.holds(one.session) {
                 return true;
             }
-            if of.is_filed(one.session) || filed.contains(&one.session) {
+            if is_filed {
                 !is_known && !of.is_recorded(one) && !of.is_silent(one)
             } else {
                 !is_known || before.contains(&one.session)
@@ -613,6 +728,7 @@ impl Folders {
         harness: &str,
         events: &mut Vec<Event>,
         input: impl Fn(String, Life) -> Input,
+        checkouts: Option<&dyn Checkouts>,
     ) -> Result<(), StoreError> {
         let mut waits = lock(&self.waits);
         let sessions: BTreeSet<_> = events.iter().filter_map(|event| event.session).collect();
@@ -622,7 +738,7 @@ impl Folders {
             };
             let of_it = events.iter().filter(|event| event.session == Some(session));
             let input = input(folder, Life::of(of_it));
-            self.keeps_one(&mut waits, (harness, session), input)?;
+            self.keeps_one(&mut waits, (harness, session), input, checkouts)?;
             events.retain(|event| event.session != Some(session));
         }
         Ok(())

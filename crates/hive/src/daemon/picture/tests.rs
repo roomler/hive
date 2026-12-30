@@ -364,6 +364,51 @@ impl Resolve for Played {
     }
 }
 
+/// A picture of `disk`, the files and the places of a test, which waits for each answer until its [`bell`] rings.
+pub(in crate::daemon) fn over(
+    disk: (Arc<dyn Files>, Arc<dyn Resolve>),
+    person: Person,
+    clock: &SimulatedClock,
+) -> Picture {
+    let bounds = Bounds {
+        within: SOON,
+        is_late_at_once: Arc::new(|_| false),
+    };
+    let reads: Reads = Arc::new(|_, _, _| ());
+    Picture::within(disk, reads, person, Arc::new(clock.clone()), bounds)
+}
+
+/// Waits until nothing at all is read by `picture`.
+pub(in crate::daemon) fn is_at_rest(picture: &Picture) {
+    let of = &picture.of;
+    let state = lock(&of.state);
+    let waited = (of.came).wait_timeout_while(state, SOON, |state| state.out() > 0);
+    let (_state, waited) = waited.unwrap_or_else(PoisonError::into_inner);
+    assert!(!waited.timed_out(), "something is read still: {RULES}");
+}
+
+/// What a disk of a test calls where it hangs, with the folders for which it does: each of them that `picture` reads takes too
+/// long then, and nobody waits for real time.
+pub(in crate::daemon) type Bell = Box<dyn Fn(&dyn Fn(&Path) -> bool) + Send + Sync>;
+
+pub(in crate::daemon) fn bell(picture: &Picture) -> Bell {
+    let of = Arc::downgrade(&picture.of);
+    Box::new(move |hangs| {
+        let Some(of) = of.upgrade() else {
+            return;
+        };
+        let mut state = lock(&of.state);
+        for (place, folder) in state.under_way() {
+            if hangs(&folder) {
+                state.is_late(place, of.clock.now());
+            }
+        }
+        of.start(&mut state);
+        drop(state);
+        of.came.notify_all();
+    })
+}
+
 /// A picture of a played disk, with the clock of its daemon. In the end it holds that no question went out with a link on
 /// its path, so each test that has links holds it.
 pub(in crate::daemon) struct Case {
@@ -447,6 +492,11 @@ impl Case {
     /// Waits until nothing at all is read.
     pub(in crate::daemon) fn is_at_rest(&self) {
         self.until(|state| state.out() == 0);
+    }
+
+    /// Waits until each reading that is out hangs, and is late.
+    pub(in crate::daemon) fn has_told(&self) {
+        self.until(|state| state.in_time() == 0);
     }
 
     /// Waits until each reading that is out hangs at its first question to something in `folder`.
@@ -2691,6 +2741,41 @@ fn what_is_known_below_a_quiet_folder_is_silent() {
     case.pass(folders[..MISSES].iter().map(String::as_str));
     assert_eq!(case.silent(), ["/work"], "{RULES}");
     assert_eq!(are_silent(), folders.len(), "{RULES}");
+}
+
+/// Somebody kept what he made while a folder was silent. That does not last where the folder answered since he began, also before he
+/// asked for it, nor where only the one above it is quiet and another place there gives an answer.
+#[test]
+fn a_silence_ends_with_the_first_answer() {
+    let folders: Vec<String> = (0..4 * MISSES).map(|n| format!("/work/shop-{n}")).collect();
+    let case = Case::with(folders.iter().map(String::as_str));
+    let without_one = |folder: &String, mut silence: Silence| {
+        let of = Search::lies(named(Path::new(folder)), None);
+        case.picture.is_without(&mut silence, &of);
+        silence
+    };
+    // By the one that answered last the disk is asked whether the quiet one is back. Nobody asks for the other one.
+    let (last, other) = (&folders[4 * MISSES - 1], &folders[2 * MISSES]);
+    let without = |silence: Silence| without_one(last, silence);
+    let before = case.picture.silence();
+    for folder in &folders {
+        case.placed(folder);
+        case.is_at_rest();
+    }
+    assert!(!case.picture.is_still(&without(before)), "{RULES}");
+    case.disk.turns("/work", Some(Does::Hangs));
+    case.pass(folders[..MISSES].iter().map(String::as_str));
+    assert_eq!(case.silent(), ["/work"], "{RULES}");
+    let silences = [last, other].map(|folder| without_one(folder, case.picture.silence()));
+    for silence in &silences {
+        assert!(case.picture.is_still(silence), "{RULES}");
+    }
+    case.disk.turns("/work", None);
+    case.is_at_rest();
+    assert_eq!(case.silent(), [""; 0], "{RULES}");
+    for silence in &silences {
+        assert!(!case.picture.is_still(silence), "{RULES}");
+    }
 }
 
 /// Every reader that may stay with a late place has one when somebody asks for a new folder below a quiet one. The quiet

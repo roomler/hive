@@ -222,6 +222,9 @@ impl World {
             Question::Reported(folder) => {
                 (folder.file()).map_or(By::Given, |file| By::File(file.clone()))
             }
+            Question::Search(search) => {
+                (search.beside()).map_or(By::Given, |beside| By::File(beside.clone()))
+            }
             Question::Resolve(_) | Question::Canonical(_) => By::Given,
             Question::Items(_)
             | Question::Entries(_)
@@ -392,6 +395,8 @@ impl<'a> Steps<'a> {
         match question {
             Question::Resolve(folder) | Question::Named(folder, _) => self.resolves(folder, by),
             Question::Reported(folder) => self.resolves(folder.folder(), by),
+            // It is made behind the reading (`Reading::ends`), and not here.
+            Question::Search(_) => Err("a search is no question of a walk".into()),
             Question::Stands(path) => Ok(match self.itself(Path::new(path), by)? {
                 Itself::Not(end) => Came::Ended(end),
                 Itself::Is(at, stood) => said(Answer::Stands(self.as_the_ingest(
