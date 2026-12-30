@@ -37,7 +37,7 @@
 //! Where a line is not known nothing is given, and whoever asks hands out nothing
 //! ([`super::line::NotKnown`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use hive_core::handle::Handle;
 use hive_core::id::ProjectId;
@@ -229,38 +229,57 @@ fn on<T>(list: &[T], says: impl FnOnce() -> bool) -> Option<bool> {
 }
 
 /// The patterns that cover exactly the handles that both lists cover, each once: those of each list
-/// that lie within one of the other. A repository may hold long lists, so each pattern is looked up by
-/// the folders above it, and not compared with every other.
+/// that lie within one of the other. A repository may hold long lists, so each pattern is looked up
+/// ([`Patterns`]), and not compared with every other.
 fn both(one: &[HandlePattern], other: &[HandlePattern]) -> Vec<HandlePattern> {
-    let (one_has, other_has) = (texts(one), texts(other));
+    let (one_has, other_has) = (Patterns::of(one), Patterns::of(other));
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    let of_one = one.iter().filter(|one| is_covered(one, &other_has));
-    let of_other = other.iter().filter(|one| is_covered(one, &one_has));
+    let of_one = one.iter().filter(|one| other_has.cover(one));
+    let of_other = other.iter().filter(|one| one_has.cover(one));
     let both = of_one.chain(of_other);
     both.filter(|one| seen.insert(one.as_str()))
         .cloned()
         .collect()
 }
 
-/// The texts of a list, in which [`is_covered`] looks a pattern up.
-pub(super) fn texts(of: &[HandlePattern]) -> BTreeSet<String> {
-    of.iter().map(|one| one.as_str().to_owned()).collect()
+/// A list of patterns in which a pattern is found by two look-ups, however many folders lie above it.
+pub(super) struct Patterns<'a> {
+    /// The patterns that are one handle.
+    handles: HashSet<&'a str>,
+    /// The folders of the others with the `/` at their end, in their order, without each that lies in
+    /// another one of them.
+    folders: Vec<&'a str>,
 }
 
-/// Whether a pattern is within one of a list, as [`is_within`] says.
-pub(super) fn is_covered(pattern: &HandlePattern, list: &BTreeSet<String>) -> bool {
-    let text = pattern.as_str();
-    let mut above = text.strip_suffix("/*").unwrap_or(text);
-    if list.contains(text) {
-        return true;
-    }
-    while let Some((folder, _)) = above.rsplit_once('/') {
-        if list.contains(&format!("{folder}/*")) {
-            return true;
+impl<'a> Patterns<'a> {
+    pub(super) fn of(list: &'a [HandlePattern]) -> Self {
+        let (mut handles, mut all) = (HashSet::new(), Vec::new());
+        for one in list {
+            match one.as_str().strip_suffix('*') {
+                Some(folder) => all.push(folder),
+                None => _ = handles.insert(one.as_str()),
+            }
         }
-        above = folder;
+        all.sort_unstable();
+        // What lies in a folder comes right after it in this order.
+        let mut folders: Vec<&str> = Vec::new();
+        for one in all {
+            if !folders.last().is_some_and(|last| one.starts_with(last)) {
+                folders.push(one);
+            }
+        }
+        Self { handles, folders }
     }
-    false
+
+    /// Whether a pattern is within one of the list, as [`is_within`] says.
+    pub(super) fn cover(&self, pattern: &HandlePattern) -> bool {
+        let text = pattern.as_str();
+        // A folder that holds the text comes before it, and what comes between the two lies in that folder
+        // too. No folder of the list lies in another, so it is the last one before the text.
+        let before = self.folders.partition_point(|folder| *folder <= text);
+        let nearest = before.checked_sub(1).map(|last| self.folders[last]);
+        nearest.is_some_and(|folder| text.starts_with(folder)) || self.handles.contains(text)
+    }
 }
 
 /// Whether every handle that `inner` covers is covered by `outer`. Two patterns of which neither is
