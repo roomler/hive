@@ -60,12 +60,12 @@ async function meant(tab: Tab, ask: string): Promise<void> {
 
 /** Whether the question stands over the page as it did, with the focus in it. */
 function stands(tab: Tab, ask: string): Promise<boolean> {
-  return tab.run(`(() => { const dialog = document.querySelector(${JSON.stringify(ask)}); return dialog !== null && dialog.matches(":modal") && dialog.contains(document.activeElement); })()`);
+  return tab.run((ask) => { const dialog = document.querySelector(ask); return dialog !== null && dialog.matches(":modal") && dialog.contains(document.activeElement); }, ask);
 }
 
 /** The box of an element, in whole pixels, or nothing where the page has none. */
 function boxOf(tab: Tab, selector: string): Promise<number[] | null> {
-  return tab.run(`(() => { const box = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect(); return box === undefined ? null : [box.left, box.top, box.width, box.height].map(Math.round); })()`);
+  return tab.run((selector) => { const box = document.querySelector(selector)?.getBoundingClientRect(); return box === undefined ? null : [box.left, box.top, box.width, box.height].map(Math.round); }, selector);
 }
 
 test("the person stops and pauses a session that needs them, from the keyboard and the mouse, and the page says what the daemon said", async () => {
@@ -120,7 +120,7 @@ test("the person stops and pauses a session that needs them, from the keyboard a
       await tab.click(button(1));
       await tab.wait(`${ask} > .send > button:not([aria-disabled])`);
       const at = await boxOf(tab, ask);
-      await tab.run(`(() => { const row = document.querySelector('.cockpit .needs li[data-id="${place}"]'); const list = row.parentElement; const next = row.nextSibling; row.remove(); list.insertBefore(row, next); return null; })()`);
+      await tab.run((at) => { const row = document.querySelector(at)!; const list = row.parentElement!; const next = row.nextSibling; row.remove(); list.insertBefore(row, next); }, `.cockpit .needs li[data-id="${place}"]`);
       assert.equal(await stands(tab, ask), true, "a row that moves takes nothing from the question");
       assert.deepEqual(await boxOf(tab, ask), at);
       await tab.press("Escape");
@@ -153,7 +153,7 @@ test("the person stops and pauses a session that needs them, from the keyboard a
       // An engine that closes the dialog by itself, as on a second Esc, closes the question.
       await tab.click(button(1));
       await tab.wait(ask);
-      await tab.run(`document.querySelector(${JSON.stringify(ask)}).close()`);
+      await tab.run((ask) => document.querySelector<HTMLDialogElement>(ask)!.close(), ask);
       await tab.wait(CLOSED);
 
       // The person who leaves the page with a question open finds none when they come back.
@@ -162,7 +162,7 @@ test("the person stops and pauses a session that needs them, from the keyboard a
       const address = await tab.run<string>("location.pathname + location.search");
       await tab.run('history.pushState(null, "", "/ui/graph"); window.dispatchEvent(new PopStateEvent("popstate"))');
       await tab.wait("body:not(:has(.cockpit))");
-      await tab.run(`history.pushState(null, "", ${JSON.stringify(address)}); window.dispatchEvent(new PopStateEvent("popstate"))`);
+      await tab.run((to) => { history.pushState(null, "", to); window.dispatchEvent(new PopStateEvent("popstate")); }, address);
       await tab.wait(row);
       assert.deepEqual(await tab.texts(`${ask} > p`), [], "nothing is asked behind the page");
 
@@ -321,7 +321,7 @@ async function goes(agent: "developer-1" | "coordinator", open: boolean, then: (
       await tab.wait(`${ask} > .send > button:not([aria-disabled])`);
       // Its place depends on nothing in the row: a figure that grows moves its answer nowhere.
       const placed = await boxOf(tab, `${ask} > .send > button`);
-      await tab.run(`(() => { document.querySelector('.cockpit .runs tr[data-id="${before.id}"] td.state').textContent = "WAITING 100h00m for a long time"; return null; })()`);
+      await tab.run((state) => { document.querySelector(state)!.textContent = "WAITING 100h00m for a long time"; }, `.cockpit .runs tr[data-id="${before.id}"] td.state`);
       assert.deepEqual(await boxOf(tab, `${ask} > .send > button`), placed);
       await tab.size(320, 800);
       assert.deepEqual(await tab.overflow(ask, `${ask} button`), [], "an open question wraps within its window");

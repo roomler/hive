@@ -59,16 +59,16 @@ async function meant(tab: Tab, control: string, press: () => Promise<void>): Pro
  * ends where the last of what is read stands behind the foot of the dialog. It gives how many pixels of
  * the last line the foot hides then, by where both stand, whatever the fonts of the system are. */
 async function reads(tab: Tab, short = false): Promise<number> {
-  return tab.run(`(async () => {
-    const body = document.querySelector(${JSON.stringify(`${OPEN} > .body`)});
+  return tab.run(async ([open, short]) => {
+    const body = document.querySelector(open)!;
     const rests = () => new Promise((done) => requestAnimationFrame(() => setTimeout(done, 400)));
-    const hides = () => [...body.querySelectorAll(":is(.words > p, .cut, .missing)")].at(-1).getBoundingClientRect().bottom - body.getBoundingClientRect().bottom;
-    const end = ${short} ? hides() + body.scrollTop - 4 : body.scrollHeight - body.clientHeight;
+    const hides = () => [...body.querySelectorAll(":is(.words > p, .cut, .missing)")].at(-1)!.getBoundingClientRect().bottom - body.getBoundingClientRect().bottom;
+    const end = short ? hides() + body.scrollTop - 4 : body.scrollHeight - body.clientHeight;
     for (let top = 0; top < end; top += Math.max(12, body.clientHeight - 48)) { body.scrollTop = top; await rests(); }
     body.scrollTop = end;
     await rests();
     return hides();
-  })()`);
+  }, [`${OPEN} > .body`, short]);
 }
 
 /** The item that waits. `leaves` takes it from every later read of the inbox and lets the log go on, so that
@@ -82,6 +82,11 @@ interface Waits {
   leaves: () => Promise<void>;
   turns: (state: string, answer?: object) => Promise<void>;
   now: () => Promise<number>;
+}
+
+/** What `turns` leaves in the page, as far as a flow changes it there. */
+interface Turned {
+  turned: { answer: { went: { kind: string; event?: string } } };
 }
 
 /** Runs `then` on the Cockpit with an item that waits, where every read of it says of it what `words`
@@ -125,14 +130,14 @@ async function onItem(words: string, then: (tab: Tab, item: Waits) => Promise<vo
       }
       const { item } = found;
       const leaves = async (): Promise<void> => {
-        await tab.run(`globalThis.left = ${JSON.stringify(item)}; null`);
+        await tab.run((left) => { Object.assign(globalThis, { left }); }, item);
         assert.ok(later.length > 0, "the log goes on after the item was raised");
         for (const after of later.splice(0)) await running.release?.(after);
       };
       const turned = found;
       const turns = async (state: string, answer: object | null = state === "taken" ? BY_RULE : null): Promise<void> => {
-        await tab.run(`globalThis.turned = ${JSON.stringify({ ...turned, state, answer })}; null`);
-        await tab.run(`globalThis.left = ${JSON.stringify(item)}; null`);
+        await tab.run((turned) => { Object.assign(globalThis, { turned }); }, { ...turned, state, answer });
+        await tab.run((left) => { Object.assign(globalThis, { left }); }, item);
         after += 7;
         assert.ok(after < later[0]!, "the log goes on after the item was raised");
         await running.release?.(after);
@@ -221,7 +226,7 @@ test("the person answers an item with an option and in words, and puts it aside,
 
     // Words of the person's own, which stand where an option is chosen, and are sent with their lines.
     const field = `${OPEN} .own textarea`;
-    const written = (): Promise<string> => tab.run(`document.querySelector(${JSON.stringify(field)}).value`);
+    const written = (): Promise<string> => tab.run((field) => document.querySelector<HTMLTextAreaElement>(field)!.value, field);
     const opens = async (): Promise<void> => {
       await tab.click(button(1));
       await tab.wait(field);
@@ -236,7 +241,7 @@ test("the person answers an item with an option and in words, and puts it aside,
     assert.equal(await written(), "no", "no word is lost");
     // A number alone reads as an option, and Enter begins a line of the words.
     const own = `${OPEN} .own .send > button`;
-    await tab.run(`document.querySelector(${JSON.stringify(field)}).select(); null`);
+    await tab.run((field) => document.querySelector<HTMLTextAreaElement>(field)!.select(), field);
     await tab.press("2");
     await tab.wait(`${OPEN} .own .why:not(:empty)`);
     await tab.waitFor((why) => /^A number alone reads as an option\./.test(document.querySelector(why)?.textContent ?? ""), `${OPEN} .own .why`);
@@ -279,9 +284,9 @@ test("a permission is allowed once each line of its command rested in sight, in 
     const sends = (): number => commands(tab).length;
     /** Where the top of each button that sends stands in the body of the dialog. */
     const places = (): Promise<number[]> =>
-      tab.run(`(() => { const body = document.querySelector(${JSON.stringify(`${OPEN} > .body`)}); const top = body.getBoundingClientRect().top - body.scrollTop; return [...body.querySelectorAll(".send > button")].map((each) => Math.round(each.getBoundingClientRect().top - top)); })()`);
+      tab.run((open) => { const body = document.querySelector(open)!; const top = body.getBoundingClientRect().top - body.scrollTop; return [...body.querySelectorAll(".send > button")].map((each) => Math.round(each.getBoundingClientRect().top - top)); }, `${OPEN} > .body`);
     /** Where the foot of the dialog begins. */
-    const foot = (): Promise<number> => tab.run(`document.querySelector(${JSON.stringify(`${OPEN} > .foot`)}).getBoundingClientRect().top`);
+    const foot = (): Promise<number> => tab.run((foot) => document.querySelector(foot)!.getBoundingClientRect().top, `${OPEN} > .foot`);
     // The least ones are those of a page that is zoomed to 400 and to 300 percent.
     for (const [width, height] of [[320, 180], [427, 240], [390, 500], [1280, 300]] as const) {
       const at = `${width} by ${height}`;
@@ -291,7 +296,7 @@ test("a permission is allowed once each line of its command rested in sight, in 
       const before = sends();
       const stood = await places();
       const footed = await foot();
-      const shows = await tab.run<string[]>(`[...document.querySelectorAll(${JSON.stringify(`${OPEN} > .foot > p:not(.hidden)`)})].filter((one) => one.textContent !== "" && getComputedStyle(one).visibility === "visible").map((one) => one.className)`);
+      const shows = await tab.run((lines) => [...document.querySelectorAll(lines)].filter((one) => one.textContent !== "" && getComputedStyle(one).visibility === "visible").map((one) => one.className), `${OPEN} > .foot > p:not(.hidden)`);
       assert.deepEqual(shows, ["alarm more"], `the foot shows one sentence, over the room of the longest, ${at}`);
       // The keys reach the yes before the end of the command was in sight, and it sends nothing.
       for (let step = 0; step < 6 && (await tab.focused()).name !== "Answer 1"; step += 1) await tab.press("Tab");
@@ -304,7 +309,7 @@ test("a permission is allowed once each line of its command rested in sight, in 
       assert.equal(sends(), before, `nothing is sent before the end was in sight, ${at}`);
 
       // The focus brought the texts around the yes into sight, so the reading begins again at the top.
-      await tab.run(`document.querySelector(${JSON.stringify(`${OPEN} > .body`)}).scrollTop = 0`);
+      await tab.run((body) => { document.querySelector(body)!.scrollTop = 0; }, `${OPEN} > .body`);
       await tab.size(width, height + 20);
       await tab.size(width, height);
       await tab.run("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(null))))");
@@ -321,7 +326,7 @@ test("a permission is allowed once each line of its command rested in sight, in 
       await tab.wait(`${option(1)}[aria-disabled=true]`);
       await tab.size(width, height);
       await reads(tab);
-      await tab.run(`document.querySelector(${JSON.stringify(option(1))}).focus(); null`);
+      await tab.run((yes) => document.querySelector<HTMLElement>(yes)!.focus(), option(1));
       await meant(tab, option(1), () => tab.press("Enter"));
       assert.equal(sends(), before + 1, at);
     }
@@ -329,7 +334,7 @@ test("a permission is allowed once each line of its command rested in sight, in 
     await tab.size(320, 180);
     await tab.click(`${row} > button:nth-of-type(1)`);
     await tab.wait(option(2));
-    await tab.run(`document.querySelector(${JSON.stringify(option(2))}).focus(); null`);
+    await tab.run((no) => document.querySelector<HTMLElement>(no)!.focus(), option(2));
     await meant(tab, option(2), () => tab.press("Enter"));
     assert.deepEqual(await tab.run("globalThis.bodies"), [0, 0, 0, 0, 1]);
   });
@@ -339,12 +344,12 @@ test("what is open stands where its row moves in the list, a permission whose wo
   await onItem(`${permission(1)} item.said.question.cut = true;`, async (tab, item) => {
     const row = rowOf(item.id);
     const place = `.cockpit .needs li[data-id="${item.id}"]`;
-    const stands = (): Promise<boolean> => tab.run(`(() => { const dialog = document.querySelector(${JSON.stringify(OPEN)}); return dialog !== null && dialog.matches(":modal") && dialog.contains(document.activeElement); })()`);
+    const stands = (): Promise<boolean> => tab.run((open) => { const dialog = document.querySelector(open); return dialog !== null && dialog.matches(":modal") && dialog.contains(document.activeElement); }, OPEN);
     await tab.click(`${row} > button:nth-of-type(1)`);
     await tab.wait(option(1));
     assert.deepEqual(await tab.texts(`${OPEN} .options .send > button`), ["Answer 2"], "the yes is offered nowhere");
     // The row moves in the list, as where the order of the inbox changes.
-    await tab.run(`(() => { const row = document.querySelector('${place}'); const list = row.parentElement; const next = row.nextSibling; row.remove(); list.insertBefore(row, next); return null; })()`);
+    await tab.run((at) => { const row = document.querySelector(at)!; const list = row.parentElement!; const next = row.nextSibling; row.remove(); list.insertBefore(row, next); }, place);
     assert.equal(await stands(), true);
 
     await meant(tab, option(1), () => tab.click(option(1)));
@@ -368,7 +373,7 @@ test("an item that was answered loses its buttons where it stands, says so, and 
     const place = `.cockpit .panel.needs li[data-id="${item.id}"]`;
     const names = `${row} > button`;
     assert.deepEqual(await tab.texts(names), ["Answer", "Put aside"]);
-    await tab.run(`(() => { document.querySelector(${JSON.stringify(names)}).focus(); return null; })()`);
+    await tab.run((names) => document.querySelector<HTMLElement>(names)!.focus(), names);
     assert.match((await tab.focused()).name, /^Answer the item of /);
     await item.turns("answered");
     await tab.wait(`${place}:has(.answer > .gone)`);
@@ -387,7 +392,7 @@ test("an answered item whose session may wait takes a refusal in the place of a 
     const place = `.cockpit .panel.needs li[data-id="${item.id}"]`;
     const yes = { event: "019af463-8f9b-7961-8203-040506070898", by: { kind: "person", person: "019af463-8f9b-7961-8203-040506070897" }, at: new Date(await item.now()).toISOString(), choice: 0, went: { kind: "on_its_way" } };
     /** The answer comes as far as `word`, and no event says so. */
-    const comes = (word: string): Promise<unknown> => tab.run(`globalThis.turned.answer.went.kind = ${JSON.stringify(word)}; null`);
+    const comes = (word: string): Promise<unknown> => tab.run((kind) => { (globalThis as unknown as Turned).turned.answer.went.kind = kind; }, word);
     const only = (words: string): Promise<unknown> => tab.waitFor(([of, want]) => document.querySelector(of)?.textContent === want, [`${OPEN} .only`, words] as const);
     await item.turns("answered", yes);
     await tab.waitFor((of) => [...document.querySelectorAll(of)].some((note) => note.textContent === "on its way to the session"), `${place} > .note`);
@@ -441,7 +446,7 @@ test("a refusal that came after the session had the yes is told under the list o
     await says(tab, "The item is put aside.");
     await says(tab, `The answer is sent. ${TELLS}`);
     assert.deepEqual(await tab.texts(`${row} > button:not(.gone)`), ["Answer", "Put aside", "Put away"]);
-    await tab.run(`globalThis.turned.answer.went = { kind: "earlier", event: ${JSON.stringify(yes.event)} }; null`);
+    await tab.run((event) => { (globalThis as unknown as Turned).turned.answer.went = { kind: "earlier", event }; }, yes.event);
     const late = "The session had your yes before this refusal, and goes on by it.";
     // The row leaves, and the words stand at the foot of the panel as an alarm, until the person puts them away.
     await tab.wait(`.cockpit .panel.needs:not(:has(li[data-id="${item.id}"]))`);
@@ -463,7 +468,7 @@ for (const [width, height] of [[1280, 1000], [360, 1200]] as const) {
       const place = `.cockpit .panel.needs li[data-id="${item.id}"]`;
       /** Where the button with these words stands, in the page. */
       const box = (words: string): Promise<{ x: number; y: number }> =>
-        tab.run(`(() => { const { x, y } = [...document.querySelectorAll(${JSON.stringify(`${place} .steer > button`)})].find((one) => one.textContent === ${JSON.stringify(words)}).getBoundingClientRect(); return { x: x + scrollX, y: y + scrollY }; })()`);
+        tab.run(([buttons, words]) => { const { x, y } = [...document.querySelectorAll(buttons)].find((one) => one.textContent === words)!.getBoundingClientRect(); return { x: x + scrollX, y: y + scrollY }; }, [`${place} .steer > button`, words]);
       const places = async (): Promise<{ x: number; y: number }[]> => [await box("Answer"), await box("Put aside"), await box("Stop"), await box("Pause")];
       /** The places as seen from the first of them: a line that the row says above them moves all alike. */
       const from = (all: { x: number; y: number }[]): number[][] => all.map(({ x, y }) => [Math.round(x - all[0]!.x), Math.round(y - all[0]!.y)]);
@@ -529,7 +534,7 @@ test("one key that scrolls to the end of a long item frees no answer, what Hive 
 
     // The view goes to the top before the size changes: at the end of the item, where the key left it, that end
     // could rest in sight anew before the first scroll of the reading.
-    await tab.run(`document.querySelector(${JSON.stringify(`${OPEN} > .body`)}).scrollTop = 0`);
+    await tab.run((body) => { document.querySelector(body)!.scrollTop = 0; }, `${OPEN} > .body`);
     await tab.size(390, 520);
     await reads(tab, true);
     assert.equal(await tab.attribute(option(1), "aria-disabled"), "true", "that words are missing stands behind the foot");
@@ -542,7 +547,7 @@ test("one key that scrolls to the end of a long item frees no answer, what Hive 
 
     // The person who leaves the page with an item open finds none when they come back.
     const address = await tab.run<string>("location.pathname + location.search + location.hash");
-    const goes = (to: string): Promise<unknown> => tab.run(`history.pushState(null, "", ${JSON.stringify(to)}); window.dispatchEvent(new PopStateEvent("popstate"))`);
+    const goes = (to: string): Promise<unknown> => tab.run((to) => { history.pushState(null, "", to); window.dispatchEvent(new PopStateEvent("popstate")); }, to);
     await goes("/ui/graph");
     await tab.wait("body:not(:has(.cockpit))");
     await goes(address);
