@@ -309,7 +309,8 @@ const POINTED = /^[\s\u2500-\u257f]*[\u276f>]/;
  * several rows has it, without white space and in lower case, and the rows from the question on. Null where
  * the screen shows a row that is the header alone more than once or not at all, where no line opens the
  * question right above it, and where anything else than the description and the one row of the command stands
- * between it and the question.
+ * between it and the question. So a question of which the description is so long that its header has left the
+ * screen is none that the canary answers.
  * @param {string} plain the text of the screen, as [`plainOf`] gives it
  * @param {Screen} screen
  * @returns {{ command: string, description: string, rows: string[] } | null}
@@ -808,10 +809,11 @@ function callsIn(file) {
  * On Windows an end by a signal from outside gives a code and no signal, and the tree ends with the
  * pseudo-terminal all the same: that of `hive-pty` by its own job object, and that of the stand-in
  * of the tests by the job in which Node starts the harness under it.
- * A widening flag is refused before anything starts ([`widening`]).
+ * A widening flag is refused before anything starts ([`widening`]). `started` is given the process of the
+ * pseudo-terminal before the session writes or reads, so that a test sees what goes in and comes out.
  * @param {{ pty: Command, harness: string, args: string[], cwd: string, env: Record<string, string>,
  *   recording: string, cap: number, read: () => Promise<Reading>, prompts: Prompt[], clock: Clock,
- *   bounds?: Partial<typeof BOUNDS>, screens?: Screen[], own?: (words: string) => boolean, force?: (child: import("node:child_process").ChildProcess) => void,
+ *   bounds?: Partial<typeof BOUNDS>, screens?: Screen[], own?: (words: string) => boolean, started?: (child: import("node:child_process").ChildProcess) => void, force?: (child: import("node:child_process").ChildProcess) => void,
  *   loose?: Set<string> }} plan
  * @returns {Promise<Ending>}
  */
@@ -824,6 +826,7 @@ export async function run(plan) {
   const screens = plan.screens ?? SCREENS;
   const hooks = path.join(plan.recording, "hooks.jsonl");
   const child = spawn(plan.pty.program, [...plan.pty.args, "--columns", String(SIZE.columns), "--rows", String(SIZE.rows), "--cwd", plan.cwd, "--", plan.harness, ...plan.args], { cwd: plan.cwd, env: plan.env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  plan.started?.(child);
   const started = clock.now();
   const screen = screenOfSize(SIZE);
   let heard = started;

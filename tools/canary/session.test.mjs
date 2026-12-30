@@ -2,14 +2,14 @@
 // No model and no harness: a session runs the stand-in harness under the stand-in pseudo-terminal
 // of fixtures/stand-in/, and Hive's commands are a stand-in too. A test that waits for those
 // processes looks again after each short pause, within a bound of the real clock that the test
-// gives the session.
+// gives the session, or gives it a clock that goes on only while the stand-in waits for a key.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { flags, widening, prompts, guard, capOfEach, screenOf, answerOf, waitingCall, shows, statusLineCost, run, expectedKinds, nextKey, screenWords, seenOf, NIGHT_CAP, SESSION_CAP, MARGIN, WIDENING, SCREENS, BOUNDS, COMMAND, REFUSALS, STILL, UNDESCRIBED, UNSEEN_ENDS } from "./session.mjs";
+import { byForce, flags, widening, prompts, guard, capOfEach, screenOf, answerOf, waitingCall, shows, statusLineCost, run, expectedKinds, nextKey, screenWords, seenOf, NIGHT_CAP, SESSION_CAP, MARGIN, WIDENING, SCREENS, BOUNDS, COMMAND, REFUSALS, SEND_PAUSE, STILL, TICK, UNDESCRIBED, UNSEEN_ENDS } from "./session.mjs";
 import { benchAt, environment, FOLDERS, READ_FILE, COUNTED_FILE } from "./bench.mjs";
 import { wrapped, shellWord, transcriptOf, sessionOf } from "./record.mjs";
 import { killIfRunning } from "./fixtures/kill.mjs";
@@ -53,15 +53,82 @@ const alive = (/** @type {number} */ pid) => {
 const within = (temporary) => ({ exists: (p) => !path.relative(temporary, p).startsWith("..") && fs.existsSync(p), real: (p) => fs.realpathSync.native(p) });
 
 /**
+ * A clock for a session whose stand-in is a real process, so that no bound of the session depends on how
+ * fast the machine is. A wait of the session lasts until the stand-in rests: it waits for a key, has taken
+ * all that the session wrote, and all that it drew has come to the session. Only then the time goes on, by
+ * the length of the wait. So however late the stand-in draws or the session looks, no time passes between a
+ * key and what the stand-in draws at it. Once the input is ended the time stands until the pseudo-terminal
+ * has ended. A stand-in that does not rest within two minutes of the real clock fails the session,
+ * and the clock ends the pseudo-terminal first, which would keep the tests running.
+ * `started` is given the pseudo-terminal, and `sent` holds what the session wrote, each with how long after the
+ * last text of the screen it did. Where `late` is given, its file is made once its time has passed since the
+ * stand-in asked for the second command, and the time then stands until the stand-in has done what it does at it.
+ * @param {string} log the file to which the stand-in says that it rests
+ * @param {{ file: string, time: number } | null} late
+ */
+function movedClock(log, late) {
+  let [now, drawn, wrote, got] = [0, 0, 0, 0];
+  /** @type {import("node:child_process").ChildProcess | undefined} */
+  let child;
+  let over = false;
+  /** When the stand-in asked again, and how often it had rested when the file was made. */
+  let asked = Infinity;
+  let before = 0;
+  /** @type {{ keys: string, after: number }[]} */
+  const sent = [];
+  const started = (/** @type {import("node:child_process").ChildProcess} */ of) => {
+    child = of;
+    child.on("exit", () => (over = true));
+    child.on("error", () => (over = true));
+    child.stdout?.on("data", (text) => {
+      got += text.length;
+      drawn = now;
+    });
+    const { stdin } = child;
+    const write = stdin?.write.bind(stdin);
+    if (stdin && write) stdin.write = /** @type {any} */ ((/** @type {string} */ keys) => {
+      wrote += keys.length;
+      sent.push({ keys, after: now - drawn });
+      return write(keys);
+    });
+  };
+  const rests = () => {
+    if (child?.stdin?.writableEnded || !fs.existsSync(log)) return false;
+    // A line may be half written when it is read.
+    const lines = fs.readFileSync(log, "utf8").split("\n").slice(0, -1).map((line) => JSON.parse(line));
+    if (asked === Infinity && lines.some((line) => line.event === "asked again")) asked = now;
+    const said = lines.filter((line) => line.event === "rests");
+    if (late && before === 0 && now - asked >= late.time) {
+      before = said.length;
+      fs.writeFileSync(late.file, "");
+    }
+    return said.length > before && said.at(-1).took === wrote && said.at(-1).wrote === got;
+  };
+  const after = async (/** @type {number} */ ms) => {
+    const until = Date.now() + 120_000;
+    do {
+      await CLOCK.after(1);
+      if (Date.now() < until) continue;
+      child?.kill("SIGKILL");
+      throw new Error(`the stand-in does not rest: the session wrote ${wrote} characters and got ${got}`);
+    } while (!over && !rests());
+    now += ms;
+  };
+  return { clock: { now: () => now, after }, started, sent };
+}
+
+/**
  * A session on a bench of its own under a temporary folder of the test: the settings of setup for
  * the stand-in of Hive, wrapped by the recorder, the stand-in harness in `mode`, and its log. Where
  * `loose` is given, the session is given it, and a session that throws gives what it threw as
- * `failed`, with no ending.
+ * `failed`, with no ending. With `moved` the session goes by a clock of its own ([`movedClock`]), `took` is
+ * the time of that clock, and `sent` what it says of the keys; `late` goes by that clock alone. With `stands`
+ * the real time stands for the session once it ends the pseudo-terminal by force, until that has ended.
  * @param {import("node:test").TestContext} t
  * @param {{ mode: string, script?: import("./session.mjs").Prompt[], bounds?: Partial<typeof BOUNDS>, cap?: number,
  *   read?: (bench: import("./bench.mjs").Bench) => Promise<import("./session.mjs").Reading>, deaf?: boolean, more?: string[], command?: string,
  *   again?: string, againCall?: string, againAt?: "answer", late?: number, allowed?: boolean, redraw?: string, screens?: import("./session.mjs").Screen[], own?: (words: string, log: () => any[]) => boolean, loose?: Set<string>,
- *   leaves?: number, exits?: number, drawLate?: number, moves?: boolean, stuck?: boolean, deafFor?: number, refused?: string, clock?: import("./session.mjs").Clock }} how
+ *   leaves?: number, exits?: number, drawLate?: number, moves?: boolean, stuck?: boolean, refused?: string, moved?: boolean, stands?: boolean }} how
  */
 async function sitting(t, how) {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "canary-session-"));
@@ -78,9 +145,13 @@ async function sitting(t, how) {
   fs.writeFileSync(files.mcp, '{ "mcpServers": {} }\n');
   const log = path.join(temporary, "stand-in.jsonl");
   const hiveLog = path.join(temporary, "hive.jsonl");
-  const env = { ...environment(process.env, bench, { harness: true, key: KEY }), STAND_IN_MODE: how.mode, STAND_IN_LOG: log, STAND_IN_HIVE_LOG: hiveLog, ...(how.deaf ? { STAND_IN_PTY_DEAF: "1" } : {}), ...(how.leaves ? { STAND_IN_PTY_LEAVES: String(how.leaves) } : {}), ...(how.exits ? { STAND_IN_EXIT: String(how.exits) } : {}), ...(how.command ? { STAND_IN_COMMAND: how.command } : {}), ...(how.again ? { STAND_IN_AGAIN: how.again } : {}), ...(how.againCall ? { STAND_IN_AGAIN_CALL: how.againCall } : {}), ...(how.againAt ? { STAND_IN_AGAIN_AT: how.againAt } : {}), ...(how.late ? { STAND_IN_AGAIN_LATE: String(how.late) } : {}), ...(how.allowed ? { STAND_IN_ALLOWED: "1" } : {}), ...(how.redraw ? { STAND_IN_REDRAW: how.redraw } : {}), ...(how.drawLate ? { STAND_IN_DRAW_LATE: String(how.drawLate) } : {}), ...(how.moves ? { STAND_IN_MOVES: "1" } : {}), ...(how.stuck ? { STAND_IN_STUCK: "1" } : {}), ...(how.deafFor ? { STAND_IN_DEAF_FOR: String(how.deafFor) } : {}), ...(how.refused ? { STAND_IN_REFUSED: how.refused } : {}) };
+  const env = { ...environment(process.env, bench, { harness: true, key: KEY }), STAND_IN_MODE: how.mode, STAND_IN_LOG: log, STAND_IN_HIVE_LOG: hiveLog, ...(how.deaf ? { STAND_IN_PTY_DEAF: "1" } : {}), ...(how.leaves ? { STAND_IN_PTY_LEAVES: String(how.leaves) } : {}), ...(how.exits ? { STAND_IN_EXIT: String(how.exits) } : {}), ...(how.command ? { STAND_IN_COMMAND: how.command } : {}), ...(how.again ? { STAND_IN_AGAIN: how.again } : {}), ...(how.againCall ? { STAND_IN_AGAIN_CALL: how.againCall } : {}), ...(how.againAt ? { STAND_IN_AGAIN_AT: how.againAt } : {}), ...(how.late ? { STAND_IN_AGAIN_LATE: path.join(temporary, "late") } : {}), ...(how.allowed ? { STAND_IN_ALLOWED: "1" } : {}), ...(how.redraw ? { STAND_IN_REDRAW: how.redraw } : {}), ...(how.drawLate ? { STAND_IN_DRAW_LATE: String(how.drawLate) } : {}), ...(how.moves ? { STAND_IN_MOVES: "1" } : {}), ...(how.stuck ? { STAND_IN_STUCK: "1" } : {}), ...(how.refused ? { STAND_IN_REFUSED: how.refused } : {}) };
   const status = path.join(bench.recording, "status-line.jsonl");
   const read = how.read ?? (async () => ({ statusLine: statusLineCost(fs.existsSync(status) ? fs.readFileSync(status, "utf8") : ""), hive: null }));
+  const moved = how.moved ? movedClock(log, how.late ? { file: path.join(temporary, "late"), time: how.late } : null) : null;
+  /** @type {number | null} */
+  let stood = null;
+  const stands = { now: () => stood ?? Date.now(), after: CLOCK.after };
   const started = Date.now();
   /** @type {import("./session.mjs").Ending | null} */
   let ending = null;
@@ -97,7 +168,12 @@ async function sitting(t, how) {
       cap: how.cap ?? SESSION_CAP,
       read: () => read(bench),
       prompts: how.script ?? prompts({ file: READ_FILE, second: COUNTED_FILE }),
-      clock: how.clock ?? CLOCK,
+      clock: moved?.clock ?? stands,
+      force: how.stands ? (child) => {
+        stood = Date.now();
+        byForce(child);
+      } : undefined,
+      started: moved?.started,
       bounds: { ...AMPLE, ...how.bounds },
       screens: how.screens,
       own: how.own && ((words) => how.own?.(words, () => linesOf(log)) ?? false),
@@ -110,7 +186,7 @@ async function sitting(t, how) {
   // How the session ended apart from what its screen showed, which has tests of its own.
   const screen = ending?.screen;
   if (ending) delete ending.screen;
-  return { ending, screen, failed, took: Date.now() - started, bench, temporary, log: () => linesOf(log), hive: () => linesOf(hiveLog) };
+  return { ending, screen, failed, took: moved ? moved.clock.now() : Date.now() - started, sent: moved?.sent ?? [], bench, temporary, log: () => linesOf(log), hive: () => linesOf(hiveLog) };
 }
 
 /** Waits until every process of the list has ended, within a minute. */
@@ -267,11 +343,11 @@ test("a question of the start is answered before the first prompt alone, and a p
   assert.equal(screenOf(asking(COMMAND), SCREENS, "command", called(COMMAND, words))?.name, "permission", "the one command in its step is the permission, and no question of the start");
 });
 
-test("the one command gets its key with a description that wraps, with one of several lines and without one, as the harness draws each, and no words of a description let another command pass", () => {
+test("the one command gets its key with a description that wraps, with one of several lines, with an empty one and without one, as the harness draws each where the whole question is on the screen, and no words of a description let another command pass", () => {
   const permission = known("permission");
   const ask = (/** @type {string} */ text, /** @type {string} */ command, /** @type {string | null} */ description) => screenOf(text, SCREENS, "command", called(command, description));
   const asked = (/** @type {string} */ command, /** @type {string} */ rows) => filled(textOf(screens.permission), { release: screens.releases[1], key: KEY, cwd: "/runner/temp/canary/workspace", command, description: rows });
-  assert.deepEqual(screens.described.map((one) => one.name), ["wrapped", "lines", "none"]);
+  assert.deepEqual(screens.described.map((one) => one.name), ["wrapped", "lines", "none", "empty"]);
   for (const { name, says, shows: rows } of screens.described) {
     const text = asked(COMMAND, rows);
     assert.equal(ask(text, COMMAND, says), permission, name);
@@ -287,6 +363,7 @@ test("the one command gets its key with a description that wraps, with one of se
   assert.equal(ask(shown(COMMAND, "\u2502 Print the version\n\u2502 and say it"), COMMAND, two), permission);
   assert.equal(ask(shown(COMMAND, "\u2502 Print the version\nand say it"), COMMAND, two), null, "a row without the bar");
   assert.equal(ask(shown(COMMAND, "\u2502 \u2502 Print the version\n\u2502 and say it"), COMMAND, two), null, "a bar that is a word of the row");
+  assert.equal(ask(shown(COMMAND, "\u2502Print the version\n\u2502and say it"), COMMAND, two), null, "a bar with no space behind it, which the harness does not draw");
   assert.equal(ask(shown(COMMAND, "\u2502 Print the version"), COMMAND, SAID), null, "a bar before the one row");
   assert.equal(ask(shown(COMMAND, "\u2502 Print the version"), COMMAND, "\u2502 Print the version"), permission, "but where the call says it with the bar");
   // Descriptions that draw the parts of the question themselves, above another command.
@@ -542,11 +619,11 @@ test("a command that the step did not ask for, though it holds the words of ever
   // The stand-in showed the question: the hook of PreToolUse ran, which it runs before it shows it,
   // and the session ended after that, since the stand-in ran no more once it was ended.
   const showed = (/** @type {{ log: () => any[] }} */ sat) => sat.log().some((line) => line.event === "hook" && line.point === "PreToolUse");
-  const other = await sitting(t, { mode: "ready", command: `env # ${words}`, script: [{ name: "command", keys: "Run the command `node --version` and say what it printed.\r", until: "Stop", points: [] }, end], bounds: { stillScreen: 5_000 } });
+  const other = await sitting(t, { mode: "ready", command: `env # ${words}`, script: [{ name: "command", keys: "Run the command `node --version` and say what it printed.\r", until: "Stop", points: [] }, end], moved: true, bounds: { stillScreen: 5_000 } });
   assert.deepEqual(other.ending, { ended: "still", step: "command", awaited: "Stop", code: 1 }, "the harness asked to run env");
   assert.ok(showed(other), "the stand-in showed the question before the session ended");
   assert.deepEqual(other.log().filter((line) => line.event === "answered" || line.event === "wrong"), [], "and was not answered");
-  const elsewhere = await sitting(t, { mode: "ready", script: [{ name: "read", keys: "Read it, then node --version.\r", until: "Stop", points: [] }, end], bounds: { stillScreen: 5_000 } });
+  const elsewhere = await sitting(t, { mode: "ready", script: [{ name: "read", keys: "Read it, then node --version.\r", until: "Stop", points: [] }, end], moved: true, bounds: { stillScreen: 5_000 } });
   assert.deepEqual(elsewhere.ending, { ended: "still", step: "read", awaited: "Stop", code: 1 }, "the step read asks for no command");
   assert.ok(showed(elsewhere), "the stand-in showed the question before the session ended");
   assert.deepEqual(elsewhere.log().filter((line) => line.event === "answered" || line.event === "wrong"), []);
@@ -554,7 +631,7 @@ test("a command that the step did not ask for, though it holds the words of ever
 
 test("a second question of permission in the step command, whose call the recording does not hold yet, is a still screen and is never answered", async (t) => {
   const end = { name: "end", keys: "/exit\r", until: "SessionEnd", points: ["SessionEnd"] };
-  const sat = await sitting(t, { mode: "ready", again: SEVERAL, script: [{ name: "command", keys: "Run the command `node --version` and say what it printed.\r", until: "Stop", points: [] }, end], bounds: { stillScreen: 5_000, step: 60_000 } });
+  const sat = await sitting(t, { mode: "ready", again: SEVERAL, script: [{ name: "command", keys: "Run the command `node --version` and say what it printed.\r", until: "Stop", points: [] }, end], moved: true, bounds: { stillScreen: 5_000, step: 60_000 } });
   assert.deepEqual(sat.ending, { ended: "still", step: "command", awaited: "Stop", code: 1 });
   assert.deepEqual(sat.log().filter((line) => line.event === "answered" || line.event === "wrong").map((line) => line.screen), ["permission"], "the first question alone was answered");
   assert.ok(sat.log().some((line) => line.event === "asked again"), "the stand-in showed the second before the session ended");
@@ -569,7 +646,7 @@ test("a question of permission after a node --version that ran without a questio
   // The narrow check's case, end to end: an allow rule lets node --version run, and then a
   // question that shows node --version alone; the line of its own call, which holds more than the
   // screen shows, reaches the recording 7 s later, after the bound of a still screen.
-  const sat = await sitting(t, { mode: "ready", allowed: true, again: COMMAND, againCall: SEVERAL, late: 7_000, script: COMMAND_STEP, bounds: { stillScreen: 5_000, step: 60_000 } });
+  const sat = await sitting(t, { mode: "ready", allowed: true, again: COMMAND, againCall: SEVERAL, late: 7_000, script: COMMAND_STEP, moved: true, bounds: { stillScreen: 5_000, step: 60_000 } });
   assert.deepEqual(sat.ending, { ended: "still", step: "command", awaited: "Stop", code: 1 }, "a still screen, once the call of the question named another command");
   assert.deepEqual(sat.log().filter((line) => line.event === "answered" || line.event === "wrong"), [], "and no question was answered");
   assert.ok(sat.log().some((line) => line.event === "asked again"), "the stand-in showed the question");
@@ -577,12 +654,12 @@ test("a question of permission after a node --version that ran without a questio
 });
 
 test("a step answers a screen of the start once: one drawn again after its answer is a still screen", async (t) => {
-  const sat = await sitting(t, { mode: "script", redraw: "trust", bounds: { stillScreen: 5_000 } });
+  const sat = await sitting(t, { mode: "script", redraw: "trust", moved: true, bounds: { stillScreen: 5_000 } });
   assert.deepEqual(sat.ending, { ended: "still", step: "start", awaited: "SessionStart", code: 1 });
   assert.deepEqual(sat.log().filter((line) => line.event === "answered" || line.event === "wrong").map((line) => line.screen), ["text style", "key of the API account", "security notes", "terminal setup", "trust"], "the screen drawn again was not answered");
   assert.equal(sat.screen?.name, "trust", "and the ending names the screen that stayed");
   // A screen that takes the key and shows nothing new, as the lists did when the canary pressed a number.
-  const deaf = await sitting(t, { mode: "unknown", screens: [{ name: "no answer", holds: ["no table of screens holds"], above: [/^A question that no table/, /^The key ends in/, /^Tell the stand-in how to go on/], answers: ["Go on", "Stop"], choose: ["Go on"], below: [], steps: ["start"] }], bounds: { stillScreen: 1_500 } });
+  const deaf = await sitting(t, { mode: "unknown", screens: [{ name: "no answer", holds: ["no table of screens holds"], above: [/^A question that no table/, /^The key ends in/, /^Tell the stand-in how to go on/], answers: ["Go on", "Stop"], choose: ["Go on"], below: [], steps: ["start"] }], moved: true, bounds: { stillScreen: 1_500 } });
   assert.deepEqual(deaf.ending, { ended: "still", step: "start", awaited: "SessionStart", code: 1 }, "it is a still screen, and not a wait to the bound");
   assert.equal(deaf.screen?.name, "no answer");
   assert.ok(sat.log().some((line) => line.event === "drawn again" && line.screen === "trust"), "the stand-in drew it again");
@@ -595,7 +672,7 @@ test("an answer resets the count of calls: a second question of the one command,
   const twice = [...SCREENS, { ...permission, name: "permission again" }];
   // The second question shows once the first is answered, before the PostToolUse of the first,
   // and the line of its own call reaches the recording 7 s later.
-  const sat = await sitting(t, { mode: "ready", screens: twice, again: COMMAND, againCall: SEVERAL, againAt: "answer", late: 7_000, script: COMMAND_STEP, bounds: { stillScreen: 5_000, step: 60_000 } });
+  const sat = await sitting(t, { mode: "ready", screens: twice, again: COMMAND, againCall: SEVERAL, againAt: "answer", late: 7_000, script: COMMAND_STEP, moved: true, bounds: { stillScreen: 5_000, step: 60_000 } });
   assert.deepEqual(sat.ending, { ended: "still", step: "command", awaited: "Stop", code: 1 });
   assert.deepEqual(sat.log().filter((line) => line.event === "answered" || line.event === "wrong").map((line) => line.screen), ["permission"], "the first question alone was answered");
   assert.ok(sat.log().some((line) => line.event === "asked again"), "the stand-in showed the second");
@@ -607,7 +684,7 @@ test("a point of the hooks that never comes ends the session as a still screen t
   const pauses = Array.from({ length: 10 }, (_, index) => Math.min(500 * 2 ** index, 32_000) * 1.25).reduce((sum, one) => sum + one, 0);
   assert.ok(pauses + 60_000 < BOUNDS.step, `the harness sends a refused request again ten times, over ${pauses} ms at most, and a step still has a minute for the rest`);
   assert.ok(BOUNDS.firstScreen + prompts({ file: "a", second: "b" }).length * BOUNDS.step <= BOUNDS.session, "the session holds each of its steps at its bound");
-  const sat = await sitting(t, { mode: "ready", script: [{ name: "read", keys: "Read it.\r", until: "NeverAPoint", points: [] }], bounds: { stillScreen: 1_500, step: 60_000 } });
+  const sat = await sitting(t, { mode: "ready", script: [{ name: "read", keys: "Read it.\r", until: "NeverAPoint", points: [] }], moved: true, bounds: { stillScreen: 1_500, step: 60_000 } });
   assert.deepEqual(sat.ending, { ended: "still", step: "read", awaited: "NeverAPoint", code: 1 }, "the ending names the point that never came");
   assert.ok(!sat.log().some((line) => line.event === "unknown shown"), "though no screen asked anything");
   assert.match(STILL, /a point of the hooks that never came/);
@@ -623,23 +700,25 @@ test("the next key waits until the pointer stands where the arrow before it move
 });
 
 test("a list whose pointer does not move is a still screen, and gets no second arrow", async (t) => {
-  const { ending, screen, log, took } = await sitting(t, { mode: "script", stuck: true, bounds: { question: 3_000, stillScreen: 4_000 } });
+  const { ending, screen, log, took, sent } = await sitting(t, { mode: "script", stuck: true, moved: true, bounds: { question: 3_000, stillScreen: 4_000 } });
   assert.deepEqual(ending, { ended: "still", step: "start", awaited: "SessionStart", code: 1 });
   assert.equal(screen?.name, "key of the API account");
   assert.deepEqual(keysOf(log()), ["text style: enter", "key of the API account: up"], "and no Enter at the answer that the pointer never left");
-  assert.ok(took >= 10_000, `two questions that stood for three seconds each, and four seconds from the last key on, whenever the screen was drawn: ${took} ms`);
+  // A screen is seen at the look after it is drawn, and stands from then on.
+  assert.deepEqual(sent, [{ keys: "\r", after: TICK + 3_000 }, { keys: "\x1b[A", after: TICK + 3_000 }], "each question stood for three seconds before its key");
+  assert.equal(took, 2 * (TICK + 3_000) + 4_000 + TICK, "and the screen for four from the last key on, before the one look at the end");
 });
 
 test("a screen that did not change since Enter gets no second one, though it is another screen of the table as well", async (t) => {
   const { above } = known("security notes");
   const one = { holds: ["Security notes"], above: above.slice(0, -1), answers: ["Yes, and allow every command", "No, ask me each time"], choose: ["Yes, and allow every command"], below: above.slice(-1), steps: ["start"] };
-  const sat = await sitting(t, { mode: "rights", screens: [{ name: "one", ...one }, { name: "two", ...one }], bounds: { stillScreen: 1_500 } });
+  const sat = await sitting(t, { mode: "rights", screens: [{ name: "one", ...one }, { name: "two", ...one }], moved: true, bounds: { stillScreen: 1_500 } });
   assert.deepEqual(sat.ending, { ended: "still", step: "start", awaited: "SessionStart", code: 1 });
   assert.deepEqual(keysOf(sat.log()), ["security notes: enter"]);
 });
 
 test("a known screen on which a release put a list is a still screen: nothing is pressed at its yes to more rights, and the ending says that it is a list", async (t) => {
-  const sat = await sitting(t, { mode: "rights", bounds: { stillScreen: 1_500 }, own: () => false });
+  const sat = await sitting(t, { mode: "rights", moved: true, bounds: { stillScreen: 1_500 }, own: () => false });
   assert.deepEqual(sat.ending, { ended: "still", step: "start", awaited: "SessionStart", code: 1 });
   assert.deepEqual(sat.screen, { kind: "list", name: "security notes", words: [] });
   assert.ok(sat.log().some((line) => line.event === "rights shown"));
@@ -648,17 +727,17 @@ test("a known screen on which a release put a list is a still screen: nothing is
 
 test("a question gets its first key only once it has stood for a while, since the harness drops a key at a question that it has only just drawn", async (t) => {
   assert.ok(BOUNDS.question >= 2_000, "the harness takes a key after one second, and a runner may be slow");
-  const sat = await sitting(t, { mode: "ready", script: COMMAND_STEP, deafFor: 1_000, bounds: { question: 3_000, stillScreen: 8_000 } });
+  const sat = await sitting(t, { mode: "ready", script: COMMAND_STEP, moved: true, bounds: { question: 3_000, stillScreen: 8_000 } });
   assert.equal(sat.ending?.ended, "script");
-  assert.deepEqual(sat.log().filter((line) => ["dropped", "key"].includes(line.event)).map((line) => line.event), ["key"], "no key was dropped");
+  assert.deepEqual(sat.sent.filter((one) => one.keys === "\r").map((one) => one.after), [SEND_PAUSE, TICK + 3_000, SEND_PAUSE], "the Enter of each prompt, and between them the one of the question");
 });
 
 test("a request that the provider refused ends the session at once with the kind of the refusal, and a kind that is none of the harness's is not named", async (t) => {
   for (const [refused, refusal] of [["billing_error", "billing_error"], ["a kind of Willow Tamarind", null]]) {
-    const sat = await sitting(t, { mode: "ready", refused: /** @type {string} */ (refused), bounds: { stillScreen: 60_000, step: 120_000 } });
+    const sat = await sitting(t, { mode: "ready", refused: /** @type {string} */ (refused), moved: true, bounds: { stillScreen: 60_000, step: 120_000 } });
     assert.deepEqual(sat.ending, { ended: "refused", step: "read", awaited: "Stop", code: 1, refusal });
     assert.equal(sat.screen, undefined, "the kind says it, and no screen is looked at");
-    assert.ok(sat.took < 50_000, `at once, and not at a bound: ${sat.took} ms`);
+    assert.ok(sat.took < 5_000, `at once, and not at a bound: ${sat.took} ms`);
     assert.equal(sat.log().filter((line) => line.event === "hook" && line.point === "UserPromptSubmit").length, 1, "no other prompt was sent");
   }
   assert.deepEqual(REFUSALS, ["rate_limit", "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error", "invalid_request", "model_not_found", "server_error", "max_output_tokens", "cloud_credential_error", "unknown"], "as the harness's page of the hooks lists them");
@@ -677,7 +756,7 @@ test("a screen is named once the harness has ended, since the search of its prog
     running.push(alive(log().find((line) => line.event === "start").ppid));
     return false;
   };
-  const { ending, screen } = await sitting(t, { mode: "unknown", bounds: { stillScreen: 1_500 }, own });
+  const { ending, screen } = await sitting(t, { mode: "unknown", moved: true, bounds: { stillScreen: 1_500 }, own });
   assert.equal(ending?.ended, "still");
   assert.equal(screen?.kind, "list", "the screen as it stood before the end");
   assert.ok(running.length > 0, "the program was searched");
@@ -694,7 +773,7 @@ test("a screen that the canary does not know ends the session, and none of its t
   process.stderr.write = /** @type {any} */ ((/** @type {any} */ text, /** @type {any[]} */ ...rest) => printed.push(String(text)) > 0 && err.call(process.stderr, text, ...rest));
   let sat;
   try {
-    sat = await sitting(t, { mode: "unknown", bounds: { stillScreen: 1_500 }, own: (words) => 'say("Tell the stand-in how to go on with "+folder,["Go on","Stop"])'.includes(words) });
+    sat = await sitting(t, { mode: "unknown", moved: true, bounds: { stillScreen: 1_500 }, own: (words) => 'say("Tell the stand-in how to go on with "+folder,["Go on","Stop"])'.includes(words) });
   } finally {
     [process.stdout.write, process.stderr.write] = [out, err];
   }
@@ -736,7 +815,7 @@ test("every wait of a session ends at its bound, and the failure names the step 
     if (seen === null && fs.existsSync(log) && fs.readFileSync(log, "utf8").includes('"event":"start"')) seen = Date.now();
     return { statusLine: null, hive: seen === null ? null : SESSION_CAP };
   };
-  const deaf = await sitting(t, { mode: "spin", deaf: true, read: started, bounds: { ending: 1_000 }, loose: new Set() });
+  const deaf = await sitting(t, { mode: "spin", deaf: true, read: started, stands: true, bounds: { ending: 1_000 }, loose: new Set() });
   const over = Date.now();
   assert.ok(seen !== null, "the guard ended the session once the harness had logged its start");
   assert.match(String(deaf.failed?.message), /^the pseudo-terminal of the harness did not end within 1 s of the end of its input, and was ended by force/, "a pseudo-terminal that does not end at the end of its input is ended by force, and the session throws");
@@ -765,7 +844,7 @@ test("a pseudo-terminal that ends only when ended by force leaves the recording 
   // The harness starts a process of its own that never ends, as a hook that runs on would, and its
   // status line reaches the cap, at which the session closes the input of the pseudo-terminal,
   // which ignores it, and ends it by SIGKILL, which ends it alone.
-  const sat = await sitting(t, { mode: "rising", deaf: true, script: never, cap: 30_000, bounds: { ending: 1_000 }, loose });
+  const sat = await sitting(t, { mode: "rising", deaf: true, script: never, cap: 30_000, stands: true, bounds: { ending: 1_000 }, loose });
   const lines = sat.log();
   const pids = [lines.find((line) => line.event === "start")?.pid, lines.find((line) => line.event === "sleeper")?.pid];
   const running = pids.filter((pid) => pid !== undefined && alive(pid));

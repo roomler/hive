@@ -19,7 +19,8 @@ import { DOCS } from "../../session.mjs";
 
 /**
  * What a call says of its command, null where it says nothing, and the rows that the harness draws for it in
- * the place of `{description}`, as the two releases drew them: one that wraps, one of several lines, and none.
+ * the place of `{description}`, as the two releases drew them: one that wraps, one of several lines, and none,
+ * and an empty one, which 2.1.358 drew as none.
  * @typedef {{ name: string, says: string | null, shows: string }} Described
  */
 

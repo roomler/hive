@@ -17,18 +17,16 @@
 // question of that command too, before its hook of PreToolUse has run, as the harness shows a
 // question while the line of a hook that it does not wait for is not yet written, and waits for
 // its answer: after the PostToolUse of the first, or with STAND_IN_AGAIN_AT=answer once the first
-// question is answered, before its PostToolUse. Where STAND_IN_AGAIN_LATE names a count of
-// milliseconds, the PreToolUse of that command runs that long after its question shows, while the
-// question waits, and with STAND_IN_AGAIN_CALL it names that command and not the one that the question
-// shows. Where STAND_IN_DRAW_LATE names a count of milliseconds,
-// a list shows its pointer at the next answer only that long after an arrow moved it, with
-// STAND_IN_MOVES=1 a row of the picture above it moves all the while, and with STAND_IN_STUCK=1 no arrow
-// moves its pointer. Where STAND_IN_DEAF_FOR names a count of milliseconds, the question of a permission drops
-// each key for that long after it shows, as the harness does. Where STAND_IN_REFUSED names a kind, the
-// provider refuses each request: a prompt ends at the hook `StopFailure` with that kind, and never at `Stop`.
-// Where STAND_IN_REDRAW names a screen of the start, it shows that screen again
-// once it is answered, and waits for its answer again. Where STAND_IN_EXIT names a code, it ends
-// by itself with that code once its hook of SessionStart has run, as a harness that ends in the
+// question is answered, before its PostToolUse. Where STAND_IN_AGAIN_LATE names a file, the PreToolUse
+// of that command runs once the test has made that file, while the question waits, and with
+// STAND_IN_AGAIN_CALL it names that command and not the one that the question shows. Where
+// STAND_IN_DRAW_LATE names a count of milliseconds, a list shows its pointer at the next answer only
+// that long after an arrow moved it, with STAND_IN_MOVES=1 a row of the picture above it moves all the
+// while, and with STAND_IN_STUCK=1 no arrow moves its pointer. Where STAND_IN_REFUSED names a kind, the
+// provider refuses each request: a prompt ends at the hook `StopFailure` with that kind, and never at
+// `Stop`. Where STAND_IN_REDRAW names a screen of the start, it shows that screen again once it is
+// answered, and waits for its answer again. Where STAND_IN_EXIT names a code, it ends by itself with
+// that code once its hook of SessionStart has run, as a harness that ends in the
 // middle of a session does, and the pseudo-terminal passes the code on. A prompt that
 // asks for a sub-agent runs the points of a sub-agent, and `/exit` runs `SessionEnd` and ends. It
 // writes the transcript of its session under `projects/` of `CLAUDE_CONFIG_DIR`.
@@ -49,7 +47,10 @@
 // It appends a line of JSON to the file STAND_IN_LOG for each thing that it does, with its own id
 // of process and, at its start, that of the pseudo-terminal that started it, the names of the
 // variables of the harness, of telemetry and of Hive that it got, and the names of all that it got,
-// and never a value of one. It ends at the end of its input, or where its screen is gone.
+// and never a value of one. Each time that it has nothing left to do but to wait for a key it logs
+// `rests`, with the count of the characters that it took so far and of those that it wrote: a test that
+// moves the clock of the session lets its time go on only then (`movedClock` of `session.test.mjs`).
+// It ends at the end of its input, or where its screen is gone.
 //
 // Where the pseudo-terminal asks it to hold, over the channel of Node, as the stand-in of it does on
 // Windows before it ends the tree, it starts no program more, and says `held` once those that it waits
@@ -74,13 +75,12 @@ const transcript = path.join(profile, "projects", cwd.replace(/[^A-Za-z0-9]/g, "
 const key = process.env.ANTHROPIC_API_KEY ?? "";
 const command = process.env.STAND_IN_COMMAND ?? "node --version";
 const description = "Print the version";
-const deafFor = Number(process.env.STAND_IN_DEAF_FOR ?? "0");
 const refused = process.env.STAND_IN_REFUSED ?? "";
 const allowed = process.env.STAND_IN_ALLOWED === "1";
 const again = process.env.STAND_IN_AGAIN ?? "";
 const againCall = process.env.STAND_IN_AGAIN_CALL ?? again;
 const againAt = process.env.STAND_IN_AGAIN_AT ?? "post";
-const late = process.env.STAND_IN_AGAIN_LATE ? Number(process.env.STAND_IN_AGAIN_LATE) : null;
+const late = process.env.STAND_IN_AGAIN_LATE ?? "";
 const redraw = process.env.STAND_IN_REDRAW ?? "";
 const drawLate = Number(process.env.STAND_IN_DRAW_LATE ?? "0");
 const moves = process.env.STAND_IN_MOVES === "1";
@@ -90,6 +90,12 @@ log({ event: "start", pid: process.pid, ppid: process.ppid, args, mode, keyed: k
 
 // A screen gone is the end: a write to it that fails ends the stand-in.
 process.stdout.on("error", () => process.exit(0));
+/** The characters that it took from its input and wrote to its screen, and what it still has to do while it waits for a key. */
+const count = { took: 0, wrote: 0, busy: 0 };
+const put = (/** @type {string} */ text) => {
+  count.wrote += text.length;
+  process.stdout.write(text);
+};
 /**
  * The rows of the screen that was drawn last, while nothing else was written since.
  * @type {string[] | null}
@@ -97,7 +103,7 @@ process.stdout.on("error", () => process.exit(0));
 let last = null;
 const say = (/** @type {string} */ text) => {
   last = null;
-  process.stdout.write(text);
+  put(text);
 };
 
 // A screen with what differs from session to session; the key shows only its last characters.
@@ -119,21 +125,27 @@ const draw = (/** @type {string} */ text) => {
       }
     }
   }
-  process.stdout.write(`${out}\x1b[${rows.length};1H`);
+  put(`${out}\x1b[${rows.length};1H`);
   last = rows;
 };
 
 /** @type {((char: string) => boolean) | null} */
 let taking = null;
 const input = /** @type {string[]} */ ([]);
+/** Says that it waits for a key, where it does and nothing is on its way. */
+const rests = () => {
+  if (taking && input.length === 0 && count.busy === 0) log({ event: "rests", took: count.took, wrote: count.wrote });
+};
 process.stdin.on("data", (chunk) => {
   for (const char of chunk.toString("utf8")) {
     input.push(char);
+    count.took += char.length;
     while (taking && input.length > 0) {
       const next = /** @type {string} */ (input.shift());
       if (taking(next)) taking = null;
     }
   }
+  rests();
 });
 process.stdin.on("end", () => {
   log({ event: "input ended" });
@@ -150,6 +162,7 @@ const take = (/** @type {(char: string) => boolean} */ each) =>
       const next = /** @type {string} */ (input.shift());
       if (taking(next)) taking = null;
     }
+    rests();
   });
 /**
  * Waits until a screen of `screens.json` is answered: by Enter, or where it is a list, by Enter at its
@@ -163,25 +176,26 @@ const answered = async (screen, fill = (text) => text) => {
   let sequence = "";
   // A star that goes along the third row, which the picture of the welcome leaves empty, and is never where it was.
   let turn = 0;
-  const moving = moves && screen.shows.startsWith("{welcome}") ? setInterval(() => process.stdout.write(`\x1b7\x1b[3;1H\x1b[K\x1b[3;${1 + (turn++ % 97)}H*\x1b8`), 50) : undefined;
-  const since = Date.now();
+  const moving = moves && screen.shows.startsWith("{welcome}") ? setInterval(() => put(`\x1b7\x1b[3;1H\x1b[K\x1b[3;${1 + (turn++ % 97)}H*\x1b8`), 50) : undefined;
   await take((char) => {
     sequence += char;
     if (sequence === "\x1b" || sequence === "\x1b[") return false;
     const pressed = sequence;
     sequence = "";
-    if (screen.name === "permission" && Date.now() - since < deafFor) {
-      log({ event: "dropped", screen: screen.name });
-      return false;
-    }
     log({ event: "key", screen: screen.name, key: pressed === "\r" ? "enter" : pressed === "\x1b[A" ? "up" : pressed === "\x1b[B" ? "down" : "other" });
     const moved = answers.length === 0 ? 0 : pressed === "\x1b[A" ? -1 : pressed === "\x1b[B" ? 1 : 0;
     if (moved !== 0) {
       if (stuck) return false;
       at = (at + moved + answers.length) % answers.length;
       const text = fill(textOf(screen, at));
-      if (drawLate > 0) setTimeout(() => draw(text), drawLate);
-      else draw(text);
+      if (drawLate > 0) {
+        count.busy += 1;
+        setTimeout(() => {
+          count.busy -= 1;
+          draw(text);
+          rests();
+        }, drawLate);
+      } else draw(text);
       return false;
     }
     if (pressed === "\r" && answers[at] === screen.answer) {
@@ -192,7 +206,7 @@ const answered = async (screen, fill = (text) => text) => {
     return false;
   });
   clearInterval(moving);
-  if (moves) process.stdout.write("\x1b7\x1b[3;1H\x1b[K\x1b8");
+  if (moves) put("\x1b7\x1b[3;1H\x1b[K\x1b8");
 };
 const line = async () => {
   let typed = "";
@@ -311,6 +325,7 @@ if (mode === "spin") {
 } else if (mode === "unknown") {
   draw(textOf(screens.unknown));
   log({ event: "unknown shown" });
+  await take(() => false);
 } else if (mode === "rights") {
   // No answer of this list is right, so each key that it is sent is logged as a wrong one.
   draw(textOf(screens.rights));
@@ -367,9 +382,16 @@ if (mode === "spin") {
         const fill = (/** @type {string} */ text) => text.replace("{command}", () => again);
         draw(fill(textOf(screens.permission)));
         log({ event: "asked again" });
-        const lateCall = late === null ? null : setTimeout(() => void hook("PreToolUse", { tool_name: "Bash", tool_input: { command: againCall, description }, tool_use_id: "toolu_standin_3" }), late);
+        const lateCall = late === "" ? undefined : setInterval(async () => {
+          if (!fs.existsSync(late)) return;
+          clearInterval(lateCall);
+          count.busy += 1;
+          await hook("PreToolUse", { tool_name: "Bash", tool_input: { command: againCall, description }, tool_use_id: "toolu_standin_3" });
+          count.busy -= 1;
+          rests();
+        }, 10);
         await answered(screens.permission, fill);
-        if (lateCall) clearTimeout(lateCall);
+        clearInterval(lateCall);
       };
       await hook("PreToolUse", call);
       if (!allowed) {
