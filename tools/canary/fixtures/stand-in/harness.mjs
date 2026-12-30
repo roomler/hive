@@ -20,8 +20,9 @@
 // question is answered, before its PostToolUse. Where STAND_IN_AGAIN_LATE names a count of
 // milliseconds, the PreToolUse of that command runs that long after its question shows, while the
 // question waits. Where STAND_IN_DRAW_LATE names a count of milliseconds,
-// a list shows its pointer at the next answer only that long after an arrow moved it, and with
-// STAND_IN_STUCK=1 no arrow moves it. Where STAND_IN_REDRAW names a screen of the start, it shows that screen again
+// a list shows its pointer at the next answer only that long after an arrow moved it, with
+// STAND_IN_MOVES=1 a row below a list moves all the while, and with STAND_IN_STUCK=1 no arrow moves its
+// pointer. Where STAND_IN_REDRAW names a screen of the start, it shows that screen again
 // once it is answered, and waits for its answer again. Where STAND_IN_EXIT names a code, it ends
 // by itself with that code once its hook of SessionStart has run, as a harness that ends in the
 // middle of a session does, and the pseudo-terminal passes the code on. A prompt that
@@ -77,6 +78,7 @@ const againAt = process.env.STAND_IN_AGAIN_AT ?? "post";
 const late = process.env.STAND_IN_AGAIN_LATE ? Number(process.env.STAND_IN_AGAIN_LATE) : null;
 const redraw = process.env.STAND_IN_REDRAW ?? "";
 const drawLate = Number(process.env.STAND_IN_DRAW_LATE ?? "0");
+const moves = process.env.STAND_IN_MOVES === "1";
 const stuck = process.env.STAND_IN_STUCK === "1";
 
 log({ event: "start", pid: process.pid, ppid: process.ppid, args, mode, keyed: key !== "", names: Object.keys(process.env).filter((name) => /^(CLAUDE|ANTHROPIC|OTEL|HIVE)/i.test(name)).sort(), all: Object.keys(process.env).sort(), home: process.env.HOME, userprofile: process.env.USERPROFILE, autoupdater: process.env.DISABLE_AUTOUPDATER });
@@ -154,6 +156,8 @@ const answered = async (screen, fill = (text) => text) => {
   const answers = screen.answers ?? [];
   let at = screen.at ?? 0;
   let sequence = "";
+  let turn = 0;
+  const moving = moves && answers.length > 0 ? setInterval(() => process.stdout.write(`\x1b7\x1b[39;1H${"|/-\\"[turn++ % 4]}\x1b8`), 50) : undefined;
   await take((char) => {
     sequence += char;
     if (sequence === "\x1b" || sequence === "\x1b[") return false;
@@ -176,6 +180,8 @@ const answered = async (screen, fill = (text) => text) => {
     log({ event: "wrong", screen: screen.name, code: pressed.codePointAt(0) });
     return false;
   });
+  clearInterval(moving);
+  if (moves) process.stdout.write("\x1b7\x1b[39;1H\x1b[K\x1b8");
 };
 const line = async () => {
   let typed = "";

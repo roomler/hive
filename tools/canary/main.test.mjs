@@ -581,6 +581,14 @@ test("a session that did not run its script fails the step once its findings are
   }
 });
 
+test("a session that the guard ended at its cap, and that Hive measured, passes with a warning on the page of the run", async (t) => {
+  const { bench, env, io, temporary } = await installed(t, "spin");
+  const ran = spawnSync(node, [stepDriver(temporary), bench.root], { env: { ...env, CAP: "1", CANARY_TEST_IO: JSON.stringify({ root: io.root, given: io.given, ends: { session: { firstScreen: 120_000 } } }) }, encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", windowsHide: true });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /\n::warning title=The canary::the guard ended the session at its cap, before its script ended\n/);
+  assert.doesNotMatch(ran.stdout, /::error/);
+});
+
 test("a night measures nothing where its session did not run its script or made no request, and only then", () => {
   const cost = { money: 40_500, unpriced: false, elsewhere: 0, requests: 9 };
   const ending = (/** @type {import("./session.mjs").Ending["ended"]} */ ended, more = {}) => ({ ended, step: "read", awaited: "Stop", code: 1, ...more });

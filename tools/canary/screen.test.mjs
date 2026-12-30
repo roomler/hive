@@ -34,6 +34,10 @@ test("what is cleared, inserted and deleted is so on the screen", () => {
   assert.deepEqual(rows("abcdef\x1b[1;2H\x1b[2X"), ["a  def"]);
   assert.deepEqual(rows("a\r\nb\r\nc\x1b[1;1H\x1b[L"), ["", "a", "b", "c"]);
   assert.deepEqual(rows("a\r\nb\r\nc\x1b[1;1H\x1b[M"), ["b", "c"]);
+  const five = "1\r\n2\r\n3\r\n4\r\n5\x1b[2;4r";
+  assert.deepEqual(rows(`${five}\x1b[3;1H\x1b[L`), ["1", "2", "", "3", "5"], "a line put in moves those of the region alone");
+  assert.deepEqual(rows(`${five}\x1b[3;1H\x1b[M`), ["1", "2", "4", "", "5"], "and so does one taken out");
+  for (const row of [1, 5]) for (const what of ["L", "M"]) assert.deepEqual(rows(`${five}\x1b[${row};1H\x1b[${what}`), ["1", "2", "3", "4", "5"], `${what} in the row ${row}, out of the region, does nothing`);
 });
 
 test("a full row goes on in the next, and the screen scrolls at its end", () => {
@@ -52,6 +56,17 @@ test("the second screen starts empty and leaves the first as it was", () => {
   assert.deepEqual(rows("first\x1b[?25;1049h\x1b[Hsecond\x1b[?2004;1049l"), ["first"], "in either order");
   assert.deepEqual(rows("first\x1b[?1049h\x1b[4;9Hsecond\x1b[?1049l+"), ["first+"], "the cursor is where it was on the first screen");
   assert.deepEqual(rows("first\x1b[?47h\x1b[2;1Hsecond\x1b[?47l+"), ["first", "      +"], "and stays where the older mode leaves it");
+});
+
+test("a reset starts an empty screen, with its whole height as the region that scrolls and no second screen", () => {
+  assert.deepEqual(rows("ab\r\ncd\x1bcx"), ["x"]);
+  assert.deepEqual(rows("1\x1b[2;3r\x1bc1\r\n2\r\n3\r\n4\r\n5\r\n6"), ["2", "3", "4", "5", "6"]);
+  assert.deepEqual(rows("first\x1b[?1049hsecond\x1bcx\x1b[?1049l"), ["x"]);
+});
+
+test("a sequence that does not end is kept for its end up to a bound, and is text beyond it", () => {
+  assert.deepEqual(rows(`\x1b[${"1".repeat(100)}`), [""]);
+  assert.match(rows(`\x1b[${"1".repeat(10_000)}`)[0], /^1+$/);
 });
 
 test("a sequence that is cut between two parts is one, and one that changes no letter is passed over", () => {
