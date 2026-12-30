@@ -700,6 +700,56 @@ fn the_secrets_to_rotate_stand_above_the_items() {
     assert_eq!(rows(to_rotate(0, &[]), 80), open, "nothing is to rotate");
 }
 
+/// The words go by the count of the daemon, and by the handles where these are more. They say how many there are where none is
+/// named.
+#[test]
+fn the_words_of_a_count_that_the_handles_do_not_fit() {
+    let first = |count: u32, handles: &[&str]| {
+        let state = json!({ "rotate": to_rotate(count, handles) });
+        let shown = needs_beside(vec![item(961, 1, json!({}))], state, 80);
+        shown.join(" ")
+    };
+    let fewer = first(1, &["vault:acme/db", "vault:acme/till"]);
+    let both = "Rotate vault:acme/db and vault:acme/till: ";
+    assert!(fewer.starts_with(both), "{fewer}");
+    assert!(fewer.contains("when they are rotated."), "{fewer}");
+    let one = first(1, &[]);
+    assert!(one.starts_with("Rotate 1 secret: "), "{one}");
+    let two = first(2, &[]);
+    assert!(two.starts_with("Rotate 2 secrets: "), "{two}");
+}
+
+/// Below a row of the sanitizer or of a secret, neither the panel nor the open list says that nothing needs the person, and an
+/// inbox that was not read is said as such in both.
+#[test]
+fn no_list_says_that_nothing_needs_the_person_below_a_row_of_the_installation() {
+    let closed = json!({ "closed": { "since": after(-12), "why": "a reason" } });
+    let rotate = json!({ "rotate": to_rotate(1, &["vault:acme/till"]) });
+    for (state, is_read, says) in [
+        (Value::Null, true, "Nothing needs you."),
+        (closed.clone(), true, "Nothing else needs you."),
+        (rotate.clone(), true, "Nothing else needs you."),
+        (closed, false, UNREAD),
+        (rotate, false, UNREAD),
+    ] {
+        let mut table = table(Vec::new(), false);
+        let sessions = table.answers.get_mut("/v1/sessions?needs_you=true");
+        sessions.expect("the sessions that wait")["items"] = json!([]);
+        let answer = table.answers.get_mut("/v1/installation");
+        answer.expect("the installation")["sanitizer"] = state.clone();
+        if !is_read {
+            table.answers.remove("/v1/inbox");
+        }
+        let page = page_of(table);
+        for overlay in [None, Some(inbox(&page, 0))] {
+            let screen = drawn(&page, overlay, 80);
+            assert!(screen.contains(says), "{state}: {screen}");
+            let nothing = screen.matches("needs you.").count();
+            assert_eq!(nothing, usize::from(is_read), "{state}: {screen}");
+        }
+    }
+}
+
 /// A handle that is longer than the row is cut around its middle, so that its end tells it from others, and what the person
 /// runs stands whole beside it.
 #[test]

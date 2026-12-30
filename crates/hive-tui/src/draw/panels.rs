@@ -1400,7 +1400,9 @@ fn overlay_lines(
                 .map(|(_, pieces)| pieces)
                 .collect::<Vec<_>>();
             if lines.is_empty() {
-                let (said, ink) = nothing(unread, false);
+                // The list stands over the panel that says it, so it says that something else needs the person.
+                let above = page.is_some_and(|page| !of_sanitizer(page, width).is_empty());
+                let (said, ink) = nothing(unread, above);
                 lines.push(vec![(said.to_owned(), ink)]);
             }
             // The words of the marked item stand under its row, so every row before it keeps its
