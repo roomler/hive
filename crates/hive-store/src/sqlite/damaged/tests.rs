@@ -2333,7 +2333,8 @@ fn ends_in_zeros(text: &str) -> bool {
 /// - gives each other event at the position, with the text and in the order in which the log without
 ///   the damage gives it, and as many events as it,
 /// - counts each damaged row, and those that do not read as events that this build does not read,
-/// - gives every projection what the log gives it that holds events of a later build at those places,
+/// - gives every projection but the tree what the log gives it that holds events of a later build at those places:
+///   the tree may take it that a session went on by an event of which the content is lost,
 /// - and leaves each projection that was kept up as one that is built anew.
 #[test]
 fn a_log_with_damaged_rows_is_the_log_with_events_of_a_later_build_in_their_places() {
@@ -2376,7 +2377,8 @@ fn a_log_with_damaged_rows_is_the_log_with_events_of_a_later_build_in_their_plac
         prop_assert!(differs.is_empty(), "kept up and rebuilt: {differs:?}");
         let mut as_later = followers(case.page);
         as_later.rebuild(&later.reader()).map_err(failed)?;
-        let differs = rebuilt.differs(&as_later);
+        let mut differs = rebuilt.differs(&as_later);
+        differs.retain(|differs| differs.name != "tree");
         prop_assert!(differs.is_empty(), "as of a later build: {differs:?}");
         let pages = |reader: &dyn Reader| {
             read(|at| (reader.read(&Scope::All, at, limit(case.page))).expect("a page reads"))
@@ -2391,7 +2393,9 @@ fn a_log_with_damaged_rows_is_the_log_with_events_of_a_later_build_in_their_plac
             let harm = case.harms.get(&now.position.change().get());
             if harm.is_some_and(|harm| !harm.reads()) {
                 prop_assert!(matches!(now.event, ReadEvent::Unread(_)));
+                prop_assert!(stands_for_a_row(&now.text), "{}", now.text);
             } else {
+                prop_assert!(!stands_for_a_row(&now.text), "{}", now.text);
                 prop_assert!(!one_chain || now.position == was.position);
                 prop_assert_eq!(now.text.get(), was.text.get());
             }

@@ -11,7 +11,8 @@
 //! fails.
 //!
 //! - **It is an unread event.** Every read gives such a row as it gives an event of a later build: at
-//!   its position, as a `ReadEvent::Unread`, with what is stated of its envelope. So every reader of
+//!   its position, as a `ReadEvent::Unread`, with what is stated of its envelope. A reader for which the
+//!   two differ tells them apart by the text ([`stands_for_a_row`]). So every reader of
 //!   the log has its answer already: a request whose cost is not known, an event of its kind, of its
 //!   run and of its session, and no place in the log that shifts.
 //! - **What is stated** the append wrote into the columns of the row from the text as it came. Where the
@@ -965,6 +966,14 @@ pub(super) fn first_of(
     let first: Option<i64> = connection.query_row(FIRST, [id.as_bytes()], |row| row.get(0))?;
     let first = first.and_then(|first| u64::try_from(first).ok());
     Ok(first.map_or(change.get(), |first| first.min(change.get())))
+}
+
+/// Whether a text is one that stands for a damaged row, of this store or of the one that it came from: what the
+/// event said is lost, while an event of a later build says something that this build does not read.
+pub fn stands_for_a_row(text: &RawValue) -> bool {
+    let named = text.get().strip_prefix("{\"");
+    let after = named.and_then(|named| named.strip_prefix(FIELD));
+    after.is_some_and(|after| after.starts_with("\":"))
 }
 
 /// A row that a read found not to read, with what the read says of its place.
