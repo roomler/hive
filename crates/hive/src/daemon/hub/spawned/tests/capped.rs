@@ -496,6 +496,54 @@ fn an_item_stays_while_a_checkout_of_the_project_is_away() {
     }
 }
 
+/// So does an item while the folder of a session was not asked, since a file there may give the cap. The command that
+/// comes once it was asked takes the item away.
+#[test]
+fn an_item_stays_while_the_folder_of_a_session_was_not_asked() {
+    let home = for_one("capped-unasked");
+    let registry = Arc::new(Mutex::new(home.registry()));
+    let grounds = Moves {
+        registry: Arc::clone(&registry),
+        home: home.home.folder().to_owned(),
+        away: Arc::default(),
+    };
+    let mut played = played_in(VERSION, home, Some(Level::Enforce), true);
+    let desk = Arc::clone(&played.desk);
+    played.hubbed.hub.place_workers(desk, Arc::new(grounds));
+    played.spawns("toolu_1");
+    played.requested("a1");
+    played.posts(result("toolu_1", "a1", model("opus").as_str()));
+    played.spawns("toolu_2");
+    let count = |played: &Played| {
+        let events = played.events();
+        let of = |is: fn(&Data) -> bool| events.iter().filter(|one| is(&one.data)).count();
+        [
+            of(|data| matches!(data, Data::NeedsYouRaised(_))),
+            of(|data| matches!(data, Data::NeedsYouWithdrawn(_))),
+        ]
+    };
+    assert_eq!(count(&played), [1, 0], "{SETTING}");
+    played.home.limits("");
+    *lock(&registry) = played.home.registry();
+    played.session = "s2";
+    played.posts(json!({
+        "hook_event_name": "SessionStart",
+        "cwd": "/work/new",
+        "source": "startup",
+        "model": model("opus").as_str(),
+    }));
+    let run = last_run(&played);
+    played.session = "s1";
+    let (status, answer) = played.sets_at_once(1, &of_project(1), Some(1_000_000_000));
+    assert_eq!(status, 202, "{answer}: {SETTING}");
+    assert_eq!(answer["unweighed"], folder_of(&run), "{SETTING}");
+    assert_eq!(count(&played), [1, 0], "{SETTING}");
+    let (status, answer) = played.sets(2, &of_project(1), Some(1_000_000_000));
+    assert_eq!(status, 202, "{answer}: {SETTING}");
+    assert_eq!(answer["unweighed"], json!([]), "{SETTING}");
+    assert_eq!(count(&played), [1, 1], "{SETTING}");
+}
+
 /// The caps of the file in the main checkout hold a run in a worktree. Before the daemon read that file a budget is
 /// set all the same, and its answer says that something was not asked. The next one after that names the caps.
 #[test]

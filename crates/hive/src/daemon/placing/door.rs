@@ -51,6 +51,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use hive_core::id::ProjectId;
@@ -93,6 +94,11 @@ pub trait Door: Send + Sync {
 
     /// The place that each project had, where the home keeps one.
     fn stood(&self) -> &BTreeMap<ProjectId, Stood>;
+
+    /// The project to which the home holds a checkout, by the name that the registry has for it: the one that its file
+    /// declared last. `None` where it declared none, and where the checkout holds no work of a project any more, since
+    /// its folder is gone or the person let its project go.
+    fn declared_by(&self, checkout: &Path) -> Option<ProjectId>;
 
     /// What the person can do about a wait of [`Self::ways`] which does not say it itself: for a checkout that is away,
     /// for one that is gone and holds unfiled work, and for the file of the checkouts that cannot be read.
@@ -137,6 +143,8 @@ pub fn own<'a>(
 
 #[cfg(test)]
 pub mod testing {
+    use std::path::PathBuf;
+
     use hive_router::rules::files::ways_from;
 
     use super::super::world::{UNFILED, project_id};
@@ -147,6 +155,7 @@ pub mod testing {
         snapshot: Arc<Snapshot>,
         unfiled: ProjectId,
         stood: BTreeMap<ProjectId, Stood>,
+        declared: BTreeMap<PathBuf, ProjectId>,
     }
 
     /// The door of a home that keeps no place.
@@ -160,10 +169,20 @@ pub mod testing {
         unfiled: ProjectId,
         stood: BTreeMap<ProjectId, Stood>,
     ) -> Arc<dyn Door> {
+        by_what_is_kept(snapshot, unfiled, (stood, BTreeMap::new()))
+    }
+
+    /// The door of a home that keeps these places and what each checkout declared last, and the project `unfiled` for unfiled work.
+    pub fn by_what_is_kept(
+        snapshot: &Arc<Snapshot>,
+        unfiled: ProjectId,
+        (stood, declared): (BTreeMap<ProjectId, Stood>, BTreeMap<PathBuf, ProjectId>),
+    ) -> Arc<dyn Door> {
         Arc::new(ByTheFiles {
             snapshot: Arc::clone(snapshot),
             unfiled,
             stood,
+            declared,
         })
     }
 
@@ -194,6 +213,10 @@ pub mod testing {
             &self.stood
         }
 
+        fn declared_by(&self, _: &Path) -> Option<ProjectId> {
+            None
+        }
+
         fn way_out(&self, why: &Why) -> Option<String> {
             (*why == self.why).then(|| WAY_OUT.to_owned())
         }
@@ -211,6 +234,10 @@ pub mod testing {
 
         fn stood(&self) -> &BTreeMap<ProjectId, Stood> {
             &self.stood
+        }
+
+        fn declared_by(&self, checkout: &Path) -> Option<ProjectId> {
+            self.declared.get(checkout).copied()
         }
 
         fn way_out(&self, _: &Why) -> Option<String> {

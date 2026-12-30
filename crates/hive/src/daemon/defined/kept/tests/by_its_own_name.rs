@@ -664,6 +664,103 @@ fn a_checkout_behind_a_link_that_was_let_go_is_one_again_with_its_next_file() {
     }
 }
 
+/// The checkout behind the link has a file that never loaded. The project that it declared last is known by either of its
+/// names, so work of that project in another checkout learns that its limits are not known.
+#[test]
+fn a_checkout_behind_a_link_whose_file_never_loaded_is_held_to_what_it_declared_last() {
+    for is_first in [true, false] {
+        let (mut shop, left) = moved("kept-own-broken", is_first);
+        let of = format!("by the old name: {is_first}");
+        let clone = shop.clone.clone();
+        assert!(
+            unread_for(shop.watching(), &clone).is_empty(),
+            "{of}: {RULE}"
+        );
+        std::fs::write(project_file(&left), "id = \n").expect("the file breaks");
+        shop.starts_again();
+        for _ in 0..2 {
+            let unread = unread_for(shop.watching(), &clone);
+            assert_eq!(unread.len(), 1, "{of}: {unread:?}: {RULE}");
+            shop.scan();
+        }
+    }
+}
+
+/// A link comes in the place of one checkout and leads to another one, whose file never loaded. The files are those of the other
+/// one, so it is held to what that one declared last, by whichever name the registry has it.
+#[test]
+fn a_file_behind_a_link_that_never_loaded_is_of_the_project_of_its_own_checkout() {
+    for (project, is_named) in [((SHOP, "shop"), true), ((CLIENTS, "clients"), false)] {
+        for is_first in [true, false] {
+            let mut tills = Tills::with("kept-own-behind", is_first, project);
+            let third = tills.world.home.folder().join("third");
+            let third = FilesOnDisk.canonical(&third).expect("the third checkout");
+            std::fs::write(project_file(&tills.till), "id = \n").expect("the file breaks");
+            // A start reads the checkouts side by side. The one whose drive is away then comes last.
+            let last = if is_first {
+                Silence::Drive
+            } else {
+                Silence::OfTheLink
+            };
+            tills.is_silent(last, true);
+            tills.starts();
+            tills.is_silent(last, false);
+            tills.asks_again();
+            tills.scan();
+            tills.links(true);
+            tills.scan();
+            for _ in 0..2 {
+                let unread = unread_for(tills.watching(), &third);
+                let of = format!("{project:?}, {is_first}");
+                assert_eq!(
+                    unread.len(),
+                    usize::from(is_named),
+                    "{of}: {unread:?}: {RULE}"
+                );
+                let of_the_shop = Root::Repository(tills.shop.clone());
+                let current = tills.watching().current();
+                let is_by_the_link = current.roots().contains(&of_the_shop);
+                assert_eq!(is_by_the_link, is_first, "{of}, the premise");
+                tills.scan();
+            }
+        }
+    }
+}
+
+/// The last checkout of a project lost its file, and the person said that the project is gone. The project comes back
+/// with another checkout, and a file that does not load with the first one. That one holds nothing. It would, had nobody
+/// said so.
+#[test]
+fn a_checkout_whose_project_was_let_go_holds_nothing_by_a_file_that_never_loaded() {
+    for is_said in [false, true] {
+        let mut shop = Shop::new("kept-let-go-broken");
+        std::fs::remove_dir_all(&shop.clone).expect("the other checkout goes");
+        std::fs::remove_file(project_file(&shop.shop)).expect("the file goes");
+        shop.scan();
+        if is_said {
+            shop.says(SaidOfMove::Gone);
+        }
+        let other = shop.world.declare("other", (SHOP, "shop"), None);
+        let _ = shop.watching().checkouts(None).below(&text(&other));
+        shop.scan();
+        let file = shop.world.write("shop/.hive/project.toml", "id = \n");
+        for start in [false, true] {
+            if start {
+                shop.starts_again();
+            }
+            shop.scan();
+            let unread = unread_for(shop.watching(), &other);
+            let named = unread
+                .iter()
+                .any(|one| one.ends_with("shop/.hive/project.toml"));
+            assert_eq!(
+                named, !is_said,
+                "{is_said}, {start}: {file:?}, {unread:?}: {RULE}"
+            );
+        }
+    }
+}
+
 /// The project of a checkout has no place, since no file declares its parent. The checkout moves, leaves a link and takes
 /// another project, of which nobody is asked. Nor is anybody once other files give the first project its place.
 #[test]

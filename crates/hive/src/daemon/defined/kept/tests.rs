@@ -29,6 +29,7 @@ use super::*;
 use crate::daemon::diagnostics::Queue;
 use crate::daemon::hub::Checkouts;
 use crate::daemon::placing::files::tests::{LedAway, NoneLed};
+use crate::daemon::placing::worker::limits;
 use crate::daemon::placing::world::{held, link_to_folder, unlink};
 
 mod a_link_in_its_place;
@@ -1511,6 +1512,52 @@ fn the_file_of_a_checkout_that_is_away_is_named_with_its_project() {
     let (_, looks) = watching.scan_and_ask();
     assert_eq!(looks.recv(), Err(mpsc::RecvError), "nobody sends");
     assert_eq!(grounds.unread(), Vec::new(), "{RULE}");
+}
+
+/// The project files whose limits are not known for work of the shop in the checkout `at`.
+fn unread_for(watching: &Watching, at: &Path) -> Vec<PathBuf> {
+    let stands = watching.grounds(None).stands(Some(&place(at)));
+    let files = (&*stands.snapshot, Some(&*stands.door));
+    let (_, unread) = limits(files, &[id(SHOP)], (stands.own.as_ref(), &stands.mains));
+    let problems = unread.into_iter().flatten();
+    problems.map(|one| PathBuf::from(one.file)).collect()
+}
+
+/// Two clones declare one project, and the file of one is broken before a start. The home still says of which project
+/// that one is, so a launch and a worker in the other one learn that its limits are not known. That ends once the file
+/// is mended, and once the clone is gone with its folder.
+#[test]
+fn a_clone_whose_file_never_loaded_is_held_to_the_project_that_it_declared_last() {
+    let world = World::new("kept-broken-clone");
+    let broken = world.declare("one", (SHOP, "shop"), None);
+    let near = world.declare("two", (SHOP, "shop"), None);
+    let mut watching = world.start();
+    for checkout in [&broken, &near] {
+        watching.checkouts(None).below(&text(checkout));
+    }
+    world.scan(&mut watching);
+    let unread = |watching: &Watching| unread_for(watching, &near);
+    let file = broken.join(".hive").join("project.toml");
+    world.write("one/.hive/project.toml", "id = \n");
+    world.scan(&mut watching);
+    assert!(unread(&watching).is_empty(), "what it said last holds");
+    drop(watching);
+
+    let mut watching = world.start();
+    assert_eq!(unread(&watching), std::slice::from_ref(&file), "{RULE}");
+    world.scan(&mut watching);
+    drop(watching);
+    let mut watching = world.start();
+    assert_eq!(unread(&watching), [file], "over another start: {RULE}");
+    world.declare("one", (SHOP, "shop"), None);
+    world.scan(&mut watching);
+    assert!(unread(&watching).is_empty(), "{RULE}");
+
+    world.write("one/.hive/project.toml", "id = \n");
+    drop(watching);
+    std::fs::remove_dir_all(&broken).expect("the clone goes");
+    let watching = world.start();
+    assert!(unread(&watching).is_empty(), "{RULE}");
 }
 
 /// The call of a worker has the registry read a checkout that no session started in since the start. It is one

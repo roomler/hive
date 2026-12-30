@@ -29,7 +29,7 @@ use hive_core::spine::{Hosting, Project, ProjectFields, Trigger};
 use hive_core::time::Timestamp;
 use hive_registry::file::{Disk, Root};
 use hive_registry::kinds::{self, prices, project};
-use hive_registry::registry::{Origin, Registry};
+use hive_registry::registry::{Origin, Registry, Snapshot};
 use hive_router::rules::stood::Stood;
 use hive_router::rules::ways::Why;
 use hive_router::tiers::cost_of;
@@ -40,7 +40,8 @@ use hive_store::projections::tree::places::Place;
 use hive_testkit::runner::home::Home;
 
 use super::budgets::Told;
-use super::door::testing::{by_the_places, waiting};
+use super::door::Door;
+use super::door::testing::{by_what_is_kept, waiting};
 use super::files::{Near, Stands};
 use super::kept::{Keeper, Kept};
 use super::line::Lines;
@@ -153,6 +154,8 @@ pub struct World {
     pub trees: Vec<Vec<Project>>,
     /// The places that the home keeps.
     pub stood: BTreeMap<ProjectId, Stood>,
+    /// The project that each of these checkouts declared last.
+    pub declared: Vec<(&'static str, u8)>,
     /// Why all work waits, where it does.
     pub waits: Option<Why>,
     /// The runs that the tree forgot, since they folded.
@@ -200,6 +203,7 @@ impl World {
             unloaded: false,
             trees: Vec::new(),
             stood: BTreeMap::new(),
+            declared: Vec::new(),
             waits: None,
             folded: Vec::new(),
             lost: Vec::new(),
@@ -305,6 +309,15 @@ impl World {
             registry.add_repository(&self.home.folder().join(one), &Disk);
         }
         registry
+    }
+
+    /// The door over `snapshot`, by what the home keeps.
+    pub fn door(&self, snapshot: &std::sync::Arc<Snapshot>) -> std::sync::Arc<dyn Door> {
+        let declared = self.declared.iter();
+        let declared =
+            declared.map(|(one, project)| (self.home.folder().join(one), project_id(*project)));
+        let kept = (self.stood.clone(), declared.collect());
+        by_what_is_kept(snapshot, project_id(UNFILED), kept)
     }
 
     /// The price table of the home.
@@ -542,7 +555,7 @@ impl World {
             since,
         });
         let snapshot = self.registry().current();
-        let of_the_files = || by_the_places(&snapshot, project_id(UNFILED), self.stood.clone());
+        let of_the_files = || self.door(&snapshot);
         let stands = Stands {
             door: self.waits.clone().map_or_else(of_the_files, waiting),
             snapshot,

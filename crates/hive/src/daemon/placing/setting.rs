@@ -30,7 +30,8 @@
 //!   work: one that a project file sets, or one that a command gave the same run by its other name. Where a file and
 //!   the command before gave the same cap, one item was raised for both, and it goes: no event says of that cap that it
 //!   is reached from then on ([`Told::reached`]), so the next work that the file refuses raises it anew. The item of
-//!   any other cap stays as well while something was not asked, since a file may set that one.
+//!   any other cap stays as well while something was not asked or the file of a project never read, since a file may
+//!   set that one.
 //! - **Whose the command is** the daemon asks the system, as for an answer to an item
 //!   (`crate::daemon::inbox::sender`). A session that the budget holds or may hold ([`may_hold`]) and
 //!   whose process nobody knows could be the one that sends it. Where nothing in the log or in the files names the
@@ -71,6 +72,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::budgets::Told;
+use super::door::Door;
 use super::files::{Grounds, Stands};
 use super::learning::Unlearned;
 use super::line::Lines;
@@ -182,17 +184,16 @@ fn command(
     let of_files = (shown.placed).map(|placed| {
         let stands = placed.grounds.stands(None);
         let held = (placed.lines)(&stands);
-        (stands.snapshot, held)
+        (stands, held)
     });
-    let nothing = (Arc::<Snapshot>::default(), Lines::default());
-    let (snapshot, held) = match &of_files {
-        Some((snapshot, held)) => (snapshot, &**held),
-        None => (&nothing.0, &nothing.1),
+    let nothing = Lines::default();
+    let (stands, held) = match &of_files {
+        Some((stands, held)) => (Some(stands), &**held),
+        None => (None, &nothing),
     };
-    let (binds, mut unweighed) = holds_beside(place, runs, held, (snapshot, &away), accounts);
-    let is_of_one_away = |one: &Unasked| matches!(one, Unasked::ProjectFile { file } if away.iter().any(|(_, away)| away == file));
-    let is_asked = not_asked.is_none() && !unweighed.iter().any(is_of_one_away);
+    let (binds, mut unweighed) = holds_beside(place, runs, held, (stands, &away), accounts);
     unweighed.extend(not_asked);
+    let is_asked = is_all_read(&unweighed);
     let says = said(&binds, &unweighed)?;
     let changed = Changed {
         place,
@@ -267,8 +268,19 @@ struct Changed {
     accounts: Vec<Account>,
     /// The caps of project files that stand at the same place.
     of_files: Vec<(CapPlace, Money)>,
-    /// Whether every place and every checkout was asked whose files may set one more.
+    /// Whether every place and every checkout was asked whose files may set one more, and each file read.
     is_asked: bool,
+}
+
+/// Whether each project file was read that may set a cap: none never read, and none lies in a folder that was not
+/// asked.
+fn is_all_read(unweighed: &[Unasked]) -> bool {
+    !unweighed.iter().any(|one| {
+        matches!(
+            one,
+            Unasked::ProjectFile { .. } | Unasked::RunFolder { .. } | Unasked::Other
+        )
+    })
 }
 
 /// The place and the cap of one that a project file sets.
@@ -410,14 +422,21 @@ fn recorded(
 }
 
 /// Every other cap that holds all the work of `place`, and what could not be asked for one (the module
-/// doc), by the files that were read and those of the checkouts that did not answer ([`Grounds::unread`]).
+/// doc), by the files that stand, where any do, and those of the checkouts that did not answer
+/// ([`Grounds::unread`]).
 fn holds_beside(
     place: BudgetOf,
     runs: Runs<'_>,
     held: &Lines,
-    (snapshot, away): (&Snapshot, &[(ProjectId, String)]),
+    (stands, away): (Option<&Stands>, &[(ProjectId, String)]),
     accounts: &[Account],
 ) -> (Vec<StillBinds>, Vec<Unasked>) {
+    let none = Snapshot::default();
+    let files: (&Snapshot, Option<&dyn Door>) = match stands {
+        Some(stands) => (&stands.snapshot, Some(&*stands.door)),
+        None => (&none, None),
+    };
+    let (snapshot, _) = files;
     let mut found = Found {
         binds: Vec::new(),
         unweighed: Vec::new(),
@@ -441,7 +460,7 @@ fn holds_beside(
                 let line = held.of(*one, of.project);
                 found.given(held, &line);
                 found.away(away, &line);
-                let (files, unread) = limits(snapshot, &line, (None, &[]));
+                let (files, unread) = limits(files, &line, (None, &[]));
                 let place = CapPlace::Run { run: *one };
                 for file in files.iter().flat_map(|of| &of.files) {
                     found.of_file(place, CapPer::Run, file.per_run, &file.file);
@@ -459,7 +478,7 @@ fn holds_beside(
     };
     found.given(held, &projects);
     found.away(away, &projects);
-    let (files, unread) = limits(snapshot, &projects, (None, &[]));
+    let (files, unread) = limits(files, &projects, (None, &[]));
     let of_files = files.iter().map(|one: &Limited| one.project);
     let mut over: Vec<ProjectId> = Vec::new();
     for one in projects.iter().copied().chain(of_files) {
