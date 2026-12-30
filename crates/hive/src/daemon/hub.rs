@@ -5762,6 +5762,12 @@ where
             .collect()
     }
 
+    /// What the drain sets once it took all that waited in the spool: from the next tick on the hour runs after which a session
+    /// of the log that nothing sees may end (`unseen.rs`, After a start).
+    pub fn spool_taken(&self) -> Arc<AtomicBool> {
+        self.unseen.spool()
+    }
+
     /// Those of `sessions` which the log holds, so that nothing of them has to wait for their folder (`hub/waiting.rs`).
     pub fn filed(&self, sessions: impl IntoIterator<Item = SessionId>) -> BTreeSet<SessionId> {
         let followers = self.projections();
@@ -7803,8 +7809,8 @@ where
     /// knows may still wait (`Watched::may_wait`), and that Hive did not launch, as many as the
     /// budget of the job lets it ([`Spent`]), and the next ticks the rest (`quiet.rs`, The end). After the quiet sessions,
     /// within the same budget, it ends each session that nothing sees once its last event and the
-    /// last take of it lie a day before the clock, after the first whole look of each importer that
-    /// runs ([`judged`], `unseen.rs`). It forgets each quiet session whose end the tree holds, and
+    /// last take of it lie a day before the clock, or an hour after the start for the sessions of the log, after the
+    /// first whole look of each importer that runs ([`judged`], `unseen.rs`). It forgets each quiet session whose end the tree holds, and
     /// keeps one whose start it does not hold yet. It gives the job, with each session to end, the
     /// last time that the session showed life as the tree of the projections holds it
     /// (`Tree::lost_at`). The job of the writer reads the tree as the writer sees it and the watch

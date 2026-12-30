@@ -38,7 +38,7 @@
 //! - [`quiet`]: the looks of the importer of transcripts, so that a session that no hook watches
 //!   and whose transcript stays quiet for an hour ends `lost`.
 //! - [`unseen`]: the sessions that nothing sees, which end `lost` a day after their last event and
-//!   the last take of it.
+//!   the last take of it, and after a start an hour after it at the earliest.
 //! - [`spool`]: the hooks that the shim kept while no daemon answered, taken at the start and on a
 //!   tick while the daemon serves.
 //! - [`readings`]: the files of the last readings of the status line, which the start sweeps.
