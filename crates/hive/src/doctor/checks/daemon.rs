@@ -206,6 +206,18 @@ pub(super) fn installation(given: &Given<'_>) -> Option<Installation> {
     (answered.status == 200).then(read)?
 }
 
+/// Whether the setting steer is on in the daemon of the home, or will be from its next start on. A daemon that does
+/// not answer says of none, and steer counts as off.
+pub(super) fn steers(given: &Given<'_>) -> bool {
+    let Ok(answered) = ask(given, Id::Daemon, "GET", STEER, b"") else {
+        return false;
+    };
+    let said: serde_json::Value = serde_json::from_slice(&answered.body).unwrap_or_default();
+    ["holds", "next"]
+        .iter()
+        .any(|name| said.get(name).and_then(serde_json::Value::as_bool) == Some(true))
+}
+
 /// The check `daemon`.
 pub fn daemon(given: &Given<'_>, done: &[Check]) -> Check {
     let _ = done;

@@ -4,8 +4,9 @@
 //! a fault as a real file in a folder of its own. What a test cannot seed in a folder comes
 //! through the trait: the environment, the user's folder, this program, the children that a check
 //! starts, the clock, the roots of synced folders, on Windows whether long
-//! paths are allowed and the proxy of the Internet settings, the system's entries of the start at logon, and the files of the
-//! settings of Claude Code that the system's administrator manages.
+//! paths are allowed and the proxy of the Internet settings, the system's entries of the start at logon, the files of the
+//! settings of Claude Code that the system's administrator manages, and the policy of Claude Code in
+//! the registry of the user.
 //!
 //! A child of a check ([`run_child`]) gets this process's environment with the variables of the
 //! check on top, its standard input, and at most [`CHILD_MOST`] to end. Its time is the time that
@@ -27,6 +28,7 @@ use hive_store::sqlite::local::Roots;
 
 pub use crate::daemon::install::Installed;
 use crate::daemon::install::{Entry, installed};
+use crate::daemon::launched::spawn::{POLICY, policy_under};
 
 /// The most that a child of a check may take: `claude --version`, `xattr`, the shim of the
 /// roundtrip. A child that takes longer is ended and the check says so.
@@ -107,6 +109,12 @@ pub trait Machine {
     /// The files of the managed settings of Claude Code that the system's administrator may put
     /// in place, whether they are there or not.
     fn managed_settings(&self) -> Vec<PathBuf>;
+    /// Windows: the policy of Claude Code that the keys of the user hold, as a launch asks for it, `None`
+    /// where there is none or the system is another, and an error where nobody can say what stands there. A
+    /// machine of a test that says nothing of one has none, so no test reads the key of who runs it.
+    fn policy(&self) -> io::Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// The machine that the program runs on.
@@ -184,6 +192,10 @@ impl Machine for Real {
 
     fn managed_settings(&self) -> Vec<PathBuf> {
         managed_settings(self.system(), &|name| self.var(name))
+    }
+
+    fn policy(&self) -> io::Result<Option<String>> {
+        policy_under(POLICY)
     }
 }
 

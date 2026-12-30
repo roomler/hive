@@ -1100,6 +1100,13 @@ mod tests {
         )
     }
 
+    /// A home that is not there, as after a run that failed before it made one, has no rights to say.
+    #[test]
+    fn a_home_that_is_not_there_is_open_to_nobody() {
+        let home = Home::new("setup-no-home").expect("a home of the test");
+        assert_eq!(open_to_others(&home.folder().join("not-there")), None);
+    }
+
     /// The end of a run that failed names the step, says each failure once, and says what to run.
     #[test]
     fn a_failed_run_says_each_failure_once_and_what_to_run_next() {
