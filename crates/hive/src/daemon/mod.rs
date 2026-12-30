@@ -146,6 +146,7 @@ pub(crate) mod through;
 pub mod to_rotate;
 pub mod twins;
 pub mod ui;
+pub mod unsearched;
 pub mod unseen;
 pub mod waits;
 pub mod watch;

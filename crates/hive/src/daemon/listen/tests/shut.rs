@@ -4,6 +4,7 @@
 use hive_api::contract::views::{Installation, SanitizerClosed, SanitizerState, SecretToRotate};
 use hive_core::event::secret::Guard;
 use hive_core::event::{EventId, ReadEvent};
+use hive_store::contract::{Entry, Scope};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
@@ -91,20 +92,40 @@ impl Shop {
         said.sanitizer
     }
 
+    /// The store of the home, whose daemon stopped.
+    fn store(&self, at: Timestamp) -> SqliteStore {
+        let opened = SqliteStore::open(
+            self.home.folder(),
+            draw(&SimulatedClock::new(at), &SeededEntropy::new(9)).expect("a draw"),
+            &Roots::of_this_process(),
+            crate::cli::db::pause(),
+        );
+        opened.expect("the store of the home opens").store
+    }
+
+    /// The events of one kind in the log of the home, whose daemon stopped.
+    fn kinds(&self, kind: &str) -> Vec<Value> {
+        let store = self.store(begins());
+        let most = std::num::NonZeroUsize::new(1_000).expect("a page");
+        let page = store.reader().read(&Scope::All, None, most);
+        let page = page.expect("the store reads");
+        assert!(!page.more, "the log is longer than a page");
+        let texts = page.entries.iter().filter_map(Entry::event);
+        let events: Vec<Value> = texts
+            .map(|stored| serde_json::from_str(stored.text.get()).expect("JSON"))
+            .filter(|event: &Value| event["kind"] == kind)
+            .collect();
+        store.close().expect("the store closes");
+        events
+    }
+
     /// Writes an event of the kind `secret.<what>` into the log of the home, whose daemon stopped, and gives its id.
     fn logs(&self, n: u8, what: &str, data: &Value) -> EventId {
         let ids = ids::read_ids(self.home.folder())
             .expect("the ids of the home read")
             .expect("the first start keeps them");
         let at = after(i64::from(n));
-        let mut store = SqliteStore::open(
-            self.home.folder(),
-            draw(&SimulatedClock::new(at), &SeededEntropy::new(9)).expect("a draw"),
-            &Roots::of_this_process(),
-            crate::cli::db::pause(),
-        )
-        .expect("the store of the home opens")
-        .store;
+        let mut store = self.store(at);
         let id = EventId::new(at, [n; hive_core::id::RANDOM_BYTES]);
         let actor = (what != "passed").then(|| json!({ "kind": "person", "person": ids.person }));
         let event = json!({
@@ -322,4 +343,105 @@ fn a_secret_that_was_removed_is_named_after_no_start_until_it_is_stored_again() 
     );
     shop.logs(5, "passed", &passed);
     assert_eq!(named(), Some(1));
+}
+
+/// What a whole daemon wrote while its vault was away is searched once that is back, without a question of anybody, also
+/// by a daemon that started meanwhile. The installation names the secret then, and the log holds the end of the search. A
+/// later start searches nothing again.
+#[test]
+fn what_was_written_while_the_vault_was_away_is_searched_once_it_is_back() {
+    let shop = Shop::new("shut-searched");
+    let bounds = Bounds {
+        search: TICK,
+        ..Bounds::DAEMON
+    };
+    let folder = shop.home.folder().join("shop");
+    std::fs::create_dir(&folder).expect("the folder of the sessions");
+    let hook = |session: &str, model: &str| {
+        let hook = json!({
+            "hook_event_name": "SessionStart", "session_id": session, "source": "startup",
+            "cwd": folder, "model": model,
+        });
+        hook.to_string()
+    };
+    let serves = || {
+        // Each draws its ids by the time, as the random part of all is the same here.
+        shop.passes(1);
+        let started = shop.starts();
+        let hub = Arc::clone(&started.hub);
+        let (stop, served) = serving_within(started, bounds);
+        let client = Client::find(shop.home.folder()).expect("the client finds the daemon");
+        (hub, client, stop, served)
+    };
+    let told = |client: &Client| {
+        let answered = client.ask("GET", "/v1/installation", b"", WAIT);
+        let answered = answered.expect("the daemon answers");
+        let said: Installation = serde_json::from_slice(&answered.body).expect("the installation");
+        said.sanitizer
+    };
+    shop.turns(false);
+    let model = format!("m-{VALUE}");
+    for (session, model) in [("s1", model.as_str()), ("s2", "m-1")] {
+        let (hub, client, stop, served) = serves();
+        let hook = hook(session, model);
+        let answered = client.ask("POST", "/hooks/claude-code", hook.as_bytes(), WAIT);
+        assert_eq!(answered.expect("the daemon answers").status, 200);
+        let state = told(&client).expect("the vault is away");
+        assert!(
+            state.closed.is_some() && state.rotate.is_none(),
+            "{state:?}"
+        );
+        drop(hub);
+        stop_serving(stop, &served);
+    }
+    assert_eq!(shop.kinds("secret.passed").len(), 2, "each daemon says it");
+
+    let (hub, client, stop, served) = serves();
+    shop.turns(true);
+    let is_named = comes(|| told(&client).is_some_and(|state| state.rotate.is_some()));
+    assert!(is_named, "the search found nothing");
+    let state = told(&client).expect("a secret waits");
+    assert_eq!(state.closed, None);
+    let rotate = state.rotate.expect("a secret waits");
+    assert_eq!((rotate.count, rotate.first[0].handle.as_str()), (1, HANDLE));
+    let is_open = || {
+        let mut hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
+        hub.search().is_some()
+    };
+    assert!(!is_open(), "it is searched");
+    drop(hub);
+    stop_serving(stop, &served);
+
+    let holds = shop.kinds("run.started").len() + shop.kinds("session.started").len();
+    assert!(holds >= 2, "both sessions are in the log");
+    let written = |kind: &str| {
+        let events = shop.kinds(kind);
+        events
+            .into_iter()
+            .map(|event| event["data"].clone())
+            .collect::<Vec<_>>()
+    };
+    let passed = written("secret.passed");
+    assert_eq!(passed.len(), 3, "{passed:?}");
+    assert_eq!(passed[2]["event"], json!(rotate.first[0].event));
+    let ended = written("secret.searched");
+    assert_eq!(ended.len(), 2, "{ended:?}");
+    assert_eq!(
+        [&ended[0]["found"], &ended[1]["found"]],
+        [1, 0],
+        "{ended:?}"
+    );
+
+    let (hub, client, stop, served) = serves();
+    assert!(told(&client).is_some_and(|state| state.rotate.is_some()));
+    assert!(
+        hub.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .search()
+            .is_none()
+    );
+    drop(hub);
+    stop_serving(stop, &served);
+    assert_eq!(written("secret.passed"), passed);
+    assert_eq!(written("secret.searched"), ended);
 }
