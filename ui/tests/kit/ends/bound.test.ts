@@ -4,11 +4,13 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { dirname } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { Bound, CUT_MS, CUTS, FLOW_MS, START_MS, stepsOf } from "./bound.ts";
 import { Hand } from "./hand.ts";
+import { counts, LOOKS, Watch } from "./watch.ts";
 
 const never = new Promise<string>(() => undefined);
 
@@ -147,10 +149,11 @@ const SETUP = new URL("../setup.ts", import.meta.url).href;
 const STOOD = fileURLToPath(new URL("./stood.ts", import.meta.url));
 
 /** Runs the flows of `./stood.ts` as `just ui-ends` runs the flows, and gives how they ended. */
-function flows(what: string): { status: number | null; said: string } {
+function flows(what: string, more: NodeJS.ProcessEnv = {}, options: string[] = []): { status: number | null; signal: NodeJS.Signals | null; said: string } {
   const { NODE_TEST_CONTEXT: _, ...env } = process.env;
-  const run = spawnSync(process.execPath, ["--import", SETUP, "--test", "--test-isolation=none", "--test-reporter=spec", STOOD], { env: { ...env, HIVE_STOOD: what, NO_COLOR: "1" }, encoding: "utf8", timeout: 60_000 });
-  return { status: run.status, said: `${run.stdout}\n${run.stderr}` };
+  const run = spawnSync(process.execPath, [...options, "--import", SETUP, "--test", "--test-isolation=none", "--test-reporter=spec", STOOD], { env: { ...env, HIVE_STOOD: what, NO_COLOR: "1", ...more }, encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(run.error, undefined, "it ended by itself, and so did every process that holds its output");
+  return { status: run.status, signal: run.signal, said: `${run.stdout}\n${run.stderr}` };
 }
 /** What the bound says of each flow that is cut, at the start of a line, as the runner never writes it. */
 const TELLS = /^The flow "a flow waits for the mock" did not end within 120 s\. It waited for server\.tell\("a line without an answer"\), which began \d+ s before\. Steps that it began: 2\.$/m;
@@ -192,4 +195,96 @@ test("a program that uses the servers of the kit and is no test prints nothing o
   const servers = new URL("./servers.ts", import.meta.url).href;
   const run = spawnSync(process.execPath, ["--input-type=module", "--eval", `import ${JSON.stringify(servers)};`], { env, encoding: "utf8", timeout: 60_000 });
   assert.deepEqual([run.status, run.stdout], [0, ""], run.stderr);
+});
+
+/** A watch whose time and whose looks are in the hand of the test, and what it did. */
+function watches(stops: () => void = () => undefined, says?: (what: string) => void): { watch: Watch; hand: Hand; did: string[] } {
+  const hand = new Hand();
+  const did: string[] = [];
+  const watch = new Watch(165_000, 2_000, {
+    in: (ms, act) => hand.in(ms, act),
+    say(what) {
+      says?.(what);
+      did.push(what);
+    },
+    stops() {
+      did.push("stops");
+      stops();
+    },
+    kills: () => did.push("kills"),
+  });
+  return { watch, hand, did };
+}
+const STANDS = 'The flow "a flow" gave its process no turn for 165 s, so nothing else could end it. The last step that it began was tab.run("a loop"). The run ends here.';
+
+test("the watch ends a run after so many looks without a turn, and says first why each flow before was red", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const turns = counts(LOOKS * 10);
+  t.mock.timers.tick(30);
+  assert.equal(turns[0], 3, "a thread that gives turns counts one in each look");
+
+  const { watch, hand, did } = watches();
+  watch.told({ flow: "a red flow", step: "none" });
+  watch.told({ red: "The first was red." });
+  watch.told({ red: "The second was red." });
+  watch.told({ flow: "a flow", step: 'tab.run("a loop")' });
+  for (let turn = 1; turn <= 3; turn += 1) {
+    for (let look = 0; look < LOOKS; look += 1) assert.equal(watch.looks(turn), false, "one turn in the bound is enough");
+  }
+  assert.deepEqual(did, []);
+  assert.equal(watch.looks(3), true);
+  const said = ["The first was red.", "The second was red.", STANDS, "stops"];
+  assert.deepEqual(did, said);
+  hand.passes(1_999);
+  assert.deepEqual(did, said, "the script has its time to hear the debugger");
+  hand.passes(1);
+  assert.deepEqual(did.slice(said.length), ["It is in no script, but in a call that did not come back.", "kills"]);
+});
+
+test("a watch that cannot stop the script, or cannot say so, ends the process all the same", () => {
+  const { watch, hand, did } = watches(() => {
+    throw new Error("no debugger");
+  });
+  watch.told({ flow: "a flow", step: 'tab.run("a loop")' });
+  for (let look = 0; look < LOOKS; look += 1) watch.looks(0);
+  hand.passes(2_000);
+  assert.deepEqual(did, [STANDS, "stops", "The watch could not stop its script: Error: no debugger", "kills"], "and does so once");
+
+  const mute = watches(undefined, () => {
+    throw new Error("nobody reads");
+  });
+  assert.throws(() => {
+    for (let look = 0; look < LOOKS; look += 1) mute.watch.looks(0);
+  }, /nobody reads/);
+  assert.deepEqual(mute.did, ["kills"]);
+});
+
+// The one test here that waits for real time (docs/testing.md): the watch is a second thread, and what it
+// stops the first one with is the debugger of Node, and neither has a clock that a test could move. Half a
+// second is what a slow machine may need for the turns before the flow stands. A script has the whole time
+// to hear the debugger, which the test does not wait for, and a call of the system, which never hears it, none.
+test("a flow that gives its process no turn is ended by the watch, with its name, its last step and where it is", () => {
+  const STILL = /^The flow "a flow gives no turn" gave its process no turn for 0\.5 s, so nothing else could end it\. The last step that it began was server\.tell\("a line without an answer"\)\. The run ends here\.$/m;
+  const loops = flows("loops", { HIVE_STILL_MS: "500", HIVE_HEARS_MS: "30000" });
+  assert.equal(loops.status, 1, loops.said);
+  assert.match(loops.said, RED);
+  assert.match(loops.said, STILL);
+  assert.match(loops.said, /^    at loops \(.*stood\.ts:\d+:\d+\)$/m);
+  assert.doesNotMatch(loops.said, /^It is in no script/m, "the script ended the process");
+  // The mock reads nothing and the program never ends. Both hold the output of errors, so this comes once
+  // they were ended too. Windows ends them with the process, also where it has no `taskkill`.
+  for (const more of process.platform === "win32" ? [{}, { PATH: dirname(STOOD) }] : [{}]) {
+    const blocks = flows("blocks", { HIVE_STILL_MS: "500", HIVE_HEARS_MS: "0", ...more });
+    assert.deepEqual([blocks.status, blocks.signal], process.platform === "win32" ? [1, null] : [null, "SIGKILL"], blocks.said);
+    assert.match(blocks.said, RED);
+    assert.match(blocks.said, STILL);
+    assert.match(blocks.said, /^It is in no script, but in a call that did not come back\.$/m);
+    if (process.platform !== "win32") assert.match(blocks.said, /^It had started the process \d+: \S+ .* -e setInterval/m);
+  }
+});
+
+test("flows under a debugger have neither a bound nor a watch", () => {
+  const { status, said } = flows("held", {}, ["--inspect=127.0.0.1:0"]);
+  assert.equal(status, 0, said);
+  assert.match(said, /^✔ a flow is held longer than its bound /m);
 });
