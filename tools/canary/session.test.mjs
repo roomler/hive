@@ -9,10 +9,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { flags, widening, prompts, guard, capOfEach, screenOf, answerOf, waitingCall, shows, statusLineCost, run, expectedKinds, NIGHT_CAP, SESSION_CAP, MARGIN, WIDENING, SCREENS, BOUNDS, COMMAND, STILL, UNSEEN_ENDS } from "./session.mjs";
+import { flags, widening, prompts, guard, capOfEach, screenOf, answerOf, waitingCall, shows, statusLineCost, run, expectedKinds, nextKey, screenWords, seenOf, NIGHT_CAP, SESSION_CAP, MARGIN, WIDENING, SCREENS, BOUNDS, KEYS_MOST, COMMAND, STILL, UNSEEN_ENDS } from "./session.mjs";
 import { benchAt, environment, FOLDERS, READ_FILE, COUNTED_FILE } from "./bench.mjs";
 import { wrapped, shellWord, transcriptOf, sessionOf } from "./record.mjs";
 import { killIfRunning } from "./fixtures/kill.mjs";
+import { textOf } from "./fixtures/stand-in/shows.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const node = process.execPath;
@@ -60,8 +61,8 @@ const within = (temporary) => ({ exists: (p) => !path.relative(temporary, p).sta
  * @param {import("node:test").TestContext} t
  * @param {{ mode: string, script?: import("./session.mjs").Prompt[], bounds?: Partial<typeof BOUNDS>, cap?: number,
  *   read?: (bench: import("./bench.mjs").Bench) => Promise<import("./session.mjs").Reading>, deaf?: boolean, more?: string[], command?: string,
- *   again?: string, againAt?: "answer", late?: number, allowed?: boolean, redraw?: string, screens?: import("./session.mjs").Screen[], loose?: Set<string>,
- *   leaves?: number, exits?: number }} how
+ *   again?: string, againAt?: "answer", late?: number, allowed?: boolean, redraw?: string, screens?: import("./session.mjs").Screen[], own?: (words: string, log: () => any[]) => boolean, loose?: Set<string>,
+ *   leaves?: number, exits?: number, drawLate?: number, stuck?: boolean, clock?: import("./session.mjs").Clock }} how
  */
 async function sitting(t, how) {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "canary-session-"));
@@ -78,7 +79,7 @@ async function sitting(t, how) {
   fs.writeFileSync(files.mcp, '{ "mcpServers": {} }\n');
   const log = path.join(temporary, "stand-in.jsonl");
   const hiveLog = path.join(temporary, "hive.jsonl");
-  const env = { ...environment(process.env, bench, { harness: true, key: KEY }), STAND_IN_MODE: how.mode, STAND_IN_LOG: log, STAND_IN_HIVE_LOG: hiveLog, ...(how.deaf ? { STAND_IN_PTY_DEAF: "1" } : {}), ...(how.leaves ? { STAND_IN_PTY_LEAVES: String(how.leaves) } : {}), ...(how.exits ? { STAND_IN_EXIT: String(how.exits) } : {}), ...(how.command ? { STAND_IN_COMMAND: how.command } : {}), ...(how.again ? { STAND_IN_AGAIN: how.again } : {}), ...(how.againAt ? { STAND_IN_AGAIN_AT: how.againAt } : {}), ...(how.late ? { STAND_IN_AGAIN_LATE: String(how.late) } : {}), ...(how.allowed ? { STAND_IN_ALLOWED: "1" } : {}), ...(how.redraw ? { STAND_IN_REDRAW: how.redraw } : {}) };
+  const env = { ...environment(process.env, bench, { harness: true, key: KEY }), STAND_IN_MODE: how.mode, STAND_IN_LOG: log, STAND_IN_HIVE_LOG: hiveLog, ...(how.deaf ? { STAND_IN_PTY_DEAF: "1" } : {}), ...(how.leaves ? { STAND_IN_PTY_LEAVES: String(how.leaves) } : {}), ...(how.exits ? { STAND_IN_EXIT: String(how.exits) } : {}), ...(how.command ? { STAND_IN_COMMAND: how.command } : {}), ...(how.again ? { STAND_IN_AGAIN: how.again } : {}), ...(how.againAt ? { STAND_IN_AGAIN_AT: how.againAt } : {}), ...(how.late ? { STAND_IN_AGAIN_LATE: String(how.late) } : {}), ...(how.allowed ? { STAND_IN_ALLOWED: "1" } : {}), ...(how.redraw ? { STAND_IN_REDRAW: how.redraw } : {}), ...(how.drawLate ? { STAND_IN_DRAW_LATE: String(how.drawLate) } : {}), ...(how.stuck ? { STAND_IN_STUCK: "1" } : {}) };
   const status = path.join(bench.recording, "status-line.jsonl");
   const read = how.read ?? (async () => ({ statusLine: statusLineCost(fs.existsSync(status) ? fs.readFileSync(status, "utf8") : ""), hive: null }));
   const started = Date.now();
@@ -97,16 +98,20 @@ async function sitting(t, how) {
       cap: how.cap ?? SESSION_CAP,
       read: () => read(bench),
       prompts: how.script ?? prompts({ file: READ_FILE, second: COUNTED_FILE }),
-      clock: CLOCK,
+      clock: how.clock ?? CLOCK,
       bounds: { ...AMPLE, ...how.bounds },
       screens: how.screens,
+      own: how.own && ((words) => how.own?.(words, () => linesOf(log)) ?? false),
       loose: how.loose,
     });
   } catch (error) {
     if (!how.loose) throw error;
     failed = /** @type {Error} */ (error);
   }
-  return { ending, failed, took: Date.now() - started, bench, temporary, log: () => linesOf(log), hive: () => linesOf(hiveLog) };
+  // How the session ended apart from what its screen showed, which has tests of its own.
+  const screen = ending?.screen;
+  if (ending) delete ending.screen;
+  return { ending, screen, failed, took: Date.now() - started, bench, temporary, log: () => linesOf(log), hive: () => linesOf(hiveLog) };
 }
 
 /** Waits until every process of the list has ended, within a minute. */
@@ -241,7 +246,7 @@ test("a question of permission is answered only against a call that the recordin
   assert.equal(answerOf(shown(COMMAND), SCREENS, "command", [...stale, pre("toolu_2", COMMAND)], { screens: [], calls: 2 }).screen, permission, "a new call of the one command, since the last answer");
   assert.deepEqual(answerOf(shown(SEVERAL), SCREENS, "command", [...stale, pre("toolu_2", SEVERAL)], { screens: [], calls: 2 }), { screen: null, waiting: false }, "and once the line of the call is in, its command, which is no question that the step waits on");
   // A question of the start is answered once in its step, as a screen drawn again after its answer is.
-  const style = screens.fresh[0].shows;
+  const style = textOf(screens.fresh[0]);
   assert.equal(answerOf(style, SCREENS, "start", [], { screens: [], calls: 0 }).screen?.name, "text style");
   assert.deepEqual(answerOf(style, SCREENS, "start", [], { screens: ["text style"], calls: 0 }), { screen: null, waiting: false });
 });
@@ -269,7 +274,7 @@ test("a question of permission is answered only against the call that waits for 
 });
 
 test("a screen is known by its words once the sequences of the terminal are taken out", () => {
-  const known = [{ name: "trust", holds: ["trust", "this folder"], keys: "\r", steps: ["start"] }];
+  const known = [{ name: "trust", holds: ["trust", "this folder"], steps: ["start"] }];
   assert.equal(screenOf("\x1b[1mDo you trust\x1b[0m the files in \x1b]0;t\x07this folder?", known, "start")?.name, "trust");
   assert.equal(screenOf("Yes, I\x1b[1Ctrust this\x1b[1Cfolder", known, "start")?.name, "trust", "a move of the cursor where a space stood");
   assert.equal(screenOf("\x1b7\x1b[40;1HYES, I TRUST\r\nTHIS   FOLDER\x1b8", known, "start")?.name, "trust");
@@ -280,14 +285,79 @@ test("a screen is known by its words once the sequences of the terminal are take
   assert.equal(shows("\x1b[2J> "), true);
 });
 
+test("an answer of a list is chosen by its words: the pointer is moved to it, and Enter is pressed only at it", () => {
+  const list = (/** @type {string[]} */ ...rows) => `Detected a custom API key in your environment\n\nDo you want to use this API key?\n\n${rows.join("\n")}\n\nenter to confirm`;
+  const key = /** @type {import("./session.mjs").Screen} */ (SCREENS.find((screen) => screen.name === "key of the API account"));
+  assert.equal(nextKey(list("  Yes", "\u276f No (recommended)"), key), "up");
+  assert.equal(nextKey(list("\u276f Yes", "  No (recommended)"), key), "enter");
+  assert.equal(nextKey(list("\u276f No (recommended)", "  Yes"), key), "down", "a release that puts another answer first");
+  assert.equal(nextKey(list("  1. Yes", "> 2. No (recommended)"), key), "up", "a release that numbers its answers");
+  assert.equal(nextKey(list("\u2502 \u276f Yes    \u2502", "\u2502   No (recommended) \u2502"), key), "enter", "in a box");
+  assert.equal(nextKey(list("  Yes", "  No (recommended)"), key), null, "no pointer is shown yet");
+  assert.equal(nextKey(list("\u276f Yes, and for every project", "  No"), key), null, "an answer that begins as the one wanted is another");
+  // The tick of the answer that holds now is no word of it, on either side.
+  const style = /** @type {import("./session.mjs").Screen} */ (SCREENS.find((screen) => screen.name === "text style"));
+  assert.equal(nextKey("Choose the text style\n\n\u276f \u2714 Auto (match terminal)\n    Dark mode", style), "enter", "the text style is left as it is");
+  assert.equal(nextKey("Choose the text style\n\n  1. Auto (match terminal)\n\u276f 2. Dark mode \u2714", style), "enter", "whichever it is");
+  assert.equal(nextKey("Choose the text style\n\n\u276f Follow the style of the folder, and trust it\n  Dark mode\n  Light mode", style), "down", "and never left at one that is not known");
+  assert.equal(nextKey("Choose the text style\n\n\u276f Yes, and allow every command\n  No", style), null);
+  assert.equal(nextKey("Choose the text style", style), null, "nor before its list is shown");
+  // The question of a command: its list is the one below the command.
+  const permission = /** @type {import("./session.mjs").Screen} */ (SCREENS.find((screen) => screen.name === "permission"));
+  assert.equal(nextKey(shown(COMMAND), permission), "enter");
+  assert.equal(nextKey(shown(COMMAND).replace("> 1. Yes", "  1. Yes").replace("  3. No", "> 3. No"), permission), "up");
+  assert.equal(nextKey(`\u276f Yes\n${shown(COMMAND).replace("> 1. Yes", "  1. Yes")}`, permission), null, "a pointer above the question is none of its list");
+});
+
+test("a screen that Enter alone answers gets Enter only while it shows no list, whose pointer may stand at a yes to more rights", () => {
+  const alone = SCREENS.filter((screen) => screen.choose === undefined);
+  assert.deepEqual(alone.map((screen) => screen.name), ["security notes"], "every other screen of the table names its answer");
+  const [notes] = alone;
+  const text = (/** @type {string[]} */ ...rows) => ["Security notes:", "", " 1. The stand-in can make mistakes.", " 2. Only use it with code you trust", "", ...rows, "", " Press Enter to continue"].join("\n");
+  assert.equal(screenOf(text(), SCREENS, "start"), notes);
+  assert.equal(nextKey(text(), notes), "enter", "numbers alone are no list");
+  for (const mark of ["\u276f", ">", "\u203a", "\u25b8", "\u2192"]) {
+    const listed = text(`${mark} Yes, and allow every command`, "  No, ask me each time");
+    assert.equal(screenOf(listed, SCREENS, "start"), notes, "the words of the screen are those that the canary knows");
+    assert.equal(nextKey(listed, notes), null, `a list whose pointer is ${mark}`);
+    assert.deepEqual(seenOf(listed, SCREENS, "start", () => false), { kind: "list", name: "security notes", words: [] }, "and it is named as one");
+  }
+  assert.equal(nextKey(text("  1. Yes, and allow every command", "\u276f 2. No, ask me each time"), notes), null, "nor at an answer that harms nothing: the canary does not know the question");
+  assert.equal(screenOf("Security notes:\n\n 1. The stand-in can make mistakes.", SCREENS, "start"), null, "a screen of which a part is drawn is not known yet");
+});
+
+test("a screen is named by its kind and by the words that the program of the harness holds, and by no other", () => {
+  const program = 'x("Detected a custom API key in your environment"),y("Do you want to use this API key?","Yes","No (recommended)"),z("Quick safety check: Is this a project you created or one you trust?","A text of the program about")';
+  const own = (/** @type {string} */ words) => program.includes(words);
+  const key = "Detected a custom API key in your environment\n\nANTHROPIC_API_KEY: sk-ant-...invented-0001\n\nDo you want to use this API key?\n\n  Yes\n\u276f No (recommended)";
+  assert.deepEqual(seenOf(key, SCREENS, "start", own), { kind: "list", name: "key of the API account", words: ["Detected a custom API key in your environment", "Do you want to use this API key?", "Yes", "No (recommended)"] });
+  const other = "Welcome back, Willow Tamarind of Ochre Works\n/home/willow/saffron\nA text of the program about Willow Tamarind and /home/willow\nWillow\n\nPress Enter to go on";
+  assert.deepEqual(seenOf(other, SCREENS, "start", own), { kind: "key", name: null, words: ["A text of the program about ..."] });
+  assert.deepEqual(seenOf("  Willow Tamarind\n  Ochre\n\u276f Not now", SCREENS, "start", () => true), { kind: "list", name: null, words: ["Not now"] }, "a short answer that may be a name does not stand, whatever the program holds");
+  const pieces = ["-7_4No9-2", "4711-no-8842", "/on/77", "no.on", "No 7"];
+  assert.deepEqual(seenOf(`${pieces.join("\n")}\n\u276f Yes\n  No (recommended)`, SCREENS, "start", () => true)?.words, ["Yes", "No (recommended)"], "a digit, or a mark between two letters, is part of a key or of a path");
+  assert.deepEqual(seenOf("\u276f Yes\n  No (recommended)", SCREENS, "start", (words) => words === "Yes")?.words, ["Yes"], "nor does a short answer that the program does not hold whole");
+  assert.deepEqual(seenOf("Willow Tamarind", SCREENS, "start", () => false), { kind: "text", name: null, words: [] });
+  const rule = "\u2500".repeat(20);
+  assert.equal(seenOf(`Willow Tamarind\n\n${rule}\n\u276f \n${rule}\n  manual mode on`, SCREENS, "read", own)?.kind, "field", "the field of the prompt has a pointer, and no answers");
+  assert.equal(seenOf(`Willow Tamarind\n\n${rule}\n\u276f Read the notes of Willow\n${rule}\n  manual mode on`, SCREENS, "read", own)?.kind, "field", "nor where a prompt stands in it");
+  assert.equal(seenOf(`\u276f Read the notes of Willow\nDone.\n\n${rule}\n\u276f \n${rule}`, SCREENS, "read", own)?.kind, "field", "a prompt that was sent keeps its pointer above the field, and the last pointer decides");
+  assert.equal(seenOf("A question?\n\n\u276f Go on\n\n  Stop", SCREENS, "start", own)?.kind, "list", "a list with a row between its answers");
+  assert.equal(seenOf(" \n ", SCREENS, "start", own), null, "a screen that shows nothing");
+  assert.match(screenWords({ kind: "list", name: null, words: ["One two three", "Yes"] }), /^a list of answers with a pointer at one, which the canary does not know: One two three \/ Yes$/);
+  assert.equal(screenWords({ kind: "field", name: null, words: ["Invalid API key now"] }), "the field in which a prompt is typed: Invalid API key now");
+  assert.match(screenWords({ kind: "key", name: "trust", words: [] }), /the known screen "trust", and none of its words is one of the program's$/);
+});
+
 test("the screens of a fresh profile of the newest tested release are each answered by the table of known screens", async (t) => {
   for (const screen of [...screens.fresh, screens.permission]) {
-    const shown = screen.shows.replace("{key}", "sk-...12345678").replace("{cwd}", "/runner/temp/canary/workspace").replace("{command}", COMMAND);
+    const shown = textOf(screen).replace("{key}", "sk-...12345678").replace("{cwd}", "/runner/temp/canary/workspace").replace("{command}", COMMAND);
     const known = screenOf(shown, SCREENS, screen === screens.permission ? "command" : "start", COMMAND);
     assert.equal(known?.name, screen.name, `the screen ${screen.name} is known`);
-    assert.equal(known?.keys, screen.answer, `the screen ${screen.name} is answered with its keys`);
+    if (known?.choose !== undefined) assert.ok(known.choose.includes(screen.answer.replace(/^\u2714 /, "")), `the screen ${screen.name} is answered with its answer`);
+    else assert.equal(screen.answers, undefined, `Enter alone answers the screen ${screen.name}, which shows no list`);
   }
-  assert.equal(screenOf(screens.unknown.shows, SCREENS, "start"), null, "the screen that no table holds is not known");
+  assert.equal(screenOf(textOf(screens.unknown), SCREENS, "start"), null, "the screen that no table holds is not known");
   const { ending, log } = await sitting(t, { mode: "script", script: [{ name: "end", keys: "/exit\r", until: "SessionEnd", points: ["SessionEnd"] }] });
   assert.deepEqual(ending, { ended: "script", step: "end", awaited: null, code: 0 });
   assert.deepEqual(log().filter((line) => line.event === "answered").map((line) => line.screen), screens.fresh.map((/** @type {{ name: string }} */ screen) => screen.name));
@@ -380,6 +450,11 @@ test("a step answers a screen of the start once: one drawn again after its answe
   const sat = await sitting(t, { mode: "script", redraw: "trust", bounds: { stillScreen: 5_000 } });
   assert.deepEqual(sat.ending, { ended: "still", step: "start", awaited: "SessionStart", code: 1 });
   assert.deepEqual(sat.log().filter((line) => line.event === "answered" || line.event === "wrong").map((line) => line.screen), ["text style", "key of the API account", "trust"], "the screen drawn again was not answered");
+  assert.equal(sat.screen?.name, "trust", "and the ending names the screen that stayed");
+  // A screen that takes the key and shows nothing new, as the lists did when the canary pressed a number.
+  const deaf = await sitting(t, { mode: "unknown", screens: [{ name: "no answer", holds: ["no table of screens holds"], steps: ["start"] }], bounds: { stillScreen: 1_500 } });
+  assert.deepEqual(deaf.ending, { ended: "still", step: "start", awaited: "SessionStart", code: 1 }, "it is a still screen, and not a wait to the bound");
+  assert.equal(deaf.screen?.name, "no answer");
   assert.ok(sat.log().some((line) => line.event === "drawn again" && line.screen === "trust"), "the stand-in drew it again");
 });
 
@@ -405,7 +480,51 @@ test("a point of the hooks that never comes ends the session as a still screen t
   assert.match(STILL, /a point of the hooks that never came/);
 });
 
-test("a screen that the canary does not know ends the session, and no text of it reaches a file, a log or a ticket", async (t) => {
+/** The keys that the stand-in got at its screens, in their order. */
+const keysOf = (/** @type {any[]} */ log) => log.filter((line) => line.event === "key").map((line) => `${line.screen}: ${line.key}`);
+
+test("the next key waits until the screen shows what the one before it did, so that no second arrow is on its way when Enter follows", async (t) => {
+  // The time of the session goes five times slower than that of the stand-in: the pause after which a
+  // key is pressed again is ten seconds here, however loaded the machine is, and the pointer moves on the
+  // screen one second after its arrow.
+  const clock = { now: () => Date.now() / 5, after: CLOCK.after };
+  const { ending, log } = await sitting(t, { mode: "script", drawLate: 1_000, clock, bounds: { firstScreen: 12_000 }, script: [{ name: "end", keys: "/exit\r", until: "SessionEnd", points: ["SessionEnd"] }] });
+  assert.equal(ending?.ended, "script");
+  assert.deepEqual(keysOf(log()), ["text style: enter", "key of the API account: up", "key of the API account: enter", "trust: up", "trust: enter", "security notes: enter", "terminal setup: down", "terminal setup: enter"]);
+});
+
+test("a step presses no more than its most keys: a list whose pointer never moves is a still screen", async (t) => {
+  // The time of the session goes ten times faster, so that the pause between two keys is short.
+  const clock = { now: () => Date.now() * 10, after: CLOCK.after };
+  const { ending, screen, log } = await sitting(t, { mode: "script", stuck: true, clock, bounds: { firstScreen: 1_200_000, step: 1_200_000, session: 3_000_000, ending: 300_000, stillScreen: 10_000 } });
+  assert.deepEqual(ending, { ended: "still", step: "start", awaited: "SessionStart", code: 1 });
+  assert.equal(screen?.name, "key of the API account");
+  assert.deepEqual(keysOf(log()), ["text style: enter", ...new Array(KEYS_MOST - 1).fill("key of the API account: up")], "no Enter at the answer that the pointer never left");
+});
+
+test("a known screen on which a release put a list is a still screen: nothing is pressed at its yes to more rights, and the ending says that it is a list", async (t) => {
+  const sat = await sitting(t, { mode: "rights", bounds: { stillScreen: 1_500 }, own: () => false });
+  assert.deepEqual(sat.ending, { ended: "still", step: "start", awaited: "SessionStart", code: 1 });
+  assert.deepEqual(sat.screen, { kind: "list", name: "security notes", words: [] });
+  assert.ok(sat.log().some((line) => line.event === "rights shown"));
+  assert.deepEqual(sat.log().filter((line) => ["wrong", "answered"].includes(line.event)), [], "no key went to it");
+});
+
+test("a screen is named once the harness has ended, since the search of its program lets nothing else run", async (t) => {
+  /** @type {boolean[]} */
+  const running = [];
+  const own = (/** @type {string} */ _, /** @type {() => any[]} */ log) => {
+    running.push(alive(log().find((line) => line.event === "start").ppid));
+    return false;
+  };
+  const { ending, screen } = await sitting(t, { mode: "unknown", bounds: { stillScreen: 1_500 }, own });
+  assert.equal(ending?.ended, "still");
+  assert.equal(screen?.kind, "list", "the screen as it stood before the end");
+  assert.ok(running.length > 0, "the program was searched");
+  assert.ok(!running.includes(true), "and never while the pseudo-terminal ran, and with it the harness");
+});
+
+test("a screen that the canary does not know ends the session, and none of its text but the program's own words reaches a file, a log or a ticket", async (t) => {
   /** @type {string[]} */
   const printed = [];
   const [out, err] = [process.stdout.write, process.stderr.write];
@@ -415,18 +534,19 @@ test("a screen that the canary does not know ends the session, and no text of it
   process.stderr.write = /** @type {any} */ ((/** @type {any} */ text, /** @type {any[]} */ ...rest) => printed.push(String(text)) > 0 && err.call(process.stderr, text, ...rest));
   let sat;
   try {
-    sat = await sitting(t, { mode: "unknown", bounds: { stillScreen: 1_500 } });
+    sat = await sitting(t, { mode: "unknown", bounds: { stillScreen: 1_500 }, own: (words) => 'say("Tell the stand-in how to go on with "+folder,["Go on","Stop"])'.includes(words) });
   } finally {
     [process.stdout.write, process.stderr.write] = [out, err];
   }
-  const { ending, temporary, log } = sat;
+  const { ending, screen, temporary, log } = sat;
   assert.deepEqual(ending, { ended: "still", step: "start", awaited: "SessionStart", code: 1 });
+  assert.deepEqual(screen, { kind: "list", name: null, words: ["Tell the stand-in how to go on with ...", "Go on", "Stop"] }, "the ending says what to add to the table");
   assert.ok(log().some((line) => line.event === "unknown shown"), "the stand-in showed its screen");
   const words = ["hive-screen-only-0001", KEY.slice(-8), "no table of screens holds"];
   for (const file of everyFile(temporary)) for (const word of words) assert.ok(!fs.readFileSync(file, "latin1").includes(word), `${path.relative(temporary, file)} holds no text of the screen`);
   for (const word of words) {
     assert.ok(!printed.join("").includes(word), "no log holds a text of the screen");
-    assert.ok(!JSON.stringify(ending).includes(word), "the ending, which a ticket reads, holds no text of the screen");
+    assert.ok(!JSON.stringify({ ending, screen }).includes(word), "the ending, which a ticket reads, holds no text of the screen");
   }
 });
 
@@ -438,6 +558,8 @@ test("every wait of a session ends at its bound, and the failure names the step 
   assert.deepEqual(quiet.ending, { ended: "bound", step: "start", awaited: "SessionStart", code: 1 }, "a harness that shows nothing yet is slow to start, and shows no question");
   const step = await sitting(t, { mode: "ready", script: never, bounds: { step: 2_000 } });
   assert.deepEqual(step.ending, { ended: "bound", step: "read", awaited: "NeverAPoint", code: 1 }, "the wait for the end of a step");
+  assert.ok(step.screen, "a session that its bound ends says what its screen showed");
+  assert.equal(quiet.screen, undefined, "and one that showed nothing names no screen");
   assert.ok(linesOf(path.join(step.bench.recording, "hooks.jsonl")).some((line) => line.point === "SessionStart"), "the step began after the start, and the point that ends it never came");
   const whole = await sitting(t, { mode: "ready", script: never, bounds: { session: 3_000 } });
   assert.deepEqual({ ...whole.ending, step: null, awaited: null }, { ended: "bound", step: null, awaited: null, code: 1 }, "the bound of the whole session");

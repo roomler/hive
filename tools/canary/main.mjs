@@ -68,7 +68,7 @@ import { commands, setupStaysOnTheBench, scrub, costOf, checkOf } from "./hive.m
 import { callsOf, clearedOfKey, holdsKey, recordingFile, sessionOf, SURFACES, telemetryRelay, transcriptOf, wrapped } from "./record.mjs";
 import { PACKAGE, TESTED_FILE, newest, testedOf, standing, platformPackage, binaryIn } from "./release.mjs";
 import { reportStep, shapesStep, SAID } from "./report.mjs";
-import { byForce, capOfEach, flags, letGo, prompts, run, statusLineCost, NIGHT_CAP, SESSION_CAP } from "./session.mjs";
+import { byForce, capOfEach, flags, letGo, prompts, run, screenWords, statusLineCost, NIGHT_CAP, SESSION_CAP } from "./session.mjs";
 import { providerStep } from "./smoke.mjs";
 
 /** The crons of the workflow: every night on Linux, and on Sunday on the three systems. */
@@ -595,6 +595,102 @@ async function settled(daemon, day) {
   }
 }
 
+/** A letter, a mark on one, a digit, or a half of a pair of a letter beyond the first plane. */
+const IN_WORD = /^[\p{L}\p{M}\p{N}\p{Cs}]$/u;
+
+/**
+ * Whether a word may end between two letters of a program. It does where either is no letter and no digit.
+ * The program of the harness also stores its texts one behind another with nothing between them, so a
+ * capital behind a small letter starts a text there too. Where another letter does, that is not seen, and
+ * the text counts as cut.
+ */
+const parted = (/** @type {string} */ before, /** @type {string} */ after) => !IN_WORD.test(before) || !IN_WORD.test(after) || (/^\p{Ll}$/u.test(before) && /^\p{Lu}$/u.test(after));
+
+/**
+ * The letters of a program beside a place in it, "" where there is none: the one that ends at `from`, and
+ * the one that starts at `until`. A byte that is no letter of UTF-8 is read as one of Latin-1.
+ * @param {Buffer} bytes
+ * @param {number} from
+ * @param {number} until
+ * @param {"utf8" | "utf16le"} form
+ * @returns {[string, string]}
+ */
+const beside = (bytes, from, until, form) => {
+  if (form === "utf16le") return [from >= 2 ? bytes.toString(form, from - 2, from) : "", bytes.toString(form, until, until + 2)];
+  let start = Math.max(0, from - 1);
+  while (start > 0 && from - start < 4 && (bytes[start] & 0xc0) === 0x80) start -= 1;
+  const letter = (/** @type {string | undefined} */ read, /** @type {number | undefined} */ byte) => (read === "\ufffd" && byte !== undefined ? String.fromCharCode(byte) : (read ?? ""));
+  return [letter([...bytes.toString(form, start, from)].at(-1), bytes[from - 1]), letter([...bytes.toString(form, until, until + 4)][0], bytes[until])];
+};
+
+/**
+ * Whether a program holds a text word for word, as the registry gives it to everyone: what a session may name of a
+ * screen is asked here (`Seen` of `session.mjs`). The files are those of the command of the harness, its
+ * program and what else of it is a file, and are read once, when the first text is asked for. A
+ * file that does not read holds nothing. The text stands there in whole words ([`parted`]): what only ends or
+ * starts a longer word of the program may be a piece of a name on the screen, and is not the program's.
+ * @param {import("./hive.mjs").Command} command
+ * @returns {(words: string) => boolean}
+ */
+export function wordsOf(command) {
+  /** @type {Buffer[] | null} */
+  let held = null;
+  return (words) => {
+    held ??= [command.program, ...command.args].flatMap((file) => {
+      try {
+        return [fs.readFileSync(file)];
+      } catch {
+        return [];
+      }
+    });
+    // A program holds a text as bytes or, where a letter of it asks for more, as pairs of bytes.
+    const [first, last] = [[...words][0], [...words].at(-1)];
+    if (first === undefined || last === undefined) return false;
+    return held.some((bytes) =>
+      /** @type {const} */ (["utf8", "utf16le"]).some((form) => {
+        const asked = Buffer.from(words, form);
+        for (let at = bytes.indexOf(asked); at >= 0; at = bytes.indexOf(asked, at + 1)) {
+          const [before, after] = beside(bytes, at, at + asked.length, form);
+          if (parted(before, first) && parted(last, after)) return true;
+        }
+        return false;
+      }),
+    );
+  };
+}
+
+/**
+ * A line of the log that the forge shows on the page of the run as well, as an error or a warning.
+ * @param {"error" | "warning"} level
+ * @param {string} text
+ * @returns {string}
+ */
+export const annotation = (level, text) => `::${level} title=The canary::${text.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A")}\n`;
+
+/**
+ * Why a session that ended measured nothing, in the canary's own words, or null where it measured
+ * something: it did not run its script, or it ran it, or reached its cap, and Hive counted no request, or gave no figure.
+ * The step of the session fails for each of them, so that no night without a measurement is a green
+ * job. The steps after it and the job `report` run all the same, and keep the one ticket of the
+ * finding. A session that Hive measured up to its cap is no such night: its ticket is that of the cap. One that
+ * found the key fails by itself.
+ * Hive counts a request that the harness reported, and where it has none it files the harness's own
+ * figure of the money, so money alone is no measurement either.
+ * @param {Pick<SessionOut, "ending" | "cost">} out
+ * @returns {string | null}
+ */
+export function nothingMeasured({ ending, cost }) {
+  if (ending.ended === "bound" || ending.ended === "still" || ending.ended === "harness") {
+    const awaited = ending.awaited === null ? "" : `, waiting for the point ${ending.awaited} of the hooks`;
+    return `the session did not run its script: it ended by ${ending.ended} at the step ${ending.step}${awaited}${ending.screen ? `. The screen showed ${screenWords(ending.screen)}` : ""}`;
+  }
+  if (ending.ended !== "script" && ending.ended !== "cap") return null;
+  const did = ending.ended === "cap" ? "the guard ended the session at its cap" : "the session ran its script";
+  if (cost === null) return `${did}, and Hive gave no figure for it`;
+  if (cost.requests > 0) return null;
+  return `${did}, and Hive counted no request of it${cost.money > 0 ? ", though the harness reported a cost" : ""}`;
+}
+
 /**
  * The attempt of the run, from the variable that the forge sets, 1 where it names none.
  * @param {Record<string, string | undefined>} env
@@ -640,7 +736,8 @@ export function searched(bench, key) {
  * may still run, or not at all, the step searches none of what may still be written, the daemon's file or the
  * recording, and lets go what did not end: nothing of it reaches `out/` or `searched`, the step
  * says so, and it fails with no `out/session.json`. On a re-run of a night it starts nothing, and
- * says so in `out/session.json`.
+ * says so in `out/session.json`. The step fails as well where the session measured nothing
+ * ([`nothingMeasured`]), once it has written what it found.
  * @param {string} root
  * @param {Record<string, string | undefined>} env
  * @param {Record<string, string>} given what a test gives every process of the bench
@@ -720,7 +817,10 @@ async function session(root, env, given, ends) {
   }
   process.stdout.write(`the session ended: ${out.ending.ended}${out.ending.step ? ` at ${out.ending.step}` : ""}\n`);
   if (keyed) process.stdout.write("the step fails: the key was found where the session step searched for it, and nothing that held it is in out/\n");
-  return keyed ? 1 : 0;
+  const nothing = nothingMeasured(out);
+  if (nothing !== null) process.stdout.write(annotation("error", nothing));
+  if (out.ending.ended === "cap") process.stdout.write(annotation("warning", "the guard ended the session at its cap, before its script ended"));
+  return keyed || nothing !== null ? 1 : 0;
 }
 
 /**
@@ -773,7 +873,7 @@ async function recorded(bench, installed, env, key, cap, day, how) {
           .finally(() => (asking = null));
         return { statusLine: statusLineCost(textOf(status)), hive: filed };
       };
-      ending = await run({ pty: installed.pty, harness: installed.harness.program, args: [...installed.harness.args, ...flags(files)], cwd: bench.workspace, env: { ...environment(env, bench, { harness: true, key }), ...given }, recording: bench.recording, cap, read, prompts: prompts({ file: READ_FILE, second: COUNTED_FILE }), clock: CLOCK, bounds: ends.session, force: ends.force, loose });
+      ending = await run({ pty: installed.pty, harness: installed.harness.program, args: [...installed.harness.args, ...flags(files)], cwd: bench.workspace, env: { ...environment(env, bench, { harness: true, key }), ...given }, recording: bench.recording, cap, read, prompts: prompts({ file: READ_FILE, second: COUNTED_FILE }), clock: CLOCK, bounds: ends.session, own: wordsOf(installed.harness), force: ends.force, loose });
     } finally {
       await relay?.close();
     }

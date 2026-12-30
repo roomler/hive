@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import net from "node:net";
-import { plan, outputs, main, npmInstall, npmScript, systemOf, filesUnder, attemptOf, costTable, daemonOn, saidIn, searchedSaid, SCHEDULES, RUNNERS } from "./main.mjs";
+import { plan, outputs, main, npmInstall, npmScript, systemOf, filesUnder, attemptOf, costTable, daemonOn, saidIn, searchedSaid, annotation, nothingMeasured, wordsOf, SCHEDULES, RUNNERS } from "./main.mjs";
 import { NIGHT_CAP, SESSION_CAP, MARGIN, capOfEach } from "./session.mjs";
 import { TESTED_FILE } from "./release.mjs";
 import { benchAt, benchIn, data, FOLDERS, KEY_VARIABLE, holdsValue } from "./bench.mjs";
@@ -561,6 +561,69 @@ test("the step of a session runs it under the guard beside Hive's daemon, record
   assert.deepEqual(start.all.filter((/** @type {string} */ name) => /^(GITHUB|RUNNER|ACTIONS)_|^CI$/i.test(name)), [], "nor a variable of the forge's runner, by which a process of the session could write a later step");
   for (const file of Object.values(runner).filter((value) => path.isAbsolute(value) && value.startsWith(bench.root))) assert.equal(fs.existsSync(file), false, `${path.basename(file)} was not written`);
   for (const file of everyFile(bench.root)) assert.ok(!holdsValue(fs.readFileSync(file, "latin1"), KEY), `${path.relative(bench.root, file)} holds no key`);
+});
+
+test("a session that did not run its script fails the step once its findings are in out/, and says what the screen showed in the program's own words alone", async (t) => {
+  const { bench, env, io, temporary } = await installed(t, "unknown");
+  // The program of the harness holds a part of the question, as a text of its own.
+  const programs = JSON.parse(fs.readFileSync(path.join(bench.root, "bench.json"), "utf8"));
+  const texts = path.join(temporary, "texts.txt");
+  fs.writeFileSync(texts, 'say("Tell the stand-in how to go on with "+folder,["Go on","Stop"])');
+  programs.harness.args.push(texts);
+  fs.writeFileSync(path.join(bench.root, "bench.json"), JSON.stringify(programs));
+  const ran = spawnSync(node, [stepDriver(temporary), bench.root], { env: { ...env, CANARY_TEST_IO: JSON.stringify({ root: io.root, given: io.given, ends: { session: { firstScreen: 120_000, stillScreen: 1_500 } } }) }, encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", windowsHide: true });
+  assert.equal(ran.status, 1, "a night without a session is no green job");
+  assert.match(ran.stdout, /\n::error title=The canary::the session did not run its script: it ended by still at the step start, waiting for the point SessionStart of the hooks\. The screen showed a list of answers with a pointer at one, which the canary does not know: Tell the stand-in how to go on with \.\.\. \/ Go on \/ Stop\n/);
+  const out = JSON.parse(fs.readFileSync(path.join(bench.out, "session.json"), "utf8"));
+  assert.deepEqual(out.ending, { ended: "still", step: "start", awaited: "SessionStart", code: 1, screen: { kind: "list", name: null, words: ["Tell the stand-in how to go on with ...", "Go on", "Stop"] } }, "the steps after it and the report read how it ended");
+  for (const text of [ran.stdout, ran.stderr, ...everyFile(bench.out).map((file) => fs.readFileSync(file, "utf8"))]) {
+    for (const word of ["hive-screen-only-0001", "no table of screens holds", KEY.slice(-8), path.basename(temporary)]) assert.ok(!text.includes(word), `no text of the screen but the program's: ${word}`);
+  }
+});
+
+test("a night measures nothing where its session did not run its script or made no request, and only then", () => {
+  const cost = { money: 40_500, unpriced: false, elsewhere: 0, requests: 9 };
+  const ending = (/** @type {import("./session.mjs").Ending["ended"]} */ ended, more = {}) => ({ ended, step: "read", awaited: "Stop", code: 1, ...more });
+  assert.equal(nothingMeasured({ ending: ending("script"), cost }), null);
+  assert.match(nothingMeasured({ ending: ending("script"), cost: { ...cost, requests: 0 } }) ?? "", /Hive counted no request of it, though the harness reported a cost$/);
+  assert.match(nothingMeasured({ ending: ending("script"), cost: { ...cost, money: 0, requests: 0 } }) ?? "", /Hive counted no request of it$/);
+  assert.match(nothingMeasured({ ending: ending("script"), cost: null }) ?? "", /Hive gave no figure/);
+  for (const ended of /** @type {const} */ (["bound", "still", "harness"])) assert.match(nothingMeasured({ ending: ending(ended), cost }) ?? "", new RegExp(`did not run its script: it ended by ${ended} at the step read, waiting for the point Stop`));
+  assert.equal(nothingMeasured({ ending: ending("cap"), cost }), null, "a session that Hive measured up to its cap, and its ticket says so");
+  assert.equal(nothingMeasured({ ending: ending("cap"), cost: { ...cost, requests: 0 } }), "the guard ended the session at its cap, and Hive counted no request of it, though the harness reported a cost");
+  assert.equal(nothingMeasured({ ending: ending("cap"), cost: null }), "the guard ended the session at its cap, and Hive gave no figure for it");
+  assert.equal(nothingMeasured({ ending: ending("key"), cost: null }), null, "a session in which the key was found fails by itself");
+  assert.equal(nothingMeasured({ ending: ending("re-run"), cost: null }), null, "a re-run starts no session, and says so");
+  assert.equal(annotation("error", "50% of\r\ntwo"), "::error title=The canary::50%25 of%0D%0Atwo\n", "one line of the log, whatever the text holds");
+});
+
+test("a text is the program's own where a file of the harness holds it", (t) => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "canary-words-"));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const file = path.join(folder, "program");
+  fs.writeFileSync(file, Buffer.concat([Buffer.from([0, 255, 254]), Buffer.from("Do you want to use this API key?"), Buffer.from([0]), Buffer.from("A text in pairs of bytes", "utf16le")]));
+  const own = wordsOf({ program: file, args: ["--no-file"] });
+  assert.ok(own("use this API key?"));
+  assert.ok(own("in pairs of bytes"));
+  assert.ok(!own("use this other key"));
+  assert.ok(!own(""), "an empty text says nothing");
+  assert.ok(!wordsOf({ program: path.join(folder, "absent"), args: [] })("use this"), "a program that does not read holds nothing");
+  // The program of the harness stores its texts one behind another, some as bytes and some as pairs.
+  const stored = "press enter to confirm itSecurity notes:No, maybe laterClaude can make mistakes.Use men\u00fc to go onwards7 of the days are4now the last one";
+  for (const form of /** @type {const} */ (["utf8", "utf16le", "latin1"])) {
+    fs.writeFileSync(file, Buffer.from(stored, form));
+    const whole = wordsOf({ program: file, args: [] });
+    for (const words of ["enter to confirm it", "press enter to", "Security notes:", "No, maybe later", "Claude can make mistakes.", "the last one", "of the days"]) assert.ok(whole(words), `${form}: ${words}`);
+    for (const words of ["r to confirm it", "enter to conf", "aude can make", "ter to confirm", "to go on", "of the days are", "now the last"]) assert.ok(!whole(words), `${form}: a piece of a word may be a piece of a name: ${words}`);
+  }
+  fs.writeFileSync(file, "a men\u00fcto go on and\u00e9 more. ato go on, to go on.");
+  assert.ok(wordsOf({ program: file, args: [] })("to go on"), "one place where it stands whole is enough");
+  for (const form of /** @type {const} */ (["utf8", "utf16le", "latin1"])) {
+    for (const text of ["a men\u00fcto go on.", "a to go on\u00e9."]) {
+      fs.writeFileSync(file, Buffer.from(text, form));
+      assert.ok(!wordsOf({ program: file, args: [] })("to go on"), `${form}: a letter beyond those of English is one: ${text}`);
+    }
+  }
 });
 
 test("a session whose recording holds the key leaves no recording, out/ says so, and the step fails", async (t) => {

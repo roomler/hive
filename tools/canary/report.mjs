@@ -45,7 +45,7 @@ import { TESTED_FILE, raised, testedOf } from "./release.mjs";
 import { NO_LINE_SHAPE, OTHER_FORM, SHAPE_FORM } from "./hive.mjs";
 import { HEADERS_HELPER, STATUS_LINE } from "./record.mjs";
 import { compareNight, render } from "./shape.mjs";
-import { STILL } from "./session.mjs";
+import { KINDS, STILL } from "./session.mjs";
 import { COMPARISON, NIGHTS } from "./smoke.mjs";
 
 /** The label of every ticket of the canary. */
@@ -58,8 +58,8 @@ export const LABEL = "canary";
  * - `hive`: Hive's check of the transcript failed, or a command of Hive's at a hook or at the status
  *   line ended with another code than 0, or answered a hook with no JSON; or the recorder let a
  *   command of Hive's go, which a session names whatever else made it red ([`foundIn`]);
- * - `smoke`: the cost is not filed under the project `hive`, or it is not priced, or Hive gave no
- *   figure;
+ * - `smoke`: the cost is not filed under the project `hive`, or it is not priced, or Hive counted no
+ *   request of the session, or gave no figure;
  * - `cap`: the guard ended the session at its cap;
  * - `broken`: the session did not run its script: a bound, a still screen, or a harness that did
  *   not start; or it left no night;
@@ -136,7 +136,7 @@ export const RAISE = { folder: "raise", file: "tested.patch", artifact: "raise" 
  * the cost that Hive filed, null where Hive gave none.
  * @typedef {{ ending: import("./session.mjs").Ending, statusLine: number | null,
  *   check?: { passed: boolean, unknown: { shape: string, count: number }[] } | null,
- *   cost?: { money: number, unpriced: boolean, elsewhere: number } | null, calls?: Calls | null }} Session
+ *   cost?: { money: number, unpriced: boolean, elsewhere: number, requests?: number } | null, calls?: Calls | null }} Session
  */
 
 /**
@@ -148,7 +148,7 @@ export const RAISE = { folder: "raise", file: "tested.patch", artifact: "raise" 
  *   ending: import("./session.mjs").Ending, changes: import("./shape.mjs").Change[] | null,
  *   scrub?: string | null,
  *   check: { passed: boolean, unknown: { shape: string, count: number }[] },
- *   cost: { statusLine: number | null, hive: number | null, unpriced: boolean, elsewhere: number },
+ *   cost: { statusLine: number | null, hive: number | null, unpriced: boolean, elsewhere: number, requests?: number | null },
  *   like: string | null, bases?: Record<string, string | null>, calls?: Calls | null }} Night
  */
 
@@ -175,7 +175,7 @@ export function foundIn(night) {
   found.set("broken", night.ending.ended !== "script" && night.ending.ended !== "cap");
   found.set("cap", night.ending.ended === "cap");
   if (night.ending.ended === "script") {
-    found.set("smoke", night.cost.hive === null || night.cost.hive === 0 || night.cost.unpriced || night.cost.elsewhere > 0);
+    found.set("smoke", night.cost.hive === null || night.cost.hive === 0 || night.cost.requests === 0 || night.cost.unpriced || night.cost.elsewhere > 0);
     found.set("hive", !night.check.passed || night.calls === undefined || night.calls === null || night.calls.failed.length > 0);
     found.set("shapes", night.changes === null || night.changes.length > 0);
   } else if (looseIn(night)) {
@@ -456,6 +456,20 @@ export function comparisonOf(folder) {
 /** A list of words as a person reads it: `a`, `a and b`, `a, b and c`. */
 const listed = (/** @type {string[]} */ words) => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`);
 
+/**
+ * What the screen of a session that broke showed, as its section says it, and nothing where nobody looked at
+ * it: a session looks at its screen where it ends at a bound, at a still screen or with the harness. The kind, whether the canary
+ * knows it, and its words in a block of code, without a character that would end the block.
+ * @param {import("./session.mjs").Ending} ending
+ * @returns {string}
+ */
+const screenOf = ({ ended, screen: seen }) => {
+  if (!seen) return ["bound", "still", "harness"].includes(ended) ? " The screen showed nothing." : "";
+  const known = seen.kind === "field" ? "the harness had asked its questions, and waited or answered there" : seen.name === null ? "`SCREENS` of `session.mjs` does not know it" : `it is the known screen \`${seen.name}\`, which did not take the answer, did not show it, or showed a list that the canary does not know there`;
+  const words = seen.words.map((row) => row.replace(/`/g, "'")).join("\n");
+  return ` The screen showed ${KINDS[seen.kind]}; ${known}. Of its words, only those stand here that the program of the harness itself holds, with \`...\` for every other${words === "" ? ", and there is none.\n" : `:\n\n\`\`\`text\n${words}\n\`\`\``}`;
+};
+
 /** What one session found of a kind, as a section of the ticket of that kind. */
 const sectionOf = (/** @type {(typeof FINDINGS)[number]} */ kind, /** @type {string} */ system, /** @type {Night | null} */ night) => {
   const head = `### ${system}\n\n`;
@@ -465,13 +479,13 @@ const sectionOf = (/** @type {(typeof FINDINGS)[number]} */ kind, /** @type {str
   switch (kind) {
     case "broken": {
       const still = night.ending.ended === "still" ? ` The screen showed something and did not change while the step waited, which is ${STILL}. Where the harness asked nothing, the hook of that point did not run or did not record, so the hooks are where to look; where it asked, \`SCREENS\` of \`session.mjs\` does not know the question.` : "";
-      return `${head}${ending}${still} The canary names a screen by its kind alone and writes no text of it.\n`;
+      return `${head}${ending}${still}${screenOf(night.ending)}\n`;
     }
     case "cap":
-      return `${head}${ending} The cost by the status line was ${night.cost.statusLine ?? "not read"} micro-dollars, and ${night.cost.hive === null ? "Hive gave no figure" : `by Hive ${night.cost.hive}`}.\n`;
+      return `${head}${ending} The cost by the status line was ${night.cost.statusLine ?? "not read"} micro-dollars, and ${night.cost.hive === null ? "Hive gave no figure" : `by Hive ${night.cost.hive}`}.${night.cost.requests === 0 ? " Hive counted no request of the session." : ""}\n`;
     case "smoke":
       if (night.cost.hive === null) return `${head}Hive gave no figure: the step of the session read no cost of Hive's.\n`;
-      return `${head}Hive filed ${night.cost.hive} micro-dollars under the project \`hive\` and ${night.cost.elsewhere} under other projects, and ${night.cost.unpriced ? "a cost it could not price" : "no cost it could not price"}.\n`;
+      return `${head}Hive filed ${night.cost.hive} micro-dollars under the project \`hive\` and ${night.cost.elsewhere} under other projects, and ${night.cost.unpriced ? "a cost it could not price" : "no cost it could not price"}.${night.cost.requests === 0 ? " It counted no request of the session, so what it filed is the harness's own figure." : ""}\n`;
     case "hive": {
       // A session that did not run its script is a finding of hive for a command let go alone.
       const cut = night.ending.ended === "script" ? "" : `${ending} The session did not run its script, and the recorder let a command of Hive's go, which may have run on after it.\n\n`;
@@ -684,7 +698,7 @@ export function shapesStep(at) {
     changes: compared?.changes ?? null,
     scrub: scrubbed ? null : (scrub?.why ?? (scrub === null ? "the scrub did not run" : "the scrub left no fixture")),
     check: session.check ?? { passed: false, unknown: [] },
-    cost: { statusLine: session.statusLine ?? null, hive: session.cost?.money ?? null, unpriced: session.cost?.unpriced ?? false, elsewhere: session.cost?.elsewhere ?? 0 },
+    cost: { statusLine: session.statusLine ?? null, hive: session.cost?.money ?? null, unpriced: session.cost?.unpriced ?? false, elsewhere: session.cost?.elsewhere ?? 0, requests: session.cost?.requests ?? null },
     calls: session.calls ?? null,
     like: compared?.like ?? [...tested].reverse().find((line) => line.by === "fixtures")?.version ?? null,
     bases: compared?.bases ?? {},

@@ -22,8 +22,18 @@
 //   its id follows it, whose command is that command whole ([`answerOf`]). Where no such call is
 //   recorded yet, the canary waits for it within the bound of the step, and answers nothing. Every
 //   other command that the harness asks to run is a still screen, which ends the session as a
-//   finding of the canary, named by the word of [`STILL`]. No text of a screen is written to a
-//   log, a file of the run or a ticket, since a screen may show a part of the key.
+//   finding of the canary, named by the word of [`STILL`].
+// - A question is read on the screen that a terminal makes of what the harness writes
+//   ([`import("./screen.mjs").screenOfSize`]), since the harness writes only the letters that differ
+//   from the screen before. An answer of a list is chosen by its words: the canary moves the pointer
+//   of the list to it, and presses Enter only once the screen shows the pointer there ([`nextKey`]). A
+//   release that numbers its answers no more, or puts another first, is answered all the same. A screen
+//   that Enter alone answers gets it only while it shows no list, so that the canary never says yes to an
+//   answer that it does not know: a list there is a still screen.
+// - A session that does not go on says what its screen showed ([`Seen`]): the kind of the screen, the
+//   name of a known one, and of its words only those that the program of the harness itself holds, as
+//   the registry gives it to everyone. A name, a path or a part of the key is no word of the program,
+//   and no such text of a screen is written to a log, a file of the run or a ticket.
 // - Every wait has a bound ([`BOUNDS`]), and the session as a whole has one. An ending names the
 //   point of the hooks that the session waited for, so that a hook that never came is told from a
 //   question.
@@ -38,6 +48,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { screenOfSize } from "./screen.mjs";
 
 /** The model of every session: the cheapest of the harness. */
 export const MODEL = "haiku";
@@ -123,7 +134,9 @@ export function expectedKinds(script) {
 
 /**
  * A screen of the harness that the canary knows: the words that name it on the screen, all of
- * which it shows, the keys that answer it, and the steps of the script in which it is answered,
+ * which it shows, the answers of its list, each whole, at any of which the canary leaves it, or none where
+ * the screen has no list and Enter alone answers it ([`nextKey`]), and the steps of the script in which it
+ * is answered,
  * `start` being the wait before the first prompt. One with `command` is the question of whether
  * that one command may run.
  *
@@ -154,28 +167,29 @@ export function expectedKinds(script) {
  *   answered against it. The recording cannot tell such a call from the call of a question only
  *   where the line of its `PostToolUse` has not reached it yet when the next question of the same
  *   turn shows, before the line of that question's own call.
- * @typedef {{ name: string, holds: string[], keys: string, steps: string[], command?: string }} Screen
+ * @typedef {{ name: string, holds: string[], choose?: string[], steps: string[], command?: string }} Screen
  */
 
 /**
  * The screens that a fresh profile shows before the first prompt, and the question of the
- * permission to run a command, with the keys that answer each as the canary needs: the text style
- * kept as it is, the key of the API account taken, the folder of the bench trusted, the notes on
+ * permission to run a command, with the answer that the canary needs: the text style
+ * kept as it is, whichever of the known ones that is, the key of the API account taken, the folder of the
+ * bench trusted, the notes on
  * security read, the setup of the terminal left for later, each in the step `start` alone, and in
- * the step `command` alone, the command `node --version` allowed once. The words are those that
- * the releases of the newest fixtures show as far as they are known before a run by hand; the
- * first run by hand after the merge reads the screens of the newest release and corrects the words
- * and the keys here. A screen whose words differ is a still screen that ends a session as
- * [`STILL`], which is the canary's finding and harms nothing.
+ * the step `command` alone, the command `node --version` allowed once. The words are those of
+ * Claude Code 2.1.354 and 2.1.358. Both showed the first four on Linux, one after the other, and were
+ * answered. The setup of the terminal is offered in some terminals alone, and the two asked for no
+ * permission for this command: the words of these two are read in the program of the harness. A screen
+ * whose words differ is a still screen that ends a session as [`STILL`], which is the canary's finding and harms nothing.
  * @type {Screen[]}
  */
 export const SCREENS = [
-  { name: "text style", holds: ["Choose the text style"], keys: "\r", steps: ["start"] },
-  { name: "key of the API account", holds: ["Detected a custom API key", "Do you want to use this API key"], keys: "1", steps: ["start"] },
-  { name: "trust", holds: ["trust", "this folder"], keys: "1", steps: ["start"] },
-  { name: "security notes", holds: ["Security notes"], keys: "\r", steps: ["start"] },
-  { name: "terminal setup", holds: ["terminal setup", "recommended settings"], keys: "2", steps: ["start"] },
-  { name: "permission", holds: ["Bash command", "Do you want to proceed?"], keys: "\r", steps: ["command"], command: COMMAND },
+  { name: "text style", holds: ["Choose the text style"], choose: ["Auto (match terminal)", "Dark mode", "Light mode", "Dark mode (colorblind-friendly)", "Light mode (colorblind-friendly)", "Dark mode (ANSI colors only)", "Light mode (ANSI colors only)"], steps: ["start"] },
+  { name: "key of the API account", holds: ["Detected a custom API key", "Do you want to use this API key"], choose: ["Yes"], steps: ["start"] },
+  { name: "trust", holds: ["trust", "this folder"], choose: ["Yes, I trust this folder"], steps: ["start"] },
+  { name: "security notes", holds: ["Security notes", "Press Enter to continue"], steps: ["start"] },
+  { name: "terminal setup", holds: ["terminal setup", "recommended settings"], choose: ["No, maybe later with /terminal-setup"], steps: ["start"] },
+  { name: "permission", holds: ["Bash command", "Do you want to proceed?"], choose: ["Yes"], steps: ["command"], command: COMMAND },
 ];
 
 /**
@@ -322,6 +336,148 @@ export function answerOf(text, screens, step, calls, answered) {
   return { screen: null, waiting };
 }
 
+/** The keys that a session presses to answer a screen. */
+export const KEYS = { enter: "\r", up: "\x1b[A", down: "\x1b[B" };
+
+/**
+ * An answer of a list as a line of the screen: the pointer where it stands there, its number and the tick of
+ * the answer that holds now where it has them, which are no words of it, and its words.
+ * @param {string} marks the marks that are taken for the pointer
+ */
+const answerWith = (marks) => new RegExp(`^[\\s\\u2500-\\u257f]*([${marks}])?\\s*(?:(?:\\d+[.)]|[\\u2713\\u2714\\u221a])\\s+){0,2}(\\S.*?)(?:\\s+[\\u2713\\u2714\\u221a])?[\\s\\u2500-\\u257f]*$`);
+
+/** An answer with the pointer of the harness. */
+const ANSWER = answerWith("\u276f>");
+
+/**
+ * An answer with a mark that points in other programs. The canary chooses no answer by one, and it takes a
+ * screen that shows one for a list all the same.
+ */
+const OTHER_ANSWER = answerWith("\u203a\u00bb\u25b8\u25b6\u25ba\u2192\u279c\u27a4");
+
+/**
+ * The answers of a list that a screen shows, by their rows, and which the pointer stands at: the last
+ * row that starts with the pointer. Null where no row does.
+ * @param {string} plain
+ * @param {RegExp} [answer]
+ * @returns {{ rows: string[], at: number } | null}
+ */
+const listOf = (plain, answer = ANSWER) => {
+  const lines = plain.split("\n").map((line) => answer.exec(line));
+  const at = lines.findLastIndex((line) => line?.[1] !== undefined);
+  return at < 0 ? null : { rows: lines.map((line) => line?.[2] ?? ""), at };
+};
+
+/**
+ * The key that a known screen needs next: Enter where the pointer of its
+ * list stands at an answer that the canary chooses, and otherwise the arrow that moves the pointer
+ * towards the nearest of them. Null where the screen shows no pointer, or no such answer whole: the canary then
+ * presses nothing, and never Enter at another answer. A screen that has no list in [`SCREENS`] gets Enter
+ * while it shows none, and null where it shows a pointer of any kind: a release put a choice there that
+ * the canary does not know. The list of the question of a command is read
+ * below its command alone ([`Screen`]).
+ * @param {string} text the screen
+ * @param {Screen} screen
+ * @returns {"enter" | "up" | "down" | null}
+ */
+export function nextKey(text, screen) {
+  const plain = plainOf(text);
+  if (screen.choose === undefined) return listOf(plain) === null && listOf(plain, OTHER_ANSWER) === null ? "enter" : null;
+  const list = listOf(screen.command === undefined ? plain : (questionOf(plain, screen)?.below ?? ""));
+  if (list === null) return null;
+  const wanted = screen.choose.map(squeezed);
+  // The one nearest to the pointer, since the words of an answer may stand in a line above the list.
+  const found = list.rows.map((row, index) => ({ index, far: Math.abs(index - list.at), fits: wanted.includes(squeezed(row)) })).filter((row) => row.fits).sort((a, b) => a.far - b.far)[0];
+  if (found === undefined) return null;
+  return found.index === list.at ? "enter" : found.index < list.at ? "up" : "down";
+}
+
+/**
+ * What the screen of a session showed when the session did not go on, as a log, a file of the run and
+ * a ticket may name it: its kind, the name of the screen of [`SCREENS`] that it is, null where the
+ * canary does not know it, and its words, the newest rows last, of which only those stand that the
+ * program of the harness itself holds, with `...` for every other.
+ * @typedef {{ kind: "list" | "field" | "key" | "text", name: string | null, words: string[] }} Seen
+ */
+
+/** What each kind of [`Seen`] is. */
+export const KINDS = { list: "a list of answers with a pointer at one", field: "the field in which a prompt is typed", key: "a text that waits for a key", text: "a text that asks for no key" };
+
+/** The most rows of a screen that a session names, from its last. */
+const NAMED_MOST = 16;
+
+/** The fewest words in a row that name a text of the program: fewer may be a name by chance. */
+const RUN = 3;
+
+/** The words of which a shorter answer of a list may be made, in lower case and without the marks at their ends: words that name nobody and nothing. */
+const PLAIN = new Set("accept allow always back cancel close confirm continue decline deny exit go keep later never no not now off ok on once open quit recommended reject retry skip start stop try yes".split(" "));
+
+/**
+ * The words of a row that the program of the harness holds, with `...` for the others: the whole
+ * row, or each run of [`RUN`] words or more. A shorter row stands only as an answer of a list, and only
+ * where the program holds it whole and it is made of the words of [`PLAIN`]: the program would hold a name
+ * of two words by chance. A word with a digit in it, or with a mark between its letters, is none of them.
+ * @param {string} row
+ * @param {boolean} answer
+ * @param {(words: string) => boolean} own
+ * @returns {string} empty where nothing of it is the program's
+ */
+const ownWords = (row, answer, own) => {
+  const words = row.split(/\s+/).filter((word) => word !== "");
+  const plain = (/** @type {string} */ word) => PLAIN.has(word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "").toLowerCase());
+  if (words.length < RUN && !(answer && words.every(plain))) return "";
+  if (own(words.join(" "))) return words.join(" ");
+  if (words.length < RUN) return "";
+  /** @type {string[]} */
+  const said = [];
+  for (let from = 0; from < words.length; ) {
+    let until = from + RUN;
+    if (until > words.length || !own(words.slice(from, until).join(" "))) {
+      if (said.at(-1) !== "...") said.push("...");
+      from += 1;
+      continue;
+    }
+    while (until < words.length && own(words.slice(from, until + 1).join(" "))) until += 1;
+    said.push(words.slice(from, until).join(" "));
+    from = until;
+  }
+  return said.length === 1 && said[0] === "..." ? "" : said.join(" ");
+};
+
+/**
+ * What a screen shows, as it may be named ([`Seen`]), or null where it shows nothing.
+ * @param {string} text
+ * @param {Screen[]} screens
+ * @param {string} step
+ * @param {(words: string) => boolean} own whether the program of the harness holds a text
+ * @returns {Seen | null}
+ */
+export function seenOf(text, screens, step, own) {
+  if (!shows(text)) return null;
+  const plain = plainOf(text);
+  const list = listOf(plain) ?? listOf(plain, OTHER_ANSWER);
+  const rows = plain.split("\n").map((line, index) => ({ row: (ANSWER.exec(line)?.[2] ?? "").trim(), index })).filter(({ row }) => row !== "").slice(-NAMED_MOST);
+  const words = rows.map(({ row, index }) => ownWords(row, list !== null && Math.abs(index - list.at) < NAMED_MOST / 2, own)).filter((row) => row !== "");
+  // The pointer of a list has another answer above or below it, and that of the field of the prompt
+  // stands alone between two rules, or at the end, with a prompt behind it or nothing. The last pointer
+  // decides, since the prompts that were sent stay above the field with a pointer of their own.
+  const beside = (/** @type {string[]} */ rows) => /\p{L}/u.test(rows.find((row) => row.trim() !== "") ?? "");
+  const pointers = plain.split("\n").filter((line) => /^[\s\u2500-\u257f]*[\u276f>](?:\s|$)/u.test(line));
+  const empty = /^[\s\u2500-\u257f]*[\u276f>]\s*[\u2500-\u257f]?$/u.test(pointers.at(-1) ?? "");
+  const listed = !empty && list !== null && (beside(list.rows.slice(list.at + 1)) || beside(list.rows.slice(0, list.at).reverse()));
+  const kind = listed ? "list" : list !== null || empty ? "field" : /\b(?:enter|esc|any key)\b/i.test(plain) ? "key" : "text";
+  return { kind, name: screens.find((screen) => screen.command === undefined && screenOf(text, [screen], step) !== null)?.name ?? null, words };
+}
+
+/**
+ * What a screen showed, as a sentence of a log goes on: its name or that the canary does not know it,
+ * its kind, and its words.
+ * @param {Seen} seen
+ * @returns {string}
+ */
+export const screenWords = (seen) =>
+  `${KINDS[seen.kind]}${seen.name !== null ? `, the known screen "${seen.name}"` : seen.kind === "field" ? "" : ", which the canary does not know"}${seen.words.length > 0 ? `: ${seen.words.join(" / ")}` : ", and none of its words is one of the program's"}`;
+
 /** The bounds of the waits of a session, in milliseconds. */
 export const BOUNDS = { firstScreen: 60_000, step: 180_000, stillScreen: 20_000, session: 900_000, ending: 10_000 };
 
@@ -334,8 +490,11 @@ export const GUARD_EVERY = 1_000;
 /** The pause between the words of a prompt and the key that sends it, in milliseconds. */
 export const SEND_PAUSE = 500;
 
-/** The most of the screen that a session keeps in memory to know a screen by, in characters. */
-export const SCREEN_MOST = 65_536;
+/** How long a session waits for the screen to change after a key, before it presses the next, in milliseconds. */
+export const KEY_PAUSE = 2_000;
+
+/** The most keys that a step presses to answer its screens. */
+export const KEYS_MOST = 12;
 
 /**
  * What the guard reads: the cost of the session so far, in micro-dollars, by the status line and
@@ -416,9 +575,11 @@ export function capOfEach(night, sessions) {
  * ended, null where it waited for none; and `code` is the code with which the pseudo-terminal
  * ended of itself, or null where it did not start, or no session ran. A pseudo-terminal that the
  * session ended by force, or that a signal ended which the canary did not send, gives no ending:
- * the session throws ([`run`]).
+ * the session throws ([`run`]). `screen` says what the screen showed where a session ended at a
+ * bound, at a still screen or with the harness, and showed anything: it is taken before the end, and named
+ * once the harness has ended, since the search of the program takes seconds in which nothing else runs.
  * @typedef {{ ended: "script" | "cap" | "bound" | "still" | "harness" | "key" | "re-run", step: string | null,
- *   awaited: string | null, code: number | null }} Ending
+ *   awaited: string | null, code: number | null, screen?: Seen }} Ending
  */
 
 /**
@@ -508,9 +669,9 @@ function callsIn(file) {
  * step waits, and waits for no such call, is a still screen ([`STILL`]): a question that the
  * canary does not know, or a point of the hooks that never came, and the ending names that point;
  * a screen that shows nothing waits for the bound of its step, so that a harness slow to start is
- * no question. The
- * screen is kept in memory alone, and no text of it is written anywhere or returned: a screen may
- * show a part of the key.
+ * no question. A screen that was answered and stays as it is, is a still screen too: it did not take
+ * the answer. The screen is kept in memory alone, and of its text only the words that the program of
+ * the harness holds are returned ([`Seen`]): a screen may show a part of the key.
  *
  * To end, it closes the input of the pseudo-terminal, which ends the harness and every process that
  * it started, and waits for its end within `ending`; past that it ends the pseudo-terminal itself by
@@ -527,7 +688,7 @@ function callsIn(file) {
  * A widening flag is refused before anything starts ([`widening`]).
  * @param {{ pty: Command, harness: string, args: string[], cwd: string, env: Record<string, string>,
  *   recording: string, cap: number, read: () => Promise<Reading>, prompts: Prompt[], clock: Clock,
- *   bounds?: Partial<typeof BOUNDS>, screens?: Screen[], force?: (child: import("node:child_process").ChildProcess) => void,
+ *   bounds?: Partial<typeof BOUNDS>, screens?: Screen[], own?: (words: string) => boolean, force?: (child: import("node:child_process").ChildProcess) => void,
  *   loose?: Set<string> }} plan
  * @returns {Promise<Ending>}
  */
@@ -541,7 +702,7 @@ export async function run(plan) {
   const hooks = path.join(plan.recording, "hooks.jsonl");
   const child = spawn(plan.pty.program, [...plan.pty.args, "--columns", String(SIZE.columns), "--rows", String(SIZE.rows), "--cwd", plan.cwd, "--", plan.harness, ...plan.args], { cwd: plan.cwd, env: plan.env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
   const started = clock.now();
-  let screen = "";
+  const screen = screenOfSize(SIZE);
   let heard = started;
   /** @type {number | null | undefined} */
   let exited;
@@ -550,8 +711,9 @@ export async function run(plan) {
    * @type {string | null}
    */
   let signalled = null;
+  child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
-    screen = (screen + chunk.toString("utf8")).slice(-SCREEN_MOST);
+    screen.write(chunk);
     heard = clock.now();
   });
   child.on("exit", (code, signal) => {
@@ -562,6 +724,15 @@ export async function run(plan) {
   child.stdin.on("error", () => {});
   const write = (/** @type {string} */ keys) => {
     if (child.stdin.writable) child.stdin.write(keys);
+  };
+
+  /**
+   * What a screen shows, for an ending. It searches the program of the harness and blocks this process
+   * while it does, so it is asked only once the harness has ended: until then the guard reads the cost.
+   */
+  const seen = (/** @type {string | null} */ shown, /** @type {string} */ name) => {
+    const named = shown === null ? null : seenOf(shown, screens, name, plan.own ?? (() => false));
+    return named === null ? {} : { screen: named };
   };
 
   /** Waits within `ending` for the pseudo-terminal to end. */
@@ -578,7 +749,6 @@ export async function run(plan) {
   const notSeenToEnd = () => {
     const unseen = signalled === null && typeof exited === "number" ? UNSEEN_ENDS[/** @type {keyof typeof UNSEEN_ENDS} */ (exited)] : undefined;
     if (signalled === null && unseen === undefined) return;
-    screen = "";
     plan.loose?.add(plan.recording);
     if (signalled !== null) throw new Error(`the pseudo-terminal of the harness was ended by ${signalled}, which the canary did not send, so the harness and its hooks under it are not seen to end`);
     throw new Error(`the pseudo-terminal of the harness ended with ${exited}, the code of hive-pty where ${unseen}, so the harness and its hooks under it are not seen to end`);
@@ -593,20 +763,19 @@ export async function run(plan) {
    * @param {Ending["ended"]} ended
    * @param {string} step
    * @param {string | null} awaited
+   * @param {string | null} [shown] the screen as it stood before the end, where the ending names it
    * @returns {Promise<Ending>}
    */
-  const end = async (ended, step, awaited) => {
+  const end = async (ended, step, awaited, shown = null) => {
     if (ended === "script") await ends();
     child.stdin.end();
     await ends();
     if (exited !== undefined) {
       notSeenToEnd();
-      screen = "";
-      return { ended, step, awaited, code: exited };
+      return { ended, step, awaited, code: exited, ...seen(shown, step) };
     }
     (plan.force ?? byForce)(child);
     await ends();
-    screen = "";
     // The end by force ends the pseudo-terminal alone: the harness and its hooks under it are not
     // seen to end, and may still write the recording.
     plan.loose?.add(plan.recording);
@@ -622,6 +791,10 @@ export async function run(plan) {
   let guarded = -Infinity;
   /** @type {Answered} */
   let answered = { screens: [], calls: 0 };
+  // The keys that the step pressed to answer its screens, the time of the last, and the screen as it
+  // stood when the session last wrote.
+  let pressed = { keys: 0, at: -Infinity };
+  let before = screen.text();
   for (;;) {
     const name = step < 0 ? "start" : plan.prompts[step].name;
     // The end of the harness is read after the recording, since a harness that ran its script to
@@ -633,8 +806,9 @@ export async function run(plan) {
       if (step === plan.prompts.length - 1) return end("script", name, null);
       step += 1;
       const prompt = plan.prompts[step];
-      [waiting, mark, since, screen] = [prompt.until, points.length, clock.now(), ""];
+      [waiting, mark, since, before] = [prompt.until, points.length, clock.now(), screen.text()];
       answered = { screens: [], calls: points.length };
+      pressed = { keys: 0, at: -Infinity };
       const sent = prompt.keys.endsWith("\r");
       write(sent ? prompt.keys.slice(0, -1) : prompt.keys);
       if (sent) {
@@ -646,22 +820,26 @@ export async function run(plan) {
     }
     if (gone) {
       notSeenToEnd();
-      screen = "";
-      return { ended: "harness", step: name, awaited: waiting, code: exited ?? null };
+      return { ended: "harness", step: name, awaited: waiting, code: exited ?? null, ...seen(screen.text(), name) };
     }
     const now = clock.now();
-    const known = answerOf(screen, screens, name, calls, answered);
-    if (known.screen) {
-      write(known.screen.keys);
-      answered = { screens: [...answered.screens, known.screen.name], calls: calls.length };
-      [screen, heard] = ["", now];
+    const shown = screen.text();
+    const known = answerOf(shown, screens, name, calls, answered);
+    // A key is pressed once the screen shows what the one before it did, or did not within the pause.
+    const ready = pressed.keys < KEYS_MOST && (shown !== before || now - pressed.at >= KEY_PAUSE);
+    const key = known.screen && ready ? nextKey(shown, known.screen) : null;
+    if (known.screen && key !== null) {
+      write(KEYS[key]);
+      if (key === "enter") answered = { screens: [...answered.screens, known.screen.name], calls: calls.length };
+      pressed = { keys: pressed.keys + 1, at: now };
+      [before, heard] = [shown, now];
     } else if (known.waiting) {
       // The call of the question is not recorded yet: the step waits for it, within its bound.
       heard = now;
-    } else if (now - heard >= bounds.stillScreen && shows(screen)) {
-      return end("still", name, waiting);
+    } else if (now - heard >= bounds.stillScreen && shows(shown) && (shown !== before || pressed.keys > 0)) {
+      return end("still", name, waiting, shown);
     }
-    if (now - started >= bounds.session || now - since >= (step < 0 ? bounds.firstScreen : bounds.step)) return end("bound", name, waiting);
+    if (now - started >= bounds.session || now - since >= (step < 0 ? bounds.firstScreen : bounds.step)) return end("bound", name, waiting, shown);
     if (now - guarded >= GUARD_EVERY) {
       guarded = now;
       /** @type {Reading} */

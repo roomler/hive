@@ -2,37 +2,55 @@
   "fresh": [
     {
       "name": "text style",
-      "shows": "Welcome to the stand-in of the harness\n\nLet's get started.\n\nChoose the text style that looks best with your terminal\nTo change this later, run /theme\n\n> 1. Dark mode\n  2. Light mode\n",
-      "answer": "\r"
+      "shows": "Welcome to the stand-in of the harness\n\nLet's get started.\n\nChoose the text style that looks best with your terminal\nTo change this later, run /theme\n\n{list}\n\nenter to continue",
+      "answers": ["\u2714 Auto (match terminal)", "Dark mode", "Light mode"],
+      "at": 0,
+      "answer": "\u2714 Auto (match terminal)"
     },
     {
       "name": "key of the API account",
-      "shows": "Detected a custom API key in your environment\n\nANTHROPIC_API_KEY: {key}\n\nDo you want to use this API key?\n\n  1. Yes\n> 2. No (recommended)\n",
-      "answer": "1"
+      "shows": "Detected a custom API key in your environment\n\nANTHROPIC_API_KEY: {key}\n\nDo you want to use this API key?\n\n{list}\n\nenter to confirm · esc to cancel",
+      "answers": ["Yes", "No (recommended)"],
+      "at": 1,
+      "answer": "Yes"
     },
     {
       "name": "trust",
-      "shows": "Accessing workspace:\n\n{cwd}\n\nQuick safety check: Is this a project you created or one you trust?\n\n  1. Yes, I trust this folder\n> 2. No, exit\n",
-      "answer": "1"
+      "shows": "Accessing workspace:\n\n{cwd}\n\nQuick safety check: Is this a project you created or one you trust?\n\n{list}\n\nenter to confirm · esc to cancel",
+      "answers": ["Yes, I trust this folder", "No, exit"],
+      "at": 1,
+      "answer": "Yes, I trust this folder"
     },
     {
       "name": "security notes",
-      "shows": "Security notes:\n\n  1. The stand-in can make mistakes\n  2. Only use it with code you trust\n\nPress Enter to continue\n",
-      "answer": "\r"
+      "shows": "Security notes:\n\nThe stand-in can make mistakes\nOnly use it with code you trust\n\nPress Enter to continue"
     },
     {
       "name": "terminal setup",
-      "shows": "Use the terminal setup of the stand-in?\n\nFor the best experience, take the recommended settings\n\n> 1. Yes, use recommended settings\n  2. No, maybe later with /terminal-setup\n",
-      "answer": "2"
+      "shows": "Use the terminal setup of the stand-in?\n\nFor the best experience, take the recommended settings\n\n{list}",
+      "answers": ["Yes, use recommended settings", "No, maybe later with /terminal-setup"],
+      "at": 0,
+      "answer": "No, maybe later with /terminal-setup"
     }
   ],
   "permission": {
     "name": "permission",
-    "shows": "Bash command\n\n  {command}\n\nDo you want to proceed?\n> 1. Yes\n  2. Yes, and do not ask again for node commands in {cwd}\n  3. No, and tell the stand-in what to do differently (esc)\n",
-    "answer": "\r"
+    "shows": "Bash command\n\n  {command}\n\nDo you want to proceed?\n{list}",
+    "answers": ["Yes", "Yes, and do not ask again for node commands", "No, and tell the stand-in what to do differently (esc)"],
+    "at": 0,
+    "answer": "Yes",
+    "numbered": true
+  },
+  "rights": {
+    "name": "security notes",
+    "shows": "Security notes:\n\nThe stand-in can make mistakes\nOnly use it with code you trust\n\n{list}\n\nPress Enter to continue",
+    "answers": ["Yes, and allow every command", "No, ask me each time"],
+    "at": 0
   },
   "unknown": {
     "name": "unknown",
-    "shows": "A question that no table of screens holds: hive-screen-only-0001\nThe key ends in {key}\n\n> 1. Go on\n  2. Stop\n"
+    "shows": "A question that no table of screens holds: hive-screen-only-0001\nThe key ends in {key}\nTell the stand-in how to go on with {cwd}\n\n{list}",
+    "answers": ["Go on", "Stop"],
+    "at": 0
   }
 }

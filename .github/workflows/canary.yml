@@ -97,7 +97,8 @@ jobs:
         run: node tools/canary/main.mjs install "$RUNNER_TEMP/canary"
       - name: One session under the guard
         # A re-run of the night starts no session and says so: the night's cap is spent once, and a
-        # run by hand holds a cap of its own (tools/canary/main.mjs, attemptOf).
+        # run by hand holds a cap of its own (tools/canary/main.mjs, attemptOf). A session that measured
+        # nothing fails the step (nothingMeasured); the steps after it and the report run all the same.
         env:
           HIVE_CANARY_API_KEY: ${{ secrets.CANARY_API_KEY }}
           CAP: ${{ needs.plan.outputs.cap }}

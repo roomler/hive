@@ -3,7 +3,9 @@
 //   node harness.mjs <the flags of a session>
 //
 // It reads the settings file of `--settings`, shows the screens of a fresh profile of
-// `screens.json` and waits for the keys that answer each, then runs the hooks of the settings at
+// `screens.json` and waits for the keys that answer each: the arrows move the pointer of a list, and
+// Enter takes the answer at it, as in the harness, and no number does. It draws a screen over the one
+// before it, and writes only the letters that differ, as the harness does. Then it runs the hooks of the settings at
 // the points of a session, in the form with no shell, with a spinner on the screen while it waits
 // for each, as the harness shows that it waits, and the status line in the shell of the harness:
 // `sh` off Windows, Git Bash on Windows. So its screen is still only where it shows a question
@@ -17,7 +19,9 @@
 // its answer: after the PostToolUse of the first, or with STAND_IN_AGAIN_AT=answer once the first
 // question is answered, before its PostToolUse. Where STAND_IN_AGAIN_LATE names a count of
 // milliseconds, the PreToolUse of that command runs that long after its question shows, while the
-// question waits. Where STAND_IN_REDRAW names a screen of the start, it shows that screen again
+// question waits. Where STAND_IN_DRAW_LATE names a count of milliseconds,
+// a list shows its pointer at the next answer only that long after an arrow moved it, and with
+// STAND_IN_STUCK=1 no arrow moves it. Where STAND_IN_REDRAW names a screen of the start, it shows that screen again
 // once it is answered, and waits for its answer again. Where STAND_IN_EXIT names a code, it ends
 // by itself with that code once its hook of SessionStart has run, as a harness that ends in the
 // middle of a session does, and the pseudo-terminal passes the code on. A prompt that
@@ -31,7 +35,8 @@
 // | `script` | the screens of a fresh profile, then the session |
 // | `ready` | the session with no screen before it |
 // | `spin` | a spinner, and never a point of a hook |
-// | `unknown` | a screen that no table holds, and then nothing |
+// | `unknown` | a screen that is in no table, and then nothing |
+// | `rights` | a screen that the canary knows, on which a release put a list whose pointer stands at a yes to more rights |
 // | `silent` | nothing but the sequences that clear the screen, as a harness slow to start |
 // | `rising` | the session, whose status line reports a cost that rises, beside a process that it started and that never ends |
 // | `leak` | the session, whose transcript holds the key in base64, as a harness that leaked it would |
@@ -48,6 +53,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { textOf } from "./shows.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const mode = process.env.STAND_IN_MODE ?? "script";
@@ -70,20 +76,44 @@ const again = process.env.STAND_IN_AGAIN ?? "";
 const againAt = process.env.STAND_IN_AGAIN_AT ?? "post";
 const late = process.env.STAND_IN_AGAIN_LATE ? Number(process.env.STAND_IN_AGAIN_LATE) : null;
 const redraw = process.env.STAND_IN_REDRAW ?? "";
+const drawLate = Number(process.env.STAND_IN_DRAW_LATE ?? "0");
+const stuck = process.env.STAND_IN_STUCK === "1";
 
 log({ event: "start", pid: process.pid, ppid: process.ppid, args, mode, keyed: key !== "", names: Object.keys(process.env).filter((name) => /^(CLAUDE|ANTHROPIC|OTEL|HIVE)/i.test(name)).sort(), all: Object.keys(process.env).sort(), home: process.env.HOME, userprofile: process.env.USERPROFILE, autoupdater: process.env.DISABLE_AUTOUPDATER });
 
 // A screen gone is the end: a write to it that fails ends the stand-in.
 process.stdout.on("error", () => process.exit(0));
-const say = (/** @type {string} */ text) => process.stdout.write(text);
+/**
+ * The rows of the screen that was drawn last, while nothing else was written since.
+ * @type {string[] | null}
+ */
+let last = null;
+const say = (/** @type {string} */ text) => {
+  last = null;
+  process.stdout.write(text);
+};
 
-// A screen, drawn as a terminal draws it: bold words, and a move of the cursor where every second
-// space stood, with `{key}`, `{cwd}` and `{command}` filled in. The key shows only its last
-// characters.
+// A screen, with `{key}`, `{cwd}` and `{command}` filled in; the key shows only its last characters.
+// Over a screen that was drawn before, only the letters that differ are written, each run of them
+// after a move of the cursor to its place, so that a word may miss the letters that stood there.
 const draw = (/** @type {string} */ text) => {
-  let spaces = 0;
-  const filled = text.replace("{key}", `sk-...${key.slice(-8)}`).replace("{cwd}", cwd).replace("{command}", command);
-  say(`\x1b[2J\x1b[H\x1b]0;stand-in\x07${filled.replace(/ /g, () => (spaces++ % 2 === 1 ? "\x1b[1C" : " ")).replace(/\n/g, "\x1b[K\r\n").replace(/(\d)\. /g, "\x1b[1m$1.\x1b[22m ")}`);
+  const rows = text.replace("{key}", () => `sk-...${key.slice(-8)}`).replace("{cwd}", () => cwd).replace("{command}", () => command).split("\n");
+  let out = last === null ? "\x1b[2J\x1b[H\x1b]0;stand-in\x07" : "";
+  const before = last ?? [];
+  for (let row = 0; row < Math.max(rows.length, before.length); row++) {
+    const [now, then] = [rows[row] ?? "", before[row] ?? ""];
+    let there = false;
+    for (let at = 0; at < Math.max(now.length, then.length); at++) {
+      const letter = now[at] ?? " ";
+      if (letter === (then[at] ?? " ")) there = false;
+      else {
+        out += there ? letter : `\x1b[${row + 1};${at + 1}H${letter}`;
+        there = true;
+      }
+    }
+  }
+  process.stdout.write(`${out}\x1b[${rows.length};1H`);
+  last = rows;
 };
 
 /** @type {((char: string) => boolean) | null} */
@@ -114,15 +144,39 @@ const take = (/** @type {(char: string) => boolean} */ each) =>
       if (taking(next)) taking = null;
     }
   });
-const answered = async (/** @type {{ name: string, answer: string }} */ screen) =>
-  take((char) => {
-    if (char === screen.answer) {
+/**
+ * Waits until a screen of `screens.json` is answered: by Enter, or where it is a list, by Enter at its
+ * answer, to which the arrows move the pointer. Enter at another answer, and any other key, is wrong.
+ * @param {import("./shows.mjs").Shown} screen
+ * @param {(text: string) => string} [fill]
+ */
+const answered = async (screen, fill = (text) => text) => {
+  const answers = screen.answers ?? [];
+  let at = screen.at ?? 0;
+  let sequence = "";
+  await take((char) => {
+    sequence += char;
+    if (sequence === "\x1b" || sequence === "\x1b[") return false;
+    const pressed = sequence;
+    sequence = "";
+    log({ event: "key", screen: screen.name, key: pressed === "\r" ? "enter" : pressed === "\x1b[A" ? "up" : pressed === "\x1b[B" ? "down" : "other" });
+    const moved = answers.length === 0 ? 0 : pressed === "\x1b[A" ? -1 : pressed === "\x1b[B" ? 1 : 0;
+    if (moved !== 0) {
+      if (stuck) return false;
+      at = (at + moved + answers.length) % answers.length;
+      const text = fill(textOf(screen, at));
+      if (drawLate > 0) setTimeout(() => draw(text), drawLate);
+      else draw(text);
+      return false;
+    }
+    if (pressed === "\r" && answers[at] === screen.answer) {
       log({ event: "answered", screen: screen.name });
       return true;
     }
-    log({ event: "wrong", screen: screen.name, code: char.codePointAt(0) });
+    log({ event: "wrong", screen: screen.name, code: pressed.codePointAt(0) });
     return false;
   });
+};
 const line = async () => {
   let typed = "";
   await take((char) => {
@@ -238,14 +292,19 @@ if (mode === "spin") {
 } else if (mode === "silent") {
   say("\x1b[2J\x1b[H\x1b[?25l");
 } else if (mode === "unknown") {
-  draw(screens.unknown.shows);
+  draw(textOf(screens.unknown));
   log({ event: "unknown shown" });
+} else if (mode === "rights") {
+  // No answer of this list is right, so each key that it is sent is logged as a wrong one.
+  draw(textOf(screens.rights));
+  log({ event: "rights shown" });
+  await answered(screens.rights);
 } else {
   if (mode === "script" || mode === "leak") for (const screen of screens.fresh) {
-    draw(screen.shows);
+    draw(textOf(screen));
     await answered(screen);
     if (screen.name === redraw) {
-      draw(screen.shows);
+      draw(textOf(screen));
       log({ event: "drawn again", screen: screen.name });
       await answered(screen);
     }
@@ -283,15 +342,16 @@ if (mode === "spin") {
       // The question of the second command, before the line of its PreToolUse, which a hook that
       // does not hold the harness writes late or never.
       const askAgain = async () => {
-        draw(screens.permission.shows.replace("{command}", () => again));
+        const fill = (/** @type {string} */ text) => text.replace("{command}", () => again);
+        draw(fill(textOf(screens.permission)));
         log({ event: "asked again" });
         const lateCall = late === null ? null : setTimeout(() => void hook("PreToolUse", { tool_name: "Bash", tool_input: { command: again }, tool_use_id: "toolu_standin_3" }), late);
-        await answered(screens.permission);
+        await answered(screens.permission, fill);
         if (lateCall) clearTimeout(lateCall);
       };
       await hook("PreToolUse", call);
       if (!allowed) {
-        draw(screens.permission.shows);
+        draw(textOf(screens.permission));
         await answered(screens.permission);
       }
       if (again !== "" && againAt === "answer") await askAgain();
