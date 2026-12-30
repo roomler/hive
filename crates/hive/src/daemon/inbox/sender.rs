@@ -889,7 +889,7 @@ fn unheld(sessions: &[SessionId], learns: Learns, again: &str) -> (String, &'sta
             "It started a short time ago and still learns which sessions run: as a rule it knows within two minutes, so {again} then."
         ),
         Learns::ByUse => format!(
-            "One that Hive is just launching is known as soon as it runs. Every other session makes itself known by its next hook: use it once, and then {again}. End one that is still named after that: it went on while the daemon was down, or it runs as a program that Hive does not know. One that is open nowhere any more goes by itself an hour, or at the latest a day, after its last event, and at once where you take it up again."
+            "One that Hive is just launching is known as soon as it runs. Every other session makes itself known by its next hook: use it once, and then {again}. End one that is still named after that: it went on while the daemon was down, or it runs as a program that Hive does not know. One that is open nowhere any more goes by itself an hour, or at the latest a day, after its last event. It goes at once where you take it up again, or where you say that it is over: hive steer over lists the sessions of which you can say it."
         ),
     };
     (which, shown, helps)
@@ -1217,6 +1217,47 @@ impl Unsure {
         };
         Problem::new(ErrorCode::CommandRefused, says)
     }
+}
+
+/// The refusal of the word that a session is over, sent by `sender`, or `None` where the person sent it. No page says it, and
+/// no session of which the watch knows no process is in its way (`hub/over.rs`).
+pub fn over_refuses(sender: &Sender) -> Option<Problem> {
+    let nobody = "the daemon cannot tell who sent this, since neither the system nor the program that sent it says what started it";
+    let why = match sender {
+        Sender::Person => return None,
+        Sender::Agent { session } => {
+            format!("this comes from the processes of the session {session}")
+        }
+        Sender::Unknown(
+            Unsure::OfAProcess {
+                process,
+                named_for: session,
+                ..
+            }
+            | Unsure::PageOfASession(session, process),
+        ) => format!(
+            "this comes from the process {process}, which was named for the session {session}"
+        ),
+        Sender::Unknown(Unsure::BelowAHarness(process) | Unsure::Hides(Some(process))) => format!(
+            "this may come from a program that a harness started, the process {process}, of which Hive knows no session"
+        ),
+        Sender::Unknown(Unsure::MayBeOfASession(session, process)) => format!(
+            "this may come from the session {session}, which runs as the process {process} with more rights than the daemon"
+        ),
+        Sender::Unknown(
+            Unsure::Unasked
+            | Unsure::Untold
+            | Unsure::Bare
+            | Unsure::Hides(None)
+            | Unsure::Unheld(..),
+        ) => nobody.to_owned(),
+    };
+    Some(Problem::new(
+        ErrorCode::CommandRefused,
+        format!(
+            "Only the person says that a session is over, and {why}. If you are the person, type the command by itself in a terminal that no session started and that was not opened as administrator, with no script around it."
+        ),
+    ))
 }
 
 /// What the hub knows of the sessions, for the judgement of who sent a request ([`sender_of`]).

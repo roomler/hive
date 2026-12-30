@@ -4529,7 +4529,9 @@ fn body_most(own: Option<&Own<'_>>) -> usize {
     match own {
         Some(Own::Hook { .. } | Own::StatusLine { .. }) => HOOK_MOST,
         Some(Own::Telemetry { .. }) => TELEMETRY_MOST,
-        Some(Own::Stop | Own::HookKey | Own::Code | Own::Steer { .. } | Own::Page { .. })
+        Some(
+            Own::Stop | Own::HookKey | Own::Code | Own::Steer { .. } | Own::Over | Own::Page { .. },
+        )
         | None => BODY_MOST + 1,
     }
 }
@@ -5561,8 +5563,7 @@ where
         let kept = Admitted::default();
         match admit(hub.door(), &asked) {
             Ok(passed) => {
-                let asks_whose =
-                    hub.for_the_person(&passed) || hub.asks_sender(&passed.clone().reach());
+                let asks_whose = hub.for_the_person(&passed) || hub.asks_its_sender(&passed);
                 let needs_every_hook = hub.comes_after_the_spool(&passed);
                 Ok(Admitted {
                     closes: matches!(passed.reach(), Reached::Code { .. }),

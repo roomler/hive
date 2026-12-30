@@ -702,6 +702,33 @@ fn a_session_that_waits_counts_among_those_that_run() {
     }
 }
 
+/// Of a session that waits for its folder the log holds nothing, or not what it did last where a part of it went there already.
+/// The word of the person that it is over is not taken then, and it is on no list of those that it would be taken of. Once the
+/// log holds all of it, it is.
+#[test]
+fn of_a_session_that_waits_the_person_does_not_say_that_it_is_over() {
+    for handed in [0, 1] {
+        let mut day = Day::new(GIVES_UP, false);
+        day.posts(1, "SessionStart", r#","source":"startup""#, None);
+        day.posts(2, "PreToolUse", &call(1), None);
+        if handed > 0 {
+            day.hands(handed);
+        }
+        let logged = of_kind(&day.hubbed, "session.started").len();
+        assert_eq!((day.waiting(), logged), (2 - handed, handed), "the premise");
+        let (status, words) = super::over::says(&mut day.hubbed, Day::session());
+        assert_eq!(status, 422, "{handed}: {words}");
+        assert!(words.contains("waits for its folder"), "{words}");
+        assert_eq!(super::over::listed(&mut day.hubbed).sessions, []);
+        assert_eq!(of_kind(&day.hubbed, "session.ended"), [] as [Value; 0]);
+        day.goes_on();
+        assert_eq!(super::over::listed(&mut day.hubbed).sessions.len(), 1);
+        let (status, words) = super::over::says(&mut day.hubbed, Day::session());
+        assert_eq!(status, 200, "{handed}: {words}");
+        assert_eq!(day.refuses(), None, "{handed}");
+    }
+}
+
 /// A record of a live process names the harness of a session that waits as that of any other. One of a process that is gone says
 /// nothing of a session that went on in a harness which nobody names.
 #[test]

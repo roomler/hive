@@ -1479,15 +1479,35 @@ impl Watched {
     /// names no harness). It asks the system of each such process now. That the session is not known
     /// ([`Watched::knows`]) says nothing of its end.
     pub fn may_wait(&self, session: SessionId) -> bool {
+        self.holds(session) || self.may_wait_in(session).is_some()
+    }
+
+    /// The first process that was named for `session` and that runs, or of which the system does not tell, where the last start
+    /// of the session named no harness.
+    fn may_wait_in(&self, session: SessionId) -> Option<u32> {
         let every = (session, u32::MIN, u64::MIN)..=(session, u32::MAX, u64::MAX);
         let may_run = |&(_, id, made): &(SessionId, u32, u64)| match self.processes.process(id) {
             Seen::Runs(process) => process.made == made,
             Seen::Unanswered => true,
             Seen::Gone | Seen::Refused => false,
         };
-        self.holds(session)
-            || (self.unnamed.contains_key(&session)
-                && self.named.range(every).any(|(key, _)| may_run(key)))
+        if !self.unnamed.contains_key(&session) {
+            return None;
+        }
+        let mut named = self.named.range(every).map(|(key, _)| key);
+        named.find(|key| may_run(key)).map(|&(_, id, _)| id)
+    }
+
+    /// What stands against the word of the person that `session` is over (`hub/over.rs`): that a process may run it by what the
+    /// watch knows ([`Watched::may_wait`]), with the id of that process where it can name it. `None` where nobody but the
+    /// person can say what became of the session.
+    pub fn may_run(&self, session: SessionId) -> Option<Option<u32>> {
+        if !self.holds(session) {
+            return self.may_wait_in(session).map(Some);
+        }
+        let hold = self.sessions.get(&session);
+        let process = hold.and_then(|hold| hold.held.process());
+        Some(process.map(|process| process.id))
     }
 
     /// Whether it holds `session` by the file of the home alone: the daemon before kept it, and
