@@ -262,7 +262,7 @@ pub struct SessionThatWaits {
 }
 
 /// What a person has to know now of the sanitizer of an installation (`docs/concepts/sanitizer.md`, the
-/// rules): that it is closed, and which secrets passed while it was.
+/// rules): that it is closed, and which secrets have to be rotated.
 ///
 /// Each state is a name of its own, so that a client reads one that a later revision adds as a state
 /// of which it can say nothing, and not as a sanitizer that does all that it is for. Serialised as
@@ -273,8 +273,8 @@ pub struct SanitizerState {
     /// than the values that were known last. It ends by itself once the vault answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<SanitizerClosed>,
-    /// The secrets whose value the sanitizer found in the log after it had passed, each until it is
-    /// marked as rotated or is removed. Left out where there is none.
+    /// The secrets to rotate: each secret whose value went where it cannot be taken back, into the log or
+    /// to a model, until it is marked as rotated or is removed. Left out where there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotate: Option<SecretsToRotate>,
 }
@@ -282,7 +282,9 @@ pub struct SanitizerState {
 /// The most secrets that [`SecretsToRotate::first`] names.
 pub const ROTATE_MOST: usize = 50;
 
-/// The secrets that a person has to rotate, since their value stands in the log, which only grows.
+/// The secrets that a person has to rotate, since their value went where it cannot be taken back: into
+/// the log, which only grows, or to a model, in a prompt that was sent, in the result of a call or in the
+/// words with which a call failed. One that both hold is one entry.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SecretsToRotate {
     /// How many there are in all.
@@ -297,7 +299,8 @@ pub struct SecretsToRotate {
 pub struct SecretToRotate {
     /// The handle.
     pub handle: Handle,
-    /// The first event that holds the value, and left out where the log names none.
+    /// The first event that holds the value, and left out where the log names none, as for a value that
+    /// went to a model alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<EventId>,
 }
