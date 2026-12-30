@@ -22,6 +22,7 @@ use hive::daemon::launched::commands::{
     Asked, Bodies, Commands, LaunchSeams, NotLaunched, Placed, Placing, Profiles, Recording, Runs,
     ToPlace, WithoutHub, Workspaces, sessions_in,
 };
+use hive::daemon::launched::conversation::{Conversations, transcripts};
 use hive::daemon::launched::keeper::{
     ARRIVED, Ask, ERRORS, REACH, Reach, Record, STREAM, TREE, Tell, boot, start_of,
 };
@@ -1483,6 +1484,21 @@ fn a_stop_through_the_part_is_recorded_once_ends_its_session_and_the_part_holds_
     assert!(
         !folder.join(KEPT).exists(),
         "a stopped session is kept for the next start: look at stop in crates/hive/src/daemon/launched/part.rs"
+    );
+    // The person reads the conversation once the session has ended.
+    let conversations = Conversations::default().of(home.folder());
+    let conversations = conversations.expect("the sessions list");
+    let profile = home.folder().join("profile");
+    let named = folder.file_name().and_then(std::ffi::OsStr::to_str);
+    let followed: Vec<_> = (conversations.get(&transcripts(&profile)))
+        .into_iter()
+        .flatten()
+        .map(|one| Some(one.as_str()))
+        .collect();
+    assert_eq!(
+        (conversations.len(), followed),
+        (1, vec![named]),
+        "nobody knows where the conversation of the session lies: look at launch in crates/hive/src/daemon/launched/part.rs"
     );
     assert_eq!(
         recorded(&daemon, "session.ended"),

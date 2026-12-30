@@ -3957,7 +3957,10 @@ impl Worker {
             account: account.clone(),
             taken: 0,
         };
-        if let Err(error) = limits.keep(&folder).and_then(|()| keep(&folder, &kept)) {
+        let kept_there = (limits.keep(&folder))
+            .and_then(|()| super::conversation::keep(&folder, &launch.profile))
+            .and_then(|()| keep(&folder, &kept));
+        if let Err(error) = kept_there {
             return failed(format!("what reaches it is not kept: {error}"));
         }
         // Held from here on, so that the context of observation answers the session's tree from
@@ -5551,7 +5554,7 @@ fn keep(folder: &Path, kept: &Kept) -> io::Result<()> {
 }
 
 /// Removes what the part keeps of a session in `folder`, and what a keeper that went left there, so that no start holds
-/// it again. The record of the session goes after those two: a start that finds it without them holds the session once more
+/// it again. Where its conversation lies stays ([`super::conversation`]). The record of the session goes after those two: a start that finds it without them holds the session once more
 /// and lets it go.
 fn forget(folder: &Path) {
     let _ = fs::remove_file(folder.join(REACH));
