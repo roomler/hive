@@ -20,6 +20,8 @@
 //! - `hive steer pause <session>`: interrupts the turn of a live session that Hive launched, which
 //!   then waits for its next prompt, `sessions.interrupt`. A pause is undone by the next prompt,
 //!   so it asks nothing.
+//! - `hive steer over [<session>]`: the person says that a session is over of which Hive knows no process, which it
+//!   asks at a terminal alone. Without a session it lists those of which that can be said ([`over`]).
 //! - `hive steer rules`: shows the standing rules that the definition files declare, and with
 //!   `--confirm` confirms them as a whole, `inbox.rules.declared` and `inbox.rules.confirm` ([`rules`]).
 //!
@@ -32,6 +34,7 @@
 pub mod all;
 mod brought;
 pub mod launch;
+pub mod over;
 pub mod rules;
 pub mod session;
 pub mod started;
@@ -54,7 +57,7 @@ pub const COMMAND: Command = Command {
     about: "Turns steer on or off, launches, prompts and stops a session.",
     words: &[],
     clashes: &[],
-    subcommands: &[ON, OFF, LAUNCH, PROMPT, STOP, PAUSE, RULES],
+    subcommands: &[ON, OFF, LAUNCH, PROMPT, STOP, PAUSE, OVER, RULES],
     run: Run::Group,
 };
 
@@ -233,6 +236,28 @@ pub const PAUSE: Command = Command {
     clashes: &[],
     subcommands: &[],
     run: Run::Parsed(pause),
+};
+
+/// `hive steer over [<session>]`.
+pub const OVER: Command = Command {
+    name: "over",
+    phase: 2,
+    block: "B38",
+    kind: Kind::Local,
+    about: "Says that a session is over of which Hive knows no process.",
+    words: &[
+        Word {
+            about: "The session, named as for hive steer stop. Left out: lists those that you can say it of.",
+            ..ONE
+        },
+        Word {
+            about: "Prints the answer of the daemon as JSON.",
+            ..JSON
+        },
+    ],
+    clashes: &[],
+    subcommands: &[],
+    run: Run::Parsed(over::run),
 };
 
 /// `hive steer rules`.
