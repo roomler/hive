@@ -284,7 +284,7 @@ fn the_file_of_a_checkout_that_is_away_is_said_for_what_it_may_hold() {
 fn the_file_of_a_checkout_that_never_loaded_is_said_for_what_it_may_hold() {
     let mut world = capped("setting-lost-clone");
     world.writes("clone/.hive/project.toml", "id = \n");
-    world.other = Some("clone");
+    world.other = vec!["clone"];
     let said = "never read: clone/.hive/project.toml".to_owned();
     for place in [of_project(1), of_project(2), of_run(12)] {
         // Nobody knows of which project it is, or it is of one that holds none of the work.
@@ -316,7 +316,7 @@ fn a_file_that_never_loaded_is_said_for_a_run_above_of_another_project() {
         &declares(3, "name = \"till\"\n"),
     );
     world.writes("clone/.hive/project.toml", "id = \n");
-    world.other = Some("clone");
+    world.other = vec!["clone"];
     world.declared = vec![("clone", 3)];
     let said = "never read: clone/.hive/project.toml".to_owned();
     // Run 13 of project 2 stands below run 12, and run 11 above both.
@@ -663,7 +663,7 @@ fn what_was_reached_stays_where_a_file_that_never_read_may_give_the_cap() {
     let mut world = capped("setting-reached-lost");
     world.set = vec![(BudgetPlace::Run {}, Some(run_of(14)), 16_000_000)];
     world.more = opened(14, None);
-    world.other = Some("clone");
+    world.other = vec!["clone"];
     world.declared = vec![("clone", 1)];
     for (text, goes) in [
         ("id = \n".to_owned(), false),

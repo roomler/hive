@@ -144,7 +144,7 @@ pub struct World {
     /// Whether an earlier session of the agent, at three minutes, went before the one that asks.
     pub resumed: bool,
     /// One more folder that is a checkout, of another session.
-    pub other: Option<&'static str>,
+    pub other: Vec<&'static str>,
     /// The folders that are checkouts at the work and above it, the nearest first, each with the time since which it
     /// is one, or `None` where it is one since ever. Where there are none, the first of `checkouts` is the only one.
     pub roots: Vec<(&'static str, Option<Timestamp>)>,
@@ -198,7 +198,7 @@ impl World {
             checkouts: Vec::new(),
             alone: false,
             resumed: false,
-            other: None,
+            other: Vec::new(),
             roots: Vec::new(),
             unloaded: false,
             trees: Vec::new(),

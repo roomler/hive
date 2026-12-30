@@ -71,7 +71,9 @@ use hive_router::budget::{Budget, Holding, Place, Spending, Work, line};
 use hive_router::budget::{Spent, Unpriced};
 use hive_router::contract::{For, Request, Router};
 use hive_router::enforce::accounts::Line;
-use hive_router::enforce::files::{Limited, OfFile, Unread, limited, of_days, of_run, steps};
+use hive_router::enforce::files::{
+    Limited, OfFile, Unread, limited, not_loaded, of_days, of_run, steps,
+};
 use hive_router::enforce::{Limits, account_of, pins};
 use hive_router::rules::Rules;
 use hive_router::rules::ways::{Answer, Ways};
@@ -506,19 +508,15 @@ pub(in crate::daemon) fn limits(
             let declared = door?.declared_by(checkout)?;
             let is_of_the_line =
                 line.contains(&declared) || files.iter().any(|one| one.project == declared);
-            is_of_the_line.then(|| (declared, Origin::Root(root.clone())))
+            let checkout = Origin::Root(root.clone());
+            (is_of_the_line && project_of(snapshot, &checkout).is_none()).then_some(checkout)
         }
         Root::Home(_) | Root::Kept { .. } => None,
     });
-    for (project, checkout) in others {
-        if project_of(snapshot, &checkout).is_some() {
-            continue;
-        }
-        let of_it = limited(snapshot, project, Some(&checkout)).err();
-        for one in of_it.into_iter().flat_map(|of| of.problems) {
-            if !unread.contains(&one) {
-                unread.push(one);
-            }
+    let others: Vec<Origin> = others.collect();
+    for one in not_loaded(snapshot, &others) {
+        if !unread.contains(&one) {
+            unread.push(one);
         }
     }
     (files, (!unread.is_empty()).then_some(unread))
@@ -1077,7 +1075,7 @@ mod tests {
         let mut world = World::new("placing-lost-clone");
         world.in_a_worktree(2, "name = \"web\"\nparent = \"shop\"\n");
         world.writes("clone/.hive/project.toml", "id = \n");
-        world.other = Some("clone");
+        world.other = vec!["clone"];
         let known = of_reviewer(&world);
         assert_eq!(
             (tier(&known), known.unasked),
@@ -1464,7 +1462,7 @@ mod tests {
             &declares(2, "name = \"web\"\nparent = \"play\"\n"),
         );
         world.checkouts = vec!["one"];
-        world.other = Some("two");
+        world.other = vec!["two"];
         world.alone = true;
         let rule = |tier: &str, pin: bool| {
             format!(
@@ -1504,7 +1502,7 @@ mod tests {
         world.writes("tree/.hive/project.toml", &declares(4, "name = \"mine\"\n"));
         world.checkouts = vec!["main"];
         for beside in [None, Some("tree")] {
-            world.other = beside;
+            world.other = Vec::from_iter(beside);
             for (run, wanted) in [(12, false), (13, true)] {
                 world.spent = vec![(run, at(6), 100_000_000)];
                 assert_eq!(starts(&world), wanted, "{beside:?} {run}: {RULES}");
