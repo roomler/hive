@@ -92,6 +92,7 @@ pub mod inputs;
 use std::io;
 use std::sync::mpsc::RecvTimeoutError;
 
+use hive_api::contract::command::Accepted;
 use hive_api::contract::cursor::Cursor;
 use hive_api::contract::live::RETRY_MS;
 use hive_api::contract::query::ProjectSet;
@@ -99,7 +100,7 @@ use hive_core::clock::{Clock, Timers};
 use hive_core::time::Timestamp;
 
 use crate::draw::{Drawn, Screen, Shown};
-use crate::extend::{Ask, Extension};
+use crate::extend::{Ask, Extension, Said};
 use crate::live::{Broken, News, Position};
 use crate::load::{Asked, Inbox, Loaded, Stale};
 use crate::page::Page;
@@ -177,6 +178,13 @@ pub enum Input {
     },
     /// The answer to the read of this number, or why there is none.
     Read(Reading, Result<Vec<u8>, Asked>),
+    /// The daemon took a command that an extension asked for. It comes right before [`Input::Answered`].
+    Recorded {
+        /// What the call does, as the extension named it ([`Ask::what`]).
+        what: String,
+        /// The event that records it.
+        accepted: Accepted,
+    },
     /// The API answered a call that an extension asked for.
     Answered {
         /// What the call does, as the extension named it ([`Ask::what`]).
@@ -205,7 +213,7 @@ pub enum Undone {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub struct Connection(pub u64);
 
-/// The number of a read of a panel, one more for each.
+/// The number of a read of a panel, of an extension or of a field, one more for each.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub struct Reading(pub u64);
 
@@ -254,8 +262,8 @@ pub enum Effect {
     /// Make a call of the API that an extension asked for, and hand back [`Input::Going`] as it goes
     /// and [`Input::Answered`]. It waits behind no load.
     Ask(Ask),
-    /// Ask this route with `GET` for the open panel, and hand back [`Input::Read`] with the number. It waits
-    /// behind no load.
+    /// Ask this route with `GET` for the open panel, an extension or the field of a conversation, and hand back
+    /// [`Input::Read`] with the number. It waits behind no load.
     Read(Reading, String),
     /// Leave, restoring the terminal.
     Quit,
@@ -332,6 +340,17 @@ impl Outcome {
     fn pends(&self) -> bool {
         self.said == WAITING || self.said == GOING
     }
+}
+
+/// Who reads a route after a call, beside the panels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reader {
+    /// The extension at this place.
+    Extension(usize),
+    /// The field of this conversation.
+    Field(Whose),
+    /// A field that is gone. The one that its conversation has now asked for nothing.
+    Nobody,
 }
 
 /// How far the keys rested since a panel of an extension asked its question.
@@ -439,14 +458,23 @@ pub struct Cockpit {
     unseen: bool,
     /// The number of the conversation that was opened last.
     talks: Number,
-    /// The number of the last read of a panel.
+    /// The number of the last read.
     readings: Reading,
     /// The read whose answer the open panel waits for.
     reading: Option<Reading>,
+    /// The read under way that is no panel's, and whose it is.
+    own: Option<(Reading, Reader)>,
+    /// Who made the last such read. The one after it is asked first.
+    last: Reader,
+    /// What each of them was asked for since something last happened: an end of a call, items, a new page.
+    since: Vec<(Reader, String)>,
+    /// What one of them named again since then. It is asked for at the next such time.
+    later: Vec<(Reader, String)>,
     /// The name of the call for whose end the open panel stays.
     held: Option<String>,
     /// The calls of the fields of conversations that got no answer yet: the name by which each ends, whose
-    /// field asked, and the name that it gave.
+    /// field asked, and the name that it gave. A field that the conversation got since then hears of such a call
+    /// of the one before it as well.
     told: Vec<(String, Whose, String)>,
     /// The extensions that a key reaches.
     extensions: &'static [&'static dyn Extension],
@@ -489,6 +517,10 @@ impl Cockpit {
             talks: Number::default(),
             readings: Reading::default(),
             reading: None,
+            since: Vec::new(),
+            later: Vec::new(),
+            own: None,
+            last: Reader::Nobody,
             held: None,
             told: Vec::new(),
             extensions: crate::EXTENSIONS,
@@ -536,6 +568,7 @@ impl Cockpit {
                 {
                     draw(&mut effects);
                 }
+                self.own_reads_anew(&mut effects);
             }
             Input::Going { what } => {
                 let waits =
@@ -546,7 +579,9 @@ impl Cockpit {
                 }
             }
             Input::Read(number, answer) => {
-                if self.reading == Some(number) {
+                if let Some((_, reader)) = self.own.take_if(|(own, _)| *own == number) {
+                    self.own_read(reader, answer, &mut effects);
+                } else if self.reading == Some(number) {
                     self.reading = None;
                     if let Some(Overlay::Panel(panel)) = &mut self.view.overlay {
                         if panel.read(answer) {
@@ -557,9 +592,19 @@ impl Cockpit {
                     // Something may have changed while the answer was under way.
                     self.panel_reads(&mut effects);
                 }
+                self.own_reads(&mut effects);
+            }
+            Input::Recorded { what, accepted } => {
+                for extension in self.extensions {
+                    extension.recorded(&what, &accepted);
+                }
+                if let Some((_, whose, named)) = self.told.iter().find(|(call, ..)| *call == what) {
+                    self.view.recorded(*whose, named, &accepted);
+                }
             }
             Input::Answered { what, answer } => {
                 self.answered(what, &answer, now, &mut effects);
+                self.own_reads_anew(&mut effects);
             }
         }
         if back {
@@ -877,6 +922,94 @@ impl Cockpit {
         }
     }
 
+    /// Something happened, so an extension and the field of the open conversation may read what they read before.
+    fn own_reads_anew(&mut self, effects: &mut Vec<Effect>) {
+        self.since.clear();
+        self.own_reads(effects);
+    }
+
+    /// Asks for what an extension or the field of the open conversation wants to read: one route at a time, and
+    /// none while a panel waits for its answer. One that names a route again waits with it until something happens
+    /// ([`Cockpit::own_reads_anew`]), so that no answer leads to the same read at once.
+    fn own_reads(&mut self, effects: &mut Vec<Effect>) {
+        if self.reading.is_some() || self.own.is_some() {
+            return;
+        }
+        let is_due = |one: &(Reader, String)| !self.since.contains(one);
+        let wanted = match self.later.iter().position(is_due) {
+            Some(at) => Some(self.later.remove(at)),
+            None => self.own_wants(),
+        };
+        if let Some((reader, target)) = wanted {
+            self.readings = Reading(self.readings.0 + 1);
+            self.own = Some((self.readings, reader));
+            self.last = reader;
+            self.since.push((reader, target.clone()));
+            effects.push(Effect::Read(self.readings, target));
+        }
+    }
+
+    /// The first route that one of them wants and that was not asked for since something happened. One that names
+    /// another is asked no more until that was read. The one after the last that read is asked first, so that none
+    /// that wants a route at each time keeps the others from theirs.
+    fn own_wants(&mut self) -> Option<(Reader, String)> {
+        let field = (self.view.conversation()).map(|view| Reader::Field(view.whose()));
+        let extensions = (0..self.extensions.len()).map(Reader::Extension);
+        let mut readers: Vec<Reader> = extensions.chain(field).collect();
+        let last = readers.iter().position(|reader| *reader == self.last);
+        readers.rotate_left(last.map_or(0, |at| at + 1));
+        for reader in readers {
+            if self.later.iter().any(|(of, _)| *of == reader) {
+                continue;
+            }
+            let target = match reader {
+                Reader::Extension(at) => self.extensions[at].reads(),
+                Reader::Field(_) => self.view.field_reads(),
+                Reader::Nobody => None,
+            };
+            let Some(target) = target else { continue };
+            let one = (reader, target);
+            if !self.since.contains(&one) {
+                return Some(one);
+            }
+            self.later.push(one);
+        }
+        None
+    }
+
+    /// The conversation of `whose` has a new field, so what one before it asked for is no answer to this one.
+    fn forgets_field(&mut self, whose: Whose) {
+        let gone = Reader::Field(whose);
+        if let Some((_, reader)) = self.own.as_mut().filter(|(_, reader)| *reader == gone) {
+            *reader = Reader::Nobody;
+        }
+        self.since.retain(|(reader, _)| *reader != gone);
+        self.later.retain(|(reader, _)| *reader != gone);
+    }
+
+    /// Hands `reader` the answer to its read. What an extension says of it stands as what became of a call does.
+    fn own_read(
+        &mut self,
+        reader: Reader,
+        answer: Result<Vec<u8>, Asked>,
+        effects: &mut Vec<Effect>,
+    ) {
+        match reader {
+            Reader::Extension(at) => {
+                if let Some(Said { what, said }) = self.extensions[at].read(answer) {
+                    self.outcomes.push(Outcome::of(&what, &said, false));
+                    self.says(effects);
+                }
+            }
+            Reader::Field(whose) => {
+                if self.view.field_read(whose, answer) {
+                    draw(effects);
+                }
+            }
+            Reader::Nobody => {}
+        }
+    }
+
     /// Whether a panel of an extension is open.
     fn asks(&self) -> bool {
         matches!(self.view.overlay, Some(Overlay::Panel(_)))
@@ -969,8 +1102,10 @@ impl Cockpit {
                 self.talks = Number(self.talks.0 + 1);
                 let zone = self.zone.clone();
                 let opens = (whose, name.as_str(), under);
-                if let Some(page) = &self.page {
-                    (self.view).converse(opens, zone, page, self.extensions);
+                if let Some(page) = &self.page
+                    && (self.view).converse(opens, zone, page, self.extensions)
+                {
+                    self.forgets_field(whose);
                 }
                 draw(effects);
                 effects.push(Effect::Talk(Talk::Open(self.talks, whose)));
@@ -1246,6 +1381,7 @@ impl Cockpit {
             view.hears(&page);
         }
         self.panel_reads(effects);
+        self.own_reads_anew(effects);
         self.page = Some(page);
         draw(effects);
     }
@@ -1922,6 +2058,194 @@ mod tests {
                 .map(|outcome| outcome.said.as_str());
             assert_eq!(said, Some("Look first."), "{closes}");
         }
+    }
+
+    /// The event of an answer of the daemon to a command.
+    pub(super) fn recorded(n: u32) -> Accepted {
+        serde_json::from_value(serde_json::json!({
+            "command": "019af463-8f9b-7004-8203-040506070809",
+            "event": format!("019af463-8f9b-7004-8203-{n:012}"),
+            "cursor": cursor(n),
+        }))
+        .expect("an answer")
+    }
+
+    thread_local! {
+        /// The routes that [`Looks`] wants to read, each once, and what it heard and was handed.
+        static WANTS: core::cell::RefCell<Vec<&'static str>> = const { core::cell::RefCell::new(Vec::new()) };
+        static HANDED: core::cell::RefCell<Vec<String>> = const { core::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// An extension that reads after its calls, and says what it read under a name of its own.
+    struct Looks;
+
+    impl Extension for Looks {
+        fn bindings(&self) -> &'static [Binding] {
+            &[]
+        }
+
+        fn on_key(&self, _: Key, _: Option<&Selected>, _: &Page) -> Option<Reply> {
+            None
+        }
+
+        fn recorded(&self, what: &str, accepted: &Accepted) {
+            let Accepted { event, cursor, .. } = accepted;
+            HANDED.with_borrow_mut(|all| {
+                all.push(format!("{what} is {event} at {}", cursor.as_str()))
+            });
+        }
+
+        fn answered(&self, what: &str, _: &Result<(), Undone>) -> Option<String> {
+            HANDED.with_borrow_mut(|all| all.push(format!("{what} ended")));
+            None
+        }
+
+        fn reads(&self) -> Option<String> {
+            WANTS.with_borrow_mut(|all| (!all.is_empty()).then(|| all.remove(0).to_owned()))
+        }
+
+        fn read(&self, answer: Result<Vec<u8>, Asked>) -> Option<Said> {
+            let said =
+                answer.map_or_else(|asked| why(&asked), |body| String::from_utf8(body).unwrap());
+            HANDED.with_borrow_mut(|all| all.push(said.clone()));
+            (said != "nothing").then(|| Said {
+                what: "a look".to_owned(),
+                said,
+            })
+        }
+    }
+
+    /// The reads among `effects`, each with its number and its route.
+    fn routes(effects: &[Effect]) -> Vec<(Reading, &str)> {
+        (effects.iter())
+            .filter_map(|effect| match effect {
+                Effect::Read(number, target) => Some((*number, target.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_extension_hears_which_event_records_a_call_before_it_hears_how_the_call_ended() {
+        HANDED.take();
+        let mut cockpit = asking();
+        cockpit.extensions = &[&Asks, &Looks];
+        let what = pause().what;
+        let accepted = recorded(7);
+        let said = format!(
+            "{what} is {} at {}",
+            accepted.event,
+            accepted.cursor.as_str()
+        );
+        let effects = cockpit.on(
+            Input::Recorded {
+                what: what.clone(),
+                accepted,
+            },
+            at(0),
+        );
+        assert!(effects.is_empty(), "nothing is drawn or loaded by it");
+        answers(&mut cockpit, &what, Ok(()), at(1));
+        assert_eq!(HANDED.take(), [said, format!("{what} ended")]);
+    }
+
+    #[test]
+    fn a_route_that_is_named_again_by_its_own_answer_waits_until_something_happens() {
+        WANTS.set(vec!["/v1/a", "/v1/a", "/v1/b"]);
+        let mut cockpit = asking();
+        cockpit.extensions = &[&Asks, &Looks];
+        let answer = |cockpit: &mut Cockpit, number| {
+            let effects = cockpit.on(Input::Read(number, Ok(b"nothing".to_vec())), at(1));
+            let routes = routes(&effects);
+            routes
+                .first()
+                .map(|(number, of)| (*number, (*of).to_owned()))
+        };
+        let effects = answers(&mut cockpit, "a call", Ok(()), at(1));
+        let first = routes(&effects)[0].0;
+        assert_eq!(answer(&mut cockpit, first), None, "it would go round");
+        let effects = answers(&mut cockpit, "another", Ok(()), at(1));
+        let [(again, "/v1/a")] = routes(&effects)[..] else {
+            panic!("it is asked for now: {effects:?}")
+        };
+        let next = answer(&mut cockpit, again).map(|(_, target)| target);
+        assert_eq!(next.as_deref(), Some("/v1/b"), "another route goes at once");
+    }
+
+    #[test]
+    fn an_extension_reads_after_a_call_one_route_at_a_time_and_what_it_says_stands_under_its_name()
+    {
+        HANDED.take();
+        WANTS.set(vec!["/v1/a", "/v1/b", "/v1/c"]);
+        let mut cockpit = asking();
+        cockpit.extensions = &[&Asks, &Looks];
+        let what = pause().what;
+        let effects = answers(&mut cockpit, &what, Ok(()), at(1));
+        let [(first, "/v1/a")] = routes(&effects)[..] else {
+            panic!("{effects:?}")
+        };
+        // Another end, a change of the page and an answer to another number ask for nothing more meanwhile.
+        assert!(routes(&answers(&mut cockpit, "another", Ok(()), at(2))).is_empty());
+        let other = Input::Read(Reading(first.0 + 1), Ok(b"no".to_vec()));
+        assert!(routes(&cockpit.on(other, at(3))).is_empty());
+        HANDED.take();
+
+        let effects = cockpit.on(Input::Read(first, Ok(b"nothing".to_vec())), at(4));
+        let [(second, "/v1/b")] = routes(&effects)[..] else {
+            panic!("{effects:?}")
+        };
+        assert_eq!(outcome(&cockpit), Some(("another", TAKEN, false)));
+        let effects = cockpit.on(Input::Read(second, Ok(b"It is so.".to_vec())), at(5));
+        assert_eq!(outcome(&cockpit), Some(("a look", "It is so.", false)));
+        let [(third, "/v1/c")] = routes(&effects)[..] else {
+            panic!("{effects:?}")
+        };
+        // Why there is no answer is handed on as well, and an answer comes once.
+        cockpit.on(Input::Read(third, Err(Asked::NoDaemon)), at(6));
+        cockpit.on(Input::Read(third, Ok(b"again".to_vec())), at(7));
+        assert_eq!(
+            HANDED.take(),
+            ["nothing", "It is so.", why(&Asked::NoDaemon).as_str()]
+        );
+    }
+
+    #[test]
+    fn an_extension_reads_behind_a_panel_and_none_takes_the_answer_of_the_other() {
+        HANDED.take();
+        let mut cockpit = asking();
+        cockpit.extensions = &[&Asks, &Looks];
+        let panel = readings(&typed(&mut cockpit, Key::Char('r'), at(0)))[0];
+        WANTS.set(vec!["/v1/a"]);
+        let effects = answers(&mut cockpit, "another", Ok(()), at(1));
+        assert!(
+            routes(&effects).is_empty(),
+            "the panel waits for its answer"
+        );
+        HANDED.take();
+        let effects = cockpit.on(Input::Read(panel, Ok(b"one".to_vec())), at(2));
+        let [(own, "/v1/a")] = routes(&effects)[..] else {
+            panic!("{effects:?}")
+        };
+        assert_eq!(open(&cockpit).as_deref(), Some("one"));
+        assert!(HANDED.take().is_empty());
+        cockpit.on(Input::Read(own, Ok(b"two".to_vec())), at(3));
+        assert_eq!(HANDED.take(), ["two"]);
+        assert_eq!(open(&cockpit).as_deref(), Some("one"));
+        // The panel closes before its answer: the answer that nobody takes frees the way.
+        typed(&mut cockpit, Key::Esc, at(1_000));
+        WANTS.set(vec!["/v1/b"]);
+        let effects = cockpit.on(Input::Read(panel, Ok(b"late".to_vec())), at(1_001));
+        assert_eq!(routes(&effects).len(), 1);
+    }
+
+    #[test]
+    fn an_extension_may_read_after_the_page_changed() {
+        let mut cockpit = asking();
+        cockpit.extensions = &[&Looks];
+        WANTS.set(vec!["/v1/a"]);
+        let more = loaded(9, at(1));
+        let effects = cockpit.on(Input::Loaded(Box::new(Ok(more))), at(1));
+        assert_eq!(routes(&effects).len(), 1, "{effects:?}");
     }
 
     #[test]

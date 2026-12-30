@@ -321,21 +321,24 @@ impl Extension for Fields {
     }
 }
 
-/// A field that writes after `w`, sends on Enter, and opens a question on `s`. It shows its words and how its
-/// last call ended.
+/// A field that writes after `w`, sends on Enter, and opens a question on `s`. It shows its words, how its
+/// last call ended, which event recorded it, and what it read. It reads once for each event.
 #[derive(Default)]
 struct Written {
     typing: bool,
     words: String,
     ended: String,
+    event: String,
+    wants: bool,
+    read: String,
     heard: usize,
 }
 
 impl Field for Written {
     fn rows(&self, _: u16, _: u16) -> Vec<Vec<Row>> {
         let said = format!(
-            "words [{}] ended [{}] heard {}",
-            self.words, self.ended, self.heard
+            "words [{}] ended [{}] event [{}] read [{}] heard {}",
+            self.words, self.ended, self.event, self.read, self.heard
         );
         vec![vec![(said, Ink::Text)]]
     }
@@ -370,8 +373,23 @@ impl Field for Written {
         true
     }
 
+    fn recorded(&mut self, what: &str, accepted: &Accepted) {
+        self.event = format!("{what} {}", accepted.cursor.as_str());
+        self.wants = true;
+    }
+
     fn answered(&mut self, what: &str, answer: &Result<(), Undone>) {
         self.ended = format!("{what} {}", answer.is_ok());
+    }
+
+    fn reads(&mut self) -> Option<String> {
+        core::mem::take(&mut self.wants).then(|| "/v1/x".to_owned())
+    }
+
+    fn read(&mut self, answer: Result<Vec<u8>, Asked>) -> bool {
+        self.read =
+            answer.map_or_else(|asked| why(&asked), |body| String::from_utf8(body).unwrap());
+        self.read != "nothing"
     }
 
     fn holds_words(&self) -> bool {
@@ -480,6 +498,138 @@ fn a_field_takes_keys_and_pastes_and_says_itself_how_its_calls_ended() {
     assert!(screen(&cockpit).contains("ended [a prompt true]"));
     assert_eq!(cockpit.outcome, None);
     assert_eq!(cockpit.unanswered(), [""; 0]);
+}
+
+/// The number of the one read among `effects`, or `None` for none.
+fn read_of(effects: &[Effect]) -> Option<Reading> {
+    let mut reads = effects.iter().filter_map(|effect| match effect {
+        Effect::Read(number, target) => {
+            assert_eq!(target, "/v1/x");
+            Some(*number)
+        }
+        _ => None,
+    });
+    let first = reads.next();
+    assert_eq!(reads.next(), None, "one at a time");
+    first
+}
+
+/// The daemon took the call `what`, which the event numbered `n` records. Gives what the cockpit does then.
+fn took(cockpit: &mut Cockpit, at: Timestamp, what: &str, n: u32) -> Vec<Effect> {
+    let accepted = tests::recorded(n);
+    let of = what.to_owned();
+    assert_eq!(cockpit.on(Input::Recorded { what: of, accepted }, at), []);
+    let what = what.to_owned();
+    let answer = Ok(());
+    cockpit.on(Input::Answered { what, answer }, at)
+}
+
+#[test]
+fn a_field_hears_which_event_records_its_call_and_reads_after_it() {
+    let (mut cockpit, mut at, number) = written();
+    let write = [Key::Char('w'), Key::Enter, Key::Enter];
+    keys(&mut cockpit, &mut at, &write);
+    // Each by the name that the field gave it, also where the cockpit gave it another.
+    let effects = took(&mut cockpit, at, "a prompt (2)", 3);
+    let event = format!("event [a prompt {}]", tests::recorded(3).cursor.as_str());
+    assert!(screen(&cockpit).contains(&event), "{}", screen(&cockpit));
+    let first = read_of(&effects).expect("it reads");
+    // It waits for the answer before it asks again, and what comes then asks at once.
+    assert_eq!(read_of(&took(&mut cockpit, at, "a prompt", 4)), None);
+    let effects = cockpit.on(Input::Read(first, Ok(b"one".to_vec())), at);
+    assert_eq!(effects.first(), Some(&Effect::Draw));
+    assert!(screen(&cockpit).contains("read [one]"));
+    let second = read_of(&effects).expect("it reads again");
+    let effects = cockpit.on(Input::Read(second, Ok(b"nothing".to_vec())), at);
+    assert_eq!(effects, [], "a field that did not change is not drawn");
+
+    // Items that come are a time to read as well.
+    let field = cockpit.view.conversation().and_then(|view| view.field());
+    let accepted = tests::recorded(5);
+    field.expect("a field").recorded("a prompt", &accepted);
+    let effects = cockpit.on(came(number, end("more")), at);
+    assert!(read_of(&effects).is_some());
+}
+
+#[test]
+fn two_conversations_hear_each_of_its_own_call_alone() {
+    let (mut cockpit, mut at, _) = written();
+    let send = [Key::Char('w'), Key::Char('a'), Key::Enter];
+    keys(&mut cockpit, &mut at, &send);
+    keys(&mut cockpit, &mut at, &[Key::Esc, Key::Char('x')]);
+    mark_card(&mut cockpit, "developer-2");
+    opened(&mut cockpit, at).expect("it opens");
+    keys(&mut cockpit, &mut at, &send);
+    // The call of the first was numbered first, and the second is in sight.
+    let effects = took(&mut cockpit, at, "a prompt (2)", 5);
+    assert!(screen(&cockpit).contains(&format!(
+        "event [a prompt {}]",
+        tests::recorded(5).cursor.as_str()
+    )));
+    let own = read_of(&effects).expect("it reads");
+    took(&mut cockpit, at, "a prompt", 4);
+    assert!(
+        screen(&cockpit).contains(&format!(
+            "event [a prompt {}]",
+            tests::recorded(5).cursor.as_str()
+        )),
+        "{}",
+        screen(&cockpit)
+    );
+    cockpit.on(Input::Read(own, Ok(b"five".to_vec())), at);
+    assert!(screen(&cockpit).contains("read [five]"));
+}
+
+/// A field that holds nothing goes as its conversation closes. The one that comes in its place asked for nothing.
+#[test]
+fn a_field_that_is_new_is_not_handed_the_answer_to_the_read_of_the_one_before() {
+    let (mut cockpit, mut at, _) = written();
+    keys(&mut cockpit, &mut at, &[Key::Char('w'), Key::Enter]);
+    let first = read_of(&took(&mut cockpit, at, "a prompt", 3)).expect("it reads");
+    keys(&mut cockpit, &mut at, &[Key::Esc, Key::Char('x')]);
+    mark_card(&mut cockpit, "reviewer");
+    opened(&mut cockpit, at).expect("it opens again");
+    keys(&mut cockpit, &mut at, &[Key::Char('w'), Key::Enter]);
+    assert_eq!(read_of(&took(&mut cockpit, at, "a prompt", 4)), None);
+    let effects = cockpit.on(Input::Read(first, Ok(b"of the one before".to_vec())), at);
+    let shown = screen(&cockpit);
+    assert!(shown.contains("read []"), "{shown}");
+    let own = read_of(&effects).expect("its own read goes now");
+    cockpit.on(Input::Read(own, Ok(b"its own".to_vec())), at);
+    assert!(screen(&cockpit).contains("read [its own]"));
+}
+
+#[test]
+fn a_field_of_a_closed_conversation_is_handed_its_answer_and_asks_for_nothing() {
+    let (mut cockpit, mut at, _) = written();
+    let write = [Key::Char('w'), Key::Char('a'), Key::Enter, Key::Enter];
+    keys(&mut cockpit, &mut at, &write);
+    let effects = took(&mut cockpit, at, "a prompt", 3);
+    let first = read_of(&effects).expect("it reads");
+    keys(&mut cockpit, &mut at, &[Key::Esc, Key::Char('x')]);
+    assert!(!cockpit.talks_now());
+    let effects = took(&mut cockpit, at, "a prompt (2)", 4);
+    assert_eq!(read_of(&effects), None);
+    let effects = cockpit.on(Input::Read(first, Ok(b"one".to_vec())), at);
+    assert_eq!(
+        effects,
+        [],
+        "nothing of it is in sight, and it asks no more"
+    );
+
+    mark_card(&mut cockpit, "developer-2");
+    opened(&mut cockpit, at).expect("it opens");
+    let shown = screen(&cockpit);
+    assert!(shown.contains("event [] read []"), "{shown}");
+    keys(&mut cockpit, &mut at, &[Key::Char('x')]);
+    mark_card(&mut cockpit, "reviewer");
+    opened(&mut cockpit, at);
+    let shown = screen(&cockpit);
+    let event = format!(
+        "event [a prompt {}] read [one]",
+        tests::recorded(4).cursor.as_str()
+    );
+    assert!(shown.contains(&event), "{shown}");
 }
 
 #[test]
@@ -619,4 +769,173 @@ fn no_key_but_the_two_that_leave_counts_while_the_conversation_is_on_no_frame() 
     cockpit.drawn(at, shown);
     keys(&mut cockpit, &mut at, &[Key::Char('w'), Key::Char('b')]);
     assert!(screen(&cockpit).contains("words [ab]"));
+}
+
+/// A field that names one route until its answer says "done".
+#[derive(Default)]
+struct Waits {
+    waits: bool,
+    done: bool,
+}
+
+impl Field for Waits {
+    fn rows(&self, _: u16, _: u16) -> Vec<Vec<Row>> {
+        vec![vec![(
+            format!("waits [{}] done [{}]", self.waits, self.done),
+            Ink::Text,
+        )]]
+    }
+    fn typing(&self) -> bool {
+        false
+    }
+    fn on_key(&mut self, key: Key, _: Timestamp) -> Does {
+        match key {
+            Key::Char('w') => Does::Send(call("a prompt")),
+            _ => Does::Nothing,
+        }
+    }
+    fn recorded(&mut self, _: &str, _: &Accepted) {
+        self.waits = true;
+    }
+    fn reads(&mut self) -> Option<String> {
+        self.waits.then(|| "/v1/x".to_owned())
+    }
+    fn read(&mut self, answer: Result<Vec<u8>, Asked>) -> bool {
+        if answer.is_ok_and(|body| body == b"done") {
+            (self.waits, self.done) = (false, true);
+        }
+        true
+    }
+    fn is_idle(&self) -> bool {
+        !self.waits
+    }
+}
+
+/// Gives each conversation such a field.
+struct Waiting;
+
+impl Extension for Waiting {
+    fn bindings(&self) -> &'static [Binding] {
+        &[]
+    }
+    fn on_key(&self, _: Key, _: Option<&Selected>, _: &Page) -> Option<Reply> {
+        None
+    }
+    fn field(&self, _: Whose) -> Option<Box<dyn Field>> {
+        Some(Box::new(Waits::default()))
+    }
+}
+
+/// Names a route at every time that it is asked.
+struct Always;
+
+impl Extension for Always {
+    fn bindings(&self) -> &'static [Binding] {
+        &[]
+    }
+    fn on_key(&self, _: Key, _: Option<&Selected>, _: &Page) -> Option<Reply> {
+        None
+    }
+    fn reads(&self) -> Option<String> {
+        Some("/v1/always".to_owned())
+    }
+}
+
+/// The cockpit with these extensions and a conversation open, the time and the number of the conversation.
+fn waiting(extensions: &'static [&'static dyn Extension]) -> (Cockpit, Timestamp, Number) {
+    let (mut cockpit, at) = cockpit(true);
+    cockpit.extensions = extensions;
+    mark_card(&mut cockpit, "reviewer");
+    let (number, _) = opened(&mut cockpit, at).expect("it opens");
+    (cockpit, at, number)
+}
+
+#[test]
+fn an_outcome_that_comes_seconds_later_is_read_at_the_next_load_or_the_minute() {
+    let (mut cockpit, mut at, _) = waiting(&[&Waiting]);
+    keys(&mut cockpit, &mut at, &[Key::Char('w')]);
+    let first = read_of(&took(&mut cockpit, at, "a prompt", 3)).expect("it reads");
+    let effects = cockpit.on(Input::Read(first, Ok(b"not yet".to_vec())), at);
+    assert_eq!(read_of(&effects), None);
+    // The load after the end of the call changes the page.
+    let mut loaded = cockpit.loaded.clone().expect("the answers");
+    at = after_ms(at, 5_000);
+    loaded.at = after_ms(loaded.at, 5_000);
+    let effects = cockpit.on(Input::Loaded(Box::new(Ok(loaded.clone()))), at);
+    let second = read_of(&effects).expect("the load reads");
+    // Something happens while it reads: the answer that is too old is asked for again at once.
+    at = after_ms(at, 300);
+    loaded.at = after_ms(loaded.at, 300);
+    let effects = cockpit.on(Input::Loaded(Box::new(Ok(loaded))), at);
+    assert_eq!(read_of(&effects), None);
+    let third =
+        read_of(&cockpit.on(Input::Read(second, Ok(b"not yet".to_vec())), at)).expect("at once");
+    assert_eq!(
+        read_of(&cockpit.on(Input::Read(third, Err(Asked::NoDaemon)), at)),
+        None
+    );
+    // Nothing comes at all: the tick of the minute.
+    let mut waited = 0;
+    let fourth = loop {
+        at = after_ms(at, 1_000);
+        waited += 1;
+        if let Some(read) = read_of(&cockpit.due(at)) {
+            break read;
+        }
+        assert!(waited < 120, "it starves");
+    };
+    // The person closes it meanwhile, and opens it again.
+    keys(&mut cockpit, &mut at, &[Key::Char('x')]);
+    cockpit.on(Input::Read(fourth, Ok(b"done".to_vec())), at);
+    mark_card(&mut cockpit, "reviewer");
+    opened(&mut cockpit, at).expect("it opens");
+    assert!(
+        screen(&cockpit).contains("done [true]"),
+        "{}",
+        screen(&cockpit)
+    );
+}
+
+#[test]
+fn a_field_gets_its_turn_beside_an_extension_that_always_reads() {
+    let (mut cockpit, mut at, number) = waiting(&[&Always, &Waiting]);
+    keys(&mut cockpit, &mut at, &[Key::Char('w')]);
+    let mut effects = took(&mut cockpit, at, "a prompt", 3);
+    let mut field = 0;
+    for _ in 0..100 {
+        let (read, of) = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Read(read, of) => Some((*read, of.clone())),
+                _ => None,
+            })
+            .expect("one reads");
+        field += usize::from(of == "/v1/x");
+        // A hint comes while each read is under way.
+        cockpit.on(came(number, end("more")), at);
+        effects = cockpit.on(Input::Read(read, Ok(b"no".to_vec())), at);
+    }
+    assert_eq!(field, 50, "each has its turn");
+}
+
+#[test]
+fn what_a_field_that_is_gone_named_again_is_not_asked_for_the_new_one() {
+    let (mut cockpit, mut at, number) = written();
+    keys(&mut cockpit, &mut at, &[Key::Char('w'), Key::Enter]);
+    let first = read_of(&took(&mut cockpit, at, "a prompt", 3)).expect("it reads");
+    let field = cockpit.view.conversation().and_then(|view| view.field());
+    field
+        .expect("a field")
+        .recorded("a prompt", &tests::recorded(4));
+    // It names the route again, which waits for the next time.
+    assert_eq!(
+        read_of(&cockpit.on(Input::Read(first, Ok(b"one".to_vec())), at)),
+        None
+    );
+    keys(&mut cockpit, &mut at, &[Key::Esc, Key::Char('x')]);
+    mark_card(&mut cockpit, "reviewer");
+    let (again, _) = opened(&mut cockpit, at).expect("it opens again");
+    assert_ne!(again, number);
+    let effects = cockpit.on(came(again, end("more")), at);
+    assert_eq!(read_of(&effects), None, "the new field asked for nothing");
 }

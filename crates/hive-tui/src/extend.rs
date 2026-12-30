@@ -21,6 +21,11 @@
 //! ended stays open while the call is under way ([`PanelStep::Send`]), and an extension hears it with the
 //! panel closed too ([`Extension::answered`]).
 //!
+//! The daemon answers a command with the event that records it, and the extension hears of that before it hears
+//! how the call ended ([`Extension::recorded`]). What became of the call since is in the log, so an extension
+//! may read for it as a panel does ([`Extension::reads`], [`Extension::read`]), one route at a time and behind
+//! what a panel reads. The field of a conversation has the same three.
+//!
 //! An extension may give a conversation a field, in which the person writes to its session
 //! ([`Extension::field`]). A panel that the field opens closes to the conversation.
 //!
@@ -29,6 +34,7 @@
 //! was in sight ([`Panel::drawn`]): one that forgets it takes an answer to words that were on no
 //! frame, and nothing of the cockpit stops it.
 
+use hive_api::contract::command::Accepted;
 use hive_core::time::Timestamp;
 
 use crate::cockpit::Undone;
@@ -54,6 +60,30 @@ pub trait Extension: Sync {
         None
     }
 
+    /// Hears what the daemon recorded of a call that it took, by the name of the call ([`Ask::what`]): the event that
+    /// holds it, and the place of the log right after it. It comes before [`Extension::answered`], and not at all
+    /// for a call that is no command. Every extension hears of every call.
+    fn recorded(&self, what: &str, accepted: &Accepted) {
+        let _ = (what, accepted);
+    }
+
+    /// The route that the extension wants to read now, a path with its query, or `None` for none. The cockpit asks
+    /// for it with `GET`, so it is one that changes nothing, one at a time and behind what a panel reads. It calls
+    /// this after a call ended, after items of the open conversation, after the page changed and after each
+    /// [`Extension::read`], so an extension names its route once for each time that it wants it read. After a
+    /// `read` another route goes at once, and one that was asked for since the last of the other times waits for
+    /// the next of them.
+    fn reads(&self) -> Option<String> {
+        None
+    }
+
+    /// Takes the body of the answer to its last read, or why there is none. Gives what is said of it, as of a
+    /// call, or `None` for nothing.
+    fn read(&self, answer: Result<Vec<u8>, Asked>) -> Option<Said> {
+        let _ = answer;
+        None
+    }
+
     /// Hears how a call ended, by its name ([`Ask::what`]), before the panel that sent it does and also where
     /// that panel was closed. Every extension hears of every call, and answers for its own alone. Gives what
     /// is said under that name in place of the words of the panel and of the cockpit, or `None` for those.
@@ -67,6 +97,15 @@ pub trait Extension: Sync {
     fn holds_words(&self) -> Option<&'static str> {
         None
     }
+}
+
+/// What an extension has to say of what it read.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Said {
+    /// The name under which it is said, as that of the call that it is about.
+    pub what: String,
+    /// The sentence.
+    pub said: String,
 }
 
 /// What an extension does with a key.
