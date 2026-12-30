@@ -259,6 +259,8 @@ A daemon whose home is deleted or replaced under it, as macOS and Linux let a pe
 
 The doctor fails where Claude Code is there and Hive's hooks are not, unless the record says that the person passed `--no-harness`, and says what to run. Each advice of it is one that a person can follow. It looks at each folder on the list of the import as the importer does, with the same judgement: where one is not there, or the importer refuses it or passes over a folder under it, the doctor warns, with why and what mends it, and never fails for it.
 
+What the settings of Claude Code refuse to a launch the doctor reads and judges by the code of the launch itself, so it has no list of its own that could lag behind. It looks at the managed settings of the machine, the policy of the user on Windows, the settings of each profile with the copy of what a server manages, and the settings of the project in the folder where it runs. A launch says the first refusal alone. The doctor says each one, in the words of the launch, with the file and the name of the setting, and never a value, and a file that does not read hides nothing of the others. What keeps Hive's hooks from running fails, since Hive then sees no session, and so does what may keep them from it, such as a policy whose key does not read. The copy of what a server manages is an exception where it does not read: the harness fetches it anew, so it refuses a launch alone. What refuses a launch alone, such as a file that names a model, fails while steer is on. While steer is off, or where no daemon says how it stands, it is a warning: whoever only observes has nothing broken. In a profile that Hive was not asked for, each of these is a warning.
+
 ## 7. Surfaces
 
 All surfaces read and write the same API.

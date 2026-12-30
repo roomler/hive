@@ -1,4 +1,5 @@
-//! The setting steer, as the check of the daemon says it (`hive::daemon::steered`).
+//! The setting steer, as the check of the daemon says it (`hive::daemon::steered`), and as the check of the hooks goes
+//! by it where a launch alone is refused.
 
 use hive::cli::client::{Client, WAIT};
 use hive::daemon::paths::STEER_ON;
@@ -8,9 +9,38 @@ use super::seeded::{Clean, Put};
 
 /// The check of the daemon in the report of the doctor.
 fn daemon(clean: &Clean) -> Check {
+    of(clean, Id::Daemon)
+}
+
+/// The check `id` in the report of the doctor.
+fn of(clean: &Clean, id: Id) -> Check {
     let checks = clean.report().checks;
-    let daemon = checks.into_iter().find(|check| check.id == Id::Daemon);
-    daemon.expect("each check runs")
+    let found = checks.into_iter().find(|check| check.id == id);
+    found.expect("each check runs")
+}
+
+/// What refuses a launch alone breaks nothing for who only observes: it warns while steer is off and fails once it
+/// is on. What keeps Hive's hooks from running fails in both.
+#[test]
+fn what_refuses_a_launch_alone_fails_once_steer_is_on() {
+    let clean = Clean::new(true, Put::Linked);
+    let folder = clean.machine.here.join(".claude");
+    std::fs::create_dir_all(&folder).expect("the folder of the project's settings");
+    let states = || {
+        [
+            r#"{"env": {"ANTHROPIC_MODEL": "a model"}}"#,
+            r#"{"disableAllHooks": true}"#,
+        ]
+        .map(|text| {
+            std::fs::write(folder.join("settings.json"), text).expect("the project's settings");
+            of(&clean, Id::Hooks).state
+        })
+    };
+    assert_eq!(states(), [State::Warn, State::Fail], "steer is off");
+    let client = Client::find(&clean.home()).expect("the daemon of the home");
+    let turned = client.ask("POST", STEER_ON, b"", WAIT).expect("an answer");
+    assert_eq!(turned.status, 200, "the person turns steer on");
+    assert_eq!(states(), [State::Fail, State::Fail], "steer is on");
 }
 
 /// A turn holds from the next start of the daemon on, and the check warns until then. It says

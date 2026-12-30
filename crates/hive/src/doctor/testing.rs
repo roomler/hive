@@ -50,6 +50,7 @@ pub(crate) struct Fake {
     pub(crate) logon: Result<Installed, io::ErrorKind>,
     pub(crate) lingering: Result<Option<bool>, io::ErrorKind>,
     pub(crate) managed: Vec<PathBuf>,
+    pub(crate) policy: Result<Option<String>, io::ErrorKind>,
     /// What each child answers, by the name of its program's file: its code and its output.
     pub(crate) children: BTreeMap<String, (Option<i32>, String)>,
     /// How long each child takes, as its clock would count it.
@@ -72,6 +73,7 @@ impl Fake {
             logon: Ok(Installed::No),
             lingering: Ok(Some(true)),
             managed: Vec::new(),
+            policy: Ok(None),
             children: BTreeMap::new(),
             took: Duration::ZERO,
         }
@@ -169,5 +171,9 @@ impl Machine for Fake {
 
     fn managed_settings(&self) -> Vec<PathBuf> {
         self.managed.clone()
+    }
+
+    fn policy(&self) -> io::Result<Option<String>> {
+        self.policy.clone().map_err(io::Error::from)
     }
 }

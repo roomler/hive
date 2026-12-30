@@ -643,7 +643,7 @@ fn let_others_write(home: &Path) {
 }
 
 /// Setup says at its end that other users can write into the home, with the command that mends it, and says nothing of a
-/// home that is the user's alone.
+/// home that is the user's alone. Undo, which leaves the home, says nothing of its rights.
 #[test]
 fn setup_says_that_others_can_write_into_the_home() {
     let folders = Folders::new("setup-prefix-open");
@@ -663,9 +663,13 @@ fn setup_says_that_others_can_write_into_the_home() {
     let said = of(&open);
     assert!(said.contains("others may write into the home"), "{said}");
     assert!(said.contains(&format!("To mend it, run {mends}")), "{said}");
+    let undone = folders.setup(this_build(), &[&words[..], &["--undo"]].concat());
+    outcome(&undone, 0);
+    assert!(folders.prefix_home().is_dir(), "undo leaves the home");
+    assert!(!of(&undone).contains(mends), "{}", of(&undone));
     outcome(
         &folders.setup(
-            &folders.program(),
+            this_build(),
             &[&words[..], &["--undo", "--remove-home"]].concat(),
         ),
         0,

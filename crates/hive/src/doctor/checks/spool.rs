@@ -126,12 +126,15 @@ fn with_what_was_lost(check: Check, home: &Path, now: Timestamp) -> Check {
     let says = format!("hooks lost {}{when}", whys.join(" and "));
     let is_new =
         last.is_none_or(|last| last.unix_millis() > now.unix_millis().saturating_sub(LOST_FOR_MS));
-    let advice = if full > 0 {
-        "let the daemon run, which empties the spool: hive daemon start starts it, and hive daemon status says whether it runs. What was lost does not come back"
-    } else {
-        "see that the disk of the home has room and that you may write into the folder spool of the home. What was lost does not come back"
-    };
-    beside(check, says, is_new.then_some(advice))
+    let mut mends = Vec::new();
+    if full > 0 {
+        mends.push("let the daemon run, which empties the spool: hive daemon start starts it, and hive daemon status says whether it runs");
+    }
+    if unkept > 0 {
+        mends.push("see that the disk of the home has room and that you may write into the folder spool of the home");
+    }
+    let advice = format!("{}. What was lost does not come back", mends.join("; "));
+    beside(check, says, is_new.then_some(advice.as_str()))
 }
 
 /// `check` with something said beside it, which is a warning where it has an advice.
@@ -444,13 +447,36 @@ mod tests {
             "what empties the spool is said"
         );
         counted("too_large 2\nspool_full 1\nunkept 3\n");
-        let both = after(1).says;
+        let both = after(1);
+        let advice = both.advice.unwrap_or_default();
+        for mends in ["hive daemon start", "the disk of the home has room"] {
+            assert!(advice.contains(mends), "{mends}: {advice}");
+        }
+        let both = both.says;
         assert!(
             both.ends_with(&format!(
                 "hooks lost 1 input as the spool was full and 3 inputs as the disk did not take what a hook wrote, none after {}",
                 at(0)
             )),
             "{both}"
+        );
+        // What the disk refused is lost as well where the spool was never full, and no daemon helps there.
+        counted("unkept 3\n");
+        let disk = after(1);
+        assert_eq!(disk.state, State::Warn, "{disk:?}");
+        assert_eq!(
+            disk.says,
+            format!(
+                "{}; hooks lost 3 inputs as the disk did not take what a hook wrote, the last at {}",
+                clean.says,
+                at(0)
+            )
+        );
+        let advice = disk.advice.unwrap_or_default();
+        assert!(
+            advice.contains("the disk of the home has room")
+                && !advice.contains("hive daemon start"),
+            "{advice}"
         );
         counted("refused 4\n");
         assert_eq!(after(1), clean, "nothing that the spool did not take");
