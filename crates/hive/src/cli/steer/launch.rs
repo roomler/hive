@@ -8,11 +8,9 @@
 //! 3. The folder, that of the words or the one that the shell stands in, is resolved, and the definition
 //!    files say which project works in it (`daemon/defined.rs`, `OfFiles`): those of the home and of the
 //!    checkout that holds the folder, read by the same code as the daemon's. A folder that no project file
-//!    names launches nothing, and the command says which ones are named. The daemon goes by the files of a
-//!    checkout once a session started there. So where the checkout alone names the folder and the daemon does
-//!    not list the project, the command ends here and says so ([`unseen`]). Where it lists the project, it may
-//!    know it from another checkout, which nothing tells the command: then a refusal of the launch has the same
-//!    words beside it.
+//!    names launches nothing, and the command says which ones are named, or what is wrong with the project file of the
+//!    repository where that does not count. Where the checkout alone names the folder and no session was there yet, the
+//!    daemon reads its files for the launch.
 //! 4. The person is asked once more, on the standard error, with what the session would be: its project, its
 //!    folder, the tier with its model and its effort as the files give them now, the profile on whose login
 //!    it runs, the sessions that work in the same folder already, and the brief. Where the folder or the
@@ -29,11 +27,14 @@
 //!    made of the text of the folder alone: a link that took its name meanwhile would lead the launch elsewhere.
 //!    What happens between this look and that of the daemon nobody sees here.
 //! 6. The launch goes to the daemon as `sessions.launch`, with the ids of the project and of the workspace
-//!    and with the tier where the person named one. The yes to what the folder brings is kept in the home before,
+//!    and with the tier where the person named one. The daemon may not know the folder, and no text comes out of
+//!    an id. So the text is left in the home right before, and goes once the answer is there
+//!    (`daemon/launching/named.rs`). The yes to what the folder brings is kept in the home before,
 //!    since the daemon goes by it, and is taken back where the daemon did not take the launch. The daemon places
 //!    it, holds it to the budgets and searches the brief for secrets, and a refusal of any of them ends the
 //!    command with 1 and its words. Where it finds no yes although this command holds one, the two may be of
-//!    different builds, and the command says so.
+//!    different builds, and the command says so. It says so as well where the daemon knows no such folder and left the
+//!    text of it where it was.
 //!    Where no answer comes, the daemon may have taken the launch, and a second one would be a second session
 //!    on the same files. So the command says that nobody knows it and where to look ([`MAY_STAND`]), as it
 //!    does of a prompt.
@@ -54,10 +55,14 @@ use std::time::Duration;
 use hive_api::contract::command::Accepted;
 use hive_api::contract::door::BODY_MOST;
 use hive_api::contract::launch::{LaunchBody, PromptBody};
-use hive_api::contract::views::{ProjectPage, SessionPage, SessionState};
+use hive_api::contract::views::{SessionPage, SessionState};
+use hive_core::clock::{Clock, Entropy};
+use hive_core::event::workspace::Folder;
 use hive_core::id::{ProjectId, SessionId, WorkspaceId};
+use hive_core::place::{Spelling, System};
 use hive_core::placement::Tier;
-use hive_registry::file::{Disk as FilesOnDisk, Files};
+use hive_registry::file::{Disk as FilesOnDisk, Files, Root};
+use hive_registry::problem::{Problem, Severity};
 use hive_registry::registry::Snapshot;
 use hive_router::contract::{For, Request};
 use hive_router::rules::matcher::matched;
@@ -74,10 +79,12 @@ use crate::cli::look::{self, Look, named};
 use crate::cli::out::text::printable;
 use crate::cli::words::Call;
 use crate::daemon::defined::{OfFiles, ProjectFolder, folder_there, path_of};
+use crate::daemon::home::read_own;
 use crate::daemon::ids::read_ids;
 use crate::daemon::launched::said::NO_YES;
 use crate::daemon::launched::spawn::{POLICY, policy_under};
-use crate::daemon::sources::pause;
+use crate::daemon::launching::named as left;
+use crate::daemon::sources::{SystemClock, SystemEntropy, pause};
 use crate::doctor::machine::{Machine as _, Real};
 
 /// The words of the tiers, as the files write them.
@@ -92,6 +99,9 @@ pub const MAY_STAND: &str = "Nobody knows whether the daemon took the launch. Lo
 
 /// The characters of the brief that the question shows.
 const BRIEF_SHOWN: usize = 160;
+
+/// The project file of a repository, below its `.hive/`.
+const PROJECT_FILE: &str = "project.toml";
 
 /// The folders that a refusal lists at the most.
 const FOLDERS_SHOWN: usize = 8;
@@ -117,6 +127,12 @@ pub const NOT_STARTED: &str = "Nothing was launched: Hive starts no session here
 
 /// What the command says where the daemon looks for a yes that this command did not find wanting.
 pub const ANOTHER_BUILD: &str = "You said yes to all that this command found in the folder and the profile, and the daemon found another list. Something changed in this moment, or the daemon is of another build than this command. Launch again, and where that says the same, stop the daemon with hive daemon stop and start it again.";
+
+/// What a refusal says where no project file that the daemon read declares the folder (`daemon/placing/launch.rs`).
+const NO_FILE: &str = "no project file";
+
+/// What the command says behind it where the daemon did not look for the text of the folder.
+pub const NOT_LOOKED: &str = "The daemon did not look for this folder, so it may be of an older build, which reads the project file of a repository once a session was there. hive daemon restart starts this one. Launch again after it.";
 
 /// Where the command runs.
 pub struct Here<'a> {
@@ -180,8 +196,6 @@ struct Where {
     project: String,
     files: OfFiles,
     snapshot: Arc<Snapshot>,
-    /// Whether the files of the checkout alone name the folder, and none of the home does.
-    of_the_checkout: bool,
 }
 
 /// Runs the command against `daemon`.
@@ -252,6 +266,24 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
             return said(call, &words, Code::Failed);
         }
     };
+    let take_back = |call: &mut Call<'_, '_>| {
+        if let Err(error) = kept.take_back() {
+            let words =
+                format!("Your yes to what the folder brings stays kept in the home: {error}");
+            said(call, &words, Code::Failed);
+        }
+    };
+    let with = (&SystemClock as &dyn Clock, &SystemEntropy as &dyn Entropy);
+    let left = match left::keep(call.home, &at.place.folder, with) {
+        Ok(left) => left,
+        Err(error) => {
+            let words = format!(
+                "Nothing was launched: the folder could not be named to the daemon in the home: {error}"
+            );
+            take_back(call);
+            return said(call, &words, Code::Failed);
+        }
+    };
     let body = LaunchBody {
         project: at.place.project,
         run: None,
@@ -262,13 +294,13 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
     };
     let body = serde_json::to_vec(&body).unwrap_or_default();
     let commanded = daemon.command("/v1/sessions", &body);
-    if !matches!(commanded, Ok(Commanded::Accepted(_)))
-        && let Err(error) = kept.take_back()
-    {
-        let words = format!("Your yes to what the folder brings stays kept in the home: {error}");
-        said(call, &words, Code::Failed);
+    let not_looked = matches!(&commanded, Ok(Commanded::Refused(no)) if no.message.contains(NO_FILE))
+        && stands(call.home, &at.place.folder);
+    // The daemon took the text as it read for this launch, or never will.
+    drop(left);
+    if !matches!(commanded, Ok(Commanded::Accepted(_))) {
+        take_back(call);
     }
-    let may_be_unseen = at.of_the_checkout && matches!(commanded, Ok(Commanded::Refused(_)));
     let finds_no_yes =
         matches!(&commanded, Ok(Commanded::Refused(no)) if no.message.contains(NO_YES));
     let (newer, may_stand) = (look.is_newer(), Some(MAY_STAND));
@@ -290,14 +322,21 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
     if finds_no_yes {
         return said(call, ANOTHER_BUILD, code);
     }
-    if may_be_unseen {
-        let words = format!(
-            "Where it does not know the folder: {}",
-            unseen(at.place.folder.as_str())
-        );
-        return said(call, &words, code);
+    if not_looked {
+        return said(call, NOT_LOOKED, code);
     }
     code
+}
+
+/// Whether the text of `folder` that was left in the home `home` for a launch stands there still. A daemon that looks for it
+/// takes it away as it reads it.
+fn stands(home: &Path, folder: &Folder) -> bool {
+    let Ok(left) = std::fs::read_dir(home.join(left::FOLDER)) else {
+        return false;
+    };
+    let text = folder.as_str().as_bytes();
+    left.flatten()
+        .any(|one| read_own(&one.path(), text.len()).is_ok_and(|left| left == text))
 }
 
 /// What the command says of a launch that the daemon recorded.
@@ -404,30 +443,22 @@ fn at(call: &Call<'_, '_>, here: &Here<'_>, look: &Look<'_>) -> Result<Where, No
         Err(error) => return Err((error.to_string(), Code::Failed)),
     };
     let workspace = folder.workspace(ids.node);
-    let is_named = |places: &[ProjectFolder]| places.iter().any(|one| one.workspace == workspace);
     let of_the_home = OfFiles::read(call.home, ids, here.files, here.person.clone());
-    let of_the_checkout = !is_named(&of_the_home.folders(&of_the_home.snapshot()));
     let files = of_the_home.with_the_checkout_of(&folder, here.files);
     let snapshot = files.snapshot();
     let places = files.folders(&snapshot);
     let Some(place) = places.iter().find(|place| place.workspace == workspace) else {
-        return Err((nowhere(&snapshot, &shown, &places), Code::NotThere));
+        return Err(match unloaded(&snapshot, &folder) {
+            Some(problem) => (not_loaded(&shown, problem), Code::Failed),
+            None => (nowhere(&snapshot, &shown, &places), Code::NotThere),
+        });
     };
-    if of_the_checkout {
-        let listed = look.get::<ProjectPage>("projects.list", "/v1/projects", &[]);
-        let listed = listed.map_err(|fault| (fault.sentence(), fault.code()))?;
-        let mut listed = listed.typed.items.iter();
-        if !listed.any(|one| one.project.id == place.project) {
-            return Err((unseen(&shown), Code::NotThere));
-        }
-    }
     Ok(Where {
         named: path,
         project: project_named(&snapshot, place.project),
         place: place.clone(),
         files,
         snapshot,
-        of_the_checkout,
     })
 }
 
@@ -453,17 +484,44 @@ fn moved(at: &Where) -> Option<Not> {
     }
 }
 
-/// What the command says where the file of a repository alone names the folder and the daemon may not have read
-/// that file.
-fn unseen(folder: &str) -> String {
-    format!(
-        "Only the project file of its repository names the folder {folder}, and the daemon goes by that file once a session that Hive follows started there. Start claude in that folder once yourself, and launch again after its first answer. Or name the folder in a project file of the home."
-    )
-}
-
 /// The project as the person names it: its path in the tree, or its id where no file declares it.
 fn project_named(snapshot: &Snapshot, id: ProjectId) -> String {
     path_of(snapshot, id).unwrap_or_else(|| id.to_string())
+}
+
+/// The first problem for which the project file of a repository that holds `folder` does not load, or loads and does not count,
+/// as where the home keeps its project as well. No folder that this file names is known then.
+fn unloaded<'s>(snapshot: &'s Snapshot, folder: &Folder) -> Option<&'s Problem> {
+    let holds = |checkout: &Path| {
+        folder_there(checkout)
+            .is_some_and(|checkout| Path::new(folder.as_str()).starts_with(checkout.as_str()))
+    };
+    let files: Vec<PathBuf> = (snapshot.roots().iter())
+        .filter_map(|root| match root {
+            Root::Repository(checkout) if holds(checkout) => Some(root.folder().join(PROJECT_FILE)),
+            _ => None,
+        })
+        .collect();
+    snapshot.problems().iter().find(|problem| {
+        problem.severity == Severity::Error
+            && !problem.is_of_a_file_that_loads()
+            && files.iter().any(|file| file == Path::new(&problem.file))
+    })
+}
+
+/// What the command says of a folder whose repository has such a file.
+fn not_loaded(folder: &str, problem: &Problem) -> String {
+    // On Windows the path of a problem has the prefix `\\?\`, with which no person types one.
+    let file = Folder::new(problem.file.as_str());
+    let file = file.and_then(|file| Spelling::of(System::here(), &file).folder());
+    let file = file.map(|file| file.as_str().to_owned());
+    let problem = Problem {
+        file: file.unwrap_or_else(|_| problem.file.clone()),
+        ..problem.clone()
+    };
+    format!(
+        "Nothing was launched: the project file of the repository that holds the folder {folder} does not count as it stands, for this:\n  {problem}\nMend it, and launch again. hive check, run in that folder, names every problem of its files."
+    )
 }
 
 /// What the command says of a folder that no project file names, with the folders that are named.
@@ -472,7 +530,7 @@ fn nowhere(snapshot: &Snapshot, folder: &str, places: &[ProjectFolder]) -> Strin
         "No project file names the folder {folder}, neither in this home nor in the repository that holds it, and a session is launched in a folder of a project alone."
     );
     if places.is_empty() {
-        words.push_str(" No folder is named yet: the file projects/<name>/project.toml in the home names one as a [[workspace]]. hive check says where a file is wrong.");
+        words.push_str(" No folder is named yet: the file projects/<name>/project.toml in the home names one as a [[workspace]], and a repository declares itself with a file .hive/project.toml of its own. hive check says where a file is wrong.");
         return words;
     }
     words.push_str(" These are named:");
@@ -489,7 +547,7 @@ fn nowhere(snapshot: &Snapshot, folder: &str, places: &[ProjectFolder]) -> Strin
         let _ = write!(words, "\n  and {more} more");
     }
     words.push_str(
-        "\nName one of them, or add the folder to its project file as a [[workspace]]. hive check says where a file is wrong.",
+        "\nName one of them, add the folder to its project file as a [[workspace]], or give its repository a file .hive/project.toml of its own. hive check says where a file is wrong.",
     );
     words
 }

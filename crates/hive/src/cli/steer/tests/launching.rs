@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hive_core::clock::Draw;
@@ -18,11 +19,11 @@ use serde_json::{Value, json};
 
 use super::super::brought::{LINES, SET_UP_FIRST};
 use super::super::launch::{
-    self, ANOTHER_BUILD, Here, MAY_STAND, NOT_ASKED, NOT_LAUNCHED, NOT_READ, NOT_SAID, NOT_STARTED,
-    TEXT_MOST,
+    self, ANOTHER_BUILD, Here, MAY_STAND, NOT_ASKED, NOT_LAUNCHED, NOT_LOOKED, NOT_READ, NOT_SAID,
+    NOT_STARTED, TEXT_MOST,
 };
 use super::super::session::Daemon;
-use super::{EVENT, Ran, SESSION, Stub, Then, fake, nothing};
+use super::{EVENT, Ran, SESSION, Stub, Then, fake, nothing, problem};
 use crate::cli::client::{Answered, Api, Commanded};
 use crate::cli::code::Code;
 use crate::cli::out::{Out, Style};
@@ -32,6 +33,9 @@ use crate::daemon::ids::{kept, write_ids};
 use crate::daemon::launched::closed;
 use crate::daemon::launched::conversation::testing::others_may_write;
 use crate::daemon::launched::said::{self, NO_YES};
+use crate::daemon::launching::named as left;
+use crate::daemon::placing::launch::folder;
+use crate::daemon::sources::SystemClock;
 use crate::setup::claude::files::OsFiles;
 use crate::setup::claude::{Context, OsDaemon, run as setup};
 
@@ -433,6 +437,11 @@ fn what_cannot_be_launched_is_said_before_anything_is_asked_or_sent() {
             "\n  shop  ",
         ),
         (
+            vec!["none", brief[0], brief[1]],
+            Code::NotThere,
+            "give its repository a file .hive/project.toml of its own",
+        ),
+        (
             vec!["gone", brief[0], brief[1]],
             Code::NotThere,
             "There is no folder",
@@ -496,7 +505,6 @@ fn a_launch_that_the_daemon_refuses_is_said_in_its_words() {
         refused.errors
     );
     assert!(!refused.errors.contains(MAY_STAND), "{}", refused.errors);
-    assert!(!refused.errors.contains(UNSEEN), "the home names the shop");
     let mut down = Stub::new(Then::Nothing);
     down.down = true;
     let ran = at.launch(&down, &shop, &words, b"");
@@ -507,11 +515,58 @@ fn a_launch_that_the_daemon_refuses_is_said_in_its_words() {
 /// The project of a repository.
 const STORE: &str = "019af463-8f9b-7001-8203-04050607080b";
 
-/// What says that the daemon did not read the file of the repository.
-const UNSEEN: &str = "the daemon goes by that file once a session that Hive follows started there";
+/// A daemon that looks for the folder of a launch in the home, as the daemon does once the launch reached it.
+struct Looks<'a> {
+    stub: Stub,
+    at: &'a At,
+    /// Whether it looks, which one of before does not.
+    looks: bool,
+    /// The words of its refusal, where it refuses in its own.
+    refuses: Option<String>,
+    /// The folder of each launch that reached it.
+    found: RefCell<Vec<Option<String>>>,
+}
+
+impl Looks<'_> {
+    /// How many texts of a folder stand in the home. None where the home has no folder for them.
+    fn left(&self) -> Option<usize> {
+        let left = std::fs::read_dir(self.at.hive().join(left::FOLDER));
+        left.ok().map(Iterator::count)
+    }
+}
+
+impl Api for Looks<'_> {
+    fn get(&self, target: &str) -> io::Result<Answered> {
+        if !self.found.borrow().is_empty() {
+            assert_eq!(self.left(), Some(0), "the text goes with the answer");
+        }
+        self.stub.get(target)
+    }
+}
+
+impl Daemon for Looks<'_> {
+    fn command(&self, target: &str, sent: &[u8]) -> io::Result<Commanded> {
+        let names: Value = serde_json::from_slice(sent).expect("a body of JSON");
+        let named = serde_json::from_value(names["workspace"].clone()).expect("a workspace");
+        assert_eq!(self.left(), Some(1), "the text of the one folder");
+        let found = self.looks.then(|| {
+            let texts = left::Named::over(&self.at.hive(), Arc::new(SystemClock));
+            texts.folder(named, fake::NODE.parse().expect("the node"))
+        });
+        let found = found.flatten().map(|folder| folder.as_str().to_owned());
+        self.found.borrow_mut().push(found);
+        if let Some(words) = &self.refuses {
+            let mut refusal = problem("command_refused");
+            refusal.message.clone_from(words);
+            return Ok(Commanded::Refused(refusal));
+        }
+        self.stub.command(target, sent)
+    }
+}
 
 /// A project that its repository declares is launched into as well, on the tier of the router file there, as
-/// the daemon places it. The question says how much of the brief it does not show.
+/// the daemon places it. The question says how much of the brief it does not show. The daemon finds the text of
+/// the folder in the home while it answers, whatever it answers, and nothing of it stays. A no leaves none.
 #[test]
 fn a_project_that_its_repository_declares_is_launched_into() {
     let at = At::new("steer-launch-repository");
@@ -525,30 +580,64 @@ fn a_project_that_its_repository_declares_is_launched_into() {
         "work/store/.hive/router.toml",
         "[default]\ntier = \"deep\"\nharness = \"claude-code\"\n",
     );
-    let listed = |then| {
+    let answers = |then, looks| {
         let mut stub = takes();
         stub.then = then;
-        let project = json!({"id": STORE, "name": "store", "parent": null, "sealed": false});
-        let one = json!({"project": project, "path": "store"});
-        stub.fake = stub.fake.with("/v1/projects", fake::page(json!([one])));
-        stub
+        let found = RefCell::default();
+        Looks {
+            stub,
+            at: &at,
+            looks,
+            refuses: None,
+            found,
+        }
     };
+    let there = folder_there(&store).expect("it is there");
+    let there = there.as_str();
     let brief = "Look at the shelves.\nThen count them.\nThen stop.";
-    // The daemon lists no such project, so it did not read the file of the repository yet.
-    let stub = takes();
-    let ran = at.launch(&stub, &store, &["--brief", brief], b"yes\n");
-    assert_eq!(ran.code, Code::NotThere, "{}", ran.errors);
-    assert!(ran.errors.contains(UNSEEN), "{}", ran.errors);
-    assert!(!ran.errors.contains("Type yes"), "it asks nothing");
-    assert!(stub.commands.borrow().is_empty(), "it sends nothing");
-    // It lists the project, maybe by another checkout, and refuses the launch.
-    let stub = listed(Then::Problem(422, "command_refused"));
-    let ran = at.launch(&stub, &store, &["--brief", brief, "--yes"], b"");
-    assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
-    assert!(ran.errors.contains(UNSEEN), "{}", ran.errors);
-    let stub = listed(Then::Took);
-    let ran = at.launch(&stub, &store, &["--brief", brief], b"yes\n");
+    let daemon = answers(Then::Took, true);
+    let ran = at.launch(&daemon, &store, &["--brief", brief], b"no\n");
+    assert_ne!(ran.code, Code::Done, "{}", ran.errors);
+    assert!(daemon.found.borrow().is_empty(), "it sends nothing");
+    assert_eq!(daemon.left(), None, "the yes comes first");
+    for (then, code, looks) in [
+        (Then::Problem(422, "command_refused"), Code::Failed, true),
+        (Then::Problem(422, "command_refused"), Code::Failed, false),
+        (Then::Nothing, Code::NoDaemon, true),
+        (Then::Nothing, Code::NoDaemon, false),
+    ] {
+        let daemon = answers(then, looks);
+        let ran = at.launch(&daemon, &store, &["--brief", brief, "--yes"], b"");
+        assert_eq!(ran.code, code, "{}", ran.errors);
+        let found = looks.then(|| there.to_owned());
+        assert_eq!(*daemon.found.borrow(), [found], "{}", ran.errors);
+        assert_eq!(daemon.left(), Some(0), "it goes with the answer");
+        assert!(!ran.errors.contains(NOT_LOOKED), "{}", ran.errors);
+    }
+    // A daemon of before says no word of the text that it did not look for, where it knows no such folder.
+    let named = Some(at.workspace("store"));
+    let of_this_build = folder(vec![], named).expect_err("no folder").words;
+    let of_a_project = "Hive launches nothing here: no project file declares the folder of this launch for its project on this node.";
+    for (words, looks) in [
+        (of_this_build.as_str(), false),
+        (of_a_project, false),
+        (of_this_build.as_str(), true),
+        (of_a_project, true),
+    ] {
+        let mut daemon = answers(Then::Took, looks);
+        daemon.refuses = Some(words.to_owned());
+        let ran = at.launch(&daemon, &store, &["--brief", brief, "--yes"], b"");
+        assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+        assert_eq!(ran.errors.contains(NOT_LOOKED), !looks, "{}", ran.errors);
+        assert_eq!(daemon.left(), Some(0), "it goes with the answer");
+    }
+    let daemon = answers(Then::Took, true);
+    // The words name the folder as a person types it, and the daemon is told where that leads.
+    let ran = at.launch(&daemon, &store, &[".", "--brief", brief], b"yes\n");
     assert_eq!(ran.code, Code::Done, "{}", ran.errors);
+    let found = Some(there.to_owned());
+    assert_eq!(*daemon.found.borrow(), [found], "{}", ran.errors);
+    assert_eq!(daemon.left(), Some(0), "it goes with the answer");
     for says in [
         "  project  store\n",
         "deep, by your router file: the model large at the effort high",
@@ -557,9 +646,90 @@ fn a_project_that_its_repository_declares_is_launched_into() {
         assert!(ran.errors.contains(says), "{says}: {}", ran.errors);
     }
     assert_eq!(
-        body(&stub).1["workspace"],
+        body(&daemon.stub).1["workspace"],
         json!(at.workspace("store").to_string())
     );
+}
+
+/// Where the project file of the repository does not load, the words name that file and what is wrong with it, and not that
+/// no file names the folder. The file of another repository that the home keeps says nothing of this one.
+#[test]
+fn a_repository_whose_project_file_does_not_load_is_said_with_what_is_wrong() {
+    let at = At::new("steer-launch-unloaded");
+    let store = at.folder("store");
+    std::fs::create_dir_all(store.join(".git")).expect("the folder of the repository");
+    let below = store.join("shelves");
+    std::fs::create_dir_all(&below).expect("a folder below it");
+    let whole = format!("id = \"{STORE}\"\nname = \"store\"\n");
+    let both = [&store, &below];
+    for (text, folders, line, says) in [
+        (
+            format!("{whole}colour = \"red\"\n"),
+            &both[..],
+            3,
+            "[unknown_key]",
+        ),
+        (format!("{whole}[[workspace]\n"), &both, 3, "[syntax]"),
+        // It loads, and the home keeps that project. Of the folder itself the daemon says so.
+        (whole.replace(STORE, SHOP), &both[1..], 1, "[duplicate_id]"),
+    ] {
+        at.write("work/store/.hive/project.toml", &text);
+        for folder in folders {
+            let stub = takes();
+            let ran = at.launch(&stub, folder, &["--brief", "Go on."], b"yes\n");
+            assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+            let file = Path::new(".hive").join("project.toml");
+            let place = format!("{}:{line}:", file.display());
+            for says in [&place, says, "does not count as it stands"] {
+                assert!(ran.errors.contains(says), "{says}: {}", ran.errors);
+            }
+            for never in ["No project file", r"\\?\"] {
+                assert!(!ran.errors.contains(never), "{never}: {}", ran.errors);
+            }
+            assert!(stub.commands.borrow().is_empty(), "it sends nothing");
+        }
+    }
+    let names_none = |folder: &Path| {
+        let ran = at.launch(&takes(), folder, &["--brief", "Go on."], b"yes\n");
+        assert_eq!(ran.code, Code::NotThere, "{}", ran.errors);
+        assert!(ran.errors.contains("No project file"), "{}", ran.errors);
+    };
+    // The home keeps that repository, and it holds no folder beside it.
+    let kept = json!({ "folder": store, "since": "2026-10-06T10:00:00.000Z" });
+    let kept = json!({ "version": 1, "checkouts": [kept] });
+    at.write("hive/checkouts.json", &kept.to_string());
+    std::fs::create_dir_all(at.folder("none")).expect("a folder of no project");
+    names_none(&at.folder("none"));
+    // A file with an error by which it loads all the same names no folder but its own.
+    at.write(
+        "hive/projects/shop/project.toml",
+        &format!("id = \"{SHOP}\"\n[limits]\nbudget_per_run_usd = 80\n"),
+    );
+    let wider = format!("{whole}parent = \"shop\"\n[limits]\nbudget_per_run_usd = 90\n");
+    at.write("work/store/.hive/project.toml", &wider);
+    names_none(&below);
+    // So does one with a warning alone. Windows reads a name that ends in a blank in two ways, so no one asks for it there.
+    let shut = at.folder("shut ").display().to_string();
+    let warned = format!("{whole}[[workspace]]\npath = '{shut}'\n");
+    at.write("work/store/.hive/project.toml", &warned);
+    names_none(&below);
+}
+
+/// Where the text of the folder cannot be left in the home, nothing is sent, and the yes to what the folder brings is
+/// taken back.
+#[test]
+fn a_folder_that_cannot_be_named_to_the_daemon_is_not_launched_in() {
+    let at = At::new("steer-launch-unnamed");
+    at.write(&format!("hive/{}", left::FOLDER), "a file");
+    at.write(SETTINGS, &with_hook("./shown.sh", &[]));
+    let stub = takes();
+    let ran = at.launch(&stub, &at.folder("shop"), &["--brief", "Go on."], b"yes\n");
+    assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+    assert!(ran.errors.contains("./shown.sh"), "{}", ran.errors);
+    assert_eq!(at.said().matches("\"print\"").count(), 0, "{}", at.said());
+    let says = "Nothing was launched: the folder could not be named to the daemon in the home";
+    assert!(ran.errors.contains(says), "{}", ran.errors);
+    assert!(stub.commands.borrow().is_empty(), "it sends nothing");
 }
 
 /// A launch and a prompt whose answer does not come, or does not say what became of them, may stand, and the
