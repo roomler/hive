@@ -925,25 +925,28 @@ fn a_session_waits_for_a_day_though_the_clock_was_ahead_at_first() {
 }
 
 /// The daemon stops where the log holds a part of what waited of a session, and the folder gives no answer to the next one, or it does
-/// and nobody knows its checkouts. The rest goes to the log all the same: nothing of a session waits whose run is there.
+/// and nobody knows its checkouts. The rest goes to the log all the same: nothing of a session waits whose run is there. So it is
+/// where the session went on to another folder, which gives no answer and of which the log holds nothing yet.
 #[test]
 fn what_waits_behind_a_part_in_the_log_goes_there_though_the_folder_is_away() {
-    for is_away in [true, false] {
-        goes_on_behind_a_part(is_away);
+    for (is_away, moves) in [(true, false), (false, false), (true, true), (false, true)] {
+        goes_on_behind_a_part(is_away, moves);
     }
 }
 
-fn goes_on_behind_a_part(is_away: bool) {
-    const WHERE: &str = "Drain::waited in crates/hive/src/daemon/listen.rs";
-    let away = "/work/shop";
+fn goes_on_behind_a_part(is_away: bool, moves: bool) {
+    const WHERE: &str =
+        "Drain::waited in crates/hive/src/daemon/listen.rs, waiting::goes_on in hub.rs";
+    let (away, next_one) = ("/work/shop", "/srv/till");
     let gone = Some(Does::GivesUp(io::ErrorKind::TimedOut));
     let home = TestHome::new("drain-in-part").expect("a home of the test");
     let begins = |is_away: bool| {
         let started = started(&home);
-        let case = Case::with([away]);
+        let case = Case::with([away, next_one]);
         if is_away {
             case.disk.turns(away, gone);
         }
+        case.disk.turns(next_one, gone);
         let (waits, _) = Waits::open(home.folder(), BOUNDS);
         let waits = goes_by(&started, &case, waits);
         if !is_away {
@@ -952,7 +955,11 @@ fn goes_on_behind_a_part(is_away: bool) {
         (started, case, waits)
     };
     let posts = |(started, case, _): &(Started, Case, _), n: usize| {
-        for hook in hooks_of_one(n, away, 3) {
+        for (at, hook) in hooks_of_one(n, away, 3).into_iter().enumerate() {
+            let hook = match moves && at >= 3 {
+                true => hook.replace(away, next_one),
+                false => hook,
+            };
             let (status, _) = asked(started, "POST", "/hooks/claude-code", hook.as_bytes());
             assert_eq!(status, 200);
             case.is_at_rest();
@@ -1005,6 +1012,61 @@ fn goes_on_behind_a_part(is_away: bool) {
         said.contains(&format!("held a part of session {}", one.session)),
         "{said}: {WHERE}"
     );
+}
+
+/// What waited is let go of its own file only once the store is synced through the job that took it: until then a loss of power
+/// could take it from the log. Where that sync fails it waits on, and the next pass takes it.
+#[test]
+fn what_waited_leaves_its_file_only_once_the_store_is_synced() {
+    const WHERE: &str = "Drain::steps in crates/hive/src/daemon/listen.rs";
+    let away = "/work/shop";
+    let home = TestHome::new("drain-waited-synced").expect("a home of the test");
+    let mut held = None;
+    let started = started_reading_kept(&home, Arc::new(ClaudeCode::observing()), |store| {
+        let (log, running) = Log::start(store, QUEUE_OF_JOBS)?;
+        let holding = Holding::over(log);
+        held = Some(holding.clone());
+        Ok((holding, running))
+    });
+    let holding = held.expect("the keeper of the test started");
+    let case = Case::with([away]);
+    case.disk
+        .turns(away, Some(Does::GivesUp(io::ErrorKind::TimedOut)));
+    let (waits, _) = Waits::open(home.folder(), BOUNDS);
+    let waits = goes_by(&started, &case, waits);
+    let hook = &hooks_of_one(1, away, 0)[0];
+    let (status, _) = asked(&started, "POST", "/hooks/claude-code", hook.as_bytes());
+    assert_eq!(status, 200);
+    let waits_on = || !locked(&waits).waiting().is_empty();
+    assert!(waits_on(), "the premise");
+    answers_again(&case, away);
+
+    let drain = drain_of(&home, &started);
+    for is_synced in [false, true] {
+        let pass = {
+            let drain = Arc::clone(&drain);
+            thread::spawn(move || drain.pass())
+        };
+        assert!(
+            comes(|| holding.waiting() == 1),
+            "it waits for the sync: {WHERE}"
+        );
+        assert!(
+            waits_on() && !pass.is_finished(),
+            "it stays meanwhile: {WHERE}"
+        );
+        if is_synced {
+            holding.sync();
+        } else {
+            holding.fail();
+        }
+        drop(pass.join().expect("the pass ends"));
+        assert_eq!(waits_on(), !is_synced, "synced: {is_synced}: {WHERE}");
+    }
+    let kinds = kinds_of(&started);
+    let began = kinds.iter().filter(|kind| *kind == "session.started");
+    assert_eq!(began.count(), 1, "it is taken once: {kinds:?}");
+    closed(started.running).expect("the store of the test closes");
 }
 
 /// The folder of a session answers, and nobody knows its checkouts. Each pass of the drain leaves it, and says nothing. Once they
@@ -1629,7 +1691,8 @@ fn nothing_is_handed_behind_an_input_that_found_no_room() {
 }
 
 /// A hook that waits already lies in the spool still, as behind a stop between the two, and the disk may not hold where it waits. It
-/// stays there, whether a pass or the handing ahead of a request takes it, and holds up no hook of another session.
+/// stays there, whether a pass or the handing ahead of a request takes it, and holds up no hook of another session. One that is
+/// handed beside it, which the disk does hold where it waits, goes.
 #[test]
 fn what_the_disk_may_not_hold_where_it_waits_stays_in_the_spool() {
     let (away, here) = ("/work/shop", "/srv/till");
@@ -1667,17 +1730,36 @@ fn what_the_disk_may_not_hold_where_it_waits_stays_in_the_spool() {
         .build()
         .expect("a runtime");
     let _entered = runtime.enter();
-    let hands_ahead = || {
+    let hands_ahead = |hooks: usize| -> Vec<Stamp> {
         let ahead = drain.ahead(&End::read(), &mut Deadline::after(WAIT));
         let ahead = ahead.expect("the spool holds one");
-        assert_eq!((ahead.given.len(), ahead.cut), (1, false), "the premise");
-        (ahead.settle)(vec![Ok(())]);
-        spooled()
+        assert_eq!(
+            (ahead.given.len(), ahead.cut),
+            (hooks, false),
+            "the premise"
+        );
+        (ahead.settle)((0..hooks).map(|_| Ok(())).collect());
+        let left = spool::waiting(home.folder()).expect("it lists");
+        left.iter().map(|hook| hook.stamp).collect()
     };
-    assert_eq!(hands_ahead(), 1, "Drain::ahead in listen.rs");
+    // The one goes and the other stays, whichever of the two was handed first.
+    for beside in [
+        stamp_at(9),
+        Stamp {
+            at: "2026-02-01T09:00:00.000Z".parse().expect("a time"),
+            seed: [9; SEED_BYTES],
+        },
+    ] {
+        spooled_at(&home, &beside, &hooks_of_one(3, away, 0)[0]);
+        assert_eq!(
+            hands_ahead(2),
+            [input.stamp],
+            "Drain::ahead in listen.rs, Handed::stamps in spool.rs"
+        );
+    }
     std::fs::remove_dir(&file).expect("it is removed");
     std::fs::rename(&aside, &file).expect("it is back");
-    assert_eq!(hands_ahead(), 0, "Drain::ahead in listen.rs");
+    assert_eq!(hands_ahead(1), [], "Drain::ahead in listen.rs");
 }
 
 /// What is kept of a session does not read now, and more of its hooks than one step takes lie in the spool. They stay there, and
