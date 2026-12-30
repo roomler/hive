@@ -16,12 +16,14 @@
 //! - [`said`]: the launches that the person said yes to, with the print of what their folder and their profile
 //!   bring.
 //! - [`seeking`]: hands what the vault guards to the keepers of the sessions that run, as it changes.
+//! - [`conversation`]: where the harness keeps the conversation of each session, so that the daemon follows it.
 //! - [`commands`]: the commands of the sessions, launch, prompt, interrupt and stop, answered over
 //!   what the part holds, and the seams through which a launch goes.
 
 #[cfg(test)]
 pub(crate) mod closed;
 pub mod commands;
+pub mod conversation;
 pub mod keeper;
 pub mod part;
 pub mod said;
