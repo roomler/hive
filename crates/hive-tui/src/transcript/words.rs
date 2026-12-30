@@ -129,6 +129,19 @@ pub fn who(by: SaidBy) -> &'static str {
     }
 }
 
+/// The words of the harness for a turn that was interrupted: the whole of its line. Such a line names nobody, and
+/// nothing marks it but these words. The page holds them too, and its tests read them here.
+const INTERRUPTED: [&str; 2] = [
+    "[Request interrupted by user]",
+    "[Request interrupted by user for tool use]",
+];
+
+/// Whether an item of words is the line of an interrupt: of nobody named, and with these words and nothing else.
+/// Anybody may have written it all the same, so it is said to be what the line says.
+fn is_interrupt(by: SaidBy, text: &Shown) -> bool {
+    by == SaidBy::Unstated && !text.cut && INTERRUPTED.contains(&text.text.as_str())
+}
+
 /// The name of the format of an image, and of one that the line does not say.
 fn format_of(format: ImageFormat) -> &'static str {
     match format {
@@ -274,7 +287,12 @@ pub fn said(item: &TranscriptItem, calls: &mut Calls) -> Said {
         notes_of(text, &mut said.notes);
     };
     match &item.content {
-        ItemContent::Words { text } => set(&mut said, text),
+        ItemContent::Words { text } => {
+            if is_interrupt(item.by, text) {
+                "the turn was interrupted, as the line says".clone_into(&mut said.lead);
+            }
+            set(&mut said, text);
+        }
         ItemContent::Thinking { text: Some(text) } => {
             said.lead = format!("{who}, a thought");
             set(&mut said, text);
@@ -478,6 +496,57 @@ mod tests {
                     said.lead
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_line_of_nobody_named_with_the_words_of_an_interrupt_alone_is_headed_by_what_it_says() {
+        let lead = |by, text: &Shown| {
+            let words = ItemContent::Words { text: text.clone() };
+            let said = said(&item(by, words), &mut Calls::default());
+            assert_eq!(said.text.as_deref(), Some(text.text.as_str()), "it stands");
+            said.lead
+        };
+        let unstated = who(SaidBy::Unstated);
+        for words in [
+            "[Request interrupted by user]",
+            "[Request interrupted by user for tool use]",
+        ] {
+            let whole = Shown::of(words, 0);
+            assert_eq!(
+                lead(SaidBy::Unstated, &whole),
+                "the turn was interrupted, as the line says"
+            );
+            for by in [
+                SaidBy::Person,
+                SaidBy::Agent,
+                SaidBy::Tool,
+                SaidBy::Harness,
+                SaidBy::Caller,
+                SaidBy::Other,
+            ] {
+                assert_eq!(lead(by, &whole), who(by), "a line that names its giver");
+            }
+            for more in [
+                format!("{words} Go on."),
+                format!("Why {words}"),
+                format!("{words}\n"),
+                format!("\n{words}"),
+                words.to_lowercase(),
+            ] {
+                assert_eq!(
+                    lead(SaidBy::Unstated, &Shown::of(&more, 0)),
+                    unstated,
+                    "{more}"
+                );
+            }
+            let mut cut = whole;
+            cut.cut = true;
+            assert_eq!(
+                lead(SaidBy::Unstated, &cut),
+                unstated,
+                "its end is not seen"
+            );
         }
     }
 

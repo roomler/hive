@@ -6,7 +6,9 @@
 // in a box of their own (`../list/Said.vue`). So no text can pass itself off as a line of Hive's.
 //
 // Who said an item is said as far as the file says it. A prompt whose line does not name its giver is not
-// the person's, and one in a worker's file that its agent gave is not either.
+// the person's, and one in a worker's file that its agent gave is not either. The line with which the harness says that a
+// turn was interrupted names nobody either, and nothing marks it but its words. So a line of nobody named that holds
+// those words and nothing else is headed by what it says, and anybody may have written it all the same.
 //
 // Whatever is not shown is said, with its true length: the end of a text that the server cut, a thought of
 // which the harness keeps no words, an image, a line that the server does not know, an item of a kind
@@ -49,6 +51,11 @@ const SAID: Record<string, { who: string; tone: Tone }> = {
   caller: { who: "The agent that started this worker", tone: "caller" },
   unstated: { who: "A prompt that does not say who gave it", tone: "unsure" },
 } satisfies Record<Exclude<SaidBy, "other">, { who: string; tone: Tone }>;
+
+/** The words of the harness for a turn that was interrupted: the whole of its line. */
+const INTERRUPTED = ["[Request interrupted by user]", "[Request interrupted by user for tool use]"];
+
+const isInterrupt = (by: string, text: Shown): boolean => by === "unstated" && !text.cut && INTERRUPTED.includes(text.text);
 
 const FORMATS: Record<string, string> = { png: "PNG", jpeg: "JPEG", gif: "GIF", webp: "WebP" } satisfies Record<Exclude<ImageFormat, "other">, string>;
 
@@ -101,7 +108,7 @@ export function rowOf(item: TranscriptItem, tool: Shown | null): Row {
   switch (content.kind) {
     case "words":
       // What a person or an agent says is there to be read. What the harness adds stands short.
-      return row(who, [part(content.text, "what was said", item.by === "harness" || item.by === "other")]);
+      return row(isInterrupt(item.by, content.text) ? "The turn was interrupted, as the line says" : who, [part(content.text, "what was said", item.by === "harness" || item.by === "other")]);
     case "thinking":
       if (content.text == null) return row(`${who}, thinking`, [], ["The harness keeps no words of this thought."]);
       return row(`${who}, thinking`, [part(content.text, "the thought", true)]);
