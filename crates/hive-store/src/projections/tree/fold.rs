@@ -1487,6 +1487,7 @@ fn subject(data: &Data) -> Option<Named> {
         | Data::SecretScoped(_)
         | Data::SecretRemoved(_)
         | Data::SecretAllowed(_)
+        | Data::SecretFileAllowed(_)
         | Data::AccountLimitObserved(_)
         | Data::AccountProfileChanged(_)
         | Data::AccountSkipSet(_)

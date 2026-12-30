@@ -464,6 +464,8 @@ kinds! {
     SecretSearched(secret::Searched),
     /// `secret.allowance_ended`
     SecretAllowanceEnded(secret::AllowanceEnded),
+    /// `secret.file_allowed`
+    SecretFileAllowed(secret::FileAllowed),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),

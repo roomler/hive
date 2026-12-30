@@ -420,3 +420,5 @@ session.prompt_reached /harness_id ExternalId join session.prompted /prompt
 template.confirmed /templates BodyRef label
 secret.searched /passed EventId
 secret.allowance_ended /allowed EventId
+secret.file_allowed /answered NeedsYouId
+secret.file_allowed /project ProjectId
