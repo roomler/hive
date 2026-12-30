@@ -29,7 +29,7 @@ use hive_router::contract::{
 };
 use hive_router::enforce::accounts::Line;
 use hive_router::enforce::files::{
-    Limited, Unread, limited, of_cap, of_days, of_list, of_run, steps,
+    Limited, Unread, limited, not_loaded, of_cap, of_days, of_list, of_run, steps,
 };
 use hive_router::enforce::{Limits, OfLists, Refused, place};
 use hive_router::rules::Rules;
@@ -830,4 +830,65 @@ fn a_cap_above_a_file_that_does_not_read_holds_a_worker() {
     assert_eq!(bound.standing.budget.place, Place::Project(id(TOP)));
     assert_eq!(of_cap(known(&read), &bound.standing.budget), [file("top")]);
     assert_eq!(refused(&snapshot), [file("below"), file("middle")]);
+}
+
+/// Of many checkouts the same is said at once as of each alone, for a project that another file declares.
+#[test]
+fn the_files_of_many_checkouts_that_never_read_are_named_as_each_is_alone() {
+    let files = Memory::new();
+    write(&files, "top", TOP, "name = \"top\"\n");
+    write(&files, "old", TOP, "name = \n");
+    write(&files, "older", TOP, "x = 1\n");
+    let folders = ["top", "old", "older", "empty"];
+    let mut registry = Registry::new(every(), Path::new("home"));
+    registry.load(&files, at(0));
+    for folder in folders {
+        registry.add_repository(&root(folder), &files);
+    }
+    let snapshot = registry.current();
+    let checkouts = [&folders[..], &["never-added"]].concat();
+    let checkouts = checkouts
+        .iter()
+        .map(|one| Origin::Root(Root::Repository(root(one))));
+    let checkouts: Vec<Origin> = checkouts.collect();
+    let mut alone = Vec::new();
+    for one in &checkouts {
+        let read = limited(&snapshot, id(TOP), Some(one));
+        alone.extend(read.err().into_iter().flat_map(|of| of.problems));
+    }
+    let of_all = not_loaded(&snapshot, &checkouts);
+    assert_eq!(of_all, alone);
+    let named: BTreeSet<String> = of_all.into_iter().map(|one| one.file).collect();
+    let says = ["old", "older", "never-added"].map(file);
+    assert_eq!(named, BTreeSet::from(says));
+    // Named twice it is said once.
+    let twice = [checkouts[1].clone(), checkouts[1].clone()];
+    assert_eq!(
+        not_loaded(&snapshot, &twice),
+        not_loaded(&snapshot, &twice[..1])
+    );
+}
+
+/// Words may name the first files alone, so the one of the checkout of the work goes before the others, whichever its
+/// place is among those that disagree.
+#[test]
+fn of_files_that_disagree_that_of_the_work_goes_first() {
+    let files = Memory::new();
+    let folders = ["a", "b", "c", "d"];
+    for (n, folder) in folders.iter().enumerate() {
+        let name = if n == 0 { "top" } else { "other" };
+        write(&files, folder, TOP, &format!("name = \"{name}\"\n"));
+    }
+    let snapshot = registry(&files, &folders).current();
+    let named = |own: Option<&str>| {
+        let own = own.map(|own| Origin::Root(Root::Repository(root(own))));
+        let read = limited(&snapshot, id(TOP), own.as_ref());
+        let problems = read.expect_err("they disagree").problems;
+        let named: Vec<String> = problems.into_iter().map(|one| one.file).collect();
+        named
+    };
+    let all = ["b", "c", "d"].map(file);
+    assert_eq!(named(None), all);
+    assert_eq!(named(Some("a")), all);
+    assert_eq!(named(Some("d")), ["d", "b", "c"].map(file));
 }

@@ -727,7 +727,7 @@ const ID: &str = "id = \"019a3c00-0000-7000-8000-000000000001\"\nname = \"shop\"
 fn a_launch_that_a_file_which_does_not_load_stops_says_what_is_wrong_with_it() {
     let file = PathBuf::from("shop").join(".hive").join("project.toml");
     let file = file.display();
-    let check = "`hive check`, run in the folder of the project, shows every problem of a file that does not load there, with its line. Once that is mended you can launch it again.";
+    let check = "`hive check`, run in the folder of the checkout that such a file lies in, shows every problem of it, with its line. Once that is mended you can launch it again.";
     let one = problems_of(&format!("{ID}[limits]\nbudget_per_day_usd = \"many\"\n"));
     let wrong = "expected an amount of US dollars, as 40, 0.3 or \"0.30\" (line 4)";
     let says = format!("The project file {file} does not load: {wrong}. {check}");
@@ -842,7 +842,7 @@ fn a_refusal_names_hive_check_only_where_it_shows_what_is_wrong() {
     let wrong = format!("{ID}[limits]\nbudget_per_day_usd = \"many\"\n");
     let beside = [("shop", wrong.as_str()), ("one", &own), ("two", &renamed)];
     let beside = of_clones(&beside, "shop");
-    let check = " `hive check`, run in the folder of the project, shows every problem of a file that does not load there, with its line.";
+    let check = " `hive check`, run in the folder of the checkout that such a file lies in, shows every problem of it, with its line.";
     for waits in [None, Some(&Why::Disagree)] {
         let words = words_of(&beside, waits);
         assert_eq!(words.matches("left out of the tree").count(), 1, "{words}");
@@ -1303,4 +1303,46 @@ fn what_nobody_could_weigh_is_said_with_the_launch_and_with_no_other() {
             assert_eq!(said.is_empty(), says.is_empty() && !is_advised, "{case}");
         }
     }
+}
+
+/// The person may have many old clones of a project. The words name the first of them, that of the launch before any other,
+/// and say how many more there are.
+#[test]
+fn a_refusal_names_the_first_files_and_how_many_more_there_are() {
+    let file = |n: usize| format!("clone-{n:02}/.hive/project.toml");
+    for (many, more) in [
+        (5, None),
+        (6, Some("1 more project file is not named here.")),
+        (100, Some("95 more project files are not named here.")),
+    ] {
+        for (code, says) in [
+            (Code::WrongValue, "does not load: "),
+            (
+                Code::DuplicateId,
+                "is left out of the tree of the projects: ",
+            ),
+        ] {
+            // The one of the launch comes first, and its name last.
+            let problems: Vec<Problem> = (0..many)
+                .map(|n| Problem::error(&file(99 - n), 3, 1, code, "expected a name"))
+                .collect();
+            for waits in [None, Some(&Why::Disagree)] {
+                let words = words_of(&problems, waits);
+                assert_eq!(words.matches(says).count(), 5, "{words}");
+                assert!(words.contains(&file(99)), "{words}");
+                assert_eq!(words.contains("not named here"), more.is_some(), "{words}");
+                assert!(words.contains(more.unwrap_or_default()), "{words}");
+                assert!(words.len() < 1500, "{}: {words}", words.len());
+            }
+        }
+    }
+}
+
+/// The name of a folder may hold what a terminal follows. The words write it so that nothing does.
+#[test]
+fn a_file_that_a_budget_stands_in_is_named_so_that_no_character_of_it_is_hidden() {
+    let file = "a\u{202e}\u{7}/project.toml";
+    let said = super::super::worker::stands("That stands in", &[file, "b/project.toml"]);
+    let says = " That stands in a\\u{202e}\\u{7}/project.toml and b/project.toml.";
+    assert_eq!(said, says);
 }

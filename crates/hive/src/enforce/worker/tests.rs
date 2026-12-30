@@ -128,6 +128,8 @@ struct Desk {
     allowed: Option<&'static str>,
     /// The tag that the list of the project above lets through, where that one has a list.
     above: Option<&'static str>,
+    /// The folder of that project.
+    above_in: &'static str,
     /// Whether the session runs on the account `own`, the one of the person's list.
     known: bool,
     /// Whether every run above the worker is known.
@@ -230,6 +232,7 @@ impl Desk {
             priced: true,
             allowed: None,
             above: None,
+            above_in: "group",
             known: false,
             runs_whole: true,
             unread: &[],
@@ -339,7 +342,7 @@ impl Desk {
         let above = self.above.map(|tag| Limited {
             project: over(),
             files: vec![OfFile {
-                file: "group/.hive/project.toml".to_owned(),
+                file: format!("{}/.hive/project.toml", self.above_in),
                 sealed: false,
                 accounts: list(Some(tag)),
                 per_run: None,
@@ -805,7 +808,7 @@ fn the_coordinator_reads_what_nobody_could_hold_the_worker_to() {
     let files = |desk: &mut Desk| desk.unread = &[UNREAD, ".hive/project.toml", UNREAD];
     let session = "The account of this session is not known, so the worker was not held to";
     let above = "A run above this one is not known, so the worker was not held to a budget that it may have.";
-    let check = "`hive check`, run in the folder of the project, shows every problem of a file that does not load there, with its line.";
+    let check = "`hive check`, run in the folder of the checkout that such a file lies in, shows every problem of it, with its line.";
     let unread = format!(
         "The project file group/.hive/project.toml does not load: expected a name (line 3). So the worker was held to no account and no budget that it says, to no list of accounts above it, and maybe to no budget above it either. The person corrects the file: {check}"
     );
@@ -925,8 +928,8 @@ fn the_coordinator_reads_what_nobody_could_hold_the_worker_to() {
             ),
         ),
         (
-            Some("b/project.toml"),
-            format!("The project files {sea} and b/project.toml do not read, so"),
+            Some("b\u{202e}/project.toml"),
+            format!("The project files {sea} and b\\u{{202e}}/project.toml do not read, so"),
         ),
     ] {
         let files: Vec<_> = (std::iter::once(sea).chain(beside))
@@ -944,7 +947,7 @@ fn the_coordinator_reads_what_nobody_could_hold_the_worker_to() {
     let says = "The project file a/project.toml does not load: it is shut. The project file b/project.toml does not load: expected a name (line ";
     assert!(mixed.starts_with(says), "{mixed}");
     assert!(
-        mixed.ends_with("shows every problem of a file that does not load there, with its line."),
+        mixed.ends_with("shows every problem of it, with its line."),
         "{mixed}"
     );
     // A refusal is of what is known, and no worker starts by it.
@@ -1758,9 +1761,15 @@ fn the_day_of_a_refusal_is_one_of_the_persons_zone() {
 #[test]
 fn a_budget_of_another_project_is_named_by_its_file_and_else_by_its_id() {
     let by_file = "of group/.hive/project.toml".to_owned();
-    for (above, named) in [(None, over().to_string()), (Some("client"), by_file)] {
+    // What a terminal would not show of a name is shown.
+    let hidden = "of g\\u{202e}\\u{7}/.hive/project.toml".to_owned();
+    for (above, folder, named) in [
+        (None, "group", over().to_string()),
+        (Some("client"), "group", by_file),
+        (Some("client"), "g\u{202e}\u{7}", hidden),
+    ] {
         let mut desk = Desk::new(Level::Enforce).budget(Place::Project(over()), 100);
-        desk.above = above;
+        (desk.above, desk.above_in) = (above, folder);
         let got = desk.some();
         let says = format!(
             "Hive starts no worker here: the budget of the day of the project {named} leaves too little for it, $100.00 of $100.00 spent."
@@ -1913,7 +1922,7 @@ fn a_worker_whose_routes_nobody_knows_waits_at_enforce_and_reads_the_file() {
     // Where that file is there and does not load, the words say what is wrong with it.
     unknown.unread = &["tree/.hive/project.toml"];
     let told = words(&unknown.some()).to_owned();
-    let says = "which rule holds this work. The project file tree/.hive/project.toml does not load: expected a name (line 3). `hive check`, run in the folder of the project, shows every problem of a file that does not load there, with its line. Tell the person, who mends it. ";
+    let says = "which rule holds this work. The project file tree/.hive/project.toml does not load: expected a name (line 3). `hive check`, run in the folder of the checkout that such a file lies in, shows every problem of it, with its line. Tell the person, who mends it. ";
     assert!(told.contains(says), "{told}");
     unknown.unread = &[];
     // Two clones disagree. The words name both files and what the one says otherwise than the other, once.
@@ -2008,6 +2017,29 @@ fn the_same_call_is_promised_for_a_router_file_alone_and_else_by_the_project_of_
         desk.left_out = &[(TREE, Code::DuplicateId, "it disagrees")];
         let words = self::words(&desk.some()).to_owned();
         assert!(words.ends_with(WHERE), "{why:?}: {words}");
+    }
+}
+
+/// Of many files the words name the first and say how many more there are, where the worker starts and where it waits.
+#[test]
+fn a_worker_reads_the_first_files_and_how_many_more_there_are() {
+    for waits in [None, Some(Why::Disagree)] {
+        let mut desk = Desk::new(Level::Enforce).budget(Place::Project(project()), 0);
+        (desk.routes, desk.asked, desk.waits) = (false, Some("opus"), waits);
+        desk.unread = &[
+            "clone-1/project.toml",
+            "clone-2/project.toml",
+            "clone-3/project.toml",
+            "clone-4/project.toml",
+            "clone-5/project.toml",
+            "clone-6/project.toml",
+        ];
+        let words = self::words(&desk.some()).to_owned();
+        assert_eq!(words.matches("does not load: ").count(), 5, "{words}");
+        assert!(
+            words.contains("1 more project file is not named here."),
+            "{words}"
+        );
     }
 }
 
