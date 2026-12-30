@@ -257,11 +257,11 @@ mod tests {
             projection.agent(&spine, parent, time(20)),
             Some(Split {
                 total: seconds(20),
-                model: seconds(1),
+                model: seconds(11),
                 tools: Duration::ZERO,
-                waiting: seconds(19),
+                waiting: seconds(9),
             }),
-            "the parent counts its own request, and none of what its worker did in its session"
+            "the parent counts its own request, from its own turn at second 1 and not from the last event of its worker, and none of what its worker did in its session"
         );
     }
 
@@ -624,6 +624,7 @@ mod tests {
                 "explore",
                 Hosting::InSession,
             );
+            log.turn(second + 2, of_worker);
             log.request(second + 3, of_worker);
             log.called(second + 4, of_worker, (None, "Read"), Some(ToolClass::Read));
             log.call_ended(second + 6, of_worker, (None, "Read"), ToolOutcome::Ok);
@@ -655,7 +656,7 @@ mod tests {
                     if agent.parent.is_none() {
                         (seconds(1), Duration::ZERO, 0)
                     } else {
-                        (seconds(2), seconds(2), 1)
+                        (seconds(1), seconds(2), 1)
                     },
                     "each agent counts its own request and call, in its own session or in its host's"
                 );
@@ -688,6 +689,7 @@ mod tests {
         log.run(0, run);
         log.agent(0, (run, agent), None, "coordinator", Hosting::OwnSession);
         log.session(0, place);
+        log.turn(1, unstarted);
         log.request(3, unstarted);
         log.called(4, unstarted, (None, "Read"), Some(ToolClass::Read));
         log.call_ended(6, unstarted, (None, "Read"), ToolOutcome::Ok);
@@ -697,7 +699,7 @@ mod tests {
         let used = projection.uses(&spine, agent, time(10));
         assert_eq!(
             (split.model, split.tools, used.len()),
-            (seconds(3), seconds(2), 1),
+            (seconds(2), seconds(2), 1),
             "the request and the call count under the agent of their session: Time::counting and Spine::sessions_named in crates/hive-store/src/projections/cost/spine.rs"
         );
     }

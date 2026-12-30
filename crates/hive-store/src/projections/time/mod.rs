@@ -5,9 +5,30 @@
 //!
 //! - **model time**: each request takes its duration as a source reported it, by the precedence
 //!   of the sources ([`crate::projections::cost::report`]), else the time since the latest event
-//!   of its session stamped strictly before it, else nothing. An event that the build does not
-//!   read is no event of the session for this rule, and an event stamped at the time of the
-//!   request is none before it;
+//!   of its agent in its session stamped strictly before it, else nothing. The events of an agent
+//!   are those whose envelopes name it. An event of another agent of the session, such as a worker
+//!   that runs beside it, is none, since it says nothing of when this one asked its model. An event
+//!   that the build does not read is none either, and an event stamped at the time of the request
+//!   is none before it;
+//! - **a worker that is taken up again**: the end of a worker ends its time. Where the latest event
+//!   of a worker before its request is its own end, the time since that end is a pause and none of
+//!   its model, so the request takes the time since the latest event of the session after that end,
+//!   whatever its agent, since what woke the worker is one of them, and nothing where there is none
+//!   ([`Resumed`]). The second start and the second end of a worker come under the ids of the first,
+//!   so the store keeps the first alone, no event marks a later pause, and it counts as model;
+//! - **a worker in the session of its parent**: its start and its end name no session in their
+//!   envelopes, and name it in their data as the session in which the harness reported the worker.
+//!   So they are events of the worker there, and its first request takes the time since its start.
+//!   An end that the import of a transcript wrote is an event of the parent as well: the import
+//!   writes it at the result of the call that started the worker, which the parent waited for, and
+//!   writes no call and no end of one, so nothing else says there that the wait was over. It writes
+//!   one only where the result of a call of `Agent` says that the worker completed, so the wait for a
+//!   worker that failed or was stopped, or that a call of another name started, counts as model. And
+//!   it names the agent of the session as the parent of every worker, so the end of a worker of a
+//!   worker is an event of the agent of the session: it cuts a request of that agent that ran beside
+//!   it, and the wait of the worker between the two counts as model. An end that another source wrote
+//!   says when the worker stopped, which its parent may not have waited for, and the end of the call
+//!   says it where it did;
 //! - **tool time**: a call that ended takes the duration that a source reported of its end, else
 //!   the time from the call to its end, and a call that was refused takes none, since it never
 //!   ran. The calls and the ends of a session are paired in the order of their time, the calls of
@@ -21,10 +42,11 @@
 //! Every fact is kept by the point of its event, the time and then the id, so the projection
 //! depends on the set of events: an end written early is the same to it as an event of another
 //! session that comes late (the note of B06). An event that comes late changes the model time of
-//! the requests stamped after it and before the next event, and the pair of its call or of its end,
-//! and the projection works those out again. Where every call and every end of the session states a
-//! harness id, a late one touches no pair but that of its own id. Else it may move every pair from its
-//! time on ([`Again`]). Time does not add up along the tree: an agent's time is its own, and a run's
+//! the requests of its agent stamped after it and no later than the next event of that agent, those
+//! of a worker taken up again in whose pause it lies, and the pair of its call or of its end, and the
+//! projection works those out again. Where every call
+//! and every end of the session states a harness id, a late one touches no pair but that of its own
+//! id. Else it may move every pair from its time on ([`Again`]). Time does not add up along the tree: an agent's time is its own, and a run's
 //! agent time is the sum of the agents' totals, kept apart from the run's duration.
 //!
 //! An event that comes again is taken in place of the earlier event of its id: the projection
@@ -33,8 +55,9 @@
 //!
 //! The projection parts its state by session ([`Parted`]): the points of a session's events and
 //! the reports of a duration in it live in its [`Track`], and a group of runs that folds takes its
-//! sessions with them (`docs/concepts/storage.md`, retention). Every kind of report names a
-//! session, since each sits at the depth of a session or of a turn, so a report is kept with the
+//! sessions with them (`docs/concepts/storage.md`, retention). The start and the end of a worker
+//! live in the track of the session that their data names, with which they fold. Every kind of
+//! report names a session, since each sits at the depth of a session or of a turn, so a report is kept with the
 //! session of its envelope, which is the session of the event that it is about. Beside the tracks
 //! it keeps, by agent, the sessions whose requests and calls name that agent in their envelopes,
 //! made from the tracks and going with them, so that the time of one agent and what it used read
@@ -43,13 +66,13 @@
 pub mod split;
 pub mod uses;
 
-use core::ops::Bound;
+use core::ops::{Bound, RangeBounds};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
 use hive_core::event::tool::ToolClass;
 use hive_core::event::tool::ToolOutcome;
-use hive_core::event::{Data, Event, ReadEvent, model_request, tool};
+use hive_core::event::{Data, Event, ReadEvent, Source, model_request, tool};
 use hive_core::id::{AgentId, ExternalId, SessionId};
 use hive_core::time::{Duration, Timestamp};
 use uuid::Uuid;
@@ -118,11 +141,133 @@ pub struct Used {
 /// The key of what an agent used: the agent of the envelope, the tool, its class.
 pub type UseKey = (Option<AgentId>, ExternalId, Option<ToolClass>);
 
+/// Points of a session, each under an agent.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Points(BTreeMap<Option<AgentId>, BTreeSet<Point>>);
+
+impl Points {
+    /// The latest of them, whatever its agent.
+    pub fn last(&self) -> Option<&Point> {
+        self.0.values().filter_map(BTreeSet::last).max()
+    }
+
+    /// Those of a range, in their order, whatever their agents.
+    pub fn range(&self, range: impl RangeBounds<Point> + Clone) -> impl Iterator<Item = &Point> {
+        let mut points: Vec<&Point> = (self.0.values())
+            .flat_map(|points| points.range(range.clone()))
+            .collect();
+        points.sort_unstable();
+        points.into_iter()
+    }
+
+    /// Whether there is none.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Takes a point of an agent.
+    fn insert(&mut self, agent: Option<AgentId>, point: Point) {
+        self.0.entry(agent).or_default().insert(point);
+    }
+
+    /// Lets a point of an agent go.
+    fn remove(&mut self, agent: Option<AgentId>, point: Point) {
+        let Some(points) = self.0.get_mut(&agent) else {
+            return;
+        };
+        points.remove(&point);
+        if points.is_empty() {
+            self.0.remove(&agent);
+        }
+    }
+
+    /// The agent of a point: `near` where the point is one of its, else whichever has it.
+    fn agent_of(&self, point: Point, near: Option<AgentId>) -> Option<Option<AgentId>> {
+        let has = |agent: &Option<AgentId>| {
+            (self.0.get(agent)).is_some_and(|points| points.contains(&point))
+        };
+        (has(&near).then_some(near)).or_else(|| self.0.keys().copied().find(has))
+    }
+
+    /// The time of the latest point strictly before a time, whatever its agent.
+    fn latest_before(&self, time: Timestamp) -> Option<Timestamp> {
+        (self.0.values())
+            .filter_map(|points| points.range(..first_at(time)).next_back())
+            .map(|point| point.0)
+            .max()
+    }
+
+    /// The time of the latest point of an agent strictly before a time.
+    fn before(&self, agent: Option<AgentId>, time: Timestamp) -> Option<Timestamp> {
+        let points = self.0.get(&agent)?;
+        points
+            .range(..first_at(time))
+            .next_back()
+            .map(|point| point.0)
+    }
+
+    /// The points of an agent at the next time after a time at which it has one.
+    fn next(&self, agent: Option<AgentId>, time: Timestamp) -> Vec<Point> {
+        let Some(points) = self.0.get(&agent) else {
+            return Vec::new();
+        };
+        let mut after = points
+            .range((Bound::Excluded(last_at(time)), Bound::Unbounded))
+            .peekable();
+        let next = after.peek().map(|point| point.0);
+        after
+            .take_while(|point| Some(point.0) == next)
+            .copied()
+            .collect()
+    }
+}
+
+/// The starts and the ends of a worker that a harness reported in a session, one of each where the
+/// writer of the events kept the rule of their ids.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+struct Worker {
+    /// Its starts, with the parent that each names.
+    starts: BTreeMap<Point, Option<AgentId>>,
+    /// Its ends, with whether each stands at the result of the call that started the worker.
+    ends: BTreeMap<Point, bool>,
+}
+
+impl Worker {
+    /// The moments that its starts and its ends give, each with its agent: all of them to the
+    /// worker, and an end at the result of its call to the parent of its first start as well.
+    fn moments(&self, worker: AgentId) -> Vec<(AgentId, Point)> {
+        let parent = self.starts.values().next().copied().flatten();
+        let own = self.starts.keys().chain(self.ends.keys());
+        let returned = (self.ends.iter()).filter_map(|(end, returned)| returned.then_some(*end));
+        own.map(|point| (worker, *point))
+            .chain(returned.filter_map(|end| Some((parent?, end))))
+            .collect()
+    }
+}
+
+/// A pause of a worker before a request: the latest event of the worker before the request is its
+/// own end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Resumed {
+    /// The time of its end.
+    ended: Timestamp,
+    /// The time of the latest event of the session after that end and before the request, whatever
+    /// its agent, where there is one.
+    woken: Option<Timestamp>,
+}
+
 /// What the projection keeps of one session.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Track {
-    /// Every event of the session that this build reads, by its point.
-    pub events: BTreeSet<Point>,
+    /// Every event of the session that this build reads, by the agent of its envelope and its
+    /// point.
+    pub events: Points,
+    /// The workers that a harness reported in the session.
+    workers: BTreeMap<AgentId, Worker>,
+    /// What their starts and their ends give to the agents of the session ([`Worker::moments`]).
+    moments: Points,
+    /// The requests before which their worker had ended, few as a rule.
+    resumed: BTreeMap<Point, Resumed>,
     /// Its requests.
     pub requests: BTreeMap<Point, Request>,
     /// Its tool calls.
@@ -263,50 +408,109 @@ fn millis(duration: Duration) -> u128 {
 }
 
 impl Track {
+    /// The time of the latest event of an agent in the session stamped strictly before a time.
+    fn before(&self, agent: Option<AgentId>, time: Timestamp) -> Option<Timestamp> {
+        (self.events.before(agent, time)).max(self.moments.before(agent, time))
+    }
+
+    /// The pause of an agent before its request at a time, where the latest of its events before the
+    /// request is its own end. Another event of the worker at the time of its end is none after it.
+    fn pause(&self, agent: Option<AgentId>, time: Timestamp) -> Option<Resumed> {
+        let worker = self.workers.get(&agent?)?;
+        let ended = self.before(agent, time)?;
+        let mut ends = worker.ends.range(first_at(ended)..=last_at(ended));
+        ends.next()?;
+        let latest = (self.events.latest_before(time)).max(self.moments.latest_before(time));
+        Some(Resumed {
+            ended,
+            woken: latest.filter(|latest| *latest > ended),
+        })
+    }
+
     /// The model time of the request at a point: the duration reported for it, else the time since
-    /// the latest event of the session stamped strictly before it, else nothing.
-    fn model_time(&self, point: Point, durations: &Durations) -> Duration {
+    /// the latest event of its agent in the session stamped strictly before it, or since what woke
+    /// its agent where that event is the end of the agent, else nothing.
+    fn model_time(&self, agent: Option<AgentId>, point: Point, durations: &Durations) -> Duration {
         reported(durations, point.1).unwrap_or_else(|| {
-            self.events
-                .range(..first_at(point.0))
-                .next_back()
-                .map_or(Duration::ZERO, |before| between(before.0, point.0))
+            let from = match self.resumed.get(&point) {
+                Some(resumed) => resumed.woken,
+                None => self.before(agent, point.0),
+            };
+            from.map_or(Duration::ZERO, |from| between(from, point.0))
         })
     }
 
     /// Works out the model time of the request at a point again, and moves its agent's sum.
     fn retime(&mut self, point: Point, durations: &Durations) {
-        let model = self.model_time(point, durations);
-        let Some(request) = self.requests.get_mut(&point) else {
+        let Some((agent, before)) =
+            (self.requests.get(&point)).map(|kept| (kept.agent, kept.model))
+        else {
             return;
         };
-        let (agent, before) = (request.agent, request.model);
-        request.model = model;
+        match self.pause(agent, point.0) {
+            Some(resumed) => self.resumed.insert(point, resumed),
+            None => self.resumed.remove(&point),
+        };
+        let model = self.model_time(agent, point, durations);
+        if let Some(request) = self.requests.get_mut(&point) {
+            request.model = model;
+        }
         self.spend(agent, |spent| {
             spent.model = spent.model.saturating_sub(millis(before)) + millis(model);
         });
     }
 
-    /// Works out again the model time of the requests whose latest event before them may have
-    /// changed with an event at `time` that came or went: those after it, up to the next time at
-    /// which the session holds an event, that time included.
-    fn retime_after(&mut self, time: Timestamp, durations: &Durations) {
-        let after = Bound::Excluded(last_at(time));
-        let Some(next) = self
-            .events
-            .range((after, Bound::Unbounded))
-            .next()
-            .map(|point| point.0)
-        else {
-            return;
-        };
-        let points: Vec<Point> = self
-            .requests
-            .range((after, Bound::Included(last_at(next))))
-            .map(|(point, _)| *point)
-            .collect();
-        for point in points {
+    /// Works out again the model time of the requests that an event of an agent at `time` may have
+    /// changed as it came or went: those of the agent at the next time at which it has an event,
+    /// since a later one has that event before it, and those of any worker that had ended before
+    /// `time` and was taken up again after it, unless a later event woke it.
+    fn retime_after(&mut self, agent: Option<AgentId>, time: Timestamp, durations: &Durations) {
+        let mut again = self.events.next(agent, time);
+        let later = (Bound::Excluded(last_at(time)), Bound::Unbounded);
+        again.extend(
+            (self.resumed.range(later))
+                .filter(|(_, resumed)| resumed.ended < time && resumed.woken <= Some(time))
+                .map(|(point, _)| *point),
+        );
+        for point in again {
             self.retime(point, durations);
+        }
+    }
+
+    /// The worker of a start or an end: `near` where it is one of its, else whichever has it.
+    fn worker_of(&self, point: Point, near: Option<AgentId>) -> Option<AgentId> {
+        let has = |id: &AgentId| {
+            (self.workers.get(id)).is_some_and(|worker| {
+                worker.starts.contains_key(&point) || worker.ends.contains_key(&point)
+            })
+        };
+        near.filter(has)
+            .or_else(|| self.workers.keys().copied().find(has))
+    }
+
+    /// Changes the starts and the ends of a worker of the session, drops it where it has none left,
+    /// and works out again the requests that what they give to it and to its parent may change.
+    fn change_worker(
+        &mut self,
+        id: AgentId,
+        durations: &Durations,
+        change: impl FnOnce(&mut Worker),
+    ) {
+        let worker = self.workers.entry(id).or_default();
+        let before = worker.moments(id);
+        change(worker);
+        let after = worker.moments(id);
+        if *worker == Worker::default() {
+            self.workers.remove(&id);
+        }
+        for (agent, point) in &before {
+            self.moments.remove(Some(*agent), *point);
+        }
+        for (agent, point) in &after {
+            self.moments.insert(Some(*agent), *point);
+        }
+        for (agent, point) in before.into_iter().chain(after) {
+            self.retime_after(Some(agent), point.0, durations);
         }
     }
 
@@ -595,7 +799,7 @@ impl Time {
         let point = (event.at, id);
         let track = self.sessions.entry(session).or_default();
         track.homes.insert(id, point);
-        track.events.insert(point);
+        track.events.insert(event.agent, point);
         match &event.data {
             Data::ModelRequestCompleted(_) => {
                 let request = Request {
@@ -640,7 +844,26 @@ impl Time {
             }
             _ => {}
         }
-        track.retime_after(event.at, &self.request_durations);
+        track.retime_after(event.agent, event.at, &self.request_durations);
+    }
+
+    /// Takes the start or the end of a worker in the session in which its harness reported it.
+    fn take_worker(&mut self, event: &Event, id: Uuid) {
+        let (Some(agent), Some(session)) = (event.agent, worker_session(&event.data)) else {
+            return;
+        };
+        let point = (event.at, id);
+        let track = self.sessions.entry(session).or_default();
+        track.homes.insert(id, point);
+        track.change_worker(agent, &self.request_durations, |worker| match &event.data {
+            Data::AgentStarted(started) => {
+                worker.starts.insert(point, started.parent);
+            }
+            _ => {
+                let returned = event.source == Source::TranscriptImport;
+                worker.ends.insert(point, returned);
+            }
+        });
     }
 
     /// Takes a report of a duration in its session: the duration that it says, by its precedence
@@ -735,8 +958,8 @@ impl Time {
     }
 
     /// Takes back what the event of an id gave, where the projection holds it, looking for it
-    /// first in the session `near`.
-    fn take_back(&mut self, id: Uuid, near: Option<SessionId>) {
+    /// first in the session `near`, and there under the agent `by`.
+    fn take_back(&mut self, id: Uuid, near: Option<SessionId>, by: Option<AgentId>) {
         let Some((session, point)) = self.home(id, near) else {
             return;
         };
@@ -769,14 +992,22 @@ impl Time {
             track.pair(again, &self.call_durations);
         }
         if let Some(request) = track.requests.remove(&point) {
+            track.resumed.remove(&point);
             unname(&mut self.named, request.agent, session);
             track.spend(request.agent, |spent| {
                 spent.model = spent.model.saturating_sub(millis(request.model));
             });
         }
-        track.events.remove(&point);
-        track.retime_after(at, &self.request_durations);
-        if track.events.is_empty() {
+        if let Some(agent) = track.events.agent_of(point, by) {
+            track.events.remove(agent, point);
+            track.retime_after(agent, at, &self.request_durations);
+        } else if let Some(worker) = track.worker_of(point, by) {
+            track.change_worker(worker, &self.request_durations, |worker| {
+                worker.starts.remove(&point);
+                worker.ends.remove(&point);
+            });
+        }
+        if track.events.is_empty() && track.workers.is_empty() {
             self.sessions.remove(&session);
         }
     }
@@ -827,6 +1058,16 @@ impl Time {
     }
 }
 
+/// The session in which a harness reported a worker, of the start or of the end of one.
+fn worker_session(data: &Data) -> Option<SessionId> {
+    let worker = match data {
+        Data::AgentStarted(started) => started.worker.as_ref(),
+        Data::AgentFinished(finished) => finished.worker.as_ref(),
+        _ => None,
+    };
+    worker.map(|worker| worker.session)
+}
+
 /// Takes the report of an id about an event out of the reported durations.
 fn unreport(durations: &mut Durations, about: Uuid, id: Uuid) {
     if let Some(reports) = durations.get_mut(&about) {
@@ -870,7 +1111,7 @@ impl Projection for Time {
     }
 
     fn version(&self) -> u32 {
-        2
+        3
     }
 
     fn reads(&self) -> Reads {
@@ -885,15 +1126,20 @@ impl Projection for Time {
         if let Some(session) = event.session {
             self.take_report(event, id, session);
             self.take(event, id, session);
+        } else {
+            self.take_worker(event, id);
         }
     }
 
     fn replace(&mut self, stored: &Stored) -> bool {
-        let near = match &stored.event {
-            ReadEvent::Read(event) => event.session,
-            ReadEvent::Unread(unread) => unread.session(),
+        let (near, by) = match &stored.event {
+            ReadEvent::Read(event) => (
+                event.session.or_else(|| worker_session(&event.data)),
+                event.agent,
+            ),
+            ReadEvent::Unread(unread) => (unread.session(), unread.agent()),
         };
-        self.take_back(stored.event.id(), near);
+        self.take_back(stored.event.id(), near, by);
         self.apply(stored);
         true
     }
@@ -1160,6 +1406,38 @@ mod tests {
             self.push(second, (run, Some(agent), None), Source::Hive, data.into());
         }
 
+        /// The start of a worker that a harness reported in the session of a place under an id, by
+        /// a source, with the agent of the place as its parent. It gives the place of the worker.
+        fn worker(&mut self, (second, source): (u64, Source), of: Place, id: &str) -> Place {
+            let worker = agent::Worker {
+                session: of.session,
+                harness_id: external(id),
+            };
+            let agent = AgentId::worker(of.session, &worker.harness_id);
+            let data = agent::Started {
+                parent: Some(of.agent),
+                step: None,
+                template: None,
+                name: "explore".parse().expect("a name"),
+                role: None,
+                hosting: Hosting::InSession,
+                brief: None,
+                worker: Some(worker),
+            };
+            self.push(second, (of.run, Some(agent), None), source, data.into());
+            Place { agent, ..of }
+        }
+
+        /// The end of the worker of a place that a harness reported under an id, by a source.
+        fn worker_ended(&mut self, (second, source): (u64, Source), of: Place, id: &str) {
+            let worker = agent::Worker {
+                session: of.session,
+                harness_id: external(id),
+            };
+            let data = agent::Finished::of(AgentOutcome::Done, Some(worker));
+            self.push(second, (of.run, Some(of.agent), None), source, data.into());
+        }
+
         pub(super) fn finished(&mut self, second: u64, (run, agent): (RunId, AgentId)) {
             let data = agent::Finished::of(AgentOutcome::Done, None);
             self.push(second, (run, Some(agent), None), Source::Hive, data.into());
@@ -1423,13 +1701,424 @@ mod tests {
                 (third, seconds(4)),
                 (timed, seconds(1)),
             ]),
-            "a request takes its reported duration, else the time since the latest event of its session stamped strictly before it: Track::model_time in crates/hive-store/src/projections/time/mod.rs"
+            "a request takes its reported duration, else the time since the latest event of its agent stamped strictly before it: Track::model_time in crates/hive-store/src/projections/time/mod.rs"
         );
         assert_eq!(
             model_times(&time, two.session),
             BTreeMap::from([(alone, Duration::ZERO)]),
-            "a request with no event of its session before it takes no model time"
+            "a request with no event of its agent before it takes no model time"
         );
+    }
+
+    /// The projection of a log whose events come one at a time, in the order of its texts.
+    fn followed(texts: &[String]) -> Time {
+        let mut follower = Time::default();
+        let mut store = store();
+        let mut reached: Option<Position> = None;
+        for text in texts {
+            store
+                .append(vec![text.clone()])
+                .expect("the store in memory appends");
+            reached = catch_up(&mut follower, &store.reader(), reached.as_ref())
+                .expect("the store in memory reads");
+        }
+        follower
+    }
+
+    /// The model time of the request at each of these points of a session.
+    fn model_of<const N: usize>(time: &Time, session: SessionId, of: [Point; N]) -> [Duration; N] {
+        let times = model_times(time, session);
+        of.map(|point| times[&point])
+    }
+
+    #[test]
+    fn a_request_takes_the_time_since_the_event_of_its_own_agent() {
+        let mut log = Log::new();
+        let one = place(1);
+        let two = Place {
+            agent: agent_id(2),
+            ..one
+        };
+        log.session(0, one);
+        log.turn(1, one);
+        log.called(2, two, (Some("a"), "Read"), Some(ToolClass::Read));
+        log.call_ended(3, two, (Some("a"), "Read"), ToolOutcome::Ok);
+        // Each asked its model while the other went on, and the events of the two lie between
+        // each other.
+        let of_two = log.request(50, two);
+        let of_one = log.request(51, one);
+        let then_two = log.request(90, two);
+        // One that a source timed takes that time, whatever its agent did before it.
+        let timed = log.request(95, one);
+        log.request_took((96, Source::Telemetry), one, timed, 7);
+        let (time, _) = rebuilt(&log.texts);
+        assert_eq!(
+            model_of(&time, one.session, [of_two, of_one, then_two, timed]),
+            [47, 50, 40, 7].map(seconds),
+            "a request takes the time since the latest event of its own agent, and not since that of another agent of the session: Track::model_time in crates/hive-store/src/projections/time/mod.rs"
+        );
+        let events = &time.track(one.session).expect("a track").events;
+        assert_eq!(
+            events.range((of_two.0, Uuid::nil())..).collect::<Vec<_>>()[..3],
+            [&of_two, &of_one, &then_two],
+            "the events of a session read in the order of their time, whatever their agents"
+        );
+        check_order_of_arrival(store, Time::default, Time::clone, &log.texts);
+    }
+
+    #[test]
+    fn an_event_that_comes_late_moves_the_requests_of_its_own_agent_alone() {
+        let mut log = Log::new();
+        let one = place(1);
+        let two = Place {
+            agent: agent_id(2),
+            ..one
+        };
+        log.session(0, one);
+        log.turn(1, two);
+        let of_one = log.request(20, one);
+        let of_two = log.request(21, two);
+        let same_time = log.request(21, two);
+        let later = log.request(30, two);
+        let all = [of_one, of_two, same_time, later];
+        assert_eq!(
+            model_of(&followed(&log.texts), one.session, all),
+            [20, 20, 20, 9].map(seconds),
+            "before the late event"
+        );
+        assert_eq!(
+            (followed(&log.texts).track(one.session)).and_then(|track| track.events.last()),
+            Some(&later),
+            "the latest event of a session is the latest of all its agents, and not of the first: Points::last in crates/hive-store/src/projections/time/mod.rs"
+        );
+        // The end of a call of the second agent comes after what follows it.
+        log.call_ended(15, two, (None, "Read"), ToolOutcome::Ok);
+        let follower = followed(&log.texts);
+        assert_eq!(
+            model_of(&follower, one.session, all),
+            [20, 6, 6, 9].map(seconds),
+            "the late event moves each request of its agent at the next time of that agent, and none of the other: Track::retime_after in crates/hive-store/src/projections/time/mod.rs"
+        );
+        // And the same events with those of the one agent behind all of the other's, as where an
+        // import reads the file of each after the other.
+        let mut by_agent = log.texts.clone();
+        let of_one = by_agent.remove(2);
+        by_agent.push(of_one);
+        assert_eq!(followed(&by_agent), follower, "whatever came first");
+    }
+
+    #[test]
+    fn the_first_request_of_a_worker_takes_the_time_since_its_start() {
+        let mut log = Log::new();
+        let one = place(1);
+        log.session(0, one);
+        log.called(4, one, (Some("a"), "Agent"), None);
+        let worker = log.worker((5, Source::Hook), one, "w");
+        log.turn(9, one);
+        let first = log.request(12, worker);
+        let (time, _) = rebuilt(&log.texts);
+        assert_eq!(
+            model_of(&time, one.session, [first]),
+            [seconds(7)],
+            "the start of a worker names its session in its data, and is an event of the worker there: Time::take_worker in crates/hive-store/src/projections/time/mod.rs"
+        );
+        // Where the start comes after the request, as one that a hook sends late.
+        let start = log.texts.remove(2);
+        assert_eq!(
+            model_of(&followed(&log.texts), one.session, [first]),
+            [Duration::ZERO],
+            "a request before which nothing is known of its agent takes no time"
+        );
+        log.texts.push(start);
+        assert_eq!(followed(&log.texts), time);
+        check_order_of_arrival(store, Time::default, Time::clone, &log.texts);
+    }
+
+    /// A run that was only imported holds the requests of each agent, and the start and the end of
+    /// each worker, and no call of a tool.
+    #[test]
+    fn a_parent_in_an_import_does_not_count_its_wait_for_its_worker() {
+        let import = |second: u64| (second, Source::TranscriptImport);
+        let mut log = Log::new();
+        let one = place(1);
+        log.session(0, one);
+        log.turn(1, one);
+        let asked = log.request(5, one);
+        let first = log.worker(import(5), one, "first");
+        let second = log.worker(import(5), one, "second");
+        let of_first = log.request(30, first);
+        let of_second = log.request(200, second);
+        log.worker_ended(import(31), first, "first");
+        log.worker_ended(import(201), second, "second");
+        let after = log.request(210, one);
+        let (time, tree) = rebuilt(&log.texts);
+        assert_eq!(
+            model_of(&time, one.session, [asked, of_first, of_second, after]),
+            [4, 25, 195, 9].map(seconds),
+            "the end of a worker that an import wrote stands at the result that its parent waited for: Worker::moments in crates/hive-store/src/projections/time/mod.rs"
+        );
+        assert!(
+            tree.agent(first.agent).is_some(),
+            "the worker is of the tree"
+        );
+        check_order_of_arrival(store, Time::default, Time::clone, &log.texts);
+    }
+
+    #[test]
+    fn the_stop_of_a_worker_that_a_hook_saw_cuts_no_request_of_its_parent() {
+        let mut log = Log::new();
+        let one = place(1);
+        log.session(0, one);
+        // The worker runs in the background, so its parent goes on and waits for nothing.
+        let worker = log.worker((2, Source::Hook), one, "w");
+        log.turn(3, one);
+        log.worker_ended((40, Source::Hook), worker, "w");
+        let after = log.request(43, one);
+        let (time, _) = rebuilt(&log.texts);
+        assert_eq!(
+            model_of(&time, one.session, [after]),
+            [seconds(40)],
+            "a stop that a hook saw is no event of the parent: Time::take_worker in crates/hive-store/src/projections/time/mod.rs"
+        );
+    }
+
+    /// A worker that ended and is taken up again after a night, by hooks and in an import alike: the
+    /// night is none of its model time.
+    #[test]
+    fn a_worker_that_is_taken_up_again_does_not_count_its_pause() {
+        const NIGHT: u64 = 30_000;
+        let one = place(1);
+        for source in [Source::Hook, Source::TranscriptImport] {
+            let mut log = Log::new();
+            log.session(0, one);
+            let worker = log.worker((2, source.clone()), one, "w");
+            let first = log.request(5, worker);
+            log.worker_ended((9, source.clone()), worker, "w");
+            let again = log.request(NIGHT + 8, worker);
+            let then = log.request(NIGHT + 10, worker);
+            let all = [first, again, then];
+            assert_eq!(
+                model_of(&followed(&log.texts), one.session, all),
+                [3, 0, 2].map(seconds),
+                "{source:?}: the end of a worker is an event of the worker and ends its time, and where nothing says what woke it, its next request takes none: Track::pause in crates/hive-store/src/projections/time/mod.rs"
+            );
+            // The events of its parent come late: one of the evening, and the one that woke it.
+            log.request(20, one);
+            log.turn(NIGHT, one);
+            let follower = followed(&log.texts);
+            assert_eq!(
+                model_of(&follower, one.session, all),
+                [3, 8, 2].map(seconds),
+                "{source:?}: the first request of a worker taken up again takes the time since the latest event of the session after its end: Track::retime_after in crates/hive-store/src/projections/time/mod.rs"
+            );
+            // Its second end comes under the id of the first, so the store holds the first alone, and
+            // no event says that it paused once more.
+            log.turn(2 * NIGHT, one);
+            let later = log.request(2 * NIGHT + 8, worker);
+            assert_eq!(
+                model_of(&followed(&log.texts), one.session, [again, later]),
+                [8, NIGHT - 2].map(seconds),
+                "{source:?}: a later pause, which no event marks, counts, as docs/concepts/run.md says"
+            );
+            check_order_of_arrival(store, Time::default, Time::clone, &log.texts);
+        }
+    }
+
+    /// What a drawn event is to the rule of the model time.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Drawn {
+        /// An event of a turn, or a request.
+        Own,
+        /// The start of a worker.
+        Start,
+        /// The end of a worker, with whether an import wrote it.
+        End(bool),
+    }
+
+    /// The model time of a request of an agent at a second, read from the events of its session by
+    /// the words of the rule alone, each the number of its agent, its second and what it is. Agent 0
+    /// is the parent of the others. With it, whether the agent had ended before the request.
+    fn by_the_words(events: &[(usize, u64, Drawn)], of: usize, at: u64) -> (u64, bool) {
+        let started = |worker: usize| events.iter().any(|e| (e.0, e.2) == (worker, Drawn::Start));
+        let is_own = |(agent, _, what): (usize, u64, Drawn)| {
+            agent == of || (of == 0 && what == Drawn::End(true) && started(agent))
+        };
+        let before = || events.iter().copied().filter(|event| event.1 < at);
+        let Some(own) = before().filter(|e| is_own(*e)).map(|e| e.1).max() else {
+            return (0, false);
+        };
+        let ended = before().any(|e| (e.0, e.1) == (of, own) && matches!(e.2, Drawn::End(_)));
+        let from = if ended {
+            before().map(|e| e.1).filter(|second| *second > own).max()
+        } else {
+            Some(own)
+        };
+        (from.map_or(0, |from| at - from), ended)
+    }
+
+    /// Whatever two workers and their parent do in one session, and in whatever order it comes and is
+    /// taken back, each request takes what the words of the rule give it.
+    #[test]
+    fn drawn_workers_that_end_and_go_on_take_the_time_of_the_rule_in_any_order() {
+        const ROUNDS: u64 = 300;
+        let one = place(1);
+        let (mut woken, mut silent) = (0, 0);
+        for round in 0..ROUNDS {
+            let mut state = round;
+            let mut draw = |below: u64| {
+                state = (state.wrapping_mul(6_364_136_223_846_793_005))
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % below
+            };
+            let mut log = Log::new();
+            let worker = |id: &str| Place {
+                agent: AgentId::worker(one.session, &external(id)),
+                ..one
+            };
+            let places = [one, worker("w1"), worker("w2")];
+            let mut events: Vec<(usize, u64, Drawn)> = Vec::new();
+            let mut requests: Vec<Option<Point>> = Vec::new();
+            for (of, id) in [(1, "w1"), (2, "w2")] {
+                let mut source =
+                    || [Source::Hook, Source::TranscriptImport][draw(2) as usize].clone();
+                let (starts, ends) = (source(), source());
+                // One worker in eight has no start, and one in eight no end.
+                if draw(8) > 0 {
+                    let second = draw(6);
+                    log.worker((second, starts), one, id);
+                    events.push((of, second, Drawn::Start));
+                }
+                if draw(8) > 0 {
+                    let second = 3 + draw(9);
+                    let imported = ends == Source::TranscriptImport;
+                    log.worker_ended((second, ends), places[of], id);
+                    events.push((of, second, Drawn::End(imported)));
+                }
+            }
+            requests.resize(events.len(), None);
+            for _ in 0..10 {
+                let (of, second) = (draw(3) as usize, draw(16));
+                let asks = draw(3) > 0;
+                requests.push(if asks {
+                    Some(log.request(second, places[of]))
+                } else {
+                    log.turn(second, places[of]);
+                    None
+                });
+                events.push((of, second, Drawn::Own));
+            }
+            // They come in an order of their own.
+            for last in (1..events.len()).rev() {
+                let other = draw(last as u64 + 1) as usize;
+                events.swap(last, other);
+                requests.swap(last, other);
+                log.texts.swap(last, other);
+            }
+            let mut time = followed(&log.texts);
+            while !events.is_empty() {
+                for (event, request) in events.iter().zip(&requests) {
+                    let Some(request) = request else { continue };
+                    let (want, ended) = by_the_words(&events, event.0, event.1);
+                    woken += u64::from(ended && want > 0);
+                    silent += u64::from(ended && want == 0);
+                    assert_eq!(
+                        model_of(&time, one.session, [*request]),
+                        [seconds(want)],
+                        "round {round}, {event:?} of {events:?}: Track::pause and Track::retime_after in crates/hive-store/src/projections/time/mod.rs"
+                    );
+                }
+                assert_eq!(time, rebuilt(&log.texts).0, "round {round}, {events:?}");
+                let gone: serde_json::Value =
+                    serde_json::from_str(&log.texts.remove(0)).expect("an event is JSON");
+                let id = gone["id"].as_str().and_then(|id| id.parse().ok());
+                time.take_back(id.expect("the id of an event"), None, None);
+                events.remove(0);
+                requests.remove(0);
+            }
+            assert_eq!(time, Time::default(), "round {round}");
+        }
+        assert!(
+            woken > 100 && silent > 100,
+            "the runs hold both: {woken} requests of a worker that something woke, {silent} of one that nothing did"
+        );
+    }
+
+    /// The start and the end of a worker that the import wrote, and then those of its hooks in
+    /// their places, as the store holds the hook's where both came.
+    #[test]
+    fn a_start_and_an_end_that_come_again_are_taken_in_place_of_the_earlier() {
+        let one = place(1);
+        let written = |start: (u64, Source), end: (u64, Source)| {
+            let mut log = Log::new();
+            log.session(0, one);
+            let worker = log.worker(start, one, "w");
+            log.worker_ended(end, worker, "w");
+            let (of_worker, of_parent) = (log.request(10, worker), log.request(30, one));
+            (log, of_worker, of_parent)
+        };
+        let (imported, ..) = written(
+            (3, Source::TranscriptImport),
+            (20, Source::TranscriptImport),
+        );
+        let (hooked, of_worker, of_parent) = written((4, Source::Hook), (19, Source::Hook));
+        let (want, _) = rebuilt(&hooked.texts);
+        assert_eq!(
+            model_of(&want, one.session, [of_worker, of_parent]),
+            [6, 30].map(seconds)
+        );
+        let (mut time, _) = rebuilt(&imported.texts);
+        assert_eq!(
+            model_of(&time, one.session, [of_worker, of_parent]),
+            [7, 10].map(seconds)
+        );
+        let mut again = store();
+        (again.append(hooked.texts[1..3].to_vec())).expect("the store in memory appends");
+        let page = (again.reader())
+            .read(&Scope::All, None, NonZeroUsize::MAX)
+            .expect("the store in memory reads");
+        for entry in &page.entries {
+            assert!(time.replace(entry.event().expect("an event")));
+        }
+        assert_eq!(
+            time, want,
+            "what the earlier start and end gave is taken back: Time::take_back in crates/hive-store/src/projections/time/mod.rs"
+        );
+        let kept = time.kept();
+        assert_eq!((kept.sessions, kept.events), (1, 5));
+        time.forget_sessions(&BTreeSet::from([one.session]));
+        assert_eq!(time, Time::default(), "and goes with its session");
+    }
+
+    /// An event is found by its id alone where what comes in its place names neither its session nor
+    /// its agent, and what is left is what the others give: the start of a session goes, and the
+    /// workers reported in it stay.
+    #[test]
+    fn each_event_that_is_taken_back_leaves_what_the_others_give() {
+        let mut log = Log::new();
+        let one = place(1);
+        log.session(0, one);
+        let first = log.worker((2, Source::TranscriptImport), one, "first");
+        let second = log.worker((3, Source::Hook), one, "second");
+        log.worker_ended((9, Source::TranscriptImport), first, "first");
+        log.turn(5, first);
+        log.request(8, first);
+        log.request(11, second);
+        log.worker_ended((12, Source::Hook), second, "second");
+        log.request(20, one);
+        let (mut time, _) = rebuilt(&log.texts);
+        while !log.texts.is_empty() {
+            let text = log.texts.remove(0);
+            let gone: serde_json::Value = serde_json::from_str(&text).expect("an event is JSON");
+            let id = gone["id"].as_str().and_then(|id| id.parse().ok());
+            time.take_back(id.expect("the id of an event"), None, None);
+            assert_eq!(
+                time,
+                rebuilt(&log.texts).0,
+                "with {} left: Time::take_back in crates/hive-store/src/projections/time/mod.rs",
+                log.texts.len()
+            );
+        }
+        assert_eq!(time, Time::default());
     }
 
     #[test]
@@ -1653,16 +2342,7 @@ mod tests {
             .map(|index: usize| log.texts[index].clone())
             .to_vec();
         // A follower takes the events one at a time, in the order in which they were written.
-        let mut follower = Time::default();
-        let mut store = store();
-        let mut reached: Option<Position> = None;
-        for text in &log.texts {
-            store
-                .append(vec![text.clone()])
-                .expect("the store in memory appends");
-            reached = catch_up(&mut follower, &store.reader(), reached.as_ref())
-                .expect("the store in memory reads");
-        }
+        let follower = followed(&log.texts);
         let (in_time, _) = rebuilt(&in_order);
         assert_eq!(
             follower, in_time,
