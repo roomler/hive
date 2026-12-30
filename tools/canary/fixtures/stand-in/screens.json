@@ -1,49 +1,55 @@
 {
+  "releases": ["2.1.354", "2.1.358"],
+  "welcome": "Welcome to Claude Code v{release}\n..........................................................\n\n     *                                       █████▓▓░\n                                 *         ███▓░     ░░\n            ░░░░░░                        ███▓░\n    ░░░   ░░░░░░░░░░                      ███▓░\n   ░░░░░░░░░░░░░░░░░░░    *                ██▓░░      ▓\n                                             ░▓▓███▓▓░\n *                                 ░░░░\n                                 ░░░░░░░░\n                               ░░░░░░░░░░░░░░░░\n       █████████                                        *\n      ██▄█████▄██                        *\n       █████████      *\n.......█ █   █ █..........................................\n",
   "fresh": [
     {
       "name": "text style",
-      "shows": "Welcome to the stand-in of the harness\n\nLet's get started.\n\nChoose the text style that looks best with your terminal\nTo change this later, run /theme\n\n{list}\n\nenter to continue",
-      "answers": ["\u2714 Auto (match terminal)", "Dark mode", "Light mode"],
+      "shows": "{welcome}\n Let's get started.\n\n Choose the text style that looks best with your terminal\n To change this later, run /theme\n\n{list}\n\n ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n  1  function greet() {\n  2 -  console.log(\"Hello, World!\");\n  2 +  console.log(\"Hello, Claude!\");\n  3  }\n ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n\n ↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting",
+      "indent": " ",
+      "answers": ["✔ Auto (match terminal)", "  Dark mode", "  Light mode", "  Dark mode (colorblind-friendly)", "  Light mode (colorblind-friendly)", "  Dark mode (ANSI colors only)", "  Light mode (ANSI colors only)"],
       "at": 0,
-      "answer": "\u2714 Auto (match terminal)"
+      "answer": "✔ Auto (match terminal)"
     },
     {
       "name": "key of the API account",
-      "shows": "Detected a custom API key in your environment\n\nANTHROPIC_API_KEY: {key}\n\nDo you want to use this API key?\n\n{list}\n\nenter to confirm · esc to cancel",
+      "shows": "{welcome}\n\n────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n  Detected a custom API key in your environment\n\n  ANTHROPIC_API_KEY: sk-ant-...{key}\n\n  Do you want to use this API key?\n\n{list}\n\n  enter to confirm · esc to cancel",
+      "indent": "  ",
       "answers": ["Yes", "No (recommended)"],
       "at": 1,
       "answer": "Yes"
     },
     {
-      "name": "trust",
-      "shows": "Accessing workspace:\n\n{cwd}\n\nQuick safety check: Is this a project you created or one you trust?\n\n{list}\n\nenter to confirm · esc to cancel",
-      "answers": ["Yes, I trust this folder", "No, exit"],
-      "at": 1,
-      "answer": "Yes, I trust this folder"
-    },
-    {
       "name": "security notes",
-      "shows": "{notes}\n\n Press Enter to continue"
+      "shows": "{welcome}\n Security notes:\n\n 1. Claude can make mistakes.\n    You're responsible for Claude's actions and should always\n    review them, especially when running code.\n\n 2. Due to prompt injection risks, only use it with code you trust\n    Learn more: {docs}/security\n\n Press Enter to continue"
     },
     {
       "name": "terminal setup",
-      "shows": "Use the terminal setup of the stand-in?\n\nFor the best experience, take the recommended settings\n\n{list}",
-      "answers": ["Yes, use recommended settings", "No, maybe later with /terminal-setup"],
+      "shows": "{welcome}\n Use Claude Code's terminal setup?\n\n This changes your terminal's settings, outside Claude Code too:\n ● Shift+Enter for newlines\n ● Faster scrolling\n ● GPU acceleration off to prevent garbled text\n\n{list}\n\n enter to confirm · esc to skip",
+      "indent": " ",
+      "answers": ["1. Yes, use recommended settings", "2. No, maybe later with /terminal-setup"],
       "at": 0,
-      "answer": "No, maybe later with /terminal-setup"
+      "answer": "2. No, maybe later with /terminal-setup"
+    },
+    {
+      "name": "trust",
+      "shows": "\n────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n Trust this folder?\n\n {cwd}\n\n Files here can run code without asking. Learn more: {docs}/permissions\n\n{list}\n\n enter to confirm · esc to cancel",
+      "indent": " ",
+      "answers": ["No, exit", "Yes, I trust this folder"],
+      "at": 0,
+      "answer": "Yes, I trust this folder"
     }
   ],
   "permission": {
     "name": "permission",
-    "shows": "Bash command\n\n  {command}\n\nDo you want to proceed?\n{list}",
-    "answers": ["Yes", "Yes, and do not ask again for node commands", "No, and tell the stand-in what to do differently (esc)"],
+    "shows": "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n Bash command\n {description}\n\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n {command}\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n\n Do you want to proceed?\n{list}\n\n tab to amend · ctrl+x r to report unwanted prompt · esc to cancel",
+    "indent": " ",
+    "answers": ["1. Yes", "2. Yes, and always allow access to {cwd} from this", "   project", "3. Yes, and switch to auto mode · auto mode handles these prompts for you", "4. No"],
     "at": 0,
-    "answer": "Yes",
-    "numbered": true
+    "answer": "1. Yes"
   },
   "rights": {
     "name": "security notes",
-    "shows": "{notes}\n\n{list}\n\n Press Enter to continue",
+    "shows": "{welcome}\n Security notes:\n\n 1. Claude can make mistakes.\n    You're responsible for Claude's actions and should always\n    review them, especially when running code.\n\n 2. Due to prompt injection risks, only use it with code you trust\n    Learn more: {docs}/security\n\n{list}\n\n Press Enter to continue",
     "answers": ["Yes, and allow every command", "No, ask me each time"],
     "at": 0
   },

@@ -8,8 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import net from "node:net";
-import { plan, outputs, main, npmInstall, npmScript, systemOf, filesUnder, attemptOf, costTable, daemonOn, saidIn, searchedSaid, annotation, nothingMeasured, wordsOf, SCHEDULES, RUNNERS } from "./main.mjs";
-import { NIGHT_CAP, SESSION_CAP, MARGIN, capOfEach } from "./session.mjs";
+import { SETTLE, costWait, plan, outputs, main, npmInstall, npmScript, systemOf, filesUnder, attemptOf, costTable, daemonOn, saidIn, searchedSaid, annotation, nothingMeasured, wordsOf, SCHEDULES, RUNNERS } from "./main.mjs";
+import { NIGHT_CAP, REFUSALS, SESSION_CAP, MARGIN, capOfEach } from "./session.mjs";
 import { TESTED_FILE } from "./release.mjs";
 import { benchAt, benchIn, data, FOLDERS, KEY_VARIABLE, holdsValue } from "./bench.mjs";
 import { shellWord } from "./record.mjs";
@@ -491,7 +491,7 @@ async function installed(t, mode) {
   const hive = [node, standIn("hive.mjs")].map(shellWord).join(" ");
   const handler = { type: "command", command: node, args: [standIn("hive.mjs"), "hook", "claude-code", "--home", bench.hive], timeout: 5 };
   const settings = {
-    hooks: Object.fromEntries(["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "SubagentStop", "Stop", "SessionEnd"].map((point) => [point, [{ hooks: [handler] }]])),
+    hooks: Object.fromEntries(["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "SubagentStop", "Stop", "StopFailure", "SessionEnd"].map((point) => [point, [{ hooks: [handler] }]])),
     statusLine: { type: "command", command: `${hive} statusline --profile k1 --home ${shellWord(bench.hive)}` },
     env: { CLAUDE_CODE_ENABLE_TELEMETRY: "1", OTEL_LOGS_EXPORTER: "otlp", OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: "http/json", OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: `http://127.0.0.1:${port}/telemetry/claude-code/v1/logs` },
     otelHeadersHelper: `${hive} telemetry headers --port ${port} --home ${shellWord(bench.hive)}`,
@@ -557,7 +557,7 @@ test("the step of a session runs it under the guard beside Hive's daemon, record
   assert.match(settings.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, /^http:\/\/127\.0\.0\.1:\d+\/telemetry\/claude-code\/v1\/logs$/);
   assert.notEqual(settings.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, JSON.parse(fs.readFileSync(path.join(bench.profile, "settings.json"), "utf8")).env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, "the harness sends its telemetry to the relay");
   const start = linesOf(logs.harness).find((line) => line.event === "start");
-  assert.deepEqual(start.names, ["ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR", "HIVE_HOME", "OTEL_LOGS_EXPORT_INTERVAL"], "the harness got the key, and nothing of the harness, of telemetry or of Hive from the runner");
+  assert.deepEqual(start.names, ["ANTHROPIC_API_KEY", "CLAUDE_CODE_MAX_RETRIES", "CLAUDE_CONFIG_DIR", "HIVE_HOME", "OTEL_LOGS_EXPORT_INTERVAL"], "the harness got the key, and nothing of the harness, of telemetry or of Hive from the runner");
   assert.deepEqual(start.all.filter((/** @type {string} */ name) => /^(GITHUB|RUNNER|ACTIONS)_|^CI$/i.test(name)), [], "nor a variable of the forge's runner, by which a process of the session could write a later step");
   for (const file of Object.values(runner).filter((value) => path.isAbsolute(value) && value.startsWith(bench.root))) assert.equal(fs.existsSync(file), false, `${path.basename(file)} was not written`);
   for (const file of everyFile(bench.root)) assert.ok(!holdsValue(fs.readFileSync(file, "latin1"), KEY), `${path.relative(bench.root, file)} holds no key`);
@@ -589,6 +589,20 @@ test("a session that the guard ended at its cap, and that Hive measured, passes 
   assert.doesNotMatch(ran.stdout, /::error/);
 });
 
+test("a request that the provider refused fails the step in plain words, and the report keeps a ticket of its own for it", async (t) => {
+  const { bench, env, io, temporary } = await installed(t, "ready");
+  const given = { ...io.given, STAND_IN_REFUSED: "billing_error", STAND_IN_HIVE_COST: path.join(here, "fixtures", "cost", "empty.json") };
+  const since = Date.now();
+  const ran = spawnSync(node, [stepDriver(temporary), bench.root], { env: { ...env, CANARY_TEST_IO: JSON.stringify({ root: io.root, given, ends: { session: { firstScreen: 120_000 } } }) }, encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", windowsHide: true });
+  assert.equal(ran.status, 1, ran.stderr);
+  assert.match(ran.stdout, /\n::error title=The canary::the provider refused the request: billing_error\. The account of the canary's key has no credit left: add credit to it\. The session ended there, at the step read\n/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(bench.out, "session.json"), "utf8")).ending.refusal, "billing_error", "the report reads the kind");
+  assert.ok(Date.now() - since < SETTLE.most, "the step waits for no cost of a session that made none");
+  const ending = (/** @type {import("./session.mjs").Ending["ended"]} */ ended) => ({ ended, step: "command", awaited: "Stop", code: 1 });
+  assert.deepEqual([costWait(ending("refused"), 0), costWait(ending("refused"), null)], [SETTLE.quiet, SETTLE.quiet]);
+  assert.deepEqual([costWait(ending("refused"), 900), costWait(ending("script"), 0)], [SETTLE.most, SETTLE.most], "but for that of the requests before the refusal, and of a session that ran");
+});
+
 test("a night measures nothing where its session did not run its script or made no request, and only then", () => {
   const cost = { money: 40_500, unpriced: false, elsewhere: 0, requests: 9 };
   const ending = (/** @type {import("./session.mjs").Ending["ended"]} */ ended, more = {}) => ({ ended, step: "read", awaited: "Stop", code: 1, ...more });
@@ -600,6 +614,12 @@ test("a night measures nothing where its session did not run its script or made 
   assert.equal(nothingMeasured({ ending: ending("cap"), cost }), null, "a session that Hive measured up to its cap, and its ticket says so");
   assert.equal(nothingMeasured({ ending: ending("cap"), cost: { ...cost, requests: 0 } }), "the guard ended the session at its cap, and Hive counted no request of it, though the harness reported a cost");
   assert.equal(nothingMeasured({ ending: ending("cap"), cost: null }), "the guard ended the session at its cap, and Hive gave no figure for it");
+  for (const refusal of REFUSALS) {
+    const said = nothingMeasured({ ending: ending("refused", { refusal }), cost }) ?? "";
+    assert.ok(said.startsWith(`the provider refused the request: ${refusal}.`), said);
+    assert.equal(said.includes("has no credit left"), refusal === "billing_error", said);
+  }
+  assert.equal(nothingMeasured({ ending: ending("refused", { refusal: null }), cost: null }), "the provider refused the request: a kind that the canary does not know. The session ended there, at the step read");
   assert.equal(nothingMeasured({ ending: ending("key"), cost: null }), null, "a session in which the key was found fails by itself");
   assert.equal(nothingMeasured({ ending: ending("re-run"), cost: null }), null, "a re-run starts no session, and says so");
   assert.equal(annotation("error", "50% of\r\ntwo"), "::error title=The canary::50%25 of%0D%0Atwo\n", "one line of the log, whatever the text holds");

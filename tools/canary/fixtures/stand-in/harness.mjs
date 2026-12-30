@@ -21,8 +21,11 @@
 // milliseconds, the PreToolUse of that command runs that long after its question shows, while the
 // question waits. Where STAND_IN_DRAW_LATE names a count of milliseconds,
 // a list shows its pointer at the next answer only that long after an arrow moved it, with
-// STAND_IN_MOVES=1 a row below a list moves all the while, and with STAND_IN_STUCK=1 no arrow moves its
-// pointer. Where STAND_IN_REDRAW names a screen of the start, it shows that screen again
+// STAND_IN_MOVES=1 a row of the picture above it moves all the while, and with STAND_IN_STUCK=1 no arrow
+// moves its pointer. Where STAND_IN_DEAF_FOR names a count of milliseconds, the question of a permission drops
+// each key for that long after it shows, as the harness does. Where STAND_IN_REFUSED names a kind, the
+// provider refuses each request: a prompt ends at the hook `StopFailure` with that kind, and never at `Stop`.
+// Where STAND_IN_REDRAW names a screen of the start, it shows that screen again
 // once it is answered, and waits for its answer again. Where STAND_IN_EXIT names a code, it ends
 // by itself with that code once its hook of SessionStart has run, as a harness that ends in the
 // middle of a session does, and the pseudo-terminal passes the code on. A prompt that
@@ -53,15 +56,12 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { textOf } from "./shows.mjs";
+import { filled, screens, textOf } from "./shows.mjs";
 
-const here = path.dirname(fileURLToPath(import.meta.url));
 const mode = process.env.STAND_IN_MODE ?? "script";
 const log = (/** @type {object} */ line) => {
   if (process.env.STAND_IN_LOG) fs.appendFileSync(process.env.STAND_IN_LOG, `${JSON.stringify(line)}\n`);
 };
-const screens = JSON.parse(fs.readFileSync(path.join(here, "screens.json"), "utf8"));
 const args = process.argv.slice(2);
 const settingsAt = args.indexOf("--settings");
 const settings = settingsAt >= 0 ? JSON.parse(fs.readFileSync(args[settingsAt + 1], "utf8")) : {};
@@ -72,6 +72,9 @@ const profile = process.env.CLAUDE_CONFIG_DIR ?? "";
 const transcript = path.join(profile, "projects", cwd.replace(/[^A-Za-z0-9]/g, "-"), `${SESSION}.jsonl`);
 const key = process.env.ANTHROPIC_API_KEY ?? "";
 const command = process.env.STAND_IN_COMMAND ?? "node --version";
+const description = "Print the version";
+const deafFor = Number(process.env.STAND_IN_DEAF_FOR ?? "0");
+const refused = process.env.STAND_IN_REFUSED ?? "";
 const allowed = process.env.STAND_IN_ALLOWED === "1";
 const again = process.env.STAND_IN_AGAIN ?? "";
 const againAt = process.env.STAND_IN_AGAIN_AT ?? "post";
@@ -95,11 +98,11 @@ const say = (/** @type {string} */ text) => {
   process.stdout.write(text);
 };
 
-// A screen, with `{key}`, `{cwd}` and `{command}` filled in; the key shows only its last characters.
+// A screen with what differs from session to session; the key shows only its last characters.
 // Over a screen that was drawn before, only the letters that differ are written, each run of them
 // after a move of the cursor to its place, so that a word may miss the letters that stood there.
 const draw = (/** @type {string} */ text) => {
-  const rows = text.replace("{key}", () => `sk-...${key.slice(-8)}`).replace("{cwd}", () => cwd).replace("{command}", () => command).split("\n");
+  const rows = filled(text, { release: screens.releases[1], key, cwd, command, description }).split("\n");
   let out = last === null ? "\x1b[2J\x1b[H\x1b]0;stand-in\x07" : "";
   const before = last ?? [];
   for (let row = 0; row < Math.max(rows.length, before.length); row++) {
@@ -156,13 +159,19 @@ const answered = async (screen, fill = (text) => text) => {
   const answers = screen.answers ?? [];
   let at = screen.at ?? 0;
   let sequence = "";
+  // A star that goes along the third row, which the picture of the welcome leaves empty, and is never where it was.
   let turn = 0;
-  const moving = moves && answers.length > 0 ? setInterval(() => process.stdout.write(`\x1b7\x1b[39;1H${"|/-\\"[turn++ % 4]}\x1b8`), 50) : undefined;
+  const moving = moves && screen.shows.startsWith("{welcome}") ? setInterval(() => process.stdout.write(`\x1b7\x1b[3;1H\x1b[K\x1b[3;${1 + (turn++ % 97)}H*\x1b8`), 50) : undefined;
+  const since = Date.now();
   await take((char) => {
     sequence += char;
     if (sequence === "\x1b" || sequence === "\x1b[") return false;
     const pressed = sequence;
     sequence = "";
+    if (screen.name === "permission" && Date.now() - since < deafFor) {
+      log({ event: "dropped", screen: screen.name });
+      return false;
+    }
     log({ event: "key", screen: screen.name, key: pressed === "\r" ? "enter" : pressed === "\x1b[A" ? "up" : pressed === "\x1b[B" ? "down" : "other" });
     const moved = answers.length === 0 ? 0 : pressed === "\x1b[A" ? -1 : pressed === "\x1b[B" ? 1 : 0;
     if (moved !== 0) {
@@ -181,7 +190,7 @@ const answered = async (screen, fill = (text) => text) => {
     return false;
   });
   clearInterval(moving);
-  if (moves) process.stdout.write("\x1b7\x1b[39;1H\x1b[K\x1b8");
+  if (moves) process.stdout.write("\x1b7\x1b[3;1H\x1b[K\x1b8");
 };
 const line = async () => {
   let typed = "";
@@ -343,15 +352,20 @@ if (mode === "spin") {
     transcribed([{ type: "user", message: { role: "user", content: prompt } }]);
     if (mode === "leak") transcribed([{ type: "system", subtype: "stand_in_note", content: Buffer.from(`key=${key}`).toString("base64") }]);
     say("* working\r\n");
+    if (refused !== "") {
+      say("API Error\r\n> ");
+      await hook("StopFailure", { error: refused });
+      continue;
+    }
     if (prompt.includes("node --version")) {
-      const call = { tool_name: "Bash", tool_input: { command }, tool_use_id: "toolu_standin_1" };
+      const call = { tool_name: "Bash", tool_input: { command, description }, tool_use_id: "toolu_standin_1" };
       // The question of the second command, before the line of its PreToolUse, which a hook that
       // does not hold the harness writes late or never.
       const askAgain = async () => {
         const fill = (/** @type {string} */ text) => text.replace("{command}", () => again);
         draw(fill(textOf(screens.permission)));
         log({ event: "asked again" });
-        const lateCall = late === null ? null : setTimeout(() => void hook("PreToolUse", { tool_name: "Bash", tool_input: { command: again }, tool_use_id: "toolu_standin_3" }), late);
+        const lateCall = late === null ? null : setTimeout(() => void hook("PreToolUse", { tool_name: "Bash", tool_input: { command: again, description }, tool_use_id: "toolu_standin_3" }), late);
         await answered(screens.permission, fill);
         if (lateCall) clearTimeout(lateCall);
       };
