@@ -805,8 +805,7 @@ fn the_coordinator_reads_what_nobody_could_hold_the_worker_to() {
     let files = |desk: &mut Desk| desk.unread = &[UNREAD, ".hive/project.toml", UNREAD];
     let session = "The account of this session is not known, so the worker was not held to";
     let above = "A run above this one is not known, so the worker was not held to a budget that it may have.";
-    let check =
-        "`hive check`, run in the folder of the project, shows every problem with its line.";
+    let check = "`hive check`, run in the folder of the project, shows every problem of a file that does not load there, with its line.";
     let unread = format!(
         "The project file group/.hive/project.toml does not load: expected a name (line 3). So the worker was held to no account and no budget that it says, to no list of accounts above it, and maybe to no budget above it either. The person corrects the file: {check}"
     );
@@ -915,6 +914,28 @@ fn the_coordinator_reads_what_nobody_could_hold_the_worker_to() {
     assert!(both.starts_with(says), "{both}");
     let says = " a\\u{202e}/project.toml: it is\\u{7} shut. home/projects: it could not be listed.";
     assert!(both.ends_with(says), "{both}");
+    // A folder keeps its name, also where a word in it is one that the sentence writes otherwise.
+    let sea = "Salt and The Sea/.hive/project.toml";
+    for (beside, says) in [
+        (None, format!("The project file {sea} does not read, so")),
+        (
+            Some("home/projects"),
+            format!(
+                "The project file {sea} and the project files in home/projects do not read, so"
+            ),
+        ),
+        (
+            Some("b/project.toml"),
+            format!("The project files {sea} and b/project.toml do not read, so"),
+        ),
+    ] {
+        let files: Vec<_> = (std::iter::once(sea).chain(beside))
+            .map(|file| (file, Code::Unreadable, "it is shut"))
+            .collect();
+        let said = shut(files.leak());
+        assert!(said.starts_with(&says), "{said}");
+        assert!(said.contains(&format!(" {sea}: it is shut.")), "{said}");
+    }
     // Beside a file in which something is wrong, each is said with its reason, and where the person sees it all.
     let mixed = shut(&[
         ("a/project.toml", Code::Unreadable, "it is shut"),
@@ -923,7 +944,7 @@ fn the_coordinator_reads_what_nobody_could_hold_the_worker_to() {
     let says = "The project file a/project.toml does not load: it is shut. The project file b/project.toml does not load: expected a name (line ";
     assert!(mixed.starts_with(says), "{mixed}");
     assert!(
-        mixed.ends_with("shows every problem with its line."),
+        mixed.ends_with("shows every problem of a file that does not load there, with its line."),
         "{mixed}"
     );
     // A refusal is of what is known, and no worker starts by it.
@@ -1892,7 +1913,7 @@ fn a_worker_whose_routes_nobody_knows_waits_at_enforce_and_reads_the_file() {
     // Where that file is there and does not load, the words say what is wrong with it.
     unknown.unread = &["tree/.hive/project.toml"];
     let told = words(&unknown.some()).to_owned();
-    let says = "which rule holds this work. The project file tree/.hive/project.toml does not load: expected a name (line 3). `hive check`, run in the folder of the project, shows every problem with its line. Tell the person, who mends it. ";
+    let says = "which rule holds this work. The project file tree/.hive/project.toml does not load: expected a name (line 3). `hive check`, run in the folder of the project, shows every problem of a file that does not load there, with its line. Tell the person, who mends it. ";
     assert!(told.contains(says), "{told}");
     unknown.unread = &[];
     // Two clones disagree. The words name both files and what the one says otherwise than the other, once.

@@ -400,7 +400,7 @@ fn in_shadow_a_launch_that_a_budget_holds_is_refused_with_what_to_write() {
     let no = Desk::budget(Level::Shadow, 0, 0).refused();
     assert_eq!(
         no.words,
-        "Hive launches nothing here: the budget of the project's day holds this session, and nothing would keep it to it. The router of this home works in shadow, where no budget is asked, neither before a launch nor before a worker. You can write these two lines into the file rules.toml in the home of Hive, or change the level that it names, and launch this again:\n[router]\nlevel = \"advise\"\nAt that level a budget lowers the tier of a launch where a lower one fits, one that is reached refuses the start, and the session gets what is left as its cap. Or you take away what holds it. That stands in acme/.hive/project.toml."
+        "Hive launches nothing here: the budget of the project's day holds this session, and nothing would keep it to it. The router of this home works in shadow, where no budget is asked, neither before a launch nor before a worker. You can write a line [router] and right below it a line level = \"advise\" into the file rules.toml in the home of Hive, or change the level that it names there, and launch this again. At that level a budget lowers the tier of a launch where a lower one fits, one that is reached refuses the start, and the session gets what is left as its cap. Or you take away what holds it. That stands in acme/.hive/project.toml."
     );
     assert_eq!((no.record, no.since), (None, None));
     let of_run = Desk {
@@ -727,7 +727,7 @@ const ID: &str = "id = \"019a3c00-0000-7000-8000-000000000001\"\nname = \"shop\"
 fn a_launch_that_a_file_which_does_not_load_stops_says_what_is_wrong_with_it() {
     let file = PathBuf::from("shop").join(".hive").join("project.toml");
     let file = file.display();
-    let check = "`hive check`, run in the folder of the project, shows every problem with its line. Once that is mended you can launch it again.";
+    let check = "`hive check`, run in the folder of the project, shows every problem of a file that does not load there, with its line. Once that is mended you can launch it again.";
     let one = problems_of(&format!("{ID}[limits]\nbudget_per_day_usd = \"many\"\n"));
     let wrong = "expected an amount of US dollars, as 40, 0.3 or \"0.30\" (line 4)";
     let says = format!("The project file {file} does not load: {wrong}. {check}");
@@ -756,7 +756,7 @@ fn a_launch_that_a_file_which_does_not_load_stops_says_what_is_wrong_with_it() {
             words.contains(&format!(" (line 4){more} {check}")),
             "{words}"
         );
-        assert_eq!(words.matches("does not load").count(), 1, "{words}");
+        assert_eq!(words.matches("does not load: ").count(), 1, "{words}");
     }
     let many = vec!["\"x\""; 150].join(", ");
     let words = words_of(
@@ -779,54 +779,94 @@ fn a_launch_that_a_file_which_does_not_load_stops_says_what_is_wrong_with_it() {
     assert!(words.contains(says), "{words}");
 }
 
+/// The problems for which a launch of the project of [`ID`] in the checkout `own` is refused where each of `clones`
+/// holds a project file of this text, as the daemon finds them.
+fn of_clones(clones: &[(&str, &str)], own: &str) -> Vec<Problem> {
+    let memory = Memory::new();
+    let root = |name: &str| Root::Repository(PathBuf::from(name));
+    let mut roots = vec![Root::Home(PathBuf::from("home"))];
+    for (clone, text) in clones {
+        let file = PathBuf::from(clone).join(".hive").join("project.toml");
+        memory.write(&file, text.as_bytes());
+        roots.push(root(clone));
+    }
+    let snapshot = load(&every(), &roots, &memory);
+    let project = "019a3c00-0000-7000-8000-000000000001"
+        .parse()
+        .expect("an id");
+    let unread = limited(&snapshot, project, Some(&Origin::Root(root(own))));
+    unread.expect_err("nobody knows the limits").problems
+}
+
 /// `hive check` reads the home and one checkout. So a refusal does not send the person there for what two clones
 /// disagree about, nor for a checkout that is not loaded yet, nor for a file that nobody may open.
 #[test]
 fn a_refusal_names_hive_check_only_where_it_shows_what_is_wrong() {
     let ends = "Once that is mended you can launch it again.";
-    let memory = Memory::new();
-    let root = |name: &str| Root::Repository(PathBuf::from(name));
-    for (clone, name) in [("shop", "shop"), ("other", "store")] {
-        let file = PathBuf::from(clone).join(".hive").join("project.toml");
-        memory.write(
-            &file,
-            format!(
-                "# {clone}\n{}",
-                ID.replace("\"shop\"", &format!("\"{name}\""))
-            )
-            .as_bytes(),
-        );
-    }
-    let roots = [
-        Root::Home(PathBuf::from("home")),
-        root("shop"),
-        root("other"),
-    ];
-    let snapshot = load(&every(), &roots, &memory);
-    let of = |root: Root| {
-        let project = "019a3c00-0000-7000-8000-000000000001"
-            .parse()
-            .expect("an id");
-        let unread = limited(&snapshot, project, Some(&Origin::Root(root)));
-        words_of(&unread.expect_err("nobody knows the limits").problems, None)
-    };
-    let (two, away) = (of(root("shop")), of(root("away")));
+    let own = format!("#\n{ID}");
+    let renamed = own.replace("\"shop\"", "\"store\"");
+    let clones = [("shop", own.as_str()), ("other", renamed.as_str())];
+    let two = of_clones(&clones, "shop");
+    let away = words_of(&of_clones(&clones, "away"), None);
+    // Two projects at one path have the code of a tag that is written twice, and each of their files loads.
+    let another = own.replace("000000000001", "000000000002");
+    let one_path = of_clones(&[("shop", &own), ("other", &another)], "shop");
     assert!(
-        two.contains("is left out of the tree of the projects: "),
-        "{two}"
+        one_path.iter().any(|one| one.code == Code::DuplicateName),
+        "{one_path:?}"
     );
-    // Each at the line that disagrees.
-    assert!(two.contains(&format!(" (line 2). {ends}")), "{two}");
+    // Each at the line that disagrees. A launch that waits says the same behind its reason.
+    let mut disagree = Vec::new();
+    for (problems, line) in [(two, 2), (one_path, 3)] {
+        for waits in [None, Some(&Why::Disagree)] {
+            let words = words_of(&problems, waits);
+            let left_out = words.matches("is left out of the tree of the projects: ");
+            assert_eq!(left_out.count(), problems.len(), "{words}");
+            assert!(!words.contains("does not load"), "{words}");
+            let says = format!(" (line {line}). {ends}");
+            assert!(words.contains(&says), "{words}");
+            disagree.push(words);
+        }
+    }
     assert!(
         away.contains(" is not loaded, so nobody knows what its project file says. "),
         "{away}"
     );
     let shut = "the file could not be read: permission denied";
     let shut = words_of(&[Problem::error(FILE, 1, 1, Code::Unreadable, shut)], None);
-    for words in [two, away, shut] {
+    for words in disagree.into_iter().chain([away, shut]) {
         assert!(!words.contains("hive check"), "{words}");
         assert!(words.ends_with(ends), "{words}");
     }
+    // Where the checkout has a mistake as well, that command shows this one alone, and the words promise no more.
+    let wrong = format!("{ID}[limits]\nbudget_per_day_usd = \"many\"\n");
+    let beside = [("shop", wrong.as_str()), ("one", &own), ("two", &renamed)];
+    let beside = of_clones(&beside, "shop");
+    let check = " `hive check`, run in the folder of the project, shows every problem of a file that does not load there, with its line.";
+    for waits in [None, Some(&Why::Disagree)] {
+        let words = words_of(&beside, waits);
+        assert_eq!(words.matches("left out of the tree").count(), 1, "{words}");
+        assert_eq!(words.matches("does not load: ").count(), 1, "{words}");
+        assert!(
+            words.ends_with(&format!(" (line 4).{check} {ends}")),
+            "{words}"
+        );
+    }
+}
+
+/// A launch that waits since its checkout declares no project says what is wrong with the file, also where a tag that
+/// is written twice is all of it.
+#[test]
+fn a_launch_that_waits_says_the_line_of_a_tag_that_is_written_twice() {
+    let twice = problems_of(&format!("{ID}tags = [\"a\", \"a\"]\n"));
+    let file = twice[0].file.clone();
+    let why = Why::Unknown { file: file.clone() };
+    assert_eq!(
+        words_of(&twice, Some(&why)),
+        format!(
+            "Hive launches nothing here yet: {why}, so nobody knows which rule holds this work. The project file {file} is left out of the tree of the projects: each tag of `tags` is written once (line 3). Once that is mended you can launch it again."
+        )
+    );
 }
 
 /// Each place of a project file from which a message is made holds a text that nobody may read in a refusal.

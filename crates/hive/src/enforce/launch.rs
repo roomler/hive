@@ -408,6 +408,9 @@ impl Asks<'_> {
     }
 
     /// The refusal of a launch that a budget holds while the router asks none.
+    ///
+    /// It names the two lines for the file of rules without a line break: each surface writes one in a refusal as
+    /// its escape, and who copied that would have a file that does not read.
     fn in_shadow(&self, holding: &Holding) -> NoLaunch {
         let budgets = self.budgets(holding);
         let (hold, them) = if budgets.len() == 1 {
@@ -421,7 +424,7 @@ impl Asks<'_> {
         files.sort_unstable();
         files.dedup();
         NoLaunch::saying(format!(
-            "Hive launches nothing here: {} {hold} this session, and nothing would keep it to {them}. The router of this home works in shadow, where no budget is asked, neither before a launch nor before a worker. You can write these two lines into the file {FILE} in the home of Hive, or change the level that it names, and launch this again:\n[router]\nlevel = \"advise\"\nAt that level a budget lowers the tier of a launch where a lower one fits, one that is reached refuses the start, and the session gets what is left as its cap. Or you take away what holds it.{}",
+            "Hive launches nothing here: {} {hold} this session, and nothing would keep it to {them}. The router of this home works in shadow, where no budget is asked, neither before a launch nor before a worker. You can write a line [router] and right below it a line level = \"advise\" into the file {FILE} in the home of Hive, or change the level that it names there, and launch this again. At that level a budget lowers the tier of a launch where a lower one fits, one that is reached refuses the start, and the session gets what is left as its cap. Or you take away what holds it.{}",
             budgets.join(" and "),
             stands("That stands in", &files),
         ))
@@ -656,16 +659,14 @@ impl Asks<'_> {
 
     /// The refusal of a launch while the files of the project make it wait.
     fn waits_for_files(&self, why: &Why) -> NoLaunch {
-        // The reason names a project file from which nothing was read, and the limits say why.
-        let unread = match self.known.limits.line {
-            Line::Unread { problems, .. } => apart(problems).1,
-            Line::Read(_) => Vec::new(),
+        // The reason names a project file from which nothing was read, or says that files disagree, and the limits
+        // say what is wrong with each.
+        let each = match self.known.limits.line {
+            Line::Unread { problems, .. } => of_files(problems),
+            Line::Read(_) => String::new(),
         };
-        let check = check(&unread);
-        let unread = not_loaded(&unread);
-        let unread: String = unread.iter().map(|one| format!(" {one}")).collect();
         NoLaunch::saying(format!(
-            "Hive launches nothing here yet: {why}, so nobody knows which rule holds this work.{unread}{check} Once that is mended you can launch it again."
+            "Hive launches nothing here yet: {why}, so nobody knows which rule holds this work.{each} Once that is mended you can launch it again."
         ))
     }
 
@@ -711,14 +712,20 @@ fn bound_of(one: &LeftOut) -> Option<&Bound> {
 /// The refusal of a launch that a file which does not load may hold. It says what is wrong with each file,
 /// so that the person can mend it without a second look elsewhere.
 fn unread(problems: &[Problem]) -> NoLaunch {
+    NoLaunch::saying(format!(
+        "Hive launches nothing here yet: nobody knows which accounts and which budgets hold this work.{} Once that is mended you can launch it again.",
+        of_files(problems)
+    ))
+}
+
+/// A sentence for each file of `problems`, those that the tree of the projects leaves out first, and where a person
+/// reads the rest, each behind a space.
+fn of_files(problems: &[Problem]) -> String {
     let (left_out, unread) = apart(problems);
     let left_out = left_out.into_iter().map(out_of_the_tree);
-    let each: Vec<String> = left_out.chain(not_loaded(&unread)).collect();
-    NoLaunch::saying(format!(
-        "Hive launches nothing here yet: nobody knows which accounts and which budgets hold this work. {}{} Once that is mended you can launch it again.",
-        each.join(" "),
-        check(&unread)
-    ))
+    let each = left_out.chain(not_loaded(&unread));
+    let each: String = each.map(|one| format!(" {one}")).collect();
+    each + &check(&unread)
 }
 
 #[cfg(test)]
