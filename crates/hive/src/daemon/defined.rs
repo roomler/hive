@@ -747,6 +747,13 @@ impl Door for Held {
         &self.policied.places.stood
     }
 
+    fn declared_by(&self, checkout: &Path) -> Option<ProjectId> {
+        // What stands in the place of a checkout that is gone may be no checkout and a problem all the same, as a file
+        // by the name of its folder. A project that the person let go is held for no checkout.
+        let policied = &*self.policied;
+        (policied.places.declared_by(checkout)).filter(|_| !policied.is_gone(checkout))
+    }
+
     fn way_out(&self, why: &Why) -> Option<String> {
         let (_, kept) = &self.policied.unread;
         match why {

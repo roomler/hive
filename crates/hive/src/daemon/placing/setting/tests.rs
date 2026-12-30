@@ -54,15 +54,7 @@ fn beside_away(
     place: BudgetOf,
     away: &[(ProjectId, String)],
 ) -> (Vec<String>, Vec<String>) {
-    let (tree, told) = (world.tree(), world.told());
-    let snapshot = world.registry().current();
-    let runs = Runs {
-        tree: &tree,
-        told: &told,
-    };
-    let held = held(world);
-    let (binds, unweighed) =
-        holds_beside(place, runs, &held, (&snapshot, away), &World::accounts());
+    let (binds, unweighed) = found_beside(world, place, away);
     let end = |file: &str| {
         let file = file.replace('\\', "/");
         let mut parts: Vec<&str> = file.rsplit('/').take(3).collect();
@@ -105,6 +97,32 @@ fn beside_away(
         other => panic!("{other:?} is not said here"),
     });
     (binds.collect(), unweighed.collect())
+}
+
+/// What [`beside_away`] says, as the answer has it.
+fn found_beside(
+    world: &World,
+    place: BudgetOf,
+    away: &[(ProjectId, String)],
+) -> (Vec<StillBinds>, Vec<Unasked>) {
+    let (tree, told) = (world.tree(), world.told());
+    let snapshot = world.registry().current();
+    let runs = Runs {
+        tree: &tree,
+        told: &told,
+    };
+    let held = held(world);
+    let stands = Stands {
+        door: world.door(&snapshot),
+        snapshot,
+        own: None,
+        roots: Vec::new(),
+        mains: Vec::new(),
+        alone: false,
+        is_nowhere: false,
+    };
+    let of = (Some(&stands), away);
+    holds_beside(place, runs, &held, of, &World::accounts())
 }
 
 /// Which projects hold a piece of work, by the files of `world` alone.
@@ -257,6 +275,58 @@ fn the_file_of_a_checkout_that_is_away_is_said_for_what_it_may_hold() {
     for (place, is_said) in [(of_run(12), true), (of_project(3), false)] {
         let (_, unweighed) = beside_away(&world, place, &away);
         assert_eq!(unweighed.contains(&said), is_said, "{place:?}: {RULES}");
+    }
+}
+
+/// A checkout whose file never loaded may set a cap as well, on the project that it declared last and on what lies
+/// below it, though another file gives that project.
+#[test]
+fn the_file_of_a_checkout_that_never_loaded_is_said_for_what_it_may_hold() {
+    let mut world = capped("setting-lost-clone");
+    world.writes("clone/.hive/project.toml", "id = \n");
+    world.other = Some("clone");
+    let said = "never read: clone/.hive/project.toml".to_owned();
+    for place in [of_project(1), of_project(2), of_run(12)] {
+        // Nobody knows of which project it is, or it is of one that holds none of the work.
+        world.declared = Vec::new();
+        let as_before = beside(&world, place);
+        assert!(
+            !as_before.1.contains(&said),
+            "{place:?}: {as_before:?}: {RULES}"
+        );
+        world.declared = vec![("clone", 3)];
+        assert_eq!(beside(&world, place), as_before, "{place:?}: {RULES}");
+        world.declared = vec![("clone", 1)];
+        let (binds, unweighed) = beside(&world, place);
+        assert_eq!(binds, as_before.0, "{place:?}: {RULES}");
+        assert!(
+            unweighed.contains(&said),
+            "{place:?}: {unweighed:?}: {RULES}"
+        );
+    }
+}
+
+/// A run above of another project is held by what holds that one, also by the file of a checkout that never loaded.
+#[test]
+fn a_file_that_never_loaded_is_said_for_a_run_above_of_another_project() {
+    let mut world = capped("setting-lost-above");
+    world.project = 3;
+    world.writes(
+        "projects/till/project.toml",
+        &declares(3, "name = \"till\"\n"),
+    );
+    world.writes("clone/.hive/project.toml", "id = \n");
+    world.other = Some("clone");
+    world.declared = vec![("clone", 3)];
+    let said = "never read: clone/.hive/project.toml".to_owned();
+    // Run 13 of project 2 stands below run 12, and run 11 above both.
+    for (run, is_said) in [(13, true), (12, true), (11, false)] {
+        let (_, unweighed) = beside(&world, of_run(run));
+        assert_eq!(
+            unweighed.contains(&said),
+            is_said,
+            "{run}: {unweighed:?}: {RULES}"
+        );
     }
 }
 
@@ -584,6 +654,44 @@ fn what_was_reached_stays_where_a_file_that_was_not_asked_may_give_the_cap() {
         let is_over = changed.takes_away(&reached_of(14), runs);
         assert_eq!(is_over, goes, "{before}, {is_asked}: {RULES}");
     }
+}
+
+/// A file that never read may set the cap that was reached, whether its checkout did not answer or it does not load.
+/// So the item stays, and goes once the file is mended and sets no such cap.
+#[test]
+fn what_was_reached_stays_where_a_file_that_never_read_may_give_the_cap() {
+    let mut world = capped("setting-reached-lost");
+    world.set = vec![(BudgetPlace::Run {}, Some(run_of(14)), 16_000_000)];
+    world.more = opened(14, None);
+    world.other = Some("clone");
+    world.declared = vec![("clone", 1)];
+    for (text, goes) in [
+        ("id = \n".to_owned(), false),
+        (declares(1, "name = \"shop\"\n"), true),
+    ] {
+        world.writes("clone/.hive/project.toml", &text);
+        let place = BudgetOf::Run { run: run_of(14) };
+        let (_, unweighed) = found_beside(&world, place, &[]);
+        let (tree, told) = (world.tree(), world.told());
+        let runs = Runs {
+            tree: &tree,
+            told: &told,
+        };
+        let changed = Changed {
+            place,
+            cap: Some(dollars(99)),
+            accounts: Vec::new(),
+            of_files: Vec::new(),
+            is_asked: is_all_read(&unweighed),
+        };
+        let is_over = changed.takes_away(&reached_of(14), runs);
+        assert_eq!(is_over, goes, "{text}: {unweighed:?}: {RULES}");
+    }
+    // A run whose folder was not asked, and a daemon that places nothing, leave a file open as well.
+    for one in [Unasked::RunFolder { run: run_of(14) }, Unasked::Other] {
+        assert!(!is_all_read(&[one]), "{RULES}");
+    }
+    assert!(is_all_read(&[Unasked::RunAbove {}]), "{RULES}");
 }
 
 /// A store that keeps how many events each batch held.

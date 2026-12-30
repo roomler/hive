@@ -650,6 +650,55 @@ fn a_launch_whose_files_do_not_read_or_name_another_project_is_refused_at_every_
     );
 }
 
+/// A clone of the project whose file never loaded, as after a start of the daemon, may set a budget, list accounts or
+/// seal the project. Hive launches nothing in the other checkouts until the file is mended, and names it.
+#[test]
+fn a_checkout_that_never_loaded_holds_the_launches_of_the_project_that_it_declared_last() {
+    let mut world = World::new("launch-lost-clone");
+    world.in_a_worktree(2, "name = \"web\"\nparent = \"shop\"\n");
+    world.other = Some("clone");
+    let web = "name = \"web\"\nparent = \"shop\"\n[limits]\nbudget_per_run_usd = 0.000001\n";
+    let file = shown("clone/.hive/project.toml");
+
+    // Its budget holds a launch in the other checkout while it loads.
+    world.writes("clone/.hive/project.toml", &declares(2, web));
+    world.declared = vec![("clone", 2)];
+    let no = outcome_of(&world, &launch(1), Level::Enforce).expect_err("no room is left");
+    assert!(no.words.contains("budget"), "{}: {RULES}", no.words);
+
+    world.writes(
+        "clone/.hive/project.toml",
+        &format!("{}handles = []\nx = 1\n", declares(2, web)),
+    );
+    // By the project itself, by the one above it, and by neither.
+    for (project, waits) in [(2, true), (1, true), (3, false)] {
+        world.declared = vec![("clone", project)];
+        for level in [Level::Shadow, Level::Advise, Level::Enforce] {
+            let of = outcome_of(&world, &launch(1), level);
+            let is_named = of.as_ref().err().map(|no| no.words.contains(&file));
+            let says = waits.then_some(true);
+            assert_eq!(
+                is_named, says,
+                "project {project} at {level:?}: {of:?}: {RULES}"
+            );
+        }
+    }
+    // Nobody knows of which project it is.
+    world.declared = Vec::new();
+    let of = outcome_of(&world, &launch(1), Level::Enforce);
+    assert!(of.is_ok(), "{of:?}: {RULES}");
+
+    // One without a project file, as where its folder is gone, says nothing.
+    world.declared = vec![("clone", 2)];
+    let clone = world.home.folder().join("clone");
+    std::fs::remove_file(clone.join(".hive/project.toml")).expect("a file of a test goes");
+    let of = outcome_of(&world, &launch(1), Level::Enforce);
+    assert!(of.is_ok(), "{of:?}: {RULES}");
+    std::fs::remove_dir_all(clone).expect("a folder of a test goes");
+    let of = outcome_of(&world, &launch(1), Level::Enforce);
+    assert!(of.is_ok(), "{of:?}: {RULES}");
+}
+
 /// The project stands where the file of the main checkout says, so its routes are known. Its limits are not, since those
 /// of the file that gives way hold as well (docs/concepts/project.md). So Hive launches in neither checkout until the
 /// two agree, and the words name the file of the worktree.

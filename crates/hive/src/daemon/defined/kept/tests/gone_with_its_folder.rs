@@ -499,7 +499,12 @@ impl Odd {
 /// project file that reads brings it back.
 #[test]
 fn what_is_no_checkout_in_the_place_of_one_that_is_gone_does_not_bring_it_back() {
-    for place in ["a file", "a file by the name of a folder", "a file unread"] {
+    for place in [
+        "a file",
+        "a file by the name of a folder",
+        "a folder by the name of a file",
+        "a file unread",
+    ] {
         let mut shop = Shop::new("kept-gone-no-file");
         let unread = project_file(&shop.shop);
         let odd = || Odd {
@@ -514,6 +519,10 @@ fn what_is_no_checkout_in_the_place_of_one_that_is_gone_does_not_bring_it_back()
         let file = match place {
             "a file" => shop.world.write("shop", "till"),
             "a file unread" => shop.world.write("shop/.hive/project.toml", "id = "),
+            "a folder by the name of a file" => {
+                std::fs::create_dir_all(&unread).expect("a folder of a test");
+                unread.clone()
+            }
             _ => shop.world.write("shop/.hive", "till"),
         };
         shop.passes(1);
@@ -530,12 +539,24 @@ fn what_is_no_checkout_in_the_place_of_one_that_is_gone_does_not_bring_it_back()
             assert!(!shop.waits(ids().unfiled, new), "{of}: {RULE}");
             shop.scan();
             assert_eq!(shop.went(), gone, "{of}");
+            // It holds no work of the project in the other checkout either, though a problem stands there.
+            let current = shop.watching().current();
+            let mut problems = current.problems().iter();
+            let is_wrong = problems.any(|one| Path::new(&one.file).starts_with(&shop.shop));
+            assert!(is_wrong || place == "a file", "{of}, the premise");
+            let other = shop.clone.clone();
+            let elsewhere = unread_for(shop.watching(), &other);
+            assert_eq!(elsewhere, Vec::<PathBuf>::new(), "{of}: {RULE}");
             assert!(shop.world.kept().contains(&shop.shop), "{of}: {RULE}");
         }
         if place == "a file unread" {
             shop.starts_again();
         } else {
-            std::fs::remove_file(file).expect("the file goes");
+            let gone = match file.is_dir() {
+                true => std::fs::remove_dir(file),
+                false => std::fs::remove_file(file),
+            };
+            gone.expect("it goes");
             shop.world.declare("shop", (SHOP, "shop"), None);
         }
         shop.scan();

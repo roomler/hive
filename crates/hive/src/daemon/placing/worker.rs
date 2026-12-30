@@ -62,6 +62,7 @@ use hive_core::id::{AgentId, ProjectId, ReportedName, RunId, SessionId, Workspac
 use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
 use hive_core::spine::{AgentRole, Project};
 use hive_core::time::Timestamp;
+use hive_registry::file::Root;
 use hive_registry::kinds::project::project_of;
 use hive_registry::problem;
 use hive_registry::registry::{Origin, Snapshot};
@@ -82,6 +83,7 @@ use hive_store::projections::cost::lines::listed;
 use hive_store::projections::tree::Tree;
 
 use super::budgets::Told;
+use super::door::Door;
 use super::files::Stands;
 use super::item::Estimated;
 use super::kept::{Asked, Kept};
@@ -349,7 +351,11 @@ pub fn weighing(
         at,
     };
     let projects = around.held.of(run, project);
-    let (files, unread) = limits(snapshot, &projects, (own, &around.stands.mains));
+    let (files, unread) = limits(
+        (snapshot, Some(&*around.stands.door)),
+        &projects,
+        (own, &around.stands.mains),
+    );
     // The budgets of other work are left out, however many there are. One of any run may be that of a run
     // above the work which nobody knows.
     let holds = |place: &Place| match place {
@@ -371,7 +377,10 @@ pub fn weighing(
             budgets.extend(of_run(&files, *one));
         } else {
             let held = around.held.of(*one, of);
-            budgets.extend(of_run(&limits(snapshot, &held, (None, &[])).0, *one));
+            budgets.extend(of_run(
+                &limits((snapshot, None), &held, (None, &[])).0,
+                *one,
+            ));
         }
     }
     let mut once: Vec<Budget> = Vec::new();
@@ -448,8 +457,12 @@ pub fn weighing(
 ///
 /// A project that no file names any more as one above holds the work by its caps, and by its lists
 /// unless a project before it is sealed, since a list crosses no seal.
-pub(super) fn limits(
-    snapshot: &Snapshot,
+///
+/// Each other checkout of these projects holds the work as well, so what its file says is not known either where
+/// that never loaded, as after a start of the daemon. No file gives its project then: `door` does, by what the home
+/// keeps ([`Door::declared_by`]). One without a project file says nothing, and holds no work but its own.
+pub(in crate::daemon) fn limits(
+    (snapshot, door): (&Snapshot, Option<&dyn Door>),
     line: &[ProjectId],
     (own, mains): (Option<&Origin>, &[Origin]),
 ) -> (Vec<Limited>, Option<Vec<problem::Problem>>) {
@@ -483,6 +496,26 @@ pub(super) fn limits(
             }
         }
         for one in problems {
+            if !unread.contains(&one) {
+                unread.push(one);
+            }
+        }
+    }
+    let others = snapshot.roots().iter().filter_map(|root| match root {
+        Root::Repository(checkout) => {
+            let declared = door?.declared_by(checkout)?;
+            let is_of_the_line =
+                line.contains(&declared) || files.iter().any(|one| one.project == declared);
+            is_of_the_line.then(|| (declared, Origin::Root(root.clone())))
+        }
+        Root::Home(_) | Root::Kept { .. } => None,
+    });
+    for (project, checkout) in others {
+        if project_of(snapshot, &checkout).is_some() {
+            continue;
+        }
+        let of_it = limited(snapshot, project, Some(&checkout)).err();
+        for one in of_it.into_iter().flat_map(|of| of.problems) {
             if !unread.contains(&one) {
                 unread.push(one);
             }
@@ -1035,6 +1068,33 @@ mod tests {
             words.contains(" do not read, so the worker was held to no account"),
             "{words}"
         );
+    }
+
+    /// Another checkout of the project whose file never loaded may set a limit, so a worker is placed as beside any
+    /// file that does not read: held to what is known, and said with it.
+    #[test]
+    fn a_checkout_that_never_loaded_is_said_with_a_worker_of_the_project_that_it_declared_last() {
+        let mut world = World::new("placing-lost-clone");
+        world.in_a_worktree(2, "name = \"web\"\nparent = \"shop\"\n");
+        world.writes("clone/.hive/project.toml", "id = \n");
+        world.other = Some("clone");
+        let known = of_reviewer(&world);
+        assert_eq!(
+            (tier(&known), known.unasked),
+            (Some(Tier::Deep), None),
+            "{RULES}"
+        );
+        for (project, is_said) in [(2, true), (1, true), (3, false)] {
+            world.declared = vec![("clone", project)];
+            let of = of_reviewer(&world);
+            assert_eq!(tier(&of), Some(Tier::Deep), "project {project}: {RULES}");
+            let said = of.unasked.unwrap_or_default();
+            assert_eq!(
+                said.contains("clone"),
+                is_said,
+                "project {project}: {said}: {RULES}"
+            );
+        }
     }
 
     #[test]
