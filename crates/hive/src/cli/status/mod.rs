@@ -20,7 +20,9 @@
 //! zone of the installation, as in the cockpit. The line of the runs counts apart the live runs
 //! started by hand whose sessions all ended, `1 live, 1 quiet, 2 ended today`, and their rows
 //! stand after those that run and say when each went quiet and when it closes. While the sanitizer is
-//! closed, a text of its own above the items says for how long and why, whole.
+//! closed, a text of its own above the items says for how long and why, whole. While secrets are to be
+//! rotated, another below it names the first of them by their handles, whole as well, says how many more
+//! there are and what the person runs.
 //!
 //! A session whose folder gives no answer, as on a drive that is away, waits in the daemon and stands in no
 //! list. Where any does, a part above the items says how many they are, and of the first of them the
@@ -77,6 +79,10 @@ pub const COMMAND: Command = Command {
     run: Run::Parsed(run),
 };
 
+/// The most secrets to rotate that are named. The line says how many more there are, and the JSON holds those
+/// that the daemon names.
+const ROTATE_NAMED: usize = 3;
+
 /// The members of the JSON of `hive status`, each with the route whose answer it is, in the order
 /// in which they are asked: those of the cockpit's loader. `trees` is a list, with one answer for
 /// each live run.
@@ -115,7 +121,13 @@ pub fn render_in(status: &Status, style: Style) -> String {
 fn render_counting(status: &Status, left_out: u64, style: Style) -> String {
     let page = cockpit::page(status);
     let mut text = head(&page);
-    for said in &page.sanitizer {
+    let rotate = page.rotate.as_ref().and_then(|secrets| {
+        let first = secrets.first.iter().take(ROTATE_NAMED);
+        let named: Vec<String> = first.map(|one| one.handle.as_str().to_owned()).collect();
+        words::rotate(secrets, &named)
+    });
+    let says = rotate.is_some() || !page.sanitizer.is_empty();
+    for said in page.sanitizer.iter().chain(&rotate) {
         for line in wrap(&printable(said), WIDTH - 1) {
             text.push_str(&format!(" {}\n", style.marked(Mark::Alarm, &line)));
         }
@@ -124,7 +136,7 @@ fn render_counting(status: &Status, left_out: u64, style: Style) -> String {
         text.push_str(&labelled("waits", &waits, style));
         text.push_str(&more_wait(status, style));
     }
-    text.push_str(&labelled("needs you", &needs_you(&page), style));
+    text.push_str(&labelled("needs you", &needs_you(&page, says), style));
     text.push_str(&labelled("runs", &runs(status, &page, left_out), style));
     text.push_str(&labelled("limits", &limits(&page), style));
     text.push_str(&labelled("today", &today(&page), style));
@@ -344,11 +356,13 @@ fn cut_folder(folder: &str, width: usize) -> String {
     format!("{start}{FOLDER_CUT}{end}")
 }
 
-/// The items that need the person, numbered as in the cockpit.
-fn needs_you(page: &Page) -> Part {
+/// The items that need the person, numbered as in the cockpit. Where none does and something is `said` above
+/// them, nothing else does.
+fn needs_you(page: &Page, said: bool) -> Part {
     if page.needs_you.is_empty() {
+        let none = if said { "nothing else" } else { "nothing" };
         return Part {
-            line: Some("nothing".to_owned()),
+            line: Some(none.to_owned()),
             table: None,
         };
     }
@@ -653,6 +667,75 @@ mod tests {
         assert_eq!(value["installation"], installation);
         let (_, open, _) = ran(&self::daemon("UTC"), &["status"]);
         assert!(!open.contains("anitizer"), "{open}");
+    }
+
+    /// The secrets to rotate are named above the items by their handles, whole and in lines of at most 80 columns, the
+    /// first three and how many more there are, below what is said of a closed sanitizer. Nothing is said where there is
+    /// none, and the JSON gives them as the daemon gave them.
+    #[test]
+    fn status_names_the_secrets_to_rotate_above_the_items() {
+        let long = format!("vault:{}reports-db", "acme/".repeat(40));
+        let handles = [
+            &*long,
+            "vault:acme/till",
+            "vault:acme/db",
+            "vault:acme/shop",
+        ];
+        let said_of = |sanitizer: serde_json::Value| {
+            let mut installation = fake::installation("UTC");
+            installation["sanitizer"] = sanitizer;
+            let daemon = || daemon("UTC").with("/v1/installation", installation.clone());
+            let (code, output, _) = ran(&daemon(), &["status"]);
+            assert_eq!(code, Code::Done);
+            let lines: Vec<&str> = output.lines().collect();
+            let items = lines.iter().position(|line| line.starts_with(" needs you"));
+            let items = items.expect("the items");
+            let said = &lines[1..items];
+            let none = if said.is_empty() {
+                "nothing"
+            } else {
+                "nothing else"
+            };
+            assert_eq!(lines[items], format!(" needs you  {none}"));
+            for line in said {
+                assert!(crate::cli::out::text::width_of(line) <= 80, "{line:?}");
+            }
+            let (_, output, _) = ran(&daemon(), &["status", "--json"]);
+            let value: serde_json::Value = serde_json::from_str(&output).expect("JSON");
+            assert_eq!(value["installation"], installation);
+            said.iter()
+                .map(|line| line.trim().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let state = |count: u32, named: usize| {
+            let first: Vec<_> = (handles[4 - named..].iter())
+                .map(|handle| json!({ "handle": handle }))
+                .collect();
+            json!({ "count": count, "first": first })
+        };
+        assert_eq!(
+            said_of(json!({ "rotate": state(1, 1) })),
+            [
+                "Rotate vault:acme/shop: hive secrets rotated <handle>, once the source has a",
+                "new value. This line goes when it is rotated.",
+            ]
+        );
+        let many = said_of(json!({ "rotate": state(60, 4) }));
+        // A handle that is wider than a line breaks inside itself, and stands whole.
+        assert!(many.concat().contains(&long), "{many:?}");
+        let many = many.join(" ");
+        assert!(
+            many.contains(", vault:acme/till, vault:acme/db and 57 more: hive secrets rotated"),
+            "{many}"
+        );
+        assert!(!many.contains("vault:acme/shop"), "{many}");
+        let closed = json!({ "since": "2030-01-07T18:58:00.000Z", "why": "the vault is away" });
+        // A closed sanitizer by itself is something that needs the person, too.
+        assert!(!said_of(json!({ "closed": closed })).is_empty());
+        let both = said_of(json!({ "closed": closed, "rotate": state(1, 1) }));
+        assert!(both[0].starts_with("Sanitizer closed 1h02m"), "{both:?}");
+        assert!(both[2].starts_with("Rotate vault:acme/shop: "), "{both:?}");
+        assert!(said_of(json!({ "rotate": state(0, 0) })).is_empty());
     }
 
     /// A session that waits for its folder since this time of the day of [`EVENING`].
