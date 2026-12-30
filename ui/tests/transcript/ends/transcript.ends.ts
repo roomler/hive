@@ -396,12 +396,20 @@ test("a turn of the wheel or of a finger goes to an end that came up to the pers
     await headed(tab);
     const wheel = (by: number, zooms = false): string => `document.body.dispatchEvent(new WheelEvent("wheel", { deltaY: ${by}, ctrlKey: ${zooms}, bubbles: true }));`;
     // Not every engine makes the event of a touch for a script, so one is made of what the page reads of it.
-    const finger = (from: number, to: number | null): string =>
-      `for (const [type, clientY] of ${JSON.stringify([["touchstart", from], ...(to === null ? [] : [["touchmove", to]])])}) document.body.dispatchEvent(Object.assign(new Event(type, { bubbles: true }), { touches: [{ clientY }] }));`;
+    const finger = (from: number, to: number | null) => (): Promise<unknown> =>
+      tab.run(
+        ([from, to]) => {
+          const touches = (type: string, clientY: number) => document.body.dispatchEvent(Object.assign(new Event(type, { bubbles: true }), { touches: [{ clientY }] }));
+          touches("touchstart", from);
+          if (to !== null) touches("touchmove", to);
+        },
+        [from, to],
+      );
+    const wheels = (by: number, zooms = false) => (): Promise<unknown> => tab.run(wheel(by, zooms));
     for (const [name, turn, down] of [
-      ["the wheel up", wheel(-30), false],
-      ["the wheel down", wheel(30), true],
-      ["the wheel down with Ctrl, which zooms", wheel(30, true), false],
+      ["the wheel up", wheels(-30), false],
+      ["the wheel down", wheels(30), true],
+      ["the wheel down with Ctrl, which zooms", wheels(30, true), false],
       ["a finger down, which leads up", finger(300, 340), false],
       ["a finger up, which leads down", finger(300, 260), true],
       ["a finger that is put down higher than the last one was", finger(200, null), false],
@@ -412,7 +420,7 @@ test("a turn of the wheel or of a finger goes to an end that came up to the pers
       await foot(tab, -24);
       await atEnd(tab, await lastOf(running));
       // The page cannot move, so no scroll tells of the turn.
-      await tab.run(`(() => { ${turn} })()`);
+      await turn();
       await foot(tab, 0);
       await standsUp(tab, down ? 0 : 9).catch((error: unknown) => assert.fail(`${name}: ${String(error)}`));
       await tell(running, "append 1");
