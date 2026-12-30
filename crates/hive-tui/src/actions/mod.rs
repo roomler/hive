@@ -165,6 +165,10 @@ impl Extension for Steer {
         start::read(answer)
     }
 
+    fn has_failed(&self, said: &Said) -> bool {
+        start::has_failed(said)
+    }
+
     fn answered(&self, what: &str, answer: &Result<(), Undone>) -> Option<String> {
         start::answered(what, answer)
     }

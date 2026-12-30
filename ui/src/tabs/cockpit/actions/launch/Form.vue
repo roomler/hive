@@ -9,7 +9,7 @@ import type { Press } from "../../../../api/press.ts";
 import type { ProjectView, Tier } from "../../../../api/generated.ts";
 import Send from "../../../../shell/send/Send.vue";
 import { useDialog } from "../dialog.ts";
-import { type Draft, type LaunchStand, launchWaits, type Named, saidOfLaunch } from "./launching.ts";
+import { type Draft, isFailed, type LaunchStand, launchWaits, type Named, saidOfLaunch } from "./launching.ts";
 
 /** `line`: what is said of the tier of the launch where a budget lowered it. */
 const props = defineProps<{ draft: Draft; named: Named; stand: LaunchStand | null; line?: string | null; projects: readonly ProjectView[] }>();
@@ -22,11 +22,11 @@ const { dialog, words, closed } = useDialog(
 const id = useId();
 /** The tiers, in the order of the form of the terminal UI. */
 const TIERS: readonly Tier[] = ["deep", "standard", "fast", "bulk", "max"];
-/** Whether a launch is on its way or recorded, so that this form sends no second one. */
-const goes = computed(() => props.stand?.at === "sending" || props.stand?.at === "recorded");
+/** Whether what stands in the form is on its way or recorded, so that it takes no key and is sent no second time. */
+const goes = computed(() => props.stand?.at === "sending" || (props.stand?.at === "recorded" && !props.stand.aside));
 const waits = computed(() => launchWaits(props.draft, props.projects, props.stand, props.named));
 const path = computed(() => props.projects.find((view) => view.project.id === props.draft.project)?.path ?? "");
-const failed = computed(() => props.stand?.at === "refused" || props.stand?.at === "unknown" || props.stand?.at === "away");
+const failed = computed(() => isFailed(props.stand));
 </script>
 
 <template>

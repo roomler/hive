@@ -23,11 +23,17 @@
 //! goes out again only after the form said so and where to look.
 //!
 //! Once the daemon recorded a launch, its events are read for the decision of the router. Where a budget lowered the
-//! tier, a line says so under the name of the launch ([`became`]), and where nobody can say, that is said.
+//! tier, a line says so under the name of the launch ([`became`]), and where nobody can say, that is said. They are read
+//! again each time that something happens until the session started. Where it did not, that stands in the place of what
+//! was said of the launch before. What the launch was sent with is kept beside the form: one that is opened with
+//! nothing written holds it, and one that stands open is changed by the person alone, who swaps the two with ctrl+t.
 
 pub mod became;
 
+use became::Stands;
+
 use core::cell::RefCell;
+use std::collections::BTreeSet;
 
 use hive_api::contract::command::Accepted;
 use hive_api::contract::launch::LaunchBody;
@@ -94,7 +100,7 @@ pub mod says {
     /// The brief holds nothing.
     pub const EMPTY: &str = "The brief is empty.";
     /// The daemon recorded the launch.
-    pub const LAUNCHED: &str = "The launch is recorded, and the daemon now starts the session. It comes into RUNS: mark it there, and c opens its conversation. Where the start fails, the daemon's log says so.";
+    pub const LAUNCHED: &str = "The launch is recorded, and the daemon now starts the session. It comes into RUNS: mark it there, and c opens its conversation.";
     /// It goes to the daemon.
     pub const SENDING: &str = "Sending the launch.";
     /// Before a launch is sent.
@@ -127,6 +133,12 @@ pub mod says {
 
     /// The event of the launch did not say which session it is, so nobody can ask what the router decided for it.
     pub const TIER_NOT_KNOWN: &str = "It is not known whether a budget lowered the tier. hive why says what the new session runs on.";
+
+    /// The start of a launch failed, said in a form that is open: the page and what stands on it are behind it.
+    pub const EARLIER_FAILED: &str =
+        "An earlier launch did not start: see logs/daemon.log in the home of Hive.";
+    /// What a launch was sent with that did not start, or what was swapped for it, is kept beside this form.
+    pub const BESIDE: &str = "Another brief of yours waits: ctrl+t swaps the two.";
 
     /// The launch has no answer, and what came in its place.
     pub fn not_known(why: &str) -> String {
@@ -168,6 +180,8 @@ struct Draft {
     folder: Text,
     tier: usize,
     brief: Text,
+    /// Whether the start of a launch of it failed, and it was not launched since.
+    failed: bool,
 }
 
 impl Draft {
@@ -186,7 +200,7 @@ impl Draft {
 
 /// A launch that was sent, which outlives the form too.
 struct Sent {
-    /// The name of its call, which no other launch under way has.
+    /// The name of its call, which no other launch of this terminal has.
     what: String,
     draft: Draft,
     /// Whether its question said that an earlier launch may stand.
@@ -208,40 +222,74 @@ enum End {
 thread_local! {
     /// What was written in the form that was left last. The cockpit hands every key on one thread.
     static DRAFT: RefCell<Draft> = RefCell::default();
+    /// What waits beside the form: what a launch was sent with whose start failed, and what the person swapped for it.
+    static BESIDE: RefCell<Vec<Draft>> = const { RefCell::new(Vec::new()) };
     /// The launches that were sent, the last one last.
     static SENT: RefCell<Vec<Sent>> = const { RefCell::new(Vec::new()) };
-    /// The launches that the daemon recorded and of which it is asked whether a budget lowered the tier.
+    /// The names that the launches of this terminal had. What was said of one may still stand under its name, and goes
+    /// where the start of another one of that name fails.
+    static NAMED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+    /// The launches that the daemon recorded and of which it is asked what became of them, the one that was asked of
+    /// last behind the others.
     static ASKED_OF: RefCell<Vec<Recorded>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A launch that the daemon recorded, until it is known whether a budget lowered its tier.
+/// A launch that the daemon recorded, until its session started or did not.
 struct Recorded {
     /// The name of its call.
     what: String,
     event: EventId,
+    /// What it was sent with.
+    draft: Draft,
     /// The session, once its event was read.
     session: Option<SessionId>,
+    /// Whether nothing more is said of its tier: the decision was read, or the daemon gave an answer that does not say
+    /// it. What is said of it once is never taken back by a later sentence.
+    tier_told: bool,
     /// Whether an answer is under way.
     asked: bool,
 }
 
 /// Hears which event records the call of a launch.
 pub(super) fn recorded(what: &str, accepted: &Accepted) {
-    let is = |sent: &Sent| sent.what == what && sent.end == End::UnderWay;
-    if SENT.with_borrow(|sent| sent.iter().any(is)) {
+    let is = |sent: &&Sent| sent.what == what && sent.end == End::UnderWay;
+    let draft = SENT.with_borrow(|sent| sent.iter().find(is).map(|sent| sent.draft.clone()));
+    if let Some(draft) = draft {
         ASKED_OF.with_borrow_mut(|all| {
             all.push(Recorded {
                 what: what.to_owned(),
                 event: accepted.event,
+                draft,
                 session: None,
+                tier_told: false,
                 asked: false,
             });
         });
     }
 }
 
-/// The route to read next of a launch that was recorded: its event, which names the session, and then what the
-/// router decided for that session.
+/// Keeps what was written beside the form, once.
+fn keeps_beside(draft: Draft) {
+    BESIDE.with_borrow_mut(
+        |beside| match beside.iter_mut().find(|other| other.is(&draft)) {
+            Some(other) => other.failed |= draft.failed,
+            None => beside.push(draft),
+        },
+    );
+}
+
+/// Whether the daemon answered a read, so that the same read would say no more. One that it was too busy for, or that
+/// did not reach it, is no answer.
+fn is_answer(answer: &Result<Vec<u8>, Asked>) -> bool {
+    match answer {
+        Ok(_) => true,
+        Err(Asked::Refused { status, .. }) => *status < 500,
+        Err(_) => false,
+    }
+}
+
+/// The route to read next of a launch that was recorded: its event, which names the session, and then what became of
+/// that session.
 pub(super) fn reads() -> Option<String> {
     ASKED_OF.with_borrow_mut(|all| {
         let one = all.iter_mut().find(|one| !one.asked)?;
@@ -250,43 +298,73 @@ pub(super) fn reads() -> Option<String> {
             None => format!("/v1/events/{}", one.event),
             Some(session) => format!(
                 "/v1/events?session={session}&kind={}&limit=100",
-                became::DECIDED
+                became::KINDS
             ),
         })
     })
 }
 
-/// Takes the answer to the route that was read last. Gives what is said of the launch, once a budget is known to have
-/// lowered its tier, or nobody can say whether one did.
+/// Takes the answer to the route that was read last. Gives what is said of the launch: that a budget lowered its tier,
+/// or that the daemon does not say whether one did, one of the two and once, and that its session did not start. What it
+/// was sent with then waits beside the form, unless somebody stopped the session. A read without an answer is made again
+/// as something happens, and nothing is said of it.
 pub(super) fn read(answer: Result<Vec<u8>, Asked>) -> Option<Said> {
     ASKED_OF.with_borrow_mut(|all| {
         let at = all.iter().position(|one| one.asked)?;
-        let said = if let Some(session) = all[at].session {
-            let page = answer.ok();
-            let page = page.and_then(|body| serde_json::from_slice::<EventPage>(&body).ok());
-            match page {
-                Some(page) => became::decided(&page).and_then(|chosen| {
-                    let runs = became::dial(&chosen.model, chosen.effort.as_ref(), plain);
-                    became::lowered(session, &chosen, &runs, "")
-                }),
-                None => Some(became::not_told(session)),
-            }
-        } else {
-            let event = answer.ok();
-            let event = event.and_then(|body| serde_json::from_slice::<Value>(&body).ok());
-            let session = event.and_then(|event| {
+        let mut one = all.remove(at);
+        one.asked = false;
+        let what = one.what.clone();
+        let is_answered = is_answer(&answer);
+        let body = answer.ok();
+        let Some(session) = one.session else {
+            let event = body.and_then(|body| serde_json::from_slice::<Value>(&body).ok());
+            one.session = event.and_then(|event| {
                 let session = event["item"]["event"]["session"].as_str()?;
                 session.parse().ok()
             });
-            if session.is_some() {
-                (all[at].session, all[at].asked) = (session, false);
-                return None;
+            // An answer that names no session never names one.
+            let is_unnamed = one.session.is_none() && is_answered;
+            if !is_unnamed {
+                all.push(one);
             }
-            Some(says::TIER_NOT_KNOWN.to_owned())
+            let said = says::TIER_NOT_KNOWN.to_owned();
+            return is_unnamed.then_some(Said { what, said });
         };
-        let what = all.remove(at).what;
+        let page = body.and_then(|body| serde_json::from_slice::<EventPage>(&body).ok());
+        let stands = page.as_ref().map(Stands::of);
+        if let Some(said) = stands.as_ref().and_then(Stands::failed) {
+            // What was written may be launched again, also from a form that still stands open with it.
+            SENT.with_borrow_mut(|sent| sent.retain(|sent| sent.what != what));
+            let said = if said == became::NOT_STARTED {
+                one.draft.failed = true;
+                keeps_beside(one.draft);
+                format!("{said} {}", became::GIVEN_BACK)
+            } else {
+                said.to_owned()
+            };
+            return Some(Said { what, said });
+        }
+        let said = match &stands {
+            _ if one.tier_told => None,
+            None => is_answered.then(|| became::not_told(session)),
+            Some(stands) => stands.decided.as_ref().and_then(|chosen| {
+                let runs = became::dial(&chosen.model, chosen.effort.as_ref(), plain);
+                became::lowered(session, chosen, &runs, "")
+            }),
+        };
+        one.tier_told |= is_answered;
+        if !stands.is_some_and(|stands| stands.started) {
+            all.push(one);
+        }
         said.map(|said| Said { what, said })
     })
+}
+
+/// Whether `said` says that the session of a launch never started, which stood as one that starts before.
+pub(super) fn has_failed(said: &Said) -> bool {
+    [became::NOT_STARTED, became::STOPPED]
+        .iter()
+        .any(|failed| said.said.starts_with(failed))
 }
 
 /// Hears how the call of a launch ended, also with the form closed. Gives what is said of it, or `None` for a call
@@ -313,6 +391,7 @@ pub(super) fn answered(what: &str, answer: &Result<(), Undone>) -> Option<String
                     *kept = Draft::default();
                 }
             });
+            BESIDE.with_borrow_mut(|beside| beside.retain(|kept| !kept.is(&sent[at].draft)));
             // The person launched it knowing of the earlier ones that may stand, so these are asked of no more.
             if sent[at].warned {
                 let project = sent[at].draft.project;
@@ -327,11 +406,12 @@ pub(super) fn answered(what: &str, answer: &Result<(), Undone>) -> Option<String
 
 /// Where a brief stands that was not sent, if there is one. One that is under way is a call without an answer.
 pub(super) fn holds_words() -> Option<&'static str> {
-    let holds = DRAFT.with_borrow(|kept| {
+    let holds = |kept: &Draft| {
         let is_under_way = |sent: &Sent| sent.end == End::UnderWay && sent.draft.is(kept);
         !kept.brief.is_blank() && !SENT.with_borrow(|sent| sent.iter().any(is_under_way))
-    });
-    holds.then_some("for a new session")
+    };
+    let is_held = DRAFT.with_borrow(holds) || BESIDE.with_borrow(|all| all.iter().any(holds));
+    is_held.then_some("for a new session")
 }
 
 /// The parts of the form in their order.
@@ -394,11 +474,16 @@ impl Start {
         });
         let marked = run.and_then(|run| page.runs.iter().find(|block| block.run == run));
         let mut draft = DRAFT.with_borrow(Clone::clone);
+        if !draft.is_written() {
+            // What waits beside the form goes into one in which nothing is written, the first one first.
+            draft = BESIDE.with_borrow_mut(|beside| {
+                let first = (!beside.is_empty()).then(|| beside.remove(0));
+                first.unwrap_or_default()
+            });
+            DRAFT.set(draft.clone());
+        }
         // A project stays with what was written for it. Where nothing was, that of the marked row counts.
         let picks = !draft.is_written();
-        if picks {
-            draft = Draft::default();
-        }
         // What was said of these was said by the form before.
         SENT.with_borrow_mut(|sent| {
             sent.retain(|sent| matches!(sent.end, End::UnderWay | End::NotKnown));
@@ -424,6 +509,51 @@ impl Start {
             sending: false,
             held: None,
         }
+    }
+
+    /// The place of the first of those that wait beside this form and are another brief than the one in it.
+    fn beside(&self) -> Option<usize> {
+        let is_other = |other: &Draft| !other.is(&self.draft);
+        BESIDE.with_borrow(|beside| beside.iter().position(is_other))
+    }
+
+    /// Takes out of what waits beside the form what stands in it, which is not kept twice.
+    fn takes_own(&mut self) {
+        BESIDE.with_borrow_mut(|beside| {
+            if let Some(at) = beside.iter().position(|other| other.is(&self.draft)) {
+                self.draft.failed |= beside.remove(at).failed;
+            }
+        });
+    }
+
+    /// What the form says while it takes keys: that the start of what it holds or of what waits beside it failed, and
+    /// that another brief waits.
+    fn of_beside(&self) -> String {
+        if self.sending || self.asks {
+            return String::new();
+        }
+        let has_failed =
+            self.draft.failed || BESIDE.with_borrow(|beside| beside.iter().any(|one| one.failed));
+        let says = [
+            has_failed.then_some(says::EARLIER_FAILED),
+            self.beside().map(|_| says::BESIDE),
+        ];
+        let says: Vec<&str> = says.into_iter().flatten().collect();
+        says.join(" ")
+    }
+
+    /// Takes what waits beside the form, and keeps what was written here in its place, unless that has its session.
+    fn swaps(&mut self) {
+        let Some(at) = self.beside() else { return };
+        let is_kept = self.draft.is_written() && self.sent() != Some(End::Recorded);
+        let other = BESIDE.with_borrow_mut(|beside| beside.remove(at));
+        let mine = core::mem::replace(&mut self.draft, other);
+        if is_kept {
+            keeps_beside(mine);
+        }
+        // It was written for its project, and the letters were typed for another one.
+        self.picks = false;
+        self.narrowed.clear();
     }
 
     /// The projects whose path holds the letters that were typed.
@@ -542,15 +672,13 @@ impl Start {
             workspace,
             tier: TIERS[self.draft.tier].0,
         };
-        // Its end is heard by this name, so no other launch under way has it.
+        // Its end is heard by this name, and what became of it is said under it, so no other launch of this terminal
+        // has it.
         let name = format!("launch of a session in {path}");
         let mut what = name.clone();
-        SENT.with_borrow(|sent| {
-            let is_taken = |what: &str| {
-                (sent.iter()).any(|sent| sent.end == End::UnderWay && sent.what == what)
-            };
+        NAMED.with_borrow(|named| {
             for n in 2.. {
-                if !is_taken(&what) {
+                if !named.contains(&what) {
                     break;
                 }
                 what = format!("{name} ({n})");
@@ -648,6 +776,7 @@ impl Start {
     /// What a key of the person does in a part.
     fn acts(&mut self, key: Key) {
         match (self.part, key) {
+            (_, Key::Ctrl('t')) => self.swaps(),
             (part, Key::Tab) => {
                 self.left = (part == Part::Brief).then_some("\t");
                 self.next_part(true);
@@ -797,6 +926,7 @@ impl Panel for Start {
             Some(End::NotKnown) | None => is_open.then_some(says::MAY_STAND),
         };
         let said = self.held.as_deref().or(before.filter(|_| !self.asks));
+        let beside = self.of_beside();
         let most = if said.is_some() || is_open {
             ROWS_BESIDE
         } else {
@@ -818,6 +948,9 @@ impl Panel for Start {
         lines.push(String::new());
         if let Some(said) = said {
             lines.extend(wrap(said, width));
+        }
+        if !beside.is_empty() {
+            lines.extend(wrap(&beside, width));
         }
         let keys = if self.sending {
             says::SENDING
@@ -911,6 +1044,7 @@ impl Panel for Start {
     }
 
     fn on_key(&mut self, key: Key) -> PanelStep {
+        self.takes_own();
         if self.is_of_paste(key) {
             self.keeps();
             return PanelStep::Stay;
@@ -928,7 +1062,9 @@ impl Panel for Start {
                 Ok(ask) => {
                     let warned = self.may_stand();
                     self.sending = true;
+                    self.draft.failed = false;
                     self.keeps();
+                    NAMED.with_borrow_mut(|named| named.insert(ask.what.clone()));
                     SENT.with_borrow_mut(|sent| {
                         sent.push(Sent {
                             what: ask.what.clone(),
@@ -984,6 +1120,7 @@ impl Panel for Start {
         if self.sending {
             return false;
         }
+        self.takes_own();
         self.held = None;
         // The project and the tier take no words, so these are the brief's.
         if matches!(self.part, Part::Project | Part::Tier) {
