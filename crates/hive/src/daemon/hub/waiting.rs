@@ -324,7 +324,9 @@ impl Leaving {
                 let Err(unread) = known else {
                     return false;
                 };
-                if unread.may_come() {
+                // One of which none may come is handed on as well: its reading may have ended since it was asked for, and the
+                // picture asks once more then.
+                if unread.may_come() || awaited.is_none() {
                     awaited = Some(unread);
                 }
                 true

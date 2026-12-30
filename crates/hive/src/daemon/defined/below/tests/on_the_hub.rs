@@ -445,6 +445,55 @@ fn a_transcript_is_taken_as_soon_as_its_checkouts_are_known() {
     }
 }
 
+/// The checkouts by the picture, where each reading ends between the ask for its answer and the look at what may still come of it.
+struct InBetween {
+    by: Arc<dyn Checkouts>,
+    picture: Picture,
+}
+
+impl Checkouts for InBetween {
+    fn below(&self, folder: &Folder) -> Option<Arc<dyn Declarations>> {
+        self.by.below(folder)
+    }
+
+    fn policies(&self) -> Arc<dyn Policies> {
+        self.by.policies()
+    }
+
+    fn known_below(
+        &self,
+        folder: &Reported,
+        since: Option<Timestamp>,
+    ) -> Result<Option<Arc<dyn Declarations>>, NotRead> {
+        self.by.known_below(folder, since)
+    }
+
+    fn is_known(&self, folder: &Reported, since: Option<Timestamp>) -> Result<(), Unread> {
+        self.by.is_known(folder, since).map_err(|unread| {
+            is_at_rest(&self.picture);
+            // Nothing is read any more, so the picture says of it that no answer may come.
+            Unread::waits(unread.not.at, false)
+        })
+    }
+}
+
+/// A reading of the checkouts ends just as the importer looks at what may still come. It does not give up for that: it asks once
+/// more, and takes the transcript at once.
+#[test]
+fn an_answer_that_comes_while_the_importer_asks_is_not_missed() {
+    let mut daemon = Daemon::by_the_picture(shop());
+    let in_between = InBetween {
+        by: Arc::clone(&daemon.case.by_picture),
+        picture: daemon.case.picture.clone(),
+    };
+    daemon.hub.hub.watch_checkouts(Arc::new(in_between));
+    let since = daemon.case.later();
+    assert!(!daemon.imports_since(OWN, TREE, since), "{RULES}");
+    let leaving = daemon.hub.hub.leaving().expect("the hub has a picture");
+    assert!(leaving.takes_soon(Duration::from_secs(30)), "{RULES}");
+    assert!(daemon.imports_since(OWN, TREE, since), "{RULES}");
+}
+
 /// The drive of a folder hangs as a session begins there. What was read before another one says nothing of its checkout, which may
 /// have been made in between, so it waits. It is so too where no stamp says when its session began, and where that says a time from
 /// after now, since the clock was set back.
