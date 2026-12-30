@@ -34,11 +34,17 @@ pub struct Doubt {
     pub why: Why,
 }
 
+/// The most marks that are read. Each looks at the lines of its section, and a person sets no more: a
+/// file that holds more was made to keep a pass busy.
+const MARKS: usize = 256;
+
 /// What makes a file with a mark one that Hive does not read safely.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Why {
     /// Something looks like a mark and is none.
     Mark,
+    /// There are more marks than [`MARKS`].
+    Many,
     /// A start or an end stands in a line with something else, or has no other to it.
     Pair,
     /// A fence that is indented, stands in an item or a quote, or is not closed.
@@ -47,7 +53,8 @@ pub enum Why {
     Html,
     /// A heading that is indented, underlined, or has no blank behind its signs.
     Heading,
-    /// Front matter that is not closed, or that holds what may be a heading.
+    /// Front matter that is not closed, or that holds what may be a heading or the start of a block of
+    /// code: a reader that knows no front matter sees one there.
     Front,
     /// A line that ends with a CR alone.
     Return,
@@ -59,11 +66,14 @@ impl fmt::Display for Doubt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let why = match self.why {
             Why::Mark => "something looks like the mark of a pin and is none",
+            Why::Many => "there are more pins than Hive reads",
             Why::Pair => "the start or the end of a pin is not alone in its line, or has no other",
             Why::Fence => "a block of code is indented, stands in an item, or is not closed",
             Why::Html => "a comment goes over several lines, or a line begins with a tag",
             Why::Heading => "a heading is indented, underlined, or has no blank behind its signs",
-            Why::Front => "the front matter is not closed, or may hold a heading",
+            Why::Front => {
+                "the front matter is not closed, or may hold a heading or a block of code"
+            }
             Why::Return => "a line ends with a carriage return alone",
             Why::Masked => "a value of a secret goes over the end of a line",
         };
@@ -197,9 +207,12 @@ fn marks(whole: &str, lines: &[&str]) -> Result<Vec<(usize, Form)>, Doubt> {
             continue;
         }
         let line = starts.partition_point(|start| *start <= at) - 1;
-        let text = lines[line].to_ascii_lowercase();
+        let text = &lower[starts[line]..][..lines[line].len()];
         let doubt = |why| Doubt { line, why };
-        let (form, alone) = form(&text, at - starts[line]).ok_or(doubt(Why::Mark))?;
+        if found.len() == MARKS {
+            return Err(doubt(Why::Many));
+        }
+        let (form, alone) = form(text, at - starts[line]).ok_or(doubt(Why::Mark))?;
         if form != Form::One && !alone {
             return Err(doubt(Why::Pair));
         }
@@ -304,7 +317,8 @@ fn plain(lines: &[&str]) -> Result<Vec<Is>, Doubt> {
         }
         let ended = line.trim_end_matches(BLANKS);
         if front {
-            if line.trim_start_matches(BLANKS).starts_with('#') {
+            let shown = line.trim_start_matches(BLANKS);
+            if shown.starts_with('#') || fence(unnested(line).0).is_some() {
                 return doubt(Why::Front);
             }
             front = ended != "---";
@@ -530,6 +544,8 @@ mod tests {
         assert_eq!(read(&text), [3, 4, 5, 6, 7], "in a paragraph");
         let text = format!("a\n\n- b\n\n{start}\n  c\n{end}\n\n  d\n\n- e\n");
         assert_eq!(read(&text), [3, 4, 5, 6, 7, 8, 9], "in an item");
+        let text = format!("* a\n\n  {start}\n  {end}\n\n* b\n");
+        assert_eq!(read(&text), [1, 2, 3, 4], "of an item");
         let text = format!("a\n\n```\nb\n\n{start}\n{end}\n\nc\n```\n\nd\n");
         assert_eq!(read(&text), [3, 4, 5, 6, 7, 8, 9, 10], "in a block of code");
         let text = format!("a\n\n{start}\n{start}\nb\n{end}\n\nKEEP\n{end}\n\nc\n");
@@ -551,6 +567,9 @@ mod tests {
             "<!-- hive:pin",
             "<! -- hive:pin -->",
             "[//]: # (hive:pin)",
+            "[//]: # (hive \u{ff1a} pin)",
+            "[//]: # (hive\u{a789}pin)",
+            "[//]: # (hive\u{2236}pin)",
             "Use `hive:pin` here.",
         ] {
             let text = format!("# A\na\n# B\n{mark}\n");
@@ -568,6 +587,33 @@ mod tests {
             assert!(read(&format!("# A\n{other}\n")).is_empty(), "{other}");
         }
         assert_eq!(read("# A\n<!--- hive:pin --->\n# B\n"), [1, 2, 3]);
+    }
+
+    /// Each mark looks at the lines round it, so a file of nothing else would keep a pass busy for long.
+    #[test]
+    fn a_file_with_more_marks_than_a_person_sets_is_pinned_whole() {
+        let mark = "<!-- hive:pin -->";
+        for between in ["", "\n"] {
+            let text = |marks: usize| format!("# A\n{}\n", [mark].repeat(marks).join(between));
+            assert!(!read(&text(MARKS)).is_empty());
+            let line = if between.is_empty() { 2 } else { MARKS + 2 };
+            assert_eq!(doubt(&text(MARKS + 1)), Some((line, Why::Many)));
+        }
+    }
+
+    /// What is indented that far is code for a reader that sees no item above it, and no heading.
+    #[test]
+    fn a_heading_is_none_behind_four_blanks_and_ends_only_what_is_not_above_it() {
+        let text = "# A\na\n\n    # stop it\nb <!-- hive:pin -->\n## B\nb\n# C\nc\n";
+        assert_eq!(read(text), [1, 2, 3, 4, 5, 6, 7]);
+        let text = "## A\na <!-- hive:pin -->\n# B\nb\n";
+        assert_eq!(read(text), [1, 2], "one of a higher level ends it");
+    }
+
+    #[test]
+    fn a_file_may_begin_with_a_mark_of_order() {
+        let text = "\u{feff}---\nname: a\n---\n# A\na <!-- hive:pin -->\n# B\n";
+        assert_eq!(read(text), [4, 5]);
     }
 
     #[test]
@@ -607,6 +653,11 @@ mod tests {
             ("- a\n  # b\n", 2, Why::Heading),
             ("#a\n", 1, Why::Heading),
             ("---\n# a\n---\n", 2, Why::Front),
+            ("---\n\n~~~ a\n---\n## b\n", 3, Why::Front),
+            ("---\n- ```\n---\n", 2, Why::Front),
+            ("``` a`b\nx\n", 1, Why::Fence),
+            ("####### a\n", 1, Why::Heading),
+            ("a <!-- b --> c <!-- d\n-->\n", 1, Why::Html),
             ("---\na: b\n", 4, Why::Front),
             ("a\r# b\n", 1, Why::Return),
         ] {
@@ -644,6 +695,13 @@ mod tests {
         let pins = Pins::through(came, "# A\n[..]\nb\n");
         let masked = |doubt: Doubt| doubt.why == Why::Masked;
         assert!(pins.doubt.is_some_and(masked) && pins.lines == [true; 3]);
+        // Why the file was pinned whole as it came is told, though the words that said so are gone.
+        let pins = Pins::through("a KEY hive:pin\nb\n", "a [..]\nb\n");
+        let mark = Some(Doubt {
+            line: 0,
+            why: Why::Mark,
+        });
+        assert_eq!((pins.lines, pins.doubt), (vec![true, true], mark));
         let free = Pins::through("a\nb\n", "a\n");
         assert_eq!((free.lines, free.doubt), (vec![false], None));
     }

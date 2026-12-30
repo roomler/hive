@@ -244,8 +244,6 @@ impl Place {
 /// What a fault rests on.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Evidence {
-    /// The line holds a value that may change by itself.
-    /// The same rule stands in another place, which each session that reads this one reads as well.
     /// The thing named is gone.
     Gone(stale::Gone),
     /// The same rule stands in another place, which keeps it.
