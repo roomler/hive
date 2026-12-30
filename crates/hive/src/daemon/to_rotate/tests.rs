@@ -55,6 +55,12 @@ fn passed(handle: &str, holds: Option<u8>) -> Value {
     json!({ "door": { "kind": "stored" }, "secret": secret, "event": holds.map(id) })
 }
 
+/// A model read a value of `handle` in the result of a call.
+fn exposed(handle: &str) -> Value {
+    let secret = json!({ "kind": "handle", "handle": handle });
+    json!({ "secret": secret, "harness_id": "toolu_1", "tool": "Bash" })
+}
+
 fn stored(handle: &str) -> Value {
     let every = json!({ "kind": "every" });
     json!({
@@ -160,6 +166,30 @@ fn a_secret_waits_until_it_is_rotated_or_removed() {
     }
 }
 
+/// A model read the value. It waits as one that passed does, names no event, and is one entry with it.
+#[test]
+fn a_secret_that_a_model_read_waits_as_well() {
+    let mut log = Log::new();
+    let read = |n| event(n, "exposed", &exposed(TILL));
+    assert_eq!(log.takes(read(1)), [waits(TILL, None)], "{RULES}");
+    let both = log.takes(event(2, "passed", &passed(TILL, Some(40))));
+    assert_eq!(both, [waits(TILL, Some(40))]);
+    assert_eq!(log.takes(read(3)), [waits(TILL, Some(40))]);
+    assert_eq!(log.takes(event(4, "rotated", &rotated(TILL))), []);
+    assert_eq!(log.takes(read(5)), [waits(TILL, None)]);
+    let gone = json!({ "handle": TILL });
+    assert_eq!(log.takes(event(6, "removed", &gone)), []);
+    let mut of_a_pattern = exposed(DB);
+    of_a_pattern["secret"] = json!({ "kind": "pattern", "pattern": "a-token", "project": null });
+    assert_eq!(log.takes(event(7, "exposed", &of_a_pattern)), []);
+}
+
+/// What it computes changed once, so a state that is kept under the version before is dropped.
+#[test]
+fn what_waits_has_its_second_version() {
+    assert_eq!(ToRotate::default().version(), 2);
+}
+
 /// The value of a handle that was removed is still found, and no command rotates it then. So it waits again only once the
 /// vault of that node holds the handle again. What was found meanwhile stays closed: it was the value from before.
 #[test]
@@ -171,6 +201,7 @@ fn a_handle_that_was_removed_waits_only_once_it_is_stored_again() {
     assert_eq!(log.takes(event(3, "removed", &gone)), []);
     let found = log.takes(event(4, "passed", &passed(DB, Some(40))));
     assert_eq!(found, [], "{RULES}");
+    assert_eq!(log.takes(event(5, "exposed", &exposed(DB))), [], "{RULES}");
     // Another node holds it all the while, and its storing says nothing of this one.
     log.takes(on(2, 6, 6, "stored", &stored(DB)));
     assert_eq!(log.takes(event(7, "passed", &passed(DB, None))), []);
@@ -286,6 +317,12 @@ fn an_event_that_comes_again_gives_what_the_log_gives() {
     // So is the word that it was removed, and what was found of it waits after all.
     let other = removed("vault:acme/shop");
     assert_eq!(log.takes(on(1, 5, 0, "removed", &other)), of(DB));
+    // What said that a model read a value is another word now.
+    assert_eq!(
+        log.takes(event(8, "exposed", &exposed(TILL))),
+        [of(DB), of(TILL)].concat()
+    );
+    assert_eq!(log.takes(on(1, 8, 0, "allowance_ended", &ended)), of(DB));
 }
 
 /// The answer names the first by the name of the handle, and counts all.
