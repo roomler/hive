@@ -2228,6 +2228,7 @@ fn a_launch_whose_keeper_does_not_answer_ends_with_nothing_that_runs() {
         is_told && launched.beginning().is_empty()
     });
     assert_eq!(ends(&daemon), ["lost"]);
+    daemon.within("its run ends", || !run_ends(&daemon).is_empty());
     assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted]);
     assert_eq!(launched.held(), [], "the session {session} is held");
     let said = daemon.diagnosed();
@@ -2268,6 +2269,7 @@ fn a_launch_that_failed_and_was_not_recorded_so_is_recorded_by_the_next_start() 
         "the next start records it: look at not_begun_in in crates/hive/src/daemon/launched/part.rs",
         || ends(&daemon) == ["lost"],
     );
+    daemon.within("its run ends", || !run_ends(&daemon).is_empty());
     assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted]);
 }
 
@@ -2600,7 +2602,13 @@ fn person() -> PersonId {
 
 /// The text of the start of the run `run` of the person in the project of the launches.
 fn started_run(run: RunId, name: &str) -> String {
-    let started = run::Started {
+    let actor = Actor::Person { person: person() };
+    of_a_run(run, 0, Some(actor), started(name).into())
+}
+
+/// The start of a run of this name in the project of the tests, by the person.
+fn started(name: &str) -> run::Started {
+    run::Started {
         project: ProjectId::new(at(), [6; RANDOM_BYTES]),
         name: name.parse().expect("a name"),
         trigger: Trigger::Person,
@@ -2610,9 +2618,7 @@ fn started_run(run: RunId, name: &str) -> String {
         shape: Some(Shape::OneAgent {}),
         ticket: None,
         owner: person(),
-    };
-    let actor = Actor::Person { person: person() };
-    of_a_run(run, 0, Some(actor), started.into())
+    }
 }
 
 /// The text of the end of the run `run` with this outcome, a second after the time of the tests.
@@ -12386,4 +12392,5 @@ fn a_session_whose_keeper_says_nothing_holds_up_no_other() {
     drop(silent);
 }
 
+mod unstarted;
 mod unstopped;

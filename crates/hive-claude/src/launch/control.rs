@@ -591,9 +591,7 @@ impl ClaudeControl {
             .version(&plan.program, &plan.env)
             .map_err(harness_error)?
         else {
-            return Err(harness_error(io::Error::other(
-                "the program of the harness reports no version",
-            )));
+            return Err(no_version(&plan.program));
         };
         let reported = HarnessVersion::from_reported(&version).map_err(harness_error)?;
         if reported != *tested.version() {
@@ -1002,6 +1000,15 @@ fn untested(version: HarnessVersion, declaration: &Declaration) -> ControlError 
 /// An error of the harness, with its words.
 fn harness_error(error: impl std::error::Error + Send + Sync + 'static) -> ControlError {
     ControlError::Harness(Box::new(error))
+}
+
+/// The error of a harness whose program `program` answers and names no version, as a wrapper does that finds nothing to
+/// run.
+fn no_version(program: &Path) -> ControlError {
+    let program = program.display();
+    harness_error(io::Error::other(format!(
+        "{program} --version: the answer names no version"
+    )))
 }
 
 /// An error of the spawn's attach to a session: `Gone` where its process no longer runs, as the
@@ -1481,9 +1488,7 @@ impl Control for ClaudeControl {
             .version(&self.seams.program, &super::env::EnvPlan::default())
             .map_err(harness_error)?
         else {
-            return Err(harness_error(io::Error::other(
-                "the installed harness reports no version",
-            )));
+            return Err(no_version(&self.seams.program));
         };
         let version = HarnessVersion::from_reported(&version).map_err(harness_error)?;
         self.declaration
