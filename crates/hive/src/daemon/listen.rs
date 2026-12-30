@@ -16017,6 +16017,7 @@ mod tests {
                     run: world::run_id(101),
                     opens: true,
                     cap: None,
+                    knows: None,
                     agent: world::agent_id(101),
                     session: world::session_id(101),
                 };

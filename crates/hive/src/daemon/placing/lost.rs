@@ -7,8 +7,9 @@
 //!
 //! - the person is asked before a session that Hive launched starts a worker, once for a session
 //!   (`crate::enforce::lost`);
-//! - a launch is refused that does not carry the person's yes to the number of them
-//!   (`crate::enforce::launch::not_known`);
+//! - a launch is refused that does not carry the person's yes to the number of them, as the installation gives it
+//!   ([`Lost::shown`], `crate::enforce::launch::not_known`). A yes to another number is none, and neither is one that
+//!   an agent sends;
 //! - no standing rule takes a recommendation (`crate::daemon::inbox`);
 //! - the setting steer is read once more when the start has read the whole log
 //!   (`crate::daemon::steered`), since a row of which nothing says the kind is known from then on.
@@ -31,7 +32,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hive_core::event::permission::{self, PermissionVerdict};
@@ -100,6 +101,12 @@ impl Lost {
     /// How many there are now, or `None` where nothing is lost that anything would wait for.
     pub fn events(&self) -> Option<NonZeroU64> {
         NonZeroU64::new((self.0)())
+    }
+
+    /// The same as the API carries it, to the person and back with their yes.
+    pub fn shown(&self) -> Option<NonZeroU32> {
+        self.events()
+            .map(|events| NonZeroU32::try_from(events).unwrap_or(NonZeroU32::MAX))
     }
 }
 
@@ -280,6 +287,9 @@ mod tests {
         assert_eq!(beside.events(), None);
         count.store(3, Ordering::SeqCst);
         assert_eq!(beside.events().map(NonZeroU64::get), Some(3));
+        assert_eq!(beside.shown().map(NonZeroU32::get), Some(3));
+        count.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(beside.shown(), Some(NonZeroU32::MAX));
         assert_eq!(said(&DamagedRows::default()), None);
     }
 

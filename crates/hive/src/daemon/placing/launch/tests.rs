@@ -45,6 +45,7 @@ fn launch(n: u8) -> ToPlace {
         run: run_id(100 + n),
         opens: true,
         cap: None,
+        knows: None,
         agent: agent_id(100 + n),
         session: session_id(100 + n),
     }

@@ -114,6 +114,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -404,6 +405,11 @@ impl Standing {
     /// What counts the lost events, where somebody does.
     pub fn lost(&self) -> Option<&Lost> {
         self.lost.get()
+    }
+
+    /// How many events of the log are lost that something waits for, as the installation says it.
+    pub fn unknown_events(&self) -> Option<NonZeroU32> {
+        self.lost()?.shown()
     }
 
     /// Has the rules ask `picture` for every folder, and no disk, for every clone.

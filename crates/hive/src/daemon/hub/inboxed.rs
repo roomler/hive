@@ -888,7 +888,16 @@ fn no_rule_takes_anything_while_an_event_of_the_log_is_lost() {
     clock.advance(ms(31 * 60_000));
     assert!(hubbed.hub.fall_due().is_none(), "the tick writes nothing");
     assert_eq!(stands(&hubbed, item), State::Open);
+    // The installation says how many they are, and nothing of them once each is known.
+    let unknown = |hubbed: &mut Hubbed| {
+        let token = hubbed.token.clone();
+        let answer = hubbed.ask("GET", "/v1/installation", &token, &[], b"");
+        let installation: Value = serde_json::from_slice(&answer.body).expect("JSON");
+        installation.get("unknown_events").and_then(Value::as_u64)
+    };
+    assert_eq!(unknown(&mut hubbed), Some(1));
     many.store(0, Ordering::SeqCst);
+    assert_eq!(unknown(&mut hubbed), None);
     ticks(&mut hubbed);
     assert_eq!(of_kind(&hubbed, "needs_you.answered").len(), 1);
 }

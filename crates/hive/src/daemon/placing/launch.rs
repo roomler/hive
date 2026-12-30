@@ -48,6 +48,7 @@
 //!   ([`Uncapped`]), since it is the answer to a command.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use hive_adapter::Declaration;
@@ -133,6 +134,8 @@ pub struct ToPlace {
     /// beside the start of the run, so the log does not hold it yet. It holds the launch as if it did, beside the
     /// cap for each run of the project's files.
     pub cap: Option<Money>,
+    /// How many events of the log are lost as the person was shown it, where they said yes to that (`super::lost`).
+    pub knows: Option<NonZeroU32>,
     /// The agent.
     pub agent: AgentId,
     /// Hive's id of the session.

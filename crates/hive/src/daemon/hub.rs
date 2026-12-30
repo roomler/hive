@@ -4843,7 +4843,8 @@ where
         let rotate = one_of::<ToRotate>(followers).told();
         let is_said = closed.is_some() || rotate.is_some();
         let sanitizer = is_said.then_some(SanitizerState { closed, rotate });
-        server::installation_beside(&self.installation, &beside, sanitizer, waits, None)
+        let unknown = self.standing.unknown_events();
+        server::installation_beside(&self.installation, &beside, sanitizer, waits, unknown)
     }
 
     /// Hands the job of `command` to the writer of the store, judged first by the ledger of the

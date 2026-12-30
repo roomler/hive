@@ -701,7 +701,10 @@ impl Spawned {
         let taken = &self.taken;
         let now = taken.clock.now();
         // Before anything else is asked: no place, no file and no level of the router changes it.
-        if let Some(events) = self.placing.desk.lost().events() {
+        let lost = self.placing.desk.lost();
+        if let Some(events) = lost.events()
+            && asked.knows != lost.shown()
+        {
             return Ok(Became::refused_as(Kind::Lost, not_known(events)));
         }
         let (folder, files) = match laid {
