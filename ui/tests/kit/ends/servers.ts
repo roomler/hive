@@ -22,7 +22,8 @@
 //
 // What a flow starts it stops, in a `finally`: the preview closes, the mock is told `stop` and is
 // ended where it does not end within the bound, and the home is removed. Where the process of the
-// flows ends before that, by an error or a signal, the mock is ended as the process ends.
+// flows ends before that, by an error or a signal, the mock is ended as the process ends. Each call
+// that a flow waits for is a step of it, and the mock of a flow that stands is ended (`./bound.ts`).
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -33,6 +34,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 import { mockProgram } from "../record.ts";
+import { bound, stepsOf } from "./bound.ts";
 import { BOUND_MS } from "./driver.ts";
 
 /** The folder `ui/`. */
@@ -163,7 +165,11 @@ const built: Parts = {
  * before the preview binds it, what was started is stopped and the mock begins again on a new
  * port, at most `TRIES` times. `more` are arguments of the mock beside those that every flow gives, as
  * `--transcripts 200`. */
-export async function mock(log: string, parts: Parts = built, more: readonly string[] = []): Promise<Server> {
+export function mock(log: string, parts: Parts = built, more: readonly string[] = []): Promise<Server> {
+  return bound.step(`mock(${JSON.stringify(log)})`, start(log, parts, more));
+}
+
+async function start(log: string, parts: Parts, more: readonly string[]): Promise<Server> {
   let port = 0;
   for (let attempt = 0; attempt < TRIES; attempt += 1) {
     const held = await hold();
@@ -190,6 +196,7 @@ async function begin(log: string, parts: Parts, held: Held, more: readonly strin
     stdio: ["pipe", "pipe", "inherit"],
   });
   running.add(child);
+  const forget = bound.started(`the mock of ${JSON.stringify(log)}`, () => void child.kill("SIGKILL"));
   // A mock that ends before `stop` reaches it has closed its input, and the write of `stop` fails
   // with EPIPE. `stop` waits for the end of the mock, so the failure of that write is passed over,
   // where without a listener it would end the process of every flow.
@@ -220,6 +227,7 @@ async function begin(log: string, parts: Parts, held: Held, more: readonly strin
         }
       }
       running.delete(child);
+      forget();
       rmSync(home, { recursive: true, force: true, maxRetries: 20 });
     }
   };
@@ -249,7 +257,7 @@ async function begin(log: string, parts: Parts, held: Held, more: readonly strin
       const said = await line();
       if (said !== done) throw new Error(`the mock said ${JSON.stringify(said)} to ${told}`);
     };
-    return {
+    return stepsOf<Server>("server", {
       origin,
       home,
       release: (after) => tell(`release ${after}`, `released ${after}`),
@@ -259,7 +267,7 @@ async function begin(log: string, parts: Parts, held: Held, more: readonly strin
       },
       ask: (target) => ask(target),
       stop,
-    };
+    });
   } catch (error) {
     await stop();
     throw error;
