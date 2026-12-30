@@ -102,7 +102,7 @@ use hive_core::needs::NeedsYouId;
 use hive_core::time::Timestamp;
 use hive_tui::actions::chat::question::is_one;
 
-use super::client::{Answered, Client, Commanded, NoPort, NotTheDaemon, NothingListens, Silent};
+use super::client::{Answered, Commanded, NoPort, NotTheDaemon, NothingListens, Silent};
 use super::code::Code;
 use super::look::{self, Fault, Look};
 use super::out::text::printable;
@@ -316,9 +316,9 @@ fn run(call: &mut Call<'_, '_>) -> Code {
         terminal: &Own,
         default_home: home::home(None, std::env::home_dir()),
     };
-    match Client::find(call.home) {
+    match look::started(call.home) {
         Ok(client) => act(call, &client, &here),
-        Err(error) => call.fault(&look::found(call.home, &error)),
+        Err(fault) => call.fault(&fault),
     }
 }
 

@@ -18,6 +18,7 @@ use super::*;
 use crate::cli::client::{Api, WAIT};
 use crate::cli::events::testing::{mock, ran};
 use crate::cli::look::fake::Fake;
+use crate::cli::look::starts::{self, Goes};
 use crate::cli::out::{Out, Style};
 use crate::cli::words::{Asked, engine};
 
@@ -215,6 +216,29 @@ fn took() -> io::Result<Commanded> {
     Ok(Commanded::Accepted(
         serde_json::from_value(accepted).expect("an answer that took a command"),
     ))
+}
+
+/// An answer waits for a daemon that starts before it shows the item, and goes out once after that. `--json` prints
+/// what the daemon answered and nothing of the wait.
+#[test]
+fn an_answer_waits_for_a_daemon_that_starts_and_goes_out_once() {
+    let item = permission();
+    let accepted = json!({"command": EVENT, "event": EVENT, "cursor": "store.7"});
+    let target = format!("/v1/inbox/{ITEM}/answer");
+    let daemon = || inbox(&item).answering(&target, 202, accepted.clone());
+    let words = ["answer", ITEM, "yes", "--yes"];
+    let ran = starts::waits(daemon, &words, Code::NoDaemon);
+    assert_eq!(ran.code, Code::Done.into(), "{ran:?}");
+    let sent = |ran: &starts::Ran| {
+        let sent = ran.asked.iter().filter(|line| line.starts_with("POST "));
+        sent.cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(sent(&ran), [format!("POST {target}")]);
+    let words = ["answer", ITEM, "yes", "--yes", "--json"];
+    let ran = starts::ran(Goes::Serves, daemon(), &words);
+    let printed: Json = serde_json::from_str(&ran.output).expect("JSON alone");
+    assert_eq!(printed, accepted);
+    assert_eq!(sent(&ran).len(), 1, "{ran:?}");
 }
 
 /// The id of an item that no test answers, whose number begins as that of the answered one.
