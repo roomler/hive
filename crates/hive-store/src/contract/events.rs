@@ -273,9 +273,12 @@ pub trait Reader: Send {
     /// It reads what the store holds, for a caller that starts at the beginning. It is not for
     /// following: where an event of the kind is replaced by one of its id that states another
     /// kind, a read after a position gives no notice of it, and a follower of every event sees
-    /// the new one. A row that a store cannot read as an event fails a read of every event; a store
-    /// that finds the kind without the text meets it only in a read of the kind that it keeps for
-    /// the row.
+    /// the new one.
+    ///
+    /// An event whose text is lost stays unread at its place in every read. A store that finds the
+    /// kind without the text gives it with the events of the kind that it still states. It gives one
+    /// of which it knows no kind with those of every kind, as it may be of any, once a read of every
+    /// event met it.
     fn of_kind(
         &self,
         kind: &KindName,
@@ -524,7 +527,8 @@ pub struct Stored {
     /// What its text states of its envelope, as `hive-core` reads it, the version that the event
     /// was stored in among it.
     pub stated: Stated,
-    /// The text that came, byte for byte.
+    /// The text that came, byte for byte. Where the store lost it, a text of the store stands in its
+    /// place, which says why and what is still known of the event.
     pub text: Box<RawValue>,
     /// Whether its id held a position at or before the position that the read started after: the
     /// event replaces one that the reader may have taken, and comes again.

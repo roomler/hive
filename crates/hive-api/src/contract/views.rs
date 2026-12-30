@@ -95,6 +95,8 @@
 //! | card, totals | tokens by class | [`AgentView::tokens`], added for this card |
 //! | card, totals | cost | [`AgentView::cost`] |
 
+use core::num::NonZeroU32;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -221,6 +223,11 @@ pub struct Installation {
     /// The sessions that wait for their folder, and left out where none does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits: Option<SessionsThatWait>,
+    /// How many events of the log of the server are not known that may have been a stop or a limit of the person, or
+    /// money that was spent, as where a disk lost what they said. It is left out where there is none. The command
+    /// `hive db check` names each event that is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_events: Option<NonZeroU32>,
 }
 
 /// The most sessions that [`SessionsThatWait::first`] names.

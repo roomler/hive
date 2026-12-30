@@ -40,6 +40,7 @@ pub mod rows;
 pub mod stream;
 pub mod views;
 
+use core::num::NonZeroU32;
 use std::collections::BTreeSet;
 
 use hive_core::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId};
@@ -564,17 +565,20 @@ fn served(
 /// the crates beside the server (`hive::daemon::parts`): the answer of the server, whose `serves`
 /// names after the resources of [`SERVES`] each resource of `beside` that it does not name yet,
 /// once and in the order of [`Resource::ALL`]. It says what a person has to know of the sanitizer, where
-/// that is anything, and which sessions wait for their folder, where any does: the daemon alone holds the
-/// one and keeps what comes of the others. With none of the three it is the answer of the server.
+/// that is anything, which sessions wait for their folder, where any does, and how many events of the log are not
+/// known, where any is not: the daemon alone holds the first, keeps what comes of the second and counts the third.
+/// With nothing of the four it is the answer of the server.
 pub fn installation_beside(
     facts: &InstallationFacts,
     beside: &[Resource],
     sanitizer: Option<SanitizerState>,
     waits: Option<SessionsThatWait>,
+    unknown_events: Option<NonZeroU32>,
 ) -> Answer {
     ok(&Installation {
         sanitizer,
         waits,
+        unknown_events,
         ..installation(facts, beside)
     })
 }
@@ -604,6 +608,7 @@ fn installation(facts: &InstallationFacts, beside: &[Resource]) -> Installation 
             .collect(),
         sanitizer: None,
         waits: None,
+        unknown_events: None,
     }
 }
 

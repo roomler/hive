@@ -590,6 +590,23 @@ fn an_installation_says_which_sessions_wait_for_their_folder() {
     assert_eq!(says, [(Some("/work/shop"), 12, None), (None, 3, Some(4))]);
 }
 
+/// The number is left out where every event of the log is known, and no server says that none is lost.
+#[test]
+fn an_installation_says_how_many_events_are_not_known() {
+    let with = |unknown: &str| {
+        let text = format!(
+            r#"{{"api":{{"major":1,"revision":45}},"build":"0.1.0","node":"019af463-8f9b-7005-8203-040506070809","person":"019af463-8f9b-7003-8203-040506070809","zone":"UTC","serves":[],"reserved":[]{unknown}}}"#
+        );
+        let read = serde_json::from_str::<Installation>(&text).ok()?;
+        let written = serde_json::to_string(&read).expect("an answer is JSON");
+        assert_eq!(written, text);
+        Some(read.unknown_events.map(core::num::NonZeroU32::get))
+    };
+    assert_eq!(with(""), Some(None));
+    assert_eq!(with(r#","unknown_events":2"#), Some(Some(2)));
+    assert_eq!(with(r#","unknown_events":0"#), None);
+}
+
 #[test]
 fn an_answer_reads_a_field_and_a_value_of_a_later_revision() {
     let text = r#"{"api":{"major":1,"revision":9,"later":true},"build":"0.9.0","node":"019af463-8f9b-7005-8203-040506070809","person":"019af463-8f9b-7003-8203-040506070809","zone":"UTC","serves":["runs","timelines"],"reserved":["search"],"later":[1,2]}"#;

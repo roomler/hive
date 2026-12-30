@@ -1211,6 +1211,7 @@ impl Shared {
                             .collect(),
                         sanitizer: None,
                         waits: None,
+                        unknown_events: None,
                     },
                 )
             }
