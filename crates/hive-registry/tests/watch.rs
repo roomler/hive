@@ -14,6 +14,8 @@
 //! listing is held, it holds no reader and no scan, and a second add of it adds nothing. Those
 //! files are in memory: their listing waits until the test lets it go, and the test waits for each
 //! other thread within [`WAIT`], on a channel.
+//!
+//! A copy of a registry starts with what the first one holds, reads no file for it, and goes its own way.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -859,4 +861,58 @@ fn a_checkout_that_another_add_made_a_root_first_is_added_once() {
     assert!(Arc::ptr_eq(&locked(registry).current(), &second.snapshot));
     assert_eq!(locked(registry).repositories(), [checkout]);
     assert_eq!(titles_of(&first.snapshot), ["plan", "app"]);
+}
+
+/// A copy of a registry has all that the first one holds: its checkouts, and also the last text of a file that
+/// does not load now. A checkout that is added to one of the two is none of the other, and so is what a scan
+/// finds.
+#[test]
+fn a_copy_of_a_registry_and_the_first_one_go_their_own_ways() {
+    let (files, checkout, clock, registry, _) = a_home_beside_a_checkout();
+    let every = Duration::from_millis(SCAN_EVERY_MS).unwrap_or_else(|error| panic!("{error:?}"));
+    let plan = note(Path::new("home"), "plan");
+    let [site, till] = ["site", "till"].map(|name| {
+        let at = Path::new("work").join(name);
+        let own = at.join(".hive").join("notes").join(format!("{name}.toml"));
+        let text = format!("title = \"{name}\"\n");
+        files.memory.write(&own, text.as_bytes());
+        at
+    });
+    assert!(Registry::add_repository_shared(&registry, &site, &files).new);
+    files.memory.write(&plan, b"title = ");
+    let scanned = Registry::scan_shared(&registry, &files, clock.advance(every));
+    let broken = scanned.unwrap_or_else(|| panic!("the scan finds a file that does not load"));
+    let titles = titles_of(&broken.snapshot);
+    assert_eq!(titles, ["plan", "site"], "its last text holds");
+
+    // It is asked for no files, so what it holds is what the first one held.
+    let copy = Mutex::new(locked(&registry).clone());
+    assert!(Arc::ptr_eq(&locked(&copy).current(), &broken.snapshot));
+
+    let known = Registry::add_repository_shared(&copy, &site, &files);
+    assert!(!known.new, "a checkout of the first one is one of the copy");
+    assert!(Arc::ptr_eq(&known.snapshot, &broken.snapshot));
+
+    let added = Registry::add_repository_shared(&copy, &checkout, &files);
+    assert!(added.new, "the copy has no root of its own yet");
+    assert_eq!(titles_of(&added.snapshot), ["plan", "app", "site"]);
+    let of_the_copy = [site.as_path(), checkout.as_path()];
+    assert_eq!(locked(&copy).repositories(), of_the_copy);
+    assert!(
+        Arc::ptr_eq(&locked(&registry).current(), &broken.snapshot),
+        "the first one holds what it held"
+    );
+    assert_eq!(locked(&registry).repositories(), [site.as_path()]);
+    let problems = |of: &Snapshot| of.problems().len();
+    assert_eq!(problems(&added.snapshot), problems(&broken.snapshot));
+
+    // A scan of the first one finds nothing of the checkout, and what it finds is none of the copy.
+    files.memory.write(&plan, b"title = \"PLAN\"\n");
+    let scanned = Registry::scan_shared(&registry, &files, clock.advance(every));
+    let mended = scanned.unwrap_or_else(|| panic!("the scan finds the file that loads again"));
+    assert_eq!(titles_of(&mended.snapshot), ["PLAN", "site"]);
+    assert_eq!(titles_of(&locked(&copy).current()), ["plan", "app", "site"]);
+    let added = Registry::add_repository_shared(&registry, &till, &files);
+    assert_eq!(titles_of(&added.snapshot), ["PLAN", "site", "till"]);
+    assert_eq!(locked(&copy).repositories(), of_the_copy);
 }
