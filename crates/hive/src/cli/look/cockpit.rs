@@ -12,14 +12,15 @@
 //!   fills with the answers that it asked;
 //! - [`page`] is the page of the answers at their own time: the command line reads no clock for
 //!   a figure;
-//! - [`of_sanitizer`] is what the cockpit says of the sanitizer above the items that need the person.
+//! - [`above`] is what stands above the items that need the person: what the cockpit says of the sanitizer,
+//!   and how many events of the log are lost.
 
 use std::collections::BTreeMap;
 
 use hive_api::contract::cost::{CostAmounts, CostTable};
 use hive_api::contract::cursor::Cursor;
 use hive_api::contract::routes::{Method, ROUTES};
-use hive_api::contract::views::{Installation, SanitizerState};
+use hive_api::contract::views::Installation;
 use hive_core::time::Timestamp;
 use hive_tui::load::{self, Asked, Loaded, More, Stamp};
 use hive_tui::page::zone::Zone;
@@ -30,10 +31,16 @@ use super::{Fault, Look};
 use crate::cli::out::text::{WIDTH, printable};
 use crate::cli::out::{Mark, Style, figure};
 use crate::cli::router::report::wrap;
+use crate::enforce::launch::lost;
 
 /// The most secrets to rotate that are named. The text says how many more there are, and `hive status --json`
 /// holds those that the daemon names.
 const ROTATE_NAMED: usize = 3;
+
+/// What a lost event of the log holds up, as the other surfaces say it. That a worker is asked about where the router
+/// holds workers stands in the log of the daemon and in `docs/concepts/storage.md`, as the installation does not say
+/// whether it does.
+const MEANWHILE: &str = "Meanwhile Hive starts nothing on its own, and a launch needs your yes.";
 
 /// The id of the route of `GET <target>`, as `runs.tree` for `/v1/runs/<id>/tree?a=b`, or
 /// `the API` where no route of the contract has its path.
@@ -170,21 +177,25 @@ pub fn page(loaded: &Loaded) -> Page {
     Page::of(loaded, loaded.at, &Zone::or_utc(&loaded.installation.zone))
 }
 
-/// What stands above the items that need the person, in the words of the cockpit ([`words`]): what the
-/// sanitizer cannot do at `at`, and below it the first of the secrets to rotate, by their handles. Each is
-/// whole, in lines of at most [`WIDTH`] columns that are marked as an alarm. It is empty where the
-/// installation says nothing of either.
-pub fn of_sanitizer(state: Option<&SanitizerState>, at: Timestamp, style: Style) -> String {
-    let Some(state) = state else {
-        return String::new();
-    };
-    let rotate = state.rotate.as_ref().and_then(|secrets| {
+/// What stands above the items that need the person: what the sanitizer cannot do at `at`, and below it the
+/// first of the secrets to rotate, by their handles, both in the words of the cockpit ([`words`]), and then how
+/// many events of the log are lost, in the words of the question about a launch. Each is whole, in lines of at
+/// most [`WIDTH`] columns that are marked as an alarm. It is empty where the installation says nothing of them.
+pub fn above(installation: &Installation, at: Timestamp, style: Style) -> String {
+    let state = installation.sanitizer.as_ref();
+    let closed = state
+        .map(|state| words::sanitizer(state, at))
+        .unwrap_or_default();
+    let rotate = state.and_then(|state| {
+        let secrets = state.rotate.as_ref()?;
         let first = secrets.first.iter().take(ROTATE_NAMED);
         let named: Vec<String> = first.map(|one| one.handle.as_str().to_owned()).collect();
         words::rotate(secrets, &named)
     });
+    let events =
+        (installation.unknown_events).map(|events| format!("{} {MEANWHILE}", lost(events.into())));
     let mut text = String::new();
-    for said in words::sanitizer(state, at).iter().chain(&rotate) {
+    for said in closed.iter().chain(&rotate).chain(&events) {
         for line in wrap(&printable(said), WIDTH - 1) {
             text.push_str(&format!(" {}\n", style.marked(Mark::Alarm, &line)));
         }
