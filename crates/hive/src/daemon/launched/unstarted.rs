@@ -161,7 +161,7 @@ impl Told {
 /// Whether a hook of the session `session` of the harness `harness`, which that names `harness_id`, lies in the spool of
 /// `home`, or waits there for its folder ([`Unstarted::waits`]). `between` runs between the two looks: a test has a hook
 /// move there.
-fn waits_in(
+pub(super) fn waits_in(
     home: &Path,
     harness: &str,
     session: SessionId,
@@ -185,6 +185,17 @@ fn waits_in(
     }
     between();
     Ok(!absent(&inputs_of(&of_harness, session)))
+}
+
+/// Whether `event` of a session says that it works or may do so: a prompt, whatever belongs to a turn, and what this build
+/// does not read. Its launch, its start and its end say nothing of it.
+pub(super) fn works(event: &ReadEvent) -> bool {
+    match event {
+        ReadEvent::Read(event) => {
+            event.turn.is_some() || matches!(event.data, Data::SessionPrompted(_))
+        }
+        ReadEvent::Unread(_) => true,
+    }
 }
 
 /// Whether the run `run` is over by the end of the session `session` that `launch` launched: the launch opened it, no
@@ -374,13 +385,30 @@ fn id_in(folder: &Path) -> Option<ExternalId> {
 
 /// Whether the stream in `folder` holds the first line of the session that its harness names `harness_id`.
 fn began(folder: &Path, harness_id: &ExternalId) -> io::Result<bool> {
+    holds(folder, |line| {
+        stream::init_version(line, harness_id).is_some()
+    })
+}
+
+/// Why the session whose folder is `folder` works or may do so, by its stream: that holds a line of a turn
+/// (`stream::is_work`), or does not read.
+pub(super) fn at_work_in(folder: &Path) -> Option<String> {
+    match holds(folder, stream::is_work) {
+        Ok(false) => None,
+        Ok(true) => Some("its stream holds a turn, or a line that does not read".into()),
+        Err(error) => Some(format!("its stream does not read ({error})")),
+    }
+}
+
+/// Whether the stream in `folder` holds a line that is `one`. One that is not there holds none.
+fn holds(folder: &Path, one: impl Fn(&[u8]) -> bool) -> io::Result<bool> {
     let stream = match fs::File::open(folder.join(STREAM)) {
         Ok(stream) => stream,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
     for line in io::BufRead::split(io::BufReader::new(stream), b'\n') {
-        if stream::init_version(&line?, harness_id).is_some() {
+        if one(&line?) {
             return Ok(true);
         }
     }
@@ -432,11 +460,13 @@ pub(super) fn words_in(folder: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use hive_core::event::{Event, session};
-    use hive_core::id::RANDOM_BYTES;
+    use hive_core::body::BodyRef;
+    use hive_core::event::{Event, session, turn};
+    use hive_core::id::{RANDOM_BYTES, TurnId};
     use hive_testkit::runner::home::Home;
 
     use super::*;
+    use crate::daemon::inbox::WITHHELD;
     use crate::daemon::spool::Note;
     use crate::daemon::stamp::{SEED_BYTES, Stamp};
     use crate::daemon::waits::{BOUNDS, Input, Kind, Said, Waits};
@@ -552,7 +582,7 @@ mod tests {
         let harness = hive_claude::adapter::harness();
         let harness_id = ExternalId::from_reported("orchard").expect("an id");
         let session = SessionId::derived(&harness, None, &harness_id);
-        let says = |source, data| {
+        let of_turn = |turn, source, data| {
             let event = Event::new(EventFields {
                 id: EventId::new(at, [2; RANDOM_BYTES]),
                 at,
@@ -561,12 +591,13 @@ mod tests {
                 run: Some(RunId::new(at, [4; RANDOM_BYTES])),
                 agent: Some(AgentId::new(at, [5; RANDOM_BYTES])),
                 session: Some(session),
-                turn: None,
+                turn,
                 actor: None,
                 data,
             });
             ReadEvent::Read(Box::new(event.expect("an event")))
         };
+        let says = |source, data| of_turn(None, source, data);
         let launch = says(
             Source::Hive,
             Data::SessionLaunched(session::Launched {
@@ -600,6 +631,27 @@ mod tests {
         let later = later.replace("session.launched", "session.of_a_later_build");
         let later: ReadEvent = later.parse().expect("the text of an event");
         assert!(matches!(later, ReadEvent::Unread(_)));
+        // Of these, no start says that it works, and a session is ended only where nothing does.
+        let turn = Some(TurnId::new(at, [6; RANDOM_BYTES]));
+        let turn = of_turn(
+            turn,
+            Source::LaunchStream,
+            Data::TurnStarted(turn::Started { harness_id: None }),
+        );
+        let body = BodyRef::try_from(format!("{WITHHELD}:{}", "ab".repeat(20)));
+        let body = body.expect("a reference");
+        let prompted = Data::SessionPrompted(session::Prompted::new(None, body));
+        for (event, is_work) in [
+            (&launch, false),
+            (&ends(Source::Hive), false),
+            (&resumes(Source::Hook), false),
+            (&says(Source::Hive, met.clone()), false),
+            (&says(Source::Hive, prompted), true),
+            (&turn, true),
+            (&later, true),
+        ] {
+            assert_eq!(works(event), is_work, "{event:?}");
+        }
         for (more, is_unstarted) in [
             (vec![], false),
             (vec![ends(Source::Hive)], true),
@@ -628,6 +680,24 @@ mod tests {
         let mut told = Told::default();
         told.takes(&ends(Source::Hive));
         assert!(told.unstarted().is_none(), "Hive did not launch it");
+    }
+
+    /// A stream that says nothing of a turn, or that is not there, is of a session that waits. One that does not read says
+    /// nothing of it, so its session may work.
+    #[test]
+    fn a_stream_with_a_turn_or_that_does_not_read_is_of_a_session_that_may_work() {
+        let home = Home::new("launched-at-work").expect("a folder");
+        let stream = home.folder().join(STREAM);
+        let why = || at_work_in(home.folder());
+        assert_eq!(why(), None, "there is none");
+        let first = "{\"type\":\"system\",\"subtype\":\"init\"}\n";
+        fs::write(&stream, first).expect("a file");
+        assert_eq!(why(), None, "the first line alone");
+        fs::write(&stream, format!("{first}{{\"type\":\"user\"}}\n")).expect("a file");
+        assert!(why().is_some_and(|why| why.contains("holds a turn")));
+        fs::remove_file(&stream).expect("the file goes");
+        fs::create_dir(&stream).expect("a folder");
+        assert!(why().is_some_and(|why| why.contains("does not read (")));
     }
 
     /// The words name each file in which the harness wrote anything, and no other.

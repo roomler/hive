@@ -593,6 +593,33 @@ fn a_secret_of_the_environment_reaches_the_harness_and_stays_in_no_memory_of_the
     assert!(keeper.ended().is_some(), "the keeper runs on after the end");
 }
 
+/// The keeper says whether the harness was given any prompt, so that a daemon that starts again knows whether a session had
+/// its brief. The answer to a request of the harness is none.
+#[test]
+fn the_keeper_says_whether_the_harness_was_given_any_prompt() {
+    let home = Home::new("launched-keeper-prompted").expect("a folder");
+    let installed = installed(&home, super::part::turns(1));
+    let started = Started::start(&spec(&installed, &home));
+    let reach = started.reach();
+    let is_prompted = || told(&mut asked(&reach, &Ask::Prompted)).0;
+    let sends = |line: String| {
+        let sent = told(&mut asked(&reach, &Ask::Send { line, by: None })).0;
+        assert_eq!(sent, Tell::Sent);
+    };
+    assert_eq!(is_prompted(), Tell::Prompted { prompted: false });
+    let answer = serde_json::json!({
+        "type": "control_response",
+        "response": {"subtype": "success", "request_id": "orchard", "response": {}},
+    });
+    sends(answer.to_string());
+    assert_eq!(is_prompted(), Tell::Prompted { prompted: false });
+    let id = ExternalId::from_reported("orchard").expect("an id");
+    sends(hive_claude::steer::prompt("Pick the apples.", Some(&id)));
+    assert_eq!(is_prompted(), Tell::Prompted { prompted: true });
+    let mut end = asked(&reach, &Ask::End);
+    assert!(matches!(told(&mut end).0, Tell::Ended { .. }));
+}
+
 /// The keeper says of the program that a harness left behind that it runs, and says it of nothing else.
 #[test]
 fn the_keeper_says_how_many_programs_were_left_behind() {

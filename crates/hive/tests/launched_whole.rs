@@ -31,6 +31,7 @@
 mod closed;
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpStream};
@@ -45,7 +46,7 @@ use hive::daemon::home::{HOME_VAR, read_api_file};
 #[cfg(unix)]
 use hive::daemon::launched::keeper::Reach;
 use hive::daemon::launched::keeper::{ERRORS, REACH, Record, STREAM, TREE};
-use hive::daemon::launched::part::{KEPT, SESSIONS};
+use hive::daemon::launched::part::{KEPT, LAUNCHING, SESSIONS};
 use hive::daemon::launched::spawn::KeeperSpawn;
 use hive::daemon::paths::STEER_ON;
 use hive::daemon::sources::{SystemClock, SystemEntropy};
@@ -397,10 +398,14 @@ impl Whole {
 
     /// Has the next session that starts play `steps` once it took its brief.
     fn scripts(&self, steps: Vec<Step>) {
-        let mut all = vec![
-            Step::Start { resumed_from: None },
-            Step::Await(Awaited::FollowUp),
-        ];
+        let mut all = vec![Step::Await(Awaited::FollowUp)];
+        all.extend(steps);
+        self.plays(all);
+    }
+
+    /// Has the next session that starts play `steps` as soon as it started.
+    fn plays(&self, steps: Vec<Step>) {
+        let mut all = vec![Step::Start { resumed_from: None }];
         all.extend(steps);
         self.kit
             .put_for_any(&Script {
@@ -1073,6 +1078,148 @@ fn a_session_that_ends_before_it_started_leaves_no_run_that_runs() {
             "nothing of it waits: {waits}"
         );
     }
+}
+
+/// How often a launch is cut until one is that has not given the brief yet. The first nearly always is.
+const CUTS_MOST: usize = 40;
+
+impl Whole {
+    /// Launches a session with this brief, kills the daemon once the keeper of the session stands, and gives the folder of
+    /// the session, its id and that of its run.
+    fn cuts(&mut self, brief: &str) -> (PathBuf, String, String) {
+        let keepers = |whole: &Self| -> BTreeSet<PathBuf> {
+            let folders = std::fs::read_dir(whole.home().join(SESSIONS));
+            let folders = folders.into_iter().flatten().flatten();
+            let folders = folders.map(|folder| folder.path());
+            folders
+                .filter(|folder| folder.join(REACH).exists())
+                .collect()
+        };
+        let before = keepers(self);
+        let shop = self.shop().display().to_string();
+        let mut launch = self
+            .command(&["steer", "launch", &shop, "--brief", brief, "--yes"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the command starts");
+        // The kill has to come within a moment, so nothing is waited for between two looks.
+        let deadline = Deadline::after(WAIT);
+        let folder = loop {
+            if let Some(folder) = keepers(self).difference(&before).next() {
+                break folder.clone();
+            }
+            assert!(!deadline.passed(), "no keeper starts: {}", self.said());
+            std::thread::yield_now();
+        };
+        self.kills();
+        launch.wait().expect("the command ends");
+        let kept = std::fs::read(folder.join(KEPT)).expect("what the daemon kept of it");
+        let kept: Value = serde_json::from_slice(&kept).expect("JSON");
+        let named = |what: &str| kept[what].as_str().expect("an id").to_owned();
+        (folder, named("session"), named("run"))
+    }
+}
+
+/// A session may work although Hive gave it no brief: a hook of the profile gives it its first words, or the person writes
+/// in the harness itself. No keeper knows it, and while no daemon runs nobody writes it to the log: it stands in the stream
+/// of the session alone, or in a hook that waits in the spool. The next daemon does not end such a session.
+#[test]
+fn a_launch_that_a_kill_cut_goes_on_where_its_session_works_by_itself() {
+    let mut whole = Whole::steered("launched-whole-itself");
+    let words = "Sort the lids.";
+    for by_hook in [false, true] {
+        let is_cut = (0..CUTS_MOST).any(|shelf| {
+            if by_hook {
+                whole.scripts(turn().to_vec());
+            } else {
+                let mut steps = vec![
+                    Step::Prompt {
+                        text: words.into(),
+                        nobody: false,
+                    },
+                    request(),
+                ];
+                steps.extend(asks_for("call-1", "Bash", "make jars"));
+                steps.extend(says());
+                whole.plays(steps);
+            }
+            let brief = format!("Count the jars of the shelf {shelf}.");
+            let (folder, session, _) = whole.cuts(&brief);
+            if by_hook {
+                whole.fires(&session, SUBMITTED, 1, words);
+            } else {
+                whole.within("the session is in its turn", || {
+                    let stream = std::fs::read_to_string(folder.join(STREAM));
+                    stream.is_ok_and(|stream| stream.contains("can_use_tool"))
+                });
+            }
+            whole.starts();
+            whole.within("the launch is settled", || {
+                let kept = std::fs::read_dir(whole.home().join(LAUNCHING));
+                kept.is_ok_and(|mut kept| kept.next().is_none())
+            });
+            assert_eq!(
+                whole.count(&session, "session.ended"),
+                0,
+                "{}",
+                whole.said()
+            );
+            assert!(folder.join(REACH).exists(), "its keeper runs on");
+            let goes_on = format!("the session {session}, before the session had its brief, and ");
+            whole.ends(&session);
+            whole.said().contains(&goes_on)
+        });
+        assert!(is_cut, "each of {CUTS_MOST} launches had given its brief");
+    }
+}
+
+/// The daemon is killed as it launches a session, once the keeper of the session stands. Of every such launch one of two
+/// things comes: the session has its brief and goes on, or it never had it. Then the next daemon ends it, its run is one
+/// that did not start, and the person finds the command that starts it again in the inbox and in the log, once.
+#[test]
+fn a_launch_that_a_kill_cut_before_the_brief_is_ended_and_the_person_is_told() {
+    let mut whole = Whole::steered("launched-whole-cut");
+    let is_cut = (0..CUTS_MOST).any(|shelf| {
+        whole.scripts(turn().to_vec());
+        let brief = format!("Count the jars of the shelf {shelf}.");
+        let (folder, session, run) = whole.cuts(&brief);
+        whole.starts();
+        let had_it = |_: &Whole| {
+            let stream = std::fs::read_to_string(folder.join(STREAM)).unwrap_or_default();
+            stream.contains(&brief)
+        };
+        let mut is_over = false;
+        whole.within("the session has its brief, or is ended", || {
+            is_over = whole.count(&session, "session.ended") > 0;
+            is_over || had_it(&whole)
+        });
+        if !is_over {
+            whole.ends(&session);
+            return false;
+        }
+        for _ in 0..2 {
+            whole.within("nothing of it runs", || !folder.join(REACH).exists());
+            assert!(!had_it(&whole), "a session that works is ended");
+            let shown = whole.asked(&format!("/v1/runs/{run}")).expect("the run");
+            assert!(shown.to_string().contains("not_started"), "{shown}");
+            let again = "hive steer launch --brief";
+            whole.within("the person is told", || whole.said().contains(again));
+            assert_eq!(whole.said().matches(again).count(), 1, "{}", whole.said());
+            let inbox = whole.asked("/v1/inbox?limit=100").expect("the inbox");
+            let items = inbox["items"].as_array().cloned().unwrap_or_default();
+            let of_it = |item: &&Value| item.to_string().contains(&session);
+            let items: Vec<&Value> = items.iter().filter(of_it).collect();
+            assert_eq!(items.len(), 1, "{inbox}");
+            for part in [again, &*brief] {
+                assert!(items[0].to_string().contains(part), "{part}: {inbox}");
+            }
+            whole.stops();
+            whole.starts();
+        }
+        true
+    });
+    assert!(is_cut, "each of {CUTS_MOST} launches had given its brief");
 }
 
 /// A turn that ends, after which the session waits for a prompt.

@@ -25,7 +25,8 @@
 //!   tells the same answer sent again from another one. The id is what makes a prompt one: the same
 //!   words under another id are another prompt, and reach the harness as well; [`Ask::LeftBehind`] says how
 //!   many programs run in the tree that the harness does not hold, as one that a shell left running, so that
-//!   nobody ends them unasked with a session that only rests; [`Ask::End`] ends the tree,
+//!   nobody ends them unasked with a session that only rests; [`Ask::Prompted`] says whether it wrote any prompt, so that
+//!   a daemon that starts again knows of a launch that was cut whether the session had its brief; [`Ask::End`] ends the tree,
 //!   politely and then hard ([`Tree::end`]), and answers once none of it runs. It never waits for a
 //!   line that the harness does not read: the hard end of the tree ends the write of that line;
 //! - ends the tree once the harness's output ends, as where the harness ended by itself, tells each
@@ -664,6 +665,9 @@ pub enum Ask {
     /// How many programs run in the tree that the harness does not hold ([`Tree::left_behind`]). A keeper
     /// of a build before this ask refuses it, as one that does not read.
     LeftBehind,
+    /// Whether the harness was given any prompt, its brief or a later one. A keeper of a build before this ask refuses it,
+    /// as one that does not read.
+    Prompted,
     /// What the output of the session is searched by from now on.
     Seek {
         /// It. The keeper goes on by what it was given before as well ([`Keeping::and`]).
@@ -716,6 +720,11 @@ pub enum Tell {
     Held {
         /// How long the keeper waited for one more line at the least, in milliseconds.
         waited: u64,
+    },
+    /// Whether the harness was given any prompt ([`Ask::Prompted`]).
+    Prompted {
+        /// Whether it was.
+        prompted: bool,
     },
     /// So many programs run in the tree that the harness does not hold.
     LeftBehind {
@@ -1778,7 +1787,11 @@ fn answer(live: &Live, before: &Before<'_>, counted: &mut Option<Busy>) {
     }
     let _place = match &ask {
         Ask::End => None,
-        Ask::Follow { .. } | Ask::Send { .. } | Ask::Seek { .. } | Ask::LeftBehind => {
+        Ask::Follow { .. }
+        | Ask::Send { .. }
+        | Ask::Prompted
+        | Ask::Seek { .. }
+        | Ask::LeftBehind => {
             let Some(place) = Asking::enter(keep) else {
                 let why = "the keeper answers as many follows and lines as it can";
                 return not_yet(&mut to, why);
@@ -1801,6 +1814,7 @@ fn answer(live: &Live, before: &Before<'_>, counted: &mut Option<Busy>) {
             }
         }
         Ask::Send { line, by } => send(&mut to, keep, stream, &line, by),
+        Ask::Prompted => says_prompted(&mut to, keep),
         Ask::LeftBehind => {
             let _ = write_tell(&mut to, &keep.left_behind(), &[]);
         }
@@ -2008,6 +2022,18 @@ fn send(to: &mut impl Write, keep: &Keep, stream: &TcpStream, line: &str, by: Op
     }
 }
 
+/// Tells whether the harness was given any prompt ([`Ask::Prompted`]). A line that is still on its way may be one, so the
+/// answer waits for its turn as a line does.
+fn says_prompted(to: &mut impl Write, keep: &Keep) {
+    let turn = match Turn::of(keep) {
+        Ok(turn) => turn,
+        Err(why) => return not_yet(to, why),
+    };
+    let prompted = (lock(&keep.sends).given.keys()).any(|given| given.starts_with(THE_PROMPT));
+    drop(turn);
+    let _ = write_tell(to, &Tell::Prompted { prompted }, &[]);
+}
+
 /// What of `line` the harness takes once, in words that name it: a prompt with an id, which is a
 /// message of the user whose `uuid` is text (`hive_claude::steer::prompt`), and the answer to a
 /// request of the harness, which is a `control_response` under its `request_id`. A call that asks
@@ -2041,9 +2067,12 @@ struct SentResponse {
     request_id: Option<String>,
 }
 
+/// How the words begin in which [`once`] names a prompt, and those of no other line.
+const THE_PROMPT: &str = "the prompt ";
+
 /// The words in which [`once`] names the prompt of the id `id`.
 pub fn the_prompt(id: &str) -> String {
-    format!("the prompt {id}")
+    format!("{THE_PROMPT}{id}")
 }
 
 /// Gives a follower the lines of the stream from `from`, which is 0 or the byte after a line feed
@@ -3086,6 +3115,33 @@ mod tests {
             "each answer that ended began the wait again"
         );
         drop(writes);
+    }
+
+    /// A line that is on its way to the harness may be a prompt. So whether that was given any is said once the line is
+    /// written, and not before.
+    #[test]
+    fn whether_the_harness_was_prompted_waits_for_the_line_on_its_way() {
+        let home = hive_testkit::runner::home::Home::new("keeper-prompted").expect("a folder");
+        let (keep, reach) = kept(home.folder(), Some(Ok(Some(0))));
+        {
+            let mut sends = lock(&keep.sends);
+            sends.under_way = true;
+            sends.lines = 1;
+        }
+        let mut waits = ask(&reach, &Ask::Prompted).expect("the keeper is reached");
+        let quick = std::time::Duration::from_millis(keep.send_wait / 4);
+        let bound = waits.get_ref().set_read_timeout(Some(quick));
+        bound.expect("a bound of the reads");
+        assert!(waits.fill_buf().is_err(), "the line is still on its way");
+        {
+            let mut sends = lock(&keep.sends);
+            let by = sends.given.insert(the_prompt("orchard"), None);
+            assert!(by.is_none(), "it is the first");
+            sends.under_way = false;
+            sends.lines -= 1;
+        }
+        keep.turn.notify_one();
+        assert_eq!(next_told(&mut waits), Tell::Prompted { prompted: true });
     }
 
     /// Once the end began, a line that waits for one whose write hangs is let go, and one that comes
