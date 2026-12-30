@@ -656,7 +656,7 @@ fn a_launch_whose_files_do_not_read_or_name_another_project_is_refused_at_every_
 fn a_checkout_that_never_loaded_holds_the_launches_of_the_project_that_it_declared_last() {
     let mut world = World::new("launch-lost-clone");
     world.in_a_worktree(2, "name = \"web\"\nparent = \"shop\"\n");
-    world.other = Some("clone");
+    world.other = vec!["clone"];
     let web = "name = \"web\"\nparent = \"shop\"\n[limits]\nbudget_per_run_usd = 0.000001\n";
     let file = shown("clone/.hive/project.toml");
 
@@ -683,6 +683,16 @@ fn a_checkout_that_never_loaded_holds_the_launches_of_the_project_that_it_declar
             );
         }
     }
+    // Of two such clones each is named.
+    world.other = vec!["clone", "older"];
+    world.writes("older/.hive/project.toml", "id = \n");
+    world.declared = vec![("clone", 2), ("older", 1)];
+    let no = outcome_of(&world, &launch(1), Level::Enforce).expect_err("nobody can judge it");
+    for file in [&file, &shown("older/.hive/project.toml")] {
+        assert!(no.words.contains(file), "{}: {RULES}", no.words);
+    }
+    world.other = vec!["clone"];
+
     // Nobody knows of which project it is.
     world.declared = Vec::new();
     let of = outcome_of(&world, &launch(1), Level::Enforce);
