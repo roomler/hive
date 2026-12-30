@@ -18,11 +18,15 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use hive::daemon::home::HOME_VAR;
+use hive::daemon::launched::conversation::PROFILE;
+use hive::daemon::launched::part::SESSIONS;
 use hive::daemon::logs::{LOG_FILE, LOGS};
 use hive::daemon::sources::pause;
+use hive::import::folders;
 use hive_api::contract::transcripts::{
     SaidBy, SessionTitle, TitlePage, TitledBy, TranscriptItem, UnreadWhy, VIEWERS_MOST,
 };
+use hive_claude::adapter::HARNESS;
 use hive_core::actor::Actor;
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::event::session::{Launched, Prompted};
@@ -593,6 +597,84 @@ fn a_value_of_the_vault_is_masked_on_the_page_and_on_the_stream() {
     let said = "vault:shop/early or vault:shop/late";
     assert_eq!(live.until(said).0, [said]);
     drop(live);
+    daemon.stop();
+}
+
+/// The conversation of a session that Hive launched is read where the folder of its profile is on no list, with
+/// that of its worker and masked as every other. One that was started by hand beside it is not: the daemon knows
+/// of none, and gives none of it once a hook names its file.
+#[test]
+fn a_session_that_hive_launched_is_read_on_a_profile_that_is_on_no_list() {
+    const BY_HAND: &str = "9b2f4c6d-1a3e-4b5f-8c7d-0e1f2a3b4c5d";
+    const VALUE: &str = "quince-4417-lantern-marrow";
+    let transcripts = Transcripts::of("on-no-list-projects", &(began() + &starts_the_worker(6)));
+    transcripts.append(&line(8, "user", &format!("open it with {VALUE} please")));
+    fs::create_dir_all(transcripts.worker().parent().expect("a folder"))
+        .expect("the folder of the workers");
+    let said = line(3, "assistant", &format!("{VALUE} opens the barn"));
+    append(&transcripts.worker(), &of_the_worker(&said));
+    let beside = transcripts
+        .path()
+        .with_file_name(format!("{BY_HAND}.jsonl"));
+    append(&beside, &began().replace(SESSION, BY_HAND));
+
+    let home = home("on-no-list", &transcripts);
+    assert!(folders::remove(home.folder(), HARNESS, &transcripts.folder()).expect("the list"));
+    fs::write(home.folder().join("vault.toml"), "system = \"none\"\n")
+        .expect("vault.toml is written");
+    // As the launch leaves it.
+    let kept = home.folder().join(SESSIONS).join(SESSION);
+    fs::create_dir_all(&kept).expect("the folder of the session");
+    let profile = transcripts.folder().parent().map(Path::to_owned);
+    fs::write(
+        kept.join(PROFILE),
+        json!({ "profile": profile }).to_string(),
+    )
+    .expect("the profile of the session");
+
+    let daemon = Serving::start(home.folder(), 33);
+    let session = daemon.session();
+    add(home.folder(), "vault:shop/barn", VALUE);
+    let page = daemon.read(&session);
+    assert_eq!(
+        words(&page.items).last().map(String::as_str),
+        Some("open it with vault:shop/barn please")
+    );
+    let worker = daemon.worker();
+    let page = daemon.read(&format!("{session}?agent={worker}"));
+    assert_eq!(words(&page.items), ["vault:shop/barn opens the barn"]);
+
+    let sessions = || {
+        let (_, page) = daemon.get("/v1/sessions?limit=1000");
+        page["items"].as_array().cloned().unwrap_or_default()
+    };
+    assert_eq!(sessions().len(), 1, "of the other one nothing is known");
+    let hook = json!({
+        "hook_event_name": "SessionStart",
+        "session_id": BY_HAND,
+        "transcript_path": beside,
+        "cwd": "/work/shop",
+        "source": "startup",
+    });
+    daemon.kept().hook(&hook.to_string());
+    let other = daemon.soon("the session of the hook is listed", || {
+        sessions().iter().find_map(|item| {
+            (item["session"]["harness_id"] == BY_HAND)
+                .then(|| item["session"]["id"].as_str().map(str::to_owned))?
+        })
+    });
+    // A line that comes later is read by a later tick, which passes over the other one as well.
+    transcripts.append(&line(9, "assistant", "it is open"));
+    daemon.soon("the next line is read", || {
+        let page = daemon.read(&session);
+        (words(&page.items).last()? == "it is open").then_some(())
+    });
+    let page = daemon.page(&format!("/v1/transcripts/{other}"));
+    assert!(page.items.is_empty(), "nothing of it is read");
+    assert_eq!(
+        page.unread.map(|unread| unread.why),
+        Some(UnreadWhy::NoneListed)
+    );
     daemon.stop();
 }
 
