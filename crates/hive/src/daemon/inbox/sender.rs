@@ -266,9 +266,11 @@ use hive_api::contract::budgets::BudgetOf;
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_core::id::{AgentId, SessionId};
 use hive_core::needs::NeedsYouId;
+use hive_tui::page::words;
 
 use crate::daemon::harness::Around;
 use crate::daemon::holder::{Below, REFUSED_MAY_BE_ELSEWHERE, Told, Untold, Whose};
+use crate::daemon::hub::over::Silents;
 
 /// What of the files a confirmation is about. Whose it is is asked alike for each: every live session may have
 /// written them.
@@ -892,10 +894,25 @@ fn unheld(sessions: &[SessionId], learns: Learns, again: &str) -> (String, &'sta
             "It started a short time ago and still learns which sessions run: as a rule it knows within two minutes, so {again} then."
         ),
         Learns::ByUse => format!(
-            "One that Hive is just launching is known as soon as it runs. Every other session makes itself known by its next hook: use it once, and then {again}. End one that is still named after that: it went on while the daemon was down, or it runs as a program that Hive does not know. One that is open nowhere any more goes by itself an hour, or at the latest a day, after its last event. It goes at once where you take it up again, or where you say that it is over: hive steer over lists the sessions of which you can say it."
+            "One that Hive is just launching is known as soon as it runs. Every other session makes itself known by its next hook: use it once, and then {again}. End one that is still named after that: it went on while the daemon was down, or it runs as a program that Hive does not know. One that is open nowhere any more goes by itself an hour after its last event. Where Hive reads no transcript of it, it goes a day after that event and after the last start of the daemon, whichever is later. It goes at once where you take it up again, or where you say that it is over: hive steer over lists the sessions of which you can say it."
         ),
     };
     (which, shown, helps)
+}
+
+/// What a refusal says beside its words of the sessions in the way of which the person can say that they are over
+/// (`hub/over.rs`): the folder of each, by which they know it, how long it is silent, and the command that says it. Nothing
+/// where there is none.
+pub fn who_is_silent(silents: &Silents) -> String {
+    let each = silents.sessions.iter().map(|one| {
+        let folder = one.folder.as_deref().unwrap_or("a folder that is not known");
+        format!(
+            " The session {0} in {folder} is silent for {1}: where it is over, say so in a terminal with hive steer over {0}.",
+            one.session,
+            words::since(one.last, silents.now)
+        )
+    });
+    each.collect()
 }
 
 /// What a refusal says beside its words of the sessions in the way that wait for their folder (`waits.rs`): the folder of each, by

@@ -41,9 +41,12 @@
 //! since that session may be the one that asks. To turn it off is not: it takes a right away, and a
 //! person who cannot turn it off is the worse case.
 //!
+//! `GET /daemon/steer/on` turns nothing and is judged as the turn on is. So the command knows what is in the way of
+//! it before it asks the person for a yes, in the words with which the turn itself would be refused.
+//!
 //! `GET /daemon/steer` says how it stands, to whoever holds the token.
 //!
-//! All three answer `200` with [`said`]: what this daemon holds, `holds`, and what its next start
+//! All of them answer `200` with [`said`]: what this daemon holds, `holds`, and what its next start
 //! will hold, `next`, with `why` where that is off, `at`, the time of the last event, `by`, the person of
 //! it, `start_ms`, how long the start of this daemon took, and `launched`, the sessions that Hive launched and that may run
 //! ([`ByTheLog::launched`]): with steer off nothing that is said through Hive reaches them. `launched_known` is false

@@ -5770,8 +5770,14 @@ where
         sessions.into_iter().filter(is_filed).collect()
     }
 
-    /// `refusal`, with what the person can see of those among `sessions` that wait for their folder: no list shows them.
+    /// `refusal`, with what the person can do now about each of `sessions`, which are in its way: of which of them they can say
+    /// that it is over, by which command, and what they can see of those that wait for their folder, which no list shows.
     pub fn says_who_waits(&self, mut refusal: Problem, sessions: &[SessionId]) -> Problem {
+        if !sessions.is_empty() {
+            let mut silents = self.silent();
+            (silents.sessions).retain(|one| sessions.contains(&one.session));
+            refusal.message.push_str(&sender::who_is_silent(&silents));
+        }
         let Some(waits) = self.waits() else {
             return refusal;
         };
@@ -6049,18 +6055,24 @@ where
 
     /// A path of the setting steer, which passed the door with the token of `api.json`, and a turn of
     /// which the socket found that it is the person's (`steered.rs`, How it is turned). The log is read,
-    /// and the turn written, by a job of the writer.
+    /// and the turn written, by a job of the writer. A `GET` of the turn on turns nothing.
     fn steer(&mut self, method: &str, turn: Option<bool>, query: &str, body: &[u8]) -> Served {
-        let (takes, says) = match turn {
-            Some(_) => (Method::Post, "Steer is turned with POST."),
-            None => (Method::Get, "How steer stands is asked with GET."),
+        let (takes, says): (&[Method], _) = match turn {
+            Some(true) => (
+                &[Method::Get, Method::Post],
+                "Steer is turned on with POST, and GET says whether that would be taken.",
+            ),
+            Some(false) => (&[Method::Post], "Steer is turned off with POST."),
+            None => (&[Method::Get], "How steer stands is asked with GET."),
         };
-        if method != takes.name() {
+        if !takes.iter().any(|one| one.name() == method) {
             return Served::Whole(server::problem(
                 &Problem::new(ErrorCode::MethodNotAllowed, says),
-                &[takes],
+                takes,
             ));
         }
+        // Whose it is was asked before this, as of the turn itself.
+        let turn = turn.filter(|_| method != Method::Get.name());
         if !query.is_empty() {
             return Served::Whole(refused(
                 ErrorCode::BadParameter,

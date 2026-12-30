@@ -114,9 +114,14 @@ fn the_person_says_that_a_session_is_over_and_nothing_waits_for_it_any_more() {
     let (mut hubbed, clock, session) = silent();
     for path in ["/v1/sessions", crate::daemon::paths::STEER_ON] {
         let words = refused(&hubbed, path).expect("the premise: it is in the way");
-        for part in [session.to_string().as_str(), "hive steer over"] {
-            assert!(words.contains(part), "{part}: {words}");
-        }
+        let shop = as_the_system_spells("/work/shop");
+        let says = format!(
+            "The session {session} in {} is silent for 29m: where it is over, say so in a terminal with hive steer over {session}.",
+            shop.as_str()
+        );
+        let problem: Value = serde_json::from_str(&words).expect("a problem");
+        let message = problem["message"].as_str().expect("its words");
+        assert!(message.contains(&says), "{says}: {message}");
     }
     let item = of_kind(&hubbed, "needs_you.raised")[0]["data"]["id"].clone();
     let item: NeedsYouId = serde_json::from_value(item).expect("the item");
