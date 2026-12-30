@@ -388,6 +388,42 @@ pub const HOOK_MOST: usize = 8 * 1024 * 1024;
 /// The name of the project that the home keeps for a folder that no project declares.
 pub const UNFILED: &str = "unfiled";
 
+/// The reads of the contract that a process of a session is answered as well, by the ids of their routes: each
+/// gives ids, names, numbers and states, or the words of the definition files, and none gives what was said in a
+/// session, an event of the log or the words of an item. Every other read that the daemon serves is the
+/// person's ([`Hub::is_the_persons`]), so a route that joins the contract is refused to a session until it is
+/// named here, and a test is red until somebody judged it (`listen/tests/reads.rs`).
+pub(super) const TOLD_TO_A_SESSION: &[&str] = &[
+    "accounts.list",
+    "actor.get",
+    "agents.get",
+    "agents.list",
+    "agents.uses",
+    "cost.get",
+    "findings.list",
+    "inbox.rules",
+    "inbox.rules.declared",
+    // Every command of `hive` asks it first.
+    "installation.get",
+    "nodes.list",
+    "placements.list",
+    "project-moves.list",
+    "projects.list",
+    "router.sessions",
+    "runs.get",
+    "runs.list",
+    "runs.tree",
+    "secrets.get",
+    "secrets.list",
+    "sessions.get",
+    "sessions.list",
+    // The title, the description and the lines of a task by their references alone. A short text can be guessed
+    // from its reference, and that is taken here: the harness keeps the tasks of a session in files of the person,
+    // which a session of the same person can read anyway, so the references tell it no more than those do.
+    "tasks.list",
+    "templates.list",
+];
+
 /// One request, as the socket read it.
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
@@ -4711,13 +4747,23 @@ where
             .map(|serve| (serve.as_ref(), *route))
     }
 
-    /// Whether `reached` is a route that no process of a session may read, by the word of the
-    /// `Serve` that answers it (`parts.rs`, `Serve::the_persons`).
+    /// Whether `reached` is a route that no process of a session may read: every read that the daemon serves
+    /// and that [`TOLD_TO_A_SESSION`] does not name, and what the `Serve` that answers it says is the person's
+    /// (`parts.rs`, `Serve::the_persons`). A route that asks who sent the request judges that itself, and one that
+    /// nothing serves is answered so to everybody.
     fn is_the_persons(&self, reached: &Reached<'_>) -> bool {
-        matches!(reached, Reached::Credential { .. })
-            && self
-                .served_by(reached)
-                .is_some_and(|(serve, route)| serve.the_persons(route.id))
+        let Reached::Credential { route, .. } = reached else {
+            return false;
+        };
+        let serve = self.served_by(reached).map(|(serve, _)| serve);
+        if serve.is_some_and(|serve| serve.the_persons(route.id)) {
+            return true;
+        }
+        let is_served = serve.is_some() || server::SERVES.contains(&route.resource);
+        is_served
+            && route.method == Method::Get
+            && !serve.is_some_and(|serve| serve.asks_sender(route.id))
+            && !TOLD_TO_A_SESSION.contains(&route.id)
     }
 
     /// `GET /v1/installation`, once the server answered it `200`, names beside the resources of
@@ -5850,7 +5896,7 @@ where
     /// What of that which only the person does or reads `passed` asks for, or `None` for any other request.
     /// While the setting steer is off, an answer, a confirmation of the standing rules, a prompt and the
     /// other commands on a session do nothing, and nobody is asked about them. The way to a page, the
-    /// reading of a conversation and the command that sets a budget stand without it, and so does the
+    /// reads of [`Hub::is_the_persons`] and the command that sets a budget stand without it, and so does the
     /// question. So does the turn of the setting itself, which is no command of the contract but a path of the
     /// daemon. The place of the budget stands in the `body` of the request, and nobody is told of it before that
     /// was read.

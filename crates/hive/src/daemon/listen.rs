@@ -6696,6 +6696,7 @@ mod tests {
     mod keyed;
     mod new_checkout;
     mod once;
+    mod reads;
     mod scans;
     mod shut;
     mod turned;
@@ -7394,7 +7395,36 @@ mod tests {
         assert_eq!(held(), (1, 1), "the stop wrote the rest");
     }
 
-    /// The answer to a request of the live stream of `hub`, as the socket hands it on.
+    /// The credential of a page of `hub` as a header gives it, which a code opened that was made with `token`
+    /// at the port `port`. A test that asks over no connection reads with it what only the person reads: the
+    /// token alone is refused there, since the system names nobody who sent it.
+    fn page_of<S: Store>(hub: &Arc<Mutex<Hub<S>>>, token: &Token, port: u16) -> String
+    where
+        S::Reader: Reader + Send + Sync,
+    {
+        let (host, bearer) = (
+            format!("127.0.0.1:{port}"),
+            format!("Bearer {}", token.as_str()),
+        );
+        let mut hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut opens = |path, headers: &[(&str, &str)], body: &[u8]| {
+            let answer = hub.handle(&Request {
+                method: "POST",
+                path,
+                query: "",
+                headers,
+                body,
+            });
+            serde_json::from_slice::<serde_json::Value>(&answer.body).expect("an answer in JSON")
+        };
+        let asking = [("Host", host.as_str()), ("Authorization", bearer.as_str())];
+        let made = opens("/v1/codes", &asking, b"");
+        let handed = serde_json::json!({ "code": made["code"] }).to_string();
+        let page = opens("/v1/open", &asking[..1], handed.as_bytes());
+        format!("Bearer {}", page["token"].as_str().expect("a page opens"))
+    }
+
+    /// The answer to a request of the live stream of `hub` by a page, as the socket hands it on.
     fn live_of<S>(
         runtime: &tokio::runtime::Runtime,
         hub: &Arc<Mutex<Hub<S>>>,
@@ -7408,7 +7438,7 @@ mod tests {
             .method("GET")
             .uri("/v1/events/live")
             .header("Host", format!("127.0.0.1:{PORT}"))
-            .header("Authorization", format!("Bearer {}", token.as_str()))
+            .header("Authorization", page_of(hub, token, PORT))
             .body(Body::empty())
             .expect("a request");
         let proof = ProofKey::from_bytes([3; 32]);
@@ -8505,6 +8535,7 @@ mod tests {
             .build()
             .expect("a runtime");
         let (hub, token) = hub_of_cache();
+        let page = page_of(&hub, &token, PORT);
         let (reads, held) = Watching::reads_apart_of(&hub);
         let targets = ["/v1/events?kind=later.none", "/v1/events?limit=50"];
         let mut through = Vec::new();
@@ -8513,7 +8544,7 @@ mod tests {
                 .method("GET")
                 .uri(target)
                 .header("Host", format!("127.0.0.1:{PORT}"))
-                .header("Authorization", format!("Bearer {}", token.as_str()))
+                .header("Authorization", page.as_str())
                 .body(Body::empty())
                 .expect("a request");
             let proof = ProofKey::from_bytes([3; 32]);
@@ -11574,6 +11605,7 @@ mod tests {
         let (held, release, beginning) =
             HeldFor::matching(r#""session_id":"long"#, Arc::new(ClaudeCode::observing()));
         let started = started_reading(&home, Arc::new(held));
+        let page = page_of(&started.hub, &started.token, started.port);
         for n in 1..=3 {
             spooled_at(&home, &stamp_at(n), &session_start(&format!("long-{n}")));
         }
@@ -11595,10 +11627,7 @@ mod tests {
                 .method("GET")
                 .uri("/v1/events?limit=1000")
                 .header("Host", format!("127.0.0.1:{}", started.port))
-                .header(
-                    "Authorization",
-                    format!("Bearer {}", started.token.as_str()),
-                )
+                .header("Authorization", page.as_str())
                 .body(Body::empty())
                 .expect("a request of the test");
             runtime.spawn(async move {
@@ -17602,7 +17631,7 @@ mod tests {
                         (status, String::from_utf8_lossy(&body).into_owned())
                     }
                 };
-                let (status, listed) = ask("GET", "/v1/inbox", &token, Vec::new(), known).await;
+                let (status, listed) = ask("GET", "/v1/runs", &token, Vec::new(), known).await;
                 assert_eq!(status, 200, "a read, {case}: {listed}");
                 let of_a_session = says.is_some_and(|says| says.contains("a process of a session"));
                 let nobodys = says.is_some_and(|says| says.contains("names no process"));

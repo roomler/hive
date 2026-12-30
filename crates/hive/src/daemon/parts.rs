@@ -148,7 +148,8 @@ pub trait Serve: Send + Sync {
     /// Whether the route of the id `route`, one of its resources, gives what the person alone reads,
     /// as the conversation of a session. A request for it that a process of a session sent is refused
     /// `403 origin_refused` before [`Serve::answer`] is called, with the setting steer and without it
-    /// (`inbox/sender.rs`, A conversation).
+    /// (`inbox/sender.rs`, A conversation). So is every read that the hub does not name as one that a
+    /// session is answered (`hub.rs`, `TOLD_TO_A_SESSION`), whatever is said here.
     fn the_persons(&self, route: &str) -> bool {
         let _ = route;
         false
