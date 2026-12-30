@@ -1,0 +1,397 @@
+//! What the log lost, where neither the number of its events nor a row of it says so.
+//!
+//! The commit of an event writes a page of the table, one of `changes`, one of each index, and the row of the store, which
+//! says how many events there are. Where a disk lost the page of the table and the one of that row, both are
+//! again as they were before the event, and the store holds as many as it says. What is left of the event is its
+//! change in `changes` and its entry in an index, and an index that is made anew has no entry of it. So the read of the whole
+//! log looks for what is left before that ([`told`]).
+//!
+//! - **An event that is named.** The table holds no row of a change, and nothing says that the event left it: `moved` holds
+//!   each change at which an event stood that came again since, and a roll-up says from which change to which it removed some.
+//!   `changes` names such a change, or an index does. Such an event counts as a row that the table lost
+//!   (`NotRead::Lost`), and what the indexes still name of it stands in the text for it.
+//! - **An index that has more entries than the log,** where no such event explains it, as where one leaf of it is again as
+//!   it was before SQLite made two of it, **or an entry that no row says**, as one behind the last change of the store or one
+//!   at the change of another event. Whether an event is lost, nobody can say ([`Disagrees::More`]).
+//! - **An index that differs from the log in anything** after a stop that was not clean, as the check of the opening or this
+//!   read finds it. The last writes may be lost with the entries, and nobody can say it either ([`Disagrees::Stopped`]).
+//!   The store stays marked as not closed cleanly until the index is made anew, so that the next opening knows it as well.
+//!
+//! - **An index of which SQLite refuses a page.** Nobody can say what stood on it ([`Disagrees::Unread`]).
+//!
+//! While one of these is there, or a row counts as damaged, no start makes an index anew. A person is shown them, and says that it may be done
+//! ([`Accepted`]). A lost event that something named leaves the log then: `moved` takes its change ([`leave`]), since `changes`
+//! would name it for ever otherwise.
+//!
+//! So a start makes an index anew without that word only after a clean stop, and only where each of its entries is what a row of
+//! the table says, or of an event that a person let go. It lacks entries then and holds nothing that the table does not say, so
+//! nothing goes with it. An entry of which a disk changed one bit looks like one of a lost event, and waits for the word.
+
+use core::fmt;
+use core::num::NonZeroU64;
+use std::collections::BTreeSet;
+
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension as _, Statement, params};
+use uuid::Uuid;
+
+use super::{Held, Index, Sum, Sums};
+use crate::sqlite::seek::{self, Found};
+
+/// Whether `changes` holds other changes than those of the events, of those that came again since, and of those that a
+/// roll-up removed.
+const HOLDS_MORE: &str = "SELECT (SELECT count(*) FROM changes) <> (SELECT held FROM store) + (SELECT count(*) FROM moved) + (SELECT count(*) FROM removed)";
+
+/// The changes of `changes` at which a search finds no row.
+const WITHOUT_A_ROW: &str = "SELECT c.change FROM changes c WHERE NOT EXISTS (SELECT 1 FROM events e NOT INDEXED WHERE e.change = c.change)";
+
+/// The change of a row by its change.
+const ROW_AT: &str = "SELECT e.change FROM events e WHERE e.change = ?1";
+
+/// Whether a roll-up removed what stood at a change, as far as the spans of the roll-ups say it.
+const REMOVED: &str = "SELECT coalesce((SELECT at FROM latest WHERE least <= ?1 ORDER BY least DESC LIMIT 1) > ?1, 0)";
+
+/// Whether `changes` names a change.
+const IS_A_CHANGE: &str = "SELECT EXISTS (SELECT 1 FROM changes WHERE change = ?1)";
+
+/// The changes of the lost events that left the log by a person's word ([`leave`]). Any other event of `moved` stands in the
+/// table since, or a roll-up removed it.
+const LET_GO: &str = "SELECT change FROM moved WHERE id NOT IN (SELECT id FROM events NOT INDEXED) AND id NOT IN (SELECT id FROM removed)";
+
+/// An index that does not agree with the log, where nothing says which event is lost, or whether one is.
+///
+/// How many entries it has more than the log, or fewer where the number is below 0, and the difference of the two sums
+/// both stay as they are when an event comes, and are others where the index is hurt further. So by the two an index
+/// is known again that a person looked at.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[non_exhaustive]
+pub enum Disagrees {
+    /// It has more entries than the log, or one that no row of the table says, and no lost event that is named explains
+    /// it, so one may be lost.
+    More {
+        /// The index.
+        index: Index,
+        /// How many entries it has more than the log.
+        entries: i64,
+        /// What the sum of its entries has more than that of the log.
+        sum: u64,
+    },
+    /// It differs from the log after a stop that was not clean. No event is known to be missing, and nobody can rule it
+    /// out.
+    Stopped {
+        /// The index.
+        index: Index,
+        /// How many entries it has more than the log.
+        entries: i64,
+        /// What the sum of its entries has more than that of the log.
+        sum: u64,
+    },
+    /// SQLite refuses a page of it, so it does not read to its end, and nobody can say what stood there. How many entries
+    /// stand before that page is another number after each append, so this says none. SQLite frees some of such
+    /// pages when it makes the index anew, and refuses it for others, as for one of zeros.
+    Unread {
+        /// The index.
+        index: Index,
+    },
+}
+
+impl Disagrees {
+    /// The index.
+    pub fn index(self) -> Index {
+        match self {
+            Self::More { index, .. } | Self::Stopped { index, .. } | Self::Unread { index } => {
+                index
+            }
+        }
+    }
+}
+
+impl fmt::Display for Disagrees {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let index = self.index();
+        match self {
+            // It lacks as many others at the least.
+            Self::More { entries, .. } if *entries <= 0 => write!(
+                f,
+                "{index} holds an entry that no event of the log has. No event is known to be missing, and Hive cannot rule it out"
+            ),
+            Self::More { .. } => write!(
+                f,
+                "{index} has more entries than the log has events. No event is known to be missing, and Hive cannot rule it out"
+            ),
+            Self::Stopped { .. } => write!(
+                f,
+                "{index} does not agree with the log after a stop that was not clean. No event is known to be missing, and Hive cannot rule it out"
+            ),
+            Self::Unread { .. } => write!(
+                f,
+                "SQLite refuses a page of {index}, so nobody can say what stood there. No event is known to be missing, and Hive cannot rule it out"
+            ),
+        }
+    }
+}
+
+/// What a person who was shown the signs of lost events said may go.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct Accepted {
+    /// The changes of the rows that count as damaged, and of the lost events that something names
+    /// (`DamagedRows::rows`).
+    pub events: BTreeSet<NonZeroU64>,
+    /// The indexes that do not agree with the log.
+    pub indexes: BTreeSet<Disagrees>,
+}
+
+/// What is left of what the log lost.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub(in crate::sqlite) struct Told {
+    /// The changes of the events that are lost.
+    pub named: BTreeSet<NonZeroU64>,
+    /// The indexes that do not agree with the log, where nothing says what is lost.
+    pub disagree: BTreeSet<Disagrees>,
+}
+
+/// Looks for what is left of what the log lost, whose events come to `log` and the entries of
+/// the indexes to `sums`. The indexes `stopped` were found to differ after a stop that was not clean.
+pub(in crate::sqlite) fn told(
+    connection: &Connection,
+    log: &Held,
+    sums: &Sums,
+    stopped: &BTreeSet<Index>,
+) -> rusqlite::Result<Told> {
+    let mut told = Told::default();
+    let mut look = Look::new(connection, log.unread())?;
+    if connection.query_row(HOLDS_MORE, [], |row| row.get(0))? {
+        look.at_the_changes()?;
+    }
+    for index in log.differ(sums) {
+        let named = look.at(index)?;
+        let Some((entries, sum)) = more(index, log, sums) else {
+            told.disagree.insert(Disagrees::Unread { index });
+            continue;
+        };
+        if entries > named.changes || named.others {
+            let index = Disagrees::More {
+                index,
+                entries,
+                sum,
+            };
+            told.disagree.insert(index);
+        }
+    }
+    let lost = look.lost()?.into_iter();
+    told.named = lost
+        .filter_map(|change| NonZeroU64::new(u64::try_from(change).ok()?))
+        .collect();
+    for index in stopped.iter().copied() {
+        let is_told = told.disagree.iter().any(|of| of.index() == index);
+        if let Some((entries, sum)) = more(index, log, sums).filter(|_| !is_told) {
+            let index = Disagrees::Stopped {
+                index,
+                entries,
+                sum,
+            };
+            told.disagree.insert(index);
+        }
+    }
+    Ok(told)
+}
+
+/// How many entries an index has more than the log, and what their sum has, where it reads to its end.
+fn more(index: Index, log: &Held, sums: &Sums) -> Option<(i64, u64)> {
+    let (log, of): (Sum, Sum) = (log.sums()[index.at()], sums[index.at()]?);
+    let number = |of: u64| i64::try_from(of).unwrap_or(i64::MAX);
+    let entries = number(of.entries) - number(log.entries);
+    Some((entries, of.sum.wrapping_sub(log.sum)))
+}
+
+/// What the indexes name of a lost event.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::sqlite) struct Leaves {
+    pub change: NonZeroU64,
+    /// Its id, or that of its place where nothing names one.
+    pub id: Uuid,
+    pub run: Option<Uuid>,
+    pub session: Option<Uuid>,
+}
+
+/// Notes in the transaction of the caller that the lost events left the log, as an event does that comes again: `moved` holds
+/// at which change each stood, so that `changes` names none of them any more, and the store no longer says that it holds
+/// those that it `counted`.
+pub(super) fn leave(
+    connection: &Connection,
+    lost: &[Leaves],
+    counted: u64,
+) -> rusqlite::Result<()> {
+    let mut moved = connection.prepare(LEAVES)?;
+    for of in lost {
+        let run = of.run.as_ref().map(Uuid::as_bytes);
+        let session = of.session.as_ref().map(Uuid::as_bytes);
+        let change = i64::try_from(of.change.get()).unwrap_or(i64::MAX);
+        moved.execute(params![of.id.as_bytes(), change, run, session])?;
+    }
+    if counted > 0 {
+        let counted = i64::try_from(counted).unwrap_or(i64::MAX);
+        connection.execute(HOLDS_FEWER, [counted])?;
+    }
+    Ok(())
+}
+
+/// The place that an id left.
+const LEAVES: &str =
+    "INSERT OR IGNORE INTO moved (id, change, run, session) VALUES (?1, ?2, ?3, ?4)";
+
+/// The store holds fewer events than it said.
+const HOLDS_FEWER: &str = "UPDATE store SET held = held - ?1 WHERE one = 1";
+
+/// What the entries of an index name that are not what the rows of their changes say.
+struct Named {
+    /// How many changes of lost events they name, with those of the events that left the log by a person's word.
+    changes: i64,
+    /// Whether one is of none of these.
+    others: bool,
+}
+
+/// A look for the lost events.
+struct Look<'a> {
+    connection: &'a Connection,
+    /// The changes of the rows that do not read, which count already.
+    unread: &'a BTreeSet<u64>,
+    /// The changes at which events stood that came again since, once they are asked for.
+    earlier: Option<BTreeSet<i64>>,
+    /// Those of the lost events that a person let go, once they are asked for.
+    let_go: Option<BTreeSet<i64>>,
+    /// The changes found so far at which a search finds no row.
+    found: BTreeSet<i64>,
+    removed: Statement<'a>,
+}
+
+impl<'a> Look<'a> {
+    fn new(connection: &'a Connection, unread: &'a BTreeSet<u64>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            connection,
+            unread,
+            earlier: None,
+            let_go: None,
+            found: BTreeSet::new(),
+            removed: connection.prepare(REMOVED)?,
+        })
+    }
+
+    /// Whether something says that the event of a change left it.
+    fn is_explained(&mut self, change: i64) -> rusqlite::Result<bool> {
+        let earlier = match &self.earlier {
+            Some(earlier) => earlier,
+            None => {
+                let mut moved = self.connection.prepare("SELECT change FROM moved")?;
+                let moved = moved.query_map([], |row| row.get(0))?;
+                (self.earlier).insert(moved.collect::<rusqlite::Result<_>>()?)
+            }
+        };
+        if earlier.contains(&change) {
+            return Ok(true);
+        }
+        self.removed.query_row([change], |row| row.get(0))
+    }
+
+    /// Whether a person said that the lost event of a change may go. Where SQLite refuses a page of the table, nobody knows.
+    fn is_let_go(&mut self, change: i64) -> rusqlite::Result<bool> {
+        if self.let_go.is_none() {
+            let mut let_go = self.connection.prepare(LET_GO)?;
+            let let_go = let_go.query_map([], |row| row.get(0));
+            let let_go = let_go.and_then(Iterator::collect::<rusqlite::Result<_>>);
+            self.let_go = Some(match let_go {
+                Err(error) if seek::refused(&error) => BTreeSet::new(),
+                let_go => let_go?,
+            });
+        }
+        Ok((self.let_go.as_ref()).is_some_and(|let_go| let_go.contains(&change)))
+    }
+
+    fn is_unread(&self, change: i64) -> bool {
+        u64::try_from(change).is_ok_and(|change| self.unread.contains(&change))
+    }
+
+    /// Takes in the changes that `changes` names.
+    fn at_the_changes(&mut self) -> rusqlite::Result<()> {
+        let mut without = Vec::new();
+        let mut changes = self.connection.prepare(WITHOUT_A_ROW)?;
+        for change in changes.query_map([], |row| row.get(0))? {
+            without.push(change?);
+        }
+        for change in without {
+            if !self.is_unread(change) && !self.is_explained(change)? {
+                self.found.insert(change);
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes in the changes that an index names. Where SQLite refuses a page of it, it goes by the entries before that
+    /// one. An entry that is not what the row of its change says is of an event that the table does not hold there. Where
+    /// `changes` names the change as well, no row holds it and no event left it, the event is lost. An index alone never says
+    /// that: a page of it from before a roll-up, or from before an event came again, names events that are not lost. So of any
+    /// other entry nobody can say what it is of.
+    fn at(&mut self, index: Index) -> rusqlite::Result<Named> {
+        let connection = self.connection;
+        let mut own = connection.prepare(index.own())?;
+        let mut entries = Vec::new();
+        each(connection, index.entries(), |name, change| {
+            if self.is_unread(change) {
+                return Ok(());
+            }
+            let is_own = own.query_row([change], |row| Ok(row.get_ref(0)? == name));
+            let is_own = is_own.optional()?;
+            if is_own != Some(true) {
+                entries.push((change, is_own.is_some()));
+            }
+            Ok(())
+        })?;
+        let mut is_a_change = connection.prepare(IS_A_CHANGE)?;
+        let mut named = BTreeSet::new();
+        let (mut let_go, mut others) = (0, false);
+        for (change, has_a_row) in entries {
+            if has_a_row {
+                others = true;
+            } else if self.is_let_go(change)? {
+                let_go += 1;
+            } else if is_a_change.query_row([change], |row| row.get(0))?
+                && !self.is_explained(change)?
+            {
+                named.insert(change);
+            } else {
+                others = true;
+            }
+        }
+        let changes = i64::try_from(named.len() + let_go).unwrap_or(i64::MAX);
+        self.found.extend(named);
+        Ok(Named { changes, others })
+    }
+
+    /// The changes found at which the table holds no row, also where a search by its change misses it.
+    fn lost(self) -> rusqlite::Result<Vec<i64>> {
+        let changes: Vec<i64> = self.found.into_iter().collect();
+        let mut at = seek::At::new(self.connection, ROW_AT)?;
+        let rows = at.rows(&changes, |_| Ok(()))?;
+        let lost = changes.into_iter().zip(rows);
+        let lost = lost.filter(|(_, row)| matches!(row, Ok(Found::Lost)));
+        Ok(lost.map(|(change, _)| change).collect())
+    }
+}
+
+/// Gives each name with its change that a statement selects, up to one that SQLite refuses.
+fn each(
+    connection: &Connection,
+    sql: &str,
+    mut each: impl FnMut(ValueRef<'_>, i64) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    let mut entries = connection.prepare(sql)?;
+    let mut entries = entries.query([])?;
+    loop {
+        match entries.next() {
+            Ok(Some(entry)) => each(entry.get_ref(0)?, entry.get(1)?)?,
+            Ok(None) => return Ok(()),
+            Err(error) if seek::refused(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+}

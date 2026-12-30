@@ -23,8 +23,12 @@
 //!   given each event that the store holds. The reader counts them, and at the end it holds the number
 //!   against the one of the store's row, and notes how many it did not give (`DamagedRows::ended`). An
 //!   event that another took the place of meanwhile may be given twice, and hides one that is missing.
+//! - **What an index lacks.** The same reader holds what it gives against the indexes of the events, through which
+//!   a thread of its own walks meanwhile (`super::indexes`). Where the store took a change since the read began it
+//!   says nothing of this, as an event that moved meanwhile was given twice.
 //! - **How it ends.** The thread ends with the log, with an error, and when the reader is dropped or
-//!   starts anew, which waits for it: it is then in one read of the store at most. It holds no
+//!   starts anew, which waits for it: it is then in one read of the store at most. The one that walks through the
+//!   indexes ends then as well, and it is one read of the store. The first holds no
 //!   transaction while it decodes and while it waits, so the journal of the store can be copied and
 //!   cut meanwhile. A thread that panics gives an error to the caller, which never waits for a page
 //!   that nobody reads.
@@ -36,6 +40,7 @@ use core::num::{NonZeroU64, NonZeroUsize};
 use core::{iter, mem};
 use std::collections::VecDeque;
 use std::io;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle, ScopedJoinHandle};
@@ -46,6 +51,7 @@ use hive_core::name::RunName;
 use uuid::Uuid;
 
 use super::damaged::{Damage, looks_at_what_came_again};
+use super::indexes::{self, Beside, Held, Walked};
 use super::read::{self, Raw};
 use super::{Reads as _, SqliteReader, signed};
 use crate::contract::{
@@ -145,8 +151,14 @@ pub struct LogAhead {
 /// How many events a read from the beginning gave so far, and where its next page starts.
 #[derive(Debug)]
 struct Given {
+    /// The last change of the store before the first page.
+    began: u64,
     events: u64,
     at: Option<Position>,
+    /// What they come to for each index.
+    held: Held,
+    /// The walk over the indexes, where a thread is there for it and more than one page.
+    beside: Option<Beside>,
 }
 
 /// A thread that reads the log, and what the caller took of it.
@@ -213,40 +225,88 @@ impl LogAhead {
     /// this read say nothing.
     fn counts_what_is_given(
         &self,
-        after: Option<&Position>,
+        (began, after): (Option<u64>, Option<&Position>),
         page: &Page,
     ) -> Result<(), StoreError> {
         let mut given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
-        if after.is_none() {
+        if let Some(began) = began {
             *given = Some(Given {
+                began,
                 events: 0,
                 at: None,
+                held: Held::default(),
+                beside: (page.more && self.threads != Threads::None)
+                    .then(|| Beside::begin(self.reader.another(), self.means.starts))
+                    .flatten(),
             });
         }
         let Some(so_far) = given.as_mut().filter(|given| given.at.as_ref() == after) else {
             return Ok(());
         };
-        let events = page.entries.iter().filter_map(Entry::event).count();
-        so_far.events += u64::try_from(events).unwrap_or(u64::MAX);
+        for event in page.entries.iter().filter_map(Entry::event) {
+            so_far.events += 1;
+            so_far.held.take(event);
+        }
         so_far.at = page.until;
         if page.more {
             return Ok(());
         }
-        let events = so_far.events;
-        *given = None;
+        let Some(Given {
+            began,
+            events,
+            held: log,
+            beside,
+            ..
+        }) = given.take()
+        else {
+            return Ok(());
+        };
         let last = page.until.map_or(0, |until| until.change().get());
-        if let Some(held) = self
-            .reader
-            .reading(|connection| read::holds(connection, last))?
-        {
-            let damaged = self.reader.of().damaged;
-            damaged.ended(events, held);
-            // So that no read waits for it later. What fails here the read that needs it does again, and fails there.
-            let _ = (self.reader).reading(|connection| {
-                looks_at_what_came_again(connection, damaged, (0, signed(last)?))
-            });
+        let damaged = self.reader.of().damaged;
+        let Some(held) = (self.reader).reading(|connection| read::holds(connection, last))? else {
+            return Ok(());
+        };
+        damaged.ended(events, held);
+        // So that no read waits for it later. What fails here the read that needs it does again, and fails there.
+        let _ = (self.reader).reading(|connection| {
+            looks_at_what_came_again(connection, damaged, (0, signed(last)?))
+        });
+        if began != last {
+            return Ok(());
         }
-        Ok(())
+        self.compares(last, &log, beside.and_then(Beside::ended))
+    }
+
+    /// Holds the `log` up to the change `last` against the indexes, as a thread `walked` through them, or as this one
+    /// does. Where the store took a change before that walk, it says nothing.
+    fn compares(&self, last: u64, log: &Held, walked: Option<Walked>) -> Result<(), StoreError> {
+        let is_enough = |walked: &Walked| log.are(&walked.sums) || log.unread().is_empty();
+        let walked = match walked.filter(is_enough) {
+            Some(walked) => Some(walked),
+            // No thread walked through them, or a difference is there: that of a row that does not read is none,
+            // so its entries are left out.
+            None => self.reader.reading(|connection| {
+                indexes::walked(connection, log.unread(), &AtomicBool::new(false))
+            })?,
+        };
+        let Some(walked) = walked.filter(|walked| walked.last == last) else {
+            return Ok(());
+        };
+        let damaged = self.reader.of().damaged;
+        self.reader.reading(|connection| {
+            if read::last(connection)?.0 != last {
+                return Ok(());
+            }
+            // An event may be lost though the store holds as many as it says.
+            let told = indexes::told(
+                connection,
+                log,
+                &walked.sums,
+                &damaged.stopped(log.differ(&walked.sums)),
+            )
+            .map_err(StoreError::new)?;
+            damaged.compared(connection, last, log, &walked.sums, told)
+        })
     }
 
     /// A thread that reads from the beginning, or `None` where the machine runs none.
@@ -453,11 +513,15 @@ impl Reader for LogAhead {
         if !matches!(scope, Scope::All) {
             return self.reader.read(scope, after, limit);
         }
+        let began = match after {
+            None => Some((self.reader).reading(|connection| Ok(read::last(connection)?.0))?),
+            Some(_) => None,
+        };
         let page = match self.next(after, limit) {
             Some(page) => page,
             None => self.reader.read(scope, after, limit),
         }?;
-        self.counts_what_is_given(after, &page)?;
+        self.counts_what_is_given((began, after), &page)?;
         Ok(page)
     }
 

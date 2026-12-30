@@ -12,7 +12,7 @@
 //!   one before it, from that of the row before it to that of the row behind the page. From a row
 //!   that was found, SQLite walks from one row to the next and searches no more, so no row is passed.
 //!   Otherwise the caller takes the changes from an index, whose entries end with the change, and each
-//!   row by its change.
+//!   row by its change ([`changes_after`]).
 //!   A change past the last one of the store is a key that was changed, and no page of the log either.
 //!   From the beginning of the log on it searches for no change: a page over the leaves may name the
 //!   change 0 for one of them, as in a copy that SQLite made of a table with such a row, and a search
@@ -35,6 +35,8 @@
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension as _, Params, Row, Statement, params};
+
+use super::read;
 
 /// The last change of an event up to a change, and the one before it.
 pub const UP_TO: &str =
@@ -120,6 +122,29 @@ const LAST: &str = "SELECT last FROM store WHERE one = 1";
 /// The changes from a change on, without a column of their rows.
 pub const CHANGES: &str =
     "SELECT e.change FROM events e WHERE e.change >= ?1 ORDER BY e.change LIMIT ?2";
+
+/// The first `take` changes after a change, as the index of the ids names them. Where SQLite
+/// refuses a page of it, they are the keys of the table, as long as these stand in their order.
+pub fn changes_after(connection: &Connection, from: i64, take: i64) -> rusqlite::Result<Vec<i64>> {
+    let mut named = connection.prepare(read::CHANGES_ALL)?;
+    let changes = named.query_map([from, take], |row| row.get(0));
+    let changes = changes.and_then(Iterator::collect);
+    #[cfg(test)]
+    steps::note(&named);
+    let Err(error) = changes else {
+        return changes;
+    };
+    let mut keys = Vec::new();
+    // No key before the first change is one of a row of the log.
+    let in_order = after(connection, CHANGES, from.max(0), take, |row| {
+        keys.push(row.get(0)?);
+        Ok(true)
+    })?;
+    match in_order {
+        true => Ok(keys),
+        false => Err(error),
+    }
+}
 
 /// What the table holds at a change that an index names.
 #[derive(Debug)]
@@ -479,6 +504,11 @@ pub mod steps {
     pub fn note(statement: &Statement<'_>) {
         let steps = statement.reset_status(StatementStatus::VmStep);
         STEPS.set(STEPS.get() + i64::from(steps));
+    }
+
+    /// Adds a row that a walk over the whole table passed.
+    pub fn passed() {
+        STEPS.set(STEPS.get() + 1);
     }
 
     /// The steps since this was asked last.

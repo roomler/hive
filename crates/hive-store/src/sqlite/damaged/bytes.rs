@@ -10,15 +10,17 @@ use hive_core::id::{RunId, SessionId};
 use hive_testkit::runner::home::Home;
 use serde_json::{Value, json};
 
-use super::tests::{Hurt, id_at, limit, opened, read_on, texts};
+use super::tests::{Hurt, again, by_a_word, id_at, index_loses, limit, opened, read_on, texts};
 use super::*;
 use crate::contract::{
-    Appended, Entry, KindOrFamily, Part, Reader, Scope, Store as _, Writer as _,
+    Appended, Entry, KindOrFamily, Page, Part, ReadError, Reader, Scope, Store as _, Writer as _,
 };
+use crate::sqlite::append;
 use crate::sqlite::backup::{self, Depth};
+use crate::sqlite::indexes::{Accepted, Index};
 use crate::sqlite::read::EVENT_AT;
 use crate::sqlite::seek::steps;
-use crate::sqlite::{FILE, SqliteStore, reread};
+use crate::sqlite::{FILE, OpenError, SqliteStore, reread};
 
 /// The bytes of a sector.
 const SECTOR: usize = 512;
@@ -31,11 +33,12 @@ struct Small {
     asked: Asked,
     whole: Vec<Way>,
     whole_ids: Vec<Ids>,
-    /// The first page of the table of the events, and the one of the index of their ids.
+    /// The first page of the table of the events.
     root: usize,
-    of_ids: usize,
     /// The leaves of the table of the events, by the number of the page.
     leaves: BTreeSet<usize>,
+    /// The page of each index of the events that is held against the log. Each has one alone.
+    indexes: BTreeMap<Index, usize>,
 }
 
 /// What the reads of a store ask for.
@@ -52,11 +55,24 @@ type Ids = Result<Vec<(Uuid, Option<SessionId>)>, String>;
 /// A way to read, and what it gave.
 struct Way {
     name: String,
-    /// Whether it goes by an index of the events.
-    by_index: bool,
+    /// Where it finds its events.
+    by: By,
     given: Result<Vec<Stored>, String>,
     /// The ids that it says left what it reads, each with the change.
     left: Vec<(Uuid, NonZeroU64)>,
+}
+
+/// Where a way to read finds the events that it gives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum By {
+    /// In the table, where each stands at its change.
+    Table,
+    /// By the index of the kinds, once a reader held it against the log.
+    Kinds,
+    /// By the index of the runs or of the sessions, once a reader held it against the log.
+    Scopes,
+    /// By another index.
+    Index,
 }
 
 impl Asked {
@@ -74,9 +90,9 @@ impl Asked {
     /// What each way to read gives.
     fn ways(&self, store: &SqliteStore) -> Vec<Way> {
         let (reader, ahead) = (store.reader(), store.log_ahead());
-        let way = |name: &str, by_index, given: Result<_, _>| Way {
+        let way = |name: &str, by, given: Result<_, _>| Way {
             name: name.to_owned(),
-            by_index,
+            by,
             given,
             left: Vec::new(),
         };
@@ -84,23 +100,34 @@ impl Asked {
             read_on(|at| reader.read(&scope, at, limit(size)))
         };
         let mut ways = vec![
-            way("in pages of 3", false, pages(&reader, Scope::All, 3)),
-            way("in one page", false, pages(&reader, Scope::All, 1_000)),
-            way("ahead", false, pages(&ahead, Scope::All, 5)),
+            way("in pages of 3", By::Table, pages(&reader, Scope::All, 3)),
+            way("in one page", By::Table, pages(&reader, Scope::All, 1_000)),
+            way("ahead", By::Table, pages(&ahead, Scope::All, 5)),
         ];
         for kind in &self.kinds {
             let kinds = [KindOrFamily::Kind(kind.clone())];
             let of_kind = read_on(|at| reader.of_kind(kind, at, limit(2)));
             let of_kinds = read_on(|at| reader.of_kinds(&kinds, at, limit(3)));
-            ways.push(way("a kind", true, of_kind));
-            ways.push(way("some kinds", true, of_kinds));
+            // Beside those of the kind it gives the ids that came again under another one, by an index of its own.
+            let alone = of_kinds.clone().map(|events| {
+                let of = events.into_iter();
+                of.filter(|event| event.stated.kind.as_ref() == Some(kind))
+                    .collect()
+            });
+            ways.push(way("a kind", By::Kinds, of_kind));
+            ways.push(way("those of some kinds", By::Kinds, alone));
+            ways.push(way("some kinds", By::Index, of_kinds));
         }
         for run in &self.runs {
-            ways.push(way("a run", true, pages(&reader, Scope::Run(*run), 4)));
+            ways.push(way(
+                "a run",
+                By::Scopes,
+                pages(&reader, Scope::Run(*run), 4),
+            ));
         }
         for session in &self.sessions {
             let given = pages(&reader, Scope::Session(*session), 4);
-            ways.push(way("a session", true, given));
+            ways.push(way("a session", By::Scopes, given));
         }
         // From a place in the middle on, a read says what left its scope.
         let runs = self.runs.iter().map(|run| Scope::Run(*run));
@@ -118,13 +145,13 @@ impl Asked {
             });
             ways.push(Way {
                 left,
-                ..way("a scope from the middle on", true, given)
+                ..way("a scope from the middle on", By::Scopes, given)
             });
         }
         let ids = self.ids.iter().filter_map(|id| reader.get(*id).transpose());
         let ids: Result<_, _> = ids.collect();
         let ids = ids.map_err(|error: StoreError| error.to_string());
-        ways.push(way("the ids", true, ids));
+        ways.push(way("the ids", By::Index, ids));
         ways
     }
 }
@@ -184,13 +211,24 @@ impl Small {
         assert!(whole.iter().all(|way| way.given.is_ok()));
         let left = whole.iter().filter(|way| !way.left.is_empty()).count();
         assert_eq!(left, 2, "an event left a run and a session");
-        let root = root_of(&hurt.store, "events");
-        let of_ids = root_of(&hurt.store, "sqlite_autoindex_events_1");
+        let root = |name: &str| root_of(&hurt.store, name);
+        let indexes = [
+            (Index::Kinds, root("events_of_kind")),
+            (Index::Ids, root("sqlite_autoindex_events_1")),
+            (Index::Runs, root("events_of_run")),
+            (Index::Sessions, root("events_of_session")),
+        ];
+        let root = root("events");
         let Hurt { store, home, .. } = hurt;
         store.close().expect("the store closes");
         let bytes = std::fs::read(home.folder().join(FILE)).expect("the file reads");
         let leaves = leaves(&bytes, root);
         assert!(leaves.len() > 8, "{leaves:?}");
+        assert!(
+            indexes
+                .iter()
+                .all(|(_, page)| page_of(&bytes, *page)[0] == 10)
+        );
         Self {
             home,
             bytes,
@@ -199,9 +237,19 @@ impl Small {
             whole,
             whole_ids,
             root,
-            of_ids,
             leaves,
+            indexes: indexes.into_iter().collect(),
         }
+    }
+
+    /// The same store, whose index of the kinds lost the entries of some changes.
+    fn without_entries(self, changes: &[usize]) -> Self {
+        std::fs::write(self.file(), &self.bytes).expect("the file is written");
+        let store = opened(&self.home).expect("the store opens");
+        index_loses(&store.connection, changes);
+        store.close().expect("the store closes");
+        let bytes = std::fs::read(self.file()).expect("the file reads");
+        Self { bytes, ..self }
     }
 
     fn file(&self) -> PathBuf {
@@ -282,15 +330,20 @@ impl Small {
                 Err(said) => {
                     let names = said.contains(FILE) && said.contains("hive db check");
                     assert!(names || said.contains("no store makes"), "{what}: {said}");
-                    wrong.push(Wrong::Said(now.by_index, said));
+                    wrong.push(Wrong::Said(now.by, said));
                     continue;
                 }
             };
             let changes = |events: &[Stored]| -> Vec<NonZeroU64> {
                 events.iter().map(|event| event.position.change()).collect()
             };
-            if changes(events) != changes(&given) || now.left != whole.left {
-                wrong.push(Wrong::Others(now.by_index));
+            if changes(events) != changes(&given) {
+                wrong.push(Wrong::Others(now.by));
+                continue;
+            }
+            if now.left != whole.left {
+                // The index of the events that came again says so, which nothing holds against the log.
+                wrong.push(Wrong::Others(By::Index));
                 continue;
             }
             let mut stand = 0;
@@ -323,7 +376,7 @@ impl Small {
                     "{what}: {now:?} for {whole:?}"
                 );
             }
-            if !now.by_index {
+            if now.by == By::Table {
                 assert!(damaged == 0 || damaged == stand, "{what}");
                 damaged = stand;
             }
@@ -335,13 +388,14 @@ impl Small {
     fn held_ids(&self, store: &SqliteStore, what: &str) -> Vec<Wrong> {
         let mut wrong = Vec::new();
         for (n, (whole, now)) in (self.whole_ids.iter().zip(self.asked.ids_of(store))).enumerate() {
+            let by = if n > 0 { By::Scopes } else { By::Table };
             match now {
                 Err(said) => {
                     let names = said.contains(FILE) || said.contains("no store makes");
                     assert!(names, "{what}, the ids {n}: {said}");
-                    wrong.push(Wrong::Said(n > 0, said));
+                    wrong.push(Wrong::Said(by, said));
                 }
-                Ok(now) if whole.as_ref() != Ok(&now) => wrong.push(Wrong::Others(n > 0)),
+                Ok(now) if whole.as_ref() != Ok(&now) => wrong.push(Wrong::Others(by)),
                 Ok(_) => {}
             }
         }
@@ -349,17 +403,17 @@ impl Small {
     }
 }
 
-/// What is wrong with a way to read, and whether it goes by an index.
+/// What is wrong with a way to read, and where it finds its events.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Wrong {
     /// It says that it cannot read, and why.
-    Said(bool, String),
+    Said(By, String),
     /// It gives other events, and says nothing.
-    Others(bool),
+    Others(By),
 }
 
 /// The first page of a table or an index.
-fn root_of(store: &SqliteStore, name: &str) -> usize {
+pub(in crate::sqlite) fn root_of(store: &SqliteStore, name: &str) -> usize {
     let sql = "SELECT rootpage FROM sqlite_schema WHERE name = ?1";
     let root = (store.connection).query_row(sql, [name], |row| row.get::<_, i64>(0));
     usize::try_from(root.expect("it is there")).expect("a page")
@@ -405,11 +459,13 @@ fn leaves(bytes: &[u8], root: usize) -> BTreeSet<usize> {
 /// new one after it.
 ///
 /// A sector of a page of an index is the one that says nothing: the log itself is whole, and the ways that
-/// go by the index may give fewer events.
+/// go by the index may give fewer events. The index of the kinds is held against the log by the reader that
+/// took all of it, so a read by a kind gives every event of it from then on.
 #[test]
 fn a_lost_sector_takes_no_event_in_silence() {
     let small = Small::new("damaged-sectors");
-    let (mut refused, mut said, mut rows, mut hidden, mut copies) = (0, 0, 0, 0, 0);
+    let (mut refused, mut said, mut rows, mut hidden) = (0, 0, 0, 0);
+    let (mut copies, mut of_kinds) = (0, 0);
     for at in (0..small.bytes.len()).step_by(SECTOR) {
         let what = format!("the sector {}", at / SECTOR);
         let Some(store) = small.hurt(at, SECTOR) else {
@@ -431,15 +487,23 @@ fn a_lost_sector_takes_no_event_in_silence() {
         let first = at % page_size(&small.bytes) == 0;
         let silent = |wrong: &&Wrong| matches!(wrong, Wrong::Others(_));
         if of_index {
-            assert!(!wrong.contains(&Wrong::Others(false)), "{what}");
+            for whole in [By::Table, By::Kinds, By::Scopes] {
+                assert!(!wrong.contains(&Wrong::Others(whole)), "{what}: {whole:?}");
+            }
+            of_kinds += u32::from(!store.damaged_rows().stands(Index::Kinds));
             hidden += u32::from(wrong.iter().any(|wrong| silent(&wrong)));
+            let is_held = small.indexes.values().any(|held| *held == page);
+            let counted = store.damaged_rows().unknown() > 0;
+            assert!(!is_held || wrong.is_empty() || counted, "{what}: {wrong:?}");
         } else {
             assert_eq!(wrong.iter().find(silent), None, "{what}");
+            // A page of the table that SQLite refuses is said of no index.
+            assert_eq!(store.damaged_rows().indexes(), [], "{what}");
         }
         said += u32::from(
             wrong
                 .iter()
-                .any(|wrong| matches!(wrong, Wrong::Said(false, _))),
+                .any(|wrong| matches!(wrong, Wrong::Said(By::Table, _))),
         );
         let count = store.damaged_rows();
         assert!(count.unknown() >= number(damaged), "{what}");
@@ -521,10 +585,12 @@ fn a_lost_sector_takes_no_event_in_silence() {
     assert!(rows > 80, "{rows} sectors took a row");
     assert!(copies > 80, "{copies} copies were made");
     assert!(refused > 5 && said > 10, "{refused} refused, {said} said");
+    // Those of the index of what came again, which nothing holds against the log.
     assert!(
-        hidden > 5,
+        hidden > 0,
         "{hidden} sectors of an index hid events: say so where none does"
     );
+    assert!(of_kinds > 3, "{of_kinds} sectors of the index of the kinds");
 }
 
 /// Zeros over the start of a row, for more bytes or fewer: from each byte on of its length, its change and
@@ -723,7 +789,7 @@ fn the_check_goes_on_past_a_page_that_sqlite_refuses() {
         "{:?}",
         found.problems
     );
-    bytes[(small.of_ids - 1) * size..][..SECTOR].fill(0);
+    bytes[(small.indexes[&Index::Ids] - 1) * size..][..SECTOR].fill(0);
     let found = checked(&bytes);
     assert_eq!(stops(&found, "the events"), 1, "{:?}", found.problems);
 }
@@ -774,6 +840,56 @@ fn change_of_row(bytes: &[u8], leaves: &BTreeSet<usize>, change: u64) -> usize {
     });
     let mut cells = cells.filter(|at| read_number(bytes, *at).0 == change);
     cells.next().expect("a leaf holds the change")
+}
+
+/// SQLite refuses the page that holds the last change, in the table of the events or in that of the checks. Nobody knows at
+/// which change the next event can stand, so the store does not open, after a clean stop either. A page before it takes
+/// nothing from that: the store opens, and a new event is there after the next opening.
+#[test]
+fn a_store_in_which_the_last_change_does_not_read_is_refused() {
+    let small = Small::new("damaged-last");
+    let size = page_size(&small.bytes);
+    let page_of_change = |change| change_of_row(&small.bytes, &small.leaves, change) / size;
+    std::fs::write(small.file(), &small.bytes).expect("the file is written");
+    let connection = Connection::open(small.file()).expect("the file opens");
+    let root = "SELECT rootpage FROM sqlite_schema WHERE name = 'changes'";
+    let checks: usize = connection
+        .query_row(root, [], |row| row.get::<_, i64>(0))
+        .map(|page| usize::try_from(page).expect("a page"))
+        .expect("the table stands");
+    connection.close().expect("it closes");
+    assert_eq!(
+        page_of(&small.bytes, checks)[0],
+        13,
+        "all checks are on one page"
+    );
+    let zeros = |at: usize| {
+        let mut bytes = small.bytes.clone();
+        bytes[at * size..][..size].fill(0);
+        std::fs::write(small.file(), bytes).expect("the file is written");
+        opened(&small.home)
+    };
+    for (table, at) in [("events", page_of_change(120)), ("changes", checks - 1)] {
+        let Err(error) = zeros(at) else {
+            panic!("{table}: the store opens");
+        };
+        assert!(
+            matches!(error, OpenError::Damaged { .. }),
+            "{table}: {error}"
+        );
+    }
+    let middle = page_of_change(60);
+    assert_ne!(middle, page_of_change(120));
+    let mut store = zeros(middle).expect("the last change reads");
+    let new = "01b8fbd1-2d00-7000-8000-0000000000ff";
+    let text = small.texts[0].replace(&id_at(&small.texts, 1).to_string(), new);
+    let made = store.append(vec![text]).expect("the event is taken");
+    assert!(matches!(made[..], [Appended::New(_)]), "{made:?}");
+    store.close().expect("the store closes");
+    let store = opened(&small.home).expect("the store opens again");
+    let id = new.parse().expect("an id");
+    assert!(store.reader().get(id).expect("it reads").is_some());
+    store.close().expect("the store closes");
 }
 
 /// One bit of a change that a page over the leaves names: the search leads each row of a part of the table astray,
@@ -1634,4 +1750,1273 @@ fn the_check_of_a_file_names_the_row_of_a_lost_head() {
     let found = backup::check(&small.file(), Depth::Full).expect("the file is checked");
     assert_eq!(found.damaged, rows, "{:?}", found.problems);
     assert!(found.problems.contains(&rows[0].to_string()));
+}
+
+/// The index of the kinds lost an entry of each kind, and a row of the table lost its change as well. A read by a
+/// kind walks through the table then, which stands in no order, and it gives every event all the same.
+#[test]
+fn a_lost_change_beside_lost_entries_of_the_index_hides_no_event_of_a_kind() {
+    let small = Small::new("damaged-both");
+    let of = |way: &Way| -> Vec<usize> {
+        let events = way.given.as_ref().expect("the whole file reads").iter();
+        let changes = events.map(|event| event.position.change().get());
+        changes
+            .map(|change| usize::try_from(change).expect("a change"))
+            .collect()
+    };
+    let last = (small.whole.iter())
+        .filter(|way| way.by == By::Kinds)
+        .filter_map(|way| of(way).last().copied());
+    let last: BTreeSet<usize> = last.collect();
+    // The row that loses its change keeps its entry, which says its kind.
+    assert!([3, 40, 100].iter().all(|change| !last.contains(change)));
+    let small = small.without_entries(&last.into_iter().collect::<Vec<_>>());
+    for change in [3, 40, 100] {
+        let what = format!("the change {change}");
+        let (page, cell) = small.cell(change);
+        let row = &page_of(&small.bytes, page)[cell..];
+        let length = row.iter().take_while(|byte| **byte > 127).count() + 1;
+        let at = (page - 1) * page_size(&small.bytes) + cell + length;
+        assert_eq!(small.bytes[at], change, "{what}");
+        let store = small.hurt(at, 1).expect("a byte changes");
+        let store = store.unwrap_or_else(|error| panic!("{what}: {error}"));
+        let (_, wrong) = small.held(&store, &what);
+        for whole in [By::Table, By::Kinds] {
+            let says = |wrong: &Wrong| match wrong {
+                Wrong::Said(by, _) | Wrong::Others(by) => *by == whole,
+            };
+            assert!(!wrong.iter().any(says), "{what}: {wrong:?}");
+        }
+        assert!(!store.damaged_rows().stands(Index::Kinds), "{what}");
+        store.close().expect("the store closes");
+    }
+}
+
+/// An index of the events loses a sector, or one byte of an entry becomes another one, also one that makes no text of
+/// a kind. The start says so once it read the log, each read by a kind gives every event, and the writer makes the
+/// index anew: then nothing is lost for any way to read, for the import of the same texts and for the check of
+/// the file. Where SQLite refuses the page, the index stays as it is, and no text is taken a second time.
+#[test]
+fn an_index_that_a_disk_hurt_is_made_anew_and_no_text_is_taken_twice() {
+    let small = Small::new("damaged-indexes");
+    let size = page_size(&small.bytes);
+    let mut hurt = Vec::new();
+    for (index, page) in &small.indexes {
+        let from = (page - 1) * size;
+        let sectors = (0..size).step_by(SECTOR);
+        hurt.extend(sectors.map(|at| (*index, from + at, vec![0; SECTOR])));
+        // Before the name of an entry stand its length and those of its head, of the name and of the change.
+        let names = cells(page_of(&small.bytes, *page), 8)
+            .into_iter()
+            .step_by(7);
+        hurt.extend(
+            names
+                .clone()
+                .map(|cell| (*index, from + cell + 7, vec![0xFF])),
+        );
+        // The change is the last of an entry, whose length is its first byte. It names the row beside its own then.
+        hurt.extend(names.map(|cell| {
+            let end = from + cell + usize::from(small.bytes[from + cell]);
+            (*index, end, vec![small.bytes[end] ^ 1])
+        }));
+    }
+    std::fs::write(small.file(), &small.bytes).expect("the file is written");
+    let store = opened(&small.home).expect("the store opens");
+    let unread = store.counts().expect("they read").unread;
+    store.close().expect("the store closes");
+    let (mut anew, mut stay) = (BTreeMap::<Index, u32>::new(), BTreeMap::<Index, u32>::new());
+    let mut by_words = 0;
+    for (index, at, bytes) in hurt {
+        let what = format!("{index}, {} bytes at {at}", bytes.len());
+        let Some(store) = small.with(at, &bytes) else {
+            continue;
+        };
+        let mut store = store.unwrap_or_else(|error| panic!("{what}: {error}"));
+        let (damaged, wrong) = small.held(&store, &what);
+        assert_eq!(damaged, 0, "{what}");
+        let count = store.damaged_rows();
+        if count.indexes().is_empty() {
+            // Nothing of an entry stood there.
+            assert_eq!((wrong, count.unknown()), (Vec::new(), 0), "{what}");
+            store.close().expect("the store closes");
+            continue;
+        }
+        assert_eq!(count.indexes(), [index], "{what}");
+        assert!(count.unknown() > 0, "{what}");
+        // A read of some kinds asks the index of the ids of what came again, and says so where SQLite refuses it.
+        let is_of_a_kind = |wrong: &Wrong| match wrong {
+            Wrong::Said(By::Kinds, _) => index != Index::Ids || bytes.len() == 1,
+            Wrong::Said(by, _) => *by == By::Table && at % size != 0,
+            Wrong::Others(by) => *by != By::Index,
+        };
+        assert!(!wrong.iter().any(is_of_a_kind), "{what}: {wrong:?}");
+        // The other three have the table to go by, for the lists of the ids as well.
+        let of_ids = small.held_ids(&store, &what);
+        let is_whole = wrong.is_empty() && of_ids.is_empty();
+        assert!(
+            index == Index::Ids || is_whole,
+            "{what}: {wrong:?}, {of_ids:?}"
+        );
+        // A start makes it anew where every entry reads and is one of a row, or was one before the byte changed. A person's
+        // word does the rest.
+        let is_shut = !count.disagree().is_empty() || !count.rows().is_empty();
+        let made = store.makes_indexes_anew(|| {});
+        assert_eq!(made.is_err(), is_shut, "{what}: {made:?}");
+        by_words += u32::from(is_shut);
+        let made = by_a_word(&mut store);
+        let refused = made.is_err();
+        assert!(!refused || at % size == 0, "{what}: {made:?}");
+        *(if refused { &mut stay } else { &mut anew })
+            .entry(index)
+            .or_default() += 1;
+        assert_eq!(count.unknown() > 0, refused, "{what}");
+        let marked = store.counts().expect("they read").unread;
+        assert!(refused || marked == unread, "{what}: {marked}");
+        let (_, wrong) = small.held(&store, &what);
+        assert!(refused || wrong.is_empty(), "{what}: {wrong:?}");
+        // One text at a time, as SQLite may refuse the page to one and not to the next.
+        for text in &small.texts {
+            let made = store.append(vec![text.clone()]);
+            let is_new = matches!(made.as_deref(), Ok([Appended::New(_)]));
+            assert!(!is_new && (refused || made.is_ok()), "{what}: {made:?}");
+        }
+        assert_eq!(store.counts().expect("they read").held, 120, "{what}");
+        store.close().expect("the store closes");
+        let found = backup::check(&small.file(), Depth::Full).expect("the file is checked");
+        assert_eq!(
+            found.problems.is_empty(),
+            !refused,
+            "{what}: {:?}",
+            found.problems
+        );
+    }
+    assert!(by_words > 4, "{by_words} by a word");
+    for index in Index::ALL {
+        assert!(anew.get(&index) > Some(&10), "{index}: {anew:?}");
+        assert_eq!(stay.get(&index), Some(&1), "{index}: {stay:?}");
+    }
+}
+
+/// One bit of the number of a page changed in the upper page of an index: it leads to a page of the table now, or to one
+/// of another tree. The log reads whole all the same. SQLite would free that page with the old index and write the new
+/// one over it, so nothing is written: the start after that reads every event as well, and no text is new to it.
+#[test]
+fn an_index_that_names_a_page_of_another_tree_is_not_made_anew() {
+    let mut texts = texts();
+    texts.truncate(1_000);
+    let mut hurt = Hurt::new("damaged-leads", BTreeMap::new());
+    hurt.append(texts.clone()).expect("the texts are taken");
+    let indexes = [
+        (Index::Kinds, "events_of_kind"),
+        (Index::Ids, "sqlite_autoindex_events_1"),
+        (Index::Runs, "events_of_run"),
+        (Index::Sessions, "events_of_session"),
+    ]
+    .map(|(index, name)| (index, root_of(&hurt.store, name)));
+    let table = root_of(&hurt.store, "events");
+    let Hurt { store, home, .. } = hurt;
+    store.close().expect("the store closes");
+    let file = home.folder().join(FILE);
+    let whole = std::fs::read(&file).expect("the file reads");
+    let (size, leaves) = (page_size(&whole), leaves(&whole, table));
+    for (index, root) in indexes {
+        let page = page_of(&whole, root);
+        assert_eq!(page[0], 2, "{index} has a page over others");
+        let numbers = cells(page, 12).into_iter().chain([8]);
+        let numbers = numbers.map(|cell| (root - 1) * size + cell);
+        let bits = numbers.flat_map(|at| (0..12).map(move |bit| (at, at + 3 - bit / 8, bit % 8)));
+        let (mut to_the_table, mut elsewhere) = (0, 0);
+        for (at, byte, bit) in bits {
+            let mut bytes = whole.clone();
+            bytes[byte] ^= 1 << bit;
+            let number = [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
+            let leads = usize::try_from(u32::from_be_bytes(number)).expect("a page");
+            if leads == 0 || leads > whole.len() / size {
+                continue;
+            }
+            let of_the_table = leaves.contains(&leads);
+            let tried = if of_the_table {
+                &mut to_the_table
+            } else {
+                &mut elsewhere
+            };
+            if *tried == 4 {
+                continue;
+            }
+            *tried += 1;
+            let what = format!("{index}, the bit {bit} at {byte} leads to the page {leads}");
+            std::fs::write(&file, &bytes).expect("the file is written");
+            for start in 0..2 {
+                let what = format!("{what}, the start {start}");
+                let mut store = opened(&home).unwrap_or_else(|error| panic!("{what}: {error}"));
+                let ahead = store.log_ahead();
+                let events = read_on(|at| ahead.read(&Scope::All, at, limit(200)));
+                assert_eq!(events.map(|events| events.len()), Ok(1_000), "{what}");
+                drop(ahead);
+                let count = store.damaged_rows();
+                assert_eq!(count.indexes(), [index], "{what}");
+                store.makes_indexes_anew(|| {}).expect_err(&what);
+                assert_eq!(count.indexes(), [index], "{what}");
+                let why = by_a_word(&mut store).expect_err(&what).to_string();
+                assert!(
+                    why.contains("would not be whole with it") || !of_the_table,
+                    "{what}: {why}"
+                );
+                assert_eq!(count.indexes(), [index], "{what}");
+                if start == 1 {
+                    let made = store.append(texts.clone());
+                    let made = made.unwrap_or_else(|error| panic!("{what}: {error}"));
+                    let is_new = |made: &Appended| matches!(made, Appended::New(_));
+                    assert!(!made.iter().any(is_new), "{what}");
+                }
+                store.close().expect("the store closes");
+            }
+        }
+        assert_eq!((to_the_table, elsewhere), (4, 4), "{index}");
+    }
+}
+
+/// An entry of the index of the ids names another change: the row of another id, or none. An event is read from its own
+/// row then, and nobody takes the row that the entry names for damaged, nor for one that the log lost. The entry looks like
+/// one of a lost event all the same, so the index is made anew with a person's word alone, and nothing counts after that.
+#[test]
+fn an_id_whose_entry_names_another_place_is_read_from_its_own_row() {
+    let small = Small::new("damaged-elsewhere");
+    let from = (small.indexes[&Index::Ids] - 1) * page_size(&small.bytes);
+    let entries = cells(page_of(&small.bytes, small.indexes[&Index::Ids]), 8);
+    // The change is the last of an entry, whose length is its first byte. That of the change 1 is in its head.
+    let ends: Vec<usize> = entries
+        .into_iter()
+        .filter(|cell| small.bytes[from + cell + 3] == 1)
+        .map(|cell| from + cell + usize::from(small.bytes[from + cell]))
+        .collect();
+    // What an append of the same texts says of the whole file: two of them came before another text of their ids.
+    std::fs::write(small.file(), &small.bytes).expect("the file is written");
+    let mut whole = opened(&small.home).expect("the store opens");
+    let same = whole
+        .append(small.texts.clone())
+        .expect("the texts are known");
+    whole.close().expect("the store closes");
+    let (mut of_a_row, mut of_none) = (0, 0);
+    for &at in &ends {
+        let what = format!("the change {} at {at}", small.bytes[at]);
+        let store = small.with(at, &[small.bytes[at] ^ 1]).expect("it changes");
+        let mut store = store.unwrap_or_else(|error| panic!("{what}: {error}"));
+        let reader = store.reader();
+        for id in &small.asked.ids {
+            let event = reader.get(*id).expect("the ids read").expect("it is held");
+            assert_eq!(event.event.id(), *id, "{what}");
+            assert!(
+                !event.text.get().starts_with(r#"{"row_damaged":"#),
+                "{what}"
+            );
+        }
+        drop(reader);
+        let count = store.damaged_rows();
+        assert_eq!(
+            (count.rows(), count.indexes()),
+            (vec![], vec![Index::Ids]),
+            "{what}"
+        );
+        // The row at which the entry points is none that anybody takes for damaged, once the log was read as well.
+        let ahead = store.log_ahead();
+        let whole = read_on(|at| ahead.read(&Scope::All, at, limit(50)));
+        assert_eq!(whole.map(|events| events.len()), Ok(120), "{what}");
+        drop(ahead);
+        let next = NonZeroU64::new(u64::from(small.bytes[at] ^ 1)).expect("no change 0");
+        let is_held = small.whole[0].given.as_ref().expect("it reads").iter();
+        match is_held
+            .map(|event| event.position.change())
+            .any(|change| change == next)
+        {
+            true => of_a_row += 1,
+            false => of_none += 1,
+        }
+        let made = store
+            .append(small.texts.clone())
+            .expect("the texts are known");
+        assert_eq!(made, same, "{what}");
+        let why = store.makes_indexes_anew(|| {}).expect_err(&what);
+        let says = "the index of the ids holds an entry that no event of the log has";
+        assert!(why.to_string().contains(says), "{what}: {why}");
+        assert_eq!(count.rows(), vec![], "{what}");
+        let accepted = Accepted {
+            events: BTreeSet::new(),
+            indexes: count.disagree().into_iter().collect(),
+        };
+        store
+            .makes_index_anew(Index::Ids, &accepted, || {})
+            .unwrap_or_else(|error| panic!("{what}: {error}"));
+        assert_eq!((count.unknown(), count.rows()), (0, vec![]), "{what}");
+        store.close().expect("the store closes");
+    }
+    assert!(of_a_row > 50 && of_none > 0, "{of_a_row}, {of_none}");
+    // An append that comes before every read keeps the text out of that row, and writes none a second time.
+    for at in ends {
+        let store = small.with(at, &[small.bytes[at] ^ 1]).expect("it changes");
+        let mut store = store.expect("the store opens");
+        let made = store.append(small.texts.clone());
+        let made = made.expect("the texts are known");
+        let is_kept = |made: &Appended| matches!(made, Appended::Kept { .. });
+        assert!(made.iter().all(is_kept), "at {at}: {made:?}");
+        assert_eq!(store.counts().expect("they read").held, 120, "at {at}");
+        store.close().expect("the store closes");
+    }
+}
+
+/// No index is made anew while a row does not read, as it may be all that still names the event of the row. The ids that
+/// the index of the ids does not give are found then: an event of one is read by it, no text of one is taken a second
+/// time, and one that differs is kept in the record of the difference.
+#[test]
+fn an_id_that_its_index_lost_is_known_also_where_the_index_is_not_made_anew() {
+    let small = Small::new("damaged-hidden");
+    let page = (small.indexes[&Index::Ids] - 1) * page_size(&small.bytes);
+    let lost = page + page_size(&small.bytes) - SECTOR;
+    let mut store = (small.hurt(lost, SECTOR).expect("they change it")).expect("the store opens");
+    let id = |id: &Uuid| store.reader().get(*id).expect("the ids read").is_none();
+    let hidden: Vec<Uuid> = small.asked.ids.iter().copied().filter(id).collect();
+    assert!(hidden.len() > 10, "{hidden:?}");
+    let not_hidden = small.asked.ids.iter().position(|id| !hidden.contains(id));
+    let not_hidden = i64::try_from(not_hidden.expect("one is there") + 1).expect("a small change");
+    (store.connection)
+        .execute(
+            "UPDATE events SET text = 'no event' WHERE change = ?1",
+            [not_hidden],
+        )
+        .expect("a row is damaged");
+    let read = |store: &SqliteStore| {
+        let ahead = store.log_ahead();
+        read_on(|at| ahead.read(&Scope::All, at, limit(50)))
+            .expect("it reads")
+            .len()
+    };
+    assert_eq!(read(&store), 120);
+    let count = store.damaged_rows();
+    assert_eq!(count.indexes(), [Index::Ids]);
+    let lacks = count.unknown() - 1;
+    let why = store
+        .makes_indexes_anew(|| {})
+        .expect_err("a row does not read");
+    assert!(why.to_string().contains("is damaged"), "{why}");
+    assert_eq!(
+        (count.indexes(), count.unknown()),
+        (vec![Index::Ids], lacks + 1)
+    );
+    for id in &small.asked.ids {
+        let event = store.reader().get(*id).expect("the ids read");
+        assert_eq!(event.map(|event| event.event.id()), Some(*id));
+    }
+    let made = store
+        .append(small.texts.clone())
+        .expect("the texts are known");
+    assert!(
+        made.iter()
+            .all(|made| matches!(made, Appended::Kept { .. })),
+        "{made:?}"
+    );
+    // Another text of such an id: SQLite would find no entry to remove, so nothing takes the place of the row.
+    let known = |text: &&String| {
+        let text: Value = serde_json::from_str(text).expect("a text is JSON");
+        hidden.contains(&serde_json::from_value(text["id"].clone()).expect("an id"))
+    };
+    let text = small.texts.iter().find(known).expect("one of them");
+    for with in ["", "zz"] {
+        let other = text.replacen(r#""data":{"#, &format!(r#""data":{{"{with}a":1,"#), 1);
+        let made = store.append(vec![other]).expect("the text is kept out");
+        assert!(
+            matches!(made[..], [Appended::Kept { differs: true }]),
+            "{made:?}"
+        );
+    }
+    assert_eq!(read(&store), 120);
+    store.close().expect("the store closes");
+}
+
+/// The last letter of a kind in the index of the kinds is none of UTF-8 any more. A read of its
+/// family meets the entry before anybody held the index against the log: it is that of no event,
+/// and the read does not fail. Where the entry was the last one of its kind, the others stand in their order all the same, and the
+/// read gives each other event of the family, those of the kinds behind it among them. Once the whole log was read, it gives
+/// each event of the family.
+#[test]
+fn an_entry_of_a_kind_that_is_no_text_ends_no_read_of_its_family() {
+    let small = Small::new("damaged-letter");
+    let page = small.indexes[&Index::Kinds];
+    let from = (page - 1) * page_size(&small.bytes);
+    let (mut hurt, mut goes_on) = (0, 0);
+    // Before the name stand the length of the entry and those of its head, of the name and of
+    // the change.
+    let length = |cell: usize| usize::from(small.bytes[from + cell + 2] - 13) / 2;
+    let name = |cell: usize| &small.bytes[from + cell + 4..][..length(cell)];
+    let family_of = |cell: usize| name(cell).split(|byte| *byte == b'.').next();
+    let cells = cells(page_of(&small.bytes, page), 8);
+    for (n, cell) in cells.iter().copied().enumerate() {
+        let next = cells.get(n + 1).copied();
+        let is_last = next.is_none_or(|next| name(next) != name(cell));
+        if !is_last && n % 9 != 0 {
+            continue;
+        }
+        goes_on +=
+            u32::from(is_last && next.is_some_and(|next| family_of(next) == family_of(cell)));
+        let last = from + cell + 3 + length(cell);
+        let what = format!("the entry at {cell}");
+        let store = small.with(last, &[0xFF]).expect("it changes");
+        let store = store.unwrap_or_else(|error| panic!("{what}: {error}"));
+        let reader = store.reader();
+        let whole = small.whole[0].given.as_ref().expect("the whole file reads");
+        for is_held in [false, true] {
+            if is_held {
+                let ahead = store.log_ahead();
+                let events = read_on(|at| ahead.read(&Scope::All, at, limit(50)));
+                assert_eq!(events.map(|events| events.len()), Ok(120), "{what}");
+            }
+            for kind in &small.asked.kinds {
+                let family = kind.as_str().split('.').next().expect("a family");
+                let is_of_it = |event: &&Stored| {
+                    let kind = event.stated.kind.as_ref();
+                    kind.is_some_and(|kind| kind.as_str().split('.').next() == Some(family))
+                };
+                let kinds = [KindOrFamily::Family(family.to_owned())];
+                let events = read_on(|at| reader.of_kinds(&kinds, at, limit(50)));
+                let events = events.unwrap_or_else(|error| panic!("{what}, {family}: {error}"));
+                let given = events.iter().filter(is_of_it).count();
+                let all = whole.iter().filter(is_of_it).count();
+                let least = match (is_held, is_last) {
+                    (true, _) => all,
+                    (false, true) => all - 1,
+                    (false, false) => 0,
+                };
+                assert!(given >= least, "{what}, {family}: {given} of {all}");
+            }
+        }
+        drop(reader);
+        store.close().expect("the store closes");
+        hurt += 1;
+    }
+    assert!(
+        hurt > 10 && goes_on > 2,
+        "{hurt} entries, {goes_on} before another kind of their family"
+    );
+}
+
+/// The row of an id is lost, and the table is walked through for it once: whoever asks for it again
+/// is told the same from what is known.
+#[test]
+fn an_id_whose_row_is_lost_is_looked_for_once() {
+    let small = Small::new("damaged-once");
+    let at = change_of_row(&small.bytes, &small.leaves, 40);
+    let store = (small.with(at, &[41]).expect("it changes")).expect("the store opens");
+    let id = id_at(&small.texts, 40);
+    let reader = store.reader();
+    let asked = [(); 3].map(|()| {
+        steps::taken();
+        let event = reader.get(id).expect("it reads").expect("it is held");
+        assert!(event.text.get().starts_with(r#"{"row_damaged":"#));
+        steps::taken()
+    });
+    // The walk ends at the row, which states another change now.
+    assert!(asked[0] >= asked[1] + 39, "{asked:?}");
+    assert_eq!(asked[1], asked[2]);
+    drop(reader);
+    store.close().expect("the store closes");
+}
+
+/// Events of another run and session came again. The first read looks at the row of each once. After that each costs a read
+/// of the run or of the session a few steps of SQLite, and none is asked for in the index of the ids once more.
+#[test]
+fn an_event_that_came_again_elsewhere_costs_a_read_a_few_steps() {
+    let run = "01b8fbd1-2d00-7000-8000-0000000000aa";
+    let session = "01b8fbd1-2d00-7000-8000-0000000000bb";
+    let mut texts = texts();
+    texts.truncate(600);
+    for text in texts.iter_mut().step_by(10) {
+        let of: Value = serde_json::from_str(text).expect("JSON");
+        for (name, new) in [("run", run), ("session", session)] {
+            if let Some(old) = of[name].as_str() {
+                *text = text.replace(old, new);
+            }
+        }
+    }
+    let others: Vec<String> = (texts.iter().enumerate())
+        .filter(|(at, _)| at % 10 != 0)
+        .flat_map(|(_, text)| again(text))
+        .collect();
+    let came = i64::try_from(others.len() / 2).expect("a small number");
+    let scopes = [
+        Scope::Run(serde_json::from_value(json!(run)).expect("the id of a run")),
+        Scope::Session(serde_json::from_value(json!(session)).expect("the id of a session")),
+    ];
+    let [none, again] = [false, true].map(|again| {
+        let mut hurt = Hurt::new("damaged-elsewhere", BTreeMap::new());
+        hurt.append(texts.clone()).expect("the texts are taken");
+        if again {
+            hurt.append(others.clone()).expect("the texts are taken");
+            let connection = &hurt.store.connection;
+            let sql = "SELECT count(*) FROM events WHERE first < change";
+            let rows = connection.query_row(sql, [], |row| row.get::<_, i64>(0));
+            assert_eq!(rows.expect("it reads"), came);
+        }
+        let reader = hurt.store.reader();
+        scopes.each_ref().map(|scope| {
+            let events = || read_on(|at| reader.read(scope, at, limit(20)));
+            let first = events().expect("it reads").len();
+            assert!((50..=60).contains(&first), "{first}");
+            steps::taken();
+            assert_eq!(events().expect("it reads").len(), first);
+            steps::taken()
+        })
+    });
+    println!("{came} came again, {none:?}, {again:?}");
+    for (none, again) in none.into_iter().zip(again) {
+        assert!(again - none < 22 * came, "{came}, {none}, {again}");
+    }
+}
+
+/// The index of the ids is not made anew, as a row does not read, and an append goes by what the
+/// store found of the ids itself: of one whose entry names the row of another id, of one whose row
+/// a search in the table misses, and of one whose row SQLite refuses. Each text is known, and the
+/// store writes on.
+#[test]
+fn an_append_finds_each_id_that_its_index_lost_where_the_table_is_hurt_as_well() {
+    let small = Small::new("damaged-both-ways");
+    let size = page_size(&small.bytes);
+    let from = (small.indexes[&Index::Ids] - 1) * size;
+    std::fs::write(small.file(), &small.bytes).expect("the file is written");
+    let mut whole = opened(&small.home).expect("the store opens");
+    let same = whole.append(small.texts.clone());
+    let same = same.expect("the texts are known");
+    whole.close().expect("the store closes");
+    let new = "01b8fbd1-2d00-7000-8000-0000000000ff";
+    let new = small.texts[0].replace(&id_at(&small.texts, 1).to_string(), new);
+    let reads_and_appends = |bytes: Vec<u8>, lost: usize, what: &str| {
+        std::fs::write(small.file(), bytes).expect("the file is written");
+        let mut store = opened(&small.home).unwrap_or_else(|error| panic!("{what}: {error}"));
+        let ahead = store.log_ahead();
+        let events = read_on(|at| ahead.read(&Scope::All, at, limit(50)));
+        assert_eq!(events.map(|events| events.len()), Ok(120), "{what}");
+        drop(ahead);
+        let why = store
+            .makes_indexes_anew(|| {})
+            .expect_err("a row does not read");
+        assert!(why.to_string().contains("is damaged"), "{what}: {why}");
+        for ((text, same), change) in small.texts.iter().zip(&same).zip(1..) {
+            let made = store.append(vec![text.clone()]);
+            let made = made.unwrap_or_else(|error| panic!("{what}, the change {change}: {error}"));
+            let is_kept = matches!(made[..], [Appended::Kept { .. }]);
+            assert!(is_kept, "{what}, the change {change}: {made:?}");
+            assert!(
+                made[..] == [same.clone()] || change == lost,
+                "{what}, the change {change}"
+            );
+        }
+        assert_eq!(store.counts().expect("they read").held, 120, "{what}");
+        store
+    };
+    let begins = |change: usize| {
+        let begin = &small.texts[change - 1].as_bytes()[..32];
+        let at = change_of_row(&small.bytes, &small.leaves, number(change));
+        let mut text = small.bytes[at..].windows(32);
+        at + text
+            .position(|bytes| bytes == begin)
+            .expect("the row holds its text")
+    };
+    // An entry names the change beside its own.
+    let entries = cells(page_of(&small.bytes, small.indexes[&Index::Ids]), 8).into_iter();
+    let entries = entries
+        .filter(|cell| small.bytes[from + cell + 3] == 1)
+        .step_by(9);
+    let mut named = 0;
+    for cell in entries {
+        let end = from + cell + usize::from(small.bytes[from + cell]);
+        let mut bytes = small.bytes.clone();
+        bytes[end] ^= 1;
+        let lost = if small.bytes[end] == 5 || small.bytes[end] == 4 {
+            9
+        } else {
+            5
+        };
+        bytes[begins(lost)] = b'x';
+        let what = format!("an entry of the change {}", small.bytes[end]);
+        reads_and_appends(bytes, lost, &what)
+            .close()
+            .expect("the store closes");
+        named += 1;
+    }
+    assert!(named > 10, "{named}");
+    // The entries of a sector are gone, and a page over the rows leads a search for some of them
+    // astray.
+    let sectors: Vec<usize> = (from + SECTOR..from + size).step_by(SECTOR).collect();
+    let mut missed = 0;
+    for page in over_the_leaves(&small.bytes, small.root) {
+        for cell in cells(page_of(&small.bytes, page), 12) {
+            let over = end_of_number(&small.bytes, (page - 1) * size + cell + 4);
+            let mut bytes = small.bytes.clone();
+            bytes[over] ^= 16;
+            bytes[begins(5)] = b'x';
+            let sector = *sectors.last().expect("a page has more than one");
+            bytes[sector..sector + SECTOR].fill(0);
+            let what = format!("the page {page}, the cell at {cell}");
+            let store = reads_and_appends(bytes, 5, &what);
+            let count = store.damaged_rows();
+            missed += (small.asked.ids.iter())
+                .filter_map(|id| count.hidden(*id))
+                .filter(|change| {
+                    let row = store.connection.query_row(
+                        EVENT_AT,
+                        [i64::try_from(change.get()).expect("a small change")],
+                        |_| Ok(()),
+                    );
+                    row.is_err()
+                })
+                .count();
+            store.close().expect("the store closes");
+        }
+    }
+    assert!(missed > 10, "{missed}");
+    // A page of the long text is gone with the entry of its id.
+    let mut bytes = small.bytes.clone();
+    let page = (bytes.chunks_mut(size))
+        .find(|page| page[4..].iter().all(|byte| *byte == b'm'))
+        .expect("the text fills a page");
+    page.fill(0);
+    let id = id_at(&small.texts, 70);
+    let sector = sectors.into_iter().find(|sector| {
+        let mut bytes = small.bytes.clone();
+        bytes[*sector..sector + SECTOR].fill(0);
+        std::fs::write(small.file(), bytes).expect("the file is written");
+        let store = opened(&small.home).expect("the store opens");
+        let named = append::is_named(&store.connection, 70, Some(id));
+        store.close().expect("the store closes");
+        !named.expect("it is searched for")
+    });
+    let sector = sector.expect("the entry stands in one of them");
+    bytes[sector..sector + SECTOR].fill(0);
+    let mut store = reads_and_appends(bytes, 70, "the long text");
+    assert!(store.damaged_rows().hidden(id).is_some());
+    let made = store.append(vec![new]).expect("the store writes on");
+    assert!(matches!(made[..], [Appended::New(_)]), "{made:?}");
+    store.close().expect("the store closes");
+}
+
+/// A row loses its change, an entry of the index of the ids names another id, and in some of the cases SQLite refuses
+/// another row whole. No read in the order of the changes gets behind such a row, and each id that the index does not give
+/// any more is known all the same: no text is taken a second time.
+#[test]
+fn an_append_finds_each_id_that_its_index_lost_behind_a_row_without_its_change() {
+    let small = Small::new("damaged-behind");
+    let size = page_size(&small.bytes);
+    let ids = (small.indexes[&Index::Ids] - 1) * size;
+    std::fs::write(small.file(), &small.bytes).expect("the file is written");
+    let mut whole = opened(&small.home).expect("the store opens");
+    let same = whole.append(small.texts.clone());
+    let same = same.expect("the texts are known");
+    whole.close().expect("the store closes");
+    let entries = cells(page_of(&small.bytes, small.indexes[&Index::Ids]), 8);
+    // The place of the entry of a change, whose id stands behind the length and the head of the entry.
+    let of_change = |change: u64| {
+        let id = id_at(&small.texts, change);
+        let mut of = entries.iter().copied();
+        of.find(|cell| small.bytes[ids + cell + 4..][..16] == *id.as_bytes())
+            .expect("the index holds the id")
+    };
+    // The change that an entry names is its last byte, but for the first two numbers, which stand in the head alone.
+    let named = |bytes: &[u8], cell: usize| match bytes[ids + cell + 3] {
+        of @ (8 | 9) => u64::from(of - 8),
+        _ => u64::from(bytes[ids + cell + usize::from(bytes[ids + cell])]),
+    };
+    let mut behind = 0;
+    let (every, names_another) = (entries.iter().copied().step_by(9), [false, true]);
+    let every = every.chain([1, 3, 40, 100].map(of_change));
+    let every = every.flat_map(|cell| names_another.map(|change| (cell, change)));
+    for (cell, of_another_row) in every {
+        // The row states no change any more, or that of another row, or one at which none stands.
+        for (lost, states, refused) in [
+            (1, 0, None),
+            (3, 41, Some(9)),
+            (40, 51, None),
+            (40, 0, Some(41)),
+            (100, 0, Some(2)),
+        ] {
+            let what = format!(
+                "the entry at {cell}, of another row: {of_another_row}, the change {lost} is {states}, {refused:?} refused"
+            );
+            let mut bytes = small.bytes.clone();
+            let own = named(&small.bytes, cell);
+            match (of_another_row, own) {
+                (true, 1) => bytes[ids + cell + 3] ^= 1,
+                (true, _) => bytes[ids + cell + usize::from(small.bytes[ids + cell])] ^= 1,
+                (false, _) => bytes[ids + cell + 7] ^= 0xFF,
+            }
+            // Nothing holds an entry against a row that does not read.
+            let unread = [Some(lost), refused];
+            if unread.contains(&Some(own)) && unread.contains(&Some(named(&bytes, cell))) {
+                continue;
+            }
+            let key = |change| change_of_row(&small.bytes, &small.leaves, change);
+            bytes[key(lost)] = states;
+            if let Some(refused) = refused {
+                // Its head states more bytes than the row has.
+                let head = read_number(&small.bytes, key(refused)).1;
+                bytes[head..head + 2].copy_from_slice(&[0xFF, 0x7F]);
+            }
+            std::fs::write(small.file(), &bytes).expect("the file is written");
+            let mut store = opened(&small.home).unwrap_or_else(|error| panic!("{what}: {error}"));
+            let ahead = store.log_ahead();
+            let events = read_on(|at| ahead.read(&Scope::All, at, limit(50)));
+            // A table that lost a change is read by the changes that the index names. An event that is not among them counts.
+            let changes = entries.iter().map(|cell| named(&bytes, *cell));
+            let changes = BTreeSet::from_iter(changes.filter(|change| *change > 0));
+            assert_eq!(
+                events.map(|events| events.len()),
+                Ok(changes.len()),
+                "{what}"
+            );
+            assert!(store.damaged_rows().unknown() > 0, "{what}");
+            drop(ahead);
+            // Each id is read at its own change, also by one that the index says wrongly, and is not known by none.
+            let places = |store: &SqliteStore| {
+                let reader = store.reader();
+                let wrong = (1..=120).filter(|change| {
+                    let id = id_at(&small.texts, *change);
+                    let event = reader
+                        .get(id)
+                        .unwrap_or_else(|error| panic!("{what}: {error}"));
+                    let at = event.map(|event| event.position.change().get());
+                    let own = [21, 51].contains(change) || at == Some(*change);
+                    !own && Some(*change) != refused
+                });
+                wrong.collect::<Vec<u64>>()
+            };
+            let wrong = places(&store);
+            assert!(
+                wrong.is_empty() || !of_another_row && wrong.len() == 1,
+                "{what}: {wrong:?}"
+            );
+            let why = store.makes_indexes_anew(|| {});
+            let why = why.map_or_else(|why| why.to_string(), |()| "made".to_owned());
+            let says = "an index may be all that still";
+            assert!(why.contains(says), "{what}: {why}");
+            let count = store.damaged_rows();
+            assert!(count.indexes().contains(&Index::Ids), "{what}");
+            assert_eq!(places(&store), [0; 0], "{what}");
+            // Nothing names the event of a row that SQLite refuses, once its entry is lost with it.
+            let known = (small.texts.iter().zip(&same).zip(1..))
+                .filter(|(_, change)| Some(*change) != refused);
+            let known: Vec<_> = known.collect();
+            behind += (known.iter())
+                .filter(|(_, change)| *change > lost)
+                .filter(|(_, change)| count.hidden(id_at(&small.texts, *change)).is_some())
+                .count();
+            let texts = known.iter().map(|((text, _), _)| (*text).clone());
+            let made = store.append(texts.collect());
+            let made = made.unwrap_or_else(|error| panic!("{what}: {error}"));
+            for (made, ((_, same), change)) in made.iter().zip(&known) {
+                let is_kept = matches!(made, Appended::Kept { .. });
+                assert!(is_kept, "{what}, {change}: {made:?}");
+                assert!(
+                    made == *same || *change == lost,
+                    "{what}, {change}: {made:?}"
+                );
+            }
+            assert_eq!(store.counts().expect("they read").held, 120, "{what}");
+            store.close().expect("the store closes");
+        }
+    }
+    assert!(behind > 20, "{behind} ids behind such a row");
+}
+
+/// A row loses more than its change, or an event came again whose text no longer says for which change, and the entry of its
+/// id is lost or wrong as well. The id is known all the same, and it is never read as the event of another one.
+#[test]
+fn an_id_is_known_whose_row_does_not_say_its_change() {
+    const CUT: &str = "UPDATE events SET text = substr(text, 1, length(text) - 1) WHERE change = ";
+    #[derive(Debug)]
+    enum Entry {
+        IsRight,
+        IsLost,
+        NamesAnother,
+    }
+    let mut texts = texts();
+    texts.truncate(20);
+    let other = texts[4].replacen(r#""data":{"#, r#""data":{"a":1,"#, 1);
+    // The change of the row, what else it loses, the key that it states, its entry, the change at which the store finds the
+    // id then, and the one at which it is read.
+    for (change, loses, key, entry, hidden, read) in [
+        (
+            21,
+            "PRAGMA foreign_keys = OFF; DELETE FROM changes WHERE change = 21".to_owned(),
+            21,
+            Entry::IsLost,
+            Some(21),
+            Some(21),
+        ),
+        (
+            21,
+            format!("{CUT}21"),
+            21,
+            Entry::IsLost,
+            Some(21),
+            Some(21),
+        ),
+        (
+            21,
+            format!("{CUT}21"),
+            21,
+            Entry::NamesAnother,
+            None,
+            Some(21),
+        ),
+        (21, String::new(), 7, Entry::IsLost, Some(7), None),
+        // The store took more changes since, so that the key is not behind its last one.
+        (
+            21,
+            "UPDATE store SET last = 200".to_owned(),
+            0x7F,
+            Entry::IsRight,
+            None,
+            Some(21),
+        ),
+        (10, format!("{CUT}10"), 0, Entry::IsLost, Some(10), Some(10)),
+    ] {
+        let what = format!("the change {change} as {key}, {loses:?}, {entry:?}");
+        let mut hurt = Hurt::new("damaged-less", BTreeMap::new());
+        hurt.append(texts.clone()).expect("the texts are taken");
+        let made = hurt.append(vec![other.clone()]).expect("the text is taken");
+        let came_again = !matches!(made[..], [Appended::Kept { .. }]);
+        assert!(came_again, "{made:?}");
+        let connection = &hurt.store.connection;
+        connection.execute_batch(&loses).expect("the row loses it");
+        let ids = root_of(&hurt.store, "sqlite_autoindex_events_1");
+        let table = root_of(&hurt.store, "events");
+        let Hurt { store, home, .. } = hurt;
+        store.close().expect("the store closes");
+        let file = home.folder().join(FILE);
+        let mut bytes = std::fs::read(&file).expect("the file reads");
+        let leaves = leaves(&bytes, table);
+        let of_row = change_of_row(&bytes, &leaves, change);
+        // Another row lost its change, so the index is not made anew.
+        let of_a_row = change_of_row(&bytes, &leaves, 12);
+        (bytes[of_row], bytes[of_a_row]) = (key, 0);
+        let of = if change == 21 { 5 } else { 10 };
+        let id = id_at(&texts, of);
+        let page = (ids - 1) * page_size(&bytes);
+        let of_id = |id: Uuid| {
+            let mut cells = cells(page_of(&bytes, ids), 8).into_iter();
+            let cell = cells.find(|cell| bytes[page + cell + 4..][..16] == *id.as_bytes());
+            page + cell.expect("the index holds the id")
+        };
+        let (own, of_another) = (of_id(id), of_id(id_at(&texts, 15)));
+        bytes[of_another + 7] ^= 0xFF;
+        match entry {
+            Entry::IsRight => {}
+            Entry::IsLost => bytes[own + 7] ^= 0xFF,
+            Entry::NamesAnother => {
+                let last = own + usize::from(bytes[own]);
+                bytes[last] ^= 1;
+            }
+        }
+        std::fs::write(&file, bytes).expect("the file is written");
+        let mut store = opened(&home).unwrap_or_else(|error| panic!("{what}: {error}"));
+        let ahead = store.log_ahead();
+        read_on(|at| ahead.read(&Scope::All, at, limit(50))).expect("the log reads");
+        drop(ahead);
+        assert!(store.makes_indexes_anew(|| {}).is_err(), "{what}");
+        let found = store.damaged_rows().hidden(id);
+        assert_eq!(found.map(NonZeroU64::get), hidden, "{what}");
+        let event = store.reader().get(id).expect("the id reads");
+        let at = event.map(|event| event.position.change().get());
+        assert_eq!(at, read, "{what}");
+        let text = &texts[usize::try_from(of).expect("a place") - 1];
+        for text in [text.clone(), other.clone()] {
+            let made = store.append(vec![text]).expect("the store writes on");
+            let is_kept = matches!(made[..], [Appended::Kept { .. }]);
+            assert!(is_kept, "{what}: {made:?}");
+        }
+        assert_eq!(store.counts().expect("they read").held, 20, "{what}");
+        store.close().expect("the store closes");
+    }
+}
+
+/// The key of a damaged row can be any number, and nothing says that a text came for a change that no store makes.
+#[test]
+fn no_text_came_for_a_change_that_no_store_makes() {
+    let mut hurt = Hurt::new("damaged-no-change", BTreeMap::new());
+    let texts = texts();
+    hurt.append(texts.clone()).expect("the texts are taken");
+    let store = &hurt.store;
+    let mut came = append::Came::new(&store.connection, store.id);
+    for (change, said) in [
+        (i64::MIN, None),
+        (-1, None),
+        (0, None),
+        (1, Some(true)),
+        (2, Some(false)),
+        (i64::MAX, None),
+    ] {
+        let came = came.is_it(change, &texts[0]).expect("they are read");
+        assert_eq!(came, said, "the change {change}");
+    }
+}
+
+/// The index of the ids names another id for an event that came again, and a page of its long text is lost. SQLite refuses
+/// the text then, by which alone the change of such a row could be held, and the id is known by the rest of the row.
+#[test]
+fn an_append_finds_the_id_of_an_event_that_came_again_and_whose_text_is_torn() {
+    let mut texts = texts();
+    texts.truncate(20);
+    let mut long: Value = serde_json::from_str(&texts[4]).expect("a text is JSON");
+    long["zz_more"] = json!("m".repeat(9_000));
+    texts[4] = long.to_string();
+    let id = id_at(&texts, 5);
+    let mut hurt = Hurt::new("damaged-again-torn", BTreeMap::new());
+    hurt.append(texts.clone()).expect("the texts are taken");
+    let other = texts[4].replace("mmm", "aaa");
+    let made = hurt.append(vec![other.clone()]);
+    let made = made.expect("the text is taken");
+    assert!(!matches!(made[..], [Appended::Kept { .. }]), "{made:?}");
+    let ids = root_of(&hurt.store, "sqlite_autoindex_events_1");
+    let Hurt { store, home, .. } = hurt;
+    store.close().expect("the store closes");
+    let file = home.folder().join(FILE);
+    let mut bytes = std::fs::read(&file).expect("the file reads");
+    let size = page_size(&bytes);
+    // The entry of another id shows that the index differs, since nothing holds that of a row that does not read.
+    for id in [id, id_at(&texts, 15)] {
+        let cell = cells(page_of(&bytes, ids), 8).into_iter().find(|cell| {
+            let entry = &page_of(&bytes, ids)[cell + 4..];
+            entry[..16] == *id.as_bytes()
+        });
+        bytes[(ids - 1) * size + cell.expect("the index holds the id") + 7] ^= 0xFF;
+    }
+    let of_the_text = |page: &&mut [u8]| page[4..].iter().all(|byte| *byte == b'a');
+    let page = bytes.chunks_mut(size).find(of_the_text);
+    page.expect("the text fills a page").fill(0);
+    std::fs::write(&file, bytes).expect("the file is written");
+    let mut store = opened(&home).expect("the store opens");
+    let ahead = store.log_ahead();
+    let events = read_on(|at| ahead.read(&Scope::All, at, limit(50)));
+    assert_eq!(events.map(|events| events.len()), Ok(20));
+    drop(ahead);
+    let why = store.makes_indexes_anew(|| {});
+    assert!(why.is_err());
+    let hidden = store.damaged_rows().hidden(id);
+    assert_eq!(hidden.map(NonZeroU64::get), Some(21));
+    let made = store.append(vec![other]).expect("the text is known");
+    assert!(matches!(made[..], [Appended::Kept { .. }]), "{made:?}");
+    store.close().expect("the store closes");
+}
+
+/// The index of the runs lost an entry, so a read of a run goes through the table. A row there whose head says nothing of
+/// its run, or says that it is a text, is given all the same: another part of the row does not read then, or its
+/// text says the run.
+#[test]
+fn a_run_read_by_the_table_holds_the_rows_whose_column_does_not_say_it() {
+    let small = Small::new("damaged-column");
+    let size = page_size(&small.bytes);
+    let entries = cells(page_of(&small.bytes, small.indexes[&Index::Runs]), 8);
+    let entry = (small.indexes[&Index::Runs] - 1) * size + entries[0];
+    for change in [30, 64, 99] {
+        let at = change_of_row(&small.bytes, &small.leaves, change);
+        // Behind the length of the head stand the forms of the change, the id, the first change, the time, the kind,
+        // the version, the source, the node and the run.
+        let head = read_number(&small.bytes, at).1;
+        let form = (0..9).fold(head, |at, _| read_number(&small.bytes, at).1);
+        assert_eq!(small.bytes[form], 44, "the form of an id");
+        for (other, unread) in [(0, 1), (45, 0)] {
+            let what = format!("the change {change}, the form {other}");
+            let mut bytes = small.bytes.clone();
+            bytes[form] = other;
+            // The entry of another event names another run.
+            assert_ne!(u64::from(bytes[entry + usize::from(bytes[entry])]), change);
+            bytes[entry + 7] ^= 0xFF;
+            std::fs::write(small.file(), bytes).expect("the file is written");
+            let store = opened(&small.home).unwrap_or_else(|error| panic!("{what}: {error}"));
+            assert_eq!(small.held(&store, &what), (unread, Vec::new()), "{what}");
+            assert_eq!(small.held_ids(&store, &what), [], "{what}");
+            assert_eq!(store.damaged_rows().indexes(), [Index::Runs], "{what}");
+            store.close().expect("the store closes");
+        }
+    }
+}
+
+/// Events that are alike but for their ids: `of` of them, of one kind, one run and one session.
+fn alike(of: usize) -> Vec<String> {
+    let texts = texts();
+    let id = id_at(&texts, 20).to_string();
+    let text = |n: usize| texts[19].replace(&id, &format!("01b8fbd1-2d00-7000-8000-{n:012x}"));
+    (1..=of).map(text).collect()
+}
+
+/// The file of a store with one page of a tree in the place of another one under its first page, for each two of them,
+/// so that a page stands in the tree twice, each with what was done to it.
+pub(in crate::sqlite) fn with_a_page_twice(bytes: &[u8], root: usize) -> Vec<(String, Vec<u8>)> {
+    let page = page_of(bytes, root);
+    assert_eq!(page[0], 2, "the index has a page over others");
+    let from = (root - 1) * page_size(bytes);
+    let places: Vec<usize> = (cells(page, 12).into_iter().chain([8]))
+        .map(|cell| from + cell)
+        .collect();
+    assert!(places.len() > 2, "{places:?}");
+    let two = (places.iter()).flat_map(|to| places.iter().map(move |of| (*to, *of)));
+    two.filter(|(to, of)| to != of)
+        .map(|(to, of)| {
+            let mut twice = bytes.to_vec();
+            twice[to..to + 4].copy_from_slice(&bytes[of..of + 4]);
+            (format!("the page of {of} at {to}"), twice)
+        })
+        .collect()
+}
+
+/// The entries of a read, page after page to its end: the change of each, and whether it is an event. Each page goes on
+/// behind the one before it, and each entry comes after the one before it.
+fn in_order(
+    what: &str,
+    mut at: Option<Position>,
+    mut page: impl FnMut(Option<&Position>) -> Result<Page, ReadError>,
+) -> Vec<(u64, bool)> {
+    let change = |at: &Option<Position>| at.as_ref().map_or(0, |at| at.change().get());
+    let (mut entries, mut last) = (Vec::new(), change(&at));
+    loop {
+        let read = page(at.as_ref()).unwrap_or_else(|error| panic!("{what}: {error}"));
+        for entry in &read.entries {
+            let here = entry.position().change().get();
+            assert!(here > last, "{what}: {here} comes after {last}");
+            entries.push((here, entry.event().is_some()));
+            last = here;
+        }
+        assert!(
+            !read.more || change(&read.until) > change(&at),
+            "{what}: a page ends at {:?}",
+            read.until
+        );
+        // Between two pages stands no change that the first one gave.
+        assert!(change(&read.until) >= last, "{what}");
+        at = read.until;
+        if !read.more {
+            return entries;
+        }
+    }
+}
+
+/// A page of an index stands in it twice, and in the place of another one. A read by the index is not led back to what
+/// it gave: it notes the index and goes through the table, or it does not meet the place where the entries go
+/// back. Once the whole log was read, each read gives every event.
+#[test]
+fn a_page_that_stands_in_an_index_twice_leads_no_read_back() {
+    const EVENTS: usize = 700;
+    let mut hurt = Hurt::new("damaged-twice", BTreeMap::new());
+    const OF_ONE_KIND: usize = 300;
+    let mut texts = alike(EVENTS);
+    let of: Value = serde_json::from_str(&texts[0]).expect("a text is JSON");
+    let kind = of["kind"].as_str().expect("a kind").to_owned();
+    let family = kind.split('.').next().expect("a family").to_owned();
+    // Two kinds of a later build in the same family, one before it and one behind it.
+    for (n, text) in texts.iter_mut().enumerate().skip(OF_ONE_KIND) {
+        let other = ["aa_mark", "zz_mark"][n % 2];
+        *text = text.replace(&kind, &format!("{family}.{other}"));
+    }
+    hurt.append(texts).expect("the texts are taken");
+    let first = hurt.store.reader().read(&Scope::All, None, limit(1));
+    let first = first.expect("it reads").entries.remove(0);
+    let of = first.event().expect("an event").stated.clone();
+    let (run, session) = (of.run.expect("a run"), of.session.expect("a session"));
+    let kind = of.kind.expect("a kind");
+    let family = [KindOrFamily::Family(family)];
+    let indexes = [
+        (Index::Kinds, "events_of_kind"),
+        (Index::Ids, "sqlite_autoindex_events_1"),
+        (Index::Runs, "events_of_run"),
+        (Index::Sessions, "events_of_session"),
+    ]
+    .map(|(index, name)| (index, root_of(&hurt.store, name)));
+    let table = root_of(&hurt.store, "events");
+    let Hurt { store, home, .. } = hurt;
+    store.close().expect("the store closes");
+    let file = home.folder().join(FILE);
+    let whole = std::fs::read(&file).expect("the file reads");
+    let key = change_of_row(&whole, &leaves(&whole, table), 100);
+    let mut noted = BTreeMap::<Index, u32>::new();
+    for (index, root) in indexes {
+        for (twice, mut bytes) in with_a_page_twice(&whole, root) {
+            let what = format!("{index}, {twice}");
+            if index == Index::Ids {
+                // The changes come from this index where a row lost its own.
+                bytes[key] = 0;
+            }
+            std::fs::write(&file, &bytes).expect("the file is written");
+            let store = opened(&home).unwrap_or_else(|error| panic!("{what}: {error}"));
+            let (reader, count) = (store.reader(), store.damaged_rows());
+            let read = |what: &str| {
+                let of_a_kind = |at: Option<&Position>| reader.of_kind(&kind, at, limit(50));
+                let of_a_family =
+                    |at: Option<&Position>| reader.of_kinds(&family, at, limit(1_000));
+                let given = match index {
+                    Index::Kinds => [
+                        in_order(what, None, of_a_kind),
+                        in_order(what, None, of_a_family),
+                    ],
+                    Index::Ids => [50, 1_000].map(|size| {
+                        in_order(what, None, |at| reader.read(&Scope::All, at, limit(size)))
+                    }),
+                    Index::Runs | Index::Sessions => {
+                        let scope = match index {
+                            Index::Runs => Scope::Run(run),
+                            _ => Scope::Session(session),
+                        };
+                        let ids = reader.ids_of(&scope, u64::MAX, limit(1_000));
+                        let ids = ids.unwrap_or_else(|error| panic!("{what}: {error}"));
+                        let each: BTreeSet<Uuid> = ids.iter().map(|(id, _)| *id).collect();
+                        assert_eq!(each.len(), ids.len(), "{what}: an id comes twice");
+                        assert!(count.stands(index) || ids.len() == EVENTS, "{what}");
+                        [50, 1_000].map(|size| {
+                            in_order(what, None, |at| reader.read(&scope, at, limit(size)))
+                        })
+                    }
+                };
+                given.map(|entries| entries.len())
+            };
+            let given = read(&what);
+            let is_noted = !count.stands(index);
+            *noted.entry(index).or_default() += u32::from(is_noted);
+            let all = match index {
+                Index::Kinds => [OF_ONE_KIND, EVENTS],
+                _ => [EVENTS; 2],
+            };
+            assert!(given[1] == EVENTS || !is_noted, "{what}: {given:?}");
+            if index != Index::Ids {
+                let ahead = store.log_ahead();
+                let events = read_on(|at| ahead.read(&Scope::All, at, limit(200)));
+                assert_eq!(events.map(|events| events.len()), Ok(EVENTS), "{what}");
+                assert_eq!(count.indexes(), [index], "{what}");
+                assert_eq!(read(&what), all, "{what}");
+            }
+            drop(reader);
+            store.close().expect("the store closes");
+        }
+    }
+    for index in [Index::Kinds, Index::Runs, Index::Sessions] {
+        assert!(noted.get(&index) > Some(&5), "{noted:?}");
+    }
+}
+
+/// The same of the index of the events that came again, which nothing holds against the log. A follower of some
+/// kinds and one of the run that the events left goes on behind what it took. So does one of the run while SQLite
+/// refuses the index of the runs, and one that lost a row there: the id of the row did not leave.
+#[test]
+fn a_page_that_stands_twice_leads_no_follower_back() {
+    const EVENTS: usize = 1_500;
+    const OTHER: &str = "00000000-0000-7000-8000-00000000000f";
+    let mut hurt = Hurt::new("damaged-again", BTreeMap::new());
+    let texts = alike(EVENTS);
+    hurt.append(texts.clone()).expect("the texts are taken");
+    let first = hurt.store.reader().read(&Scope::All, None, limit(1));
+    let first = first.expect("it reads").entries.remove(0);
+    let run = first.event().and_then(|event| event.stated.run);
+    let run = run.expect("a run");
+    let kind = KindName::try_from("agent.other".to_owned()).expect("a kind");
+    assert_ne!(
+        first.event().and_then(|event| event.stated.kind.as_ref()),
+        Some(&kind)
+    );
+    let end = hurt.store.reader().read(&Scope::All, None, limit(5_000));
+    let end = end.expect("it reads").until;
+    // One of them comes again and stays in the run.
+    let again = texts.iter().enumerate().map(|(n, text)| {
+        let text = text.replacen(r#""data":{"#, r#""data":{"a":1,"#, 1);
+        if n == 1_000 {
+            text
+        } else {
+            text.replace(&run.to_string(), OTHER)
+        }
+    });
+    let made = hurt.append(again.collect()).expect("the texts are taken");
+    assert!(
+        made.iter()
+            .all(|made| !matches!(made, Appended::Kept { .. })),
+        "{:?}",
+        made[0]
+    );
+    let root = |name: &str| root_of(&hurt.store, name);
+    let (again, runs, table) = (root("events_again"), root("events_of_run"), root("events"));
+    let Hurt { store, home, .. } = hurt;
+    store.close().expect("the store closes");
+    let file = home.folder().join(FILE);
+    let whole = std::fs::read(&file).expect("the file reads");
+    let read = |bytes: &[u8], what: &str| {
+        std::fs::write(&file, bytes).expect("the file is written");
+        let store = opened(&home).unwrap_or_else(|error| panic!("{what}: {error}"));
+        let ahead = store.log_ahead();
+        let events = read_on(|at| ahead.read(&Scope::All, at, limit(500)));
+        assert_eq!(events.map(|events| events.len()), Ok(EVENTS), "{what}");
+        drop(ahead);
+        let reader = store.reader();
+        let kinds = [KindOrFamily::Kind(kind.clone())];
+        let scope = Scope::Run(run);
+        let given = [100, 5_000].map(|size| {
+            [
+                in_order(what, end, |at| reader.of_kinds(&kinds, at, limit(size))),
+                in_order(what, end, |at| reader.read(&scope, at, limit(size))),
+            ]
+        });
+        let stands = store.damaged_rows().stands(Index::Runs);
+        drop(reader);
+        store.close().expect("the store closes");
+        (given, stands)
+    };
+    let ([small, all], stands) = read(&whole, "the whole file");
+    assert!(stands);
+    assert_eq!(small, all);
+    let events = |entries: &[(u64, bool)]| entries.iter().filter(|(_, event)| *event).count();
+    assert_eq!(all.each_ref().map(Vec::len), [EVENTS; 2]);
+    assert_eq!(all.each_ref().map(|entries| events(entries)), [EVENTS, 1]);
+    // A small page may pass what the place of the other page held, and one over both of them meets that they go back.
+    for (what, bytes) in with_a_page_twice(&whole, again) {
+        assert_eq!(read(&bytes, &what).0[1], all, "{what}");
+    }
+    let mut refused = whole.clone();
+    refused[(again - 1) * page_size(&whole)..][..SECTOR].fill(0);
+    let (given, stands) = read(&refused, "the index of what came again is refused");
+    assert!(stands);
+    assert_eq!(given, [all.clone(), all.clone()]);
+    let mut refused = whole.clone();
+    refused[(runs - 1) * page_size(&whole)..][..SECTOR].fill(0);
+    let (given, stands) = read(&refused, "the index of the runs is refused");
+    assert!(!stands);
+    assert_eq!(given, [all.clone(), all.clone()]);
+    let key = change_of_row(&whole, &leaves(&whole, table), number(EVENTS + 1_001));
+    let mut stays = 0;
+    for (what, mut bytes) in with_a_page_twice(&whole, runs) {
+        bytes[key] = 0;
+        let (given, stands) = read(&bytes, &what);
+        assert!(!stands, "{what}");
+        for [_, of_the_run] in given {
+            assert_eq!(of_the_run.len(), EVENTS, "{what}");
+            // The index alone still names the run of the row that lost its change, if its page is there.
+            stays += events(&of_the_run);
+        }
+    }
+    assert!(stays > 4, "{stays}");
+}
+
+/// SQLite refuses the index of the ids, and the changes are the keys of the table. Where a row lost its own, they are
+/// none, also for the check of a file, which asks for each entry from before the first change on.
+#[test]
+fn the_keys_of_the_table_stand_for_a_refused_index_only_in_their_order() {
+    let small = Small::new("damaged-keys");
+    let ids = (small.indexes[&Index::Ids] - 1) * page_size(&small.bytes);
+    let mut bytes = small.bytes.clone();
+    bytes[ids..ids + SECTOR].fill(0);
+    for (lost, gives) in [(None, Some(120)), (Some(1), None), (Some(40), None)] {
+        let mut bytes = bytes.clone();
+        if let Some(change) = lost {
+            bytes[change_of_row(&small.bytes, &small.leaves, change)] = 0;
+        }
+        std::fs::write(small.file(), bytes).expect("the file is written");
+        let store = opened(&small.home).expect("the store opens");
+        for from in [i64::MIN, 0] {
+            let changes = seek::changes_after(&store.connection, from, -1);
+            let changes = changes.ok().map(|changes| changes.len());
+            assert_eq!(changes, gives, "{lost:?}, from {from}");
+        }
+        store.close().expect("the store closes");
+    }
 }

@@ -289,7 +289,7 @@ fn a_sync_of_a_body_that_fails_is_a_sync_of_the_store_that_failed() {
         put(&mut store, Durability::Synced, 4, &[&words]);
         assert_eq!(store.blobs.bodies_synced(), 2);
         assert_eq!(marks(&store), [body.as_str()]);
-        store.close().expect("the store closes");
+        store.close_read().expect("the store closes");
         drop(told);
         let again = open(&home);
         assert!(again.checked.is_some(), "the close left the store marked");
@@ -324,7 +324,7 @@ fn has_failed(home: &Home, store: SqliteStore, body: &BodyRef) {
     assert!(failure.contains("said once"), "{failure}");
     assert_eq!(syncs.synced_through(), 0);
     assert_eq!(marks(&store), [body.as_str()]);
-    store.close().expect("the store closes");
+    store.close_read().expect("the store closes");
     let again = open(home);
     assert!(again.checked.is_some(), "the close left the store marked");
     again.store.close().expect("the store closes");
@@ -590,7 +590,7 @@ fn a_sync_that_fails_at_the_opening_is_a_sync_of_the_store_that_failed() {
             let after = Home::new("owed-opening-lost").expect("a home of the kit");
             stopped(&home, &after);
             bodies_left(&model.files(), &after, || Loss::Zeros);
-            store.close().expect("the store closes");
+            store.close_read().expect("the store closes");
             drop(on);
             let again = open(&home);
             assert!(again.checked.is_some(), "{why}: the store was marked");
@@ -675,7 +675,7 @@ fn a_body_that_the_opening_cannot_open_is_owed_and_nothing_is_synced_before_it()
                 assert_eq!(syncs.synced_through(), 0, "{why}");
                 assert_eq!(marks(&store), [bodies[0].as_str()], "{why}");
             }
-            store.close().expect("the store closes");
+            store.close_read().expect("the store closes");
             drop(on);
             let again = open(&home);
             assert_eq!(again.checked.is_none(), lets_go, "{why}");

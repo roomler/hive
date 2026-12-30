@@ -1,7 +1,7 @@
 //! The reader ahead against a plain reader of the same store: the same pages on every way, and
 //! what becomes of the thread where the store fails, a thread panics or the caller goes away.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Condvar;
 use std::time::Duration;
 
@@ -12,8 +12,10 @@ use hive_testkit::runner::home::Home;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::contract::{Store as _, Writer as _};
+use crate::contract::{Appended, Store as _, Writer as _};
 use crate::sqlite::SqliteStore;
+use crate::sqlite::damaged::DamagedRows;
+use crate::sqlite::indexes::Index;
 use crate::sqlite::rollup::RollUp;
 
 /// The texts of a log: more than two stretches of the pages that the daemon reads.
@@ -485,8 +487,17 @@ fn the_journal_is_cut_while_the_thread_decodes_and_once_the_caller_went_away() {
     let opens = Opens;
     let page = reader.read(&Scope::All, None, limit(64));
     assert!(page.expect("it reads").more);
-    // The thread stands in the decoding of its second stretch.
+    // The thread stands in the decoding of its second stretch, and the walk over the indexes, which is one read of
+    // the store, is over.
     GATE.reached(4 * 64 + 1);
+    let is_over = || {
+        let given = reader.given.lock().expect("no test panicked under it");
+        let beside = given.as_ref().and_then(|given| given.beside.as_ref());
+        beside.expect("a thread walks").is_over()
+    };
+    while !is_over() {
+        thread::yield_now();
+    }
     assert_eq!(cut(), 0, "no transaction is open while the thread decodes");
     drop(opens);
     drop(reader);
@@ -508,4 +519,119 @@ fn a_machine_of_one_processor_runs_no_thread() {
     let reader = LogAhead::with(log.store.reader(), Threads::None, MEANS);
     let page = reader.read(&Scope::All, None, limit(64));
     assert!(page.expect("it reads").more && !runs(&reader));
+}
+
+/// The index of the kinds lost the entry of an event. The read of the whole log says so also where no thread walks through
+/// the indexes beside it: on a machine of one processor, where the system gives no thread, and where one page holds all.
+#[test]
+fn an_index_is_held_against_the_log_where_no_thread_walks_through_it() {
+    let log = log("ahead-no-walk");
+    let (last, _) = read::last(&log.store.connection).expect("it reads");
+    (log.store.connection)
+        .execute_batch(&format!(
+            "DROP INDEX events_of_kind;
+             CREATE INDEX events_of_kind ON events (kind) WHERE change <> {last};
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = 'CREATE INDEX events_of_kind ON events (kind)' WHERE name = 'events_of_kind';
+             PRAGMA writable_schema = OFF;"
+        ))
+        .expect("the index loses the entry");
+    let no_thread = Means {
+        starts: no_thread,
+        ..MEANS
+    };
+    let four = Threads::Decoding(limit(4));
+    for (threads, means, size) in [
+        (Threads::None, MEANS, 64),
+        (four, no_thread, 64),
+        (four, MEANS, usize::MAX),
+    ] {
+        // Each notes what it finds in a place of its own.
+        let reader = SqliteReader {
+            id: log.store.id,
+            file: log.store.file.clone(),
+            connection: Mutex::new(None),
+            idle: std::sync::Weak::new(),
+            damaged: DamagedRows::default(),
+        };
+        let count = reader.damaged.clone();
+        let reader = LogAhead::with(reader, threads, means);
+        pages(&reader, limit(size));
+        assert_eq!(count.indexes(), [Index::Kinds], "{threads:?}, {size}");
+        assert_eq!(count.unknown(), 1, "{threads:?}, {size}");
+    }
+}
+
+/// The store takes an event after the log was read and before the indexes are walked through. What the walk finds is not
+/// of the log that was read, and no index of a whole store is taken for a damaged one.
+#[test]
+fn a_walk_over_the_indexes_of_a_later_state_says_nothing() {
+    let mut log = log("ahead-walked");
+    let reader = LogAhead::with(log.store.reader(), Threads::None, MEANS);
+    let page = reader.read(&Scope::All, None, limit(usize::MAX));
+    let page = page.expect("it reads");
+    let last = page.until.expect("the log holds events").change().get();
+    let mut held = Held::default();
+    for event in page.entries.iter().filter_map(Entry::event) {
+        held.take(event);
+    }
+    let walked = |store: &SqliteStore| {
+        let none = BTreeSet::new();
+        let walked = indexes::walked(&store.connection, &none, &AtomicBool::new(false));
+        walked.expect("they read").expect("nothing stops it")
+    };
+    let count = log.store.damaged_rows();
+    let compares = |last: u64, walked: Option<Walked>| {
+        let compared = reader.compares(last, &held, walked);
+        compared.expect("they read");
+        count.indexes().len()
+    };
+    let before = walked(&log.store);
+    assert_eq!((compares(last, Some(before)), compares(last, None)), (0, 0));
+    let id = json!("00000000-0000-7000-8000-0000000000a3");
+    let new = with(
+        page.entries[0].event().expect("an event").text.get(),
+        "id",
+        id,
+    );
+    log.store.append(vec![new]).expect("it is taken");
+    let after = walked(&log.store);
+    assert_eq!(after.last, last + 1);
+    assert_eq!((compares(last, Some(after)), compares(last, None)), (0, 0));
+    // Of its own state the walk says what it finds: the log that was read lacks the event, which is of no session.
+    assert_eq!(compares(last + 1, Some(after)), 3);
+}
+
+/// An event that moves while the whole log is read is given twice, at its place before and at the one after. The
+/// index of the kinds holds it once, and lacks nothing.
+#[test]
+fn an_event_that_moves_while_the_log_is_read_is_none_that_the_index_lacks() {
+    let mut log = log("ahead-moved");
+    let reader = LogAhead::with(log.store.reader(), Threads::None, MEANS);
+    let first = reader.read(&Scope::All, None, limit(64));
+    let first = first.expect("it reads");
+    let moves = first.entries[0].event().expect("an event");
+    // Of two texts of it that say more than it does, one comes first by the rule of the held event.
+    let made = ["", "zz"].map(|more| {
+        let mut data = field(moves.text.get(), "data");
+        data[format!("{more}a")] = json!(1);
+        let made = log.store.append(vec![with(moves.text.get(), "data", data)]);
+        let made = made.expect("the text is taken");
+        matches!(made[..], [Appended::Replaced { .. }])
+    });
+    assert!(made.contains(&true), "the event moves");
+    let (mut after, mut again) = (first.until, false);
+    loop {
+        let page = reader.read(&Scope::All, after.as_ref(), limit(64));
+        let page = page.expect("it reads");
+        let mut events = page.entries.iter().filter_map(Entry::event);
+        again |= events.any(|event| event.stated.id == moves.stated.id);
+        after = page.until;
+        if !page.more {
+            break;
+        }
+    }
+    assert!(again, "it was given twice");
+    assert_eq!(log.store.damaged_rows().unknown(), 0);
+    assert!(log.store.damaged_rows().stands(Index::Kinds));
 }

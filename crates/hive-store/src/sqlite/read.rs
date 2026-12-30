@@ -28,6 +28,12 @@
 //! and have a record of a difference, by the partial index of the events whose id held an earlier
 //! change, and only up to where the page ends ([`CHANGES_AGAIN`]).
 //!
+//! A page goes on from the last change of the one before it, so whatever an index says, no page gives a change
+//! at or before the one that it starts after, nor one before the entry before it ([`goes_on`]). Where a page of an index
+//! stands in the tree twice, its entries go back, and a reader would take the same pages for ever. The index counts
+//! as one that is not that of the log then, as it does where SQLite refuses a page of it, and the read takes
+//! the changes from the table, as every read by it does from then on ([`of_the_table`]).
+//!
 //! A row that does not read, as one whose text was damaged, is given at its place as an unread event,
 //! made of what the table and its indexes still say of it (`damaged`), so it fails no read. A page of
 //! the table that lost keys is read by the changes that the index of the ids names (`seek`,
@@ -65,14 +71,15 @@
 //! key. A change at or after the summary of the latest roll-up is inside no span ([`REACH`]), so a
 //! store that made no roll-up looks nothing up.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::num::{NonZeroU64, NonZeroUsize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use hive_core::event::KindName;
+use hive_core::event::{KindName, Stated};
 use hive_core::id::{ProjectId, RunId, SessionId};
 use hive_core::name::RunName;
-use rusqlite::types::ValueRef;
+use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension as _, Params, Row, Statement, ToSql, params};
 use serde_json::json;
 use serde_json::value::RawValue;
@@ -80,6 +87,7 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use super::damaged::{self, Damage, DamagedRows, NotRead};
+use super::indexes::{self, Index};
 use super::seek::{self, At, Found};
 use super::{append, id_of, signed};
 use crate::contract::{
@@ -116,14 +124,29 @@ pub const HOLDS: &str = "SELECT held FROM store WHERE one = 1 AND last = ?1";
 pub const EVENTS_ALL: &str = r#"SELECT e.change, e.first, e.text, (SELECT c."check" FROM changes c WHERE c.change = e.change), e.id, e.unread FROM events e WHERE e.change >= ?1 ORDER BY e.change LIMIT ?2"#;
 
 /// The changes of the events of every scope after a change, as the index of the ids names them. It
-/// walks through the whole index, so a read asks for them only where the table lost keys.
-pub const CHANGES_ALL: &str = "SELECT e.change FROM events e INDEXED BY sqlite_autoindex_events_1 WHERE +e.change > ?1 ORDER BY +e.change LIMIT ?2";
+/// walks through the whole index, so a read asks for them only where the table lost keys. A page of the index
+/// that stands in it twice names its changes once here: SQLite leaves a `DISTINCT` out over the key of a table, and not over
+/// `+e.change`.
+pub const CHANGES_ALL: &str = "SELECT DISTINCT +e.change FROM events e INDEXED BY sqlite_autoindex_events_1 WHERE +e.change > ?1 ORDER BY +e.change LIMIT ?2";
 
 /// The events of a run after a change.
 pub const EVENTS_RUN: &str = r#"SELECT i.change, e.first, e.text, (SELECT c."check" FROM changes c WHERE c.change = i.change), e.id, e.unread FROM events i LEFT JOIN events e ON e.change = i.change WHERE i.run = ?2 AND i.change > ?1 ORDER BY i.change LIMIT ?3"#;
 
 /// The events of a session after a change.
 pub const EVENTS_SESSION: &str = r#"SELECT i.change, e.first, e.text, (SELECT c."check" FROM changes c WHERE c.change = i.change), e.id, e.unread FROM events i LEFT JOIN events e ON e.change = i.change WHERE i.session = ?2 AND i.change > ?1 ORDER BY i.change LIMIT ?3"#;
+
+/// The changes of the events of a run after a change.
+pub const CHANGES_RUN: &str =
+    "SELECT e.change FROM events e WHERE e.run = ?2 AND e.change > ?1 ORDER BY e.change LIMIT ?3";
+
+/// The changes of the events of a session after a change.
+pub const CHANGES_SESSION: &str = "SELECT e.change FROM events e WHERE e.session = ?2 AND e.change > ?1 ORDER BY e.change LIMIT ?3";
+
+/// The changes of all events with their runs, as [`KINDS_ALL`] gives the kinds.
+pub const RUNS_ALL: &str = "SELECT e.change, e.run FROM events e NOT INDEXED WHERE e.change >= ?1 ORDER BY e.change LIMIT ?2";
+
+/// The changes of all events with their sessions, as [`KINDS_ALL`] gives the kinds.
+pub const SESSIONS_ALL: &str = "SELECT e.change, e.session FROM events e NOT INDEXED WHERE e.change >= ?1 ORDER BY e.change LIMIT ?2";
 
 /// The event of a change (`seek::At`).
 pub const EVENT_AT: &str = r#"SELECT e.change, e.first, e.text, (SELECT c."check" FROM changes c WHERE c.change = e.change), e.id, e.unread FROM events e WHERE e.change = ?1"#;
@@ -134,6 +157,10 @@ pub const CHANGES_KIND: &str =
 
 /// The changes of the events whose row holds no kind after a change.
 pub const CHANGES_NO_KIND: &str = "SELECT e.change FROM events e WHERE e.kind IS NULL AND e.change > ?1 ORDER BY e.change LIMIT ?2";
+
+/// The changes of all events with their kinds, from a change on (`seek::after`), for a log whose index of the kinds is
+/// not that of it.
+pub const KINDS_ALL: &str = "SELECT e.change, e.kind FROM events e NOT INDEXED WHERE e.change >= ?1 ORDER BY e.change LIMIT ?2";
 
 /// The first kind of the log after a text and before another, by which a read goes through the kinds
 /// of a family.
@@ -248,37 +275,167 @@ pub fn page(
     after: Option<&Position>,
     limit: NonZeroUsize,
 ) -> Result<Result<Page, Stale>, StoreError> {
-    let mut begun = match Begun::after(connection, of.store, after)? {
+    let mut begun = match Begun::after(connection, of, after)? {
         Ok(begun) => begun,
         Err(stale) => return Ok(Err(stale)),
     };
     let (start, given) = (begun.start, &mut begun.given);
     let (from, take) = (signed(start)?, taken(limit));
-    let (events, notices) = match scope {
+    let part = match scope {
         Scope::All => {
             let rows = rows_after(connection, of, from, take)?;
-            (events(connection, given, rows, of, start)?, Vec::new())
-        }
-        Scope::Run(run) => {
-            let bound = params![from, run.as_bytes(), take];
-            let rows = rows_of(connection, of, EVENTS_RUN, bound)?;
             let events = events(connection, given, rows, of, start)?;
-            let left = (LEFT_RUN, run.as_bytes());
-            let bounds = (ends(&events, limit)?, take);
-            let notices = notices(connection, of, &mut begun, scope, left, bounds)?;
-            (events, notices)
+            return begun.page(events, Vec::new(), limit).map(Ok);
         }
-        Scope::Session(session) => {
-            let bound = params![from, session.as_bytes(), take];
-            let rows = rows_of(connection, of, EVENTS_SESSION, bound)?;
-            let events = events(connection, given, rows, of, start)?;
-            let left = (LEFT_SESSION, session.as_bytes());
-            let bounds = (ends(&events, limit)?, take);
-            let notices = notices(connection, of, &mut begun, scope, left, bounds)?;
-            (events, notices)
+        Scope::Run(run) => Part {
+            index: Index::Runs,
+            id: run.as_bytes(),
+            events: EVENTS_RUN,
+            changes: CHANGES_RUN,
+            all: RUNS_ALL,
+            left: LEFT_RUN,
+        },
+        Scope::Session(session) => Part {
+            index: Index::Sessions,
+            id: session.as_bytes(),
+            events: EVENTS_SESSION,
+            changes: CHANGES_SESSION,
+            all: SESSIONS_ALL,
+            left: LEFT_SESSION,
+        },
+    };
+    let by_its_index = part.by_its_index(connection, of, from, take)?;
+    let by_the_table = by_its_index.is_none();
+    let rows = match by_its_index {
+        Some(rows) => rows,
+        None => {
+            let may_be = |id: ValueRef<'_>| part.may_be(id);
+            let mut changes = of_the_table(connection, part.all, from, take, may_be)?;
+            // Its column may be lost with the text of a row that does not read, and what stands for the row says more.
+            for change in of.damaged.after(start) {
+                changes.push(signed(change)?);
+            }
+            first_of(&mut changes, limit.get().saturating_add(1));
+            rows_at(connection, of, changes)?
         }
     };
-    begun.page(events, notices, limit).map(Ok)
+    let mut events = events(connection, given, rows, of, start)?;
+    let to = ends(&events, limit)?;
+    let left = part.left(by_the_table);
+    let mut notices = notices(
+        connection,
+        of,
+        &mut begun,
+        scope,
+        (&left, part.id),
+        (to, take),
+    )?;
+    if !by_the_table {
+        return begun.page(events, notices, limit).map(Ok);
+    }
+    // Rows of others stand among them. Where more rows follow, the page goes up to the last of these at the most, whether
+    // or not it is given: a notice of the same change stands beside a row that is not.
+    let more = events.len() > limit.get();
+    events.truncate(limit.get());
+    let last = events.last().map(|(_, entry)| entry.position());
+    events.retain(|(_, entry)| entry.event().is_some_and(|event| part.holds(&event.stated)));
+    // Without the index, nothing but the event says of a row that lost its columns that it is still there.
+    let held: BTreeSet<u64> = events.iter().map(|(change, _)| *change).collect();
+    notices.retain(|(change, _)| !held.contains(change));
+    let mut page = begun.page(events, notices, limit)?;
+    if more && !page.more {
+        (page.until, page.more) = (last, true);
+    }
+    Ok(Ok(page))
+}
+
+/// A run or a session, and how a read finds its events.
+struct Part<'a> {
+    /// The index that names them.
+    index: Index,
+    id: &'a [u8; 16],
+    /// The events by that index.
+    events: &'static str,
+    /// Their changes by it alone.
+    changes: &'static str,
+    /// The changes of all events with what each holds in the column.
+    all: &'static str,
+    /// The ids that left it.
+    left: &'static str,
+}
+
+/// The term of [`LEFT_RUN`] by which the index of the runs says that an id did not leave.
+const STILL_OF_THE_RUN: &str = "NOT EXISTS (SELECT 1 FROM events x INDEXED BY events_of_run WHERE x.run = ?4 AND x.change = e.change)";
+
+/// The same of [`LEFT_SESSION`].
+const STILL_OF_THE_SESSION: &str = "NOT EXISTS (SELECT 1 FROM events x INDEXED BY events_of_session WHERE x.session = ?4 AND x.change = e.change)";
+
+impl Part<'_> {
+    /// The first `take` of its rows after a change by its index, or nothing where that index is not the one of the log,
+    /// which is noted where this read finds it.
+    fn by_its_index(
+        &self,
+        connection: &Connection,
+        of: Of<'_>,
+        from: i64,
+        take: i64,
+    ) -> Result<Option<Vec<EventRow>>, StoreError> {
+        if !of.damaged.stands(self.index) {
+            return Ok(None);
+        }
+        let bound = params![from, self.id, take];
+        match rows_of(connection, of, self.events, bound) {
+            Ok(rows) if goes_on(from, rows.iter().map(|row| row.change)) => return Ok(Some(rows)),
+            Err(error) if !self.is_refused(connection, bound, &error) => return Err(error),
+            Ok(_) | Err(_) => {}
+        }
+        of.damaged.refuses(self.index);
+        Ok(None)
+    }
+
+    /// Whether what SQLite refused is a page of the index and none of the table.
+    fn is_refused(&self, connection: &Connection, bound: impl Params, error: &StoreError) -> bool {
+        let of_the_index = || {
+            let mut statement = connection.prepare(self.changes).map_err(StoreError::new)?;
+            numbers(&mut statement, bound)
+        };
+        super::refused(error) && of_the_index().is_err_and(|error| super::refused(&error))
+    }
+
+    /// Whether the row that holds this in its column may be one of its events. A value of another type is none that Hive
+    /// wrote, and the text says of what the event is.
+    fn may_be(&self, id: ValueRef<'_>) -> bool {
+        match id {
+            ValueRef::Null => false,
+            ValueRef::Blob(id) => id == self.id,
+            _ => true,
+        }
+    }
+
+    /// Whether an event states it.
+    fn holds(&self, of: &Stated) -> bool {
+        let id = match self.index {
+            Index::Runs => of.run.as_ref().map(RunId::as_bytes),
+            _ => of.session.as_ref().map(SessionId::as_bytes),
+        };
+        id == Some(self.id)
+    }
+
+    /// The statement of the ids that left it, which asks its index nothing where the read goes by the table.
+    fn left(&self, by_the_table: bool) -> String {
+        match by_the_table {
+            true => (self.left)
+                .replace(STILL_OF_THE_RUN, "1")
+                .replace(STILL_OF_THE_SESSION, "1"),
+            false => self.left.to_owned(),
+        }
+    }
+}
+
+/// Whether changes that an index names come after a change and one after the other (the module doc).
+fn goes_on(from: i64, changes: impl IntoIterator<Item = i64>) -> bool {
+    let mut before = from;
+    (changes.into_iter()).all(|change| core::mem::replace(&mut before, change) < change)
 }
 
 /// The change past which a page of at most `limit` entries holds no notice: that of the event that fills
@@ -327,21 +484,34 @@ fn page_of(
     after: Option<&Position>,
     limit: NonZeroUsize,
 ) -> Result<Result<Page, Stale>, StoreError> {
-    let mut begun = match Begun::after(connection, of.store, after)? {
+    let mut begun = match Begun::after(connection, of, after)? {
         Ok(begun) => begun,
         Err(stale) => return Ok(Err(stale)),
     };
     let (start, take) = (begun.start, taken(limit));
     let from = signed(start)?;
-    let mut changes = Vec::new();
-    let mut of_kind = connection.prepare(CHANGES_KIND).map_err(StoreError::new)?;
-    for kind in held_kinds(connection, kinds)? {
-        changes.extend(numbers(&mut of_kind, params![kind, from, take])?);
+    let mut by_index = None;
+    if of.damaged.stands(Index::Kinds) {
+        by_index = match of_the_index(connection, kinds, from, take) {
+            // A page of the index is lost since a read of the whole log held it against the log.
+            Err(error) if super::refused(&error) => None,
+            changes => changes?,
+        };
+        if by_index.is_none() {
+            of.damaged.refuses(Index::Kinds);
+        }
     }
-    let mut of_none = connection
-        .prepare(CHANGES_NO_KIND)
-        .map_err(StoreError::new)?;
-    changes.extend(numbers(&mut of_none, params![from, take])?);
+    let mut changes = match by_index {
+        Some(changes) => changes,
+        None => of_the_table(connection, KINDS_ALL, from, take, |kind| {
+            let kind = match kind {
+                ValueRef::Text(kind) => str::from_utf8(kind).ok(),
+                _ => None,
+            };
+            let kind = kind.and_then(|kind| KindName::try_from(kind.to_owned()).ok());
+            kind.is_none_or(|kind| kinds.iter().any(|named| named.admits(&kind)))
+        })?,
+    };
     // A damaged row of which nothing says the kind may be one of these.
     let kindless = of.damaged.kindless(start);
     for change in &kindless {
@@ -364,6 +534,8 @@ fn page_of(
                 again.push(change);
             }
         }
+        // Where the table lost keys, a walk over it meets rows of before the start.
+        again.retain(|change| *change > from);
         again.sort_unstable();
         changes.extend(&again);
         first_of(&mut changes, most);
@@ -394,7 +566,8 @@ fn page_of(
 }
 
 /// The names of the kinds that a read of some kinds looks for, each once: a kind by its name, and a
-/// family by each kind of it that the log holds.
+/// family by each kind of it that the log holds. Each step is one search, and SQLite gives none that does not stand
+/// behind the name that it searched for, so no order of the entries leads this back.
 fn held_kinds(
     connection: &Connection,
     kinds: &[KindOrFamily],
@@ -409,13 +582,19 @@ fn held_kinds(
             KindOrFamily::Family(family) => {
                 // The slash is the character after the dot, so every kind of the family stands
                 // between the two and no other does.
-                let (mut from, to) = (format!("{family}."), format!("{family}/"));
+                let (mut from, to) = (format!("{family}.").into_bytes(), format!("{family}/"));
                 while let Some(kind) = next
-                    .query_row([&from, &to], |row| row.get::<_, Option<String>>(0))
+                    .query_row(params![Text(&from), to], |row| {
+                        Ok(match row.get_ref(0)? {
+                            ValueRef::Text(kind) => Some(kind.to_vec()),
+                            _ => None,
+                        })
+                    })
                     .map_err(StoreError::new)?
                 {
-                    from.clone_from(&kind);
-                    held.insert(kind);
+                    // A name that is no UTF-8 is a damaged entry, and that of no event.
+                    held.extend(str::from_utf8(&kind).map(str::to_owned));
+                    from = kind;
                 }
             }
         }
@@ -423,6 +602,66 @@ fn held_kinds(
     #[cfg(test)]
     tests::note(&next);
     Ok(held)
+}
+
+/// A text as its bytes, which an entry of a damaged index holds.
+struct Text<'b>(&'b [u8]);
+
+impl ToSql for Text<'_> {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.0)))
+    }
+}
+
+/// The first `take` changes after `from` of each of the kinds and of the rows that hold none, by the index of the
+/// kinds, or nothing where its entries go back.
+fn of_the_index(
+    connection: &Connection,
+    kinds: &[KindOrFamily],
+    from: i64,
+    take: i64,
+) -> Result<Option<Vec<i64>>, StoreError> {
+    let mut changes = Vec::new();
+    let mut of_kind = connection.prepare(CHANGES_KIND).map_err(StoreError::new)?;
+    for kind in held_kinds(connection, kinds)? {
+        let of_it = numbers(&mut of_kind, params![kind, from, take])?;
+        if !goes_on(from, of_it.iter().copied()) {
+            return Ok(None);
+        }
+        changes.extend(of_it);
+    }
+    let mut of_none = connection
+        .prepare(CHANGES_NO_KIND)
+        .map_err(StoreError::new)?;
+    let of_it = numbers(&mut of_none, params![from, take])?;
+    if !goes_on(from, of_it.iter().copied()) {
+        return Ok(None);
+    }
+    changes.extend(of_it);
+    Ok(Some(changes))
+}
+
+/// The first `take` changes after `from` of which `is_asked_for` takes the column that `sql` selects beside them, by a
+/// walk over the table. Where the table lost keys as well, it gives the first ones of all.
+fn of_the_table(
+    connection: &Connection,
+    sql: &str,
+    from: i64,
+    take: i64,
+    is_asked_for: impl Fn(ValueRef<'_>) -> bool,
+) -> Result<Vec<i64>, StoreError> {
+    let most = usize::try_from(take).unwrap_or(usize::MAX);
+    let mut changes = Vec::new();
+    let in_order = seek::after(connection, sql, from, i64::MAX, |row| {
+        if is_asked_for(row.get_ref(1)?) {
+            changes.push(row.get(0)?);
+        }
+        Ok(changes.len() < most)
+    });
+    if stands(in_order)? {
+        return Ok(changes);
+    }
+    seek::changes_after(connection, from, take).map_err(StoreError::new)
 }
 
 /// The numbers that a statement selects.
@@ -472,7 +711,7 @@ pub fn stretch(
     pages: NonZeroUsize,
     bytes: usize,
 ) -> Result<Result<Stretch, Stale>, StoreError> {
-    let mut begun = match Begun::after(connection, of.store, after)? {
+    let mut begun = match Begun::after(connection, of, after)? {
         Ok(begun) => begun,
         Err(stale) => return Ok(Err(stale)),
     };
@@ -560,11 +799,12 @@ impl<'c> Begun<'c> {
     /// A read after a position, or why the position is stale.
     fn after(
         connection: &'c Connection,
-        store: StoreId,
+        of: Of<'_>,
         after: Option<&Position>,
     ) -> Result<Result<Self, Stale>, StoreError> {
+        let store = of.store;
         let last = last(connection)?;
-        let mut given = Given::new(connection)?;
+        let mut given = Given::new(connection, of.damaged)?;
         let start = match after {
             None => 0,
             Some(after) => match judge(connection, &mut given, store, last.0, after)? {
@@ -681,11 +921,13 @@ struct Given<'c> {
     reach: u64,
     /// [`OVER`], prepared at the first change that a span may hold.
     over: Option<Statement<'c>>,
+    /// The rows of which the newer text is lost (`damaged::older`).
+    older: Arc<BTreeSet<NonZeroU64>>,
 }
 
 impl<'c> Given<'c> {
     /// The checks of a read on this connection, inside its transaction.
-    fn new(connection: &'c Connection) -> Result<Self, StoreError> {
+    fn new(connection: &'c Connection, damaged: &DamagedRows) -> Result<Self, StoreError> {
         let reach = connection
             .query_row(REACH, [], |row| unsigned(row, 0))
             .map_err(StoreError::new)?;
@@ -693,6 +935,7 @@ impl<'c> Given<'c> {
             connection,
             reach,
             over: None,
+            older: damaged.older(),
         })
     }
 
@@ -805,7 +1048,10 @@ impl EventRow {
             checked: self.check.is_some(),
             id: self.id,
             read: self.read,
-            text: self.text,
+            text: match given.older.contains(&change) {
+                true => Err(NotRead::Torn),
+                false => self.text,
+            },
             start,
             again: first <= start,
         })
@@ -911,8 +1157,7 @@ fn rows_by_index(
     from: i64,
     take: i64,
 ) -> Result<Vec<EventRow>, StoreError> {
-    let mut all = connection.prepare(CHANGES_ALL).map_err(StoreError::new)?;
-    let changes = numbers(&mut all, params![from, take])?;
+    let changes = seek::changes_after(connection, from, take).map_err(StoreError::new)?;
     rows_at(connection, of, changes)
 }
 
@@ -1009,6 +1254,7 @@ fn events(
 /// each as `row` reads it. The statement goes by the id of a row and by the first change of that id, so the rows
 /// that do not say the two rightly are left out (`damaged::looks_at_what_came_again`), and [`by_another_way`] gives what
 /// they are of. Where SQLite refuses one all the same, it was lost since the look, and all of them are looked at once more.
+/// Where the index of what came again does not say it, the statement goes by the table.
 fn came_again<T>(
     connection: &Connection,
     of: Of<'_>,
@@ -1027,7 +1273,11 @@ fn came_again<T>(
         if let Some(scope) = &scope {
             bound.push(scope);
         }
-        let mut statement = sql.to_owned();
+        let by_the_table = of.damaged.again_by_the_table();
+        let mut statement = match by_the_table {
+            true => damaged::by_the_table(sql),
+            false => sql.to_owned(),
+        };
         if !others.is_empty() {
             bound.push(&list);
             let left_out = format!(
@@ -1066,7 +1316,8 @@ fn by_another_way(
         return Ok(Vec::new());
     }
     // One that is gone since, as another event of its id took its place, is none of them.
-    let still = damaged::came_again(connection, (from, to)).map_err(StoreError::new)?;
+    let still = damaged::came_again(connection, of.damaged, (from, to));
+    let still = still.map_err(StoreError::new)?;
     let before = u64::try_from(from).unwrap_or_default().saturating_add(1);
     let mut found = Vec::new();
     for (change, id) in others {
@@ -1099,7 +1350,7 @@ fn notices(
     let row = |row: &Row<'_>| {
         Ok((
             row.get::<_, [u8; 16]>(0)?,
-            unsigned(row, 1)?,
+            row.get::<_, i64>(1)?,
             damaged::check_of(row, 2)?.unwrap_or(NO_CHECK),
         ))
     };
@@ -1107,6 +1358,11 @@ fn notices(
     let rows = came_again(connection, of, (sql, Some(id)), bounds, row)?;
     let mut notices = Vec::with_capacity(rows.len());
     for (id, change, check) in rows {
+        // Where the table lost keys, a walk over it meets rows of before the start.
+        let change = match u64::try_from(change) {
+            Ok(change) if change > begun.start => change,
+            Ok(_) | Err(_) => continue,
+        };
         let check = begun.given.check(change, check)?;
         let Some(position) = position(of.store, change, Some(check)) else {
             return Err(StoreError::new("the table events holds the change 0"));
@@ -1180,9 +1436,9 @@ impl<'c> Sessions<'c> {
 /// The ids of the events of a scope at changes up to `until`, each with the session that its
 /// text states, in the order of their changes, read from the columns of the events and not from
 /// their texts (`Reader::ids_of`), but for one that holds no session, which its text says or a lost part of
-/// the row. A session that a row holds is one that the index of the sessions names ([`Sessions`]). Where one of them lost its columns, or the table does not find it, the
-/// scope is read as its events, and what stands for that one states its id and its
-/// session.
+/// the row. A session that a row holds is one that the index of the sessions names ([`Sessions`]). Where one of them lost its columns, or the table does not find it, and where the
+/// index is not that of the log or goes back, the scope is read as its events, and what stands for that one states
+/// its id and its session.
 pub fn ids_of(
     connection: &Connection,
     of: Of<'_>,
@@ -1194,6 +1450,7 @@ pub fn ids_of(
     let came = append::Came::new(connection, of.store);
     let came = RefCell::new(came);
     let sessions = RefCell::new(Sessions::new(connection));
+    let before = Cell::new(0);
     // The id and the session of a row, from the column `at` on, or nothing where one of them does not read or the row is
     // one of another change.
     let of_row = |row: &Row<'_>,
@@ -1212,6 +1469,10 @@ pub fn ids_of(
                 None => return Ok(None),
             },
         };
+        // A change that is not behind the one before is that of an index that goes back.
+        if before.replace(change) >= change {
+            return Ok(None);
+        }
         if !(came.borrow_mut()).is_placed(change, id, first, text.as_deref().ok())? {
             return Ok(None);
         }
@@ -1229,6 +1490,15 @@ pub fn ids_of(
         Ok(id.zip(session))
     };
     let row = |row: &Row<'_>| of_row(row, 0);
+    let by_its_index = |index, sql, id: &[u8; 16]| {
+        if !of.damaged.stands(index) {
+            return Ok(vec![None]);
+        }
+        match collect(connection, sql, params![id, until], row) {
+            Err(error) if super::refused(&error) => Ok(vec![None]),
+            rows => rows,
+        }
+    };
     let rows = match scope {
         Scope::All => {
             let mut rows = Vec::new();
@@ -1244,13 +1514,8 @@ pub fn ids_of(
                 false => Ok(vec![None]),
             }
         }
-        Scope::Run(run) => collect(connection, IDS_RUN, params![run.as_bytes(), until], row),
-        Scope::Session(session) => collect(
-            connection,
-            IDS_SESSION,
-            params![session.as_bytes(), until],
-            row,
-        ),
+        Scope::Run(run) => by_its_index(Index::Runs, IDS_RUN, run.as_bytes()),
+        Scope::Session(session) => by_its_index(Index::Sessions, IDS_SESSION, session.as_bytes()),
     }?;
     if let Some(whole) = rows.into_iter().collect() {
         return Ok(whole);
@@ -1332,10 +1597,56 @@ fn collect<T>(
 
 /// The event that an id holds, at the position that a read gives.
 pub fn get(connection: &Connection, of: Of<'_>, id: Uuid) -> Result<Option<Stored>, StoreError> {
-    let row = rows_of(connection, of, GET, [id.as_bytes()])?.pop();
-    let mut given = Given::new(connection)?;
+    let at = |change: NonZeroU64| -> Result<Option<EventRow>, StoreError> {
+        Ok(rows_at(connection, of, vec![signed(change.get())?])?.pop())
+    };
+    let mut row = match of.damaged.hidden(id) {
+        // The index of the ids does not give it.
+        Some(change) => at(change)?,
+        None => match rows_of(connection, of, GET, [id.as_bytes()]) {
+            Err(error) if indexes::refuses(connection, id, &error) => {
+                of.damaged.refuses(Index::Ids);
+                None
+            }
+            rows => rows?.pop(),
+        },
+    };
+    if row.is_none()
+        && let Some(change) = indexes::hidden_at(connection, of, id)?
+    {
+        row = at(change)?;
+    }
+    // The index may name the row of another id, or a change that no row holds or that no store makes.
+    let elsewhere = row.as_ref().and_then(|row| {
+        let other = row.id.filter(|of| *of != id);
+        let is_elsewhere = matches!(row.text, Err(NotRead::Lost)) || row.change <= 0;
+        (is_elsewhere || other.is_some()).then(|| {
+            // A whole event of another id, and not the one asked for with another id beside it.
+            let is_whole = |text| damaged::read_of(other, Ok(text)).is_ok();
+            let is_of_another = other.is_some() && (row.text.clone()).is_ok_and(is_whole);
+            (row.change, is_of_another)
+        })
+    });
+    if let Some((named, is_of_another)) = elsewhere {
+        match indexes::elsewhere(connection, of, id, named, is_of_another)? {
+            Some(change) => row = at(change)?,
+            None if is_of_another => return Ok(None),
+            None => {}
+        }
+    }
+    let mut given = Given::new(connection, of.damaged)?;
     row.map(|row| row.checked(&mut given, 0)?.stored(connection, of))
         .transpose()
+}
+
+/// The text of the row of a change, where the table holds one that reads. The table may have lost the change of a row.
+pub(super) fn text_at(
+    connection: &Connection,
+    of: Of<'_>,
+    change: i64,
+) -> Result<Option<String>, StoreError> {
+    let row = rows_at(connection, of, vec![change])?.pop();
+    Ok(row.and_then(|row| row.text.ok()))
 }
 
 /// The record of the differences of an id, where its events differed.

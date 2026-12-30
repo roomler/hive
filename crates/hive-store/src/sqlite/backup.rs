@@ -15,7 +15,7 @@
 
 use core::fmt;
 use core::num::NonZeroU64;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -443,6 +443,8 @@ struct Texts<'c> {
     rows: i64,
     /// The changes whose rows read, each with the check of its text alone, where somebody asks for them.
     given: Option<BTreeMap<i64, u32>>,
+    /// The rows of which the newer text is lost ([`damaged::older`]).
+    older: BTreeSet<NonZeroU64>,
 }
 
 /// What a row says of itself.
@@ -466,6 +468,7 @@ impl<'c> Texts<'c> {
             damaged: Vec::new(),
             rows: 0,
             given: None,
+            older: BTreeSet::new(),
         }
     }
 
@@ -474,6 +477,7 @@ impl<'c> Texts<'c> {
     /// What it found before an error stays.
     fn read(&mut self) -> rusqlite::Result<()> {
         let mut placed = true;
+        self.older = damaged::older(self.connection)?;
         let held: i64 = self.connection.query_row(HELD, [], |row| row.get(0))?;
         let in_order = seek::after(self.connection, TEXTS, 0, -1, |row| {
             let change = row.get(0)?;
@@ -554,7 +558,12 @@ impl<'c> Texts<'c> {
         if let Some((given, text)) = self.given.as_mut().zip(judged.text) {
             given.insert(change, text);
         }
-        if let Some(why) = judged.why {
+        let is_older = |change: &i64| {
+            let change = u64::try_from(*change).ok().and_then(NonZeroU64::new);
+            change.is_some_and(|change| self.older.contains(&change))
+        };
+        let older = Some(change).filter(is_older).map(|_| NotRead::Torn);
+        if let Some(why) = judged.why.or(older) {
             return self.names(change, why);
         }
         if judged.came == Some(false) {
@@ -568,10 +577,7 @@ impl<'c> Texts<'c> {
     /// Reads the row of each change that the index of the ids names. The rows on a page that SQLite refuses
     /// are one problem together, and the others are read.
     fn read_by_index(&mut self) -> rusqlite::Result<()> {
-        let mut changes = self.connection.prepare(read::CHANGES_ALL)?;
-        let changes: Vec<i64> = changes
-            .query_map([i64::MIN, -1], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let changes = seek::changes_after(self.connection, i64::MIN, -1)?;
         let mut at = seek::At::new(self.connection, TEXT_AT)?;
         let judged = |row: &Row<'_>| self.judged(row.get(0)?, row);
         let mut found = at.rows(&changes, judged)?;

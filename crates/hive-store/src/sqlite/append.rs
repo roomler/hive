@@ -105,8 +105,8 @@ struct Old {
     run: Option<Vec<u8>>,
     session: Option<Vec<u8>>,
     unread: bool,
-    /// Whether a search by its change misses it. SQLite removes no such row, so nothing takes its
-    /// place.
+    /// Whether the index of the ids does not give it, or a search by its change misses it. SQLite
+    /// removes no such row, so nothing takes its place.
     hidden: bool,
 }
 
@@ -297,23 +297,28 @@ impl<'c> Batch<'c> {
         })
     }
 
-    /// What the row of an id holds, and its text. A row that a search by its change misses is
-    /// looked for in the table (`seek`), and no text can take its place. Where nothing is found, it
-    /// counts as one that does not read.
+    /// What the row of an id holds, and its text. A row that the index of the ids does not give, or
+    /// that a search by its change misses, is looked for in the table (`seek`), and no text can
+    /// take its place. Where nothing is found, it counts as one that does not read.
     fn held_by(&mut self, id: Uuid) -> Result<Option<HeldRow>, StoreError> {
         if let Some((change, why)) = self.of.damaged.refused(self.connection, id)? {
             return Ok(Some((Old::at(change), Err(why))));
         }
         // The row of another id, which lost its change, may state the one of this id.
         let is_of_it = |holds: &Option<Uuid>| holds.is_none_or(|holds| holds == id);
-        let held = self
-            .held
-            .query_row([id.as_bytes()], |row| Old::of(row, false));
-        let change = match held.optional().map_err(StoreError::new)? {
-            None => return Ok(None),
-            Some((old, Err(NotRead::Lost), _)) => old.change,
-            Some((old, text, holds)) if is_of_it(&holds) => return Ok(Some((old, text))),
-            Some((old, ..)) => old.change,
+        let change = match self.of.damaged.hidden(id) {
+            Some(change) => signed(change.get())?,
+            None => {
+                let held = self
+                    .held
+                    .query_row([id.as_bytes()], |row| Old::of(row, false));
+                match held.optional().map_err(StoreError::new)? {
+                    None => return Ok(None),
+                    Some((old, Err(NotRead::Lost), _)) => old.change,
+                    Some((old, text, holds)) if is_of_it(&holds) => return Ok(Some((old, text))),
+                    Some((old, ..)) => old.change,
+                }
+            }
         };
         let row = |row: &Row<'_>| Old::of(row, true);
         let found = seek::At::new(self.connection, HELD_AT).and_then(|mut at| {
@@ -456,7 +461,8 @@ impl<'c> Came<'c> {
     /// Whether a text is the one that came for a change, by the check of the change and that of the one before it.
     /// Where the log lacks one of the two, nothing says so and there is no answer.
     pub fn is_it(&mut self, change: i64, text: &str) -> rusqlite::Result<Option<bool>> {
-        let before = match change - 1 {
+        // The key of a damaged row can be any number.
+        let before = match change.saturating_sub(1) {
             0 => Some(self.store.as_uuid().as_bytes().to_vec()),
             before => (self.check(before)?).map(|check| check.to_be_bytes().to_vec()),
         };
@@ -598,7 +604,7 @@ pub fn parts_of(bits: i64) -> BTreeSet<Part> {
 /// build left it unread, and its text.
 pub const HELD: &str = "SELECT i.change, e.first, e.run, e.session, e.unread, e.text, e.id FROM events i LEFT JOIN events e ON e.change = i.change WHERE i.id = ?1";
 
-/// The same of the row of a change, which a search by it may miss.
+/// The same of the row of a change, for an id that the index of the ids does not give.
 pub const HELD_AT: &str = "SELECT e.change, e.first, e.run, e.session, e.unread, e.text, e.id FROM events e WHERE e.change = ?1";
 
 /// Whether a roll-up removed the event of an id.

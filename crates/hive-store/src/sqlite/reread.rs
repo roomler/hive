@@ -96,10 +96,7 @@ pub(super) fn held(
         Err(error) if !seek::refused(&error) => return Err(error),
         Ok(_) | Err(_) => {}
     }
-    let changes: Vec<i64> = connection
-        .prepare(read::CHANGES_ALL)?
-        .query_map([after, take], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let changes = seek::changes_after(connection, after, take)?;
     let mut at = At::new(connection, read::REREAD_AT)?;
     let mut found = at.rows(&changes, Held::of)?;
     at.own(&changes, &mut found, Held::of, |held| {
