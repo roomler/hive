@@ -526,9 +526,15 @@ impl Asks<'_> {
                         (false, true) => (Some("The project files "), "do"),
                         (_, false) => (None, "do"),
                     };
-                    let name = |file: &&str| many.map_or_else(|| named(file), |_| printable(file));
-                    let names: Vec<String> = files.keys().map(name).collect();
-                    let names = names.join(" and ").replace(" and The ", " and the ");
+                    // The first name begins the sentence. No name is changed once it is made: a folder may have
+                    // such a word in its own name.
+                    let names: Vec<String> = (files.keys().enumerate())
+                        .map(|(n, file)| match many {
+                            Some(_) => printable(file),
+                            None => named(file, n == 0),
+                        })
+                        .collect();
+                    let names = names.join(" and ");
                     let whys = files.iter().filter_map(|(file, of)| {
                         let why = printable(&of.first()?.message);
                         Some(format!(" {}: {why}.", printable(file)))
@@ -995,9 +1001,9 @@ pub(super) fn apart(problems: &[Problem]) -> (Vec<&Problem>, Vec<&Problem>) {
     (left_out, unread)
 }
 
-/// Where a person reads every problem of the files, in whole words within a sentence.
-const CHECK: &str =
-    "`hive check`, run in the folder of the project, shows every problem with its line";
+/// Where a person reads every problem of a file that does not load, in whole words within a sentence. It promises
+/// no more than that: a file that the tree of the projects leaves out may stand beside it, or one of another checkout.
+const CHECK: &str = "`hive check`, run in the folder of the project, shows every problem of a file that does not load there, with its line";
 
 /// [`CHECK`] as a sentence behind others, where `unread` has a file in which something is wrong. That command
 /// reads the home and one checkout. So it shows nothing of two checkouts that disagree, nor of a checkout that is
@@ -1031,10 +1037,11 @@ fn is_file(named: &str) -> bool {
     ending.is_some_and(|of| of.eq_ignore_ascii_case("toml"))
 }
 
-/// The project file or the folder of project files `file`, as a sentence begins with it.
-fn named(file: &str) -> String {
+/// The project file or the folder of project files `file`, in the words of a sentence that may begin with it.
+fn named(file: &str, begins: bool) -> String {
+    let the = if begins { "The" } else { "the" };
     let what = if is_file(file) { "file" } else { "files in" };
-    format!("The project {what} {}", printable(file))
+    format!("{the} project {what} {}", printable(file))
 }
 
 /// A sentence for each file that does not load, in the order of their names: what is wrong with it, by
@@ -1052,7 +1059,7 @@ pub(super) fn not_loaded(problems: &[&Problem]) -> Vec<String> {
         } else {
             "are not known"
         };
-        let what = format!("{} {is_known}", named(file));
+        let what = format!("{} {is_known}", named(file, true));
         // A folder has no line that is wrong, nor has a file that was not opened, or not to its end.
         let is_whole = match first.code {
             Code::Unreadable | Code::TooLarge | Code::LeavesCheckout => {
