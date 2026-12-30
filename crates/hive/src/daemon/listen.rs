@@ -352,6 +352,10 @@
 //! module doc of `hub.rs`, A fold that fails), so that they follow the log again within a tick
 //! where no hook comes.
 //!
+//! What was written while the sanitizer was closed is searched on a task of its own (`search_on_the_tick`), once
+//! the sanitizer is open again: a step at a time, with no lock of the hub held and a pause between two
+//! (`unsearched.rs`).
+//!
 //! The scheduler of the timers and of Hive's own jobs looks on the clock on a tick of its own
 //! (`look_on_the_clock`, the module doc of `hub.rs`, The scheduler). The start opens it over the
 //! home once the projections follow the log, with the seams of the jobs that no block has joined
@@ -622,6 +626,9 @@ pub struct Bounds {
     /// comes: the queue, the ask, the commit and the wait for the sync together (`ruled.rs`, The
     /// time of an answer).
     pub ruled: Duration,
+    /// How long the search of what was written while the sanitizer was closed waits before it looks again
+    /// whether there is something to search (`unsearched.rs`).
+    pub search: Duration,
     /// Whether no time ends the budget within which the drain hands the hooks of the spool ahead of
     /// an end or a read, for a test whose machine may be busy.
     #[cfg(test)]
@@ -643,6 +650,7 @@ impl Bounds {
         write: Duration::from_millis(hive_api::contract::live::CUT_OFF_MS),
         spool: Duration::from_secs(10),
         ruled: Duration::from_millis(10),
+        search: CLOSE_EVERY,
         #[cfg(test)]
         unhurried: false,
     };
@@ -661,6 +669,10 @@ pub const DRAIN_MOST: usize = 64 * 1024;
 /// How often the daemon closes the runs whose sessions all ended long enough ago (the module doc,
 /// The serving).
 pub const CLOSE_EVERY: Duration = Duration::from_secs(60);
+
+/// How long the search of what was written while the sanitizer was closed waits between two steps, so that a
+/// long log takes a small part of a processor and of the disk (`unsearched.rs`).
+pub const SEARCH_AGAIN: Duration = Duration::from_millis(100);
 
 /// How the daemon is started.
 #[derive(Clone, Debug)]
@@ -1621,6 +1633,7 @@ pub fn serve_within(
     // The end of the thread of the drain, which it says as it ends, or as it panics, and which the
     // stop waits for within its grace alone.
     let (drain_ends, drain_ended) = oneshot::channel::<()>();
+    let of_the_search = Arc::clone(&of_the_ends);
     let served = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1642,6 +1655,11 @@ pub fn serve_within(
                 )),
             }
             runtime.spawn(close_on_the_tick(Arc::clone(&hub), of_the_ends));
+            runtime.spawn(search_on_the_tick(
+                Arc::clone(&hub),
+                of_the_search,
+                bounds.search,
+            ));
             runtime.spawn(look_on_the_clock(Arc::clone(&hub)));
             runtime.spawn(decide_on_notice(Arc::clone(&hub)));
             if let Some(watching) = watching {
@@ -3624,6 +3642,45 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
     // minute, so that what stands unfolded past the hold is what the hooks ended in a tick and that
     // wait (`hub/fold.rs`, The tick).
     on_the_hub(hub, Hub::ticked).await.unwrap_or(CLOSE_EVERY)
+}
+
+/// The search of what was written while the sanitizer was closed (`unsearched.rs`): `every` after the last look,
+/// or [`SEARCH_AGAIN`] after a step that has another behind it, one step ([`search_a_step`]). It runs until the
+/// runtime of the serving ends, or the home is another.
+async fn search_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>, stands: Stands, every: Duration) {
+    let mut wait = every;
+    loop {
+        Deadline::after(wait).await;
+        if !stands() {
+            return;
+        }
+        wait = if search_a_step(&hub).await {
+            SEARCH_AGAIN
+        } else {
+            every
+        };
+    }
+}
+
+/// One step of the search, off the lock of the hub, and its end where the step reached the end of the log. It
+/// says whether another step follows.
+pub(super) async fn search_a_step<S>(hub: &Arc<Mutex<Hub<S>>>) -> bool
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let Some(Some(searching)) = on_the_hub(hub, Hub::search).await else {
+        return false;
+    };
+    let Ok(step) = tokio::task::spawn_blocking(move || searching.run()).await else {
+        return false;
+    };
+    let goes_on = step.goes_on();
+    let Some(Some(waiting)) = on_the_hub_alone(hub, move |hub| hub.searched(step)).await else {
+        return goes_on;
+    };
+    let kept = waiting.kept().await;
+    (on_the_hub_with(hub, kept, Hub::search_ended).await).unwrap_or(false)
 }
 
 /// Waits for the job of `waiting` outside the lock of the hub, and gives `takes` what became of it once
@@ -14941,6 +14998,7 @@ mod tests {
                 write: NEVER,
                 spool: NEVER,
                 ruled: NEVER,
+                search: NEVER,
                 unhurried: false,
             },
         );
@@ -16377,6 +16435,7 @@ mod tests {
                 write: NEVER,
                 spool: NEVER,
                 ruled: NEVER,
+                search: NEVER,
                 unhurried: false,
             },
         );

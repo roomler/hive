@@ -766,7 +766,7 @@ fn a_look_of_the_person_changes_nothing_that_a_door_does() {
         clock.advance(hive_core::time::Duration::from_millis(1_000).expect("a second"));
     };
     let told = || (says.sees(&sanitizer).1).map(|closed| (closed.since, closed.why));
-    let passed = || says.passed().map(|event| event.id);
+    let passed = || says.passed(false).map(|event| event.id);
     turns(Some("the store says no"));
     let first = clock.now();
     let _ = says.looks(&sanitizer);

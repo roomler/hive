@@ -62,7 +62,7 @@ use hive_api::contract::views::SanitizerClosed;
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::event::secret::{OpenDoor, Unchecked};
-use hive_core::event::{Data, Event, EventFields, EventId, Source};
+use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source};
 use hive_core::handle::SecretRef;
 use hive_core::id::{NodeId, ProjectId, RunId};
 use hive_core::name::RunName;
@@ -84,6 +84,7 @@ use super::picture::{EndsWith, NotRead, Picture, Reported, Unread};
 use super::placing::came::Came;
 use super::ruled::{self, LaunchesNow};
 use super::stamp::Stamp;
+use super::unsearched::At;
 use super::waits::Waits;
 use crate::sanitizer::guards::{SeenBefore, subject_of};
 use crate::sanitizer::noticed::Found;
@@ -161,7 +162,8 @@ struct Unasked {
     /// The event that says so, once a text passed.
     event: Option<Event>,
     /// Whether a door found the sanitizer open since. An input that was read before can still come after
-    /// that, and belongs to this time, so the event stays until a door finds the sanitizer closed again.
+    /// that, and belongs to this time, so the event stays until a door finds the sanitizer closed again, or a job
+    /// comes whose texts are checked by older values as well ([`Says::passed`]).
     over: bool,
     /// Since when the sanitizer is closed and why, as the last look of a door or of the person found it.
     closed: Option<SanitizerClosed>,
@@ -258,34 +260,43 @@ impl Says {
     /// that the values of now were not asked for.
     ///
     /// It is the same event for each job until the sanitizer closes again. The store keeps an id once, so
-    /// the log says it once, and one that went with a batch which failed comes with the next job.
-    fn passed(&self) -> Option<Event> {
+    /// the log says it once, and one that went with a batch which failed comes with the next job. A job that is
+    /// `late`, whose texts pass by older values though a door found the sanitizer open since, brings another: what
+    /// passed by the first may be searched already (`unsearched.rs`).
+    fn passed(&self, late: bool) -> Option<Event> {
         let mut unasked = (self.unchecked.lock()).unwrap_or_else(PoisonError::into_inner);
+        if late && unasked.over {
+            unasked.event = None;
+            unasked.over = false;
+        }
         if unasked.event.is_none() {
-            unasked.event = self.made();
+            unasked.event = self.event(
+                Data::SecretPassed(Unchecked {
+                    door: OpenDoor::Stored {},
+                    secret: None,
+                    event: None,
+                }),
+                At::default(),
+            );
         }
         unasked.event.clone()
     }
 
-    /// A new event `secret.passed`, or `None` where no id is drawn.
-    fn made(&self) -> Option<Event> {
+    /// A new event of the sanitizer that stands `at` that place, at the time of the clock, or `None` where no
+    /// id is drawn.
+    pub(crate) fn event(&self, data: Data, at: At) -> Option<Event> {
         let id = draw(&*self.clock, &*self.entropy).ok()?.id(EventId::new);
-        let data = Unchecked {
-            door: OpenDoor::Stored {},
-            secret: None,
-            event: None,
-        };
         Event::new(EventFields {
             id,
             at: self.clock.now(),
             node: self.node,
             source: Source::Hive,
-            run: None,
-            agent: None,
-            session: None,
-            turn: None,
+            run: at.run,
+            agent: at.agent,
+            session: at.session,
+            turn: at.turn,
             actor: None,
-            data: Data::SecretPassed(data),
+            data,
         })
         .ok()
     }
@@ -583,6 +594,15 @@ impl JobDoor {
     /// The values by which the texts of the job are checked.
     fn of_the_job(&self) -> Option<&Arc<Values>> {
         values(self.now.get_or_init(|| self.looks()).as_ref()?)
+    }
+
+    /// The values that the vault guards now, or `None` where it could not be asked for the texts of this job, and
+    /// where there is no sanitizer.
+    pub(crate) fn values_of_now(&self) -> Option<&Values> {
+        match self.now.get_or_init(|| self.looks()).as_ref()? {
+            Known::Now(values) => Some(values),
+            Known::Before { .. } => None,
+        }
     }
 
     /// The input of a harness with each value masked, or `None` where nothing was found in it: the adapter
@@ -967,6 +987,12 @@ fn is_one_value(input: &[u8]) -> bool {
         && serde_json::from_slice::<serde::de::IgnoredAny>(input).is_ok()
 }
 
+/// Whether `text` is the event that starts a run.
+fn is_start_of_a_run(text: &str) -> bool {
+    let read = text.parse::<ReadEvent>();
+    matches!(read, Ok(ReadEvent::Read(event)) if matches!(event.data, Data::RunStarted(_)))
+}
+
 impl Door for JobDoor {
     fn stored(&self, text: String) -> Passed {
         let masked = match self.of_the_job() {
@@ -989,10 +1015,12 @@ impl Door for JobDoor {
             .filter_map(|known| known.get()?.as_ref());
         let closed = looks.any(|known| matches!(known, Known::Before { .. }));
         let passed = match (&self.said, self.unchecked.get()) {
-            (Some(said), None) if closed => said.passed(),
+            (Some(said), None) if closed => said.passed(self.is_closed()),
             _ => None,
         };
-        if passed.is_some() {
+        // The ingest tries one name for a run after another, and drops what came with a name that is taken. So the
+        // event comes with the next text once more, and the store keeps it once.
+        if passed.is_some() && !is_start_of_a_run(&text) {
             let _ = self.unchecked.set(());
         }
         Passed {
@@ -1390,15 +1418,15 @@ impl<'a> Appends<'a> {
     }
 
     /// Appends `texts` as [`Writer::append`] appends a batch, and says of each what became of it,
-    /// in their order. What the door writes of itself goes after them, in the same batch.
+    /// in their order. What the door writes of itself goes before them, in the same batch, so that none of them
+    /// stands before the event which says that it passed unchecked (`unsearched.rs`).
     ///
     /// # Errors
     ///
     /// Why the store does not take the batch.
     pub fn append(&mut self, texts: Vec<String>) -> Result<Vec<Appended>, StoreError> {
-        let asked = texts.len();
         let mut also = Vec::new();
-        let mut batch: Vec<String> = texts
+        let texts: Vec<String> = texts
             .into_iter()
             .map(|text| {
                 let passed = self.door.stored(text);
@@ -1406,12 +1434,14 @@ impl<'a> Appends<'a> {
                 passed.text
             })
             .collect();
+        let own = also.len();
+        let mut batch = Vec::with_capacity(own + texts.len());
         for event in also {
             batch.push(serde_json::to_string(&event).map_err(StoreError::new)?);
         }
+        batch.extend(texts);
         let mut appended = self.writer.append(batch)?;
-        appended.truncate(asked);
-        Ok(appended)
+        Ok(appended.split_off(own))
     }
 
     /// Claims `name` for `run` as [`Writer::claim`] does.

@@ -344,6 +344,7 @@ use super::telemetry::{
 use super::through::{Appends, AsRead, Doors, JobDoor, LineRead, Says, where_logged};
 use super::to_rotate::ToRotate;
 use super::twins::{Door as HookDoor, Name, Twins};
+use super::unsearched::{Pass, Unsearched};
 use super::unseen::{Fate, UNSEEN_FOR_MS, Unended, Unseen, held_past};
 use super::waits::{self, Kind, Life, Said, Waits};
 use super::watch::{self, HARNESS_PROCESS, Held, Lost, Start, Watched, harness_process};
@@ -508,6 +509,8 @@ pub struct Hub<S: Store> {
     /// What the hub keeps of the sessions that nothing sees (`unseen.rs`), which the tick of the
     /// ends reads after the quiet ones.
     unseen: Unseen,
+    /// How far the search of what passed unchecked came, or `None` while none runs (`hub/search.rs`).
+    pass: Option<Pass>,
     /// The records of the live processes of each harness that the last look of its importer read
     /// (`watch.rs`, The records), which the tick of the ends watches.
     records: BTreeMap<String, Vec<Record>>,
@@ -1229,6 +1232,9 @@ enum Took {
     Timers(Vec<Appended>),
     /// The rows of a fold written, or those of groups brought back removed ([`Hub::fold_ended`]).
     Folded,
+    /// The end of a search of what passed unchecked, in the words for the person, or `None` where it is no end:
+    /// the log took more since than its job reads, or the sanitizer closed again (`hub/search.rs`).
+    Searched(Option<String>),
 }
 
 /// What the receiver of a body of telemetry made of it beside its events: the readings that the
@@ -1485,6 +1491,7 @@ impl std::fmt::Debug for Took {
             Self::Timers(_) => "Timers",
             Self::Fell(..) => "Fell",
             Self::Folded => "Folded",
+            Self::Searched(_) => "Searched",
         })
     }
 }
@@ -2665,6 +2672,7 @@ where
             watch: Arc::new(Mutex::new(watch)),
             quiet: Quiet::default(),
             unseen: Unseen::default(),
+            pass: None,
             records: BTreeMap::new(),
             records_skipped: BTreeSet::new(),
             records_taken: BTreeSet::new(),
@@ -8403,6 +8411,10 @@ where
                 "What the standing rules asked of the writer answers no request.",
             ),
             Took::Folded => refused(ErrorCode::Internal, "A fold answers no request."),
+            Took::Searched(_) => refused(
+                ErrorCode::Internal,
+                "A search of what passed unchecked answers no request.",
+            ),
             Took::Steer(took) => self.answer_steer(took),
         }
     }
@@ -8801,8 +8813,9 @@ fn no_prices() -> PriceTable {
 /// of a placement, cost, time, limits and tasks, the ledger of shadow mode (block B19), the
 /// findings that the analyser recorded (block B20), what stands open in each session and the ends
 /// of its turns, and those of the scheduler (`scheduler::follow`): the book of the timers and what
-/// its jobs read, and the secrets that wait to be rotated (`to_rotate.rs`). Cost counts its days in the
-/// zone of the installation, or in UTC where that is no zone it knows, and prices with `prices`, or with a table that prices nothing where there is
+/// its jobs read, the secrets that wait to be rotated (`to_rotate.rs`), and what passed unchecked and was
+/// not searched (`unsearched.rs`). Cost counts its days in the zone of the installation, or in UTC where
+/// that is no zone it knows, and prices with `prices`, or with a table that prices nothing where there is
 /// none: every request stays unpriced. Those that the fold forgets by group are added as parted,
 /// and the others hold what they took (`fold.rs`).
 fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
@@ -8826,6 +8839,7 @@ fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
         followers.add(Moved::default())?;
         followers.add(allowed::Allowances::default())?;
         followers.add(ToRotate::default())?;
+        followers.add(Unsearched::default())?;
         scheduler::follow(&mut followers)
     })();
     added.unwrap_or_else(|Twice(name)| unreachable!("the projection {name} is added once"));
@@ -10074,6 +10088,7 @@ pub(crate) mod testing {
 
 mod fold;
 mod follow;
+pub mod search;
 mod spawned;
 mod turn;
 mod waiting;

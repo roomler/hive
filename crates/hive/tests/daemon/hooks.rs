@@ -129,6 +129,7 @@ const LONG: Bounds = Bounds {
     write: NEVER,
     spool: NEVER,
     ruled: NEVER,
+    search: NEVER,
 };
 
 /// The next answer on a kept connection, whole: its head and the body of its length.
