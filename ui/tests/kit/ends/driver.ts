@@ -19,6 +19,10 @@ export const ENGINES: readonly Engine[] = ["chromium", "firefox", "webkit"];
  * answers within a second; the bound leaves room for a machine under load. */
 export const BOUND_MS = 30_000;
 
+/** `V` where it is plain data, which JSON carries as it is, and else a type that no value of `V` has: a
+ * function, `undefined` or an object with methods, such as a `Date`, is refused at any depth. */
+export type Plain<V> = V extends string | number | boolean | null ? V : V extends ((...args: never[]) => unknown) | undefined | symbol | bigint ? never : V extends object ? { [K in keyof V]: Plain<V[K]> } : never;
+
 /** The engine that the flows run on: `HIVE_ENGINE`, which the recipe `ui-ends` sets. A run that
  * names none, or an engine that is not one of the three, is refused, so that no run passes on an
  * engine that it did not name. */
@@ -139,6 +143,10 @@ export interface Tab {
   /** Runs a script in the page and gives its value, which is JSON. The script runs as a part of
    * the page, under its policy. */
   run<T>(script: string): Promise<T>;
+  /** Calls `act` in the page with `value` and gives what it gives, which is JSON. The value goes to
+   * the page as data, so no text in it is read as code. The page gets the text of the function alone:
+   * what the function needs of the flow stands in the value. */
+  run<T, const V>(act: (value: V) => T | Promise<T>, value: V & Plain<V>): Promise<T>;
   /** Every request that the page made since the tab opened, the refused among them. */
   requests(): Sent[];
   /** The requests to an origin other than the tab's, which the kit refused. */

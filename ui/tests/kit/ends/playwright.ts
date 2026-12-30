@@ -481,8 +481,8 @@ class PlaywrightTab implements Tab {
     }
   }
 
-  run<T>(script: string): Promise<T> {
-    return this.#page.evaluate(script) as Promise<T>;
+  run<T>(act: string | ((value: never) => T | Promise<T>), value?: unknown): Promise<T> {
+    return this.#page.evaluate(act as string | ((value: unknown) => T | Promise<T>), value) as Promise<T>;
   }
 
   requests(): Sent[] {
