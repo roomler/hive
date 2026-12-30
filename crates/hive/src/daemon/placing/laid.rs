@@ -39,6 +39,13 @@
 //! Where it joins a run, a run above that one may have a cap that only a file in its own folder says. So the
 //! places of those of whose projects no file was read are read then too ([`Others::above`]).
 //!
+//! **A launch into a checkout that the daemon has not read** is held by what a session would be that started there now. So
+//! once its folder is known, by a file that was read, by the command that sent the launch or by the log ([`ToLaunch::folder`]),
+//! the checkouts that hold it are looked for, as a hook has them looked for, and all that is read for the
+//! launch is read with them (`defined/tried.rs`). Nothing of that is the daemon's: it takes them up once the launch is in
+//! the log, and a launch that is refused leaves none ([`Said::tried`]). A run that the log has in that folder is
+//! asked for by itself. Where the look gets no answer, the launch is late.
+//!
 //! **What the folder and the profile of a launch bring** is asked in the same reading ([`Looks`]), of each profile
 //! on which the launch may be placed, since a look may go through thousands of files. The job takes the answer for
 //! the profile on which it placed the launch ([`Looked`]).
@@ -51,6 +58,7 @@
 //! another reading is at them, the router judges the worker by what is known ([`SoFar`]), and the coordinator
 //! reads that the budgets may lack what was spent there.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -61,6 +69,7 @@ use hive_api::contract::inbox::FallingFolder;
 use hive_core::id::{ExternalId, NodeId, ProjectId, RunId, WorkspaceId};
 use hive_core::place::Folder;
 use hive_core::placement::Tier;
+use hive_registry::registry::Snapshot;
 use hive_store::contract::Reader;
 use hive_store::ingest::places::Resolve;
 use hive_store::projections::tree::places::Place;
@@ -72,7 +81,10 @@ use super::learning::Learning;
 use super::step::{ASKED, config_of};
 use super::types::Types;
 use super::worker::NoFacts;
+use crate::daemon::defined::Tried;
+use crate::daemon::hub::Checkouts;
 use crate::daemon::inbox::confirmed::Falling;
+use crate::daemon::picture::Reported;
 use crate::daemon::sources::Deadline;
 #[cfg(test)]
 use crate::daemon::sources::Hand;
@@ -166,18 +178,48 @@ impl Drop for UnderWay {
 /// What says before a launch is recorded whether a session may start in a folder (`launching/first.rs`).
 pub trait Looks: Send + Sync {
     /// Whether one may on each profile on which a launch into `workspace` may be placed. `tier` is the one that the
-    /// person named. It reads the disk.
-    fn looks(&self, workspace: WorkspaceId, tier: Option<Tier>) -> Looked;
+    /// person named, and `files` are those by which the launch goes where they are not those of the daemon. It reads the disk.
+    fn looks(
+        &self,
+        workspace: WorkspaceId,
+        tier: Option<Tier>,
+        files: Option<OtherFiles>,
+    ) -> Looked;
+
+    /// The folder whose id on the node `here` is `named`, where the command that sent the launch left it
+    /// (`launching/named.rs`). It reads the home.
+    fn left(&self, _named: WorkspaceId, _here: NodeId) -> Option<Folder> {
+        None
+    }
 
     /// Whether the project files name the folders still that they named at that look. It asks no disk.
     fn is_of_now(&self, looked: &Looked) -> bool;
 }
+
+/// Files that are not those of the daemon, since they have the checkout of a launch (`defined/tried.rs`).
+#[derive(Clone, Debug)]
+pub struct OtherFiles {
+    /// What they say.
+    pub snapshot: Arc<Snapshot>,
+    /// The folders that those of the daemon named, each with its project, as these were made.
+    pub before: Vec<(ProjectId, Folder)>,
+}
+
+impl PartialEq for OtherFiles {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.snapshot, &other.snapshot) && self.before == other.before
+    }
+}
+
+impl Eq for OtherFiles {}
 
 /// What a look before a launch found.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Looked {
     /// The workspace in which it looked.
     pub workspace: WorkspaceId,
+    /// The files by which it looked, where they were not those of the daemon.
+    pub files: Option<OtherFiles>,
     /// The folders that the project files named as it looked, each with its project. A job that meets files which name others
     /// goes by no such look.
     pub named: Vec<(ProjectId, Folder)>,
@@ -195,6 +237,7 @@ impl Looked {
     pub fn nothing_in(workspace: WorkspaceId) -> Self {
         Self {
             workspace,
+            files: None,
             named: Vec::new(),
             folder: None,
             gone: BTreeSet::new(),
@@ -308,7 +351,112 @@ pub struct Reading {
     cwd: Option<Folder>,
     /// What looks at the folder and the profiles of a launch, and the tier that the person named.
     looks: Option<(Arc<dyn Looks>, Option<Tier>)>,
+    /// What says what the files would be with the checkout of a launch.
+    checkouts: Option<Arc<dyn Checkouts>>,
     under_way: Option<UnderWay>,
+}
+
+/// The place of a call or of a launch, and what gives its files.
+struct At {
+    /// As the log or a file has it.
+    place: Option<Place>,
+    /// As it came.
+    stood: Place,
+    grounds: Arc<dyn Grounds>,
+    tried: Option<Arc<Tried>>,
+}
+
+impl At {
+    fn stands(&self) -> Stands {
+        self.grounds.stands(Some(&self.stood))
+    }
+
+    /// The files that `stands` says, where they are not those of the daemon.
+    fn files(&self, stands: &Stands) -> Option<OtherFiles> {
+        let tried = self.tried.as_ref()?;
+        Some(OtherFiles {
+            snapshot: Arc::clone(&stands.snapshot),
+            before: tried.named_before().to_vec(),
+        })
+    }
+}
+
+/// A launch whose folder is to be found.
+struct ToLaunch<'a> {
+    grounds: &'a Arc<dyn Grounds>,
+    checkouts: Option<&'a dyn Checkouts>,
+    looks: Option<&'a dyn Looks>,
+    project: ProjectId,
+    here: NodeId,
+    named: Option<Named>,
+}
+
+impl ToLaunch<'_> {
+    /// The folder to which the spelling leads now that the launch names, by the log.
+    fn led(&self, named: WorkspaceId) -> Option<(Folder, String)> {
+        let log = self.named.as_ref()?.log.as_deref()?;
+        self.grounds.led((named, self.here), log)
+    }
+
+    /// The folder of the launch as somebody knows it, so that its checkouts can be looked for: one of `declared`, those that a
+    /// file which was read declares, or the one that the command left, or one that the log has.
+    fn folder(
+        &self,
+        declared: &[Place],
+        led: impl FnOnce(WorkspaceId) -> Option<Folder>,
+    ) -> Option<Folder> {
+        let there = |one: &Place| one.resolved.then(|| one.folder.clone());
+        let Some(named) = self.named.as_ref().map(|named| named.workspace) else {
+            return match declared {
+                [one] => there(one),
+                _ => None,
+            };
+        };
+        let of = (self.project, self.here);
+        let id = among(named, declared, |id| self.grounds.spelled(of, id, None));
+        if let Some(one) = declared.iter().find(|one| one.workspace == id) {
+            return there(one);
+        }
+        let left = self.looks.and_then(|looks| looks.left(named, self.here));
+        left.or_else(|| led(named))
+    }
+
+    /// Where it runs, by the files with its checkouts, or what is said of it where that is nowhere.
+    fn at(&self) -> Result<At, Box<Laid>> {
+        let of = (self.project, self.here);
+        let mut declared = self.grounds.folders(self.project, self.here);
+        // The log is asked once, and only where nothing else knows the folder.
+        let known = OnceCell::new();
+        let led = |named| known.get_or_init(|| self.led(named)).clone();
+        let mut tried = None;
+        if let Some(checkouts) = self.checkouts
+            && let Some(folder) = self.folder(&declared, |named| Some(led(named)?.0))
+        {
+            let found = checkouts.tried(&Reported::by_a_hook(folder));
+            tried = found.map_err(|_| Box::new(Laid::Late))?.map(Arc::new);
+        }
+        let grounds = match &tried {
+            Some(tried) => {
+                let grounds = tried.grounds();
+                declared = grounds.folders(self.project, self.here);
+                grounds
+            }
+            None => Arc::clone(self.grounds),
+        };
+        let named = self.named.as_ref().map(|named| {
+            among(named.workspace, &declared, |id| {
+                let spelled = grounds.spelled(of, id, None);
+                spelled.or_else(|| Some(led(id)?.1))
+            })
+        });
+        let place = folder(declared, named).map_err(|no| Box::new(Laid::Nowhere(no)))?;
+        Ok(At {
+            place: Some(place.clone()),
+            stood: place,
+            grounds,
+            tried,
+        })
+    }
 }
 
 impl Reading {
@@ -330,6 +478,7 @@ impl Reading {
             config: call.config,
             cwd: call.cwd,
             looks: None,
+            checkouts: None,
             under_way: None,
         }
     }
@@ -355,6 +504,7 @@ impl Reading {
             config: None,
             cwd: None,
             looks: None,
+            checkouts: None,
             under_way: None,
         }
     }
@@ -363,6 +513,11 @@ impl Reading {
     pub(crate) fn looked_at_by(self, looks: Option<Arc<dyn Looks>>, tier: Option<Tier>) -> Self {
         let looks = looks.map(|looks| (looks, tier));
         Self { looks, ..self }
+    }
+
+    /// The reading, which goes by the files with the checkout of the launch as `checkouts` finds it.
+    pub(crate) fn tried_by(self, checkouts: Option<Arc<dyn Checkouts>>) -> Self {
+        Self { checkouts, ..self }
     }
 
     /// The reading as one of those that `count` counts from now until it ended, or `None` where
@@ -379,7 +534,9 @@ impl Reading {
     /// `so_far` gives what was read by then.
     pub fn read(self, so_far: &SoFar) -> Laid {
         let _under_way = self.under_way;
-        let (place, stood, calls_workers) = match self.of {
+        let (looks, tier) = self.looks.unzip();
+        let mut launch = None;
+        let mut at = match self.of {
             Of::Session(place) => {
                 let unknown = |why| Laid::Unknown {
                     place: place.clone(),
@@ -391,40 +548,52 @@ impl Reading {
                 let Some(stood) = self.through.stood(logged, self.cwd.as_ref()) else {
                     return unknown(NoFacts::Masked);
                 };
-                (place, stood, true)
+                At {
+                    place,
+                    stood,
+                    grounds: Arc::clone(&self.grounds),
+                    tried: None,
+                }
             }
             Of::Launch(project, here, named) => {
-                let declared = self.grounds.folders(project, here);
-                let named = named.map(|named| {
-                    let log = named.log.as_deref().map(|log| log as &dyn Reader);
-                    among(named.workspace, &declared, |id| {
-                        self.grounds.spelled((project, here), id, log)
-                    })
+                let launch = launch.insert(ToLaunch {
+                    grounds: &self.grounds,
+                    checkouts: self.checkouts.as_deref(),
+                    looks: looks.as_deref(),
+                    project,
+                    here,
+                    named,
                 });
-                match folder(declared, named) {
-                    Ok(place) => (Some(place.clone()), place, false),
-                    Err(no) => return Laid::Nowhere(no),
+                match launch.at() {
+                    Ok(at) => at,
+                    Err(laid) => return *laid,
                 }
             }
         };
-        let stands = self.grounds.stands(Some(&stood));
+        let stands = at.stands();
         if stands.is_nowhere {
-            let why = NoFacts::Gone;
+            let (place, why) = (at.place, NoFacts::Gone);
             return Laid::Unknown { place, why };
         }
-        let looks = self.looks.zip(place.as_ref());
-        let look = || {
-            let ((looks, tier), place) = looks.as_ref()?;
-            Some(Arc::new(looks.looks(place.workspace, *tier)))
+        let look = |at: &At, stands: &Stands| {
+            let (looks, place) = (looks.as_ref()?, at.place.as_ref()?);
+            let tier = tier.flatten();
+            Some(Arc::new(looks.looks(
+                place.workspace,
+                tier,
+                at.files(stands),
+            )))
         };
-        let looked = look();
-        let others = self
-            .learning
-            .and_then(|learning| learning.but_for(place.as_ref(), &stands));
+        let looked = look(&at, &stands);
+        // What the files of a launch say of a run that was in its folder is learned from those of the daemon alone.
+        let others = self.learning.and_then(|learning| match &at.tried {
+            Some(_) => Some(learning),
+            None => learning.but_for(at.place.as_ref(), &stands),
+        });
         let mut files = Said {
             stands,
-            types: if calls_workers {
-                self.grounds.types(Some(&stood), self.config.as_deref())
+            types: if launch.is_none() {
+                (at.grounds).types(Some(&at.stood), self.config.as_deref())
             } else {
                 Types::default()
             },
@@ -432,31 +601,41 @@ impl Reading {
             late: others.is_some() || self.passes,
             above: self.above,
             looked,
+            tried: at.tried.clone(),
         };
         if let Some(others) = others {
             so_far.keeps(Laid::Read {
-                place: place.clone(),
+                place: at.place.clone(),
                 files: Box::new(files.clone()),
             });
             let learnt = others.learns();
             files.all = learnt == Some(true);
             files.late = learnt.is_none();
+            // Files that are not those of the daemon do not know what was read for them.
+            if learnt.is_some()
+                && at.tried.is_some()
+                && let Some(launch) = &launch
+            {
+                at = match launch.at() {
+                    Ok(at) => at,
+                    Err(laid) => return *laid,
+                };
+                files.tried.clone_from(&at.tried);
+                files.looked = None;
+            }
             if learnt.is_some() {
                 // What stands for the place knows the checkouts of every other one that was read then.
-                files.stands = self.grounds.stands(Some(&stood));
+                files.stands = at.stands();
             }
             // A checkout that was read for them may hold a project file, which names folders that the look did not know. The job
             // would refuse the launch for that, though nobody changed a file.
-            let is_of_now = |looked: &Looked| {
-                let looks = looks.as_ref();
-                looks.is_none_or(|((looks, _), _)| looks.is_of_now(looked))
-            };
-            if !files.looked.as_deref().is_none_or(is_of_now) {
-                files.looked = look();
+            let is_of_now = |looked: &Looked| looks.as_ref().is_none_or(|of| of.is_of_now(looked));
+            if !files.looked.as_deref().is_some_and(is_of_now) {
+                files.looked = look(&at, &files.stands);
             }
         }
         Laid::Read {
-            place,
+            place: at.place,
             files: Box::new(files),
         }
     }
@@ -515,6 +694,8 @@ pub struct Said {
     pub above: BTreeSet<RunId>,
     /// What was looked at for a launch, where anybody was given who looks.
     pub looked: Option<Arc<Looked>>,
+    /// The files by which a launch goes, where they have a checkout that the daemon does not have.
+    pub tried: Option<Arc<Tried>>,
 }
 
 /// What was read for a call.
@@ -563,6 +744,11 @@ impl Laid {
             Self::Unknown { why, .. } => Err(why.clone()),
             Self::Late | Self::Nowhere(_) | Self::Falls(_) => Err(NoFacts::Late),
         }
+    }
+
+    /// The files with a checkout that the daemon takes up once the launch is in the log.
+    pub fn tried(&self) -> Option<&Arc<Tried>> {
+        self.files().ok()?.tried.as_ref()
     }
 
     /// The folders that a confirmation takes from a project, where they were asked for.

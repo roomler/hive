@@ -116,6 +116,7 @@ fn what_the_files_declare_is_not_made_anew_between_the_two_phases() {
         last: Mutex::default(),
         rounds: Arc::default(),
         back: Mutex::default(),
+        grounds: case.scans[1].of_places(None),
     };
     let folder = hook(TREE);
     case.picture.look_all_over(&folder, picture_waits());

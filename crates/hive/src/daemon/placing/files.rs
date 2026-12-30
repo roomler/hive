@@ -173,6 +173,16 @@ pub trait Grounds: Send + Sync {
         None
     }
 
+    /// The folder to which the spelling leads now that a session reported and whose id on the node `here` is `named`, by the
+    /// record of `log`, with its key. `None` as for [`Self::spelled`].
+    fn led(
+        &self,
+        (_named, _here): (WorkspaceId, NodeId),
+        _log: &dyn Reader,
+    ) -> Option<(Folder, String)> {
+        None
+    }
+
     /// A session started in the place, or moved there, as the log has it now ([`Worktrees::hears`]). The writer
     /// of the log waits for this, so nothing is asked of the disk.
     fn met(&self, _place: &Place) {}
@@ -513,6 +523,16 @@ pub struct Worktrees {
 }
 
 impl Worktrees {
+    /// The same worktrees apart: what one of the two learns or hears from now on the other does not know.
+    pub fn apart(&self) -> Self {
+        let heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        Self {
+            mains: Mutex::new(self.known().clone()),
+            straight: Mutex::new(self.straight().clone()),
+            heard: Mutex::new(heard.clone()),
+        }
+    }
+
     fn known(&self) -> MutexGuard<'_, BTreeMap<PathBuf, Vec<PathBuf>>> {
         self.mains.lock().unwrap_or_else(PoisonError::into_inner)
     }

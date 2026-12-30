@@ -20,9 +20,12 @@ use hive_store::ingest::places::Disk;
 use hive_testkit::runner::home::Home as TestHome;
 
 use super::*;
-use crate::daemon::defined::{ProjectFolder, Watching};
+use crate::daemon::defined::{ProjectFolder, Tried, Watching};
+use crate::daemon::hub::Checkouts;
 use crate::daemon::ids::write_ids;
 use crate::daemon::launched::closed;
+use crate::daemon::picture::tests::over;
+use crate::daemon::picture::{Person, Picture, Reported};
 use crate::daemon::placing::world::link_to_folder;
 use crate::daemon::served::Writing;
 use crate::daemon::through::Appends;
@@ -124,6 +127,10 @@ impl Placed {
 
     /// The seams over the files as they stand now.
     fn first(&self) -> First {
+        self.first_over(&self.watching())
+    }
+
+    fn watching(&self) -> Watching {
         let watching = Watching::load(
             &self.hive(),
             self.ids(),
@@ -138,6 +145,11 @@ impl Placed {
             said.is_empty() || (said.contains("have no key") && !said.contains("; ")),
             "the files of the test have no problem: {said}"
         );
+        watching
+    }
+
+    /// The seams over the files of `watching`.
+    fn first_over(&self, watching: &Watching) -> First {
         let policy = self.policy();
         First {
             files: watching.files(),
@@ -148,6 +160,7 @@ impl Placed {
                 Err(error) => Err(error),
             }),
             looked: Mutex::default(),
+            left: Some(Named::over(&self.hive(), Arc::clone(&self.clock) as _)),
         }
     }
 
@@ -213,14 +226,14 @@ fn placed(node: NodeId, workspace: WorkspaceId, account: Option<AccountRef>) -> 
 
 /// The profile of a launch that `first` lets start, as the job asks for it after the look.
 fn starts(first: &First, placement: &Placement) -> io::Result<PathBuf> {
-    first.goes_by(Some(&first.looks(placement.workspace(), None)));
+    first.goes_by(Some(&first.looks(placement.workspace(), None, None)));
     first.lets(placement)?;
     Profiles::profile(first, placement)
 }
 
 /// The folder of a launch of `project` in `placement`, as the job asks for it after the look.
 fn starts_in(first: &First, project: ProjectId, placement: &Placement) -> io::Result<PathBuf> {
-    first.goes_by(Some(&first.looks(placement.workspace(), None)));
+    first.goes_by(Some(&first.looks(placement.workspace(), None, None)));
     Workspaces::workspace(first, project, placement)
 }
 
@@ -335,7 +348,7 @@ fn the_job_of_a_launch_goes_by_the_look_before_it() {
         first.lets(&placed)?;
         Ok((folder, Profiles::profile(&first, &placed)?))
     };
-    let looks = || first.looks(shop.workspace, None);
+    let looks = || first.looks(shop.workspace, None, None);
 
     let looked = looks();
     first.goes_by(Some(&looked));
@@ -385,7 +398,7 @@ fn a_launch_goes_by_no_look_from_before_its_files_changed() {
     let before = here.first();
     let shop = places(&before)["shop"].clone();
     let placed = placed(node(0x11), shop.workspace, Some(account_of(BY_LOGIN)));
-    let looked = before.looks(shop.workspace, None);
+    let looked = before.looks(shop.workspace, None, None);
     let given = |first: &First, looked: &Looked| {
         first.goes_by(Some(looked));
         first.lets(&placed)?;
@@ -402,10 +415,10 @@ fn a_launch_goes_by_no_look_from_before_its_files_changed() {
         "another profile: {late}: {WHERE}"
     );
     let now = here.first();
-    let two = given(&now, &now.looks(shop.workspace, None)).expect("it looks anew");
+    let two = given(&now, &now.looks(shop.workspace, None, None)).expect("it looks anew");
     assert_eq!(two, here.person().join("two"), "{WHERE}");
 
-    let looked = now.looks(shop.workspace, None);
+    let looked = now.looks(shop.workspace, None, None);
     here.write(
         "hive/projects/farm/project.toml",
         &format!(
@@ -423,11 +436,209 @@ fn a_launch_goes_by_no_look_from_before_its_files_changed() {
         late.contains("changed meanwhile"),
         "another project: {late}: {WHERE}"
     );
-    let farm = words(given(&now, &now.looks(shop.workspace, None)));
+    let farm = words(given(&now, &now.looks(shop.workspace, None, None)));
     assert!(
         farm.contains("belongs to"),
         "it looks anew: {farm}: {WHERE}"
     );
+}
+
+/// The project of a repository.
+const TILL: &str = "019af463-8f9b-7005-8203-040506070809";
+
+/// A daemon that has read no repository, and goes by the picture of the disk.
+struct Repositories {
+    first: First,
+    picture: Picture,
+    checkouts: Arc<dyn Checkouts>,
+}
+
+impl Repositories {
+    fn over(here: &Placed) -> Self {
+        let watching = here.watching();
+        let person = Person {
+            homes: vec![here.hive()],
+            whose: watching.whose(),
+        };
+        let disk = (Arc::new(FilesOnDisk) as _, Arc::new(Disk) as _);
+        let picture = over(disk, person, &here.clock);
+        Self {
+            first: here.first_over(&watching),
+            checkouts: watching.checkouts_by(Some(here.person()), &picture),
+            picture,
+        }
+    }
+
+    /// The first hook of a session in `folder` has its checkouts taken up.
+    fn starts_in(&self, folder: &Folder) {
+        let of = Reported::by_a_hook(folder.clone());
+        let is_known = || self.checkouts.is_known(&of, None);
+        let within = std::time::Duration::from_mins(1);
+        (self.picture).finds_out(&of, (self.picture.now(), within), is_known);
+        let known = self.checkouts.known_below(&of, None);
+        known.map(drop).expect("the disk answers");
+    }
+
+    /// The files of a launch into `folder`, where it brings a checkout, and what takes that up.
+    fn tries(&self, folder: &Folder) -> (Tried, OtherFiles) {
+        let tried = self.checkouts.tried(&Reported::by_a_hook(folder.clone()));
+        let tried = tried.expect("the disk answers").expect("a new checkout");
+        let files = OtherFiles {
+            snapshot: tried.grounds().stands(None).snapshot,
+            before: tried.named_before().to_vec(),
+        };
+        (tried, files)
+    }
+
+    /// What the job of a launch gets that looked before by `files`, or by those of the daemon. It asks for the definitions of the
+    /// run behind the placement, as `launched/commands.rs` does.
+    fn gives(
+        &self,
+        project: ProjectId,
+        workspace: WorkspaceId,
+        files: Option<OtherFiles>,
+    ) -> (Result<PathBuf, String>, run::Defined) {
+        let first = &self.first;
+        let placed = placed(node(0x11), workspace, None);
+        first.goes_by(Some(&first.looks(workspace, None, files)));
+        let folder = Workspaces::workspace(first, project, &placed);
+        let folder = folder.and_then(|folder| first.lets(&placed).map(|()| folder));
+        let folder = folder.map_err(|not| words::<()>(Err(not)));
+        (folder, first.defined(project).expect("the definitions"))
+    }
+}
+
+/// The folder of `path` as the system has it.
+fn there(path: &Path) -> Folder {
+    let folder = Folder::new(path.display().to_string()).expect("a folder");
+    let found = hive_store::ingest::places::Resolve::resolve(&Disk, &folder);
+    found.resolved.expect("it stands")
+}
+
+/// A launch into a checkout that the daemon has not read gets from the seams what it gets once a session started there:
+/// its folder or the refusal of it, for the project that files the folder, and the definitions of its run. The daemon has
+/// none of it meanwhile.
+#[test]
+fn a_launch_into_a_new_checkout_gets_what_it_gets_after_a_session_there() {
+    const WHERE: &str = "First::snapshot in crates/hive/src/daemon/launching/first.rs";
+    for (folder, project, project_file, says) in [
+        (
+            "till",
+            TILL,
+            format!("id = \"{TILL}\"\nname = \"till\"\n"),
+            None,
+        ),
+        // The home lists the folder for the project farm.
+        (
+            "farm",
+            TILL,
+            format!("id = \"{TILL}\"\nname = \"till\"\n"),
+            Some("belongs to the project farm, and the launch names the project till"),
+        ),
+        (
+            "farm",
+            FARM,
+            format!("id = \"{TILL}\"\nname = \"till\"\n"),
+            None,
+        ),
+        // The repository declares a project that the home has in another folder.
+        (
+            "till",
+            SHOP,
+            format!("id = \"{SHOP}\"\nname = \"shop\"\n"),
+            None,
+        ),
+        (
+            "till",
+            TILL,
+            "id = \n".to_owned(),
+            Some("No project file on this node declares the folder"),
+        ),
+    ] {
+        let told = format!("{folder}, {project_file}: {WHERE}");
+        let here = Placed::new("first-new-checkout");
+        here.set_up(&here.person().join(".claude"));
+        here.write(
+            &format!("work/{folder}/.git/HEAD"),
+            "ref: refs/heads/main\n",
+        );
+        here.write(&format!("work/{folder}/.hive/project.toml"), &project_file);
+        let [ahead, after] = [(); 2].map(|()| Repositories::over(&here));
+        let folder = there(&here.folder(folder));
+        let workspace = folder.workspace(node(0x11));
+        let project: ProjectId = project.parse().expect("an id");
+
+        let before = ahead.gives(project, workspace, None);
+        let (tried, files) = ahead.tries(&folder);
+        let own = ahead.gives(project, workspace, Some(files));
+        assert_eq!(ahead.gives(project, workspace, None), before, "{told}");
+        after.starts_in(&folder);
+        let expected = after.gives(project, workspace, None);
+        assert_eq!(own, expected, "{told}");
+        match (own.0, says) {
+            (Ok(given), None) => assert_eq!(given, PathBuf::from(folder.as_str()), "{told}"),
+            (Err(words), Some(says)) => {
+                assert!(words.contains(says), "{words}: {told}");
+                let names = words.contains(&here.home.folder().display().to_string());
+                assert!(!names, "{words} names a folder: {told}");
+            }
+            (given, says) => panic!("{given:?} and not {says:?}: {told}"),
+        }
+        tried.is_taken_up(&*ahead.checkouts).expect("it is known");
+        assert_eq!(ahead.gives(project, workspace, None), expected, "{told}");
+    }
+}
+
+/// The job goes by the look with the files of a new checkout while the files of the daemon are those of before, and once
+/// they have that checkout, as where another launch into it was recorded in between. Where anything else changed, the
+/// launch waits for a look anew.
+#[test]
+fn a_look_by_the_files_of_a_launch_counts_until_other_files_changed() {
+    const WHERE: &str = "First::is_of_now in crates/hive/src/daemon/launching/first.rs";
+    let here = Placed::new("first-new-changes");
+    here.set_up(&here.person().join(".claude"));
+    for (name, id) in [("till", TILL), ("other", BY_KEY)] {
+        here.write(&format!("work/{name}/.git/HEAD"), "ref: refs/heads/main\n");
+        let text = format!("id = \"{id}\"\nname = \"{name}\"\n");
+        here.write(&format!("work/{name}/.hive/project.toml"), &text);
+    }
+    let [till, other] = ["till", "other"].map(|name| there(&here.folder(name)));
+    let placed = placed(node(0x11), till.workspace(node(0x11)), None);
+    for (starts_in, counts) in [(None, true), (Some(&till), true), (Some(&other), false)] {
+        let daemon = Repositories::over(&here);
+        let (_, files) = daemon.tries(&till);
+        let looked = (daemon.first).looks(placed.workspace(), None, Some(files.clone()));
+        assert_eq!(looked.files, Some(files), "{WHERE}");
+        if let Some(folder) = starts_in {
+            daemon.starts_in(folder);
+        }
+        daemon.first.goes_by(Some(&looked));
+        let given = daemon.first.lets(&placed);
+        assert_eq!(given.is_ok(), counts, "{starts_in:?}: {WHERE}");
+        if !counts {
+            let late = words(given);
+            assert!(late.contains("changed meanwhile"), "{late}: {WHERE}");
+        }
+    }
+}
+
+/// The text of the folder that a launch names is what the command left in the home (`launching/named.rs`).
+#[test]
+fn the_look_before_a_launch_has_the_folder_that_the_command_left() {
+    let here = Placed::new("first-left");
+    let first = here.first();
+    let folder = there(&here.folder("shop"));
+    let named = folder.workspace(node(0x11));
+    assert_eq!(first.left(named, node(0x11)), None);
+    let entropy = hive_core::clock::SeededEntropy::new(5);
+    let with = (
+        &*here.clock as &dyn Clock,
+        &entropy as &dyn hive_core::clock::Entropy,
+    );
+    let kept = crate::daemon::launching::named::keep(&here.hive(), &folder, with);
+    let kept = kept.expect("it is left");
+    assert_eq!(first.left(named, node(0x11)), Some(folder));
+    drop(kept);
 }
 
 /// With no account a session runs on the default profile of the user, once setup has set it up for this

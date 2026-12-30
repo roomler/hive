@@ -23,6 +23,7 @@ use crate::daemon::picture::{AGAIN, EndsWith, LATELY, Person};
 mod by_one;
 mod on_the_hub;
 mod spelled;
+mod tried;
 
 /// Where the rules are stated.
 const RULES: &str = "the module doc of crates/hive/src/daemon/defined/below.rs";
@@ -486,14 +487,16 @@ impl Case {
 
     /// What the files of each registry are, with all that they say.
     fn files(&self) -> [String; 2] {
-        self.scans.each_ref().map(|scan| {
-            let snapshot = scan.current();
-            let files = snapshot.all::<project::ProjectKind>().into_iter();
-            files
-                .map(|file| format!("{:?} {:?}\n", file.origin, file.definition))
-                .collect()
-        })
+        self.scans.each_ref().map(|scan| said_by(&scan.current()))
     }
+}
+
+/// The project files of `snapshot`, with all that they say.
+fn said_by(snapshot: &Snapshot) -> String {
+    let files = snapshot.all::<project::ProjectKind>().into_iter();
+    files
+        .map(|file| format!("{:?} {:?}\n", file.origin, file.definition))
+        .collect()
 }
 
 /// How long the picture of a test waits for an answer: as long as that takes.

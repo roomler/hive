@@ -142,6 +142,10 @@ pub struct ToPlace {
 /// Where the person finds the folders of a project, which a refusal does not name (the module doc).
 const DECLARED: &str = "The folders of a project are its checkouts that hold a .hive/project.toml, and those that a [[workspace]] of its project file names. The page docs/concepts/project.md of Hive describes both.";
 
+/// What makes the daemon know a folder that the file of its own repository alone declares, in which no session was yet
+/// (`defined/tried.rs`). A launch that names it in another way than by that command says no text of it.
+pub const FROM_THEN_ON: &str = "A folder that the project file of its own repository declares, and in which no session was yet, is known to Hive once hive steer launch started a session there, typed in that folder.";
+
 /// The id by which `declared`, the folders of the project as the disk has them now, holds the folder that a launch
 /// names by `id`, or `id` as it came where they do not hold it. `leads` gives the key ([`Folder::key`]) of the folder
 /// to which the spelling with this id leads now (`Grounds::spelled`), and is asked where no folder has the id itself.
@@ -176,18 +180,18 @@ pub fn folder(declared: Vec<Folder>, named: Option<WorkspaceId>) -> Result<Folde
         })
     };
     if declared.is_empty() {
-        return Err(no(
-            "no project file that Hive has read declares a folder of this project on this node. A file .hive/project.toml in the folder declares it.",
-        ));
+        return Err(no(&format!(
+            "no project file that Hive has read declares a folder of this project on this node. A file .hive/project.toml in the folder declares it. {FROM_THEN_ON}"
+        )));
     }
     let mut declared = declared.into_iter();
     if let Some(named) = named {
         let named = declared.find(|one| one.workspace == named);
         return named
             .ok_or_else(|| {
-                of_the_declared(
-                    "no project file declares the folder of this launch for its project on this node. You can name one that a file declares, written as the file writes it or as the system does.",
-                )
+                of_the_declared(&format!(
+                    "no project file declares the folder of this launch for its project on this node. You can name one that a file declares, written as the file writes it or as the system does. {FROM_THEN_ON}"
+                ))
             })
             .and_then(there);
     }

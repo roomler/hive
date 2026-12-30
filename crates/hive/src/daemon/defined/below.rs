@@ -55,13 +55,14 @@ use super::super::picture::{
 };
 use super::super::router::{NoPolicies, Policies};
 use super::{
-    Declared, Holds, Lasts, Named, Of, Once, checkouts_at, kept, mains_at, moves, root_of, roots_of,
+    Declared, Holds, Lasts, Named, Of, OfPlaces, Once, Tried, checkouts_at, kept, mains_at, moves,
+    root_of, roots_of,
 };
 
 /// How many scans a session waits for at most in a checkout that is back.
 pub(super) const SCANS: u32 = 3;
 
-fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -75,14 +76,14 @@ pub(super) struct Looks {
 }
 
 /// What the first phase found.
-struct First {
+pub(super) struct First {
     /// The snapshot that stood.
-    snapshot: Arc<Snapshot>,
+    pub(super) snapshot: Arc<Snapshot>,
     /// The kept checkouts that the registry did not have.
     away: Arc<BTreeMap<PathBuf, kept::Away>>,
     /// The checkouts that count for the folder, in the order in which they are added: the main checkouts, one that is kept,
     /// and those that hold the folder.
-    all: Vec<PathBuf>,
+    pub(super) all: Vec<PathBuf>,
     /// Whether one holds the folder.
     is_in_one: bool,
     /// Those that are roots by another name, each with that.
@@ -99,7 +100,7 @@ struct Added {
     snapshot: Arc<Snapshot>,
 }
 
-fn is_root(snapshot: &Snapshot, checkout: &Path) -> bool {
+pub(super) fn is_root(snapshot: &Snapshot, checkout: &Path) -> bool {
     let one = Root::Repository(checkout.to_owned());
     snapshot.roots().contains(&one)
 }
@@ -205,7 +206,7 @@ pub(super) struct Adds {
 impl Adds {
     /// The second phase: the registry takes the checkouts of `first`. It gives the snapshot that stands then where one of them
     /// holds the folder, or `None` where the registry holds something else than in the first phase, and then nothing was done.
-    fn adds(&self, first: &First, files: &dyn Files) -> Option<Option<Arc<Snapshot>>> {
+    pub(super) fn adds(&self, first: &First, files: &dyn Files) -> Option<Option<Arc<Snapshot>>> {
         let mut all = Vec::new();
         let stands = {
             let mut registry = lock(&self.looks.registry);
@@ -419,6 +420,8 @@ pub(super) struct Below {
     pub(super) rounds: Arc<Rounds>,
     /// The checkouts that are back.
     pub(super) back: Mutex<BTreeMap<PathBuf, Back>>,
+    /// The files as whoever places work has them, for a launch (`tried.rs`).
+    pub(super) grounds: OfPlaces,
 }
 
 /// A checkout that is back, whose files a scan reads.
@@ -433,12 +436,12 @@ pub(super) struct Back {
 }
 
 /// The first phase of a search that found the folder, or that none is there.
-pub(super) struct Phase(Option<First>);
+pub(super) struct Phase(pub(super) Option<First>);
 
 /// All that the second phase goes by.
-struct Ready<'a> {
-    tape: Arc<Tape>,
-    first: Arc<Phase>,
+pub(super) struct Ready<'a> {
+    pub(super) tape: Arc<Tape>,
+    pub(super) first: Arc<Phase>,
     told: Told<'a>,
     /// What the files declare, where that was made before and nothing is new. The folders that they name were not asked for then,
     /// so it is not made anew behind this.
@@ -451,7 +454,7 @@ impl Below {
     /// # Errors
     ///
     /// The first thing of which nobody knows.
-    fn known(&self, of: &Search, since: Option<Timestamp>) -> Result<Ready<'_>, Unread> {
+    pub(super) fn known(&self, of: &Search, since: Option<Timestamp>) -> Result<Ready<'_>, Unread> {
         let picture = &self.picture;
         let tape = picture.searched(of, since)?.given;
         let first = self.first(of, &tape)?;
@@ -628,6 +631,10 @@ impl Checkouts for Below {
             Some(unread) => Err(unread.not),
             None => Ok(Arc::new(held)),
         }
+    }
+
+    fn tried(&self, folder: &Reported) -> Result<Option<Tried>, NotRead> {
+        self.tries(folder)
     }
 
     fn moves(&self) -> Option<Arc<moves::Moves>> {

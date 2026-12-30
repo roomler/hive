@@ -724,6 +724,32 @@ impl Moves {
         silent
     }
 
+    /// The places as they stand now, for `registry`, a copy of the one of these, and for what is noted beside that copy. What
+    /// is seen there changes nothing here.
+    pub(super) fn apart(
+        &self,
+        registry: &Arc<Mutex<Registry>>,
+        (remembered, since): (kept::Remembered, kept::Since),
+    ) -> Self {
+        let held = {
+            let held = self.held();
+            Held {
+                places: Arc::clone(&held.places),
+                seen: held.seen.clone(),
+                ..Held::default()
+            }
+        };
+        Self {
+            registry: Arc::clone(registry),
+            held: Arc::new(Mutex::new(held)),
+            remembered,
+            since,
+            scanning: Arc::default(),
+            writing: Arc::default(),
+            ..self.clone()
+        }
+    }
+
     /// Keeps the first place of each project of `snapshot` that has none, and gives the places.
     pub(super) fn see(&self, snapshot: &Arc<Snapshot>) -> Arc<Places> {
         let mut held = self.held();

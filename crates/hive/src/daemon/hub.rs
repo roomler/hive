@@ -281,8 +281,8 @@ use self::turn::{Apart, Turn};
 use self::waiting::Folders;
 pub use self::waiting::Leaving;
 use super::ahead::{Ahead, Pages};
-use super::defined::Unfiled;
 use super::defined::moves::Moves;
+use super::defined::{Tried, Unfiled};
 use super::diagnostics::Diagnostics;
 use super::disk::FoldersOnDisk;
 use super::ends::{Ends, Gone, KeptEnd, needed};
@@ -1641,6 +1641,18 @@ pub trait Checkouts: Send + Sync {
     /// The first folder of the files for which nobody asked yet.
     fn known_policies(&self) -> Result<Arc<dyn Policies>, NotRead> {
         Ok(self.policies())
+    }
+
+    /// What the files say once the checkouts that hold `folder`, that of a launch, are roots as
+    /// [`Checkouts::known_below`] makes them for a session that starts there now (`defined/tried.rs`). The registry is as it
+    /// was. `None` where it has them all, where no checkout holds the folder and where none is there. It has the disk looked at,
+    /// so no job of the writer asks.
+    ///
+    /// # Errors
+    ///
+    /// The first thing of which nobody knows.
+    fn tried(&self, _folder: &Reported) -> Result<Option<Tried>, NotRead> {
+        Ok(None)
     }
 
     /// Where the projects stood, and what takes the word of the person that one moved or is gone
@@ -4296,6 +4308,7 @@ where
             named,
         );
         let reading = reading.looked_at_by(self.looks.clone(), launch.tier);
+        let reading = reading.tried_by(self.checkouts.clone());
         Some(laid::Ahead {
             reading: reading.counted(&placing.under_way),
             within: laid::LAUNCH_WAITS,
@@ -4773,6 +4786,12 @@ where
         let (laid, rules) = (origin.laid().cloned(), self.rules.clone());
         let (clock, entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
         let (spawned, inbox) = (self.spawned(&through), self.inbox());
+        // The checkout of a launch that the daemon does not have yet, and whether this command recorded the launch.
+        let tried = laid.as_deref().and_then(Laid::tried).cloned();
+        let tried = tried.zip(self.checkouts.clone());
+        let recorded = Arc::new(AtomicBool::new(false));
+        let is_recorded = Arc::clone(&recorded);
+        let untaken = self.diagnostics.clone();
         let job = move |writer: &mut S, view: Viewing<S>| {
             // Held to the end, so that a turn off waits for the write and nothing is answered after it.
             let withdrawn = withdrawn.as_deref().map(lock);
@@ -4870,6 +4889,10 @@ where
                     {
                         *began = Some(*event);
                     }
+                    is_recorded.store(
+                        matches!(decided, Decided::Recorded { .. }),
+                        Ordering::Release,
+                    );
                     if !refused_at_once {
                         lock(&ledger).keep(id, sent, (decided.clone(), says.clone()), at);
                         kept_by_this.store(true, Ordering::Release);
@@ -4900,6 +4923,17 @@ where
             }
             if !kept && wrote.load(Ordering::Acquire) {
                 lock(&settled).forget(id, at);
+            }
+            // The checkout of a launch counts from here on, before anybody reads that the launch stands. One that is refused, or
+            // of which nobody knows whether the log has it, leaves the files as they were.
+            if let Some((tried, checkouts)) = tried
+                && kept
+                && recorded.load(Ordering::Acquire)
+                && let Err(not) = tried.is_taken_up(&*checkouts)
+            {
+                untaken.say(format!(
+                    "hive daemon: the checkout of a launch is taken up once its session started, and not before: {not}"
+                ));
             }
         };
         // A command is answered `202` once what it decided is kept, so it waits for the sync.

@@ -456,6 +456,7 @@ impl Spawned {
                     late: true,
                     above: BTreeSet::new(),
                     looked: None,
+                    tried: None,
                 };
                 &before
             }
@@ -467,7 +468,7 @@ impl Spawned {
             .and_then(|(run, _)| tree.run(run));
         let run = run.map(|run| (run.id, run.project));
         let found = (run.zip(place).filter(|_| is_there)).map(|((run, _), of)| (run, of.workspace));
-        let of = (stands, *all);
+        let of = (stands, *all, false);
         let laid: Result<(), NoFacts> = self.around((tree, told), of, run, now, |around, cost| {
             let around = Around {
                 launched,
@@ -509,10 +510,14 @@ impl Spawned {
     /// Gives `ask` what the daemon knows around a piece of work of the run `run` at `now`, whose files say
     /// `stands`, where the place of each run was asked for them if `all` says so, with the projection of
     /// cost. Of the worker or the launch itself it says nothing.
+    ///
+    /// What the files say is learned for the work that comes after this one, but for the files of a launch with a checkout that
+    /// the daemon does not have (`Said::tried`): what they say above a project holds that launch alone, since it may be
+    /// refused.
     fn around<T>(
         &self,
         (tree, told): (&Tree, &Told),
-        (stands, all): (&Stands, bool),
+        (stands, all, is_tried): (&Stands, bool, bool),
         run: Option<(RunId, ProjectId)>,
         now: Timestamp,
         ask: impl FnOnce(Around<'_>, &Cost) -> T,
@@ -558,6 +563,8 @@ impl Spawned {
         self.placing.desk.follow(Runs { tree, told });
         let unnamed = lock(&self.placing.unlearned).unnamed();
         let mut held = lock(&self.placing.held);
+        let mut apart = is_tried.then(|| held.clone());
+        let held = apart.as_mut().unwrap_or(&mut held);
         held.learn(trees.iter().map(|(_, tree)| tree.as_slice()), stands);
         if let Some((run, project)) = run {
             held.learn_run(run, project, stands);
@@ -570,7 +577,7 @@ impl Spawned {
             gives: None,
             stands,
             projects,
-            held: &held,
+            held,
             all,
             unnamed: &unnamed,
             accounts: &taken.world.accounts,
@@ -662,7 +669,7 @@ impl Spawned {
         let Some(level) = level else {
             return Ok(Became::refused_as(Kind::Rules, without_rules()));
         };
-        let of = (&files.stands, files.all);
+        let of = (&files.stands, files.all, files.tried.is_some());
         // Of a run that it joins the tree says the project, and no request does. One of another project is
         // refused, so nothing is learned of it from these files.
         let run = if asked.opens {
