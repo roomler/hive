@@ -111,7 +111,11 @@ pub trait Machine {
     fn managed_settings(&self) -> Vec<PathBuf>;
     /// Windows: the policy of Claude Code that the keys of the user hold, as a launch asks for it, `None`
     /// where there is none or the system is another, and an error where nobody can say what stands there. A
-    /// machine of a test that says nothing of one has none, so no test reads the key of who runs it.
+    /// machine of a test that says nothing of one has none, and reads no key. On Windows a test that starts the program
+    /// itself reads the key of who runs it. Those of the doctor take whatever the check of the hooks says. Two of the
+    /// selftest hold that the doctor passes, so they are red for a user whose policy takes the hooks away:
+    /// `the_selftest_passes_and_leaves_nothing_behind` and
+    /// `the_doctor_passes_on_a_node_with_another_hive_on_the_path`.
     fn policy(&self) -> io::Result<Option<String>> {
         Ok(None)
     }
