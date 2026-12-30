@@ -250,6 +250,11 @@ impl Unread {
         why.and_then(Why::ends).unwrap_or(by_its_place)
     }
 
+    /// Whether an answer may come without a long wait, so that somebody who can wait a moment does ([`Picture::until`]).
+    pub fn may_come(&self) -> bool {
+        self.may_come
+    }
+
     /// Whether nobody asked yet, or an answer is on its way that is not late. It is known after a moment, whatever it is.
     pub fn is_awaited(&self) -> bool {
         let is_told = |why: &Why| why.is_of_the_disk() || why.leads_to_silence();

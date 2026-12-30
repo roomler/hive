@@ -23,6 +23,11 @@
 //! A job that met such a folder in any other way fails, and the store takes back what it wrote ([`JobDoor::is_known`]).
 //! So nothing in the log rests on a folder of which nobody knows.
 //!
+//! **A folder that answers holds nothing up for a tick.** The first look at a new transcript leaves it, as nobody asked for its
+//! folder before. So the importer waits a moment for the disk after a tick that left something, on its own thread, and ticks
+//! once more where that was enough ([`Leaving::takes_soon`]). Such a look counts for none of the looks by which something is
+//! forgotten, as those stand for time.
+//!
 //! **What was left is asked for in each pass of the drain** ([`Leaving::asks_again`]). An answer counts for a minute, and the
 //! importer asks for a transcript that rests once in twelve of its ticks, which take a minute and what each of them did. If
 //! nobody asked in between, the answer to its last look would be too old at each look, and the transcript would never be read. So
@@ -30,10 +35,12 @@
 //! ends too where no look of the importer came to them for [`FORGOTTEN_AFTER`] looks, as their file is gone or is not read any
 //! more. Where it comes back, the first look asks anew.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use hive_api::contract::views::{SessionThatWaits, SessionsThatWait, WAIT_MOST};
 use hive_core::event::Event;
@@ -81,8 +88,12 @@ pub(super) struct Folders {
 /// All that was left, and what the looks of the importer count.
 #[derive(Default)]
 struct AllLeft {
-    /// One for a look that was cut short, and [`CUT_SHORT`] for any other.
+    /// One for a look that was cut short, none for one that follows another at once, and [`CUT_SHORT`] for any other.
     looks: u64,
+    /// Whether the next look follows the last one at once ([`Leaving::takes_soon`]).
+    is_next_at_once: bool,
+    /// What they counted before the last one, which is the `looked` of each file that it came to.
+    last: u64,
     /// By the number of its first line, with which the files of several may begin.
     of: HashMap<u64, Vec<Left>>,
     /// How many files were left so far.
@@ -192,7 +203,12 @@ impl AllLeft {
     /// Notes that the importer looked at its transcripts, at all but where the look `is_cut`, and forgets what it did not come to for
     /// long.
     fn looked(&mut self, is_cut: bool) {
-        self.looks += if is_cut { 1 } else { CUT_SHORT };
+        self.last = self.looks;
+        self.looks += match (std::mem::take(&mut self.is_next_at_once), is_cut) {
+            (true, _) => 0,
+            (false, true) => 1,
+            (false, false) => CUT_SHORT,
+        };
         let looks = self.looks;
         let is_forgotten = |left: &mut Left| left.looked + FORGOTTEN_AFTER * CUT_SHORT <= looks;
         let all = self.of.values_mut();
@@ -252,9 +268,12 @@ impl Leaving {
             left.looked = looks;
             left.clone()
         });
-        let Some(left) = left else {
-            return false;
-        };
+        drop(all);
+        left.is_some_and(|left| self.leaves_again(&left))
+    }
+
+    fn leaves_again(&self, left: &Left) -> bool {
+        let all = lock(&self.folders.left);
         let before = all.stands_before(Some(left.place), &left.seen);
         drop(all);
         let viewed = lock(&self.viewed);
@@ -267,6 +286,54 @@ impl Leaving {
         };
         self.folders
             .wait_for_one(&left.seen, &before, &of, &left.filed)
+    }
+
+    /// Whether something that the last look of the importer left would be taken now. It waits for the disk until each folder of
+    /// that answered, for as long as `within` says at most, and not at all for one that is known to give no answer. Where it is so,
+    /// the importer looks again at once.
+    pub fn takes_soon(&self, within: Duration) -> bool {
+        let all = lock(&self.folders.left);
+        let of_the_last = |left: &&Left| left.looked == all.last;
+        let left: Vec<Left> = all
+            .of
+            .values()
+            .flatten()
+            .filter(of_the_last)
+            .cloned()
+            .collect();
+        drop(all);
+        // Many sessions work in one folder. What was read before the last of them began counts for none, as in a job.
+        let mut folders: HashMap<Reported, Option<Timestamp>> = HashMap::new();
+        for left in &left {
+            for folder in left.seen.iter().filter_map(|seen| here(seen, self.node)) {
+                let since = folders.entry(left.through.as_reported(folder)).or_default();
+                *since = (*since).max(left.through.began(folder));
+            }
+        }
+        let picture = &self.folders.picture;
+        let folders = RefCell::new(folders);
+        picture.until((picture.now(), within), || {
+            let mut awaited = None;
+            // Each is asked for, as its checkouts are looked for only once it is known itself. One that is known is asked for once.
+            folders.borrow_mut().retain(|folder, since| {
+                let known = picture.reported_or_not(folder, *since).map(drop);
+                let known = known.and_then(|()| match &self.checkouts {
+                    Some(checkouts) => checkouts.is_known(folder, *since),
+                    None => Ok(()),
+                });
+                let Err(unread) = known else {
+                    return false;
+                };
+                if unread.may_come() {
+                    awaited = Some(unread);
+                }
+                true
+            });
+            awaited.map_or(Ok(()), Err)
+        });
+        let takes = left.iter().any(|left| !self.leaves_again(left));
+        lock(&self.folders.left).is_next_at_once = takes;
+        takes
     }
 
     /// Begins a pass of the picture, as no scan goes by it: what the last pass was asked is read anew, and what nobody asks for

@@ -1424,6 +1424,28 @@ fn a_file_keeps_its_place_while_the_looks_are_cut_short() {
     assert!(node.imports_lines(&second), "{RULES}");
 }
 
+/// One folder hangs. Beside it many files are taken one after the other, each by a look of the importer that follows at once, and
+/// none of these comes to the file that rests. It is not forgotten by them, however many they are.
+#[test]
+fn looks_that_follow_at_once_let_no_file_be_forgotten() {
+    let mut node = Node::new(Some(Does::Hangs));
+    let own = format!("{}\n", Node::line_in(AWAY)).into_bytes();
+    let other = format!("{}\n", Node::line_of(OTHER, HERE)).into_bytes();
+    assert!(!node.imports(), "{RULES}");
+    assert!(!node.imports_lines(&other), "{RULES}");
+    node.case.is_back(HERE);
+    let leaving = node.hub.hub.leaving().expect("the hub has a picture");
+    for _ in 0..3 * FORGOTTEN_AFTER {
+        leaving.leaves(&other);
+        looks(&mut node, 1);
+        assert!(leaving.takes_soon(Duration::ZERO), "{RULES}");
+    }
+    assert!(leaving.leaves(&own), "it is known still: {RULES}");
+    // The first of these follows at once.
+    looks(&mut node, 1 + FORGOTTEN_AFTER);
+    assert!(!leaving.leaves(&own), "its file is gone: {RULES}");
+}
+
 /// The file of the session is written anew while it is left, with fewer lines than before. It keeps its place, and waits for nothing
 /// of what stood in it.
 #[test]
