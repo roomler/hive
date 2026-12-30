@@ -19,6 +19,8 @@ struct Case {
     launch: Value,
     /// The ends so far.
     ends: u16,
+    /// The brief of the launch, where the part names it.
+    brief: Option<BodyRef>,
 }
 
 impl Case {
@@ -48,6 +50,7 @@ impl Case {
             clock,
             launch,
             ends: 0,
+            brief: None,
         }
     }
 
@@ -395,6 +398,7 @@ fn nothing_is_written_of_a_stop_or_a_launch_that_the_log_does_not_hold() {
     post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
     let launch = of_kind(&hubbed, "session.started").remove(0);
     let mut case = Case {
+        brief: None,
         hubbed,
         clock,
         launch,
@@ -637,4 +641,5 @@ fn a_session_whose_stop_failed_is_held_by_its_rules_and_asks_the_person_all_the_
     }
 }
 
+mod unbriefed;
 mod uninterrupted;

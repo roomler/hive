@@ -408,6 +408,7 @@ fn nothing_is_written_of_an_interrupt_that_is_over_or_that_nobody_recorded() {
                 hubbed,
                 clock,
                 ends: 0,
+                brief: None,
             };
         }
         let mut interrupt = case.interrupts();

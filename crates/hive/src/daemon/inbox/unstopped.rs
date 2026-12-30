@@ -269,6 +269,11 @@ impl Ends {
             .collect()
     }
 
+    /// Whether Hive launched the session and an end of it stands.
+    pub(super) fn is_over(&self) -> bool {
+        self.launched && self.stands
+    }
+
     /// Whether Hive launched the session, the log holds its interrupt `interrupt`, and no turn of it and no end came
     /// after that.
     pub(super) fn may_go_on(&self, interrupt: EventId) -> bool {

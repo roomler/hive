@@ -162,6 +162,7 @@ use super::hub::{Hub, NotWritten, with_the_log_followed, with_the_turn};
 use super::inbox::send::HeldSessions;
 use super::inbox::sender::Sender;
 use super::inbox::serve::Shown;
+use super::inbox::unbriefed::NotBriefed;
 use super::inbox::uninterrupted::NotInterrupted;
 use super::inbox::unstopped::{NotStopped, Still};
 use super::live::OwnReader;
@@ -794,6 +795,17 @@ pub trait Write: Send + Sync {
         Ok(())
     }
 
+    /// Says that a session which Hive launched never had its brief, since the daemon ended first, and that Hive ended it
+    /// (`inbox/unbriefed.rs`), and the person has an item about it. A writer that serves no hub keeps nothing.
+    ///
+    /// # Errors
+    ///
+    /// Why what it wrote is not kept.
+    fn not_briefed(&self, told: NotBriefed) -> Result<(), NotWritten> {
+        let _ = told;
+        Ok(())
+    }
+
     /// Takes away each item about an interrupt of `session`, a session of `agent`, that waits, once `cause` records a
     /// later one that reached it. A writer that serves no hub keeps nothing.
     ///
@@ -1150,6 +1162,12 @@ where
 
     fn not_interrupted(&self, told: NotInterrupted) -> Result<(), NotWritten> {
         let tell = |hub: &mut Hub<S>| hub.not_interrupted(told);
+        let waiting = with_the_turn(&self.0, |_| false, tell)?;
+        with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)
+    }
+
+    fn not_briefed(&self, told: NotBriefed) -> Result<(), NotWritten> {
+        let tell = |hub: &mut Hub<S>| hub.not_briefed(told);
         let waiting = with_the_turn(&self.0, |_| false, tell)?;
         with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)
     }
