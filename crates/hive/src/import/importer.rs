@@ -89,6 +89,9 @@
 //! The judgements keep the answer of their look over the accounts of the user database for
 //! [`PROGRESS_TICKS`] ticks ([`folders::Looks`]), so that a tick makes no look for each folder.
 //!
+//! These counts stand for time, a tick for each [`TICK`]. So a look that follows a tick with no pause between the two, as
+//! the keeper takes now what it left on it, is asked for as one that counts for no tick ([`Importer::look_again`]).
+//!
 //! # The read
 //!
 //! The walk gives each transcript with its identity and its length. A transcript whose length did
@@ -648,17 +651,32 @@ impl Importer {
         ticked
     }
 
+    /// One more look at every transcript right behind a tick. It does all that a tick does and counts for none, however many of
+    /// them follow one another: a transcript that was left rests no sooner by it, no progress is due sooner, and the answers of the
+    /// looks over the accounts hold as long as they do without it.
+    pub fn look_again(&mut self, keep: &mut dyn Keep) -> Ticked {
+        let looks = std::mem::take(&mut self.looks);
+        let ticked = self.look_by(keep, &looks);
+        self.looks = looks;
+        ticked
+    }
+
     /// One look at every transcript of the folders on the list, by the judgement that `judge`
     /// gives: every listed folder is walked before any transcript is read.
     pub(super) fn tick_by(&mut self, keep: &mut dyn Keep, judge: &dyn Judge) -> Ticked {
+        self.ticks += 1;
+        self.look_by(keep, judge)
+    }
+
+    /// The same, which counts for no tick.
+    fn look_by(&mut self, keep: &mut dyn Keep, judge: &dyn Judge) -> Ticked {
         let mut ticked = self.look(keep, judge);
         ticked.left = self.left.keys().cloned().collect();
         ticked
     }
 
-    /// The look of [`Importer::tick_by`], which says all that it did but what is left.
+    /// The look of [`Importer::look_by`], which says all that it did but what is left.
     fn look(&mut self, keep: &mut dyn Keep, judge: &dyn Judge) -> Ticked {
-        self.ticks += 1;
         let mut ticked = Ticked::default();
         let listed = match folders::listed(&self.home, self.harness) {
             Ok(listed) => {
@@ -2922,6 +2940,60 @@ mod tests {
         }
     }
 
+    /// Many looks follow a tick at once. Each asks for what the keeper left, and none counts for the minute after which that rests:
+    /// each tick of the minute asks for it still, and from then on one in a minute.
+    #[test]
+    fn a_look_behind_a_tick_brings_no_rest_nearer() {
+        let (home, paths) = followed("import-importer-again", 1);
+        std::fs::write(&paths[0], line(&paths[0], "")).unwrap();
+        let mut keep = Asked::new(&|_| Err(NotNow.into()));
+        let mut importer =
+            Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+        importer.tick(&mut keep);
+        for look in 1..=3 * HEAD_TICKS {
+            let ticked = importer.look_again(&mut keep);
+            assert!(ticked.left.contains(&key_of(&paths[0])), "{ticked:?}");
+            assert_eq!(keep.asked as u64, 1 + look);
+        }
+        let mut asks = || {
+            let before = keep.asked;
+            importer.tick(&mut keep);
+            keep.asked - before
+        };
+        for tick in 1..HEAD_TICKS {
+            assert_eq!(asks(), 1, "tick {tick}");
+        }
+        let of_a_minute: usize = (0..HEAD_TICKS).map(|_| asks()).sum();
+        assert_eq!(of_a_minute, 1, "it rests");
+    }
+
+    /// Many looks follow a tick at once while a transcript grows. Its progress comes to the log no sooner by them.
+    #[test]
+    fn a_look_behind_a_tick_brings_no_progress_nearer() {
+        let (home, paths) = followed("import-importer-again-progress", 1);
+        let path = &paths[0];
+        let grows = |n: u64| append(path, &line(path, &format!(",\"n\":{n}")));
+        std::fs::write(path, line(path, "")).unwrap();
+        let mut keep = Asked::new(&|_| Ok(()));
+        let mut importer =
+            Importer::start(home.folder(), "claude-code", no_resume, &mut keep).unwrap();
+        importer.tick(&mut keep);
+        grows(0);
+        importer.tick(&mut keep);
+        importer.tick(&mut keep);
+        assert_eq!(keep.bodies.len(), 2, "it was read to its end once");
+        for n in 1..=2 * PROGRESS_TICKS {
+            grows(n);
+            assert_eq!(importer.look_again(&mut keep).parts, 1);
+        }
+        assert_eq!(keep.bodies.len(), 2);
+        let ticks = (1..=2 * PROGRESS_TICKS).find(|_| {
+            importer.tick(&mut keep);
+            keep.bodies.len() == 3
+        });
+        assert_eq!(ticks, Some(PROGRESS_TICKS));
+    }
+
     /// A file that was written again in place with the same length is known by its head alone. Once the keeper left it, each
     /// tick finds it so and asks for it, as for any other.
     #[test]
@@ -4319,9 +4391,12 @@ mod tests {
         let ticked = importer.tick(&mut kept);
         assert_eq!((ticked.parts, ticked.said), (2, Vec::<String>::new()));
         assert_eq!(looked(), 1, "the two folders of one group make one look");
+        // A look right behind a tick makes none either, and brings the next one no nearer.
         for _ in 1..PROGRESS_TICKS {
+            assert_eq!(importer.look_again(&mut kept).said, Vec::<String>::new());
             assert_eq!(importer.tick(&mut kept).said, Vec::<String>::new());
         }
+        assert_eq!(importer.look_again(&mut kept).said, Vec::<String>::new());
         assert_eq!(looked(), 1, "the other ticks of the minute make no look");
         assert_eq!(importer.tick(&mut kept).said, Vec::<String>::new());
         assert_eq!(looked(), 2, "the first tick after the minute looks again");
