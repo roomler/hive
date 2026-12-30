@@ -92,6 +92,14 @@ pub trait Extension: Sync {
         None
     }
 
+    /// Whether `said`, which it gave for what it read, says that what the call was for failed after the daemon took it.
+    /// The sentence then stands in the place of what was said under that name before, and as that of a refusal does:
+    /// the person has to see to it.
+    fn has_failed(&self, said: &Said) -> bool {
+        let _ = said;
+        false
+    }
+
     /// Where it keeps words that the person wrote and that were not sent, as it follows "What you wrote", or
     /// `None` where it keeps none. They are lost when Hive leaves, and a person who quits is told so once.
     fn holds_words(&self) -> Option<&'static str> {
