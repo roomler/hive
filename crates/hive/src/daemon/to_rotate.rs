@@ -1,6 +1,6 @@
 //! The secrets that a person has to rotate, for `GET /v1/installation` (`SanitizerState::rotate`): each handle that an
-//! event `secret.passed` names, until an event `secret.rotated` or `secret.removed` of the handle on
-//! the same node.
+//! event `secret.passed` or `secret.exposed` names, until an event `secret.rotated` or `secret.removed` of the handle on
+//! the same node. The one says that the value went into what had passed, the other that a model read it.
 //!
 //! The sanitizer still finds the value of a handle that was removed. Nobody can rotate that one, since the vault holds it no
 //! more, so what is found of it opens nothing until an event says that the vault holds the handle again. That is one
@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hive_api::contract::views::{ROTATE_MOST, SecretToRotate, SecretsToRotate};
-use hive_core::event::secret::Unchecked;
+use hive_core::event::secret::{Exposed, Unchecked};
 use hive_core::event::{Data, EventId, ReadEvent};
 use hive_core::handle::{Handle, SecretRef};
 use hive_core::id::NodeId;
@@ -34,6 +34,7 @@ mod tests;
 /// The kinds that [`ToRotate`] reads.
 const KINDS: &[&str] = &[
     "secret.passed",
+    "secret.exposed",
     "secret.stored",
     "secret.rotated",
     "secret.scoped",
@@ -83,6 +84,14 @@ impl ToRotate {
                 ..
             }) => {
                 self.begins(handle, node, *holds);
+                true
+            }
+            // What the model read is masked before it is stored, so no event holds it.
+            Data::SecretExposed(Exposed {
+                secret: SecretRef::Handle { handle },
+                ..
+            }) => {
+                self.begins(handle, node, None);
                 true
             }
             Data::SecretStored(kept) => self.holds(&kept.handle, node),
@@ -135,7 +144,7 @@ impl Projection for ToRotate {
     }
 
     fn version(&self) -> u32 {
-        1
+        2
     }
 
     fn reads(&self) -> Reads {
