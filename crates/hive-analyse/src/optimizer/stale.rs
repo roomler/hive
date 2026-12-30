@@ -155,7 +155,8 @@ pub(super) fn find(opening: &Opening<'_>) -> Vec<Fault> {
         let Owner::Project(project) = layer.owner else {
             continue;
         };
-        let Some(repository) = opening.repositories.get(&project) else {
+        let of = (project, layer.repository.clone());
+        let Some(repository) = opening.repositories.get(&of) else {
             continue;
         };
         for (lines, reference) in references(layer) {
@@ -389,7 +390,7 @@ mod tests {
         let repository: &dyn Repository = repository;
         let found = find(&Opening {
             layers: &layers,
-            repositories: BTreeMap::from([(id(1), repository)]),
+            repositories: BTreeMap::from([((id(1), None), repository)]),
             ..Opening::default()
         });
         let read = found.into_iter().map(|fault| {
@@ -526,7 +527,7 @@ mod tests {
         let repository: &dyn Repository = &made;
         let found = find(&Opening {
             layers: &layers,
-            repositories: BTreeMap::from([(id(1), repository)]),
+            repositories: BTreeMap::from([((id(1), None), repository)]),
             ..Opening::default()
         });
         assert_eq!(found, []);

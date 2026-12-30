@@ -125,6 +125,7 @@ pub mod parts;
 pub mod paths;
 pub mod picture;
 pub mod placing;
+pub mod proposals;
 pub mod quiet;
 pub mod readings;
 pub mod router;

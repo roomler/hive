@@ -103,9 +103,15 @@ fn place(opening: &Opening<'_>, place: &Place) -> String {
     } else {
         format!("lines {} to {}", place.first + 1, place.end)
     };
+    // Which repository it is says something only where the project has more than one.
+    let of_project = |(project, _): &&(_, _)| Owner::Project(*project) == layer.owner;
+    let several = opening.repositories.keys().filter(of_project).count() > 1;
+    let within = layer.repository.as_ref().filter(|_| several);
+    let within = within.map(|name| format!(" in the repository {name}"));
     format!(
-        "{lines} of {} of {}",
+        "{lines} of {}{} of {}",
         layer.path,
+        within.unwrap_or_default(),
         owner(opening, layer.owner)
     )
 }

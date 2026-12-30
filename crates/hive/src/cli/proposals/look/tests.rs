@@ -1,0 +1,309 @@
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use hive_analyse::optimizer::git::Git;
+use hive_testkit::runner::home::Home;
+
+use super::{Around, Places, USAGE, look};
+use crate::daemon::sources::SystemClock;
+use crate::sanitizer::HomeSanitizer;
+
+/// A person with a home, a folder of the harness and one repository, `shop`.
+struct Desk(Home);
+
+impl Desk {
+    fn new() -> Self {
+        let desk = Self(Home::new("look").expect("a folder"));
+        for folder in ["home", "harness", "person", "shop/.hive"] {
+            std::fs::create_dir_all(desk.at(folder)).expect("a folder");
+        }
+        let settings = "[user]\n\tname = Ada\n\temail = ada@example.com\n";
+        std::fs::write(desk.at("settings"), settings).expect("the settings");
+        desk.write(
+            "shop/.hive/project.toml",
+            "id = \"019a3c00-0000-7000-8000-000000000006\"\nname = \"shop\"\n",
+        );
+        desk.git(&["init", "-q", "-b", "main"]);
+        desk
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        self.0.folder().join(path)
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let at = self.at(path);
+        std::fs::create_dir_all(at.parent().expect("a folder")).expect("a folder");
+        std::fs::write(at, text).expect("a file");
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        self.git_in("shop", args)
+    }
+
+    fn git_in(&self, folder: &str, args: &[&str]) -> String {
+        let mut command = std::process::Command::new("git");
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().to_uppercase().starts_with("GIT_") {
+                command.env_remove(name);
+            }
+        }
+        let ran = command
+            .args(args)
+            .current_dir(self.at(folder))
+            .env("GIT_CONFIG_GLOBAL", self.at("settings"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git starts");
+        let said = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "git {args:?}: {said}");
+        String::from_utf8(ran.stdout).expect("git prints text")
+    }
+
+    fn commit(&self) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", "As it stands"]);
+    }
+
+    /// The command from the folder of the repository: its code, its output and its errors.
+    fn looks(&self, words: &[&str]) -> (ExitCode, String, String) {
+        let settings = self.at("settings");
+        let git = |folder: &Path| {
+            Git::new(folder)
+                .with("GIT_CONFIG_GLOBAL", &settings)
+                .with("GIT_CONFIG_NOSYSTEM", "1")
+        };
+        let (home, person, harness) = (self.at("home"), self.at("person"), self.at("harness"));
+        let sanitizer = HomeSanitizer::of(&home, Arc::new(SystemClock));
+        sanitizer.ready();
+        let around = Around {
+            home: &home,
+            harness: Some(&harness),
+            sanitizer: &sanitizer,
+            git: &git,
+        };
+        let here = self.at("shop");
+        let from = Places {
+            person: Some(&person),
+            here: Some(&here),
+        };
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = look(&around, &from, words, &mut output, &mut errors);
+        let text = |bytes| String::from_utf8(bytes).expect("text");
+        (code, text(output), text(errors))
+    }
+}
+
+/// The exit code has no equality of its own.
+fn same(one: ExitCode, two: ExitCode) -> bool {
+    format!("{one:?}") == format!("{two:?}")
+}
+
+/// A desk whose repository names a file that was renamed, and says one thing twice.
+fn seeded() -> Desk {
+    let desk = Desk::new();
+    desk.write("shop/src/list.rs", "pub fn sort() {}\n");
+    desk.write(
+        "shop/AGENTS.md",
+        "# Shop\n\n- Read `src/list.rs` before you sort the items.\n- Ask before you delete a file.\n- Say what you ran.\n- Ask before you delete a file.\n",
+    );
+    desk.commit();
+    desk.git(&["mv", "src/list.rs", "src/items.rs"]);
+    desk.commit();
+    desk
+}
+
+#[test]
+fn each_fault_is_told_and_nothing_is_written() {
+    let desk = seeded();
+    let before = (
+        desk.git(&["rev-parse", "HEAD"]),
+        desk.git(&["count-objects", "-v"]),
+    );
+    let (code, output, errors) = desk.looks(&[]);
+    assert!(same(code, ExitCode::SUCCESS), "{errors}");
+    assert_eq!(errors, "");
+    for said in [
+        "Looked through 1 instruction file and found 2 things to look at.",
+        "`src/items.rs`",
+        "AGENTS.md",
+        "Hive can propose a change for it.",
+        "Nothing was written.",
+    ] {
+        assert!(output.contains(said), "{said:?} is not in:\n{output}");
+    }
+    assert_eq!(
+        desk.git(&["status", "--porcelain"]),
+        "",
+        "the working copy stays"
+    );
+    let after = (
+        desk.git(&["rev-parse", "HEAD"]),
+        desk.git(&["count-objects", "-v"]),
+    );
+    assert_eq!(after, before, "no commit and no object is made");
+    let home = std::fs::read_dir(desk.at("home")).expect("the home");
+    assert_eq!(home.count(), 0, "the home stays empty");
+}
+
+#[test]
+fn a_clean_repository_and_no_repository_give_nothing() {
+    let desk = Desk::new();
+    desk.write("shop/AGENTS.md", "# Shop\n\n- Say what you ran.\n");
+    desk.commit();
+    let (code, output, _) = desk.looks(&[]);
+    assert!(same(code, ExitCode::SUCCESS));
+    assert!(
+        output.starts_with("Looked through 1 instruction file and found nothing."),
+        "{output}"
+    );
+    // What git does not track no other session of the project loads.
+    desk.write(
+        "shop/notes/AGENTS.md",
+        "- Say what you ran.\n- Say what you ran.\n",
+    );
+    assert!(
+        desk.looks(&[])
+            .1
+            .starts_with("Looked through 1 instruction file and found nothing.")
+    );
+}
+
+#[test]
+fn the_persons_own_file_is_read_beside_those_of_the_project() {
+    let desk = Desk::new();
+    desk.write(
+        "shop/CLAUDE.md",
+        "# Shop\n\n- Ask before you delete a file.\n",
+    );
+    desk.commit();
+    desk.write(
+        "harness/CLAUDE.md",
+        "# Mine\n\n- Ask before you delete a file.\n",
+    );
+    let (_, output, errors) = desk.looks(&[]);
+    assert!(
+        output.starts_with("Looked through 2 instruction files and found 1 thing"),
+        "{output}{errors}"
+    );
+}
+
+/// A worktree shares the folder of git, and a clone the first commit alone.
+#[test]
+fn a_second_checkout_of_a_repository_is_not_looked_through() {
+    let desk = Desk::new();
+    desk.write("shop/AGENTS.md", "# Shop\n\n- Say what you ran.\n");
+    desk.commit();
+    desk.git(&["worktree", "add", "-q", "-b", "beside", "../beside"]);
+    desk.git(&["clone", "-q", ".", "../copy"]);
+    desk.write("copy/more", "More\n");
+    desk.git_in("copy", &["add", "-A"]);
+    desk.git_in("copy", &["commit", "-q", "-m", "More"]);
+    // A history that it took in since does not make it another repository.
+    desk.git_in("copy", &["switch", "-q", "--orphan", "notes"]);
+    desk.git_in("copy", &["commit", "-q", "--allow-empty", "-m", "Notes"]);
+    desk.git_in("copy", &["switch", "-q", "main"]);
+    let merge = ["merge", "-q", "--allow-unrelated-histories"];
+    let notes = ["-m", "The notes", "notes"];
+    desk.git_in("copy", &[&merge[..], &notes].concat());
+    // A worktree without a commit in common, as one for pages has none.
+    desk.git(&["worktree", "add", "-q", "--detach", "../apart"]);
+    desk.git_in("apart", &["switch", "-q", "--orphan", "pages"]);
+    desk.write(
+        "apart/.hive/project.toml",
+        &std::fs::read_to_string(desk.at("shop/.hive/project.toml")).expect("the project"),
+    );
+    desk.git_in("apart", &["add", "-A"]);
+    desk.git_in("apart", &["commit", "-q", "-m", "Pages"]);
+    for other in ["beside", "copy", "apart"] {
+        let (code, output, errors) = desk.looks(&[".", &format!("../{other}")]);
+        assert!(same(code, ExitCode::FAILURE), "{other}");
+        assert!(
+            output.starts_with("Looked through 1 instruction file and found nothing."),
+            "{other}: {output}"
+        );
+        let said = format!("{other}: another checkout of its repository was looked through.");
+        assert!(errors.contains(&said), "{errors}");
+    }
+}
+
+/// One project can have several repositories, and no session in one loads the files of another.
+#[test]
+fn another_repository_of_a_project_is_looked_through_and_named() {
+    let desk = seeded();
+    let project = std::fs::read_to_string(desk.at("shop/.hive/project.toml")).expect("it reads");
+    for folder in ["pages", "old/shop"] {
+        desk.write(&format!("{folder}/.hive/project.toml"), &project);
+        desk.write(&format!("{folder}/src/look.css"), "a {}\n");
+        desk.write(
+            &format!("{folder}/AGENTS.md"),
+            "# Pages\n\n- Read `src/look.css` before you change a page.\n- Ask before you delete a file.\n",
+        );
+        let git = |args: &[&str]| desk.git_in(folder, args);
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", folder]);
+        git(&["mv", "src/look.css", "src/page.css"]);
+        git(&["commit", "-q", "-m", "Another name"]);
+    }
+    // It took in the history of the first, and is another repository still.
+    desk.git_in("pages", &["fetch", "-q", "../shop", "main"]);
+    let merge = ["merge", "-q", "-s", "ours", "--allow-unrelated-histories"];
+    desk.git_in(
+        "pages",
+        &[&merge[..], &["-m", "The shop", "FETCH_HEAD"]].concat(),
+    );
+
+    // The second of two folders with one name is named by its whole path.
+    for (words, pages) in [
+        (["../pages", "."], "pages"),
+        ([".", "../pages"], "pages"),
+        ([".", "../old/shop"], "/old/shop"),
+    ] {
+        let (code, output, errors) = desk.looks(&words);
+        assert!(same(code, ExitCode::SUCCESS), "{errors}");
+        assert!(
+            output.starts_with("Looked through 2 instruction files and found 3 things"),
+            "a rule of both repeats nothing: {output}"
+        );
+        for (file, name) in [("src/look.css", pages), ("src/list.rs", "shop")] {
+            let line = output.lines().find(|line| line.contains(file));
+            let line = line.unwrap_or_else(|| panic!("{file} is not in:\n{output}"));
+            let said = line.split_once(" of AGENTS.md in the repository ");
+            let said = said.and_then(|(_, behind)| behind.split_once(" of the project shop"));
+            let said = said.map(|(said, _)| said.replace('\\', "/"));
+            let is_so = |said: &str| said == name || (name == "/old/shop" && said.ends_with(name));
+            assert!(said.is_some_and(|said| is_so(&said)), "{line}");
+        }
+    }
+    // Alone it needs no name.
+    let (_, output, _) = desk.looks(&["../pages"]);
+    assert!(
+        output.contains("of AGENTS.md of the project shop"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_wrong_word_and_a_wrong_folder_end_with_2_and_a_file_that_does_not_read_with_1() {
+    let desk = seeded();
+    let (code, output, errors) = desk.looks(&["--all"]);
+    assert!(same(code, ExitCode::from(2)));
+    assert_eq!((&*output, &*errors), ("", USAGE));
+    for wrong in ["no-such-folder", "../person"] {
+        let (code, output, errors) = desk.looks(&[".", wrong]);
+        assert!(same(code, ExitCode::from(2)), "{wrong}");
+        assert!(output.is_empty() && errors.contains(wrong), "{errors}");
+    }
+    // One repository named twice is looked through once.
+    let (_, output, _) = desk.looks(&[".", "src"]);
+    assert!(
+        output.starts_with("Looked through 1 instruction file "),
+        "{output}"
+    );
+    std::fs::write(desk.at("shop/AGENTS.md"), [0xff, 0xfe, 0x00]).expect("a file");
+    let (code, _, errors) = desk.looks(&[]);
+    assert!(same(code, ExitCode::FAILURE));
+    assert!(errors.contains("AGENTS.md: it is no text"), "{errors}");
+}

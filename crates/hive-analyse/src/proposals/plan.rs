@@ -386,7 +386,7 @@ mod tests {
         let opening = Opening {
             layers,
             projects,
-            repositories: projects.iter().map(|one| (one.id, lost)).collect(),
+            repositories: projects.iter().map(|one| ((one.id, None), lost)).collect(),
             ..Opening::default()
         };
         let faults = find(&opening);

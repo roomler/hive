@@ -109,6 +109,7 @@ pub const COMMANDS: &[Command] = &[
     answer::COMMAND,
     transcript::COMMAND,
     tasks::COMMAND,
+    proposals::COMMAND,
     DAEMON,
     TUI,
     OPEN,
