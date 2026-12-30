@@ -15,6 +15,21 @@
 //!   ids and no event with a made id comes twice;
 //! - a file that is gone keeps its progress: a file renamed and renamed back goes on where it was.
 //!
+//! # The sessions beside the list
+//!
+//! The daemon may name sessions whose transcripts the importer follows also where their folder is not on
+//! the list ([`Importer::follow_alone`]): those that Hive launched, each with the folder of the
+//! transcripts of its profile. Of such a folder the walk gives the files of these sessions and of their
+//! workers, and of no other ([`walk::alone`]), and all that this page says of a transcript holds for them: the judgements,
+//! the marks and the read. Where the folder is on the list, the list decides. What such a folder keeps
+//! back is said of its sessions and their workers alone, so nothing of it makes the importer unsure of another
+//! session. A folder that is not there yet is made by the harness, and is said of nobody. The daemon also
+//! names each folder there that does not open or list, as one of these sessions may lie in it.
+//!
+//! The walk passes over everything else there. So where such a folder is marked, it keeps its mark as long as
+//! something was passed over under it: the walk of the list hands it on once the folder is listed. Until then
+//! each file that is new in it is held back as far as the first look at it finds it written.
+//!
 //! # The progress in the log
 //!
 //! The importer writes the event `import.progressed` of a transcript only where its position
@@ -292,6 +307,7 @@ use std::time::Duration;
 use hive_adapter::{Observed, Resume};
 use hive_claude::transcript::file::{self, Of};
 use hive_core::clock::Clock;
+use hive_core::id::ExternalId;
 use hive_core::time::Timestamp;
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -463,6 +479,9 @@ pub struct Ticked {
 pub struct Importer {
     /// The home, which holds the list of folders.
     home: PathBuf,
+    /// The sessions that are followed beside the list, by the folder of their transcripts (the module
+    /// doc, The sessions beside the list).
+    alone: BTreeMap<PathBuf, BTreeSet<ExternalId>>,
     /// The harness.
     harness: &'static str,
     /// The resume with which a file that was cut or replaced is read again, from the resume of the
@@ -557,6 +576,7 @@ impl Importer {
         };
         Ok(Self {
             home: home.to_owned(),
+            alone: BTreeMap::new(),
             harness,
             again,
             progressed,
@@ -602,6 +622,12 @@ impl Importer {
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Follows from the next tick on the transcripts of these sessions as well, each set by the folder of
+    /// its transcripts, in the place of those named before (the module doc, The sessions beside the list).
+    pub fn follow_alone(&mut self, alone: BTreeMap<PathBuf, BTreeSet<ExternalId>>) {
+        self.alone = alone;
     }
 
     /// The progress of each transcript as the importer holds it.
@@ -654,6 +680,19 @@ impl Importer {
                 return ticked;
             }
         };
+        // The sessions beside the list, whose folders are walked behind those of the list.
+        let beside: BTreeMap<PathBuf, BTreeSet<ExternalId>> = (self.alone.iter())
+            .filter(|(folder, _)| !listed.contains(folder))
+            .map(|(folder, sessions)| (folder.clone(), sessions.clone()))
+            .collect();
+        let mut listed: Vec<(PathBuf, Option<&BTreeSet<ExternalId>>)> =
+            listed.into_iter().map(|folder| (folder, None)).collect();
+        listed.extend((beside.iter()).map(|(folder, only)| (folder.clone(), Some(only))));
+        // What is said of them where their folder keeps them back, by their keys, the folders under
+        // which their walk passed something over, and those that a walk of the list entered.
+        let mut kept_back: BTreeMap<String, Finding> = BTreeMap::new();
+        let mut passed_over: BTreeSet<Identity> = BTreeSet::new();
+        let mut entered_listed: BTreeSet<Identity> = BTreeSet::new();
         // 1. The walk of every listed folder, before any read, under the marks that the tick
         // begins with; a refused folder that the user or the system owns is marked, and so is a
         // transcript that does not open, with each session bound to it.
@@ -673,18 +712,30 @@ impl Importer {
         let mut unsure = false;
         // The folders that another program holds and that the tick waits for.
         let mut waited: BTreeSet<Identity> = BTreeSet::new();
+        // Whether one of these lies under a folder of the list.
+        let mut waits_listed = false;
         // Their paths, since another folder may stand there than the one that the importer knows.
         let mut waited_at: Vec<PathBuf> = Vec::new();
         // The listed folders that are away or did not read.
         let mut away: Vec<PathBuf> = Vec::new();
         // No look comes to what lies under a folder that is off the list.
-        self.let_go(|_, holding| !listed.contains(&holding.listed));
-        for folder in listed {
+        self.let_go(|_, holding| !listed.iter().any(|(folder, _)| *folder == holding.listed));
+        for (folder, only) in listed {
             if wanting.is_some() {
                 break;
             }
             let topic = format!("folder {}", folder.display());
-            let looked = walk::listed(&folder, judge, walk::Judged::AtTheRead, &marked);
+            let looked = match only {
+                None => walk::listed(&folder, judge, walk::Judged::AtTheRead, &marked),
+                Some(only) => walk::alone(&folder, only, judge, &marked),
+            };
+            let of = is_for(only.is_some());
+            // Says `finding` of the sessions of a folder beside the list, and gives whether it is one.
+            let mut keeps_back = |finding: Finding| {
+                let keys = (only.into_iter().flatten()).map(|session| session.as_str().to_owned());
+                kept_back.extend(keys.map(|key| (key, finding.clone())));
+                only.is_some()
+            };
             self.adopt(&looked);
             match looked {
                 Looked::Wanting(error) => wanting = Some(error),
@@ -701,6 +752,7 @@ impl Importer {
                                 &mut ticked,
                             ) {
                                 waited.insert(identity);
+                                waits_listed |= !keeps_back(Finding::NotLooked);
                                 waited_at.push(under.path);
                                 // A marked folder over it keeps its mark.
                                 refused_under.push(under.above);
@@ -710,7 +762,11 @@ impl Importer {
                         }
                         walked.refused.push(under);
                     }
-                    unsure |= !walked.refused.is_empty();
+                    unsure |= !walked.refused.is_empty() && !keeps_back(Finding::NotSure);
+                    if only.is_none() {
+                        entered_listed.extend(walked.entered.iter().copied());
+                    }
+                    passed_over.extend(walked.passed_over.iter().copied());
                     entered.extend(walked.entered.iter().copied());
                     for under in &walked.refused {
                         refused_under.push(under.above.clone());
@@ -745,12 +801,13 @@ impl Importer {
                     if let Some(identity) = identity.filter(|_| held) {
                         if self.waits_for(identity, (&folder, &folder), &[], &mut ticked) {
                             waited.insert(identity);
+                            waits_listed |= !keeps_back(Finding::NotLooked);
                             waited_at.push(folder);
                             continue;
                         }
                         error = held_too_long(&error);
                     }
-                    unsure = true;
+                    unsure |= !keeps_back(Finding::Refused);
                     match identity {
                         Some(identity) => {
                             refused.insert(identity);
@@ -760,17 +817,19 @@ impl Importer {
                         }
                         None => refused_at.push(folder.clone()),
                     }
-                    let line = format!(
-                        "the folder {} to import is refused: {error}",
-                        folder.display()
-                    );
+                    let line = format!("the folder {} {of} is refused: {error}", folder.display());
                     self.say(&mut ticked, &topic, line);
                 }
                 Looked::Unread(error) => {
-                    unsure = true;
                     self.let_go(|_, holding| holding.listed == folder);
+                    if only.is_some() && error.kind() == io::ErrorKind::NotFound {
+                        self.went_right(&topic);
+                        away.push(folder);
+                        continue;
+                    }
+                    unsure |= !keeps_back(Finding::NotSure);
                     let line = format!(
-                        "the folder {} to import cannot be read: {error}",
+                        "the folder {} {of} cannot be read: {error}",
                         folder.display()
                     );
                     self.say(&mut ticked, &topic, line);
@@ -942,7 +1001,9 @@ impl Importer {
                     self.memory.doubted.remove(&identity);
                 }
             }
-            if !refused_under.iter().any(|above| above.contains(&folder)) {
+            // What the walk for the sessions beside the list passed over has nothing of the mark (the module doc).
+            let hides_others = passed_over.contains(&folder) && !entered_listed.contains(&folder);
+            if !hides_others && !refused_under.iter().any(|above| above.contains(&folder)) {
                 self.memory.marked.remove(&folder);
                 self.memory.handed.remove(&folder);
                 self.memory.doubted.remove(&folder);
@@ -1137,10 +1198,10 @@ impl Importer {
         }
         let rest = if unsure {
             Finding::NotSure
-        } else if waited.is_empty() {
-            Finding::NoneListed
-        } else {
+        } else if waits_listed {
             Finding::NotLooked
+        } else {
+            Finding::NoneListed
         };
         // What the judgements of the reads refused, by listed folder. A transcript refused before
         // that this tick found and did not judge stays refused.
@@ -1171,11 +1232,19 @@ impl Importer {
             walks.into_iter().zip(refused_now.into_iter().zip(unjudged))
         {
             transcripts.extend(walked.refused_transcripts);
-            self.said_refused(&mut ticked, &folder, walked.refused, transcripts, unjudged);
+            let of = is_for(beside.contains_key(&folder));
+            self.said_refused(
+                &mut ticked,
+                (&folder, of),
+                walked.refused,
+                transcripts,
+                unjudged,
+            );
         }
         // It is no whole tick where the marks were not kept.
         let kept = self.write_memory(&mut ticked);
-        self.places.leave(kept && !stalled, rest, findings);
+        self.places
+            .leave(kept && !stalled, rest, findings, kept_back);
         if let Some(error) = desk.wanting.take() {
             ended_early(&mut ticked, &error);
         }
@@ -1959,11 +2028,11 @@ impl Importer {
     /// transcript under it that a judgement refused, until a tick of `folder` no longer passes it
     /// over: the walk entered the folder, a judgement passed the transcript, or it is gone, or the
     /// walk passed over a folder above it. A transcript refused before that the tick found and did
-    /// not judge, of `unjudged`, stays as it stood.
+    /// not judge, of `unjudged`, stays as it stood. `of` says what the folder is for ([`is_for`]).
     fn said_refused(
         &mut self,
         ticked: &mut Ticked,
-        folder: &Path,
+        (folder, of): (&Path, &str),
         refused: Vec<Refused>,
         transcripts: Vec<Refused>,
         unjudged: Vec<PathBuf>,
@@ -1980,7 +2049,7 @@ impl Importer {
         }
         for under in refused {
             let line = format!(
-                "the folder {} under the folder {} to import is passed over, with everything under it: {}",
+                "the folder {} under the folder {} {of} is passed over, with everything under it: {}",
                 under.path.display(),
                 folder.display(),
                 under.error
@@ -1989,7 +2058,7 @@ impl Importer {
         }
         for transcript in transcripts {
             let line = format!(
-                "the transcript {} under the folder {} to import is passed over: {}",
+                "the transcript {} under the folder {} {of} is passed over: {}",
                 transcript.path.display(),
                 folder.display(),
                 transcript.error
@@ -2052,6 +2121,16 @@ struct Holding {
 /// holds it ([`Importer::say`]).
 fn held_topic(path: &Path) -> String {
     format!("held {}", path.display())
+}
+
+/// What a folder is for, in the words of a line that names it: one of the sessions `beside` the list, or a
+/// listed one.
+fn is_for(beside: bool) -> &'static str {
+    if beside {
+        "of the conversations of sessions that Hive launched"
+    } else {
+        "to import"
+    }
 }
 
 /// Why a folder that did not open with `error` is refused after the wait for the program that holds

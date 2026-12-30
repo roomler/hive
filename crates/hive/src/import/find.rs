@@ -157,6 +157,9 @@ struct Left {
     rest: Finding,
     /// The finding of each transcript of which it found something, by its key.
     of: BTreeMap<String, Finding>,
+    /// What it says of each session beside the list whose folder kept something back, by its key, and of
+    /// its workers, of whom it found nothing.
+    kept_back: BTreeMap<String, Finding>,
 }
 
 /// Where the memory in the home says that the file of a transcript lay.
@@ -263,7 +266,9 @@ impl Places {
                     Finding::At(remembered.place.clone())
                 });
         }
-        left.of.get(key).unwrap_or(&left.rest).clone()
+        let session = key.split_once('.').map_or(key, |(session, _)| session);
+        let found = left.of.get(key).or_else(|| left.kept_back.get(session));
+        found.unwrap_or(&left.rest).clone()
     }
 
     /// Whether the folder `listed` is on the list now. One that does not read lists none.
@@ -350,9 +355,16 @@ impl Hold {
     }
 
     /// A tick ended: it was whole where `whole` says so, `of` holds the finding of each transcript of
-    /// which it found something, by its key, and `rest` is what it says of any other. Until one is
+    /// which it found something, by its key, `kept_back` what it says of the sessions beside the list whose
+    /// folder kept something back and of their workers, and `rest` what it says of any other. Until one is
     /// whole, what the memory of the home names stays.
-    pub(super) fn leave(&self, whole: bool, rest: Finding, of: BTreeMap<String, Finding>) {
+    pub(super) fn leave(
+        &self,
+        whole: bool,
+        rest: Finding,
+        of: BTreeMap<String, Finding>,
+        kept_back: BTreeMap<String, Finding>,
+    ) {
         if !whole && !self.0.left().looked {
             self.0.moved();
             return;
@@ -361,6 +373,7 @@ impl Hold {
             looked: true,
             rest,
             of,
+            kept_back,
             ..Left::default()
         });
     }
@@ -394,6 +407,7 @@ impl Hold {
             looked: true,
             rest: left.rest.clone(),
             of,
+            kept_back: left.kept_back.clone(),
             ..Left::default()
         });
     }
@@ -416,6 +430,7 @@ impl Hold {
             looked: true,
             rest,
             of: left.of.clone(),
+            kept_back: left.kept_back.clone(),
             ..Left::default()
         });
     }
@@ -2230,6 +2245,155 @@ mod tests {
             for told in [home, "projects", "p-one", KEY, WORD, "jsonl"] {
                 assert!(!text.contains(told), "{told} in {text}");
             }
+        }
+    }
+
+    /// The sessions [`KEY`] in the folder of the world, beside the list.
+    fn beside(world: &World) -> std::collections::BTreeMap<PathBuf, BTreeSet<ExternalId>> {
+        let session = ExternalId::from_reported(KEY).unwrap();
+        [(world.projects.clone(), BTreeSet::from([session]))].into()
+    }
+
+    /// A world whose folder is not on the list, where the importer follows [`KEY`] alone.
+    fn launched(name: &str) -> World {
+        let mut world = World::new(name);
+        assert!(folders::remove(world.home.folder(), HARNESS, &world.projects).unwrap());
+        let alone = beside(&world);
+        world.importer.as_mut().unwrap().follow_alone(alone);
+        world
+    }
+
+    /// Of a folder that is not listed the importer follows the session that it was told of, and finds,
+    /// reads and says nothing of the others that lie beside it, until the person lists the folder.
+    #[test]
+    fn a_session_that_hive_launched_is_followed_beside_the_list_and_no_other_is() {
+        let mut world = launched("import-find-beside");
+        assert_eq!(world.tick(), [""; 0], "a folder of no session yet");
+        assert_eq!(world.find(KEY), Finding::NoneListed);
+        let (session, other) = (world.path("p-one", KEY), world.path("p-one", OTHER));
+        write(&session, &line(KEY, 1));
+        write(&other, &line(OTHER, 1));
+        write(&world.path("p-two", OTHER), &line(OTHER, 1));
+        assert_eq!(world.tick(), [""; 0]);
+        assert_eq!(read(&world.place(&session, 0)), Ok(line(KEY, 1)));
+        append(&session, &line(KEY, 2));
+        assert_eq!(world.tick(), [""; 0]);
+        assert_eq!(read(&world.place(&session, 0)), Ok(lines(KEY, &[1, 2])));
+        assert_eq!(world.find(OTHER), Finding::NoneListed);
+        world.stop();
+        let logged = serde_json::to_string(&world.kept.bodies).unwrap();
+        assert!(logged.contains(KEY) && !logged.contains(OTHER), "{logged}");
+
+        // It is found again after a start, once a tick looked.
+        world.start();
+        let alone = beside(&world);
+        world.importer.as_mut().unwrap().follow_alone(alone);
+        world.ticked(&session, 0);
+        assert!(folders::add(world.home.folder(), HARNESS, &world.projects).unwrap());
+        world.ticked(&session, 0);
+        assert!(matches!(world.find(OTHER), Finding::At(_)));
+    }
+
+    /// What another account can write into is not read, and is said of the session that Hive launched
+    /// alone, in words of its own. A folder there that holds nothing of it is not judged.
+    #[test]
+    fn a_folder_beside_the_list_that_another_account_can_write_into_keeps_its_session_back() {
+        let mut world = launched("import-find-beside-refused");
+        let session = world.path("p-one", KEY);
+        let elsewhere = world.path("p-two", OTHER);
+        write(&session, &line(KEY, 1));
+        write(&elsewhere, &line(OTHER, 1));
+        let elsewhere = elsewhere.parent().unwrap().to_owned();
+        others_may_write(&elsewhere, true);
+        assert_eq!(world.tick(), [""; 0]);
+        world.place(&session, 0);
+        others_may_write(&elsewhere, false);
+
+        let projects = world.projects.clone();
+        for shut in [projects.as_path(), session.parent().unwrap(), &session] {
+            others_may_write(shut, true);
+            append(&session, &line(KEY, 2));
+            let said = world.tick();
+            assert_eq!(world.find(KEY), Finding::Refused, "{}", shut.display());
+            assert_eq!(world.find(OTHER), Finding::NoneListed);
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(
+                said[0].contains("of the conversations of sessions that Hive launched"),
+                "{said:?}"
+            );
+            others_may_write(shut, false);
+            // What stood in it by then is held back.
+            let end = fs::metadata(&session).unwrap().len();
+            world.ticked(&session, usize::try_from(end).unwrap());
+        }
+    }
+
+    /// A session whose folder was refused from the start is said so, with its workers, and not as one that lies
+    /// nowhere.
+    #[test]
+    fn a_session_whose_folder_beside_the_list_is_refused_from_the_start_is_refused() {
+        let mut world = launched("import-find-beside-first");
+        others_may_write(&world.projects, true);
+        let said = world.tick();
+        for (session, finding) in [(KEY, Finding::Refused), (OTHER, Finding::NoneListed)] {
+            assert_eq!(world.find(session), finding);
+            assert_eq!(world.find(&format!("{session}.a0000000000000001")), finding);
+        }
+        assert!(
+            said[0].contains("of sessions that Hive launched is refused"),
+            "{said:?}"
+        );
+        others_may_write(&world.projects, false);
+    }
+
+    /// The person may list the folder over a marked one: its walk hands the mark on to all that lies there, so the
+    /// mark goes, though the walk beside the list still passes over the most of it.
+    #[test]
+    fn a_mark_beside_the_list_goes_once_the_folder_over_it_is_listed() {
+        let mut world = launched("import-find-beside-over");
+        write(&world.path("p-one", KEY), &line(KEY, 1));
+        write(&world.path("p-two", OTHER), &line(OTHER, 1));
+        others_may_write(&world.projects, true);
+        world.tick();
+        others_may_write(&world.projects, false);
+        world.tick();
+        let over = world.projects.parent().unwrap().to_owned();
+        assert!(folders::add(world.home.folder(), HARNESS, &over).unwrap());
+        world.tick();
+        const NEW: &str = "30000000-0000-4000-8000-000000000003";
+        write(&world.path("p-two", NEW), &line(NEW, 1));
+        world.tick();
+        for (session, from) in [(OTHER, line(OTHER, 1).len()), (NEW, 0)] {
+            match world.find(session) {
+                Finding::At(place) => assert_eq!(place.from(), from as u64, "{session}"),
+                other => panic!("it is found: {other:?}"),
+            }
+        }
+    }
+
+    /// A folder that was refused while it was listed keeps its mark for the files that the walk beside the
+    /// list does not see: what another account may have written there is held back once it is listed again.
+    #[test]
+    fn a_mark_of_a_folder_that_was_listed_outlasts_the_walk_beside_the_list() {
+        let (mut world, session) = World::read_once("import-find-beside-mark");
+        let other = world.path("p-one", OTHER);
+        write(&other, &line(OTHER, 1));
+        world.tick();
+        let folder = session.parent().unwrap().to_owned();
+        others_may_write(&folder, true);
+        world.tick();
+        others_may_write(&folder, false);
+        let new = world.path("p-one", "30000000-0000-4000-8000-000000000003");
+        write(&new, &line("30000000-0000-4000-8000-000000000003", 1));
+        assert!(folders::remove(world.home.folder(), HARNESS, &world.projects).unwrap());
+        let alone = beside(&world);
+        world.importer.as_mut().unwrap().follow_alone(alone);
+        world.tick();
+        assert!(folders::add(world.home.folder(), HARNESS, &world.projects).unwrap());
+        world.tick();
+        match world.find("30000000-0000-4000-8000-000000000003") {
+            Finding::At(place) => assert_eq!(place.from(), fs::metadata(&new).unwrap().len()),
+            other => panic!("it is found: {other:?}"),
         }
     }
 }

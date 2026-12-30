@@ -74,6 +74,13 @@
 //! no folder and holds the handle of one alone while it opens what lies in it. A name of the path
 //! that the walk for the tree would pass over, as a link, ends it.
 //!
+//! The walk for a few sessions ([`alone`]) goes to their files under a folder that is not listed: it
+//! reads the names in each folder right under it, as the harness lays its transcripts out, enters and
+//! judges those alone in which a file bears the name of one of the sessions, and opens that file, and the
+//! files of its workers in the folder of the session beside it, and no other. The names of the rest go no
+//! further, and nothing is said of a folder that holds none of them. One whose names do not read may hold
+//! one of them, so it is refused and said as under a listed folder.
+//!
 //! The judgements keep the answers of their looks over the accounts in the [`folders::Looks`] of
 //! the walk, so a walk makes one look for a group and not one for each folder or file. The census
 //! of `hive import check`, which imports nothing, walks every folder by its path and takes every
@@ -90,6 +97,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use hive_claude::transcript::file::{self, Of};
+use hive_core::id::ExternalId;
 
 use super::folders::{self, Looks};
 use super::handle::{Handle, Hint, Identity, Kind, Opened, copied, held, wanting};
@@ -248,6 +256,9 @@ pub struct Walked {
     /// The folders that the walk entered and whose names it read, by their identities, in its
     /// order: the listed folder first.
     pub entered: Vec<Identity>,
+    /// The folders under which the walk for a few sessions passed something over ([`alone`]), by their
+    /// identities.
+    pub passed_over: BTreeSet<Identity>,
     /// The plain files of other names under the marked folders that the walk was given.
     pub others: Vec<Other>,
     /// Why the walk ended early, where the system had no more open files or memory for the process:
@@ -312,6 +323,27 @@ pub fn listed(
     judged: Judged,
     marked: &BTreeSet<Identity>,
 ) -> Looked {
+    looked(folder, (judge, judged), marked, None)
+}
+
+/// The look of the importer at the transcripts of `sessions` alone under the folder `folder`, which is
+/// not listed and is held to the rule of a listed one (the module doc), and at those of their workers.
+pub fn alone(
+    folder: &Path,
+    sessions: &BTreeSet<ExternalId>,
+    judge: &dyn Judge,
+    marked: &BTreeSet<Identity>,
+) -> Looked {
+    looked(folder, (judge, Judged::AtTheRead), marked, Some(sessions))
+}
+
+/// The look of [`listed`], or that of [`alone`] where `only` names the sessions.
+fn looked(
+    folder: &Path,
+    (judge, judged): (&dyn Judge, Judged),
+    marked: &BTreeSet<Identity>,
+    only: Option<&BTreeSet<ExternalId>>,
+) -> Looked {
     let (handle, identity) = match top(folder, judge) {
         Ok(top) => top,
         Err(Shut::Unread(error)) => return Looked::Unread(error),
@@ -330,7 +362,7 @@ pub fn listed(
             };
         }
     };
-    let mut walked = under(handle, folder, identity, (judge, judged), marked);
+    let mut walked = under(handle, folder, identity, (judge, judged), (marked, only));
     // A listed folder whose names do not read is refused whole.
     if let Some(at) = walked
         .refused
@@ -556,7 +588,7 @@ pub fn transcripts(folder: &Path, looks: &Looks) -> io::Result<Walked> {
         folder,
         identity,
         (looks, Judged::Each),
-        &BTreeSet::new(),
+        (&BTreeSet::new(), None),
     );
     match walked.wanting.take() {
         Some(error) => Err(error),
@@ -609,13 +641,14 @@ impl Looked {
 }
 
 /// The walk under the listed folder `folder`, whose handle is `handle` and identity `identity`,
-/// with the owners and the files of other names under the folders of `marked`.
+/// with the owners and the files of other names under the folders of `marked`. Where `only` names
+/// sessions, it goes to their files alone ([`alone`]).
 fn under(
     handle: Handle,
     folder: &Path,
     identity: Identity,
     (judge, judged): (&dyn Judge, Judged),
-    marked: &BTreeSet<Identity>,
+    (marked, only): (&BTreeSet<Identity>, Option<&BTreeSet<ExternalId>>),
 ) -> Walked {
     let mut walked = Walked::default();
     let mut levels: Vec<Level> = Vec::new();
@@ -623,7 +656,7 @@ fn under(
         handle,
         folder.to_owned(),
         vec![identity],
-        (judge, judged, marked),
+        (judge, judged, marked, only),
         &mut walked,
     ) {
         walked.entered.push(identity);
@@ -722,6 +755,10 @@ fn under(
                 continue;
             }
         };
+        if above.len() == 1 && only.is_some_and(|only| holds_none(&handle, only)) {
+            walked.passed_over.extend(above);
+            continue;
+        }
         // An identity that does not read, and a judgement that refuses or does not read, refuse the
         // folder.
         let identity = match passes(&handle, &path, judge) {
@@ -747,7 +784,13 @@ fn under(
         };
         let mut inner = above;
         inner.push(identity);
-        if let Some(next) = level(handle, path, inner, (judge, judged, marked), &mut walked) {
+        if let Some(next) = level(
+            handle,
+            path,
+            inner,
+            (judge, judged, marked, only),
+            &mut walked,
+        ) {
             walked.entered.push(identity);
             levels.push(next);
         }
@@ -755,17 +798,59 @@ fn under(
     walked
 }
 
+/// Whether the names of the folder that `handle` holds read, and none is that of the file of one of
+/// `sessions`.
+fn holds_none(handle: &Handle, sessions: &BTreeSet<ExternalId>) -> bool {
+    let names = handle.names();
+    names.is_ok_and(|names| !names.iter().any(|(name, _)| is_of(name, sessions)))
+}
+
+/// Whether `name` is that of the file of one of `sessions`.
+fn is_of(name: &OsStr, sessions: &BTreeSet<ExternalId>) -> bool {
+    let of = name.to_str().and_then(|name| file::of(name, None, None));
+    matches!(of, Some(Of::Session { session }) if sessions.contains(&session))
+}
+
+/// Whether the walk for `sessions` goes on to the entry `name` of the folder at `path`, which lies `deep`
+/// folders down, the top counted, and whose names are `there`: from the top to a folder, from there to the
+/// file of a session and to the folder of that session beside it, and by that of its workers to their files.
+fn leads_to(
+    sessions: &BTreeSet<ExternalId>,
+    (name, hint): (&OsStr, Hint),
+    (path, deep): (&Path, usize),
+    there: &BTreeSet<OsString>,
+) -> bool {
+    let may_be_folder = hint != Hint::Other;
+    match deep {
+        1 => may_be_folder && transcript_of(name, path).is_none(),
+        2 => {
+            let mut file = name.to_owned();
+            file.push(file::ENDING);
+            is_of(name, sessions)
+                || may_be_folder && is_of(&file, sessions) && there.contains(&file)
+        }
+        3 => may_be_folder && name == file::WORKERS,
+        _ => matches!(transcript_of(name, path), Some(Of::Worker { .. })),
+    }
+}
+
 /// The level of the folder that `handle` holds at `path`, whose folders from the listed one to it
 /// have the identities `above`: its names read through the handle, each transcript among them
 /// opened, judged where the walk judges transcripts, and given in the order of the names, and its
 /// folders left to the walk in the same order; under a folder of `marked`, each with its owner, and
 /// each plain file of another name as well. `None` where its names do not read, and the folder is
-/// refused, and where the walk ends early for want of open files or memory.
+/// refused, and where the walk ends early for want of open files or memory. Where `only` names sessions,
+/// it gives of each folder what [`leads_to`] says.
 fn level(
     handle: Handle,
     path: PathBuf,
     above: Vec<Identity>,
-    (judge, judged, marked): (&dyn Judge, Judged, &BTreeSet<Identity>),
+    (judge, judged, marked, only): (
+        &dyn Judge,
+        Judged,
+        &BTreeSet<Identity>,
+        Option<&BTreeSet<ExternalId>>,
+    ),
     walked: &mut Walked,
 ) -> Option<Level> {
     let under_marked = above.iter().any(|folder| folder.among(marked));
@@ -791,6 +876,14 @@ fn level(
         }
     };
     names.sort_by(|(one, _), (other, _)| one.cmp(other));
+    if let Some(only) = only {
+        let all = names.len();
+        let there: BTreeSet<OsString> = names.iter().map(|(name, _)| name.clone()).collect();
+        names.retain(|(name, hint)| leads_to(only, (name, *hint), (&path, above.len()), &there));
+        if names.len() < all {
+            walked.passed_over.extend(above.iter().copied());
+        }
+    }
     let mut folders = Vec::new();
     for (name, hint) in names {
         if walked.wanting.is_some() {
@@ -863,6 +956,14 @@ fn level(
     }
     if walked.wanting.is_some() {
         return None;
+    }
+    if only.is_some() {
+        // A folder that bears the name of a transcript is none, and holds none: what lies in it is passed over.
+        let all = folders.len();
+        folders.retain(|name| transcript_of(name, &path).is_none());
+        if folders.len() < all {
+            walked.passed_over.extend(above.iter().copied());
+        }
     }
     Some(Level {
         handle,
@@ -1182,6 +1283,96 @@ mod tests {
             found,
             "two walks of one tree give one order"
         );
+    }
+
+    /// The walk for a few sessions gives their files and those of their workers and no other: not one of
+    /// another session or its worker, right under the folder, of another name or further down, or behind a
+    /// link, and it enters no folder that leads to none.
+    #[test]
+    fn the_walk_for_a_few_sessions_gives_their_files_alone() {
+        const ONE: &str = "0f6c1a52-3b9e-4d07-8a1f-5c2e7b9d4a60";
+        const TWO: &str = "0f6c1a52-3b9e-4d07-8a1f-5c2e7b9d4a61";
+        let home = Home::new("import-walk-alone").unwrap();
+        let projects = home.folder().join("projects");
+        let outside = home.folder().join("outside");
+        let file =
+            |folder: &str, session: &str| projects.join(folder).join(format!("{session}.jsonl"));
+        write(&file("a-one", ONE));
+        write(&file("a-one", TWO));
+        let of = |folder: &str, session: &str| projects.join(folder).join(session);
+        const WORKER: &str = "agent-a3e81c0d29f4b6a71.jsonl";
+        let workers = of("a-one", ONE).join("subagents");
+        write(&workers.join(WORKER));
+        write(&workers.join(format!("{ONE}.jsonl")));
+        write(&workers.join("notes.jsonl"));
+        write(&workers.join("subagents").join(WORKER));
+        write(&workers.join(ONE).join("subagents").join(WORKER));
+        write(&of("a-one", ONE).join("notes").join(WORKER));
+        write(&of("a-one", ONE).join(WORKER));
+        write(&of("a-one", TWO).join("subagents").join(WORKER));
+        // The workers of a session whose own file lies elsewhere.
+        write(&of("b-two", ONE).join("subagents").join(WORKER));
+        write(&projects.join(format!("{ONE}.jsonl")));
+        write(&file("b-two", TWO));
+        fs::create_dir_all(file("c-folder", ONE).join(ONE)).unwrap();
+        write(&file("c-folder", ONE).join(format!("{ONE}.jsonl")));
+        write(&outside.join(format!("{ONE}.jsonl")));
+        link_folder(&outside, &projects.join("d-link"));
+
+        let looks = Looks::default();
+        let look = |sessions: &[&str]| {
+            let sessions = sessions.iter().map(|session| id(session)).collect();
+            match alone(&projects, &sessions, &looks, &BTreeSet::new()) {
+                Looked::Walked { walked, .. } => walked,
+                other => panic!("it is walked: {other:?}"),
+            }
+        };
+        let walked = look(&[ONE]);
+        let found: Vec<&Path> = walked
+            .found
+            .iter()
+            .map(|found| found.path.as_path())
+            .collect();
+        assert_eq!(found, [file("a-one", ONE), workers.join(WORKER)]);
+        // The folder itself, those down to the workers, and the one whose entry of that name is a folder.
+        assert_eq!(walked.entered.len(), 5);
+        assert!(walked.refused.is_empty() && walked.others.is_empty());
+        assert_eq!(look(&[ONE, TWO]).found.len(), 5);
+        // Something else lies in each of them.
+        assert_eq!(walked.passed_over.len(), 5);
+        // An id that is a way out of the folder names no file.
+        assert!(look(&["../outside/x"]).found.is_empty());
+        assert!(look(&[]).found.is_empty());
+    }
+
+    /// The walk for a few sessions names each folder under which it passed something over: none where nothing
+    /// else lies there, the top over the folder of another project, and also the folder in which a folder bears
+    /// the name of a file of these sessions.
+    #[test]
+    fn the_walk_for_a_few_sessions_names_the_folders_under_which_it_passed_something_over() {
+        const ONE: &str = "0f6c1a52-3b9e-4d07-8a1f-5c2e7b9d4a60";
+        const TWO: &str = "0f6c1a52-3b9e-4d07-8a1f-5c2e7b9d4a61";
+        let home = Home::new("import-walk-passed").unwrap();
+        let (one, two) = (format!("{ONE}.jsonl"), format!("{TWO}.jsonl"));
+        let looks = Looks::default();
+        let passed = |name: &str, beside: Option<PathBuf>| {
+            let projects = home.folder().join(name);
+            write(&projects.join("a-one").join(&one));
+            if let Some(beside) = beside {
+                write(&projects.join(beside));
+            }
+            match alone(&projects, &[id(ONE)].into(), &looks, &BTreeSet::new()) {
+                Looked::Walked { walked, .. } => {
+                    assert_eq!(walked.found.len(), 1);
+                    walked.passed_over.len()
+                }
+                other => panic!("it is walked: {other:?}"),
+            }
+        };
+        assert_eq!(passed("alone", None), 0);
+        assert_eq!(passed("another", Some(Path::new("b-two").join(&two))), 1);
+        let named = Path::new("c-three").join(&one).join(&two);
+        assert_eq!(passed("named", Some(named)), 2);
     }
 
     /// The files that the harness keeps beside the transcripts of a session are no transcripts:
