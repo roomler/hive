@@ -203,6 +203,45 @@ fn what_was_written_stays_until_a_launch_was_taken() {
     assert!(opened().draft.brief.as_str() == "Go");
 }
 
+/// On an installation on which nothing ran and that names no project, the key opens the form, which says what is
+/// missing.
+#[test]
+fn the_form_opens_where_nothing_ran_yet_and_says_how_a_project_is_named() {
+    DRAFT.take();
+    let mut table = Table::new();
+    for answer in table.answers.values_mut() {
+        if answer["items"].is_array() {
+            answer["items"] = json!([]);
+        }
+    }
+    let loaded = load(&mut table, &ProjectSet::default(), &Stale::all(), None).expect("it loads");
+    let (mut cockpit, _) = Cockpit::new(ProjectSet::default());
+    let mut now = loaded.at;
+    cockpit.on(Input::Loaded(Box::new(Ok(loaded))), now);
+    let mut effects = after(&mut cockpit, &mut now, 1_000, Key::Char('n'));
+    while let Some((number, target)) = route(&effects) {
+        let body = table.answers[&target].to_string().into_bytes();
+        effects = cockpit.on(Input::Read(number, Ok(body)), now);
+    }
+    let shown = flat(&screen(&cockpit));
+    assert!(shown.contains("a new session of Claude Code"), "{shown}");
+    assert!(shown.contains("projects/<name>/project.toml"), "{shown}");
+}
+
+#[test]
+fn a_launch_that_is_refused_while_steer_is_off_says_how_it_is_turned_on() {
+    let route = hive_api::contract::routes::ROUTES
+        .iter()
+        .find(|route| route.id == "sessions.launch");
+    let off = hive_api::contract::launch::off(route.expect("the route"));
+    let how = "stops no session. You turn it on with hive steer on, in a terminal.";
+    let mut form = form();
+    form.refused(422, &off.message);
+    assert!(flat(&shown(&form)).contains(how), "{}", shown(&form));
+    form.refused(422, "The project is sealed.");
+    assert!(!shown(&form).contains("hive steer"), "{}", shown(&form));
+}
+
 #[test]
 fn what_cannot_be_launched_says_why() {
     let mut form = form();
@@ -419,7 +458,8 @@ fn the_project_for_unfiled_work_is_offered_to_nobody() {
     // A home in which no project is declared has nothing to launch in.
     let form = over(&[(901, UNFILED)], UNFILED);
     assert_eq!(form.project(), None);
-    assert!(shown(&form).contains("No project is named yet."));
+    assert!(flat(&shown(&form)).contains(says::NO_PROJECT_YET));
+    assert!(form.lines(70).len() <= 16, "it stands whole");
     // A project of the person at the same path is not taken for it, and one below another is another one.
     let form = over(&[(901, UNFILED), (902, UNFILED)], "");
     assert_eq!(form.projects().len(), 2);
