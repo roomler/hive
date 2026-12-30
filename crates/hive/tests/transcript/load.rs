@@ -1,14 +1,15 @@
 //! The budgets of the conversations: the delay of a line, the answers to hooks beside open viewers,
-//! the first page of a long transcript, and a look at one that did not grow.
+//! the first page of a long transcript, a look at one that did not grow, and the time until a new one
+//! stands in the list.
 //!
 //! Each waits for real time, so the lane `measure` of the night runs them, on one build for release
 //! and each alone, on the three systems (`docs/testing.md`, The lanes of the night). It keeps what
 //! they print as the trend of the budgets `transcript.delay`, `transcript.hooks`,
-//! `transcript.page` and `transcript.look`. By hand, on a machine at rest:
+//! `transcript.page`, `transcript.look` and `transcript.import`. By hand, on a machine at rest:
 //!
 //! `cargo test --release -p hive --test transcript load:: -- --ignored --test-threads 1 --nocapture`
 //!
-//! The delay of a line is held on every machine. The other three are held everywhere but on a
+//! The delay of a line is held on every machine. The other four are held everywhere but on a
 //! runner that GitHub hosts, whose processors and disk other workloads share, as the load test of
 //! the daemon does it (`crates/hive/tests/daemon/load.rs`): there they are printed alone, for the
 //! trend. A span is what is left of one deadline of the kit ([`Deadline`]), the reader of the real
@@ -59,6 +60,11 @@ const LOOKS: usize = 200;
 /// daemon.
 const BETWEEN: Duration = Duration::from_millis(25);
 const LOOK: Duration = Duration::from_millis(1);
+
+/// The daemons that find a new transcript, and the most that the middle one may take until its session
+/// is in the list: well under the five seconds from one look of the importer to the next.
+const FINDS: u64 = 3;
+const SEEN: Duration = Duration::from_secs(1);
 
 /// The clock of a measurement: how long ago it started.
 #[derive(Clone, Copy)]
@@ -295,5 +301,30 @@ fn a_look_at_a_file_that_did_not_grow_costs_less_than_a_millisecond() {
     measured("transcript.look", "whole.p50", look);
     if held() {
         assert!(glance < LOOK, "p50 {glance:?}");
+    }
+}
+
+/// A transcript that no daemon read before stands in the list of the sessions as soon as the first look
+/// of the importer after a start came to it, and not a look later.
+#[test]
+#[ignore = "every night: the time until a new transcript stands in the list"]
+fn a_new_transcript_is_in_the_list_after_one_look() {
+    let mut times: Vec<Duration> = (0..FINDS)
+        .map(|n| {
+            let transcripts = Transcripts::of("seen-projects", &line(1, "user", "begin"));
+            let home = home("seen", &transcripts);
+            let daemon = Serving::start(home.folder(), 25 + n);
+            let since = Since::now();
+            daemon.session_at_once();
+            let passed = since.passed();
+            daemon.stop();
+            passed
+        })
+        .collect();
+    let (median, largest) = (at(&mut times, 50), at(&mut times, 100));
+    println!("a new transcript is in the list: p50 {median:?}, largest {largest:?}");
+    measured("transcript.import", "first_seen", median);
+    if held() {
+        assert!(median < SEEN, "p50 {median:?}");
     }
 }
