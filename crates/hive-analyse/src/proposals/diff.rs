@@ -21,6 +21,9 @@ const NO_END: &str = "\\ No newline at end of file";
 /// The line before the diff that names the branch.
 const BRANCH: &str = "Branch: ";
 
+/// The line before the diff that names the file before and after it, where no git does.
+const HASHES: &str = "SHA-256: ";
+
 /// What a line of a hunk does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sign {
@@ -82,6 +85,15 @@ pub struct Objects {
     pub mode: String,
 }
 
+/// The SHA-256 of a whole file before and after a change, as hexadecimal digits.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Hashes {
+    /// Of the file before.
+    pub was: String,
+    /// Of the file after.
+    pub is: String,
+}
+
 /// A change of one file.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Diff {
@@ -89,6 +101,8 @@ pub struct Diff {
     pub path: String,
     /// The objects of git, `None` for a file that lies in no repository.
     pub objects: Option<Objects>,
+    /// The hashes of the file, `None` for one that git holds.
+    pub hashes: Option<Hashes>,
     /// The hunks, in their order.
     pub hunks: Vec<Hunk>,
 }
@@ -174,6 +188,7 @@ impl Diff {
         Self {
             path: path.to_owned(),
             objects: None,
+            hashes: None,
             hunks,
         }
     }
@@ -240,6 +255,10 @@ impl Diff {
                 is: objects.was,
                 ..objects
             }),
+            hashes: self.hashes.clone().map(|hashes| Hashes {
+                was: hashes.is,
+                is: hashes.was,
+            }),
             hunks: hunks.collect(),
         }
     }
@@ -287,9 +306,10 @@ impl Diff {
             .collect()
     }
 
-    /// The version of the file that it changes, by the object of git that it names.
+    /// The version of the file that it changes, by the object of git or the hash that it names.
     pub fn version(&self) -> Option<&str> {
-        self.objects.as_ref().map(|objects| &*objects.was)
+        let object = self.objects.as_ref().map(|objects| &*objects.was);
+        object.or(self.hashes.as_ref().map(|hashes| &*hashes.was))
     }
 
     /// The branch for which it was shown, as `HEAD` names it, and `None` for a file in no repository.
@@ -306,6 +326,17 @@ impl Diff {
             Some(branch) => {
                 lines.next();
                 Some(branch.strip_suffix('\n')?.to_owned())
+            }
+            None => None,
+        };
+        let hashes = match lines.peek()?.strip_prefix(HASHES) {
+            Some(hashes) => {
+                lines.next();
+                let (was, is) = hashes.strip_suffix('\n')?.split_once("..")?;
+                Some(Hashes {
+                    was: was.to_owned(),
+                    is: is.to_owned(),
+                })
             }
             None => None,
         };
@@ -373,6 +404,7 @@ impl Diff {
         let read = Self {
             path,
             objects,
+            hashes,
             hunks,
         };
         (read.is_sound() && read.to_string() == text).then_some(read)
@@ -410,6 +442,9 @@ impl fmt::Display for Diff {
         let path = &self.path;
         if let Some(objects) = &self.objects {
             writeln!(f, "{BRANCH}{}", objects.branch)?;
+        }
+        if let Some(hashes) = &self.hashes {
+            writeln!(f, "{HASHES}{}..{}", hashes.was, hashes.is)?;
         }
         writeln!(f, "diff --git a/{path} b/{path}")?;
         if let Some(objects) = &self.objects {

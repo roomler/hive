@@ -105,7 +105,7 @@ pub enum Refusal {
     NoPlainFile,
     /// A filter changes the file on its way into git, by the name of the attribute.
     Filtered(&'static str),
-    /// A commit has changed the file since the diff was shown.
+    /// The file has changed since the diff was shown: in a commit, or where no git holds it.
     ChangedSince,
     /// The index holds another version of the file than the last commit.
     Staged,
@@ -123,6 +123,10 @@ pub enum Refusal {
     Signs,
     /// Git knows no name for the author of the commit.
     NoAuthor,
+    /// The diff is of a file in a repository, or of one in none, and was given to the other.
+    NoRepository,
+    /// The file could not be read.
+    NotRead(ErrorKind),
     /// The file could not be written.
     NotWritten(ErrorKind),
     /// The commit would hold something else than the diff.
@@ -161,9 +165,7 @@ impl fmt::Display for Refusal {
                     "the attribute {name} changes the file on its way into git"
                 )
             }
-            Self::ChangedSince => {
-                f.write_str("a commit has changed the file since the change was shown")
-            }
+            Self::ChangedSince => f.write_str("the file has changed since the change was shown"),
             Self::Staged => f.write_str("the file has a staged change"),
             Self::Flagged => f.write_str(
                 "git is told not to look at the file (skip-worktree or assume-unchanged)",
@@ -181,6 +183,8 @@ impl fmt::Display for Refusal {
                 "git knows no name for the author: user.name and user.email are not set",
             ),
             Self::Signs => f.write_str("this repository signs its commits, and Hive does not sign"),
+            Self::NoRepository => f.write_str("the diff is not of a file of this repository"),
+            Self::NotRead(kind) => write!(f, "the file could not be read: {kind}"),
             Self::NotWritten(kind) => write!(f, "the file could not be written: {kind}"),
             Self::NotTheDiff => f.write_str("the commit would not be the change that was shown"),
         }
@@ -189,7 +193,8 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// A diff that was offered: the branch and the versions of the file stand in it. [`offer`] gives one, and
+/// A diff that was offered: the branch and the versions of the file stand in it, or the hashes of a file
+/// that lies in no repository. [`offer`] and that of [`super::own`] give one, and
 /// [`Offered::read`] gives it back from the text that was kept.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Offered(Diff);
@@ -200,15 +205,20 @@ impl Offered {
         &self.0
     }
 
+    /// One that was held against the file.
+    pub(super) fn of(diff: Diff) -> Self {
+        Self(diff)
+    }
+
     fn objects(&self) -> Result<&diff::Objects, Refusal> {
-        self.0.objects.as_ref().ok_or(Refusal::ChangedSince)
+        self.0.objects.as_ref().ok_or(Refusal::NoRepository)
     }
 
     /// Reads one as the log holds it, `None` where the text is no such diff. Whether it passes the
     /// rails is asked when it is accepted, over the file as it stands then.
     pub fn read(text: &str) -> Option<Self> {
         Diff::parse(text)
-            .filter(|diff| diff.objects.is_some())
+            .filter(|diff| diff.objects.is_some() != diff.hashes.is_some())
             .map(Self)
     }
 }
@@ -787,7 +797,7 @@ fn cleared(file: &Path) -> Result<PathBuf, Refusal> {
 
 /// Puts `with` in the place of a file that holds `was`: written beside it and moved onto its name,
 /// so that a reader never sees half of it.
-fn replace(file: &Path, was: &[u8], with: &[u8]) -> Result<(), Refusal> {
+pub(super) fn replace(file: &Path, was: &[u8], with: &[u8]) -> Result<(), Refusal> {
     let failed = |error: std::io::Error| Refusal::NotWritten(error.kind());
     let beside = cleared(file)?;
     let written = (|| {
