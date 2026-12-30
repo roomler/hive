@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::spent::{Spent, Weight};
-use super::{FileState, Origin, Snapshot, near};
+use super::{FileState, Origin, Snapshot, kept, near};
 use crate::file::{
     self, Asks, Checkout, FilePath, Files, Lies, MOST_BYTES, MOST_DEPTH, MOST_FILES, MOST_LINKS,
     MOST_STEPS, Root, Stamp, Stop, Unheld, Ways,
@@ -791,7 +791,8 @@ pub(crate) fn read(
 /// The snapshot of the files that were read and what was said of the others (the module doc of
 /// `crate::registry`, steps 4 and 5): the files and the problems in the order of a snapshot, then
 /// the problems of the checks near each root, in the order of the roots, then those of every kind's checks
-/// over all roots, in the order of the kinds, no more of one file than are said ([`bounded`]). The snapshot
+/// over all roots, in the order of the kinds, and those that are kept (`super::kept`) after the others, no more
+/// of one file than are said ([`bounded`]). The snapshot
 /// keeps what was said, for a checkout that is added later (`scan::with_roots`). `before` is the snapshot
 /// that it follows, where there is one: what the checks near a root said there stands where they would see
 /// the same files (`super::near`).
@@ -824,18 +825,26 @@ pub(super) fn assemble(
         checkouts,
         said,
         near: near::Said::new(),
+        of_files: 0,
+        kept: kept::Said::new(),
     };
+    snapshot.of_files = snapshot.problems.len();
     let mut across = Vec::new();
     for kind in kinds.built() {
         kind.check(&snapshot, &mut across);
     }
     snapshot.near = near::said(kinds, &snapshot, before);
+    snapshot.kept = kept::said(kinds, &snapshot, before);
     let roots = [Origin::Shipped].into_iter();
     let roots = roots.chain(snapshot.roots.iter().cloned().map(Origin::Root));
     let of_near = roots.filter_map(|origin| snapshot.near.get(&origin));
     let of_near: Vec<Problem> = of_near.flat_map(|said| said.iter().cloned()).collect();
     snapshot.problems.extend(of_near);
     snapshot.problems.extend(bounded(across));
+    let of_kinds = kinds.built().iter();
+    let of_kinds = of_kinds.filter_map(|kind| snapshot.kept.get(kind.name()));
+    let of_kinds: Vec<Problem> = of_kinds.flat_map(|said| said.iter().cloned()).collect();
+    snapshot.problems.extend(of_kinds);
     snapshot
 }
 

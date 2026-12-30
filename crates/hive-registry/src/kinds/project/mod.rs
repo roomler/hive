@@ -236,7 +236,9 @@ impl Kind for ProjectKind {
         }
     }
 
-    fn check(&self, snapshot: &Snapshot, problems: &mut Vec<Problem>) {
+    /// It goes by the project files, by the roots and by which file or folder does not read
+    /// ([`crate::tree::line`]), so it is kept while they are the same.
+    fn check_kept(&self, snapshot: &Snapshot, problems: &mut Vec<Problem>) {
         let (tree, _, listed) = tree_of(snapshot);
         problems.extend(tree.problems);
         problems.extend(listed);

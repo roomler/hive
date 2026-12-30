@@ -241,7 +241,8 @@ pub(super) fn alone(kinds: &Kinds, root: &Root, within: &Checkout, files: &dyn F
 
 /// The snapshot `before` with the roots `new` and their files: the roots, the files and what was
 /// said of the others taken over from `before` as they are, and the checks across files run again
-/// over all of them. Nothing here works on the file system.
+/// over all of them, but where what they said stands (`super::near`, `super::kept`). Nothing here works
+/// on the file system.
 pub(super) fn with_roots(
     kinds: &Kinds,
     before: &Snapshot,
