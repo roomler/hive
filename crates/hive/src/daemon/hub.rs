@@ -299,6 +299,7 @@ use super::inbox::sender::{
     self, Commanded, Confirms, Learns, NotThePersons, Persons, Sender, Sessions, UNASKED,
 };
 use super::inbox::serve::{CONFIRMS, Shown};
+use super::inbox::unbriefed::{self, NotBriefed};
 use super::inbox::uninterrupted::{self, NotInterrupted};
 use super::inbox::unstopped::{self, NotStopped, Still};
 use super::inbox::{self as items, Unwritten};
@@ -8564,6 +8565,21 @@ where
         self.on_a_stop(of, waits, move |by, _, around| {
             uninterrupted::over(of.0, cause, by, around)
         })
+    }
+
+    /// Writes that a session never had its brief, since the daemon ended as it launched it (`inbox/unbriefed.rs`). It gives
+    /// the wait for the job, which [`Hub::written`] takes back.
+    ///
+    /// # Errors
+    ///
+    /// Where the writer takes no job.
+    pub fn not_briefed(&mut self, told: NotBriefed) -> Result<Waiting, NotWritten> {
+        let raises = self.door.steer;
+        self.on_a_stop(
+            (told.session, told.agent),
+            move |_| raises,
+            move |by, blobs, around| unbriefed::told(told, by, blobs, around),
+        )
     }
 
     /// Runs `makes` in a job of the writer, by the ends of the session, given with its agent, and the inbox as the
