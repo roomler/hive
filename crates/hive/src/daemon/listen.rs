@@ -317,7 +317,8 @@
 //! (`Hub::lose_quiet`, `quiet.rs`). Within the same budget, after them, it ends `lost` each session
 //! that nothing sees, that no hook or record holds by a live process, whose transcripts no look
 //! read on in for a day, and whose last event and the last take of it lie a day or more before the
-//! clock, unless Hive launched it, once each importer that runs had a whole look (`unseen.rs`); any
+//! clock, or for the sessions of the log the first take of the spool an hour, unless Hive launched it, once each importer
+//! that runs had a whole look (`unseen.rs`); any
 //! other stays as it is until an end of it comes. Each end `lost` is at the last sign of life of
 //! its session. The hub also forgets the takes of hooks that cannot come again and the inputs of
 //! the ends of turns of the sessions that ended (`Hub::forget_takes`, `taken.rs` and `ends.rs`, How
@@ -1598,6 +1599,7 @@ pub fn serve_within(
     let of_the_ends = Arc::clone(&stands);
     let of_the_scans = Arc::clone(&stands);
     let doors = (hub.lock().unwrap_or_else(PoisonError::into_inner)).doors();
+    let took_all = (hub.lock().unwrap_or_else(PoisonError::into_inner)).spool_taken();
     let drain = Arc::new(Drain {
         home: home.clone(),
         hub: Arc::clone(&hub),
@@ -1613,6 +1615,7 @@ pub fn serve_within(
         missed: Mutex::default(),
         cut: Arc::default(),
         nowhere: Mutex::default(),
+        took_all,
         stands,
     });
     let before: Before = Some({
@@ -1935,6 +1938,8 @@ struct Drain {
     /// The sessions that wait of whose folder each pass heard that nothing is there, with the time of the first of these passes
     /// ([`Drain::waited`]).
     nowhere: Mutex<BTreeMap<SessionId, Timestamp>>,
+    /// Whether a pass took all that the spool held, which the tick of the hub reads ([`Hub::spool_taken`]).
+    took_all: Arc<AtomicBool>,
     /// Whether the home at the path is still the one of the daemon (`listen/standing.rs`).
     stands: Stands,
 }
@@ -2141,6 +2146,11 @@ impl Drain {
         );
         self.learn();
         self.waited();
+        // What a pass left may be of a session that nothing else tells of.
+        let is_whole = (drained.as_ref()).is_ok_and(|did| did.stay == 0 && did.left.is_empty());
+        if is_whole {
+            self.took_all.store(true, Ordering::SeqCst);
+        }
         drained
     }
 
@@ -11064,6 +11074,65 @@ mod tests {
         stop(started).expect("the daemon stops");
     }
 
+    /// The spool counts as taken once a pass left nothing in it: a file that the system does not let the pass read, one behind
+    /// the end of a pass that was cut, and one that is refused and stays may each be of a session that nothing else tells of
+    /// (`unseen.rs`, After a start).
+    #[test]
+    fn the_spool_is_taken_once_a_pass_leaves_no_file() {
+        let home = TestHome::new("spool-taken").expect("a home of the test");
+        let started = started(&home);
+        kept_in(&home, 1, "first");
+        let mut drain = Arc::into_inner(drain_of(&home, &started)).expect("the one drain");
+        let is_taken = || {
+            let hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+            hub.spool_taken().load(Ordering::SeqCst)
+        };
+        spool::testing::refuse_reads(1, io::ErrorKind::WouldBlock);
+        let left = drain.pass().expect("a pass of the drain").left;
+        assert_eq!((left.len(), is_taken()), (1, false));
+
+        // The home stands at the begin of the pass and not before its first hook.
+        let looks = AtomicU64::new(0);
+        drain.stands = Arc::new(move || looks.fetch_add(1, Ordering::SeqCst) < 1);
+        let cut = drain.pass().expect_err("the first hook ends the pass");
+        let of_the_cut = (cut.drained.left.len(), cut.drained.stay);
+        assert_eq!((of_the_cut, is_taken()), ((0, 0), false), "a cut pass");
+        drain.stands = Arc::new(|| true);
+
+        // The daemon has no adapter for this harness, and nothing is set aside while a file lies in the place of the folder.
+        // That file is no hook, so it stays beside the one that is refused.
+        let (retired, bound) = ("retired", &spool::BOUND);
+        spool::keep(home.folder(), retired, &stamp_of(2), b"{}", bound).expect("a hook is kept");
+        let place = home.folder().join(SPOOL).join(retired).join(UNREAD);
+        crate::daemon::home::write_own(&place, b"a file").expect("a file in that place");
+        let stay = drain.pass().expect("a pass of the drain").stay;
+        assert_eq!((stay, is_taken()), (2, false), "a hook that stays");
+        std::fs::remove_file(&place).expect("the file goes");
+
+        drain.pass().expect("a pass of the drain");
+        assert_eq!((waits_in(&home), is_taken()), (0, true));
+        drop(drain);
+        stop(started).expect("the daemon stops");
+    }
+
+    /// The drain of a daemon that serves tells its hub that it took the spool: without that word no session of the log would
+    /// end an hour after a start (`unseen.rs`, After a start).
+    #[test]
+    fn a_daemon_that_serves_tells_its_hub_that_the_spool_is_taken() {
+        let home = TestHome::new("spool-taken-served").expect("a home of the test");
+        let started = started(&home);
+        kept_in(&home, 1, "first");
+        let taken = (started.hub.lock().unwrap_or_else(PoisonError::into_inner)).spool_taken();
+        assert!(!taken.load(Ordering::SeqCst), "nothing took it yet");
+        let (stop, served) = serving(started);
+        assert!(
+            comes(|| taken.load(Ordering::SeqCst)),
+            "the hub is told that the spool is taken"
+        );
+        assert_eq!(waits_in(&home), 0, "the hook left the spool");
+        stop_serving(stop, &served);
+    }
+
     /// Before a live hook that ends a session, the daemon takes the hooks of the spool from before
     /// it in the order of their stamps (the module doc, The serving): the end of a worker that
     /// waited in the spool is kept ahead of the end of its session, its file goes once the
@@ -12144,6 +12213,7 @@ mod tests {
             missed: Mutex::default(),
             cut: Arc::default(),
             nowhere: Mutex::default(),
+            took_all: (hub.lock().unwrap_or_else(PoisonError::into_inner)).spool_taken(),
             stands: Arc::new(|| true),
         })
     }

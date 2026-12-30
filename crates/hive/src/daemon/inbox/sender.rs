@@ -894,7 +894,7 @@ fn unheld(sessions: &[SessionId], learns: Learns, again: &str) -> (String, &'sta
             "It started a short time ago and still learns which sessions run: as a rule it knows within two minutes, so {again} then."
         ),
         Learns::ByUse => format!(
-            "One that Hive is just launching is known as soon as it runs. Every other session makes itself known by its next hook: use it once, and then {again}. End one that is still named after that: it went on while the daemon was down, or it runs as a program that Hive does not know. One that is open nowhere any more goes by itself an hour after its last event. Where Hive reads no transcript of it, it goes a day after that event and after the last start of the daemon, whichever is later. It goes at once where you take it up again, or where you say that it is over: hive steer over lists the sessions of which you can say it."
+            "One that Hive is just launching is known as soon as it runs. Every other session makes itself known by its next hook: use it once, and then {again}. End one that is still named after that: it went on while the daemon was down, or it runs as a program that Hive does not know. One that is open nowhere any more goes by itself an hour after its last event. Where Hive reads no transcript of it, it goes a day after that event, and after a start of the daemon not within its first hour. While a file stays in the spool that Hive could not take, it still stands for a day after a start. It goes at once where you take it up again, or where you say that it is over: hive steer over lists the sessions of which you can say it."
         ),
     };
     (which, shown, helps)

@@ -9,6 +9,7 @@ use serde_json::json;
 use super::super::Origin;
 use super::super::over::{Ends, NotOver, Silents};
 use super::super::testing::{Cutting, NOT_COMMITTED};
+use super::confirmed::restarted;
 use super::turned::Queue;
 use super::*;
 use crate::daemon::harness::Around;
@@ -37,6 +38,50 @@ fn asked<T>(bearer: &str, (method, path): (&str, &str), asks: impl FnOnce(&Asked
         path,
         headers: &headers,
     })
+}
+
+/// A session that fell silent more than a day ago holds up a launch for an hour after a start of the daemon, from the first
+/// take of the spool on, and not for a day after each start. Its next hook takes its end back, and it holds up a launch
+/// again: whoever really runs is heard.
+#[test]
+fn after_a_start_a_silent_session_holds_up_a_launch_for_an_hour_and_again_from_its_next_hook() {
+    use crate::daemon::inbox::sender::{Commanded, Persons};
+    const RULE: &str = "crates/hive/src/daemon/unseen.rs, After a start";
+    const HOUR: u64 = 60 * 60_000;
+    let in_the_way = |hubbed: &Hubbed| {
+        let unheld = hubbed.hub.unheld(Persons::Command(Commanded::Launch));
+        unheld.expect("a launch is about every session").len()
+    };
+    let ticks = |hubbed: &mut Hubbed| {
+        if let Some(waiting) = hubbed.hub.lose_quiet() {
+            hubbed.hub.lost_quiet(waiting.kept_now());
+        }
+    };
+    for spool_is_taken in [false, true] {
+        let (mut before, _) = hubbed(true, None);
+        calls_by(&mut before, None);
+        let later = ms(30 * HOUR);
+        let (mut hubbed, clock) = restarted(&before, later, None, Arc::default());
+        // One from before the start of the system holds up no launch, so the system of the case does not say when that was.
+        hubbed.hub.watch_with(StartedAgo::of(None));
+        if spool_is_taken {
+            (hubbed.hub.spool_taken()).store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        ticks(&mut hubbed);
+        clock.advance(ms(HOUR - 1));
+        ticks(&mut hubbed);
+        assert_eq!(in_the_way(&hubbed), 1, "within the hour: {RULE}");
+        clock.advance(ms(1));
+        ticks(&mut hubbed);
+        let left = usize::from(!spool_is_taken);
+        assert_eq!(in_the_way(&hubbed), left, "after the hour: {RULE}");
+
+        let call = r#","tool_name":"Bash","tool_use_id":"toolu_09","tool_input":{}"#;
+        post_by(&mut hubbed, 31 * HOUR, 9, "PreToolUse", call, None);
+        assert_eq!(in_the_way(&hubbed), 1, "it went on: {RULE}");
+        ticks(&mut hubbed);
+        assert_eq!(in_the_way(&hubbed), 1, "and stands from there: {RULE}");
+    }
 }
 
 /// Sends the word of `session` with the credential `bearer`, from the sender that the system `told` of, as the socket does.

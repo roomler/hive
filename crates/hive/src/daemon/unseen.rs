@@ -26,8 +26,21 @@
 //! the last take of an event of it by the projections of the hub, by the clock of the daemon. A
 //! session whose events still come, as a spool sent after a day with no daemon, an old transcript
 //! that the importer reads, or the week of the soak, which is stamped a day and more before the
-//! present of the daemon, is taken at each of its events, and so never ends while they come. The
-//! projections take the whole log at a start, so the day runs from the start at the earliest.
+//! present of the daemon, is taken at each of its events, and so never ends while they come.
+//!
+//! # After a start
+//!
+//! The projections take the whole log at a start, so for the sessions of the log the day of the takes would run from the
+//! start, and where the daemon starts again within each day no such session would ever end: it would hold up each
+//! launch for good (`inbox/sender.rs`). The time in which no daemon ran says nothing of a session, but what it did
+//! meanwhile waits in the spool. So for a session whose last event the projections held once the daemon had taken
+//! the spool first after its start ([`Unseen::spool`]), which the next tick meets, an hour from then ([`UNSEEN_AFTER_START_MS`]) stands in the
+//! place of the day of the takes. The day from its last event stands as before. Within that hour a session that runs
+//! has the time to say so by a hook. Where the first passes leave a file in the spool, the hour runs
+//! from the first pass that leaves none, and until then the day of the takes holds alone.
+//!
+//! A session that was idle for a day under a harness that runs, and whose process nobody knows, so ends an hour after a
+//! start. Its next hook takes the end back, and it holds up a launch again from there.
 //!
 //! The projection [`Unended`] keeps each session that the tree holds with no end that stands, by
 //! the change of the log of its last event, in their order, and no other: the hub asks the tree of
@@ -53,8 +66,8 @@
 //!   whose harness still runs is held over a restart (`watch/kept.rs`). One that the watch held as
 //!   unanswered, or whose file did not read, and that no record names, as on Linux and macOS, where
 //!   the reader skips every record for now, is held again only from the next hook that names its
-//!   process, and where it stays idle for a day after the restart it ends `lost`; its next event
-//!   takes the end back.
+//!   process. Where none comes it ends `lost` once its last event is a day old, and an hour after
+//!   the restart at the earliest (After a start); its next event takes the end back.
 //! - A hook of a session with no start leaves a run and an agent with no session in the tree, and
 //!   nothing ends them; the session of its events is let go here, as the tree holds no session of
 //!   it. Ending such a run is a later change.
@@ -63,6 +76,8 @@ use core::cell::RefCell;
 use core::num::NonZeroU64;
 use core::ops::Bound;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use hive_core::event::{Kind as _, ReadEvent, agent};
 use hive_core::id::{AgentId, SessionId};
@@ -75,6 +90,10 @@ use uuid::Uuid;
 /// its last event and from the last take of an event of it, each on its own clock (the module doc,
 /// The day on two clocks). It is a day of its own, and no other hold of the daemon.
 pub const UNSEEN_FOR_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// How long after the first take of the spool a session of the log that nothing sees stands at the least: an hour, in
+/// milliseconds, by the clock of the daemon (the module doc, After a start).
+pub const UNSEEN_AFTER_START_MS: u64 = 60 * 60 * 1000;
 
 /// The span within which the hub keeps one time of the changes that its projections reached.
 const MINUTE_MS: i64 = 60 * 1000;
@@ -279,6 +298,10 @@ pub struct Unseen {
     /// The changes that the projections reached, each with the time of the clock of the daemon at
     /// which they had reached it, oldest first, at most one a minute, for a day and a minute.
     taken: VecDeque<(Timestamp, NonZeroU64)>,
+    /// Whether the daemon took all that the spool held since its start.
+    spool: Arc<AtomicBool>,
+    /// The time of the first tick that met the spool taken, and the change that the projections had reached then.
+    start: Option<(Timestamp, NonZeroU64)>,
     /// The change up to which a tick read the sessions due.
     read: Option<NonZeroU64>,
     /// The sessions that a tick found due and that it neither ended nor let go.
@@ -308,7 +331,12 @@ impl Unseen {
     /// forgets the times that no tick at `at` or later needs, whether or not a tick reads them, so
     /// that it keeps a day and a minute of them at most while no tick does, as before the first
     /// whole look of an importer (`Unseen::forget`).
+    ///
+    /// The first time after the spool was taken is that of the start as well (the module doc, After a start).
     pub fn took(&mut self, at: Timestamp, change: NonZeroU64) {
+        if self.spool.load(Ordering::SeqCst) {
+            self.start.get_or_insert((at, change));
+        }
         if let Some(last) = self.taken.back_mut() {
             if last.1 >= change {
                 return;
@@ -321,6 +349,12 @@ impl Unseen {
         }
         self.taken.push_back((at, change));
         self.forget(at);
+    }
+
+    /// What the drain sets once it took all that the spool held (the module doc, After a start). It is shared, so that a pass of
+    /// the drain with nothing to hand waits for no call on the hub.
+    pub fn spool(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.spool)
     }
 
     /// Forgets each time of the takes that lies a day or more before `now`, but the latest of them:
@@ -340,13 +374,17 @@ impl Unseen {
     }
 
     /// The sessions due at `now`: those that came due since the last tick, which the last event of
-    /// each, taken a day or more before `now`, makes due, and those found due before and held. It
-    /// forgets the times that it no longer needs.
+    /// each makes due, taken a day or more before `now`, or of the log as the daemon had taken the spool an hour or more
+    /// before `now`, and those found due before and held. It forgets the times that it no longer needs.
     pub fn due(&mut self, unended: &Unended, now: Timestamp) -> Vec<SessionId> {
         let until = self.forget(now);
-        let through = (self.taken.front())
+        let of_the_takes = (self.taken.front())
             .filter(|(at, _)| at.unix_millis() <= until)
             .map(|(_, change)| *change);
+        let of_the_start = (self.start)
+            .filter(|(at, _)| past(*at, now, UNSEEN_AFTER_START_MS))
+            .map(|(_, change)| change);
+        let through = of_the_takes.max(of_the_start);
         if let Some(through) =
             through.filter(|through| self.read.is_none_or(|read| read < *through))
         {
@@ -385,8 +423,12 @@ impl Unseen {
 /// Whether the last event of a session, `last`, lies [`UNSEEN_FOR_MS`] or more before `now`, the
 /// clock of the daemon.
 pub fn held_past(last: Option<Timestamp>, now: Timestamp) -> bool {
-    last.and_then(|last| now.since(last))
-        .is_some_and(|silent| u64::from(silent) >= UNSEEN_FOR_MS)
+    last.is_some_and(|last| past(last, now, UNSEEN_FOR_MS))
+}
+
+/// Whether `since` lies `span` milliseconds or more before `now`.
+fn past(since: Timestamp, now: Timestamp, span: u64) -> bool {
+    now.since(since).is_some_and(|gone| u64::from(gone) >= span)
 }
 
 #[cfg(test)]
@@ -445,6 +487,25 @@ mod tests {
         let due = unseen.due(&index, at(DAY + 5));
         assert_eq!(due, [session(2)], "read once: the session 1 was let go");
         assert_eq!(unseen.taken.len(), 1, "the times before are forgotten");
+    }
+
+    /// A session of the log is due an hour after the first take of the spool, and one whose event came after that take a
+    /// day after its own. Only the first take of the spool counts, and before it nothing is due by it.
+    #[test]
+    fn a_session_of_the_log_is_due_an_hour_after_the_first_take_of_the_spool() {
+        const DAY: i64 = 24 * 60;
+        let mut unseen = Unseen::default();
+        let index = unended(&[(1, 2), (2, 4)]);
+        unseen.took(at(0), change(2));
+        assert_eq!(unseen.due(&index, at(90)), Vec::new(), "no spool was taken");
+        unseen.spool().store(true, Ordering::SeqCst);
+        unseen.took(at(100), change(2));
+        unseen.took(at(101), change(4));
+        assert_eq!(unseen.due(&index, at(159)), Vec::new(), "a minute short");
+        assert_eq!(unseen.due(&index, at(160)), [session(1)]);
+        unseen.let_go(session(1));
+        assert_eq!(unseen.due(&index, at(100 + DAY)), Vec::new());
+        assert_eq!(unseen.due(&index, at(101 + DAY)), [session(2)]);
     }
 
     /// The events of a group come again by its runs and then by its sessions, so one that names a

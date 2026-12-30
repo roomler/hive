@@ -3,9 +3,8 @@
 //! Hive sees the end of a session by the process of its harness, or by the hook with which the harness says it. Of a
 //! session that ran without the hooks of Hive it knows neither, nor of one that ended while no daemon ran and whose
 //! hooks named no process. Such a session counts as one that runs until its transcript was silent for an hour
-//! (`quiet.rs`). Where the importer reads no transcript of it, that is a day after its last event and after the last start
-//! of the daemon, whichever is later (`unseen.rs`): so one stands for longer where the daemon starts again within each
-//! day. Until then any request may come from it, so nothing starts a session, sets a budget that may hold it or turns
+//! (`quiet.rs`). Where the importer reads no transcript of it, that is a day after its last event, and after a start of
+//! the daemon an hour after it at the earliest (`unseen.rs`). Until then any request may come from it, so nothing starts a session, sets a budget that may hold it or turns
 //! steer on (`inbox/sender.rs`). The person knows better, and says so.
 //!
 //! One whose last sign of life lies before the start of the machine holds up no launch and no budget, as nothing of it
