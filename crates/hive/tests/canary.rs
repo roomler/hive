@@ -258,6 +258,10 @@ const UNSERVED: &[(&str, &str)] = &[
         "kept-tasks.words",
         "the daemon of this build keeps no task of its own",
     ),
+    (
+        "unknown-events.list",
+        "the daemon of this build lists no lost event",
+    ),
 ];
 
 /// Why no proposal is searched.
@@ -377,6 +381,8 @@ const FORMS: &[(&str, Asks)] = &[
     ("sanitize", Asks::With(&["sanitize {brief}"])),
     ("check", Asks::With(&["check"])),
     ("db check", Asks::With(&["db check"])),
+    // With no terminal it lists the lost events and asks nothing.
+    ("db accept", Asks::With(&["db accept"])),
     (
         "db backup",
         Asks::Left("it writes a copy of the store, which the suite searches in the home"),
