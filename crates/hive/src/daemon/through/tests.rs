@@ -13,7 +13,7 @@ use hive_core::id::{ExternalId, SessionId, WorkspaceId};
 use hive_core::strategy::examples;
 use hive_core::time::Timestamp;
 use hive_store::contract::{
-    Checked, MemoryStore, NoSanitizer, Reader as _, Scope, Store as _, StoreId,
+    Checked, Entry, MemoryStore, NoSanitizer, Reader as _, Scope, Store as _, StoreId,
 };
 use hive_vault::matcher::Matcher;
 use serde_json::{Value, json};
@@ -537,7 +537,7 @@ fn a_request_has_the_words_that_came() {
 }
 
 /// A job that appends without the ingest has the values taken out of its texts. Under a closed sanitizer
-/// the log says once that they passed unchecked, and the job is told of its own texts alone.
+/// the log says once that they passed unchecked, and the job is told the places of its own texts alone.
 #[test]
 fn an_append_without_the_ingest_passes_the_same_door() {
     let clock =
@@ -555,14 +555,13 @@ fn an_append_without_the_ingest_passes_the_same_door() {
         Appends::new(&mut store, door)
             .append(words.iter().map(text).collect())
             .expect("the store takes the events")
-            .len()
     };
-    assert_eq!(appends(&through(), &[VALUE]), 1);
+    assert_eq!(appends(&through(), &[VALUE]).len(), 1);
     let (closed, told, _) = guarding();
     told.closes(Some("the key is out of reach"));
     closed.ready();
     let door = JobDoor::of(Some(&closed)).saying(&says(&Diagnostics::new().0));
-    assert_eq!(appends(&door, &["one", "two"]), 2);
+    let appended = appends(&door, &["one", "two"]);
     let read = (store.reader())
         .read(&Scope::All, None, const { NonZeroUsize::new(16).unwrap() })
         .expect("the store reads");
@@ -573,6 +572,12 @@ fn an_append_without_the_ingest_passes_the_same_door() {
     let holds = |word: &str| texts.iter().filter(|text| text.contains(word)).count();
     assert_eq!((holds(HANDLE), holds("planted")), (1, 0), "{texts:?}");
     assert_eq!(holds("secret.passed"), 1, "{texts:?}");
+    let place_of = |word: &str| {
+        let mut events = read.entries.iter().filter_map(Entry::event);
+        let event = events.find(|event| event.text.get().contains(word));
+        Appended::New(event.expect("the log holds it").position)
+    };
+    assert_eq!(appended, ["/srv/one", "/srv/two"].map(place_of));
 }
 
 /// A job that appends holds [`Appends`], or hands the ingest its writer. A new append to the writer

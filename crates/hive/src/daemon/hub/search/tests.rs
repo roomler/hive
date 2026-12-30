@@ -496,6 +496,63 @@ fn a_search_that_fails_goes_on_with_the_next_look() {
     assert_eq!(told_of(&hubbed).len(), 6);
 }
 
+/// The writer may say that the end was not kept though the log holds it, as where the sync after it failed. The next
+/// look then writes nothing, whether another job came between or not, and what passes later is searched by itself:
+/// what the search before it told is not told again, and the log before it is not read again.
+#[test]
+fn an_end_that_the_log_holds_is_not_told_again() {
+    for (comes_between, passes_at_once) in [(false, false), (true, false), (false, true)] {
+        let case = format!("{comes_between}, {passes_at_once}");
+        let (sanitizer, told) = closed();
+        let mut hubbed = hubbed(7, Vec::new(), Some(sanitizer.clone()), true);
+        turn(&mut hubbed);
+        opens(&told);
+        let last = hubbed.hub.search().expect("a step").run();
+        let waiting = hubbed.hub.searched(last).expect("the end is handed");
+        drop(waiting.kept_now());
+        let queue = hubbed.hub.own_queue();
+        let lost = Kept(Err(NotWritten::Lost), None);
+        assert!(!hubbed.hub.search_ended(lost), "{case}");
+        let before = told_of(&hubbed);
+        assert_eq!(before.len(), 6, "{case}: the log holds the end: {before:?}");
+        let open = one_of::<Unsearched>(&hubbed.hub.projections()).first();
+        assert!(open.is_some(), "{case}: the hub knows it not");
+
+        if comes_between {
+            hubbed.hub.grow(plain(0, 1)).expect("the log grows");
+        }
+        if !passes_at_once {
+            while step(&mut hubbed) == Some(true) {}
+            assert!(hubbed.hub.search().is_none(), "{case}: nothing is open");
+            let said = queue.taken();
+            assert!(!said.contains("was searched"), "{case}: {said}");
+            assert_eq!(told_of(&hubbed), before, "{case}");
+            hubbed
+                .hub
+                .grow(plain(1_000, 2 * PAGE.get()))
+                .expect("the log grows");
+        }
+        // A job that finds the sanitizer open ends the time in which it was closed.
+        appends(&mut hubbed, vec![event(5_000, "src")]);
+        told.closes(WHY);
+        told.guards(&[]);
+        sanitizer.ready();
+        appends(&mut hubbed, vec![event(5_001, NEW.1)]);
+        told.closes(None);
+        told.guards(&[(HANDLE, VALUE), TOOL, NEW]);
+        let steps = search(&mut hubbed);
+        assert_eq!(steps, 1, "{case}: it begins with its own stretch");
+        let at = first(&hubbed, NEW.1);
+        let is = [
+            "unchecked".to_owned(),
+            format!("{} in {at}", NEW.0),
+            format!("{} ended with 1", at - 1),
+        ];
+        assert_eq!(told_of(&hubbed)[before.len()..], is, "{case}");
+        assert!(hubbed.hub.search().is_none(), "{case}");
+    }
+}
+
 /// The event which says that texts passed unchecked stands before all texts of its job, so a job that appends many has the first
 /// of them searched as well.
 #[test]

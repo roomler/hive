@@ -70,10 +70,15 @@ where
     S::Reader: Reader + Send + Sync,
 {
     /// The next step of the search, or `None` where the hub has no sanitizer or nothing passed unchecked that was
-    /// not searched.
+    /// not searched. How far a search came that ended is let go then, so that the next one begins with its own
+    /// stretch, also where the hub heard that the end was not kept though the log holds it.
     pub fn search(&mut self) -> Option<Searching> {
         let guard = self.guard.clone()?;
-        let first = one_of::<Unsearched>(&self.projections()).first()?;
+        let first = one_of::<Unsearched>(&self.projections()).first();
+        let Some(first) = first else {
+            self.pass = None;
+            return None;
+        };
         Some(Searching {
             pass: self.pass.take().unwrap_or_else(|| Pass::begin(first)),
             guard,
@@ -102,7 +107,8 @@ where
     }
 
     /// Hands the end of the search to the writer (`unsearched.rs`, A step). The job writes nothing where the
-    /// sanitizer closed again, or where the log took more since `pass` than it reads. Where a value was found, the
+    /// sanitizer closed again, where the log took more since `pass` than it reads, or where the log holds the end
+    /// already, which the projections of the hub then take. Where a value was found, the
     /// inbox raises its item in the same job.
     fn end_the_search(&mut self, mut pass: Pass) -> Option<Waiting> {
         let taking = self.taking(None);
@@ -119,7 +125,7 @@ where
             view(writer, &mut |reader| {
                 ended = pass.step(reader, values, END_BYTES);
             });
-            if !ended? {
+            if !ended? || pass.is_over() {
                 return Ok(Took::Searched(None));
             }
             let mut viewed = lock(&viewed);
@@ -150,8 +156,8 @@ where
         self.hand_off(job).ok()
     }
 
-    /// Takes what became of the end of the search, and tells the person once it is written. It says whether the
-    /// search goes on, since the log took more than the job of the end reads.
+    /// Takes what became of the end of the search, and tells the person once it is written. It says whether
+    /// another look is due soon, since the job wrote nothing.
     pub fn search_ended(&mut self, kept: Kept) -> bool {
         match self.follow_kept(kept) {
             Ok(Took::Searched(Some(says))) => {

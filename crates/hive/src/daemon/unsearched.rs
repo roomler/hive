@@ -38,9 +38,13 @@
 //! where that is within [`END_BYTES`] and one page does it write what was found and the events that end the
 //! search, in one batch. So nothing is told twice. A job that began while the sanitizer was closed stands
 //! either before that batch, and is read by it, or after it, and then brings an event of its own (`Says::passed`).
+//!
+//! The daemon may hear that such a batch was not kept though the log holds it, as where the sync after it failed.
+//! So the log alone says that a search ended: a pass that meets the end of a search on its way lets go of all
+//! that it found before, which that search told.
 
 use core::num::{NonZeroU64, NonZeroUsize};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use hive_core::cost::Count;
 use hive_core::event::secret::{OpenDoor, Searched, Unchecked};
@@ -205,8 +209,9 @@ struct Found {
     secret: Handle,
     /// The first event that holds the value, or `None` where its id is of a form that a later build wrote.
     first: Option<EventId>,
-    /// The first and the last session of whose events one holds it, or that began in a folder which does.
-    told: Option<(Told, Told)>,
+    /// The sessions of whose events one holds it, or that began in a folder which does. Each has its place in the
+    /// order in which the search met them, and the turn of its first such event.
+    told: BTreeMap<SessionId, (usize, Option<TurnId>)>,
     /// The folders that hold it. The event of a folder names no session, and each session that begins in it names
     /// the folder.
     folders: BTreeSet<WorkspaceId>,
@@ -218,9 +223,16 @@ struct Found {
 
 impl Found {
     /// Notes that an event of the session of `told` holds it, or that the session began in such a folder.
-    fn stands(&mut self, told: Told) {
-        let first = self.told.map_or(told, |(first, _)| first);
-        self.told = Some((first, told));
+    fn stands(&mut self, (session, turn): Told) {
+        let next = self.told.len();
+        self.told.entry(session).or_insert((next, turn));
+    }
+
+    /// The first of its sessions, in the order in which the search met them, for which `at` gives a place.
+    fn first_at(&self, at: impl Fn(Told) -> Option<At>) -> Option<At> {
+        let mut told: Vec<_> = self.told.iter().collect();
+        told.sort_unstable_by_key(|(_, (place, _))| *place);
+        (told.into_iter()).find_map(|(session, (_, turn))| at((*session, *turn)))
     }
 }
 
@@ -292,6 +304,7 @@ impl Pass {
         }
         if let Some(passed) = ends(&stored.event) {
             self.ends.retain(|(one, _)| *one != passed);
+            self.found.clear();
         }
         self.last = Some(change);
         let told = told_of(&stored.event);
@@ -312,7 +325,7 @@ impl Pass {
                 self.found.push(Found {
                     secret,
                     first,
-                    told: None,
+                    told: BTreeMap::new(),
                     folders: BTreeSet::new(),
                     last: change,
                     events: 0,
@@ -329,6 +342,11 @@ impl Pass {
         }
     }
 
+    /// Whether no stretch is left that it ends, since the log holds the end of each. It then has nothing to tell.
+    pub fn is_over(&self) -> bool {
+        self.ends.is_empty()
+    }
+
     /// Whether it found the value of a secret.
     pub fn finds(&self) -> bool {
         !self.found.is_empty()
@@ -337,10 +355,11 @@ impl Pass {
     /// What the end of the search writes: an event for each secret that was found, and one for each stretch,
     /// which counts the secrets that stand in it.
     ///
-    /// The inbox asks the person to rotate a secret where the event stands at a session. So it stands at the
-    /// first of whose events one holds the value, or that began in a folder which does, or else at the last, where `stands` gives the run and the
-    /// agent of that session. It gives none of one that folded: an event of such a session would bring back all
-    /// that it holds. The event then stands at the installation, which names the secret all the same.
+    /// The inbox asks the person to rotate a secret where the event stands at a session. So it stands at the first
+    /// session of whose events one holds the value, or that began in a folder which does, and of which `stands`
+    /// gives the run and the agent. It gives none of one that folded: an event of such a session would bring back
+    /// all that it holds. Where it gives none of any, the event stands at the installation, which names the secret
+    /// all the same.
     pub fn told(&self, stands: impl Fn(SessionId) -> Option<(RunId, AgentId)>) -> Vec<(Data, At)> {
         let at = |(session, turn): Told| {
             let (run, agent) = stands(session)?;
@@ -352,7 +371,6 @@ impl Pass {
             })
         };
         let found = self.found.iter().map(|found| {
-            let told = found.told;
             let data = Unchecked {
                 door: OpenDoor::Stored {},
                 secret: Some(SecretRef::Handle {
@@ -360,8 +378,8 @@ impl Pass {
                 }),
                 event: found.first,
             };
-            let at = told.and_then(|(first, last)| at(first).or_else(|| at(last)));
-            (Data::SecretPassed(data), at.unwrap_or_default())
+            let at = found.first_at(at).unwrap_or_default();
+            (Data::SecretPassed(data), at)
         });
         let ended = self.ends.iter().map(|(passed, from)| {
             let within = self.found.iter().filter(|found| Some(found.last) >= *from);
