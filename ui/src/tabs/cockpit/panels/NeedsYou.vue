@@ -8,7 +8,8 @@ answer in force, stands outside every box. Where words are missing or were cut, 
 the parts, in which the person answers. Where the API cut a list, the
 count says `+` and the foot says that there are more. Where the read of the inbox failed, the panel
 says so and never that nothing needs the person. While the sanitizer is closed, a line above the rows
-says for how long, what the person does, and why. It is no live region, since its minutes change. An item that waits no more says what became of it, is
+says for how long, what the person does, and why, and one below it names the secrets that the person has to
+rotate. They are no live region, since the minutes of the first change. An item that waits no more says what became of it, is
 no alarm and is left out of the count. An answered item whose session may wait still says how far its answer
 came, and is an alarm only where that asks something of the person again. A part beside a row is given the
 session, the `id`, and the item with its state and how far its answer came, `went`, each where the row has one, with the agent, the run and the node by which the person
@@ -26,7 +27,7 @@ defineProps<{ rows: NeedRow[]; more: boolean; unread: boolean; sanitizer: string
     <h2 id="needs-title">Needs you ({{ rows.filter((row) => row.waits).length }}{{ more ? "+" : "" }})</h2>
     <p v-for="(said, at) in sanitizer" :key="at" class="alarm sanitizer">{{ said }}</p>
     <p v-if="unread" class="alarm" role="status">{{ INBOX_UNREAD }}</p>
-    <p v-if="rows.length === 0 && !unread" class="empty">Nothing needs you.</p>
+    <p v-if="rows.length === 0 && !unread" class="empty">Nothing {{ sanitizer.length > 0 ? "else needs" : "needs" }} you.</p>
     <ol v-else-if="rows.length > 0">
       <li v-for="row in rows" :key="row.id" :data-id="row.id" :value="row.item === null ? undefined : (row.number ?? undefined)" :class="row.number === null ? 'unnumbered' : undefined">
         <span class="who">{{ row.agent }}</span> <template v-if="row.run !== ''"><span class="name">{{ row.run }}</span>{{ " " }}</template><span :class="row.waits ? 'alarm' : undefined">{{ row.what }} {{ row.since }}</span>
