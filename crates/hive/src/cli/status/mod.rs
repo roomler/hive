@@ -22,7 +22,8 @@
 //! stand after those that run and say when each went quiet and when it closes. While the sanitizer is
 //! closed, a text of its own above the items says for how long and why, whole. While secrets are to be
 //! rotated, another below it names the first of them by their handles, whole as well, says how many more
-//! there are and what the person runs.
+//! there are and what the person runs. While events of the log are lost, a third says how many, what that
+//! holds up, and which command names them.
 //!
 //! A session whose folder gives no answer, as on a drive that is away, waits in the daemon and stands in no
 //! list. Where any does, a part above the items says how many they are, and of the first of them the
@@ -116,8 +117,7 @@ pub fn render_in(status: &Status, style: Style) -> String {
 fn render_counting(status: &Status, left_out: u64, style: Style) -> String {
     let page = cockpit::page(status);
     let mut text = head(&page);
-    let sanitizer = status.installation.sanitizer.as_ref();
-    let said = cockpit::of_sanitizer(sanitizer, status.at, style);
+    let said = cockpit::above(&status.installation, status.at, style);
     text.push_str(&said);
     if let Some(waits) = waits(status) {
         text.push_str(&labelled("waits", &waits, style));
@@ -727,6 +727,53 @@ mod tests {
         assert!(both[0].starts_with("Sanitizer closed 1h02m"), "{both:?}");
         assert!(both[2].starts_with("Rotate vault:acme/shop: "), "{both:?}");
         assert!(said_of(json!({ "rotate": state(0, 0) })).is_empty());
+    }
+
+    /// How many events of the log are lost stands above the items, below what is said of the sanitizer, with the
+    /// command that names them, and nothing is said where each is known.
+    #[test]
+    fn status_says_above_the_items_how_many_events_of_the_log_are_lost() {
+        let of = |is_closed: bool, unknown: serde_json::Value| {
+            let mut installation = fake::installation("UTC");
+            if is_closed {
+                installation["sanitizer"] = json!({ "closed": {
+                    "since": "2030-01-07T18:58:00.000Z", "why": "the vault is away" } });
+            }
+            if !unknown.is_null() {
+                installation["unknown_events"] = unknown;
+            }
+            let daemon = daemon("UTC").with("/v1/installation", installation);
+            let (code, output, _) = ran(&daemon, &["status"]);
+            assert_eq!(code, Code::Done);
+            let lines: Vec<&str> = output.lines().collect();
+            let items = lines.iter().position(|line| line.starts_with(" needs you"));
+            let said = &lines[1..items.expect("the items")];
+            assert!(
+                said.iter()
+                    .all(|line| crate::cli::out::text::width_of(line) <= 80)
+            );
+            let said: Vec<&str> = said.iter().map(|line| line.trim()).collect();
+            said.join(" ")
+        };
+        assert_eq!(of(false, serde_json::Value::Null), "");
+        let sanitizer = of(true, serde_json::Value::Null);
+        assert!(!sanitizer.contains("log"), "{sanitizer}");
+        for (events, says) in [
+            (
+                1,
+                "What one event of Hive's log said is lost, and it may have been a stop or a limit of yours (`hive db check` names it).",
+            ),
+            (
+                23,
+                "What 23 events of Hive's log said is lost, and a stop or a limit of yours may be among them (`hive db check` names them).",
+            ),
+        ] {
+            let said = format!(
+                "{says} Meanwhile Hive starts nothing on its own, and a launch needs your yes."
+            );
+            assert_eq!(of(false, json!(events)), said);
+            assert_eq!(of(true, json!(events)), format!("{sanitizer} {said}"));
+        }
     }
 
     /// A session that waits for its folder since this time of the day of [`EVENING`].

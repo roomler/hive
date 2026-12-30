@@ -40,8 +40,8 @@
 //! wait are printed with no number, and the command says the failure and ends with its code, so the
 //! list never shows itself empty.
 //!
-//! Where the sanitizer is closed or a secret waits to be rotated, the inbox says so first, in the words that
-//! the terminal cockpit and `hive status` have for it ([`cockpit::of_sanitizer`]). Where no row stands below
+//! Where the sanitizer is closed, a secret waits to be rotated or events of the log are lost, the inbox says so
+//! first, in the words that `hive status` has for it ([`cockpit::above`]). Where no row stands below
 //! that, nothing else needs the person, and the inbox says it so. It says it also where the inbox itself
 //! does not read.
 //!
@@ -362,8 +362,8 @@ fn run(call: &mut Call<'_, '_>) -> Code {
         Ok(page) => page,
         Err(fault) => return call.fault(&fault),
     };
-    let sanitizer = look.installation.typed.sanitizer.as_ref();
-    let said = cockpit::of_sanitizer(sanitizer, sessions.typed.at, call.out.style);
+    let installation = &look.installation.typed;
+    let said = cockpit::above(installation, sessions.typed.at, call.out.style);
     match inbox {
         None => {
             if parsed.json() {
@@ -632,6 +632,49 @@ mod tests {
         }
         let (_, text, _) = fake::ran(&Fake::new(), &["inbox"]);
         assert_eq!(text, "Nothing needs you.\n");
+    }
+
+    /// How many events of the log are lost stands above the rows, below what is said of the sanitizer and without
+    /// it, also where nothing waits or the inbox does not read. Nothing is said of the log where each is known.
+    #[test]
+    fn the_inbox_says_first_how_many_events_of_the_log_are_lost() {
+        let of = |fake: Fake, closed: bool, unknown: Option<u32>| {
+            let mut installation = fake::installation("UTC");
+            if closed {
+                installation["sanitizer"] =
+                    json!({"closed": {"since": after(-62), "why": "the vault is away"}});
+            }
+            if let Some(unknown) = unknown {
+                installation["unknown_events"] = json!(unknown);
+            }
+            fake::ran(&fake.with("/v1/installation", installation), &["inbox"]).1
+        };
+        let says = "What 2 events of Hive's log said is lost, and a stop or a limit of yours may be among them (`hive db check` names them). Meanwhile Hive starts nothing on its own, and a launch needs your yes.";
+        for closed in [false, true] {
+            for (fake, rows) in [
+                (Fake::new as fn() -> Fake, "Nothing else needs you.\n"),
+                (two_wait, ""),
+                (|| two_wait().refusing("/v1/inbox", 500, "internal"), ""),
+            ] {
+                let known = of(fake(), closed, None);
+                assert!(!known.contains("Hive's log"), "{known}");
+                let lost = of(fake(), closed, Some(2));
+                let above = if closed {
+                    " Why: the vault is away\n"
+                } else {
+                    ""
+                };
+                let (sanitizer, below) = match known.split_once(above).filter(|_| closed) {
+                    Some((said, below)) => (format!("{said}{above}"), below.to_owned()),
+                    None => (String::new(), known),
+                };
+                let said = lost.strip_prefix(&sanitizer).expect("the sanitizer first");
+                let words = said.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(words.starts_with(says), "{lost}");
+                let below = if rows.is_empty() { &below } else { rows };
+                assert!(said.ends_with(below), "{lost}");
+            }
+        }
     }
 
     #[test]
