@@ -342,12 +342,17 @@ test("a panel marks each part and nothing beside it, so the flows of the Cockpit
   ];
   const parts = places.map(({ panel, place }): CockpitPart => ({ name: `actions/${panel}-${place}`, panel, place, component: part }));
   const marked = new Set<string>();
+  let nothing = 0;
   for (const { log } of SAMPLES) {
     for (const at of checkpoints(log)) {
       const load = await loaded(log, at, false);
       const page = pageOf(load, { now: Date.parse(load.at), zone: ZONE, projects: "projects: all" });
       const html = await draw(page, parts);
       for (const [, name] of html.matchAll(/data-part="([^"]+)"/g)) marked.add(name!);
+      if (page.nothing) {
+        assert.deepEqual([...html.matchAll(/data-part="([^"]+)"/g)].map(([, name]) => name), ["actions/runs-foot"], "where nothing ran, the foot of Runs alone stands under the sentence");
+        nothing += 1;
+      }
       const without = html
         .replace(/<i data-part="[^"]+"[^>]*>a part<\/i>/g, "")
         .replace(/<td class="parts" data-part(="")?><\/td>/g, "")
@@ -358,6 +363,7 @@ test("a panel marks each part and nothing beside it, so the flows of the Cockpit
     }
   }
   assert.deepEqual([...marked].sort(), parts.map((one) => one.name).sort(), "every part is drawn and marked at some checkpoint");
+  assert.ok(nothing > 0, "a sample run begins with nothing");
 });
 
 /** The folders of the Cockpit in `ui` whose part no browser flow of its own holds. */

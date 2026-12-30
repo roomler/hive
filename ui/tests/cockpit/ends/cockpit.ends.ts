@@ -38,7 +38,7 @@ import { nextMinute } from "../../../src/shell/words.ts";
 import { BOUND_MS, type Browser, engineOf, type Tab, type Table } from "../../kit/ends/driver.ts";
 import { cockpit, type Expected, NOTHING_SENTENCE, openButtons, PARTS } from "../../kit/ends/oracle.ts";
 import { launch } from "../../kit/ends/playwright.ts";
-import { chosen, opening, type Server, server } from "../../kit/ends/servers.ts";
+import { chosen, mock, opening, type Server, server } from "../../kit/ends/servers.ts";
 
 /** The golden logs of the sample runs. */
 export const SAMPLES = ["export-214", "ep-7", "nightly-import", "ep-8-plan"] as const;
@@ -96,8 +96,8 @@ function checkpoints(log: string): number[] {
 /** A server on `log` and a browser of the engine, both ended when `body` ends or fails. At the
  * end, no request of any tab went to another origin, none reached the network past the loopback,
  * no script of the page failed, and the page broke no rule of its policy. */
-async function within(log: string, body: (server: Server, browser: Browser, tabs: Tab[]) => Promise<void>): Promise<void> {
-  const running = await server(log);
+async function within(log: string, body: (server: Server, browser: Browser, tabs: Tab[]) => Promise<void>, begins: () => Promise<Server> = () => server(log)): Promise<void> {
+  const running = await begins();
   try {
     const browser = await launch(ENGINE);
     const tabs: Tab[] = [];
@@ -932,4 +932,79 @@ test("an installation with no run shows one sentence in the place of the panels"
     });
   }
   assert.ok(sentences > 0, "the sentence stands for one sample run at least, so the flow holds it");
+});
+
+/** The first session of a golden log that Hive launched. */
+function firstLaunched(log: string): string {
+  const lines = readFileSync(join(ROOT, "crates", "hive-testkit", "logs", log, "events.jsonl"), "utf8").trim().split("\n");
+  const events = lines.map((line) => JSON.parse(line) as { kind: string; session: string });
+  return events.find((event) => event.kind === "session.launched")!.session;
+}
+
+test("the first session is launched from the page on which nothing ran, and the panels come with it", async () => {
+  const log = "ep-7";
+  // The page goes to a conversation where the server has some.
+  await within(log, async (running, browser, tabs) => {
+    const tab = await tabOf(running, browser, tabs);
+    await release(running, 0);
+    await open(running, tab);
+    assert.ok((await shows(tab, running)).nothing, "nothing has run");
+    const button = ".cockpit > .new-session > button";
+    await tab.wait(button);
+    const beside = await tab.run((_) => {
+      const became = document.querySelector<HTMLElement>(".cockpit > .became-of")!;
+      return [became.innerText.trim(), became.getBoundingClientRect().height];
+    }, null);
+    assert.deepEqual(beside, ["", 0], "what became of the commands draws nothing where none was asked");
+    for (const width of [1280, 320]) {
+      await tab.size(width, 700);
+      assert.deepEqual(await tab.contrast(), []);
+      assert.deepEqual(await tab.overflow(".cockpit", button), []);
+    }
+    await tab.size(1280, 800);
+
+    // No server of the kit takes a launch. So the page is given the answers of one that did, whose session is the first
+    // one of the log, and it comes to know which one that is as the test says.
+    await tab.run((session) => {
+      const ok = Object.getOwnPropertyDescriptor(Response.prototype, "ok")!.get!, json = Response.prototype.json;
+      const waits = window as Window & { comes?: () => void };
+      const held = new Promise<void>((done) => { waits.comes = done; });
+      const answers: [(url: string) => boolean, object][] = [
+        [(url) => url.endsWith("/v1/sessions"), { command: "c", event: "e", cursor: "m1.ab.9" }],
+        [(url) => url.endsWith("/v1/events/e"), { item: { state: "read", event: { kind: "session.launched", session, data: {} } } }],
+      ];
+      const given = (answer: Response) => answers.find(([is]) => is(answer.url))?.[1];
+      Object.defineProperty(Response.prototype, "ok", { get(this: Response) { return given(this) !== undefined || ok.call(this); } });
+      Response.prototype.json = async function () {
+        const body = await json.call(this);
+        if (this.url.endsWith("/v1/events/e")) await held;
+        return given(this) ?? body;
+      };
+    }, firstLaunched(log));
+    await tab.focus(button);
+    await tab.press("Enter");
+    const form = "dialog.launches";
+    await tab.wait(`${form}[open] textarea`);
+    assert.equal(await tab.run((at) => document.querySelector<HTMLSelectElement>(at)!.selectedOptions[0]!.text, `${form} select`), "media", "the only project is chosen");
+    await tab.click(`${form} textarea`);
+    await tab.press("a");
+    const launches = `${form} .send > button`;
+    await tab.wait(`${launches}:not([aria-disabled])`);
+    // The control takes no press in its first half second, and says so.
+    do await tab.click(launches);
+    while (await tab.run((form) => document.querySelector(`${form} .stand`) === null, form));
+    await tab.waitFor((form) => document.querySelector(`${form} .stand`)?.textContent?.startsWith("The launch is recorded") === true, form);
+
+    // The run comes before the page knows whose it is: the panels stand, and the form with them.
+    await release(running, checkpoints(log)[1]!);
+    await tab.wait(".cockpit .panel.runs article");
+    assert.deepEqual(await tab.texts(".cockpit > .nothing"), []);
+    await tab.wait(`.cockpit .panel.runs ${form}[open] .stand`);
+    await tab.run("comes()");
+    // The page goes to the new session.
+    await tab.waitFor((session) => location.pathname.endsWith(`/transcript/${session}`), firstLaunched(log));
+    await tab.click(COCKPIT_LINK);
+    await tab.wait(".cockpit .panel.runs > .new-session > button");
+    assert.deepEqual(await tab.texts(`.cockpit > .new-session, ${form}`), []);
+  }, () => mock(log, undefined, ["--transcripts", "20"]));
 });

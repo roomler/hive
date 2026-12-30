@@ -2,7 +2,8 @@
 of the questions the Cockpit answers (where am I needed, what runs, how much room is left, where the
 money went), or one sentence where nothing has run on the installation. It draws what its props
 say and keeps nothing, so a test draws it from rows of its own. The parts that other blocks add
-stand in the panel that they name. At any width nothing leaves a panel or the page, and a figure is
+stand in the panel that they name. Those at the foot of Runs stand under that sentence too, since the
+first session is launched from there. At any width nothing leaves a panel or the page, and a figure is
 never cut for a name (B16's D18): a name wraps where it must, in any place, and each figure keeps
 its line. Runs, whose cards hold thirteen columns, scrolls sideways in its own panel, and the parts beside an
 agent wrap within a column that the narrowest panel holds whole. -->
@@ -29,7 +30,10 @@ const of = (panel: PanelName): CockpitPart[] => props.parts.filter((part) => par
       <span>{{ page.head.node }}</span> <span>{{ page.head.online }}</span> <span>{{ page.head.projects }}</span> <span class="time">{{ page.head.time }}</span>
       <template v-if="zone !== null">{{ " " }}<span>times in UTC: this browser does not know the zone {{ zone }}</span></template>
     </p>
-    <p v-if="page.nothing" class="nothing">Nothing has run on this installation yet. A session of a harness with the hooks of Hive appears here as it starts.</p>
+    <template v-if="page.nothing">
+      <p class="nothing">Nothing has run on this installation yet. A session of a harness with the hooks of Hive appears here as it starts.</p>
+      <template v-for="part in of('runs')" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'foot'" /></template>
+    </template>
     <div v-else class="panels">
       <NeedsYou :rows="page.needs" :more="page.more.needs" :unread="page.inboxUnread" :sanitizer="page.sanitizer" :parts="of('needs')" />
       <Runs :runs="page.runs" :live="page.live" :quiet="page.quiet" :more="page.more" :parts="of('runs')" @open="(run) => emit('open', run)" />
