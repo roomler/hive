@@ -24,7 +24,7 @@ use hive_testkit::runner::home::Home;
 
 use super::fake::Fake;
 use crate::cli::client::WAIT;
-use crate::cli::client::testing::by_hand;
+use crate::cli::client::testing::{by_hand, said};
 use crate::cli::code::Code;
 use crate::daemon::home::write_api_file;
 use crate::daemon::lock::HomeLock;
@@ -34,10 +34,19 @@ use crate::daemon::starting::{STARTING_FILE, Step, Word, write_word};
 /// The most that the daemon waits for the rest of a request: far past what it takes.
 const REQUEST_WITHIN: Duration = Duration::from_secs(30);
 
+/// What a command told whose wait lasted: one line, at the first look after a second.
+fn told_once() -> Vec<(u64, String)> {
+    vec![(1000, WAITS.to_owned())]
+}
+
 /// The whole wait of a look for a daemon that starts, in milliseconds.
 fn whole_wait() -> u64 {
     WAIT.as_secs() * 1000
 }
+
+/// What a command says of its wait once it lasted a second.
+const WAITS: &str =
+    "hive: Hive starts: it has read 40 of its 1800 events. The command waits for it, 10 s at most.";
 
 /// How far the start of a test is, in the words of a command.
 pub const HOW_FAR: &str =
@@ -71,6 +80,8 @@ pub struct Ran {
     pub asked: Vec<String>,
     /// How long it waited for the daemon, in milliseconds.
     pub waited: u64,
+    /// What it told the person of that wait while it lasted, and after how many milliseconds.
+    pub told: Vec<(u64, String)>,
 }
 
 /// Runs `hive <words>` in a home whose daemon starts, and answers as `daemon` does once it serves.
@@ -86,12 +97,14 @@ pub fn ran(goes: Goes, daemon: Fake, words: &[&str]) -> Ran {
         before: start.before,
         asked: start.asked,
         waited: start.waited,
+        told: start.told,
     }
 }
 
 /// Holds that `hive <words>` waits for a daemon that starts before it sends anything, and says how far the
 /// start is where the wait ends first, and that no daemon runs where the start failed. It ends with
-/// `no_daemon` where the daemon opened no port, and with 1 where that daemon answered. It gives what the
+/// `no_daemon` where the daemon opened no port, and with 1 where that daemon answered. A wait of more than a
+/// second is said in one line while it lasts, but with `--json`. It gives what the
 /// command did against a daemon that served in time.
 pub fn waits(daemon: impl Fn() -> Fake, words: &[&str], no_daemon: Code) -> Ran {
     let installation = "GET /v1/installation";
@@ -107,6 +120,9 @@ pub fn waits(daemon: impl Fn() -> Fake, words: &[&str], no_daemon: Code) -> Ran 
             ("", waited),
             "{goes:?}: {ran:?}"
         );
+        let tells = waited == whole_wait() && !words.contains(&"--json");
+        let told = if tells { told_once() } else { Vec::new() };
+        assert_eq!(ran.told, told, "{goes:?}");
         let says = ran.errors.split_once(": ").map(|(_, says)| says);
         let says = says.unwrap_or_else(|| panic!("{goes:?}: {ran:?}"));
         if goes == Goes::Dies {
@@ -125,6 +141,7 @@ pub fn waits(daemon: impl Fn() -> Fake, words: &[&str], no_daemon: Code) -> Ran 
         "it waits no longer than the start: {ran:?}"
     );
     assert!(!ran.errors.contains("Hive starts"), "{ran:?}");
+    assert!(ran.told.is_empty(), "{ran:?}");
     ran
 }
 
@@ -134,6 +151,7 @@ struct Start<T> {
     before: Vec<String>,
     asked: Vec<String>,
     waited: u64,
+    told: Vec<(u64, String)>,
 }
 
 /// Does `run` in a home whose daemon starts.
@@ -204,7 +222,7 @@ fn start<T>(goes: Goes, daemon: Fake, run: impl FnOnce(&Path) -> T) -> Start<T> 
             _ => {}
         }
     };
-    let gave = by_hand(clock.clone(), at_a_pause, || run(home.folder()));
+    let (gave, told) = by_hand(clock.clone(), at_a_pause, || (run(home.folder()), said()));
     let waited = clock.now().since(began).map_or(0, u64::from);
     ends.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, port));
@@ -217,6 +235,7 @@ fn start<T>(goes: Goes, daemon: Fake, run: impl FnOnce(&Path) -> T) -> Start<T> 
         before: lines(before),
         asked: lines(asked),
         waited,
+        told,
     }
 }
 
@@ -338,10 +357,14 @@ mod tests {
     /// A daemon that starts after a crash holds no port yet that its old `api.json` names, and is said to start.
     #[test]
     fn a_start_beside_an_old_api_json_is_said_as_one() {
+        let home = Home::new("starts").expect("a home of the test");
+        let no_port = || Fault::NoPort { wait: WAIT };
+        let none = of_a_start(no_port(), home.folder());
+        assert!(matches!(none, Fault::NoPort { .. }), "{none:?}");
         let process = process(std::process::id()).expect("this process");
         let step = Step::Migrates;
-        let no_port = || Fault::NoPort { wait: WAIT };
-        let said = of_a_start(no_port(), Some(Word { process, step }));
+        write_word(home.folder(), &Word { process, step }).expect("the word is written");
+        let said = of_a_start(no_port(), home.folder());
         assert!(
             matches!(
                 said,
@@ -351,11 +374,65 @@ mod tests {
             ),
             "{said:?}"
         );
-        assert!(matches!(of_a_start(no_port(), None), Fault::NoPort { .. }));
-        let other = of_a_start(
-            Fault::NotTheDaemon { port: 1 },
-            Some(Word { process, step }),
-        );
+        let other = of_a_start(Fault::NotTheDaemon { port: 1 }, home.folder());
         assert!(matches!(other, Fault::NotTheDaemon { .. }), "{other:?}");
+    }
+
+    /// The door gives the client of the daemon that serves, also where the `api.json` that it read first was that
+    /// of the daemon before, at another port.
+    #[test]
+    fn the_door_gives_the_client_of_the_file_that_the_daemon_wrote() {
+        let home = Home::new("starts").expect("a home of the test");
+        let folder = home.folder().to_owned();
+        let process = process(std::process::id()).expect("this process");
+        let step = Step::Opens;
+        write_word(&folder, &Word { process, step }).expect("the word is written");
+        let bind = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let port = |of: &TcpListener| of.local_addr().expect("a bound port").port();
+        let (before, now) = (bind(), bind());
+        let served_at = port(&now);
+        let file = |port, proof| ApiFile {
+            api: MAJOR,
+            port,
+            token: Token::from_bytes([7; 32]),
+            proof,
+        };
+        let old = ProofKey::from_bytes([9; 32]);
+        write_api_file(&folder, &file(port(&before), old)).expect("api.json is written");
+        let serving = thread::spawn(move || {
+            // Another program holds the port of the daemon before, and the daemon writes its own file meanwhile.
+            let (stream, _) = before.accept().expect("a connection");
+            write_api_file(&folder, &file(served_at, key())).expect("api.json is written");
+            let fake = Fake::new();
+            answer(stream, Some(&fake));
+            let (stream, _) = now.accept().expect("a connection");
+            answer(stream, Some(&fake));
+        });
+        let client = started(home.folder()).expect("the daemon serves");
+        serving.join().expect("the daemon of the test ends");
+        assert_eq!(client.port(), served_at);
+    }
+
+    /// A look says that it waits as a command behind the door does: once in all, also where it waits for the
+    /// `api.json` and then for the daemon, and never with `--json`.
+    #[test]
+    fn a_look_says_once_that_it_waits_and_not_with_json() {
+        for goes in [Goes::OpensNoPort, Goes::NeverServes] {
+            assert_eq!(
+                ran(goes, Fake::new(), &["status"]).told,
+                told_once(),
+                "{goes:?}"
+            );
+            let json = ran(goes, Fake::new(), &["status", "--json"]);
+            assert_eq!(
+                (json.told.len(), json.waited),
+                (0, whole_wait()),
+                "{goes:?}"
+            );
+        }
+        for goes in [Goes::Serves, Goes::Dies] {
+            let ran = ran(goes, Fake::new(), &["status"]);
+            assert!(ran.told.is_empty(), "{goes:?}: {ran:?}");
+        }
     }
 }

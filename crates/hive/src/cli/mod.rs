@@ -504,6 +504,7 @@ pub fn run_with(
     {
         return shim(rest, home.as_deref(), streams);
     }
+    client::says_a_wait((!words.contains(&"--json")).then_some(waits));
     let asked = match words::engine::read(table, words) {
         Ok(asked) => asked,
         Err(wrong) => {
@@ -570,6 +571,12 @@ pub fn run_with(
         }
     };
     out::shown(shown).into()
+}
+
+/// Writes the line of a command that waits for a daemon that starts (`client::says_a_wait`). It comes while the
+/// command may hold the streams that it was given, so it goes to the standard error itself.
+fn waits(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// Says that there is no home, and ends with the code 1.

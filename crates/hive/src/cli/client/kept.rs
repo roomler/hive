@@ -316,6 +316,7 @@ mod tests {
             file: file(port, 7, 8),
             home,
             waits_until: None,
+            told: None,
         })
     }
 
