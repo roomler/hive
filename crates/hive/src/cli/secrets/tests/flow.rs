@@ -26,10 +26,12 @@ use hive_vault::vault::{Add, Opening, Vault, VaultError};
 
 use crate::cli::client::{Answered, Commanded, Unsure};
 use crate::cli::code::Code;
+use crate::cli::look::{Fault, fake::Fake, starts};
 use crate::cli::secrets::command::{Daemon, World, not_added, not_taken_back, run, segment};
 use crate::cli::secrets::prompt::Input;
 use crate::cli::secrets::value::NoValue;
 use crate::cli::words::Streams;
+use crate::daemon::starting;
 use crate::vault::files::HomeFiles;
 use crate::vault::tests::{Joined, Store, everywhere, handle};
 use crate::vault::{By, NotOpened, opening};
@@ -39,6 +41,10 @@ use crate::vault::{By, NotOpened, opening};
 enum Does {
     /// It answers through the hub of the kit.
     Hub,
+    /// It starts for longer than a command waits.
+    Starts,
+    /// Its `api.json` is not the user's own.
+    NotOwn,
     /// It answers the list `501 not_built`, as a daemon that does not serve `secrets`.
     NotBuilt,
     /// It answers the list, and refuses each command, `422`.
@@ -239,9 +245,25 @@ impl Read for Counted<'_> {
 }
 
 impl World for Test {
-    fn daemon(&self) -> io::Result<Box<dyn Daemon + '_>> {
+    fn daemon(&self) -> Result<Box<dyn Daemon + '_>, Fault> {
         self.daemons.set(self.daemons.get() + 1);
-        Ok(Box::new(TestDaemon(self)))
+        let step = starting::Step::Opens;
+        match self.does {
+            Does::Starts => Err(Fault::Starts { step }),
+            Does::NotOwn => Err(Fault::NotOwn {
+                home: PathBuf::from("home"),
+                why: "another user can write it".to_owned(),
+            }),
+            _ => Ok(Box::new(TestDaemon(self))),
+        }
+    }
+
+    fn daemon_now(&self) -> Result<Box<dyn Daemon + '_>, Fault> {
+        if self.does == Does::Starts {
+            let home = PathBuf::from("home");
+            return Err(Fault::NoDaemon { home });
+        }
+        self.daemon()
     }
 
     fn vault(&self, by: By) -> Result<Option<Vault>, NotOpened> {
@@ -338,7 +360,7 @@ impl Daemon for TestDaemon<'_> {
 
     fn command(&self, target: &str, body: &[u8]) -> io::Result<Commanded> {
         match self.0.does {
-            Does::Hub | Does::NotBuilt => {}
+            Does::Hub | Does::NotBuilt | Does::Starts | Does::NotOwn => {}
             Does::RefusesTheSecond => {
                 let said = Commanded::Refused(problem(ErrorCode::CommandRefused));
                 return Err(io::Error::other(Unsure { said }));
@@ -1105,6 +1127,54 @@ fn no_value_is_asked_for_before_the_daemon_is_known_to_serve_secrets() {
     assert_eq!((test.daemons.get(), test.asked.get()), (1, 0));
     test.joined
         .no_value_anywhere(&[("the errors", errors.as_bytes())]);
+}
+
+/// While the daemon starts no value is typed or read, and the vault stays shut. So it is where its `api.json` is not
+/// the user's own, which ends the command with 1. The helper does not wait for the start, which ends its grant.
+#[test]
+fn no_value_is_asked_for_while_the_daemon_starts() {
+    let mut test = Test::new("secrets-starts", Does::Starts);
+    test.typed = Some(Ok(test.value(0)));
+    *test.grant.borrow_mut() = Some(GrantToken::from_text("0".repeat(64)));
+    let add = &["add", "vault:acme/early", "--everywhere"][..];
+    for (does, words, code, says) in [
+        (Does::Starts, add, Code::NoDaemon, "Hive starts: "),
+        (
+            Does::Starts,
+            &["rotated", "vault:acme/early"],
+            Code::NoDaemon,
+            "Hive starts: ",
+        ),
+        (
+            Does::Starts,
+            &["helper", "vault:acme/early"],
+            Code::NoDaemon,
+            "No daemon runs in the home ",
+        ),
+        (
+            Does::NotOwn,
+            add,
+            Code::Failed,
+            "The api.json of home is not",
+        ),
+    ] {
+        test.does = does;
+        let ran = test.run(words, b"x");
+        assert_eq!((ran.0, ran.1.len()), (code, 0), "{words:?}: {}", ran.2);
+        let says = format!("hive secrets: {says}");
+        assert!(ran.2.starts_with(&says), "{words:?}: {}", ran.2);
+        assert_eq!((test.asked.get(), test.opened.get()), (0, 0), "{words:?}");
+    }
+}
+
+/// A change waits for a daemon that starts, and asks for the handles once it serves.
+#[test]
+fn a_change_waits_for_a_daemon_that_starts() {
+    let daemon = || Fake::new().with("/v1/secrets", serde_json::json!({}));
+    let words = ["secrets", "remove", "vault:acme/none"];
+    let ran = starts::waits(daemon, &words, Code::NoDaemon);
+    assert_eq!(ran.asked, ["GET /v1/installation", "GET /v1/secrets"]);
+    assert_eq!(ran.code, Code::Failed.into(), "no vault stands: {ran:?}");
 }
 
 /// A use of a session of a builder on the node of `test`.

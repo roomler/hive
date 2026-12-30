@@ -8,9 +8,12 @@
 //!
 //! 1. The words are read, and wrong words are refused with the usage before anything else is
 //!    asked (code 2).
-//! 2. The daemon of the home is asked for the handles of the vault, `GET /v1/secrets`: a daemon
-//!    that does not answer (code 3), or that does not serve `secrets` (code 1), ends the command
-//!    before a value is asked for, so that the person never types a value that nothing records.
+//! 2. The daemon of the home is asked for the handles of the vault, `GET /v1/secrets`: a home whose
+//!    daemon does not answer (code 3), and a daemon that answers that it starts or does not serve
+//!    `secrets`, or whose `api.json` is not the user's own (code 1), end the command before a value
+//!    is asked for, so that the person never types a value that nothing records. A daemon that
+//!    starts is waited for here ([`look::started`]), and no later step waits but for the connection
+//!    to one whose port takes none yet.
 //! 3. The vault is opened, and the value is read: typed at the prompt, which does not echo it,
 //!    where the standard input is a terminal whose echo the prompt turns off, and from the
 //!    standard input where it is no terminal. A terminal whose echo the prompt cannot turn off, as
@@ -60,6 +63,7 @@ use super::value::{self, NoValue};
 use super::words::{self, Asked, USAGE};
 use crate::cli::client::{Answered, Client, Commanded, NothingListens, Unsure, WAIT};
 use crate::cli::code::Code;
+use crate::cli::look::{self, Fault};
 use crate::cli::words::Streams;
 use crate::vault::{By, NotOpened, delivered_by, said};
 
@@ -87,8 +91,11 @@ impl Daemon for Client {
 
 /// What the command reaches beyond its streams.
 pub trait World {
-    /// The daemon of the home, or the error of finding it.
-    fn daemon(&self) -> io::Result<Box<dyn Daemon + '_>>;
+    /// The daemon of the home, once it serves, or why there is none.
+    fn daemon(&self) -> Result<Box<dyn Daemon + '_>, Fault>;
+
+    /// The daemon of the home as it is now, or why there is none: one that starts is not waited for.
+    fn daemon_now(&self) -> Result<Box<dyn Daemon + '_>, Fault>;
 
     /// The vault of the home, opened `by`, where it stands, and `None` where it does not, as
     /// before the person's first add: nothing is made or written.
@@ -115,8 +122,14 @@ pub struct System<'a> {
 }
 
 impl World for System<'_> {
-    fn daemon(&self) -> io::Result<Box<dyn Daemon + '_>> {
-        Client::find(self.home).map(|client| Box::new(client) as Box<dyn Daemon>)
+    fn daemon(&self) -> Result<Box<dyn Daemon + '_>, Fault> {
+        look::started(self.home).map(|client| Box::new(client) as Box<dyn Daemon>)
+    }
+
+    fn daemon_now(&self) -> Result<Box<dyn Daemon + '_>, Fault> {
+        Client::find(self.home)
+            .map(|client| Box::new(client) as Box<dyn Daemon>)
+            .map_err(|error| look::found(self.home, &error))
     }
 
     fn vault(&self, by: By) -> Result<Option<Vault>, NotOpened> {
@@ -262,7 +275,8 @@ fn helped(world: &dyn World, handle: &Handle, streams: &mut Streams<'_>) -> Resu
              {GRANT_VARIABLE}"
         ))
     })?;
-    let daemon = found(world)?;
+    // Each start ends every grant of the daemon before, so a wait for one would end in its refusal.
+    let daemon = found(world.daemon_now())?;
     let body = token.expose(use_body);
     drop(token);
     let target = format!("{SECRETS}/{}/use", segment(handle));
@@ -314,7 +328,7 @@ fn changed(
     words: &[&str],
     streams: &mut Streams<'_>,
 ) -> Result<Code, Ended> {
-    let daemon = found(world)?;
+    let daemon = found(world.daemon())?;
     serves(daemon.as_ref())?;
     // `made` says that the vault did not stand before this add made it, so that a refused add
     // takes it away again.
@@ -687,13 +701,8 @@ fn stands(error: &VaultError, left: Option<&Left>, log: &str) -> String {
 }
 
 /// The daemon of the home, or the end of a command that needs one.
-fn found<'w>(world: &'w dyn World) -> Result<Box<dyn Daemon + 'w>, Ended> {
-    world.daemon().map_err(|error| {
-        Ended(
-            Code::NoDaemon,
-            format!("no daemon of this home answers; start it with hive daemon start ({error})"),
-        )
-    })
+fn found<'w>(daemon: Result<Box<dyn Daemon + 'w>, Fault>) -> Result<Box<dyn Daemon + 'w>, Ended> {
+    daemon.map_err(|fault| Ended(fault.code(), fault.sentence()))
 }
 
 /// Whether the daemon serves `secrets`: its answer to the list of the handles.
