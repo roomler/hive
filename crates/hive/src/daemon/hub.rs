@@ -1935,6 +1935,10 @@ impl<S: Store> super::served::Writing for Decides<'_, S> {
     fn writer(&mut self) -> Appends<'_> {
         self.on.writer()
     }
+
+    fn bodies(&mut self) -> Option<&mut dyn Blobs> {
+        self.on.bodies()
+    }
 }
 
 impl<S: Store> Deciding for Decides<'_, S> {

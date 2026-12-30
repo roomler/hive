@@ -897,3 +897,21 @@ fn a_job_over_the_store_of_a_test_writes_there_and_sees_what_it_wrote() {
         .expect("the store takes the event");
     assert_eq!(seen(&writing), Some(1));
 }
+
+/// The job of a part over the store of a test puts a body and reads it, and over a writer alone it has
+/// none.
+#[test]
+fn a_job_over_the_store_of_a_test_reaches_bodies_where_it_was_given_them() {
+    let clock = SimulatedClock::new(Timestamp::from_unix_millis(0).expect("a time"));
+    let id = draw(&clock, &SeededEntropy::new(1)).expect("seeded entropy draws");
+    let mut store = MemoryStore::new(StoreId::new(id));
+    let reader = store.reader();
+    let mut writing = OverStore::with_bodies(&mut store, reader);
+    let bodies = writing.bodies().expect("the job was given them");
+    let put = bodies.put(hive_store::blobs::clean::passed(b"a body"));
+    let put = put.expect("the store takes the body");
+    assert_eq!(bodies.get(&put).expect("it is there"), b"a body");
+    let reader = store.reader();
+    let mut writing = OverStore::new(&mut store, reader);
+    assert!(writing.bodies().is_none());
+}
