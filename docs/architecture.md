@@ -338,7 +338,7 @@ Every command ends with one of these codes, the same in every command, so that a
 | 4 | not there | the daemon does not have what an id names: a run, a session, an event, a cursor of another store |
 | 5 | version | the daemon speaks another major version of the API, does not serve the resource yet, or gave an answer of a later revision that this build does not read |
 
-A command that looks waits up to ten seconds for a daemon that says that it starts, as one does that reads a long log or moves its store to a newer schema. Then it says how far the start is: "Hive starts: it has read 7680 of its 10789 events. Ask again in a moment." It ends with 1 where the daemon answered so, and with 3 where the daemon has no `api.json` yet.
+A command that looks waits up to ten seconds for a daemon that says that it starts, as one does that reads a long log or moves its store to a newer schema. Then it says how far the start is: "Hive starts: it has read 7680 of its 10789 events. Ask again in a moment." It ends with 1 where the daemon answered so, and with 3 where the daemon has no `api.json` yet. The door `look::started` gives the same wait to a command that finds the daemon by itself, and says how far the start is where the wait ends first. The wait lies before the command asks the person anything. Behind the door nothing waits for a start but the connection to a daemon that runs and whose port takes none yet: it is tried again for ten seconds at most, and then the command is sent once.
 
 ## 8. Code layout
 
