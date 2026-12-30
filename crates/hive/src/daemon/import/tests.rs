@@ -25,6 +25,8 @@ use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::hub::testing::{Noted, hub_with};
 use crate::daemon::hub::{Checkouts, Hub, NotWritten};
 use crate::daemon::keep::{InMemory, QUEUE_OF_JOBS};
+use crate::daemon::launched::conversation;
+use crate::daemon::launched::part::SESSIONS;
 use crate::daemon::live::Watch;
 use crate::daemon::parts::{self, Log as _};
 use crate::daemon::picture::tests::{Case, Does};
@@ -196,6 +198,7 @@ fn keeper(hub: &Arc<Mutex<Hub<MemoryStore>>>, writer: &Arc<dyn Write>) -> Keeper
         known: BTreeMap::new(),
         // A home of no list, whose looks read no records; a test of the records sets its own.
         home: std::env::temp_dir().join("hive-daemon-import-no-home"),
+        conversations: Conversations::default(),
         beside: beside(Path::new("/home/dev/.hive")),
         names: vec!["sample-node".to_owned()],
         looks: folders::Looks::default(),
@@ -270,6 +273,61 @@ fn progressed(events: &[Value]) -> Vec<(u64, u64)> {
             (read, event["data"]["lines"].as_u64().expect("lines"))
         })
         .collect()
+}
+
+/// The transcript of a session that Hive launched on a profile whose folder is not on the list imports whole,
+/// and nothing of a session that was started by hand beside it does: not its lines, and not its id.
+#[test]
+fn a_session_that_hive_launched_imports_beside_the_list_and_none_that_was_started_by_hand() {
+    let recorded = recorded();
+    let (home, launched) = listed("import-part-launched", &recorded);
+    let projects = home.folder().join("projects");
+    assert!(folders::remove(home.folder(), "claude-code", &projects).expect("the list is written"));
+    let session = session_of(&recorded);
+    let by_hand = "0f6c1a52-3b9e-4d07-8a1f-5c2e7b9d4a60";
+    let text = String::from_utf8(recorded.clone()).expect("a text");
+    let beside = launched.with_file_name(format!("{by_hand}.jsonl"));
+    std::fs::write(beside, text.replace(&session, by_hand)).expect("the transcript is written");
+
+    let (hub, writer) = hub();
+    let mut kept = keeper(&hub, &writer);
+    kept.home = home.folder().to_owned();
+    let mut started = Importer::claude_code(home.folder(), &mut kept).expect("the importer starts");
+    let ticked = tick(&mut started, &mut kept);
+    assert_eq!(
+        (ticked.parts, ticked.said),
+        (0, Vec::new()),
+        "nobody launched it yet"
+    );
+    conversation::keep(&home.folder().join(SESSIONS).join(&session), home.folder())
+        .expect("the launch keeps the profile");
+    let ticked = tick(&mut started, &mut kept);
+    assert!(ticked.said.is_empty(), "{:?}", ticked.said);
+    let events = logged(&hub);
+    let requests = counted(&events)
+        .get(&(
+            "model_request.completed".to_owned(),
+            "transcript_import".to_owned(),
+        ))
+        .copied();
+    assert_eq!(requests, Some(7), "what it cost is counted");
+    let log = serde_json::to_string(&events).expect("a text");
+    assert!(log.contains(&session) && !log.contains(by_hand));
+    // A home whose sessions do not list says nothing else of those that it launched.
+    let sessions = home.folder().join(SESSIONS);
+    std::fs::rename(&sessions, home.folder().join("aside")).expect("they go");
+    std::fs::write(&sessions, "no folder").expect("a file in their place");
+    tick(&mut started, &mut kept);
+    let places = crate::import::find::of(home.folder(), "claude-code").expect("an importer runs");
+    let found = places.find(&session);
+    assert!(
+        matches!(found, crate::import::find::Finding::At(_)),
+        "{found:?}"
+    );
+    assert_eq!(
+        places.find(by_hand),
+        crate::import::find::Finding::NoneListed
+    );
 }
 
 /// The transcript imports through the writer of the store in the parts of the importer, each of

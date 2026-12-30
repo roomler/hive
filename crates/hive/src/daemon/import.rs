@@ -12,6 +12,15 @@
 //! said in the log of the daemon, and the importer stays off until the next start: the daemon and
 //! its other parts go on, as they do where the export stays off.
 //!
+//! # The sessions that Hive launched
+//!
+//! Before each tick the part tells the importer which sessions this home launched and on which profile
+//! ([`Conversations`]), so that it follows their transcripts and those of their workers also where the
+//! person did not list the folder ([`Importer::follow_alone`]). Where the folder of these sessions does not
+//! list, those that it named before stay. A folder that is not on the list counts for no whole look and
+//! gives no records of live processes (The looks), as nothing of it is shown but these sessions, whose
+//! processes their keepers watch.
+//!
 //! # The keeper
 //!
 //! The importer writes through the keeper of this part ([`Keep`]), and the keeper through the
@@ -122,6 +131,7 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 
 use super::diagnostics::Diagnostics;
+use super::launched::conversation::Conversations;
 use super::parts::{Part, Stands, With, stays};
 use super::quiet::Look;
 #[cfg(doc)]
@@ -325,6 +335,9 @@ fn tick(importer: &mut Importer, keeper: &mut Keeper) -> importer::Ticked {
     // The transcripts that the importer held a progress of before the tick and that the part
     // did not know yet: at the first tick after a start, every one whose progress the log holds.
     let first = known_first(&mut keeper.known, importer.progressed());
+    if let Ok(launched) = keeper.conversations.of(&keeper.home) {
+        importer.follow_alone(launched);
+    }
     let began = keeper.clock.now();
     let ticked = importer.tick(keeper);
     let ended = keeper.clock.now();
@@ -534,6 +547,8 @@ struct Keeper {
     /// The home of the daemon, whose list of folders names the profiles whose records of live
     /// processes the looks read.
     home: PathBuf,
+    /// The sessions that this home launched, whose transcripts are followed wherever their profile lies.
+    conversations: Conversations,
     /// The folder beside which the folders that a transcript names are asked for: that of the home,
     /// since the importer does not say where a transcript lies ([`beside`]).
     beside: Folder,
@@ -615,6 +630,7 @@ impl Keeper {
             refused: false,
             known: BTreeMap::new(),
             home: with.home.to_owned(),
+            conversations: Conversations::default(),
             beside: beside(with.home),
             names: node_names(),
             looks: folders::Looks::default(),
