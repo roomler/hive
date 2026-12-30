@@ -40,20 +40,25 @@
 //! is given as the file writes it and not as it resolves: on macOS the harness keeps the login of a profile
 //! under the text by which its folder is named.
 //!
-//! **What is asked of the disk.** The files of the registry are in memory, and each declared folder was
-//! resolved as they were read (`defined.rs`, Each folder is asked for once). The job of a launch asks whether
-//! its folder is there now, and nothing else. A folder that leads to another machine is not among the
-//! declared ones that resolve, so this waits for no network.
+//! **What is asked of the disk** is asked by that look, on the thread of the request: where each folder leads that a
+//! project file names, whether the folder of the launch is there now, and whether that of each profile is. The job goes
+//! by what it found ([`First::goes_by`]) and asks nothing, since every session waits for it: a named folder on a drive that
+//! gives no answer would hold up all of them. So a launch waits for such a drive as long as the look may take
+//! (`placing/laid.rs`), and is refused then.
+//!
+//! **What changed since that look** starts no session on what is not so any more. Where the project files name other folders by the
+//! time of the job, or the accounts file another profile, the launch is refused, and the next one looks anew. What changed on the
+//! disk is met right before the harness starts, off the writer ([`Profiles::still`]): the folder is asked for once more, and
+//! what it and the profile bring.
 //!
 //! The program of the harness and the places of the settings that an administrator manages are looked up
 //! once, as the part starts ([`seams`]), and only while the setting steer of the
 //! installation is on (`parts.rs`, `Part::may_launch_by`).
 
-use std::collections::BTreeMap;
 use std::io;
 use std::iter;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_adapter::Launch;
 use hive_claude::adapter::harness;
@@ -68,7 +73,7 @@ use hive_core::id::{AccountId, ProjectId, WorkspaceId};
 use hive_core::name::RoleName;
 use hive_core::place::Folder;
 use hive_core::placement::{AccountRef, Placement, Tier};
-use hive_registry::kinds::accounts;
+use hive_registry::kinds::accounts::{self, ConfigDir};
 use hive_registry::registry::Snapshot;
 
 use crate::daemon::defined::{OfFiles, folder_there, path_of};
@@ -79,7 +84,7 @@ use crate::daemon::launched::commands::{
 use crate::daemon::launched::said::{self, NO_YES};
 use crate::daemon::launched::spawn::{POLICY, policy_under};
 use crate::daemon::launching::texts::Texts;
-use crate::daemon::placing::laid::{Looked, Looks};
+use crate::daemon::placing::laid::{LaunchStands, LaunchedIn, Looked, Looks};
 use crate::daemon::placing::launch;
 use crate::daemon::served::Deciding;
 use crate::doctor::checks::harness::claude;
@@ -95,6 +100,8 @@ pub struct First {
     managed: Vec<PathBuf>,
     /// What gives the policy of the harness that the keys of the user hold, as the start asks for it.
     policy: Policy,
+    /// What the look before the launch found that the job places now.
+    looked: Mutex<Option<Looked>>,
 }
 
 /// Gives the policy of the harness that the keys of the user hold, or none.
@@ -107,6 +114,7 @@ impl First {
             files,
             managed,
             policy: Box::new(move || policy_under(&policy)),
+            looked: Mutex::default(),
         }
     }
 }
@@ -183,7 +191,8 @@ impl Placing for ByTheRouter {
         match became.placed {
             // The session of a launch by the person has no agent above it and is no step of a workflow.
             Ok(placement) => {
-                self.0.lets(deciding.looked(), &placement)?;
+                self.0.goes_by(deciding.looked());
+                self.0.lets(&placement)?;
                 Ok(Placed {
                     placement,
                     parent: None,
@@ -201,6 +210,13 @@ impl Placing for ByTheRouter {
 /// `npm`, which needs a shell, is none ([`native`]). A launch is then refused before it is recorded.
 fn startable(found: Option<PathBuf>) -> Option<PathBuf> {
     found.filter(|program| native(program).is_ok())
+}
+
+/// Why a launch is refused of which the look before its job says nothing.
+const NOT_IN_TIME: &str = "Hive launched nothing: it did not look in time at what the folder and the profile of this session bring, or the files that name them changed meanwhile. Launch again.";
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The refusal of a launch in these words.
@@ -236,8 +252,14 @@ impl First {
             .map(|one| (one.project, one.folder))
     }
 
-    /// The folder of the profile of an account on this node, or of the user's default one for none.
-    fn profile_of(&self, snapshot: &Snapshot, account: Option<&AccountRef>) -> io::Result<PathBuf> {
+    /// The folder of the profile of an account on this node, or of the user's default one for none. `stands` says whether the
+    /// folder at a path is there, which the accounts file names so.
+    fn profile_of(
+        &self,
+        snapshot: &Snapshot,
+        account: Option<&AccountRef>,
+        mut stands: impl FnMut(&ConfigDir, &Path) -> io::Result<bool>,
+    ) -> io::Result<PathBuf> {
         match account {
             None => match self.files.person() {
                 Some(person) => Ok(person.join(DEFAULT_PROFILE)),
@@ -257,14 +279,17 @@ impl First {
                         listed.account.name
                     ));
                 };
-                let there = self.files.profile(&profile.config_dir);
-                match (profile.config_dir.folder(self.files.person())).filter(|_| there.is_some()) {
-                    Some(folder) => Ok(PathBuf::from(folder.as_str())),
-                    None => not(format!(
-                        "The folder of the profile that the accounts file names for the account {} is not there.",
-                        listed.account.name
-                    )),
+                let named = profile.config_dir.folder(self.files.person());
+                let named = named.map(|folder| PathBuf::from(folder.as_str()));
+                if let Some(folder) = named
+                    && stands(&profile.config_dir, &folder)?
+                {
+                    return Ok(folder);
                 }
+                not(format!(
+                    "The folder of the profile that the accounts file names for the account {} is not there.",
+                    listed.account.name
+                ))
             }
         }
     }
@@ -278,7 +303,12 @@ impl Workspaces for First {
                 "The launch is placed on another node, and this build launches on its own node alone.",
             );
         }
-        let Some((of, folder)) = self.folder(&snapshot, placement.workspace()) else {
+        let Some(LaunchedIn {
+            project: of,
+            path,
+            stands,
+        }) = self.found(placement)?.folder
+        else {
             return not(format!(
                 "No project file on this node declares the folder of this launch, and a session is launched in a folder of {} alone. Add it to the project file as a [[workspace]], or launch in a folder that is there. A project file in a repository counts once a session that Hive follows started there.",
                 named(&snapshot, project)
@@ -291,15 +321,13 @@ impl Workspaces for First {
                 named(&snapshot, project)
             ));
         }
-        // The folder was asked for when the files were read. A link may lie at its path by now.
-        let path = PathBuf::from(folder.as_str());
-        match folder_there(&path) {
-            Some(now) if now.workspace(placement.node()) == placement.workspace() => Ok(path),
-            Some(_) => not(format!(
+        match stands {
+            LaunchStands::Itself => Ok(path),
+            LaunchStands::Another => not(format!(
                 "The path of the folder of {} in which this session would run leads to another folder now.",
                 named(&snapshot, project)
             )),
-            None => not(format!(
+            LaunchStands::Nothing => not(format!(
                 "The folder of {} in which this session would run is not there any more.",
                 named(&snapshot, project)
             )),
@@ -309,26 +337,49 @@ impl Workspaces for First {
 
 impl Profiles for First {
     fn profile(&self, placement: &Placement) -> io::Result<PathBuf> {
-        self.profile_of(&self.files.snapshot(), account(placement))
+        self.profile_found(&self.found(placement)?, account(placement))
     }
 
     fn still(&self, launch: &Launch) -> io::Result<()> {
+        // The job went by a look before it, and the launch waited for its turn since.
+        let stands = folder_there(&launch.workspace);
+        let stands = stands.map(|now| now.workspace(self.files.node()));
+        if stands != Some(launch.placement.workspace()) {
+            return not(
+                "The folder in which this session would run is not there any more, or its path leads to another folder now. Launch again once it is back.",
+            );
+        }
         self.may_start(&launch.profile, &launch.workspace, None)
             .or_else(not)
     }
 }
 
 impl Looks for First {
+    fn is_of_now(&self, looked: &Looked) -> bool {
+        looked.named == self.files.named(&self.files.snapshot())
+    }
+
     fn looks(&self, workspace: WorkspaceId, tier: Option<Tier>) -> Looked {
         let snapshot = self.files.snapshot();
         let mut looked = Looked {
-            workspace,
-            on: BTreeMap::new(),
+            named: self.files.named(&snapshot),
+            ..Looked::nothing_in(workspace)
         };
-        let Some((_, folder)) = self.folder(&snapshot, workspace) else {
+        let Some((project, folder)) = self.folder(&snapshot, workspace) else {
             return looked;
         };
         let folder = Path::new(folder.as_str());
+        // It was asked for when the files were read. A link may lie at its path by now.
+        let stands = match folder_there(folder) {
+            Some(now) if now.workspace(self.files.node()) == workspace => LaunchStands::Itself,
+            Some(_) => LaunchStands::Another,
+            None => LaunchStands::Nothing,
+        };
+        looked.folder = Some(LaunchedIn {
+            project,
+            path: folder.to_owned(),
+            stands,
+        });
         let listed = accounts::of(&snapshot)
             .into_iter()
             .flat_map(|file| &file.listed);
@@ -338,8 +389,16 @@ impl Looks for First {
             account: one.account.id,
         });
         for account in iter::once(None).chain(listed.map(Some)) {
+            let mut gone = None;
+            let stands = |named: &ConfigDir, folder: &Path| {
+                let is_there = self.files.profile(named).is_some();
+                gone = (!is_there).then(|| folder.to_owned());
+                Ok(is_there)
+            };
             // An account without a profile here is refused by the job, in words of its own.
-            if let Ok(profile) = self.profile_of(&snapshot, account.as_ref()) {
+            let profile = self.profile_of(&snapshot, account.as_ref(), stands);
+            looked.gone.extend(gone);
+            if let Ok(profile) = profile {
                 (looked.on)
                     .entry(profile)
                     .or_insert_with_key(|profile| self.may_start(profile, folder, tier).err());
@@ -350,18 +409,37 @@ impl Looks for First {
 }
 
 impl First {
+    /// Has the job that places a launch go by what the look before it found, or by nothing where nobody looked in time or the
+    /// project files name other folders since.
+    fn goes_by(&self, looked: Option<&Looked>) {
+        *lock(&self.looked) = looked.filter(|looked| self.is_of_now(looked)).cloned();
+    }
+
+    /// What the look before the job found in the workspace of `placement`.
+    fn found(&self, placement: &Placement) -> io::Result<Looked> {
+        let looked = lock(&self.looked).clone();
+        let looked = looked.filter(|looked| looked.workspace == placement.workspace());
+        looked.map_or_else(|| not(NOT_IN_TIME), Ok)
+    }
+
+    /// The folder of the profile of an account, by what the look before the job found.
+    fn profile_found(&self, looked: &Looked, account: Option<&AccountRef>) -> io::Result<PathBuf> {
+        let stands = |_: &ConfigDir, folder: &Path| match looked.on.contains_key(folder) {
+            false if !looked.gone.contains(folder) => not(NOT_IN_TIME),
+            is_there => Ok(is_there),
+        };
+        self.profile_of(&self.files.snapshot(), account, stands)
+    }
+
     /// Whether the look before the job lets a session start where the router placed it.
-    fn lets(&self, looked: Option<&Looked>, placement: &Placement) -> io::Result<()> {
+    fn lets(&self, placement: &Placement) -> io::Result<()> {
         let account = account(placement);
         Logins::stands(self, account)?;
-        let profile = self.profile_of(&self.files.snapshot(), account)?;
-        let looked = looked.filter(|looked| looked.workspace == placement.workspace());
-        match looked.and_then(|looked| looked.on.get(&profile)) {
+        let looked = self.found(placement)?;
+        match looked.on.get(&self.profile_found(&looked, account)?) {
             Some(None) => Ok(()),
             Some(Some(why)) => not(why),
-            None => not(
-                "Hive launched nothing: it did not look in time at what the folder and the profile of this session bring, or the files that name them changed meanwhile. Launch again.",
-            ),
+            None => not(NOT_IN_TIME),
         }
     }
 

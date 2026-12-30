@@ -14,7 +14,7 @@ use serde_json::json;
 use super::*;
 
 /// The id of the `n`th command of a case.
-fn command(n: u8) -> String {
+pub(super) fn command(n: u8) -> String {
     format!("019af463-8f9b-7000-8000-0000000000{n:02x}")
 }
 

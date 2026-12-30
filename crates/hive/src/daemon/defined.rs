@@ -145,7 +145,7 @@ use hive_core::place::Folder;
 use hive_core::place::{Spelling, System, links};
 use hive_core::placement::DialSetting;
 use hive_core::time::Timestamp;
-use hive_registry::file::{Disk as FilesOnDisk, Files, Root, Whose, repository_of};
+use hive_registry::file::{Files, Root, Whose, repository_of};
 use hive_registry::kinds::sanitizer::{self, InForce};
 use hive_registry::kinds::{self, accounts, prices, project, role, router};
 use hive_registry::problem::printable;
@@ -161,9 +161,10 @@ use hive_router::tiers::{UNPRICED, cost_of};
 use hive_store::contract::Reader;
 use hive_store::ingest::Home;
 use hive_store::ingest::attribute::Declarations;
-use hive_store::ingest::places::{Disk as OnDisk, Resolution, Resolve};
+use hive_store::ingest::places::{Resolution, Resolve};
 use hive_store::projections::tree::places::Place;
 
+use super::disk::{FilesOnDisk, FoldersOnDisk};
 use super::hub::{Checkouts, first_world, unfiled};
 use super::inbox::confirmed::Declares;
 use super::inbox::place;
@@ -1796,7 +1797,7 @@ pub struct ProjectFolder {
 /// that a command line names is told by the same look as the one that a file names.
 pub fn folder_there(path: &Path) -> Option<Folder> {
     let folder = Folder::new(path.to_str()?).ok()?;
-    OnDisk.resolve(&folder).resolved
+    FoldersOnDisk.resolve(&folder).resolved
 }
 
 impl OfFiles {
@@ -1817,7 +1818,7 @@ impl OfFiles {
         person: Option<PathBuf>,
     ) -> Watching {
         let (clock, files) = (Arc::new(Still), Arc::new(FilesOnDisk));
-        Watching::over(registry, of, clock, files, Arc::new(OnDisk), person)
+        Watching::over(registry, of, clock, files, Arc::new(FoldersOnDisk), person)
     }
 
     /// These files, those of the checkouts that the home keeps, and those of the checkout that holds `folder`,
@@ -1901,6 +1902,14 @@ impl OfFiles {
             }
         }
         folders
+    }
+
+    /// The folders that the project files of `snapshot` name on this node, each with its project and as its file spells it. Nothing
+    /// is asked of the disk.
+    pub fn named(&self, snapshot: &Snapshot) -> Vec<(ProjectId, Folder)> {
+        let declared = project::declarations(snapshot).into_iter();
+        let here = declared.filter(|one| one.node.is_none());
+        here.map(|one| (one.project, one.folder)).collect()
     }
 
     /// The folder of a profile of the accounts file as it resolves.

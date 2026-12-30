@@ -4,22 +4,29 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::slice::from_ref;
+use std::sync::mpsc;
 
 use hive_api::contract::inbox::{ConfirmRulesRequest, DeclaredRules};
 use hive_core::id::RANDOM_BYTES;
+use hive_core::place::links::Stands;
+use hive_core::place::{Folder, System};
 use hive_orch::inbox::confirm::list::spelled;
 use hive_registry::file::Root;
 use hive_store::ingest::Seen as SeenSession;
-use hive_store::ingest::places::{Disk, Resolve};
+use hive_store::ingest::places::{Disk, Resolution, Resolve};
 use serde_json::json;
 
 use super::confirmed::{ASKS, CONFIRM, RULES, confirms, declared, in_force, restarted, settles};
-use super::served::{get, send};
+use super::served::{command, get, send};
 use super::*;
 use crate::daemon::diagnostics::{Diagnostics, Queue};
+use crate::daemon::hub::Ready;
 use crate::daemon::inbox::Looked;
 use crate::daemon::inbox::confirmed::Declares;
 use crate::daemon::inbox::place;
+use crate::daemon::inbox::sender::UNASKED;
+use crate::daemon::placing::laid::{Laid, MOST_UNDER_WAY};
+use crate::daemon::ruled::AskedBefore;
 
 /// The folders of a case: a home, and checkouts beside it.
 pub(super) struct Work {
@@ -539,6 +546,156 @@ fn a_confirmation_counts_only_where_the_folders_fall_as_the_person_read() {
     let late = ConfirmRulesRequest { seen, ..request };
     let (status, body) = send(&mut case.hubbed, 5, CONFIRM, &json!(late));
     assert_eq!(status, 409, "{body}");
+}
+
+/// The drive of a folder that falls gave no answer in time. The confirmation is refused, also as it comes again, and confirms
+/// nothing. No job asks the disk, so nobody else waits. The next one is taken once the drive is back.
+#[test]
+fn a_confirmation_is_refused_where_nobody_knows_a_folder_that_falls() {
+    const WHERE: &str = "confirm in crates/hive/src/daemon/inbox/serve.rs";
+    let mut case = Case::new("folders-fall-silent");
+    case.work
+        .project("shop/part", project(1), "name = \"part\"\n");
+    case.looks();
+    confirms(&mut case.hubbed, 1);
+    case.work.remove("shop/part/.hive");
+    case.looks();
+    let read = declared(&mut case.hubbed);
+    let request = json!(read.confirmation().expect("a confirmation"));
+    assert!(!read.falls.is_empty(), "the premise");
+
+    let (host, token) = (format!("127.0.0.1:{PORT}"), case.hubbed.token.clone());
+    let body = request.to_string();
+    for _ in 0..2 {
+        let id = command(2);
+        let hub = &mut case.hubbed.hub;
+        let served = hub.serve_laid(
+            &Request {
+                method: "POST",
+                path: CONFIRM,
+                query: "",
+                headers: &[
+                    ("Host", &host),
+                    ("Authorization", &token),
+                    ("Hive-Command", id.as_str()),
+                ],
+                body: body.as_bytes(),
+            },
+            hub.since_now(),
+            None,
+            (Some(&Arc::new(Laid::Late)), AskedBefore::default()),
+            (Ready::default(), &UNASKED),
+        );
+        let Ok(Served::Waits(waiting)) = served else {
+            panic!("a confirmation is a job");
+        };
+        let answer = hub.answer_kept(waiting.kept_now());
+        let said = String::from_utf8_lossy(&answer.body).into_owned();
+        assert_eq!(answer.status, 422, "{said}: {WHERE}");
+        assert!(said.contains("did not say in time"), "{said}: {WHERE}");
+    }
+    let still = declared(&mut case.hubbed);
+    assert_eq!(still.confirmed, read.confirmed, "{WHERE}");
+    let (status, body) = send(&mut case.hubbed, 3, CONFIRM, &request);
+    assert_eq!(status, 202, "{body}");
+}
+
+/// Only a confirmation behind another one has the disk asked before the hub takes it, and only as many at once as may be: one
+/// that hangs holds a thread, and the next one is refused at once.
+#[test]
+fn the_disk_is_asked_only_for_a_confirmation_that_may_take_a_folder() {
+    const WHERE: &str = "Hub::reads_falls in crates/hive/src/daemon/hub.rs";
+    let mut case = Case::new("folders-fall-asked");
+    let (host, token) = (format!("127.0.0.1:{PORT}"), case.hubbed.token.clone());
+    let with = [("Host", host.as_str()), ("Authorization", token.as_str())];
+    let reads = |hub: &Hub<hive_store::contract::MemoryStore>,
+                 method: &str,
+                 path: &str,
+                 headers: &[(&str, &str)]| {
+        hub.reads_falls(&hive_api::contract::door::Asked {
+            method,
+            path,
+            headers,
+        })
+    };
+    case.work
+        .project("shop/part", project(1), "name = \"part\"\n");
+    case.looks();
+    let none = reads(&case.hubbed.hub, "POST", CONFIRM, &with);
+    assert!(none.is_none(), "nothing is confirmed yet: {WHERE}");
+    confirms(&mut case.hubbed, 1);
+    case.work.remove("shop/part/.hive");
+    case.looks();
+    let hub = &case.hubbed.hub;
+    for (method, path, headers) in [
+        ("POST", CONFIRM, &with[..1]),
+        ("GET", "/v1/inbox/rules/declared", &with[..]),
+        ("GET", CONFIRM, &with[..]),
+    ] {
+        let none = reads(hub, method, path, headers);
+        assert!(none.is_none(), "{method} {path}: {WHERE}");
+    }
+    let one = || reads(hub, "POST", CONFIRM, &with).expect("a folder falls");
+    let mut under_way: Vec<_> = (0..MOST_UNDER_WAY).map(|_| one()).collect();
+    assert!(matches!(one().read(), Laid::Late), "{WHERE}");
+    under_way.pop();
+    let read = one().read();
+    let falls = read.falls().expect("they are asked for");
+    assert_eq!(falls.len(), 1, "{WHERE}");
+
+    // One whose disk gives no answer counts until it does.
+    let (began, begins) = mpsc::channel();
+    let (go, goes) = mpsc::channel();
+    let mut hangs = one();
+    hangs.places = Arc::new(Hangs {
+        began: Mutex::new(began),
+        goes: Mutex::new(goes),
+    });
+    let reader = std::thread::spawn(move || hangs.read());
+    let begun = begins.recv_timeout(WITHIN);
+    begun.expect("the disk is asked");
+    assert!(matches!(one().read(), Laid::Late), "{WHERE}");
+    drop(go);
+    let read = reader.join().expect("it ends");
+    assert_eq!(read.falls().map(<[_]>::len), Some(1), "{WHERE}");
+    assert!(one().read().falls().is_some(), "{WHERE}");
+}
+
+/// How long a test waits for another thread at most.
+const WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The folders of the disk, which gives its first answer once the test lets it.
+struct Hangs {
+    began: Mutex<mpsc::Sender<()>>,
+    goes: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Resolve for Hangs {
+    fn system(&self) -> System {
+        Disk.system()
+    }
+
+    fn resolve(&self, folder: &Folder) -> Resolution {
+        let _ = (self.began.lock()).map(|began| began.send(()));
+        let _ = (self.goes.lock()).map(|goes| goes.recv_timeout(WITHIN));
+        Disk.resolve(folder)
+    }
+
+    fn stands(&self, path: &str) -> Stands {
+        Resolve::stands(&Disk, path)
+    }
+}
+
+/// What the files declare with a project in the folder `shop/part` of a case, and once its file is gone, with the folders of the case.
+pub(crate) fn a_folder_that_falls(name: &str) -> (impl Sized, [Arc<Declares>; 2]) {
+    let work = Work::new(name);
+    std::fs::create_dir_all(work.path("shop/.git")).expect("a repository");
+    work.project("shop", project(2), "name = \"shop\"\n");
+    work.project("shop/part", project(1), "name = \"part\"\n");
+    let with = work.declares(RULES, &[]);
+    work.remove("shop/part/.hive");
+    let without = work.declares(RULES, &[]);
+    (work, [with, without])
 }
 
 /// The disk may take long, so nobody asks it for these folders under the lock of the hub.

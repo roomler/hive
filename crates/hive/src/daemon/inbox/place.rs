@@ -36,9 +36,10 @@ use hive_core::place::links::Stands;
 use hive_core::place::{Spelling, System};
 use hive_orch::inbox::confirm::list::{Checkout, Found, Git, Links, resolved};
 use hive_orch::inbox::confirm::place::Where;
-use hive_registry::file::{Disk as FilesOnDisk, Files};
-use hive_store::ingest::places::{Disk, Resolution, Resolve};
+use hive_registry::file::Files;
+use hive_store::ingest::places::{Resolution, Resolve};
 
+use super::super::disk::{FilesOnDisk, FoldersOnDisk};
 use super::super::picture::{Search, Searches};
 
 /// The most bytes that are read of a link of git: a path of the longest that Windows reads, with
@@ -49,7 +50,7 @@ const LINK_MOST: usize = 128 * 1024;
 pub type By<'a> = (&'a dyn Files, &'a dyn Resolve);
 
 /// The disk of this node.
-pub const ON_DISK: By<'static> = (&FilesOnDisk, &Disk);
+pub const ON_DISK: By<'static> = (&FilesOnDisk, &FoldersOnDisk);
 
 /// The disk of one look at many folders, on which what stands at a path is asked once. Each folder is walked
 /// from its root one name at a time, and the thousands that a project file may name share most of that way.
@@ -377,6 +378,7 @@ pub(crate) mod tests {
 
     use hive_core::id::RANDOM_BYTES;
     use hive_core::time::Timestamp;
+    use hive_store::ingest::places::Disk;
     use hive_store::ingest::places::disk::canonical;
     use hive_testkit::runner::home::Home;
 

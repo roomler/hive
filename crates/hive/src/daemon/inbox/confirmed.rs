@@ -31,7 +31,8 @@
 //!   not its, once in the log and in the list of the rules.
 //! - **What the next confirmation takes from a project is asked of the disk as the person looks**
 //!   ([`Confirming::falling`]): which rules answer in a folder then goes by what stands there now. The hub
-//!   gives what the question needs, and the answer is made beside its lock.
+//!   gives what the question needs, and the answer is made beside its lock. As the person confirms, it is asked once more, before
+//!   the job of the confirmation (`placing/laid.rs`), which takes it where both say the same.
 //! - **What happened while the daemon was off** is judged as the hub is made, before it serves
 //!   anything: the words of the rules at once, and a confirmed project once its folders are read. A
 //!   rule that was taken out and written back in that time, a project that was, and a rule that asks
@@ -65,7 +66,6 @@ use hive_orch::inbox::confirm::place::{Given, Said, Stop, moved, stops};
 use hive_orch::inbox::confirm::{Asks as Asking, Comparison, Declared, compare};
 use hive_orch::inbox::record::Inbox;
 use hive_orch::inbox::rules::{Consequence, Form, Pattern, ProjectAt, Reach, Spelled};
-use hive_registry::file::Disk as FilesOnDisk;
 use hive_registry::kinds::inbox::{self, Claim, LiesIn, NotRead};
 use hive_registry::kinds::project;
 use hive_registry::problem::hidden;
@@ -75,6 +75,7 @@ use hive_store::ingest::places::Resolve;
 
 use super::place::{self, Folders};
 use super::{Around, InForce, Unwritten, Words, event};
+use crate::daemon::disk::FilesOnDisk;
 
 /// What the definition files declare of the standing rules and of the projects in which they hold, as
 /// one snapshot of the registry gives it, with what stood at the folders that they name. The one of a

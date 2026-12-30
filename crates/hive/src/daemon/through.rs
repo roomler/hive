@@ -72,12 +72,13 @@ use hive_rules::contract::Ask;
 use hive_rules::sanitizer::{self, Finder as _, Masked, MaskedEvent, Stay, Stood};
 use hive_store::contract::{Appended, Claim, Sanitizer, StoreError, Writer};
 use hive_store::ingest::door::{Door, Passed};
-use hive_store::ingest::places::{Disk, Resolution, Resolve};
+use hive_store::ingest::places::{Resolution, Resolve};
 use hive_store::projections::tree::places::Place;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::diagnostics::Diagnostics;
+use super::disk::FoldersOnDisk;
 use super::hub::Checkouts;
 use super::picture::{EndsWith, NotRead, Picture, Reported, Unread};
 use super::placing::came::Came;
@@ -382,7 +383,7 @@ impl JobDoor {
             now: OnceLock::new(),
             whole: false,
             folders: BTreeMap::new(),
-            places: Arc::new(Disk),
+            places: Arc::new(FoldersOnDisk),
             picture: None,
             unknown: Arc::default(),
             is_of_a_session: false,
