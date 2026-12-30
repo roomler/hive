@@ -19,7 +19,8 @@
 // its answer: after the PostToolUse of the first, or with STAND_IN_AGAIN_AT=answer once the first
 // question is answered, before its PostToolUse. Where STAND_IN_AGAIN_LATE names a count of
 // milliseconds, the PreToolUse of that command runs that long after its question shows, while the
-// question waits. Where STAND_IN_DRAW_LATE names a count of milliseconds,
+// question waits, and with STAND_IN_AGAIN_CALL it names that command and not the one that the question
+// shows. Where STAND_IN_DRAW_LATE names a count of milliseconds,
 // a list shows its pointer at the next answer only that long after an arrow moved it, with
 // STAND_IN_MOVES=1 a row of the picture above it moves all the while, and with STAND_IN_STUCK=1 no arrow
 // moves its pointer. Where STAND_IN_DEAF_FOR names a count of milliseconds, the question of a permission drops
@@ -77,6 +78,7 @@ const deafFor = Number(process.env.STAND_IN_DEAF_FOR ?? "0");
 const refused = process.env.STAND_IN_REFUSED ?? "";
 const allowed = process.env.STAND_IN_ALLOWED === "1";
 const again = process.env.STAND_IN_AGAIN ?? "";
+const againCall = process.env.STAND_IN_AGAIN_CALL ?? again;
 const againAt = process.env.STAND_IN_AGAIN_AT ?? "post";
 const late = process.env.STAND_IN_AGAIN_LATE ? Number(process.env.STAND_IN_AGAIN_LATE) : null;
 const redraw = process.env.STAND_IN_REDRAW ?? "";
@@ -365,7 +367,7 @@ if (mode === "spin") {
         const fill = (/** @type {string} */ text) => text.replace("{command}", () => again);
         draw(fill(textOf(screens.permission)));
         log({ event: "asked again" });
-        const lateCall = late === null ? null : setTimeout(() => void hook("PreToolUse", { tool_name: "Bash", tool_input: { command: again, description }, tool_use_id: "toolu_standin_3" }), late);
+        const lateCall = late === null ? null : setTimeout(() => void hook("PreToolUse", { tool_name: "Bash", tool_input: { command: againCall, description }, tool_use_id: "toolu_standin_3" }), late);
         await answered(screens.permission, fill);
         if (lateCall) clearTimeout(lateCall);
       };
