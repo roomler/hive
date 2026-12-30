@@ -996,8 +996,13 @@ impl Cockpit {
     ) {
         match reader {
             Reader::Extension(at) => {
-                if let Some(Said { what, said }) = self.extensions[at].read(answer) {
-                    self.outcomes.push(Outcome::of(&what, &said, false));
+                if let Some(told) = self.extensions[at].read(answer) {
+                    let failed = self.extensions[at].has_failed(&told);
+                    let Said { what, said } = told;
+                    if failed {
+                        self.outcomes.retain(|outcome| outcome.what != what);
+                    }
+                    self.outcomes.push(Outcome::of(&what, &said, failed));
                     self.says(effects);
                 }
             }
@@ -2113,6 +2118,10 @@ mod tests {
                 said,
             })
         }
+
+        fn has_failed(&self, said: &Said) -> bool {
+            said.said.starts_with("It failed")
+        }
     }
 
     /// The reads among `effects`, each with its number and its route.
@@ -2207,6 +2216,23 @@ mod tests {
             HANDED.take(),
             ["nothing", "It is so.", why(&Asked::NoDaemon).as_str()]
         );
+    }
+
+    #[test]
+    fn what_failed_after_all_takes_the_place_of_what_was_said_of_that_call_before() {
+        WANTS.set(vec!["/v1/a", "/v1/b"]);
+        let mut cockpit = asking();
+        cockpit.extensions = &[&Asks, &Looks];
+        let effects = answers(&mut cockpit, "another", Ok(()), at(1));
+        let first = routes(&effects)[0].0;
+        let effects = cockpit.on(Input::Read(first, Ok(b"It goes on.".to_vec())), at(2));
+        let second = routes(&effects)[0].0;
+        let behind = |cockpit: &Cockpit| cockpit.outcome.as_ref().map(|outcome| outcome.more);
+        assert_eq!(outcome(&cockpit), Some(("a look", "It goes on.", false)));
+        assert_eq!(behind(&cockpit), Some(1), "the other call");
+        cockpit.on(Input::Read(second, Ok(b"It failed.".to_vec())), at(3));
+        assert_eq!(outcome(&cockpit), Some(("a look", "It failed.", true)));
+        assert_eq!(behind(&cockpit), Some(1), "the other call alone");
     }
 
     #[test]
