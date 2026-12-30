@@ -368,6 +368,29 @@ fn a_hook_a_command_and_a_read_are_answered_while_the_work_runs() {
     daemon.stops();
 }
 
+/// The job of a command reaches the bodies of the store, as that of a part does. One that does not is
+/// answered `500`.
+#[test]
+fn the_job_of_a_command_puts_a_body_and_reads_it() {
+    let daemon = Daemon::start(Bounds::DAEMON, false);
+    let command = Command::new(
+        |writing| {
+            let none = || StoreError::new("the job was given no bodies");
+            let bodies = writing.bodies().ok_or_else(none)?;
+            let put = bodies.put(hive_store::blobs::clean::passed(b"a body"));
+            let read = bodies.get(&put.map_err(StoreError::new)?);
+            assert_eq!(read.map_err(StoreError::new)?, b"a body");
+            Ok(Decided::Refused(server::refuse(ErrorCode::CommandRefused)))
+        },
+        server::refuse(ErrorCode::Internal),
+    );
+    lock(&daemon.replies).push_back(Reply::Command(command));
+    let sent = "Hive-Command: 019af463-8f9b-7001-8203-040506070811\r\n";
+    let (status, body) = daemon.ask("GET", ROUTE, sent, "");
+    assert_eq!(status, 422, "{body}");
+    daemon.stops();
+}
+
 /// Two pieces of work run at once and a third waits until one of them ended. Work that panics is
 /// answered `500 internal` and makes way for the next.
 #[test]

@@ -75,6 +75,9 @@
 //! hub reflect it. The call waits, so a part calls it from a thread of its own, never from the
 //! runtime of the socket, and never under the lock of the hub.
 //!
+//! The job reaches the bodies of the store as well ([`Writing::bodies`]), for an event that names one. A
+//! body whose job then fails goes with what else the job wrote, at the end of its group.
+//!
 //! # A part that hands an input
 //!
 //! A part that reads what a harness wrote, as the importer of transcripts reads its transcripts
@@ -331,6 +334,13 @@ pub trait Writing {
 
     /// The writer, which appends what passed the door of the job (`through.rs`).
     fn writer(&mut self) -> Appends<'_>;
+
+    /// The bodies of the store, which take what the sanitizer gave ([`Passed`](hive_store::contract::Passed))
+    /// and nothing else. `None` in a job that was given none, as one of a test over a writer alone. The job of
+    /// a command that needs them always has them ([`Deciding::blobs`]).
+    fn bodies(&mut self) -> Option<&mut dyn Blobs> {
+        None
+    }
 }
 
 /// The writer of the store as the job of a command of the inbox holds it: beside the writer, its
@@ -399,6 +409,10 @@ impl<S: Store> Writing for On<'_, S> {
     fn writer(&mut self) -> Appends<'_> {
         Appends::new(self.writer, self.through)
     }
+
+    fn bodies(&mut self) -> Option<&mut dyn Blobs> {
+        Some(self.writer)
+    }
 }
 
 /// A writer and a reader of one store as a job holds them, for a test that runs the jobs of a part
@@ -407,14 +421,39 @@ impl<S: Store> Writing for On<'_, S> {
 /// uses it nowhere, and no code of the daemon names it, which a test holds (`through/tests.rs`), since
 /// its texts pass the door unchecked.
 pub struct OverStore<'a, R> {
-    writer: &'a mut dyn Writer,
+    writer: Over<'a>,
     reader: R,
 }
 
+/// What the job of such a test writes to.
+enum Over<'a> {
+    /// A writer alone, which holds no bodies.
+    Writer(&'a mut dyn Writer),
+    /// A store.
+    Store(&'a mut dyn Holds),
+}
+
+/// A writer that holds bodies.
+trait Holds: Writer + Blobs {}
+
+impl<S: Writer + Blobs> Holds for S {}
+
 impl<'a, R: Reader> OverStore<'a, R> {
-    /// A job writes to `writer`, and sees what `reader` reads: the two are of one store.
+    /// A job writes to `writer`, and sees what `reader` reads: the two are of one store. The job
+    /// reaches no bodies.
     pub fn new(writer: &'a mut dyn Writer, reader: R) -> Self {
-        Self { writer, reader }
+        Self {
+            writer: Over::Writer(writer),
+            reader,
+        }
+    }
+
+    /// The same for a job that puts bodies, which `store` holds.
+    pub fn with_bodies<S: Writer + Blobs>(store: &'a mut S, reader: R) -> Self {
+        Self {
+            writer: Over::Store(store),
+            reader,
+        }
     }
 }
 
@@ -424,7 +463,18 @@ impl<R: Reader> Writing for OverStore<'_, R> {
     }
 
     fn writer(&mut self) -> Appends<'_> {
-        Appends::new(self.writer, &Open)
+        let writer: &mut dyn Writer = match &mut self.writer {
+            Over::Writer(writer) => &mut **writer,
+            Over::Store(store) => &mut **store,
+        };
+        Appends::new(writer, &Open)
+    }
+
+    fn bodies(&mut self) -> Option<&mut dyn Blobs> {
+        match &mut self.writer {
+            Over::Writer(_) => None,
+            Over::Store(store) => Some(&mut **store),
+        }
     }
 }
 

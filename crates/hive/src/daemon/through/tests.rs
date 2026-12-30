@@ -638,7 +638,7 @@ fn a_door_is_made_of_the_sanitizer_of_the_home() {
             "daemon/hub.rs: Doors::new(self.guard.clone(), self.says.clone(), launches).seeing(self.picture_and_waits()).looking_for(self.checkouts.clone())",
             "daemon/hub.rs: JobDoor::of(self.guard.as_ref()).saying(&self.says).resolving(&self.resolve)",
             "daemon/hub.rs: None => AsRead::of(self.through(), request.body),",
-            "daemon/served.rs: Appends::new(self.writer, &Open)",
+            "daemon/served.rs: Appends::new(writer, &Open)",
             "daemon/served.rs: use hive_store::ingest::door::Open;",
             "daemon/through.rs: AsRead::of(self.door(), input)",
             "daemon/through.rs: AsRead::posted(self.door(), (harness, input), &self.launches)",
