@@ -188,6 +188,120 @@ fn a_permission_takes_no_words() {
     }
 }
 
+/// The words of the person go with the first option of a question of a session, whatever they are. None of
+/// them is a yes to a tool, and none refuses the question.
+#[test]
+fn a_question_of_a_session_takes_any_words_with_its_first_option() {
+    for (typed, sent) in [
+        ("Red", "Red"),
+        ("yes", "yes"),
+        ("NO", "NO"),
+        ("2", "2"),
+        ("deny", "deny"),
+        ("  the red\none ", "the red\none"),
+    ] {
+        assert_eq!(
+            body(&asks(CALL), &words(None, typed)),
+            Ok(asked(Some(0), Some(sent))),
+            "{typed:?}"
+        );
+    }
+    // The daemon raises a question that it cannot show with the refusal alone, which is a permission to
+    // every surface.
+    let alone = permission_of(&hive_orch::inbox::source::QUESTION_OPTIONS[1..]);
+    assert_eq!(body(&alone, &words(None, "no")), Ok(asked(Some(0), None)));
+    for typed in ["yes", "Red"] {
+        assert!(body(&alone, &words(None, typed)).is_err(), "{typed}");
+    }
+}
+
+/// The word of the first option makes a question of a permission alone, and the start of a word is none.
+#[test]
+fn only_a_permission_whose_first_option_is_the_word_answer_is_such_a_question() {
+    let [answer, deny] = hive_orch::inbox::source::QUESTION_OPTIONS;
+    let mut cut = asks(CALL);
+    let said = cut.said.as_mut().expect("the item has words");
+    said.options[0].text.as_mut().expect("words").cut = true;
+    for item in [
+        cut,
+        wordless(asks(CALL)),
+        permission(),
+        permission_of(&[("answer it", "It runs."), deny]),
+        permission_of(&[deny, answer]),
+    ] {
+        let refused = body(&item, &words(None, "Red")).unwrap_err();
+        assert!(refused.contains("asks for a permission"), "{refused}");
+        // A yes stays one, or chooses nothing: it is no word of an answer.
+        let yes = body(&item, &words(None, "yes"));
+        assert!(yes.is_err() || yes == Ok(asked(Some(0), None)), "{yes:?}");
+    }
+    let other = item(r#"{"kind":"question"}"#, "Which?", &[answer, deny]);
+    let sent = body(&other, &words(None, "Red"));
+    assert_eq!(sent, Ok(asked(None, Some("Red"))));
+}
+
+#[test]
+fn the_first_option_of_a_question_without_words_says_how_to_write_them() {
+    for asks_of in [words(Some(1), ""), words(None, " "), words(None, "")] {
+        assert_eq!(
+            body(&asks(CALL), &asks_of).unwrap_err(),
+            format!(
+                "Item 3 asks a question, which your words answer, and none are given. Write them after the item: hive answer {ITEM} <your words>. --option 2 leaves it unanswered."
+            )
+        );
+    }
+}
+
+#[test]
+fn an_option_of_a_question_refuses_it_and_grants_nothing() {
+    let item = asks(CALL);
+    assert_eq!(body(&item, &words(Some(2), "")), Ok(asked(Some(1), None)));
+    for number in [0, 3] {
+        let refused = body(&item, &words(Some(number), "")).unwrap_err();
+        assert!(refused.contains("from 1 to 2"), "{number}: {refused}");
+        assert!(refused.contains("write that in words"), "{refused}");
+    }
+    // Hive raises no such option, and one that would let a call run is not taken for a refusal.
+    let [answer, deny] = hive_orch::inbox::source::QUESTION_OPTIONS;
+    let odd = permission_of(&[answer, ALLOW, deny]);
+    let refused = body(&odd, &words(Some(2), "")).unwrap_err();
+    assert!(refused.contains("is not known here"), "{refused}");
+    assert_eq!(body(&odd, &words(Some(3), "")), Ok(asked(Some(2), None)));
+    // The refusal is found by its place where its words are missing.
+    let mut bare = asks(CALL);
+    let said = bare.said.as_mut().expect("the item has words");
+    said.options[1].text = None;
+    assert_eq!(body(&bare, &words(Some(2), "")), Ok(asked(Some(1), None)));
+}
+
+#[test]
+fn a_question_that_is_not_shown_whole_takes_no_words_and_can_be_refused() {
+    let mut missing = asks(CALL);
+    missing.said.as_mut().expect("words").question = None;
+    let mut cut = asks(CALL);
+    let said = cut.said.as_mut().expect("words");
+    said.question.as_mut().expect("a question").cut = true;
+    let mut then = asks(CALL);
+    then.said.as_mut().expect("words").options[1].then = None;
+    for item in [missing, cut, then] {
+        let refused = body(&item, &words(None, "Red")).unwrap_err();
+        assert!(refused.contains("the whole of its question"), "{refused}");
+        assert!(refused.contains("--option 2 leaves it"), "{refused}");
+        assert_eq!(body(&item, &words(Some(2), "")), Ok(asked(Some(1), None)));
+    }
+}
+
+#[test]
+fn a_question_of_a_session_that_hive_did_not_launch_is_answered_in_its_terminal() {
+    for asks_of in [words(None, "Red"), words(Some(1), "")] {
+        let refused = body(&attached(asks(CALL)), &asks_of).unwrap_err();
+        assert!(
+            refused.contains("the terminal of its session alone"),
+            "{refused}"
+        );
+    }
+}
+
 #[test]
 fn yes_and_no_alone_answer_nothing_but_a_permission() {
     let mut open = item(r#"{"kind":"question"}"#, "Shall I go on?", &[]);
