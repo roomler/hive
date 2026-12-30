@@ -1,8 +1,9 @@
 //! `hive steer over [<session>]`: the person says that a session is over of which Hive knows no process
 //! (`daemon/hub/over.rs`).
 //!
-//! Such a session counts as one that runs until it was silent for an hour, at the latest for a day, and every launch
-//! is refused meanwhile, since the request may come from it. Without a session among its words the command lists those
+//! Such a session counts as one that runs until Hive presumes its end, and meanwhile steer is not turned on, and every
+//! launch is refused, since the request may come from it. One whose last sign of life lies before the start of the machine
+//! holds up steer alone. Without a session among its words the command lists those
 //! of which the word is taken, and says nothing to the daemon. With one it goes in this order, and each step that fails
 //! ends the command before the next, with nothing said:
 //!
@@ -46,7 +47,7 @@ const ROUTE: &str = "daemon.over";
 pub const NONE: &str = "There is no session that you can say it of: of each one that counts as running Hive knows a process, or Hive launched it, or its last hooks wait for a folder that gives no answer.\n";
 
 /// What it says behind the list.
-pub const LISTED: &str = "Hive knows no process of these, so a launch is refused as long as they count as running. Where you know that one is over, say so in a terminal with hive steer over <session>.\n";
+pub const LISTED: &str = "Hive knows no process of these. As long as one of them counts as running, steer is not turned on, and a launch is refused for each that gave a sign of life since this machine started. Where you know that one is over, say so in a terminal with hive steer over <session>.\n";
 
 /// What it says of the list, and in the question, while the daemon still learns which sessions run ([`Silents::learns`]).
 pub const LEARNS: &str = "Hive started a short time ago and still learns which sessions run: as a rule it knows within two minutes, and may know a process of such a session then.";

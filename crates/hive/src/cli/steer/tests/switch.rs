@@ -19,7 +19,8 @@ use crate::cli::code::Code;
 use crate::cli::out::{Out, Style};
 use crate::cli::steer::rules::ask::{LEAST, question};
 use crate::cli::steer::switch::{
-    Here, NO_DAEMON, NO_TERMINAL, OLDER_BUILD, RUNS_UNKNOWN, SHOWN, Said, Switch, off, on, turn,
+    Here, NO_DAEMON, NO_TERMINAL, NOT_ASKED, OLDER_BUILD, RUNS_UNKNOWN, SHOWN, Said, Switch, off,
+    on, turn,
 };
 use crate::cli::words::{Asked, Call, engine};
 use crate::daemon::steered::OFF_NOT_WRITTEN;
@@ -35,6 +36,8 @@ struct Stub {
     known: bool,
     /// Whether it refuses a turn, as one of a session.
     refuses: bool,
+    /// Whether it says before a turn on whether it would take it, which one of an older build does not.
+    looks: bool,
     /// Whether its next start comes.
     comes: bool,
     /// Whether that start holds what was turned.
@@ -51,6 +54,7 @@ impl Stub {
             launched: Vec::new(),
             known: true,
             refuses: false,
+            looks: true,
             comes: true,
             reads: true,
             asked: RefCell::default(),
@@ -73,6 +77,7 @@ impl Stub {
 }
 
 const READS: &str = "GET /daemon/steer";
+const LOOKS: &str = "GET /daemon/steer/on";
 const TURNS_ON: &str = "POST /daemon/steer/on";
 const TURNS_OFF: &str = "POST /daemon/steer/off";
 const AGAIN: &str = "restart";
@@ -81,11 +86,15 @@ impl Switch for Stub {
     fn ask(&self, method: &str, path: &str) -> io::Result<Answered> {
         let line = format!("{method} {path}");
         self.asked.borrow_mut().push(line.clone());
-        if line != READS {
-            if self.refuses {
-                let body = serde_json::to_vec(&problem("command_refused")).expect("a body");
-                return Ok(Answered { status: 422, body });
-            }
+        if line == LOOKS && !self.looks {
+            let body = serde_json::to_vec(&problem("method_not_allowed")).expect("a body");
+            return Ok(Answered { status: 405, body });
+        }
+        if line != READS && self.refuses {
+            let body = serde_json::to_vec(&problem("command_refused")).expect("a body");
+            return Ok(Answered { status: 422, body });
+        }
+        if [TURNS_ON, TURNS_OFF].contains(&line.as_str()) {
             let on = line == TURNS_ON;
             self.next.set(on);
             self.holds.set(self.holds.get() && on);
@@ -239,7 +248,7 @@ fn the_digits_of_the_question_turn_steer_on_and_the_daemon_is_started_again() {
         (Code::Done, "Steer is on.\n"),
         "{errors}"
     );
-    assert_eq!(daemon.asked(), [READS, TURNS_ON, AGAIN, READS]);
+    assert_eq!(daemon.asked(), [READS, LOOKS, TURNS_ON, AGAIN, READS]);
     let flat = errors.split_whitespace().collect::<Vec<_>>().join(" ");
     for said in [
         "Steer is off.",
@@ -272,13 +281,13 @@ fn nothing_but_the_digits_turns_steer_on() {
             errors.contains("the digits of the question were not typed"),
             "{errors}"
         );
-        assert_eq!(daemon.asked(), [READS], "{typed:?}");
+        assert_eq!(daemon.asked(), [READS, LOOKS], "{typed:?}");
     }
     let daemon = Stub::never();
     let (code, _, errors) = at(&Desk::script(FIRST), &daemon, &["on"], true);
     assert_eq!(code, Code::Failed);
     assert!(errors.contains(NO_TERMINAL), "{errors}");
-    assert_eq!(daemon.asked(), [READS]);
+    assert_eq!(daemon.asked(), [READS, LOOKS]);
     let words = engine::read(crate::cli::COMMANDS, &["steer", "on", "--yes"]);
     assert!(
         !matches!(words, Ok(Asked::Run(..))),
@@ -299,7 +308,7 @@ fn where_the_check_was_not_shown_the_person_is_asked_once_more() {
         let daemon = Stub::never();
         let (code, _, _) = at(&Desk::new(types), &daemon, &["on"], false);
         assert_eq!(code, Code::Failed, "{types:?}");
-        assert_eq!(daemon.asked(), [READS], "{types:?}");
+        assert_eq!(daemon.asked(), [READS, LOOKS], "{types:?}");
     }
 }
 
@@ -336,7 +345,7 @@ fn a_terminal_on_which_the_text_cannot_be_read_is_not_asked_on() {
         assert_eq!((code, output.as_str()), (Code::Failed, ""), "{size:?}");
         assert!(errors.contains(says), "{size:?}: {errors}");
         assert!(!errors.contains(&question(FIRST)), "{size:?}: {errors}");
-        assert_eq!(daemon.asked(), [READS], "{size:?}");
+        assert_eq!(daemon.asked(), [READS, LOOKS], "{size:?}");
     }
 }
 
@@ -386,15 +395,39 @@ fn a_home_without_a_daemon_is_said() {
     }
 }
 
+/// Where the daemon would refuse the turn, the person reads why before they are asked for anything, and also where no terminal
+/// is there to ask on.
+#[test]
+fn what_is_in_the_way_of_steer_is_said_before_the_question() {
+    let nowhere = Desk {
+        there: false,
+        ..Desk::new(&[])
+    };
+    for desk in [Desk::new(&[FIRST]), nowhere] {
+        let daemon = Stub {
+            refuses: true,
+            ..Stub::never()
+        };
+        let (code, output, errors) = at(&desk, &daemon, &["on"], true);
+        assert_eq!((code, output.as_str()), (Code::Failed, ""), "{errors}");
+        assert_eq!(daemon.asked(), [READS, LOOKS], "{errors}");
+        assert!(!errors.contains(&question(FIRST)), "{errors}");
+        for said in ["command_refused: refused by the test", NOT_ASKED] {
+            assert!(errors.contains(said), "{said}: {errors}");
+        }
+    }
+}
+
 /// The daemon has the last word: what it refuses is said, and it is not started again.
 #[test]
 fn a_turn_that_the_daemon_refuses_is_said_and_starts_nothing() {
     for (words, daemon, asked) in [
-        ("on", Stub::never(), vec![READS, TURNS_ON, READS]),
+        ("on", Stub::never(), vec![READS, LOOKS, TURNS_ON, READS]),
         ("off", Stub::on(), vec![READS, TURNS_OFF, READS]),
     ] {
         let daemon = Stub {
             refuses: true,
+            looks: false,
             ..daemon
         };
         let (code, output, errors) = at(&Desk::new(&[FIRST]), &daemon, &[words], true);
@@ -461,7 +494,9 @@ fn on_says_that_steer_may_be_on_where_the_daemon_does_not_say_what_came_of_it() 
         (vec![off(), stands(false, true), None], Some(unknown)),
         (vec![off(), stands(false, true), later()], Some(unknown)),
     ] {
-        let daemon = Answers(RefCell::new(answers.clone().into()));
+        let mut each: VecDeque<_> = answers.clone().into();
+        each.insert(1, not(405, "method_not_allowed"));
+        let daemon = Answers(RefCell::new(each));
         let (code, output, errors) = at(&Desk::new(&[FIRST]), &daemon, &["on"], true);
         assert_ne!(code, Code::Done, "{answers:?}: {errors}");
         assert_eq!(output, "", "{answers:?}");
