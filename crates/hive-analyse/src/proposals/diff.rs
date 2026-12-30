@@ -93,6 +93,16 @@ pub struct Diff {
     pub hunks: Vec<Hunk>,
 }
 
+/// One change of a file: the lines that go and those that come for them, wherever they stand by now and
+/// whatever stands around them.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Swap {
+    /// The lines that go, each with its end.
+    pub goes: Vec<String>,
+    /// The lines that come.
+    pub comes: Vec<String>,
+}
+
 /// Why a diff does not apply to a text: the line of the text, from 0, that is not the one that the
 /// diff shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -248,6 +258,43 @@ impl Diff {
             Sign::Comes => line.len() as i64,
         });
         bytes.sum()
+    }
+
+    /// How many lines go and how many come.
+    pub fn counts(&self) -> (usize, usize) {
+        let signs = self.hunks.iter().flat_map(|hunk| &hunk.lines);
+        let of = |sign: Sign| signs.clone().filter(|(one, _)| *one == sign).count();
+        (of(Sign::Goes), of(Sign::Comes))
+    }
+
+    /// Its changes, each by itself.
+    pub fn swaps(&self) -> Vec<Swap> {
+        let hunks = self.hunks.iter();
+        let runs = hunks.flat_map(|hunk| {
+            let is_one = |one: &(Sign, String)| one.0 == Sign::Stays;
+            hunk.lines
+                .chunk_by(move |one, two| is_one(one) == is_one(two))
+        });
+        let of = |run: &[(Sign, String)], sign: Sign| -> Vec<String> {
+            let lines = run.iter().filter(|(one, _)| *one == sign);
+            lines.map(|(_, line)| line.clone()).collect()
+        };
+        runs.filter(|run| run[0].0 != Sign::Stays)
+            .map(|run| Swap {
+                goes: of(run, Sign::Goes),
+                comes: of(run, Sign::Comes),
+            })
+            .collect()
+    }
+
+    /// The version of the file that it changes, by the object of git that it names.
+    pub fn version(&self) -> Option<&str> {
+        self.objects.as_ref().map(|objects| &*objects.was)
+    }
+
+    /// The branch for which it was shown, as `HEAD` names it, and `None` for a file in no repository.
+    pub fn branch(&self) -> Option<&str> {
+        self.objects.as_ref().map(|objects| &*objects.branch)
     }
 
     /// Reads a diff as its [`Display`](fmt::Display) writes it, and nothing else: `None` for any
@@ -409,6 +456,20 @@ mod tests {
             end,
             with: with.split_inclusive('\n').collect(),
         }
+    }
+
+    /// A change is known by what goes and by what comes, so a path that was rejected does not stand for
+    /// another path in the same line.
+    #[test]
+    fn a_swap_holds_the_lines_that_go_and_those_that_come() {
+        let swaps =
+            |with: &str| Diff::of("AGENTS.md", &numbered(20), &[replaced(8, 9, with)]).swaps();
+        let one = Swap {
+            goes: vec!["9\n".to_owned()],
+            comes: vec!["nine\n".to_owned()],
+        };
+        assert_eq!(swaps("nine\n"), [one]);
+        assert_ne!(swaps("nine\n"), swaps("neun\n"));
     }
 
     #[test]
