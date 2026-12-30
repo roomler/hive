@@ -56,7 +56,7 @@ use hive_tui::transcript::pages::{self, Piece, Whose};
 use hive_tui::transcript::{stream, words};
 
 use super::answer::terminal::{Own, Terminal};
-use super::client::{Api, Client};
+use super::client::Api;
 use super::code::Code;
 use super::look::{self, Fault, Look, named};
 use super::out::text::printable;
@@ -140,9 +140,9 @@ pub struct Wanted {
 }
 
 fn run(call: &mut Call<'_, '_>) -> Code {
-    match Client::find(call.home) {
+    match look::started(call.home) {
         Ok(client) => act(call, &client, &Own, &crate::daemon::sources::pause),
-        Err(error) => call.fault(&look::found(call.home, &error)),
+        Err(fault) => call.fault(&fault),
     }
 }
 

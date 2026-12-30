@@ -24,8 +24,10 @@ use super::follow::{BACK, Do, GONE, Line, Step};
 use super::*;
 use crate::cli::answer::show::{MARK, ON, columns_of};
 use crate::cli::answer::terminal::Size;
+use crate::cli::client::Client;
 use crate::cli::events::follow::Ended;
 use crate::cli::look::fake::{self, Fake};
+use crate::cli::look::starts;
 use crate::cli::out::Style;
 use crate::cli::tui::stream::Stream;
 use crate::cli::words::{Asked, engine};
@@ -260,6 +262,17 @@ fn nothing_of_a_conversation_begins_a_line_or_moves_the_terminal_at_any_width() 
             }
         }
     }
+}
+
+/// A conversation is asked of a daemon that starts once it serves.
+#[test]
+fn a_transcript_waits_for_a_daemon_that_starts() {
+    let target = format!("/v1/transcripts/{SESSION}");
+    let daemon = || Fake::new().refusing(&target, 404, "not_found");
+    let ran = starts::waits(daemon, &["transcript", SESSION], Code::NoDaemon);
+    assert_eq!(ran.code, Code::NotThere.into(), "{ran:?}");
+    let asks = ran.asked.iter().filter(|line| line.contains(&target));
+    assert_eq!(asks.count(), 1, "{ran:?}");
 }
 
 #[test]
