@@ -70,7 +70,10 @@
 //! the run that the launch opened, since no agent of its work began. A run that the launch joined goes on, and
 //! so does one that it opened and that another launch joined. The part says it in the daemon's log, and the
 //! session is not launched again. A start of the part takes a launch for begun where it holds the session and its
-//! folder holds a reach or a stream, and where the log holds the start and the end of the session.
+//! folder holds a reach or a stream, and where the log holds the start and the end of the session. Where the keeper of
+//! such a session says that the harness was never given its brief, since the daemon ended between the two, and where
+//! neither its stream, the spool nor the log says that it works all the same, the launch did not begin: the part ends the
+//! session and tells the person (`daemon/inbox/unbriefed.rs`).
 //!
 //! The commands of the sessions ([`super::commands`]) are checked under the lock of the hub and
 //! recorded on the writer of the store. What a command asks of a session is done on a thread of
@@ -272,9 +275,10 @@ use super::commands::{Commands, LaunchSeams, Recorded, text_of};
 use super::keeper::boot;
 use super::keeper::{REACH, Record, STREAM, TREE, arrived, once, start_of, the_prompt};
 use super::seeking::{HandedOver, Seeker};
-use super::spawn::{AGAIN_MOST, AGAIN_PACE, Ends, Given as Gave, KeeperSpawn, Keeps};
-use super::unstarted::{Ended as EndedUnstarted, Unstarted};
+use super::spawn::{AGAIN_MOST, AGAIN_PACE, Ends, Given as Gave, KeeperSpawn, Keeps, was_prompted};
+use super::unstarted::{Ended as EndedUnstarted, Unstarted, at_work_in, waits_in, works};
 use crate::daemon::diagnostics::Diagnostics;
+use crate::daemon::inbox::unbriefed::{AGAIN, NotBriefed};
 use crate::daemon::inbox::uninterrupted::{Became, NotInterrupted};
 use crate::daemon::inbox::unstopped::{Harness, NotStopped};
 use crate::daemon::parts::{Part, With};
@@ -786,6 +790,9 @@ pub(super) enum What {
     /// No command: a launch that was recorded and did not begin, which the part records as the end
     /// of the session, and as the end of the run that the launch opened and that no other launch joined.
     NotBegun(SessionId),
+    /// No command: a launch that the end of the daemon cut once its keeper had started. Where the session never had its
+    /// brief, the part ends it, and it did not begin.
+    Cut(SessionId),
 }
 
 impl What {
@@ -797,6 +804,7 @@ impl What {
             | Self::Interrupt(session)
             | Self::Answer(session, ..)
             | Self::NotBegun(session)
+            | Self::Cut(session)
             | Self::Stop(session) => *session,
         }
     }
@@ -811,7 +819,7 @@ impl Act {
                 what: What::NotBegun(session),
                 ..self
             }),
-            What::NotBegun(_) => Ok(self),
+            What::NotBegun(_) | What::Cut(_) => Ok(self),
             _ => Err(Box::new(self)),
         }
     }
@@ -1876,6 +1884,7 @@ impl Part for Launched {
             shared: Arc::clone(&self.shared),
             control: Arc::clone(&control),
             spawn,
+            home: with.home.to_owned(),
             sessions,
             writer: Arc::clone(with.writer),
             reader: Mutex::new(with.log.reader()?),
@@ -2072,11 +2081,20 @@ fn launching_at(path: &Path) -> Result<Launching, String> {
     serde_json::from_slice(&bytes).map_err(|error| super::unread(&error))
 }
 
+/// The launch of the session `session` that the end of a daemon cut is not settled yet, for the reason `why`.
+fn not_settled(session: SessionId, why: &str) -> Tried {
+    Tried::Unanswered(format!(
+        "launched: a daemon ended while it launched the session {session}, and that is not settled yet: {why}"
+    ))
+}
+
 /// The launches kept in `folder` ([`LAUNCHING`]) that did not begin, each as the act that says so.
-/// One whose session is kept ([`KEPT`]) and has a reach or a stream in its folder under `sessions` began, and is kept
-/// no longer: the session of one that failed after its keeper made the stream is not kept. Neither is one whose file the
-/// system did not let the part remove and whose session ran and ended since ([`ran_and_ended`]). What a daemon killed as it
-/// wrote one left goes as well. A file that does not read is said and left.
+/// One whose session is kept ([`KEPT`]) and has a reach in its folder under `sessions` may have begun: its keeper is
+/// asked whether the session had its brief ([`What::Cut`]), whatever the log says of it, since a daemon may have ended
+/// between the record of the end and the end of the harness. One that has a stream alone began, and is kept no longer: the
+/// session of one that failed after its keeper made the stream is not kept. Neither is one whose file the system did not let
+/// the part remove and whose session ran and ended since ([`ran_and_ended`]). What a daemon killed as it wrote one left goes
+/// as well. A file that does not read is said and left.
 fn not_begun_in(
     folder: &Path,
     sessions: &Path,
@@ -2104,20 +2122,26 @@ fn not_begun_in(
                 continue;
             }
         };
-        let began = launching.harness_id.as_ref().is_some_and(|harness_id| {
-            let session = hive_claude::launch::folder(sessions, harness_id);
-            !absent(&session.join(KEPT))
-                && (!absent(&session.join(REACH)) || !absent(&session.join(STREAM)))
-        });
-        if began || ran_and_ended(log, launching.session) {
+        let of_it = (launching.harness_id.as_ref())
+            .map(|harness_id| hive_claude::launch::folder(sessions, harness_id))
+            .filter(|folder| !absent(&folder.join(KEPT)));
+        let has = |name: &str| (of_it.as_ref()).is_some_and(|folder| !absent(&folder.join(name)));
+        let what = if has(REACH) {
+            Some(What::Cut(launching.session))
+        } else if ran_and_ended(log, launching.session) || has(STREAM) {
+            None
+        } else {
+            Some(What::NotBegun(launching.session))
+        };
+        let Some(what) = what else {
             let _ = fs::remove_file(&path);
             continue;
-        }
+        };
         acts.push(Act {
             record: Recorded {
                 event: launching.event,
             },
-            what: What::NotBegun(launching.session),
+            what,
             pending: Some(path),
         });
     }
@@ -3196,6 +3220,8 @@ struct Worker {
     control: Arc<ClaudeControl>,
     /// The spawn of the control, which ends a session whose version the declaration does not test.
     spawn: Arc<KeeperSpawn>,
+    /// The home.
+    home: PathBuf,
     /// The folder of the home that holds the sessions' own folders.
     sessions: PathBuf,
     writer: Arc<dyn Write>,
@@ -3235,6 +3261,10 @@ struct Queue {
     /// what is said of the first command (`said`), so that none has another one said again at each try.
     said_of_left: Option<String>,
     untold: Option<String>,
+    /// What was said of the end of a launch that was cut, which stands while the rest is tried again ([`Worker::cut`]).
+    said_of_cut: Option<String>,
+    /// Whether a launch that was cut was looked at while a hook of its session was on its way to the log.
+    looked: bool,
     /// The stop that stands as the end of the session, whose harness was found gone ([`Worker::not_stopped`]).
     settled: Option<EventId>,
     /// The commands that earlier threads of the session left as a fault ended them.
@@ -3531,6 +3561,7 @@ impl Worker {
                 tried
             }
             What::NotBegun(_) => self.not_begun(session, &act),
+            What::Cut(_) => self.cut(session, &act, queue),
             What::Launch(..) => Tried::Done,
         };
         if is_left {
@@ -3547,6 +3578,7 @@ impl Worker {
                 if stop.is_some() {
                     // Each other stop of the session asked for what is done.
                     queue.acts.retain(|other| {
+                        // A launch that was cut is settled by the stop.
                         let ends = matches!(other.what, What::NotBegun(_));
                         if !ends {
                             self.unkept(other);
@@ -3597,7 +3629,7 @@ impl Worker {
                     }
                 }
                 let tried = tried / 1000;
-                if stop.is_some() || matches!(act.what, What::NotBegun(_)) {
+                if stop.is_some() || matches!(act.what, What::NotBegun(_) | What::Cut(_)) {
                     self.diagnostics.say(format!(
                         "{words}; it was tried for {tried} s, and is left to the next start of the daemon"
                     ));
@@ -3743,7 +3775,7 @@ impl Worker {
             What::Stop(_) => "the stop".into(),
             What::Launch(..) => "the launch".into(),
             // It is no command, and stays kept until its ends are recorded.
-            What::NotBegun(_) => return,
+            What::NotBegun(_) | What::Cut(_) => return,
         };
         self.diagnostics.say(format!(
             "launched: {what} of the session {session} is not sent: {why}"
@@ -3836,6 +3868,34 @@ impl Worker {
             Some(false) => {}
             None => return not_yet("whether the log holds it is not known".into()),
         }
+        match self.ends_launch(&launching, run_end, false) {
+            Ok(wrote) => {
+                if let Some(folder) = &ran {
+                    unstarted(folder, wrote == Some(true));
+                } else {
+                    self.diagnostics.say(format!(
+                        "launched: the session {session} was recorded as launched and never began; its end is recorded"
+                    ));
+                }
+                Tried::Done
+            }
+            Err(why) => not_yet(why),
+        }
+    }
+
+    /// Writes the ends of the launch `launching` that did not begin: that of its session, where it has none, and that of its
+    /// run under the id `run_end`, where that goes on for nobody else. It says whether it wrote that of the session.
+    /// `None` where `unless_it_works` is set and the log says that the session works ([`works`]): it writes nothing then.
+    ///
+    /// # Errors
+    ///
+    /// Why they are not recorded.
+    fn ends_launch(
+        &self,
+        launching: &Launching,
+        run_end: Option<EventId>,
+        unless_it_works: bool,
+    ) -> Result<Option<bool>, String> {
         let session_ended = EventFields {
             id: launching.end,
             at: self.clock.now(),
@@ -3861,14 +3921,18 @@ impl Worker {
             ..session_ended.clone()
         });
         let (run, agent) = (launching.run, launching.agent);
-        let wrote = Arc::new(AtomicBool::new(false));
-        let writes = Arc::clone(&wrote);
+        let session = launching.session;
+        let found = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+        let finds = Arc::clone(&found);
         let written = self.writer.write(Box::new(move |writing| {
-            let (mut ended, mut over) = (false, false);
+            let (mut ended, mut over, mut at_work) = (false, false, false);
             let mut read = Ok(());
             writing.view(&mut |reader| {
-                read = each_event(reader, &Scope::Session(session), &mut |event| {
-                    ended |= matches!(event.data, Data::SessionEnded(_));
+                read = each_stored(reader, &Scope::Session(session), &mut |stored| {
+                    at_work |= unless_it_works && works(&stored.event);
+                    if let ReadEvent::Read(event) = &stored.event {
+                        ended |= matches!(event.data, Data::SessionEnded(_));
+                    }
                 })
                 .and_then(|()| {
                     // Another agent joined it, or it has its end already, as after a stop.
@@ -3880,7 +3944,11 @@ impl Worker {
                 });
             });
             read.map_err(|error| StoreError::new(format!("the log does not read: {error}")))?;
-            writes.store(!ended, Ordering::SeqCst);
+            finds.0.store(at_work, Ordering::SeqCst);
+            if at_work {
+                return Ok(());
+            }
+            finds.1.store(!ended, Ordering::SeqCst);
             let texts = [
                 (!ended).then_some(session_ended),
                 run_ended.filter(|_| !over),
@@ -3894,18 +3962,136 @@ impl Worker {
             }
             writing.writer().append(texts).map(|_| ())
         }));
-        match written {
-            Ok(()) => {
-                if let Some(folder) = &ran {
-                    unstarted(folder, wrote.load(Ordering::SeqCst));
-                } else {
-                    self.diagnostics.say(format!(
-                        "launched: the session {session} was recorded as launched and never began; its end is recorded"
-                    ));
+        written.map_err(|error| error.to_string())?;
+        let (at_work, wrote) = &*found;
+        Ok((!at_work.load(Ordering::SeqCst)).then(|| wrote.load(Ordering::SeqCst)))
+    }
+
+    /// Settles a launch that the end of a daemon cut once the keeper of its session had started, kept as `act` says. The
+    /// brief is the first prompt of a session. Where its harness was given none, it waits for words that nobody sends any
+    /// more: the brief is not sent late, since the person may have launched the same again since. So the launch did not
+    /// begin, and the session is ended, unless it works or may do so ([`Worker::ends_idle`]): its ends are recorded, the log
+    /// of the daemon says it, the person is told ([`Write::not_briefed`]), and the harness is ended last.
+    ///
+    /// Once its end stands under the id of the launch, the rest is done whatever came after it. So a daemon that is killed
+    /// in between leaves the rest to the next start, and a prompt that waits behind this act is not given to a session that
+    /// is over. Each daemon that has a part in it says it once.
+    fn cut(&self, session: SessionId, act: &Act, queue: &mut Queue) -> Tried {
+        let Some(path) = &act.pending else {
+            return Tried::Done;
+        };
+        let launching = match launching_at(path) {
+            Ok(launching) => launching,
+            Err(why) => return not_settled(session, &why),
+        };
+        let Some(harness_id) = &launching.harness_id else {
+            return Tried::Done;
+        };
+        let folder = hive_claude::launch::folder(&self.sessions, harness_id);
+        match self.kept(launching.end) {
+            Some(true) => {}
+            Some(false) => {
+                if let Err(tried) = self.ends_idle(&launching, harness_id, &folder, queue) {
+                    return tried;
                 }
-                Tried::Done
             }
-            Err(error) => not_yet(error.to_string()),
+            None => return not_settled(session, "whether the log holds its end is not known"),
+        }
+        let words = format!(
+            "launched: a daemon ended while it launched the session {session}, before the session had its brief, so the session is ended; to start it again, give the brief once more in the folder of its project: {AGAIN}"
+        );
+        self.say_new(&mut queue.said_of_cut, words);
+        let mut brief = None;
+        let read = {
+            let reader = self.reader.lock();
+            let reader = reader.unwrap_or_else(PoisonError::into_inner);
+            each_event(&**reader, &Scope::Run(launching.run), &mut |event| {
+                if let Data::AgentStarted(started) = &event.data
+                    && event.agent == Some(launching.agent)
+                {
+                    brief.clone_from(&started.brief);
+                }
+            })
+        };
+        if let Err(error) = read {
+            return not_settled(session, &format!("the log does not read: {error}"));
+        }
+        let told = self.writer.not_briefed(NotBriefed {
+            session,
+            run: launching.run,
+            agent: launching.agent,
+            launch: launching.event,
+            brief,
+        });
+        if let Err(error) = told {
+            return not_settled(session, &format!("the person is not told: {error}"));
+        }
+        let ended = (folder.to_str()).map_or(Ok(()), |process| self.spawn.end(process));
+        if let Err(error) = ended {
+            return not_settled(session, &format!("its harness is not ended: {error}"));
+        }
+        Tried::Done
+    }
+
+    /// Writes the ends of the launch `launching` that the end of a daemon cut, where its session, which has `folder`, waits
+    /// for its brief and does nothing.
+    ///
+    /// It may work: the person may have used it since, where this was not settled in time and was left to a later start, a
+    /// hook of the profile may have given it words of its own, and nobody took what it did while no daemon ran. So it is
+    /// ended only where all is known of it. One goes on that was given any prompt, whose stream or log holds a turn or a
+    /// prompt, whose keeper is gone, or whose keeper refuses the ask, as one of an earlier build does. Such a one may wait
+    /// for its brief for ever, so the log says how to stop it where nobody knows that it had a prompt. A keeper that runs
+    /// and does not answer is asked again, and so is the log while a hook of the session is still on its way to it. The
+    /// spool is looked at before the log, which a hook reaches before it leaves the spool.
+    ///
+    /// # Errors
+    ///
+    /// What the try came to where they are not written: the session goes on, or is looked at again.
+    fn ends_idle(
+        &self,
+        launching: &Launching,
+        harness_id: &ExternalId,
+        folder: &Path,
+        queue: &mut Queue,
+    ) -> Result<(), Tried> {
+        let session = launching.session;
+        let goes_on = |why: &str| {
+            self.diagnostics.say(format!(
+                "launched: a daemon ended while it launched the session {session}, {why}, so it goes on; where it does nothing, hive steer stop {session} ends it"
+            ));
+            Err(Tried::Done)
+        };
+        let not_yet = |why: &str| Err(not_settled(session, why));
+        match was_prompted(folder) {
+            Ok(false) => {}
+            Ok(true) => return Err(Tried::Done),
+            Err(_) if keeper_is_gone(folder) => return Err(Tried::Done),
+            Err(error) if error.kind() == io::ErrorKind::Other => {
+                return goes_on(&format!(
+                    "and its keeper does not say whether the session had its brief ({error})"
+                ));
+            }
+            Err(error) => return not_yet(&format!("its keeper does not answer: {error}")),
+        }
+        if let Some(why) = at_work_in(folder) {
+            return goes_on(&format!("before the session had its brief, and {why}"));
+        }
+        let harness = self.shared.given.declaration.harness.as_str();
+        match waits_in(&self.home, harness, session, harness_id, || {}) {
+            Ok(false) => {}
+            // What waited as the daemon started reaches the log within a moment, so the first look says nothing of it.
+            Ok(true) if !std::mem::replace(&mut queue.looked, true) => {
+                return Err(Tried::Goes(AGAIN_FIRST));
+            }
+            Ok(true) => return not_yet("a hook of it is not in the log yet"),
+            Err(error) => return not_yet(&format!("the spool does not read: {error}")),
+        }
+        match self.ends_launch(launching, launching.run_end, true) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => goes_on(
+                "before the session had its brief, and the log holds a prompt or a turn of it",
+            ),
+            Err(why) => not_yet(&why),
         }
     }
 
@@ -3937,7 +4123,7 @@ impl Worker {
     /// Removes the file in which `act` was kept, where it was. A launch is under way no more then: its harness is
     /// recorded, or the log holds that it did not begin.
     fn unkept(&self, act: &Act) {
-        if let What::Launch(..) | What::NotBegun(_) = act.what {
+        if let What::Launch(..) | What::NotBegun(_) | What::Cut(_) = act.what {
             self.shared.beginning().remove(&act.what.session());
         }
         if let Some(pending) = &act.pending

@@ -20,8 +20,8 @@ use serde_json::{Value, json};
 
 use super::{
     ANOTHER_SESSION, MASKED, Masked, NO_CALL, NO_SESSION, NO_TYPE, NOT_A_LINE, NOT_OPEN, SPENT,
-    UNSEARCHED, Waiting, Waits, Worker, begun, init_version, limits, observe, observe_allowed,
-    observe_begun, observe_named, spent, waits,
+    UNSEARCHED, Waiting, Waits, Worker, begun, init_version, is_work, limits, observe,
+    observe_allowed, observe_begun, observe_named, spent, waits,
 };
 use crate::adapter::{declaration, harness};
 
@@ -539,6 +539,29 @@ fn the_version_of_a_session_is_read_from_its_own_init_alone() {
     let ended = json!({ "type": "result", "subtype": "success", "session_id": SESSION });
     assert_eq!(named(&ended), None);
     assert_eq!(init_version(b"not a line", &session), None);
+}
+
+/// The first line of a session and what the harness writes of itself say nothing of a turn. A line that does not read may
+/// be of one.
+#[test]
+fn a_line_of_a_turn_says_that_the_session_works() {
+    let of = |kind: &str| json!({ "type": kind, "session_id": SESSION });
+    let asks = |what: &str| json!({ "type": "control_request", "request_id": "1", "request": { "subtype": what } });
+    for (line, works) in [
+        (bytes(&init("2.0.1")), false),
+        (bytes(&of("rate_limit_event")), false),
+        (bytes(&asks("hook_callback")), false),
+        (b"".to_vec(), false),
+        (b"  \r".to_vec(), false),
+        (bytes(&of("user")), true),
+        (bytes(&of("assistant")), true),
+        (bytes(&of("result")), true),
+        (bytes(&asks("can_use_tool")), true),
+        (br#"{"type":"assis"#.to_vec(), true),
+    ] {
+        let text = String::from_utf8_lossy(&line);
+        assert_eq!(is_work(&line), works, "{text}");
+    }
 }
 
 #[test]

@@ -1065,7 +1065,7 @@ fn not_taken_for_ended(name: &str, refuses: bool) {
 
 /// The ask of a connection to a keeper of the test that proves under `key`: the nonce answered
 /// with its proof, then the token and the ask read.
-fn ask_heard(stream: &TcpStream, key: &ProofKey) -> Option<Ask> {
+pub(super) fn ask_heard(stream: &TcpStream, key: &ProofKey) -> Option<Ask> {
     let mut reader = BufReader::new(stream);
     let mut nonce = String::new();
     reader.read_line(&mut nonce).ok()?;

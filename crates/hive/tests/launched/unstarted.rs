@@ -267,6 +267,8 @@ fn an_end_of_which_two_tell_is_said_once() {
     daemon.within("the end of the session is written", || {
         !ends(&daemon).is_empty()
     });
+    // The log holds that end before it reads again: a look that begins only now takes the session along by it.
+    daemon.memory.run(|_| ());
     unread.store(false, Ordering::SeqCst);
     std::fs::remove_file(folder.join(TREE)).expect("the record");
     daemon.within("the one that wrote the end tells of it last", || {

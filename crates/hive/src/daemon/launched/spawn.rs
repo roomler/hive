@@ -691,7 +691,7 @@ fn follow(
                         }
                         paused(&*clock, AGAIN_PACE);
                     }
-                    other @ (Tell::Sent | Tell::Seeks { .. } | Tell::LeftBehind { .. } | Tell::Before { .. } | Tell::Proof { .. }) => {
+                    other @ (Tell::Sent | Tell::Seeks { .. } | Tell::Prompted { .. } | Tell::LeftBehind { .. } | Tell::Before { .. } | Tell::Proof { .. }) => {
                         return gave_up(format!(
                             "its keeper told {other:?} in place of a line of the stream"
                         ));
@@ -968,6 +968,21 @@ pub(super) fn left_behind(process: &Path) -> io::Result<usize> {
     let process = process.to_string_lossy();
     match answered(&reach_of(&process)?, &Ask::LeftBehind)? {
         Tell::LeftBehind { programs } => Ok(programs),
+        other => Err(io::Error::other(format!(
+            "the keeper answered with {other:?}"
+        ))),
+    }
+}
+
+/// Whether the harness of the session in the folder `process` was given any prompt ([`Ask::Prompted`]).
+///
+/// # Errors
+///
+/// Where the keeper does not say it: `Other` where it refuses the ask, as one of a build before the ask does, and any other
+/// where it did not answer, as one that is gone or whose places are all taken ([`answered`]).
+pub(super) fn was_prompted(process: &Path) -> io::Result<bool> {
+    match answered(&reach_of(&process.to_string_lossy())?, &Ask::Prompted)? {
+        Tell::Prompted { prompted } => Ok(prompted),
         other => Err(io::Error::other(format!(
             "the keeper answered with {other:?}"
         ))),

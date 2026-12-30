@@ -366,6 +366,19 @@ fn whole(line: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
+/// Whether a line of the stream says that its session works or worked: a prompt, an answer, the end of a turn, or a
+/// request for a permission. One that does not read may be such a line, and counts as one.
+pub fn is_work(line: &[u8]) -> bool {
+    match serde_json::from_slice::<Told<'_>>(&whole(line)) {
+        Ok(told) => match told.kind.as_str() {
+            "user" | "assistant" | "result" => true,
+            "control_request" => waits(line).is_some(),
+            _ => false,
+        },
+        Err(_) => !line.trim_ascii().is_empty(),
+    }
+}
+
 /// What a line of the stream says of the requests that wait, or `None` where it says nothing of
 /// them. Half of a character anywhere in the line hides nothing of it, and stays in the input that
 /// a yes sends back. A `can_use_tool` without its `request_id`, its tool, the id of its call or its input

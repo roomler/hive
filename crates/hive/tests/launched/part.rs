@@ -3692,7 +3692,9 @@ fn a_launch_that_began_is_not_said_as_one_that_did_not() {
     .expect("the file");
     let mut again = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
     daemon.start(&mut again);
-    assert_eq!(left_launching(home.folder()), 0);
+    daemon.within("the keeper said that it began", || {
+        left_launching(home.folder()) == 0
+    });
     assert!(
         ends(&daemon).is_empty(),
         "a session that runs is said to have ended"
@@ -12392,5 +12394,6 @@ fn a_session_whose_keeper_says_nothing_holds_up_no_other() {
     drop(silent);
 }
 
+mod unbriefed;
 mod unstarted;
 mod unstopped;
