@@ -664,13 +664,11 @@ impl Start {
             let node = self.node.ok_or_else(|| says::NO_NODE.to_owned())?;
             Some(folder.workspace(node))
         };
+        let brief = self.draft.brief.as_str().to_owned();
         let body = LaunchBody {
-            project,
-            run: None,
-            role: None,
-            brief: self.draft.brief.as_str().to_owned(),
             workspace,
             tier: TIERS[self.draft.tier].0,
+            ..LaunchBody::new(project, brief)
         };
         // Its end is heard by this name, and what became of it is said under it, so no other launch of this terminal
         // has it.

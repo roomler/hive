@@ -285,12 +285,9 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
         }
     };
     let body = LaunchBody {
-        project: at.place.project,
-        run: None,
-        role: None,
-        brief,
         workspace: Some(at.place.workspace),
         tier,
+        ..LaunchBody::new(at.place.project, brief)
     };
     let body = serde_json::to_vec(&body).unwrap_or_default();
     let commanded = daemon.command("/v1/sessions", &body);
