@@ -41,8 +41,8 @@
         "accounts": null,
         "budget_per_day_usd": null,
         "budget_per_run_usd": null,
-        "handles": [],
-        "landscapes": []
+        "handles": null,
+        "landscapes": null
       }
     },
     "name": {
@@ -275,17 +275,21 @@
           ]
         },
         "handles": {
-          "description": "The handles allowed: handles, the last name of each may be `*`.",
-          "type": "array",
-          "default": [],
+          "description": "The handles allowed: handles, the last name of each may be `*`. An empty list is refused in a\nproject that is not sealed.",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "type": "string"
           }
         },
         "landscapes": {
-          "description": "The landscapes allowed.",
-          "type": "array",
-          "default": [],
+          "description": "The landscapes allowed. An empty list is refused in a project that is not sealed.",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "$ref": "#/definitions/LandscapeName"
           }
