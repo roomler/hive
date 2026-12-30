@@ -63,6 +63,10 @@
 //! nothing: the yes or the no that the person gave already, which the daemon gives to the session by itself,
 //! and a yes to a call that takes none ([`no_use`]).
 //!
+//! A question that an agent asks through its harness is an item of the kind permission whose first option
+//! takes an answer. The person's words go with that option, whatever they are, and stand whole before the
+//! question of the command. No word is a yes to a tool there, and the refusal is chosen with `--option`.
+//!
 //! What the words of an answer mean, and what `--defer` takes, says [`says`]. The command reads no
 //! clock: a wait counts from the time at which the daemon read the item.
 //!
@@ -96,6 +100,7 @@ use hive_core::decider::Decider;
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::needs::NeedsYouId;
 use hive_core::time::Timestamp;
+use hive_tui::actions::chat::question::is_one;
 
 use super::client::{Answered, Client, Commanded, NoPort, NotTheDaemon, NothingListens, Silent};
 use super::code::Code;
@@ -106,7 +111,7 @@ use super::steer::session::Daemon;
 use super::words::{Call, Command, Kind, Run, Value, Word};
 use crate::daemon::home;
 use ask::{Asking, LEAST};
-use says::{Words, body, until, verdict};
+use says::{Words, body, refusal, until, verdict};
 use show::{Fit, Rows, in_force, set_in, shown};
 use terminal::{Own, Terminal};
 
@@ -246,6 +251,14 @@ impl Asks {
             Self::Answer(answer) => {
                 let chosen = answer.choice.map(|place| place + 1);
                 match (self.verdict(item), chosen) {
+                    (Some(PermissionVerdict::Deny), Some(option)) if is_one(item) => {
+                        format!(
+                            "Leave the question of item {number} unanswered, with option {option}"
+                        )
+                    }
+                    (_, Some(_)) if is_one(item) => {
+                        format!("Answer the question of item {number} with your words")
+                    }
                     (Some(PermissionVerdict::Allow), Some(option)) => {
                         format!("Let the call of item {number} run, with option {option}")
                     }
@@ -467,8 +480,12 @@ fn no_use(item: &InboxItemView, asks: &Asks) -> Option<String> {
             });
         }
     };
-    (verdict != Some(PermissionVerdict::Deny))
-        .then(|| format!("Nothing was sent: {why}. hive answer {id} no refuses it."))
+    (verdict != Some(PermissionVerdict::Deny)).then(|| {
+        format!(
+            "Nothing was sent: {why}. hive answer {id} {} refuses it.",
+            refusal(item)
+        )
+    })
 }
 
 /// What the words of `call` ask of `item`, which the daemon read at `at`: `None` where they give no

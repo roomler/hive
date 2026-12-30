@@ -36,6 +36,33 @@ fn of_hive(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// What a question of a session says of its answer stands in Hive's own lines right after the question. No
+/// other item says it, nor one that takes no answer here.
+#[test]
+fn a_question_of_a_session_says_how_it_is_answered_here() {
+    let own = |item: &InboxItemView| {
+        let text = text(item);
+        let (_, after) = text.split_once("The question:\n").expect("the question");
+        let (between, _) = after.split_once("Option 1:\n").expect("the options");
+        of_hive(between).join("\n")
+    };
+    let words = "Your words answer it: write them after the item.";
+    let picked = "Its choices are picked in the terminal UI or the web UI. Here, write the words of your choice: --option takes the options below alone.";
+    let several = "It asks 2 questions in one call, and one text answers all of them.";
+    assert_eq!(own(&asks(CALL)), format!("{words}\n{picked}"));
+    let open = r#"{"questions":[{"question":"How many?"},{"question":"Which?","options":[]}]}"#;
+    assert_eq!(own(&asks(open)), format!("{words}\n{several}"));
+    let two = r#"{"questions":[{"question":"How many?"},{"question":"Which?","options":[{"label":"Red"}]}]}"#;
+    assert_eq!(own(&asks(two)), format!("{words}\n{several}\n{picked}"));
+    assert_eq!(own(&asks("no JSON")), words);
+
+    let mut over = asks(CALL);
+    over.state = ItemState::Expired;
+    for item in [permission(), question(), attached(asks(CALL)), over] {
+        assert_eq!(own(&item), "", "{:?} {:?}", item.kind, item.state);
+    }
+}
+
 #[test]
 fn an_item_says_what_it_is_and_every_word_of_it() {
     let mut item = question();

@@ -352,6 +352,76 @@ fn what_is_asked_says_what_will_be_sent() {
     }
 }
 
+/// The words that answer a question of a session stand whole before the command asks, each character that
+/// moves the terminal as its escape, and are sent as they were typed.
+#[test]
+fn the_words_of_an_answer_to_a_question_are_shown_whole_and_sent_with_its_first_option() {
+    let long = "a very long answer ".repeat(60) + "to its end";
+    for (typed, shown) in [
+        ("no", "| no\n"),
+        ("yes", "| yes\n"),
+        (
+            "red\u{1b}[2K\r\nOption 1:",
+            "| red\\u{1b}[2K\\u{d}\n| Option 1:\n",
+        ),
+        (long.as_str(), "to its end\n"),
+    ] {
+        let line = ["answer", "3", typed];
+        let ran = run_as(At::Terminal("yes\n"), inbox(&asks(CALL)), &line, &took);
+        assert_eq!(ran.code, Code::Done, "{typed:?}: {}", ran.errors);
+        let (_, lead) = (ran.errors.split_once("Your words:\n")).expect("the words are shown");
+        let asks = "Answer the question of item 3 with your words? Type yes to send it: \n";
+        assert!(lead.ends_with(&format!("{shown}{asks}")), "{lead}");
+        let body = json!({"choice": 0, "text": typed, "seen": null});
+        assert_eq!(ran.sent, [(path("answer"), body)], "{typed:?}");
+
+        let ran = run_as(At::Terminal("no\n"), inbox(&asks_again()), &line, &took);
+        assert_eq!((ran.code, ran.sent.len()), (Code::Failed, 0), "{typed:?}");
+    }
+}
+
+/// The same question as an item that was answered in words before, which other words may still replace.
+fn asks_again() -> InboxItemView {
+    sent(asks(CALL), 0, Went::NotReached)
+}
+
+#[test]
+fn a_question_is_refused_by_its_option_and_its_first_option_alone_sends_nothing() {
+    let refuse = &["answer", "3", "--option", "2"][..];
+    let ran = run_as(At::Terminal("yes\n"), inbox(&asks(CALL)), refuse, &took);
+    let asked = "Leave the question of item 3 unanswered, with option 2? Type yes to send it: \n";
+    assert!(ran.errors.ends_with(asked), "{}", ran.errors);
+    let body = json!({"choice": 1, "text": null, "seen": null});
+    assert_eq!(ran.sent, [(path("answer"), body)]);
+
+    let line = &["answer", ITEM, "--option", "1", "--yes"][..];
+    let ran = run_as(At::Script(""), inbox(&asks(CALL)), line, &took);
+    assert_eq!((ran.code, ran.sent.len()), (Code::Words, 0));
+    assert!(ran.errors.contains("<your words>"), "{}", ran.errors);
+}
+
+/// Other words of the person take the place of the ones before. Where the call that waits takes no answer,
+/// the command names the option that refuses it, since `no` is a word there.
+#[test]
+fn an_answered_question_takes_other_words_and_names_its_refusal_by_the_option() {
+    let given = |item: &InboxItemView, words: &[&str]| {
+        run_as(At::Terminal("yes\n"), inbox(item), words, &took)
+    };
+    let ran = given(&asks_again(), &["answer", "3", "Blue"]);
+    let body = json!({"choice": 0, "text": "Blue", "seen": EVENT});
+    assert_eq!(ran.sent, [(path("answer"), body)], "{}", ran.errors);
+
+    let gone = sent(asks(CALL), 0, Went::AnotherCall);
+    let ran = given(&gone, &["answer", "3", "no"]);
+    assert_eq!((ran.code, ran.sent.len()), (Code::Failed, 0));
+    let refuses = format!("hive answer {ITEM} --option 2 refuses it");
+    assert!(ran.errors.contains(&refuses), "{}", ran.errors);
+    assert_eq!(
+        given(&gone, &["answer", "3", "--option", "2"]).sent.len(),
+        1
+    );
+}
+
 /// A permission whose call takes more rows than any screen of these tests, with its last line the one
 /// that matters.
 fn long() -> InboxItemView {

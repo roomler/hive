@@ -4,9 +4,9 @@
 //! standing rules, to turn the setting steer or to get the address of a page is refused each of them, over the
 //! real program. And an answer that waits for the keeper of its session as the person turns steer off does not
 //! go in, and goes in once steer is on again, a yes as a yes and a no as a no. And a question of an agent is
-//! refused a yes, takes the words of the person, and reaches the harness as the answer to that question. And
-//! a daemon that starts after the calls ran does not say that the answers of the person to them were given
-//! to nobody.
+//! refused a yes, takes the words of the person from `hive answer`, and reaches the harness as the answer to
+//! that question. And a daemon that starts after the calls ran does not say that the answers of the person to
+//! them were given to nobody.
 //!
 //! The worker asks for two calls of one tool at once, so that an answer which went to the other call, or
 //! let another input run than its item showed, is seen. The daemon holds both calls before the worker asks,
@@ -1078,17 +1078,19 @@ fn the_words_of_the_person_answer_the_question_of_a_session() {
         .collect();
     assert_eq!(options, ["answer", "deny"]);
     let path = format!("/v1/inbox/{}/answer", item["item"].as_str().expect("an id"));
-    let answer = |text: Value| {
-        let body = json!({ "choice": 0, "text": text, "seen": null });
-        ask(home, "POST", &path, Some(&body))
-    };
-    let (status, refused) = answer(Value::Null);
+    let body = json!({ "choice": 0, "text": null, "seen": null });
+    let (status, refused) = ask(home, "POST", &path, Some(&body));
     assert_eq!(status, 422, "a yes answers no question: {refused}");
     let message = refused["message"].as_str().expect("its words");
     assert!(message.contains("answered in words"), "{message}");
+    let id = item["item"].as_str().expect("an id");
+    let (well, said) = hive(home, &["answer", id, "--option", "1", "--yes"]);
+    assert!(
+        !well && said.contains("Write them after the item"),
+        "{said}"
+    );
     let words = "The red one, \"first\".";
-    let (status, taken) = answer(json!(words));
-    assert_eq!(status, 202, "{taken}");
+    answers(home, &item, words);
 
     let mut input = asks();
     input["answers"] = json!({ QUESTION: words });

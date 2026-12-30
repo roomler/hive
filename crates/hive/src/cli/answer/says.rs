@@ -7,6 +7,11 @@
 //!   the call run or the one that refuses it. The option is found by its words, which Hive wrote
 //!   ([`PERMISSION_OPTIONS`]), and by its place for a refusal alone, below. Where no single option
 //!   says so, `yes` and `no` choose nothing.
+//! - A question of a session comes as a permission whose first option takes an answer ([`is_one`], by which
+//!   the terminal UI tells it too). Any words answer it and go with that option, `yes`, `no` and a number
+//!   among them, so no word there says yes or no to a tool. That option without words is refused, and
+//!   `--option` with the number of the refusal leaves the question unanswered. A question that is not
+//!   shown whole takes no words.
 //! - `--option <n>` chooses the option numbered `n`, from 1, as the item is shown, and takes no
 //!   words beside it.
 //! - No permission is granted that is not shown whole: where the daemon does not hold the question
@@ -17,16 +22,18 @@
 //!   item whose call Hive does not hold has the refusal alone), which a daemon of a later revision
 //!   keeps. It is the one meaning that a place gives, and `yes` never takes it: a place grants
 //!   nothing.
-//! - Any other words are the person's own, sent as they were typed. They answer no permission.
+//! - Any other words are the person's own, sent as they were typed. They answer no permission but such a
+//!   question.
 //!   A number alone is refused where the item offers options, since it reads as one of them.
 //! - `--defer` takes a time in UTC, as `2026-12-06T10:30Z`, or a wait of a number and `m`, `h` or
 //!   `d`, which counts from the time at which the daemon read the item.
 
-use hive_api::contract::inbox::{AnswerRequest, InboxItemView, OptionSaid, Words as Said};
+use hive_api::contract::inbox::{AnswerRequest, InboxItemView, OptionSaid, WayView, Words as Said};
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::needs::NeedsYouKind;
 use hive_core::time::{Duration, Timestamp};
 use hive_orch::inbox::source::PERMISSION_OPTIONS;
+use hive_tui::actions::chat::question::is_one;
 
 /// What the words of an answer ask, before the item is known.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -63,13 +70,15 @@ fn words_of(item: &InboxItemView, place: usize) -> Option<&Said> {
 }
 
 /// Whether the option at `place`, from 0, of a permission whose words are missing refuses the call:
-/// it is the last of at most the two that Hive raises, and none before it says that it refuses.
+/// it is the last of at most the two that Hive raises, and the one before it says nothing else than that the
+/// call runs, or that it takes the answer to a question.
 fn refuses_by_place(item: &InboxItemView, place: usize) -> bool {
     let offered = item.options.len();
     let [(allow, _), _] = PERMISSION_OPTIONS;
     place + 1 == offered
         && offered <= PERMISSION_OPTIONS.len()
-        && (0..place).all(|place| words_of(item, place).is_none_or(|said| said.text == allow))
+        && ((0..place).all(|place| words_of(item, place).is_none_or(|said| said.text == allow))
+            || is_one(item))
 }
 
 /// Whether the permission `item` can be refused alone: every option that it offers refuses the call.
@@ -94,6 +103,58 @@ fn may_grant(item: &InboxItemView, place: u32) -> bool {
         })
 }
 
+/// What the person writes after `hive answer <item>` to refuse the permission `item`: `no`, or the option of
+/// the refusal where the item is a question, at which `no` is a word of the answer.
+pub fn refusal(item: &InboxItemView) -> String {
+    if !is_one(item) {
+        return "no".to_owned();
+    }
+    let offered = u32::try_from(item.options.len()).unwrap_or(u32::MAX);
+    let place = (0..offered).find(|place| verdict(item, *place) == Some(PermissionVerdict::Deny));
+    format!("--option {}", place.map_or(offered, |place| place + 1))
+}
+
+/// The option that answers the question `item` of a session, and the words that go with it: the first with
+/// the words of the person, or the refusal with none.
+fn to_question(item: &InboxItemView, words: &Words) -> Result<(u32, Option<String>), String> {
+    let number = item.number;
+    let offered = u32::try_from(item.options.len()).unwrap_or(u32::MAX);
+    let refusal = refusal(item);
+    if let Some(option) = words.option {
+        let Some(place) = option.checked_sub(1).filter(|place| *place < offered) else {
+            return Err(format!(
+                "Item {number} offers {offered} options: --option takes a number from 1 to {offered}. A choice of its question is none of them: write that in words."
+            ));
+        };
+        if verdict(item, place) == Some(PermissionVerdict::Deny) {
+            return Ok((place, None));
+        }
+        if place > 0 {
+            return Err(format!(
+                "Item {number} asks a question, and what option {option} does to it is not known here: answer it in words, or in the session itself."
+            ));
+        }
+    }
+    if matches!(item.way, WayView::Attach { .. }) {
+        return Err(format!(
+            "Item {number} asks a question that the terminal of its session alone takes the answer to, as Hive did not launch the session."
+        ));
+    }
+    let text = words.text.trim();
+    if text.is_empty() {
+        return Err(format!(
+            "Item {number} asks a question, which your words answer, and none are given. Write them after the item: hive answer {} <your words>. {refusal} leaves it unanswered.",
+            item.item
+        ));
+    }
+    if !may_grant(item, 0) {
+        return Err(format!(
+            "Item {number} does not show the whole of its question, as words of it are missing or cut: {refusal} leaves it unanswered here, and it is answered in the session itself alone."
+        ));
+    }
+    Ok((0, Some(text.to_owned())))
+}
+
 /// The body of `inbox.answer` for `item`, from the words, or the sentence that says why the words
 /// answer nothing.
 ///
@@ -102,6 +163,15 @@ fn may_grant(item: &InboxItemView, place: u32) -> bool {
 /// A sentence for the person where the words choose no option that the item offers, or answer it in
 /// a way that the module says it does not take.
 pub fn body(item: &InboxItemView, words: &Words) -> Result<AnswerRequest, String> {
+    let seen = item.answer.as_ref().map(|answer| answer.event);
+    if is_one(item) {
+        let (choice, text) = to_question(item, words)?;
+        return Ok(AnswerRequest {
+            choice: Some(choice),
+            text,
+            seen,
+        });
+    }
     let number = item.number;
     let offered = u32::try_from(item.options.len()).unwrap_or(u32::MAX);
     let lone = words.text.trim();
@@ -174,7 +244,6 @@ pub fn body(item: &InboxItemView, words: &Words) -> Result<AnswerRequest, String
             "Item {number} does not show the whole of what it asks to be allowed, as words of it are missing or cut: {way}."
         ));
     }
-    let seen = item.answer.as_ref().map(|answer| answer.event);
     Ok(AnswerRequest { choice, text, seen })
 }
 

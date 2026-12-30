@@ -25,6 +25,7 @@ use hive_api::contract::inbox::{InboxItemView, ItemState, WayView, Words};
 use hive_core::decider::Decider;
 use hive_core::needs::NeedsYouKind;
 use hive_core::time::Timestamp;
+use hive_tui::actions::chat::question;
 use hive_tui::draw::layout::cut_path;
 use hive_tui::page::needs;
 
@@ -283,6 +284,24 @@ fn stands(text: &mut String, item: &InboxItemView, at: Timestamp, fit: Fit) {
     }
 }
 
+/// How the question of a session is answered here, each sentence a line of its own; empty for any other item,
+/// and for one that takes no answer here. The terminal UI and the web UI lay the choices of the question out
+/// and take them by a key or a press, which a line of a command cannot.
+fn how(item: &InboxItemView) -> String {
+    if !question::is_one(item) || !item.answerable() || matches!(item.way, WayView::Attach { .. }) {
+        return String::new();
+    }
+    let mut text = "Your words answer it: write them after the item.\n".to_owned();
+    let questions = question::read(item).map_or_else(Vec::new, |asks| asks.questions);
+    if questions.len() > 1 {
+        let _ = writeln!(text, "{}", question::says::several(questions.len()));
+    }
+    if questions.iter().any(|asked| !asked.choices.is_empty()) {
+        text.push_str("Its choices are picked in the terminal UI or the web UI. Here, write the words of your choice: --option takes the options below alone.\n");
+    }
+    text
+}
+
 /// The item as it stands at `at`, with the names of its run in `names`.
 pub fn shown(item: &InboxItemView, names: &Names, at: Timestamp, fit: Fit) -> Shown {
     let mut shown = Shown::default();
@@ -325,6 +344,7 @@ pub fn shown(item: &InboxItemView, names: &Names, at: Timestamp, fit: Fit) -> Sh
         said.and_then(|said| said.question.as_ref()),
         fit,
     );
+    shown.text.push_str(&how(item));
     for place in 0..item.options.len() {
         let option = said.and_then(|said| said.options.get(place));
         let recommended = item

@@ -90,6 +90,29 @@ fn permission() -> InboxItemView {
     permission_of(&hive_orch::inbox::source::PERMISSION_OPTIONS)
 }
 
+/// The call of a question of a session, with one question that has two choices.
+const CALL: &str =
+    r#"{"questions":[{"question":"Which basket?","options":[{"label":"Red"},{"label":"Blue"}]}]}"#;
+
+/// A question of a session as the daemon raises it, for the call `call`: a permission whose first option
+/// takes an answer.
+fn asks(call: &str) -> InboxItemView {
+    let mut item = permission_of(&hive_orch::inbox::source::QUESTION_OPTIONS);
+    item.said.as_mut().expect("the item has words").question = given(&format!(
+        "A session asks the person a question with the tool Ask, for this call:\n{call}"
+    ));
+    item
+}
+
+/// `item` of a session that Hive did not launch.
+fn attached(mut item: InboxItemView) -> InboxItemView {
+    item.way = WayView::Attach {
+        harness_session: None,
+        command: None,
+    };
+    item
+}
+
 /// A question with three options, whose second is recommended.
 fn question() -> InboxItemView {
     let mut item = item(
