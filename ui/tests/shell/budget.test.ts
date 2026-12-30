@@ -190,6 +190,48 @@ test("a chunk that the Cockpit or the shell imports later counts in the build, a
   }
 });
 
+/** The script of the clean build, up to its end tag. */
+const SCRIPT = '<script type="module" crossorigin src="/assets/index-a1.js">';
+
+/** What a browser takes though it is written in another way than the build writes it: the breach, what of the
+ * clean page is replaced, and by what. */
+const WRITTEN: [RegExp, string, string[]][] = [
+  [
+    /holds an inline script/,
+    "</body>",
+    ["<script>start()</script ></body>", "<script>start()</script\n></body>", "<script>start()</script/x></body>", "<SCRIPT>start()</SCRIPT></body>", "<script>start()</body>"],
+  ],
+  [/holds an inline script/, `${SCRIPT}</script>`, [SCRIPT, `${SCRIPT}start()</script >`, `${SCRIPT}</scripts>`]],
+  [/holds an inline style/, '<div id="app">', ["<div style = 'color: red'>", "<div id=app STYLE=color:red>", '<div id="app"style="color: red">', "<div/style=color:red>", "<STYLE></STYLE><div>"]],
+  [/handler of an event/, "<body>", ["<body onload = 'start()'>", "<body ONLOAD=start()>", '<body id="b"onload="start()">', "<body/onload=start()>"]],
+  [/loads \/index-a1.js, which is not under/, 'src="/assets/index-a1.js"', ["src='/index-a1.js'", "src=/index-a1.js", 'SRC = "/index-a1.js"', 'src="/index-a1.js" src="/assets/index-a1.js"']],
+  [/carries no policy/, META, [`<!-- ${META} -->`]],
+  [/loads something before its policy/, "<head>", ['<script src="/assets/index-a1.js"></script><head>', "<head><LINK rel=stylesheet href=/assets/index-a1.css>"]],
+];
+
+for (const [breach, clean, forms] of WRITTEN) {
+  for (const form of forms) {
+    test(`${JSON.stringify(form)} is a breach`, () => {
+      const { breaches } = check(
+        build((f) => {
+          assert.ok(f["index.html"]!.includes(clean));
+          f["index.html"] = f["index.html"]!.replace(clean, form);
+        }),
+      );
+      assert.ok(breaches.some((text) => breach.test(text)), JSON.stringify(breaches));
+    });
+  }
+}
+
+test("a page that keeps every rule passes in whichever way a browser reads its tags", () => {
+  const { breaches } = check(
+    build((f) => {
+      f["index.html"] = f["index.html"]!.replace(`${SCRIPT}</script>`, "<SCRIPT type=module src = '/assets/index-a1.js'>\n</SCRIPT\n>").replace("<meta http-equiv=", "<!-- the policy --><META HTTP-EQUIV = ");
+    }),
+  );
+  assert.deepEqual(breaches, []);
+});
+
 for (const [what, change, breach] of BROKEN) {
   test(`${what} is a breach`, () => {
     const { breaches } = check(build(change));

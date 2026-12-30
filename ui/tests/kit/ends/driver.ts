@@ -20,8 +20,8 @@ export const ENGINES: readonly Engine[] = ["chromium", "firefox", "webkit"];
 export const BOUND_MS = 30_000;
 
 /** `V` where it is plain data, which JSON carries as it is, and else a type that no value of `V` has: a
- * function, `undefined` or an object with methods, such as a `Date`, is refused at any depth. */
-export type Plain<V> = V extends string | number | boolean | null ? V : V extends ((...args: never[]) => unknown) | undefined | symbol | bigint ? never : V extends object ? { [K in keyof V]: Plain<V[K]> } : never;
+ * function, a class, `undefined` or an object with methods, such as a `Date`, is refused at any depth. */
+export type Plain<V> = V extends string | number | boolean | null ? V : V extends ((...args: never[]) => unknown) | (abstract new (...args: never[]) => unknown) | undefined | symbol | bigint ? never : V extends object ? { [K in keyof V]: Plain<V[K]> } : never;
 
 /** The engine that the flows run on: `HIVE_ENGINE`, which the recipe `ui-ends` sets. A run that
  * names none, or an engine that is not one of the three, is refused, so that no run passes on an

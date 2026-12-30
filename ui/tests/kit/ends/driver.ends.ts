@@ -20,6 +20,8 @@ export function refused(tab: Tab): void {
   void tab.run((value) => value, () => 1);
   // @ts-expect-error Nor is an object that holds one.
   void tab.run((value) => value, { deep: [{ act: () => 1 }] });
+  // @ts-expect-error Nor is a class.
+  void tab.run((value) => value, { one: class {} });
   // @ts-expect-error JSON gives a date back as a text.
   void tab.run((value) => value, { at: new Date(0) });
   // @ts-expect-error JSON leaves it out.
@@ -33,7 +35,7 @@ test("a value reaches the function in the page as it was, whatever its texts hol
     try {
       const tab = await browser.tab(page.origin);
       await tab.goto("/");
-      const value = { texts: TEXTS, deep: { [TEXTS.join("")]: [1.5, true, null] } };
+      const value = { texts: TEXTS, deep: { [TEXTS.join("")]: [1.5, -0, true, null] } };
       assert.deepEqual(await tab.run((value) => value, value), value);
       // By the codes that the page itself reads, so that no fault of the way there is undone on the way back.
       const codes = (texts: readonly string[]): number[][] => texts.map((text) => Array.from({ length: text.length }, (_, at) => text.charCodeAt(at)));
