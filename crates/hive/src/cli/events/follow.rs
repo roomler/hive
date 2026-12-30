@@ -10,7 +10,10 @@
 //!
 //! - **The start.** The stream starts after `--after` where it is given, and after the newest event
 //!   otherwise. A daemon that cannot be reached at the start ends the command with 3, and a stream
-//!   that the daemon refuses at the start ends it with the code of its status.
+//!   that the daemon refuses at the start ends it with the code of its status. The reader of a stream
+//!   gives the status of a refusal and not its problem, so a page of the log is asked for once, and
+//!   where that is refused with the same status, the words of its problem are said, as `hive events`
+//!   says them ([`why`]).
 //! - **The frames.** An item is printed. `caught_up` and `reset` move the place of the follower;
 //!   with `--json` they are printed as their frames, and in text a `reset` says on the standard
 //!   error that the log did not know the cursor and that the stream goes on after its newest event.
@@ -47,7 +50,7 @@ use hive_api::contract::cursor::Cursor;
 use hive_api::contract::live::Frame;
 use hive_tui::cockpit::Connection;
 use hive_tui::cockpit::inputs::Gone as Dropped;
-use hive_tui::live::{Broken, Got};
+use hive_tui::live::{Broken, Got, PATH};
 use hive_tui::load::Asked;
 use serde_json::json;
 
@@ -155,6 +158,8 @@ pub enum Step {
     Frame(Frame),
     /// The connection ended.
     Ended(Ended),
+    /// The daemon refused the stream, and this fault holds the problem that says why.
+    Refused(Ended, Fault),
     /// A line could not be written because the reader of the output went.
     OutputClosed,
 }
@@ -230,9 +235,17 @@ impl Follower {
                 self.lost(waited_out, fault.code(), fault.sentence())
             }
             Step::Ended(ended) => self.lost(ended.waited_out(), ended.code(), ended.sentence()),
+            Step::Refused(ended, fault) => {
+                self.lost(ended.waited_out(), ended.code(), fault.sentence())
+            }
             Step::Frame(frame) => self.frame(frame),
             Step::OutputClosed => vec![Do::End(Code::Done)],
         }
+    }
+
+    /// Whether it ends at `ended`, and so says why.
+    fn ends_at(&self, ended: &Ended) -> bool {
+        !self.opened || !ended.waited_out()
     }
 
     /// What it does where a connection was not opened or ended: before any was open, or for an
@@ -336,7 +349,7 @@ pub fn follow(
             Ok((stream, reader)) => {
                 let (sender, came) = mpsc::channel();
                 let thread = stream.follow(reader, Connection(number), Post(sender));
-                let next = take(&mut follower, &came, out, errors);
+                let next = take((home, target), &mut follower, &came, out, errors);
                 stream.shut();
                 if matches!(next, Next::Again) {
                     // The thread said how its connection ended, which is the last that it does.
@@ -352,8 +365,10 @@ pub fn follow(
     }
 }
 
-/// Takes what the thread of a connection hands on, until the follower goes elsewhere.
+/// Takes what the thread of a connection to `of`, a home and the target of its stream, hands on, until the
+/// follower goes elsewhere.
 fn take(
+    (home, target): (&Path, &str),
     follower: &mut Follower,
     came: &mpsc::Receiver<Came>,
     out: &mut Out<'_>,
@@ -370,7 +385,14 @@ fn take(
                     Got::Later => None,
                 })
                 .collect(),
-            Came::Ended(how) => vec![Step::Ended(Ended::of(how))],
+            Came::Ended(how) => {
+                let ended = Ended::of(how);
+                vec![if follower.ends_at(&ended) {
+                    why(home, target, ended)
+                } else {
+                    Step::Ended(ended)
+                }]
+            }
         };
         for step in steps {
             match act(follower, step, out, errors) {
@@ -380,6 +402,28 @@ fn take(
         }
     }
     act(follower, Step::Ended(Ended::Closed), out, errors)
+}
+
+/// The end of a connection to the stream at `target`. Where the daemon refused it, one event of the log is
+/// asked for, narrowed as the stream is: a refusal of the same status holds the problem, and any other answer
+/// leaves the end as it came.
+pub(super) fn why(home: &Path, target: &str, ended: Ended) -> Step {
+    let (Ended::Refused(refused), Some(narrowed)) = (&ended, target.strip_prefix(PATH)) else {
+        return Step::Ended(ended);
+    };
+    let one = match narrowed.strip_prefix('?') {
+        Some(narrowed) => format!("/v1/events?{narrowed}&limit=1"),
+        None => "/v1/events?limit=1".to_owned(),
+    };
+    let asked = Client::find(home)
+        .map_err(|error| look::found(home, &error))
+        .and_then(|client| Look::open(&client, None)?.ask("events.list", &one));
+    match asked {
+        Err(fault) if matches!(&fault, Fault::Refused { status, .. } if status == refused) => {
+            Step::Refused(ended, fault)
+        }
+        _ => Step::Ended(ended),
+    }
 }
 
 /// Does what the follower decides on `step`, and says where it goes then.
@@ -702,6 +746,17 @@ mod tests {
             assert!(matches!(done[0], Do::Say(_)), "{done:?}");
             assert_eq!(done[1], Do::End(code));
         }
+    }
+
+    /// A refusal that a follower waits out is said by nobody, so no page is asked for it.
+    #[test]
+    fn a_refusal_that_is_waited_out_asks_for_no_page() {
+        let mut follower = Follower::new(None, false);
+        let busy = Ended::Refused(503);
+        assert!(follower.ends_at(&busy), "at the start it ends the command");
+        let _ = follower.on(Step::Opened);
+        assert!(!follower.ends_at(&busy));
+        assert!(follower.ends_at(&Ended::Refused(403)));
     }
 
     #[test]
