@@ -102,6 +102,7 @@ use super::through::LineRead;
 use crate::sanitizer::HomeSanitizer;
 
 mod first;
+pub mod named;
 pub mod off;
 mod texts;
 
@@ -748,7 +749,8 @@ impl Launching {
         }
         with.writer.launched_by(Arc::new(known));
         if let Some((files, _)) = &self.by {
-            with.writer.looked_at_by(first::looks(files.clone()));
+            let clock = Arc::clone(with.clock);
+            (with.writer).looked_at_by(first::looks(files.clone(), clock));
         }
         with.writer.steered_by(Box::new(commands));
         (with.writer).answers_into(Arc::new(IntoTheSession(answers)));

@@ -23,12 +23,14 @@ use super::*;
 use crate::daemon::once::{self, Acted, Once};
 use crate::daemon::parts::Serve;
 use crate::daemon::placing::door::testing::by_the_places;
-use crate::daemon::placing::laid::{LAUNCHES, Looked, Looks, Said};
+use crate::daemon::placing::laid::{LAUNCHES, Looked, Looks, OtherFiles, Said};
 use crate::daemon::placing::world::{
     UNFILED, account_id, agent_id, at, declares, held, link_to_folder, run_id, session_id, unlink,
 };
 use crate::daemon::served::{Command, Decided as Done, Deciding, Reply, Sent, Serving};
 use crate::enforce::launch::Left;
+
+mod into_a_checkout;
 
 /// The commands of the sessions, as far as a launch: the launch `n` is of the session, the agent and the
 /// run `100 + n`.
@@ -40,6 +42,8 @@ struct Launching {
     read: Arc<Mutex<Option<(String, Left)>>>,
     /// What the last job read of the look before it.
     looked: Arc<Mutex<Option<Looked>>>,
+    /// Gets a word from each job that recorded a launch.
+    steps: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl Serve for Launching {
@@ -69,12 +73,17 @@ impl Serve for Launching {
         };
         let later = *lock(&self.later);
         let (read, looked) = (Arc::clone(&self.read), Arc::clone(&self.looked));
+        let steps = Arc::clone(&self.steps);
         let job = move |deciding: &mut dyn Deciding| {
             *lock(&looked) = deciding.looked().cloned();
             let became = deciding.places(&asked)?;
             let unasked = became.unasked.clone().unwrap_or_default();
             *lock(&read) = Some((unasked, became.left.clone()));
-            written(deciding, became, (&asked, &actor), later)
+            let decided = written(deciding, became, (&asked, &actor), later)?;
+            if matches!(decided, Done::Recorded { .. }) {
+                lock(&steps).push("recorded");
+            }
+            Ok(decided)
         };
         let conflict = refusal("the id is of another command");
         Reply::Command(Command::deciding(job, conflict))
@@ -183,6 +192,7 @@ struct Hive {
     later: Arc<Mutex<Option<&'static str>>>,
     read: Arc<Mutex<Option<(String, Left)>>>,
     looked: Arc<Mutex<Option<Looked>>>,
+    steps: Arc<Mutex<Vec<&'static str>>>,
     /// What the body of a launch names beside its project, its run and its brief.
     names: Value,
     /// How many commands were sent.
@@ -196,18 +206,21 @@ impl Hive {
     fn over(home: Homely, level: Option<Level>) -> Self {
         let mut played = played(home, level);
         let (later, read, looked) = (Arc::default(), Arc::default(), Arc::default());
+        let steps = Arc::default();
         played.hubbed.hub.steers();
         played.hubbed.hub.steered_by(Box::new(Launching {
             next: Arc::new(AtomicUsize::new(1)),
             later: Arc::clone(&later),
             read: Arc::clone(&read),
             looked: Arc::clone(&looked),
+            steps: Arc::clone(&steps),
         }));
         Self {
             played,
             later,
             read,
             looked,
+            steps,
             names: json!({}),
             commands: 0,
         }
@@ -290,12 +303,8 @@ impl Hive {
             path,
             headers: &headers,
         };
-        let body = json!({ "project": project_id(2), "run": run, "role": null, "brief": "go" });
-        let ahead = self
-            .played
-            .hubbed
-            .hub
-            .reads_launch(&asked, body.to_string().as_bytes());
+        let (_, body) = self.asks(0, run);
+        let ahead = self.played.hubbed.hub.reads_launch(&asked, body.as_bytes());
         let reading = ahead.expect("a launch is read ahead").reading;
         reading.expect("few are under way")
     }
@@ -1962,6 +1971,7 @@ fn a_launch_waits_for_the_places_of_the_other_runs_where_a_budget_holds_it() {
                 late,
                 above: BTreeSet::new(),
                 looked: None,
+                tried: None,
             };
             Laid::Read {
                 place: Some(place),
@@ -2004,6 +2014,7 @@ fn a_launch_waits_for_the_places_of_the_other_runs_where_a_budget_holds_it() {
         late: true,
         above: BTreeSet::new(),
         looked: None,
+        tried: None,
     });
     let place = Some(place);
     let (status, text) = hive.sends(1, None, Some(Laid::Read { place, files }));
@@ -2207,7 +2218,12 @@ fn the_files_are_read_for_a_launch_that_the_door_lets_in_and_for_no_other_reques
 fn what_was_looked_at_before_a_launch_is_read_by_its_job() {
     struct Found;
     impl Looks for Found {
-        fn looks(&self, workspace: WorkspaceId, tier: Option<Tier>) -> Looked {
+        fn looks(
+            &self,
+            workspace: WorkspaceId,
+            tier: Option<Tier>,
+            _: Option<OtherFiles>,
+        ) -> Looked {
             let why = tier.map(|tier| format!("{tier:?}"));
             let on = std::collections::BTreeMap::from([("profile".into(), why)]);
             Looked {
@@ -2252,7 +2268,7 @@ impl Notes {
 }
 
 impl Looks for Notes {
-    fn looks(&self, workspace: WorkspaceId, _: Option<Tier>) -> Looked {
+    fn looks(&self, workspace: WorkspaceId, _: Option<Tier>, _: Option<OtherFiles>) -> Looked {
         self.times.fetch_add(1, Ordering::SeqCst);
         Looked {
             named: self.named(),

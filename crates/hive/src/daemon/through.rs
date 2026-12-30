@@ -1136,9 +1136,8 @@ impl Doors {
             });
         match &self.checkouts {
             Some(checkouts) if !is_filed => {
-                picture.look_all_over(&folder, LOOK);
                 let known = || checkouts.is_known(&folder, Some(began));
-                picture.until((began, LOOK), known);
+                picture.finds_out(&folder, (began, LOOK), known);
             }
             _ => {
                 picture.look_at(&folder, LOOK);

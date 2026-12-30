@@ -671,6 +671,18 @@ impl Picture {
         self.looks((asked.path(), by), &[&asked, &search], within)
     }
 
+    /// Has the folder of a session and the checkouts that hold it looked for now, as whoever files the session is about to
+    /// ask, until `known` says that all is known: for `within` after `began` at most ([`Picture::until`]).
+    pub fn finds_out(
+        &self,
+        folder: &Reported,
+        (began, within): (Timestamp, Duration),
+        known: impl Fn() -> Result<(), Unread>,
+    ) {
+        self.look_all_over(folder, within);
+        self.until((began, within), known);
+    }
+
     /// Makes the search `of` now, as [`Picture::look`] reads a folder.
     pub fn looks_for(&self, of: &Search, within: Duration) -> Looked {
         let search = Question::Search(of.clone());

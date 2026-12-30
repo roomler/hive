@@ -82,6 +82,12 @@
 //! The home keeps which checkouts are roots, and a start gives them to the registry again, so that a
 //! restart changes nothing of what the files say ([`kept`]).
 //!
+//! # A checkout that a launch names
+//!
+//! A launch names a folder in which no session may have been yet. What the files say with its checkout is asked
+//! before the launch, by the look of a hook and on a copy of the registry, and the checkout is taken up once the launch
+//! is in the log ([`tried`]).
+//!
 //! # Each folder is asked for once
 //!
 //! The declarations and the policies of a snapshot name each folder as the file system spells it. A session
@@ -183,8 +189,10 @@ use below::{Adds, Below, ByDisk, Looks};
 mod below;
 mod kept;
 pub mod moves;
+mod tried;
 
 pub use kept::{CHECKOUTS_FILE, Unfiled};
+pub use tried::Tried;
 
 /// What the files of the person define for the hub at one time (the module doc).
 #[derive(Clone)]
@@ -1554,7 +1562,7 @@ impl Watching {
     /// The same for the writer of the log, which goes by what `picture` knows and asks no disk (`defined/below.rs`). The
     /// readers of the picture make the searches from here on.
     pub fn checkouts_by(&self, person: Option<PathBuf>, picture: &Picture) -> Arc<dyn Checkouts> {
-        let of = self.adds(person);
+        let of = self.adds(person.clone());
         picture.searches_by(Arc::new(of.looks.clone()));
         Arc::new(Below {
             of,
@@ -1562,6 +1570,7 @@ impl Watching {
             last: Mutex::default(),
             rounds: Arc::clone(&self.rounds),
             back: Mutex::default(),
+            grounds: self.of_places(person),
         })
     }
 
@@ -1595,8 +1604,12 @@ impl Watching {
     /// The files that a worker of a session is placed by, for the place of the session, with the person
     /// of [`Watching::checkouts`].
     pub fn grounds(&self, person: Option<PathBuf>) -> Arc<dyn Grounds> {
+        Arc::new(self.of_places(person))
+    }
+
+    fn of_places(&self, person: Option<PathBuf>) -> OfPlaces {
         let managed = managed_settings(System::here(), &|name| std::env::var_os(name));
-        Arc::new(OfPlaces {
+        OfPlaces {
             registry: Arc::clone(&self.registry),
             known: Arc::clone(&self.known),
             added: Arc::clone(&self.added),
@@ -1610,7 +1623,7 @@ impl Watching {
                 .iter()
                 .filter_map(|file| Some(file.parent()?.to_owned()))
                 .collect(),
-        })
+        }
     }
 
     /// What the files say at any time, for whoever starts a session by them.
@@ -1907,9 +1920,7 @@ impl OfFiles {
     /// The folders that the project files of `snapshot` name on this node, each with its project and as its file spells it. Nothing
     /// is asked of the disk.
     pub fn named(&self, snapshot: &Snapshot) -> Vec<(ProjectId, Folder)> {
-        let declared = project::declarations(snapshot).into_iter();
-        let here = declared.filter(|one| one.node.is_none());
-        here.map(|one| (one.project, one.folder)).collect()
+        folders_named(snapshot)
     }
 
     /// The folder of a profile of the accounts file as it resolves.
@@ -1927,6 +1938,13 @@ impl OfFiles {
     pub fn defined(&self, snapshot: &Snapshot, project: ProjectId) -> run::Defined {
         Definitions::of(snapshot).for_run_of(project)
     }
+}
+
+/// [`OfFiles::named`].
+fn folders_named(snapshot: &Snapshot) -> Vec<(ProjectId, Folder)> {
+    let declared = project::declarations(snapshot).into_iter();
+    let here = declared.filter(|one| one.node.is_none());
+    here.map(|one| (one.project, one.folder)).collect()
 }
 
 /// The path of a project in the tree of the files, its names joined by `/`, as the person names it, or
@@ -2072,6 +2090,7 @@ impl<T: ?Sized> Of<T> {
 /// [`Grounds`] over the registry of the daemon, which gets the checkouts of a place as [`Below`] gives
 /// it one, and over the files of its machine. The log names the place, so its files are asked for beside it
 /// and beside the person's own folders alone ([`Near`]).
+#[derive(Clone)]
 struct OfPlaces {
     registry: Arc<Mutex<Registry>>,
     known: Arc<Worktrees>,
@@ -2193,11 +2212,18 @@ impl Grounds for OfPlaces {
             let snapshot = registry.unwrap_or_else(PoisonError::into_inner).current();
             spelled_in(&snapshot, (project, here), named, places)
         };
-        by_a_file.or_else(|| {
-            let files = (self.files.as_ref(), self.home.as_path());
-            let folder = kept::led(log?, (named, here), files, places)?;
-            Some(Spelling::of(places.system(), &folder).key().to_owned())
-        })
+        by_a_file.or_else(|| Some(self.led((named, here), log?)?.1))
+    }
+
+    fn led(
+        &self,
+        (named, here): (WorkspaceId, NodeId),
+        log: &dyn Reader,
+    ) -> Option<(Folder, String)> {
+        let (files, places) = (self.files.as_ref(), self.places.as_ref());
+        let folder = kept::led(log, (named, here), (files, self.home.as_path()), places)?;
+        let key = Spelling::of(places.system(), &folder).key().to_owned();
+        Some((folder, key))
     }
 
     fn met(&self, place: &Place) {

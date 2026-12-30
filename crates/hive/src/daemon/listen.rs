@@ -6636,6 +6636,7 @@ mod tests {
     mod confirmed;
     #[cfg(unix)]
     mod keyed;
+    mod new_checkout;
     mod once;
     mod scans;
     mod shut;

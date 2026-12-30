@@ -51,6 +51,11 @@
 //! disk is met right before the harness starts, off the writer ([`Profiles::still`]): the folder is asked for once more, and
 //! what it and the profile bring.
 //!
+//! **A folder in which no session was yet** may be declared by the file of its own repository alone, which the daemon has not
+//! read. The look then goes by the files with that checkout (`defined/tried.rs`), and so does the job, which finds them in the
+//! look ([`Looked::files`]). The daemon takes the checkout up once the launch is in the log. The text of the folder, of which
+//! a launch names the id, is the one that `hive steer launch` left (`launching/named.rs`).
+//!
 //! The program of the harness and the places of the settings that an administrator manages are looked up
 //! once, as the part starts ([`seams`]), and only while the setting steer of the
 //! installation is on (`parts.rs`, `Part::may_launch_by`).
@@ -68,8 +73,9 @@ use hive_claude::launch::env::{DEFAULT_PROFILE, Login};
 use hive_claude::launch::native;
 use hive_core::account::AccountKind;
 use hive_core::actor::Actor;
+use hive_core::clock::Clock;
 use hive_core::event::run;
-use hive_core::id::{AccountId, ProjectId, WorkspaceId};
+use hive_core::id::{AccountId, NodeId, ProjectId, WorkspaceId};
 use hive_core::name::RoleName;
 use hive_core::place::Folder;
 use hive_core::placement::{AccountRef, Placement, Tier};
@@ -83,8 +89,9 @@ use crate::daemon::launched::commands::{
 };
 use crate::daemon::launched::said::{self, NO_YES};
 use crate::daemon::launched::spawn::{POLICY, policy_under};
+use crate::daemon::launching::named::Named;
 use crate::daemon::launching::texts::Texts;
-use crate::daemon::placing::laid::{LaunchStands, LaunchedIn, Looked, Looks};
+use crate::daemon::placing::laid::{LaunchStands, LaunchedIn, Looked, Looks, OtherFiles};
 use crate::daemon::placing::launch;
 use crate::daemon::served::Deciding;
 use crate::doctor::checks::harness::claude;
@@ -102,6 +109,8 @@ pub struct First {
     policy: Policy,
     /// What the look before the launch found that the job places now.
     looked: Mutex<Option<Looked>>,
+    /// The folders that launches named, for the look before one.
+    left: Option<Named>,
 }
 
 /// Gives the policy of the harness that the keys of the user hold, or none.
@@ -115,6 +124,7 @@ impl First {
             managed,
             policy: Box::new(move || policy_under(&policy)),
             looked: Mutex::default(),
+            left: None,
         }
     }
 }
@@ -137,9 +147,11 @@ pub fn seams(files: OfFiles, guard: Option<HomeSanitizer>) -> LaunchSeams {
     }
 }
 
-/// What looks at the folder and the profiles of a launch before its job, over the same files.
-pub fn looks(files: OfFiles) -> Arc<dyn Looks> {
-    Arc::new(First::over(files, Real.managed_settings(), POLICY.into()))
+/// What looks at the folder and the profiles of a launch before its job, over the same files, by the time of `clock`.
+pub fn looks(files: OfFiles, clock: Arc<dyn Clock>) -> Arc<dyn Looks> {
+    let left = Some(Named::over(files.home(), clock));
+    let first = First::over(files, Real.managed_settings(), POLICY.into());
+    Arc::new(First { left, ..first })
 }
 
 /// The seams of [`seams`] with this program, these settings and this key of the user for the policy.
@@ -297,7 +309,7 @@ impl First {
 
 impl Workspaces for First {
     fn workspace(&self, project: ProjectId, placement: &Placement) -> io::Result<PathBuf> {
-        let snapshot = self.files.snapshot();
+        let snapshot = self.snapshot();
         if placement.node() != self.files.node() {
             return not(
                 "The launch is placed on another node, and this build launches on its own node alone.",
@@ -310,8 +322,9 @@ impl Workspaces for First {
         }) = self.found(placement)?.folder
         else {
             return not(format!(
-                "No project file on this node declares the folder of this launch, and a session is launched in a folder of {} alone. Add it to the project file as a [[workspace]], or launch in a folder that is there. A project file in a repository counts once a session that Hive follows started there.",
-                named(&snapshot, project)
+                "No project file on this node declares the folder of this launch, and a session is launched in a folder of {} alone. Add it to the project file as a [[workspace]], or launch in a folder that is there. {}",
+                named(&snapshot, project),
+                launch::FROM_THEN_ON
             ));
         };
         if of != project {
@@ -356,13 +369,28 @@ impl Profiles for First {
 
 impl Looks for First {
     fn is_of_now(&self, looked: &Looked) -> bool {
-        looked.named == self.files.named(&self.files.snapshot())
+        let now = self.files.named(&self.files.snapshot());
+        let before = looked.files.as_ref().map(|files| &files.before);
+        looked.named == now || before == Some(&now)
     }
 
-    fn looks(&self, workspace: WorkspaceId, tier: Option<Tier>) -> Looked {
-        let snapshot = self.files.snapshot();
+    fn left(&self, named: WorkspaceId, here: NodeId) -> Option<Folder> {
+        self.left.as_ref()?.folder(named, here)
+    }
+
+    fn looks(
+        &self,
+        workspace: WorkspaceId,
+        tier: Option<Tier>,
+        files: Option<OtherFiles>,
+    ) -> Looked {
+        let snapshot = match &files {
+            Some(files) => Arc::clone(&files.snapshot),
+            None => self.files.snapshot(),
+        };
         let mut looked = Looked {
             named: self.files.named(&snapshot),
+            files,
             ..Looked::nothing_in(workspace)
         };
         let Some((project, folder)) = self.folder(&snapshot, workspace) else {
@@ -415,6 +443,16 @@ impl First {
         *lock(&self.looked) = looked.filter(|looked| self.is_of_now(looked)).cloned();
     }
 
+    /// The files by which the job goes that places a launch: those of the look before it, or those of now.
+    fn snapshot(&self) -> Arc<Snapshot> {
+        let looked = lock(&self.looked);
+        let files = looked.as_ref().and_then(|looked| looked.files.as_ref());
+        files.map_or_else(
+            || self.files.snapshot(),
+            |files| Arc::clone(&files.snapshot),
+        )
+    }
+
     /// What the look before the job found in the workspace of `placement`.
     fn found(&self, placement: &Placement) -> io::Result<Looked> {
         let looked = lock(&self.looked).clone();
@@ -428,7 +466,7 @@ impl First {
             false if !looked.gone.contains(folder) => not(NOT_IN_TIME),
             is_there => Ok(is_there),
         };
-        self.profile_of(&self.files.snapshot(), account, stands)
+        self.profile_of(&self.snapshot(), account, stands)
     }
 
     /// Whether the look before the job lets a session start where the router placed it.
@@ -553,7 +591,7 @@ impl Definitions for First {
 
 impl Runs for First {
     fn defined(&self, project: ProjectId) -> io::Result<run::Defined> {
-        Ok(self.files.defined(&self.files.snapshot(), project))
+        Ok(self.files.defined(&self.snapshot(), project))
     }
 }
 
