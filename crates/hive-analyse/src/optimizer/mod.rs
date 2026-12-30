@@ -27,8 +27,10 @@
 //! alone, so that no list of a project ever shows a line of theirs. Nothing is compared across the
 //! edge of a sealed project but with the person's own layers.
 
+pub mod ask;
 pub mod breaker;
 pub mod git;
+pub mod measure;
 pub mod objects;
 pub mod owner;
 pub mod pins;

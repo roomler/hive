@@ -30,7 +30,7 @@ The first output is a table nobody has today.
 | memory | the person, the project, the node | measured | every request it applies to | a cost per day |
 | brief | the run | measured | every request of one agent | a cost per agent |
 
-Where a harness reports this breakdown itself, the adapter uses it. Otherwise Hive counts the files and definitions it knows were loaded.
+Where a harness reports this breakdown itself, the adapter uses it. Otherwise Hive counts the files and definitions it knows were loaded, four bytes to a token. What the first request of a session holds beyond them is one row, since no one can divide it further.
 
 ## Find
 
