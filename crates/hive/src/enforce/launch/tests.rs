@@ -1346,3 +1346,28 @@ fn a_file_that_a_budget_stands_in_is_named_so_that_no_character_of_it_is_hidden(
     let says = " That stands in a\\u{202e}\\u{7}/project.toml and b/project.toml.";
     assert_eq!(said, says);
 }
+
+#[test]
+fn a_launch_without_a_yes_to_the_events_that_are_lost_is_refused_with_their_number_and_what_to_do()
+{
+    for (events, says) in [
+        (
+            1,
+            "What one event of Hive's log said is lost, and it may have been a stop or a limit of yours (`hive db check` names it).",
+        ),
+        (
+            12,
+            "What 12 events of Hive's log said is lost, and a stop or a limit of yours may be among them (`hive db check` names them).",
+        ),
+    ] {
+        let events = NonZeroU64::new(events).unwrap_or_else(|| panic!("a number"));
+        assert_eq!(lost(events), says);
+        let no = not_known(events);
+        assert!(no.words.starts_with(says), "{}", no.words);
+        assert!(
+            no.words
+                .contains("`hive steer launch` asks you for it at a terminal")
+        );
+        assert!(no.record.is_none() && no.since.is_none());
+    }
+}
