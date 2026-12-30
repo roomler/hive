@@ -21,12 +21,20 @@
 //! when it is opened later, until the daemon recorded a launch of it, also one whose form was closed meanwhile.
 //! A launch that has no answer yet is not sent again, and one of which nobody knows whether the daemon took it
 //! goes out again only after the form said so and where to look.
+//!
+//! Once the daemon recorded a launch, its events are read for the decision of the router. Where a budget lowered the
+//! tier, a line says so under the name of the launch ([`became`]), and where nobody can say, that is said.
+
+pub mod became;
 
 use core::cell::RefCell;
 
+use hive_api::contract::command::Accepted;
 use hive_api::contract::launch::LaunchBody;
+use hive_api::contract::live::EventPage;
 use hive_api::contract::views::{Installation, ProjectView};
-use hive_core::id::{NodeId, ProjectId};
+use hive_core::event::EventId;
+use hive_core::id::{NodeId, ProjectId, SessionId};
 use hive_core::place::Folder;
 use hive_core::placement::Tier;
 use hive_core::time::Timestamp;
@@ -36,7 +44,7 @@ use super::chat::{HELD_MS, PROMPT_MOST, Pace, is_too_long, question, text::Text}
 use super::inbox::hints;
 use crate::cockpit::Undone;
 use crate::draw::layout::{most_width_of, wrap};
-use crate::extend::{Ask, Panel, PanelStep};
+use crate::extend::{Ask, Panel, PanelStep, Said};
 use crate::load::Asked;
 use crate::page::Page;
 use crate::page::needs::plain;
@@ -115,6 +123,9 @@ pub mod says {
     /// Nobody knows what became of it.
     pub const MAY_STAND: &str = "Nobody knows whether the daemon took the launch. Look for a new session in RUNS, and again after some seconds, before you launch once more: a second launch would be a second session on the same files.";
 
+    /// The event of the launch did not say which session it is, so nobody can ask what the router decided for it.
+    pub const TIER_NOT_KNOWN: &str = "It is not known whether a budget lowered the tier. hive why says what the new session runs on.";
+
     /// The launch has no answer, and what came in its place.
     pub fn not_known(why: &str) -> String {
         format!("{MAY_STAND} What you wrote stays in the form. No answer came: {why}")
@@ -188,6 +199,83 @@ thread_local! {
     static DRAFT: RefCell<Draft> = RefCell::default();
     /// The launches that were sent, the last one last.
     static SENT: RefCell<Vec<Sent>> = const { RefCell::new(Vec::new()) };
+    /// The launches that the daemon recorded and of which it is asked whether a budget lowered the tier.
+    static ASKED_OF: RefCell<Vec<Recorded>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A launch that the daemon recorded, until it is known whether a budget lowered its tier.
+struct Recorded {
+    /// The name of its call.
+    what: String,
+    event: EventId,
+    /// The session, once its event was read.
+    session: Option<SessionId>,
+    /// Whether an answer is under way.
+    asked: bool,
+}
+
+/// Hears which event records the call of a launch.
+pub(super) fn recorded(what: &str, accepted: &Accepted) {
+    let is = |sent: &Sent| sent.what == what && sent.end == End::UnderWay;
+    if SENT.with_borrow(|sent| sent.iter().any(is)) {
+        ASKED_OF.with_borrow_mut(|all| {
+            all.push(Recorded {
+                what: what.to_owned(),
+                event: accepted.event,
+                session: None,
+                asked: false,
+            });
+        });
+    }
+}
+
+/// The route to read next of a launch that was recorded: its event, which names the session, and then what the
+/// router decided for that session.
+pub(super) fn reads() -> Option<String> {
+    ASKED_OF.with_borrow_mut(|all| {
+        let one = all.iter_mut().find(|one| !one.asked)?;
+        one.asked = true;
+        Some(match one.session {
+            None => format!("/v1/events/{}", one.event),
+            Some(session) => format!(
+                "/v1/events?session={session}&kind={}&limit=100",
+                became::DECIDED
+            ),
+        })
+    })
+}
+
+/// Takes the answer to the route that was read last. Gives what is said of the launch, once a budget is known to have
+/// lowered its tier, or nobody can say whether one did.
+pub(super) fn read(answer: Result<Vec<u8>, Asked>) -> Option<Said> {
+    ASKED_OF.with_borrow_mut(|all| {
+        let at = all.iter().position(|one| one.asked)?;
+        let said = if let Some(session) = all[at].session {
+            let page = answer.ok();
+            let page = page.and_then(|body| serde_json::from_slice::<EventPage>(&body).ok());
+            match page {
+                Some(page) => became::decided(&page).and_then(|chosen| {
+                    let runs = became::dial(&chosen.model, chosen.effort.as_ref(), plain);
+                    became::lowered(session, &chosen, &runs, "")
+                }),
+                None => Some(became::not_told(session)),
+            }
+        } else {
+            let event = answer.ok();
+            let event = event.and_then(|body| serde_json::from_slice::<Value>(&body).ok());
+            let session = event.and_then(|event| {
+                let session = event["item"]["event"]["session"].as_str()?;
+                session.parse().ok()
+            });
+            if session.is_some() {
+                (all[at].session, all[at].asked) = (session, false);
+                return None;
+            }
+            Some(says::TIER_NOT_KNOWN.to_owned())
+        };
+        let what = all.remove(at).what;
+        said.map(|said| Said { what, said })
+    })
 }
 
 /// Hears how the call of a launch ended, also with the form closed. Gives what is said of it, or `None` for a call

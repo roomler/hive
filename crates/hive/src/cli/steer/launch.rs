@@ -64,7 +64,9 @@ use hive_router::rules::matcher::matched;
 use hive_router::shadow::writer::OfRoutes;
 
 use super::brought::{Brought, LINES, Nowhere};
-use super::session::{Daemon, confirmed, judged, said_starting, sent, session_of, told};
+use super::session::{
+    Daemon, confirmed, guessed_for_a_prompt, judged, said_starting, sent, session_of, told,
+};
 use super::started::{self, follow};
 use crate::cli::client::Commanded;
 use crate::cli::code::Code;
@@ -664,7 +666,7 @@ pub fn prompt(call: &mut Call<'_, '_>, daemon: &dyn Daemon) -> Code {
         said(call, &newer, Code::Done);
     }
     let word = call.parsed.one("<session>").unwrap_or_default();
-    let session = match session_of(call, &look, word, false) {
+    let session = match session_of(call, &look, word, Some(guessed_for_a_prompt)) {
         Ok(session) => session,
         Err(not) => return not.said(call),
     };

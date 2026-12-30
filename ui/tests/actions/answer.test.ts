@@ -1189,6 +1189,10 @@ test("the choices of a question have a button only where the person's words are 
   const buttons = async (word: string): Promise<string[]> => buttonsOf(await dialog(READ(answered(word, 0, "person", asked))));
   assert.deepEqual(await buttons("on_its_way"), ["Choose 1", "Choose 2", "Give no answer", "Send", "Close"]);
   assert.deepEqual(await buttons("another_call"), ["Give no answer", "Close"]);
+  // The one that the field holds says so to a reader of the screen as well, which hears no other word of it.
+  const html = await dialog(READ(answered("on_its_way", 0, "person", asked)), { draft: "Blue" });
+  const pressed = [...html.matchAll(/<button[^>]* aria-pressed="(true|false)" aria-label="([^"]*)"[^>]*>([^<]*)</g)].map(([, is, label, text]) => [is, label, text]);
+  assert.deepEqual(pressed, [["false", "Choose 1 of question 1", "Choose 1"], ["true", "Choose 2 of question 1", "Chosen 2"]]);
 });
 
 test("neither markup nor a control character in the words of an option is acted on", async () => {

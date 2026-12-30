@@ -141,7 +141,7 @@ pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, action: Action) -> Code
     }
     let word = call.parsed.one("<session>").unwrap_or_default();
     let is_yes = action.asks() && call.parsed.flag("--yes");
-    let session = match session_of(call, &look, word, is_yes) {
+    let session = match session_of(call, &look, word, is_yes.then_some(guessed)) {
         Ok(session) => session,
         Err(not) => return not.said(call),
     };
@@ -164,8 +164,8 @@ pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, action: Action) -> Code
 /// those that it launched.
 ///
 /// Where the daemon does not say which these are, or not that it knows all, another one may fit and nobody can tell.
-/// The command says so ([`NOT_ALL`]), and the person sees the session before it is reached. With `is_yes` no question
-/// shows it to them, so the word is refused then.
+/// The command says so ([`NOT_ALL`]). Where no question shows the session to the person first, and what is sent cannot
+/// be undone, `refusal` makes the words with which the word is refused then.
 ///
 /// An id begins with the time at which it was made, so two sessions that were launched together begin alike. A word
 /// that fits one of a list and another of these takes neither.
@@ -173,7 +173,7 @@ pub(super) fn session_of(
     call: &mut Call<'_, '_>,
     look: &Look<'_>,
     word: &str,
-    is_yes: bool,
+    refusal: Option<fn(&str) -> String>,
 ) -> Result<SessionId, Not> {
     let listed = named::session(look, word);
     let one = match &listed {
@@ -199,8 +199,11 @@ pub(super) fn session_of(
         .collect();
     fits.sort_unstable();
     fits.dedup();
-    if may_be_another && is_yes && fits.len() == 1 {
-        return Err(Not::Named(guessed(word), Code::Words));
+    if may_be_another
+        && fits.len() == 1
+        && let Some(refusal) = refusal
+    {
+        return Err(Not::Named(refusal(word), Code::Words));
     }
     if may_be_another && fits.len() < 2 {
         let command = call.command();
@@ -230,6 +233,14 @@ pub const NOT_ALL: &str = "The daemon does not say all the sessions that it laun
 pub fn guessed(word: &str) -> String {
     format!(
         "{NOT_ALL} So \"{}\" is not taken with --yes. Name the session by its whole id.",
+        printable(word)
+    )
+}
+
+/// What is said of such a word where it would name the session of a prompt.
+pub fn guessed_for_a_prompt(word: &str) -> String {
+    format!(
+        "{NOT_ALL} So \"{}\" is not taken for a prompt, which cannot be taken back. Name the session by its whole id.",
         printable(word)
     )
 }

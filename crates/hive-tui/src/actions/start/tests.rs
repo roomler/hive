@@ -937,3 +937,216 @@ fn a_tier_with_nothing_written_does_not_stay_for_the_next_form() {
     assert_eq!(form.draft.tier, 1);
     assert_eq!(opened().draft.tier, 0);
 }
+
+/// The event of an answer of the daemon to a command, and the route that reads it.
+const EVENT: &str = "019af463-8f9b-7007-8203-040506070809";
+const SESSION: &str = "019af463-8f9b-7001-8203-040506070809";
+
+fn accepted() -> Accepted {
+    let answer = json!({"command": EVENT, "event": EVENT, "cursor": "m1.ab.9"});
+    serde_json::from_value(answer).expect("an answer")
+}
+
+/// The one route that is read among the effects, held by the document of the API.
+fn route(effects: &[Effect]) -> Option<(crate::cockpit::Reading, String)> {
+    let mut routes = effects.iter().filter_map(|effect| match effect {
+        Effect::Read(number, target) => Some((*number, target.clone())),
+        _ => None,
+    });
+    let first = routes.next()?;
+    assert!(routes.next().is_none(), "one at a time");
+    assert_eq!(held_by_the_api("GET", &first.1), Ok(()));
+    Some(first)
+}
+
+/// Launches from the form, and lets the daemon take it. Gives the cockpit, the name of the launch, and what is
+/// read then.
+fn launched() -> (
+    Cockpit,
+    Timestamp,
+    String,
+    Option<(crate::cockpit::Reading, String)>,
+) {
+    ASKED_OF.take();
+    let (mut cockpit, mut now) = written();
+    let what = launches(&mut cockpit, &mut now).expect("it goes out").what;
+    let recorded = Input::Recorded {
+        what: what.clone(),
+        accepted: accepted(),
+    };
+    assert_eq!(cockpit.on(recorded, now), []);
+    let ended = Input::Answered {
+        what: what.clone(),
+        answer: Ok(()),
+    };
+    let read = route(&cockpit.on(ended, now));
+    (cockpit, now, what, read)
+}
+
+/// The page of the log with these decisions of the router, each by its level and the tier that was asked for.
+fn decisions(all: &[(&str, Option<&str>)]) -> Vec<u8> {
+    let by = json!({"kind": "person", "person": SESSION});
+    let items = all.iter().map(|(level, from)| {
+        let reason = json!({"harness": {"kind": "default"}, "tier": by, "downgraded_from": from,
+            "account": null, "node": {"kind": "fit"}, "workspace": {"kind": "kept"}});
+        let placement = json!({"harness": "claude-code", "node": SESSION, "workspace": SESSION,
+            "tier": "standard", "model": "middle%1B[2J", "effort": "medium", "account": null, "reason": reason});
+        json!({"state": "read", "cursor": "m1.ab.9", "again": false, "stored_version": 1, "event": {
+            "id": EVENT, "at": "2026-12-06T10:00:00.000Z", "node": SESSION, "source": "hive", "run": SESSION,
+            "agent": SESSION, "session": SESSION, "turn": null, "actor": null,
+            "kind": became::DECIDED, "version": 1, "data": {"placement": placement, "level": level},
+        }})
+    });
+    let items: Vec<Value> = items.collect();
+    let page = json!({"cursor": "m1.ab.9", "at": "2026-12-06T10:00:00.000Z", "narrowed": null,
+        "items": items, "next": null});
+    page.to_string().into_bytes()
+}
+
+/// What is said over the page, with its name.
+fn outcome(cockpit: &Cockpit) -> (String, String) {
+    let outcome = cockpit.shown(&[]).outcome.expect("something is said");
+    (outcome.what.clone(), outcome.said.clone())
+}
+
+/// The event of the launch, which names its session.
+fn event() -> Vec<u8> {
+    let event = json!({"item": {"state": "read", "event": {"session": SESSION}}});
+    event.to_string().into_bytes()
+}
+
+#[test]
+fn a_launch_whose_tier_a_budget_lowered_says_so_under_its_name_and_no_other_says_anything() {
+    let line = format!(
+        "A budget lowered it from deep to standard: it runs on the model middle\\u{{1b}}[2J at the effort medium. hive why {SESSION} names the budget."
+    );
+    let (deep, max) = (Some("deep"), Some("max"));
+    for (all, says) in [
+        (&[("enforce", deep)][..], Some(&line)),
+        (&[("advise", deep)][..], Some(&line)),
+        // The first that is not in shadow is that of the launch.
+        (&[("shadow", max), ("advise", deep)][..], Some(&line)),
+        (&[("advise", None), ("advise", deep)][..], None),
+        (&[("shadow", deep)][..], None),
+        (&[][..], None),
+    ] {
+        let (mut cockpit, now, what, read) = launched();
+        let (number, target) = read.expect("the event is read");
+        assert_eq!(target, format!("/v1/events/{EVENT}"));
+        let recorded = outcome(&cockpit);
+        assert_eq!(recorded, (what.clone(), says::LAUNCHED.to_owned()));
+        let (number, target) = route(&cockpit.on(Input::Read(number, Ok(event())), now))
+            .expect("the decision is read");
+        assert_eq!(
+            target,
+            format!("/v1/events?session={SESSION}&kind=placement.decided&limit=100")
+        );
+        let effects = cockpit.on(Input::Read(number, Ok(decisions(all))), now);
+        assert_eq!(route(&effects), None, "it asks once");
+        let said = says.map_or(recorded, |line| (what, line.clone()));
+        assert_eq!(outcome(&cockpit), said, "{all:?}");
+    }
+}
+
+#[test]
+fn a_launch_of_which_nobody_says_what_was_decided_says_that() {
+    let refused = || {
+        Err(Asked::Refused {
+            status: 503,
+            title: "busy".to_owned(),
+        })
+    };
+    for answer in [refused(), Ok(b"{}".to_vec())] {
+        let (mut cockpit, now, what, read) = launched();
+        let number = read.expect("the event is read").0;
+        let effects = cockpit.on(Input::Read(number, answer), now);
+        assert_eq!(route(&effects), None);
+        assert_eq!(outcome(&cockpit), (what, says::TIER_NOT_KNOWN.to_owned()));
+    }
+    for answer in [refused(), Ok(b"{}".to_vec())] {
+        let (mut cockpit, now, what, read) = launched();
+        let number = read.expect("the event is read").0;
+        let effects = cockpit.on(Input::Read(number, Ok(event())), now);
+        let number = route(&effects).expect("the decision is read").0;
+        cockpit.on(Input::Read(number, answer), now);
+        let session = SESSION.parse().expect("an id");
+        assert_eq!(outcome(&cockpit), (what, became::not_told(session)));
+    }
+}
+
+#[test]
+fn a_call_that_is_no_launch_and_a_launch_that_was_refused_are_asked_of_nothing() {
+    ASKED_OF.take();
+    let (mut cockpit, mut now) = written();
+    let what = launches(&mut cockpit, &mut now).expect("it goes out").what;
+    let recorded = Input::Recorded {
+        what: "stop of reviewer".to_owned(),
+        accepted: accepted(),
+    };
+    cockpit.on(recorded, now);
+    let refused = Input::Answered {
+        what,
+        answer: Err(Undone::Refused(422, "No.".to_owned())),
+    };
+    assert_eq!(route(&cockpit.on(refused, now)), None);
+}
+
+#[test]
+fn of_two_launches_each_has_its_own_line_whichever_was_recorded_first() {
+    ASKED_OF.take();
+    let (mut cockpit, mut now) = written();
+    let event = |n: usize| format!("019af463-8f9b-7007-8203-04050607090{n}");
+    let session = |n: usize| format!("019af463-8f9b-7001-8203-04050607090{n}");
+    // The form is closed while the first is under way, and a second one goes.
+    let first = launches(&mut cockpit, &mut now).expect("it goes out").what;
+    after(&mut cockpit, &mut now, 1_000, Key::Esc);
+    reopens(&mut cockpit, &mut now);
+    for letter in "again".chars() {
+        after(&mut cockpit, &mut now, 150, Key::Char(letter));
+    }
+    let second = launches(&mut cockpit, &mut now).expect("it goes out").what;
+    assert_ne!(first, second);
+    let calls = [&first, &second];
+    for n in [1, 0] {
+        let accepted = json!({"command": event(n), "event": event(n), "cursor": "m1.ab.9"});
+        let recorded = Input::Recorded {
+            what: calls[n].clone(),
+            accepted: serde_json::from_value(accepted).expect("an answer"),
+        };
+        cockpit.on(recorded, now);
+    }
+    let mut said = Vec::new();
+    let mut asked = Vec::new();
+    for n in [1, 0] {
+        let what = calls[n].clone();
+        let mut read = route(&cockpit.on(
+            Input::Answered {
+                what,
+                answer: Ok(()),
+            },
+            now,
+        ));
+        while let Some((number, target)) = read {
+            let of = usize::from(target.contains(&event(1)) || target.contains(&session(1)));
+            let from = ["deep", "max"][of];
+            let body = if target.starts_with("/v1/events/") {
+                let event = json!({"item": {"state": "read", "event": {"session": session(of)}}});
+                event.to_string().into_bytes()
+            } else {
+                decisions(&[("enforce", Some(from))])
+            };
+            read = route(&cockpit.on(Input::Read(number, Ok(body)), now));
+            asked.push(target);
+            said.push(outcome(&cockpit));
+        }
+    }
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    for (n, from) in ["deep", "max"].into_iter().enumerate() {
+        let is = |(what, line): &(String, String)| {
+            what == calls[n]
+                && line.contains(&session(n))
+                && line.contains(&format!("from {from} to"))
+        };
+        assert!(said.iter().any(is), "{n}: {said:?}");
+    }
+}
