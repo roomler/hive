@@ -29,7 +29,9 @@
 //! **Nothing that is unchecked is printed.** Where the home is not there, where its vault or its `sanitizer.toml`
 //! cannot be read, where a text cannot be searched to its end, and where the file is no text of UTF-8, the command
 //! prints none of it, says why and ends with 1. The vault is asked as the daemon asks it, so no store of the system asks the person.
-//! No daemon is needed. Without one the command cannot say which entries have a yes, and says that.
+//! No daemon is needed. Without one the command cannot say which entries have a yes, and says that. Where the file has
+//! an entry, a daemon that starts is waited for, before the text is read and before the person is asked anything, and
+//! the command says how far the start is where the wait ends first ([`look::started`]).
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -43,6 +45,7 @@ use hive_rules::sanitizer::{Masked, Place, mask};
 
 use super::answer::terminal::Own;
 use super::code::Code;
+use super::look::{self, Fault};
 use super::out::shown;
 use super::out::text::printable;
 use super::words::{Call, Command, Kind, Run, Value, Word};
@@ -118,7 +121,12 @@ fn run(call: &mut Call<'_, '_>) -> Code {
     let left_out = left_out(&file);
     let is_whole = left_out.is_none();
     let texts = file.adds.allowed.clone();
-    let yeses = yes::given(home, &texts);
+    let daemon = (!texts.is_empty()).then(|| look::started(home));
+    if let Some(Err(fault @ (Fault::Starts { .. } | Fault::Refused { .. }))) = &daemon {
+        let _ = writeln!(call.errors, "{}: {}", call.command(), fault.sentence());
+    }
+    let client = daemon.and_then(Result::ok);
+    let yeses = client.and_then(|client| yes::given_by(&client, home, &texts));
     let sanitizer = HomeSanitizer::of(home, Arc::new(SystemClock));
     sanitizer.adds_and_allows(file);
     let of_the_file = [
