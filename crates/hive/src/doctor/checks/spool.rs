@@ -16,22 +16,36 @@
 //! none where no daemon answers. A file of such a session that does not read, and a folder of them that does not list, is
 //! said with its place in the home and the error, and has an advice of its own: no drive that comes back helps there.
 //!
+//! An input that the spool did not take is lost: the spool holds its most bytes, as after days without a daemon, or the disk
+//! refused it. The hook program counts each in a file beside the spool (`crate::cli::hook`, What it drops it counts), and
+//! the check says how many. The file holds no time, so the check says by the time of the file when the last one was
+//! lost. That is a `warn` for [`LOST_FOR_MS`] after it, and is said without one later, since nothing brings such an input back.
+//! The file counts what was dropped for other reasons too, such as an input that the daemon refused. That is no word of this check.
+//!
 //! `spool` skips where `home` failed.
 
+use std::fs;
+use std::io;
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 use hive_api::contract::views::SessionsThatWait;
+use hive_claude::adapter::HARNESS as CLAUDE_CODE;
 use hive_core::time::Timestamp;
 use hive_tui::page::words;
 
 use super::daemon::installation;
 use super::{Given, needs};
+use crate::cli::hook::{Dropped, dropped, dropped_file};
 use crate::daemon::spool::aside::{Aside, KEPT_DAYS, asides, links};
 use crate::daemon::waits::{BOUNDS, Waits};
 use crate::doctor::report::{Check, Id, State};
 
 /// How many of the folders for which sessions wait the check names, and how many of the files that do not read.
 const NAMED: usize = 3;
+
+/// How long after the last input that was lost the check warns of it: a week.
+pub const LOST_FOR_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// The check `spool`.
 pub fn spool(given: &Given<'_>, done: &[Check]) -> Check {
@@ -40,7 +54,98 @@ pub fn spool(given: &Given<'_>, done: &[Check]) -> Check {
     }
     let now = given.machine.clock().now();
     let told = || installation(given).and_then(|installation| installation.waits);
-    with_who_waits(unread(given), (&given.home, now), told)
+    let waits = with_who_waits(unread(given), (&given.home, now), told);
+    with_what_was_lost(waits, &given.home, now)
+}
+
+/// `check`, with how many inputs the spool of `home` did not take, where the hook program counted any, and when the last
+/// one was lost.
+fn with_what_was_lost(check: Check, home: &Path, now: Timestamp) -> Check {
+    let file = dropped_file(home, CLAUDE_CODE);
+    let written = match fs::symlink_metadata(&file).and_then(|file| file.modified()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return check,
+        written => written.ok(),
+    };
+    let last = written
+        .and_then(|written| written.duration_since(UNIX_EPOCH).ok())
+        .and_then(|since| i64::try_from(since.as_millis()).ok())
+        .and_then(|millis| Timestamp::from_unix_millis(millis).ok());
+    let counts = dropped(home, CLAUDE_CODE);
+    let of = |why: Dropped| {
+        let mut all = Dropped::ALL.iter().zip(counts);
+        all.find(|(one, _)| **one == why)
+            .map_or(0, |(_, count)| count)
+    };
+    let (full, unkept) = (of(Dropped::SpoolFull), of(Dropped::Unkept));
+    let all = counts
+        .iter()
+        .fold(0, |all: u64, one| all.saturating_add(*one));
+    if all == 0 {
+        // The hook program writes the file with a count alone.
+        return beside(
+            check,
+            format!(
+                "how many inputs were lost is not known: {} does not read",
+                file.display()
+            ),
+            Some(
+                "give that file to the user of the home, who alone may write it, or take it out, which begins the count anew",
+            ),
+        );
+    }
+    let lost = full.saturating_add(unkept);
+    if lost == 0 {
+        return check;
+    }
+    let inputs = |count: u64| {
+        if count == 1 {
+            "1 input".to_owned()
+        } else {
+            format!("{count} inputs")
+        }
+    };
+    let mut whys = Vec::new();
+    if full > 0 {
+        whys.push(format!("{} as the spool was full", inputs(full)));
+    }
+    if unkept > 0 {
+        whys.push(format!(
+            "{} as the disk did not take what a hook wrote",
+            inputs(unkept)
+        ));
+    }
+    // The time is that of the last count of any reason.
+    let when = last.map_or_else(String::new, |last| {
+        let word = if all == lost {
+            "the last at"
+        } else {
+            "none after"
+        };
+        format!(", {word} {last}")
+    });
+    let says = format!("hooks lost {}{when}", whys.join(" and "));
+    let is_new =
+        last.is_none_or(|last| last.unix_millis() > now.unix_millis().saturating_sub(LOST_FOR_MS));
+    let advice = if full > 0 {
+        "let the daemon run, which empties the spool: hive daemon start starts it, and hive daemon status says whether it runs. What was lost does not come back"
+    } else {
+        "see that the disk of the home has room and that you may write into the folder spool of the home. What was lost does not come back"
+    };
+    beside(check, says, is_new.then_some(advice))
+}
+
+/// `check` with something said beside it, which is a warning where it has an advice.
+fn beside(check: Check, says: String, advice: Option<&str>) -> Check {
+    let says = format!("{}; {says}", check.says);
+    match advice {
+        None => Check { says, ..check },
+        Some(advice) => {
+            let before = check
+                .advice
+                .map_or_else(String::new, |before| format!("{before}; "));
+            Check::warn(Id::Spool, says, format!("{before}{advice}"))
+        }
+    }
 }
 
 /// `check`, with the sessions that wait for their folder in `home` at `now`, where any does. `told` asks the daemon for what it
@@ -291,6 +396,77 @@ mod tests {
             count,
             first: first.collect(),
         }
+    }
+
+    /// What the hook program counted as lost is said, with the time of the file, and warns for a week after it. What it
+    /// dropped for another reason is no word of the check, and a count that does not read is said.
+    #[test]
+    fn what_a_full_spool_lost_warns_for_a_week() {
+        let home = Home::new("doctor-spool-lost").expect("a home of the test");
+        let machine = Fake::in_folder(home.folder());
+        let given = machine.given(home.folder());
+        let clean = spool(&given, &[]);
+        assert_eq!(clean.state, State::Pass, "{clean:?}");
+        let file = dropped_file(home.folder(), HARNESS);
+        fs::create_dir_all(file.parent().expect("a folder")).expect("the folder of the spool");
+        let counted = |text: &str| {
+            crate::daemon::home::write_own(&file, text.as_bytes()).expect("a count");
+            let millis = u64::try_from(at(0).unix_millis()).expect("a time");
+            let written = UNIX_EPOCH + std::time::Duration::from_millis(millis);
+            let opened = fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .expect("it opens");
+            opened.set_modified(written).expect("its time");
+        };
+        let week = LOST_FOR_MS / MINUTE;
+        let after = |minutes: i64| with_what_was_lost(clean.clone(), home.folder(), at(minutes));
+        counted("spool_full 12\n");
+        let says = format!(
+            "{}; hooks lost 12 inputs as the spool was full, the last at {}",
+            clean.says,
+            at(0)
+        );
+        for (minutes, state) in [
+            (1, State::Warn),
+            (week - 1, State::Warn),
+            (week, State::Pass),
+        ] {
+            let check = after(minutes);
+            assert_eq!(check.state, state, "{minutes}: {check:?}");
+            assert_eq!(check.says, says, "{minutes}");
+            assert_eq!(check.advice.is_some(), state == State::Warn, "{check:?}");
+        }
+        assert!(
+            after(1)
+                .advice
+                .is_some_and(|advice| advice.contains("hive daemon start")),
+            "what empties the spool is said"
+        );
+        counted("too_large 2\nspool_full 1\nunkept 3\n");
+        let both = after(1).says;
+        assert!(
+            both.ends_with(&format!(
+                "hooks lost 1 input as the spool was full and 3 inputs as the disk did not take what a hook wrote, none after {}",
+                at(0)
+            )),
+            "{both}"
+        );
+        counted("refused 4\n");
+        assert_eq!(after(1), clean, "nothing that the spool did not take");
+        counted("no count");
+        let unread = after(week * 2);
+        assert_eq!(unread.state, State::Warn, "{unread:?}");
+        assert!(unread.says.contains("does not read"), "{unread:?}");
+        // The check itself says it, beside what it found before.
+        counted("spool_full 12\n");
+        assert!(spool(&given, &[]).says.contains("hooks lost 12 inputs"));
+        let warned = Check::warn(Id::Spool, "a hook lies aside", "look at it");
+        let advice = with_what_was_lost(warned, home.folder(), at(1)).advice;
+        assert!(
+            advice.is_some_and(|advice| advice.starts_with("look at it; let the daemon run")),
+            "both are advised"
+        );
     }
 
     /// Sessions that wait for their folder warn, by the files alone: how many, for how long, what is kept and what was lost. Their

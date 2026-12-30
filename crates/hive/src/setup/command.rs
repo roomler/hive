@@ -12,6 +12,10 @@
 //! | 1 | a step failed, an entry of the start at logon that this user may not change is left ([`State::Left`](super::steps::State::Left)), the home's database is newer than this build ([`super::guard`]), the home is a folder that is none and holds files under names of Hive's ([`super::made::unproven`]), a dry run finds that the home may not go, or the process is elevated ([`super::session`]) |
 //! | 2 | the words are wrong |
 //!
+//! Where another user can write into the home, setup says so at its end on the standard error, with the command that
+//! mends it, by the check of `hive doctor` ([`crate::doctor::checks::store::rights`]). It changes no right by itself, and its
+//! code stays that of its steps.
+//!
 //! Without `--json` each step is said on the standard output as it ends, and what the children
 //! print as they print it. With `--json` the standard output holds the [`Outcome`] alone, and what the children
 //! print is in the line of their step where they fail.
@@ -28,7 +32,8 @@ use crate::cli::out::text::printable;
 use crate::cli::words::{Command, Kind, Run, Streams, Value, Word};
 use crate::daemon::command::{refused_for, start_refused_for};
 use crate::daemon::install;
-use crate::doctor::checks::on_path;
+use crate::doctor::checks::{on_path, store};
+use crate::doctor::report::{Findings, Id};
 
 use super::alone::{Alone, Another, alone};
 use super::binary;
@@ -598,6 +603,11 @@ fn setup(
                     tell(errors, "hive setup", &start);
                 }
             }
+            if !outcome.undo
+                && let Some(open) = open_to_others(&found.layout.home)
+            {
+                tell(errors, "hive setup", &open);
+            }
             if outcome.done() && !options.json {
                 for next in steps::all_last_words(&options, &outcome, &found, &doer) {
                     tell(output, "hive setup", &next);
@@ -606,6 +616,27 @@ fn setup(
             code
         }
     }
+}
+
+/// What setup says of a home into which another user can write, or whose rights do not read, with what mends it, in the
+/// words of the doctor. `None` for a home that is the user's alone, and for one that is not there.
+fn open_to_others(home: &Path) -> Option<String> {
+    let mut findings = Findings::of(Id::Home);
+    if home.is_dir() {
+        store::rights(home, &mut findings);
+    }
+    let check = findings.check();
+    let advice = check.advice?;
+    Some(format!(
+        "{} To mend it, {advice}",
+        ended_by_a_stop(&check.says)
+    ))
+}
+
+/// `text` with a stop at its end.
+fn ended_by_a_stop(text: &str) -> String {
+    let text = text.trim_end_matches('.');
+    format!("{text}.")
 }
 
 /// The lock of this run over the home ([`super::alone`]). Where another setup or undo holds it, this

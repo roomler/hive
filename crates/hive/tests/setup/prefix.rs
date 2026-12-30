@@ -622,6 +622,56 @@ fn setup_twice_changes_nothing_the_second_time() {
     outcome(&folders.setup(&folders.program(), &words), 0);
 }
 
+/// Lets every user write into `home`, as a folder that a person made with wide rights before the setup.
+fn let_others_write(home: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(home, fs::Permissions::from_mode(0o777)).expect("its mode");
+    }
+    #[cfg(windows)]
+    {
+        // Everyone, by its well-known security identifier.
+        let given = Command::new("icacls")
+            .arg(home)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)M"])
+            .stdout(Stdio::null())
+            .status()
+            .expect("icacls runs");
+        assert!(given.success(), "icacls gives everyone the right to write");
+    }
+}
+
+/// Setup says at its end that other users can write into the home, with the command that mends it, and says nothing of a
+/// home that is the user's alone.
+#[test]
+fn setup_says_that_others_can_write_into_the_home() {
+    let folders = Folders::new("setup-prefix-open");
+    let words = ["--no-logon", "--no-harness"];
+    let first = folders.setup(this_build(), &words);
+    outcome(&first, 0);
+    let of = |output: &Output| String::from_utf8_lossy(&output.stderr).into_owned();
+    let mends = if cfg!(windows) {
+        "icacls"
+    } else {
+        "chmod go-w"
+    };
+    assert!(!of(&first).contains(mends), "{}", of(&first));
+    let_others_write(&folders.prefix_home());
+    let open = folders.setup(&folders.program(), &words);
+    outcome(&open, 0);
+    let said = of(&open);
+    assert!(said.contains("others may write into the home"), "{said}");
+    assert!(said.contains(&format!("To mend it, run {mends}")), "{said}");
+    outcome(
+        &folders.setup(
+            &folders.program(),
+            &[&words[..], &["--undo", "--remove-home"]].concat(),
+        ),
+        0,
+    );
+}
+
 /// Setup looks for another `hive` before its own on the path of the terminal, and says it at its end.
 /// It says too that a page which was open needs a new code.
 #[cfg(target_os = "linux")]

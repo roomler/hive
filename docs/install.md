@@ -117,6 +117,8 @@ hive doctor
 hive status
 ```
 
+`hive doctor` says each check as it ends. On a home with millions of events the check of the database takes half a minute or longer, and the doctor says so before it begins.
+
 Hive sees the sessions of Claude Code that start from then on, and those before Hive too: setup lists the folder `projects` of the profile, where Claude Code keeps the transcripts of its sessions, and Hive reads them to show past sessions. Setup says which folder it is, how many conversations are in it and how large they are. What Hive reads stays on this machine, in the home of Hive. `hive setup --no-import` leaves the past sessions out, also at every later setup, and `hive import transcripts <folder>` lists a folder of them by hand.
 
 Where you install Claude Code after Hive, run `claude` once and then:

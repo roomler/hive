@@ -131,7 +131,7 @@ pub fn left(call: &Call, folder: &Path, why: &str) -> String {
 }
 
 /// A size as a person reads it.
-fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if bytes < 1000 {
         return format!("{bytes} bytes");

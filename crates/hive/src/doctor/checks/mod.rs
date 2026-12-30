@@ -115,16 +115,38 @@ pub const TABLE: [(Id, Run); 19] = [
     (Id::Trust, system::trust),
 ];
 
-/// Runs the checks of the table, or those of `only` where it names any, and makes the report.
-pub fn run(given: &Given<'_>, only: &[Id]) -> Report {
-    run_table(given, only, &TABLE)
+/// What [`run_told`] tells while the checks run.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Step<'a> {
+    /// This check begins and takes longer than some seconds, for this reason.
+    Slow(Id, String),
+    /// This check ended.
+    Done(&'a Check),
 }
 
-/// Runs the checks of `table` as [`run`] runs those of [`TABLE`].
-fn run_table(given: &Given<'_>, only: &[Id], table: &[(Id, Run)]) -> Report {
+/// Runs the checks of the table, or those of `only` where it names any, and makes the report.
+pub fn run(given: &Given<'_>, only: &[Id]) -> Report {
+    run_told(given, only, &mut |_| ())
+}
+
+/// Runs the checks as [`run`] does, and tells each one as it ends, and one that takes long before it begins.
+pub fn run_told(given: &Given<'_>, only: &[Id], tell: &mut dyn FnMut(Step<'_>)) -> Report {
+    run_table(given, only, &TABLE, tell)
+}
+
+/// Runs the checks of `table` as [`run_told`] runs those of [`TABLE`].
+fn run_table(
+    given: &Given<'_>,
+    only: &[Id],
+    table: &[(Id, Run)],
+    tell: &mut dyn FnMut(Step<'_>),
+) -> Report {
     let mut done: Vec<Check> = Vec::new();
     for &(id, check) in table {
         if only.is_empty() || only.contains(&id) {
+            if let Some(why) = store::slow(given, &done, id, store::SLOW_FROM) {
+                tell(Step::Slow(id, why));
+            }
             let found = panic::catch_unwind(AssertUnwindSafe(|| check(given, &done)))
                 .unwrap_or_else(|_| {
                     Check::fail(
@@ -133,6 +155,7 @@ fn run_table(given: &Given<'_>, only: &[Id], table: &[(Id, Run)]) -> Report {
                         "run hive doctor again, and report the fault with its output",
                     )
                 });
+            tell(Step::Done(&found));
             done.push(found);
         }
     }
@@ -241,7 +264,12 @@ mod tests {
         let machine = Fake::in_folder(&folder);
         let given = machine.given(&folder);
         let table: [(Id, Run); 2] = [(Id::Home, home_fails), (Id::Database, database_needs_home)];
-        let report = run_table(&given, &[], &table);
+        let mut told = Vec::new();
+        let report = run_table(&given, &[], &table, &mut |step| match step {
+            Step::Done(check) => told.push(check.clone()),
+            Step::Slow(..) => panic!("nothing here takes long: {step:?}"),
+        });
+        assert_eq!(told, report.checks, "each check is told, in its order");
         let database = &report.checks[1];
         assert_eq!(database.state, State::Skip, "{database:?}");
         assert!(
@@ -249,7 +277,7 @@ mod tests {
             "the skip names the check it needs: {}",
             database.says
         );
-        let alone = run_table(&given, &[Id::Database], &table);
+        let alone = run_table(&given, &[Id::Database], &table, &mut |_| ());
         assert_eq!(
             alone.checks,
             vec![Check::pass(Id::Database, "the database reads")],
@@ -263,6 +291,40 @@ mod tests {
         );
     }
 
+    thread_local! {
+        /// What the text holds as the second check of the test below runs.
+        static SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A check of a table of the test that says what was told before it ran.
+    fn says_what_was_told(_: &Given<'_>, _: &[Check]) -> Check {
+        let told = SAID.with_borrow(|said| said.join(", "));
+        Check::pass(Id::Database, told)
+    }
+
+    /// A check is told as it ends and not with the others at the end, and one that takes long before it begins.
+    #[test]
+    fn a_check_is_told_before_the_next_one_begins() {
+        let home = hive_testkit::runner::home::Home::new("doctor-told").expect("a home");
+        let machine = Fake::in_folder(home.folder());
+        let given = machine.given(home.folder());
+        let database = fs::File::create(home.folder().join(hive_store::sqlite::FILE));
+        let database = database.expect("a file in the place of the database");
+        database.set_len(store::SLOW_FROM).expect("its length");
+        let table: [(Id, Run); 2] = [
+            (Id::Binary, |_, _| Check::pass(Id::Binary, "it is there")),
+            (Id::Database, says_what_was_told),
+        ];
+        let report = run_table(&given, &[], &table, &mut |step| {
+            let word = match step {
+                Step::Slow(id, _) => format!("{id} takes long"),
+                Step::Done(check) => format!("{} ended", check.id),
+            };
+            SAID.with_borrow_mut(|said| said.push(word));
+        });
+        assert_eq!(report.checks[1].says, "binary ended, database takes long");
+    }
+
     #[test]
     fn a_check_that_panics_is_a_fail_and_the_checks_after_it_run() {
         let folder = std::env::temp_dir();
@@ -272,7 +334,7 @@ mod tests {
             (Id::Bodies, bodies_panics),
             (Id::Database, database_needs_home),
         ];
-        let report = run_table(&given, &[], &table);
+        let report = run_table(&given, &[], &table, &mut |_| ());
         assert_eq!(report.checks[0].state, State::Fail, "{report:?}");
         assert_eq!(report.checks[0].id, Id::Bodies);
         assert_eq!(report.checks[1].state, State::Pass, "{report:?}");

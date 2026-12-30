@@ -235,6 +235,8 @@ Hive is installed for one user, with no rights of an administrator, by the binar
 
 Each part that ran is written in the record of the home, `setup/install.json`, before and after each step, and before each start file, so a setup that stopped says where, and undo takes back what the record names. A setup that stopped a running daemon and fails before the daemon runs again starts it again, through the program that is in place then. In the shell of a session of an agent, setup without `--no-logon` does so by `hive daemon install` of that program, since `hive daemon start` is refused there. A start at logon that the user may not change, as a task of Windows that an elevated session of an older Hive registered, stops neither: setup and undo do the rest, end with a failure, and name the one command for a terminal run as administrator that takes it away. Where it is one of another user, they say whose it is and name no command. Undo keeps the home, with its database and logs, unless `--remove-home` is given: then what Hive makes in a home goes, by one list of names, and what a person put there stays, with the folder. `--prefix <folder>` puts the binary and the home under one folder, as the selftest of a release does, and `--json` prints what each step did. `hive doctor` reads the record, and reads the parts of the install without changing them.
 
+Where another user can write into the home, setup says so at its end, by the check of the doctor and with the command that mends it. It changes no right by itself.
+
 Where the daemon of the start at logon ends with a failure, as after a crash, it is started again, and after a stop it is not:
 
 | System | What starts the daemon again |
