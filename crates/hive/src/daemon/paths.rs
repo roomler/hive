@@ -15,6 +15,8 @@
 //! - `GET /daemon/steer` takes the token of `api.json`, and says how the setting steer stands.
 //!   `POST /daemon/steer/on` and `POST /daemon/steer/off` take it as well, from the person alone, and
 //!   turn it (`steered.rs`).
+//! - `POST /daemon/over` takes it as well, from the person alone, who says that a session is over of which nobody
+//!   knows a process, and `GET /daemon/over` lists those sessions (`hub/over.rs`).
 //! - `GET /`, `GET /ui/<path>` and `GET /assets/<file>` take nothing, and the web UI answers them
 //!   (`ui.rs`).
 //!
@@ -83,6 +85,9 @@ pub const STEER_ON: &str = "/daemon/steer/on";
 /// The path that turns the setting steer off.
 pub const STEER_OFF: &str = "/daemon/steer/off";
 
+/// The path on which the person says that a session is over.
+pub const OVER: &str = "/daemon/over";
+
 /// One request of each kind of path of the daemon's own, by its method and its path: what a test of
 /// the door asks beside every route of the document, so that the door holds every path that the
 /// daemon answers. A test holds the list to every kind of [`Own`].
@@ -96,6 +101,7 @@ pub const EXAMPLES: &[(&str, &str)] = &[
     ("GET", STEER),
     ("POST", STEER_ON),
     ("POST", STEER_OFF),
+    ("POST", OVER),
     ("GET", "/"),
     ("GET", "/ui/runs"),
     ("GET", "/assets/index.js"),
@@ -132,6 +138,8 @@ pub enum Own<'a> {
         /// What the path turns it to, or `None` for the one that says how it stands.
         turn: Option<bool>,
     },
+    /// The word of the person that a session is over.
+    Over,
     /// A page of the web UI.
     Page {
         /// The path, as it came.
@@ -160,6 +168,9 @@ impl<'a> Own<'a> {
         }
         if path == CODE {
             return Some(Self::Code);
+        }
+        if path == OVER {
+            return Some(Self::Over);
         }
         for (steer, turn) in [
             (STEER, None),
@@ -218,11 +229,12 @@ mod tests {
             Own::Steer { turn: None } => 7,
             Own::Steer { turn: Some(true) } => 8,
             Own::Steer { turn: Some(false) } => 9,
+            Own::Over => 10,
         }
     }
 
     /// The kinds of [`kind`].
-    const KINDS: usize = 10;
+    const KINDS: usize = 11;
 
     #[test]
     fn every_kind_of_path_of_the_daemons_own_has_an_example() {

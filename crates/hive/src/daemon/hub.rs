@@ -271,6 +271,7 @@ use self::fold::{Call, Fold, RowsOf, RowsOfCall};
 pub use self::fold::{Ready, Wanted, lend};
 use self::follow::{Followed, takes_the_log};
 pub use self::follow::{Keeps, with_the_log_followed};
+use self::over::NotOver;
 use self::spawned::{Placing, Spawned, Sums};
 #[cfg(test)]
 pub(crate) use self::turn::has_the_turn;
@@ -1215,6 +1216,8 @@ enum Took {
     /// How the setting steer stands, after its turn where the request was one, or why it was not turned
     /// (`steered.rs`).
     Steer(Result<steered::Stands, NotTurned>),
+    /// The word of the person that a session is over: the event that says so, or why it is not taken (`hub/over.rs`).
+    Over(SessionId, Result<EventId, NotOver>),
     /// A command by its id, what its job decided and what its answer says beside that, or what the ledger kept of it
     /// (`served.rs`).
     Command {
@@ -1487,6 +1490,7 @@ impl std::fmt::Debug for Took {
             Self::Read(..) => "Read",
             Self::Rules(_) => "Rules",
             Self::Steer(_) => "Steer",
+            Self::Over(..) => "Over",
             Self::Lost => "Lost",
             Self::Timers(_) => "Timers",
             Self::Fell(..) => "Fell",
@@ -4536,6 +4540,7 @@ where
                 Own::Steer { turn } => {
                     self.steer(passed.method(), turn, request.query, request.body)
                 }
+                Own::Over => self.over(passed.method(), request.query, request.body, origin),
                 Own::Page { .. } => unreachable!("a page is served before the door's answer"),
             };
         }
@@ -5435,7 +5440,11 @@ where
     pub fn asks_whose(&self, asked: &Asked<'_>, body: &[u8]) -> Option<Vec<(SessionId, Held)>> {
         let passed = admit(&self.door, asked).ok()?;
         let persons = self.persons(&passed, Some(body));
-        let asks_sender = self.asks_sender(&passed.reach());
+        if says_over(&passed) {
+            // A page does not say it, and its request is refused for its credential.
+            self.token_of_api_json(asked.headers).ok()?;
+        }
+        let asks_sender = self.asks_its_sender(&passed);
         if !asks_sender && !persons?.asked_of_a_page() {
             self.token_of_api_json(asked.headers).ok()?;
         }
@@ -5550,7 +5559,7 @@ where
     /// again for it, so a session that began in between is not taken for one whose process nobody knows.
     pub fn named_since(&self, asked: &Asked<'_>, against: &[(SessionId, Held)]) -> bool {
         let is_asked = admit(&self.door, asked)
-            .is_ok_and(|passed| self.for_the_person(&passed) || self.asks_sender(&passed.reach()));
+            .is_ok_and(|passed| self.for_the_person(&passed) || self.asks_its_sender(&passed));
         is_asked && (self.harnesses().iter()).any(|named| !against.contains(named))
     }
 
@@ -5574,8 +5583,10 @@ where
         if !self.asks_for_a_name(asked) {
             return UNASKED.clone();
         }
-        let unheld = self.unheld(Persons::Command(Commanded::Launch));
-        let unheld = unheld.unwrap_or_default();
+        let is_about_them = admit(&self.door, asked).is_ok_and(|passed| says_over(&passed));
+        // What a session of which no process is known has to do with it is what the person says.
+        let unheld = (!is_about_them).then(|| self.unheld(Persons::Command(Commanded::Launch)));
+        let unheld = unheld.flatten().unwrap_or_default();
         let closed = lock(&self.watch).closed();
         let known = Sessions {
             runs: match told.whose {
@@ -5592,7 +5603,13 @@ where
     /// Whether a request that passed the door goes to a route that asks who sent it, whose answer writes a
     /// name.
     pub fn asks_for_a_name(&self, asked: &Asked<'_>) -> bool {
-        admit(&self.door, asked).is_ok_and(|passed| self.asks_sender(&passed.reach()))
+        admit(&self.door, asked).is_ok_and(|passed| self.asks_its_sender(&passed))
+    }
+
+    /// Whether the answer to `passed` depends on who sent it: a route that asks it ([`Hub::asks_sender`]), or the word of
+    /// the person that a session is over (`hub/over.rs`).
+    pub fn asks_its_sender(&self, passed: &Passed<'_>) -> bool {
+        says_over(passed) || self.asks_sender(&passed.clone().reach())
     }
 
     /// The live sessions that the process `process` of a harness runs now ([`Watched::run_by`]). One whose
@@ -5788,12 +5805,12 @@ where
     }
 
     /// Whether `passed` is a command that starts a session or sets a budget, a confirmation of the standing rules, the turn
-    /// of the setting steer on, the answer to a question about an allowed text, or a route that asks who sent it, which come
-    /// after every hook that the spool holds (`listen.rs`, The serving): the question whose it is looks at the live
+    /// of the setting steer on, the answer to a question about an allowed text, a route that asks who sent it, or the word that
+    /// a session is over, which come after every hook that the spool holds (`listen.rs`, The serving): the question whose it is looks at the live
     /// sessions, and one whose start waits there is none of them. It takes the projections where
     /// [`Hub::door_needs_projections`] says so.
     pub fn comes_after_the_spool(&self, passed: &Passed<'_>) -> bool {
-        self.asks_sender(&passed.clone().reach())
+        self.asks_its_sender(passed)
             || self.persons(passed, None).is_some_and(|persons| {
                 self.is_about_any_session(&persons) || persons.judged_as_a_start()
             })
@@ -8416,6 +8433,7 @@ where
                 "A search of what passed unchecked answers no request.",
             ),
             Took::Steer(took) => self.answer_steer(took),
+            Took::Over(session, took) => Self::answer_over(session, took),
         }
     }
 
@@ -9116,6 +9134,11 @@ fn draw_32(entropy: &dyn Entropy) -> Option<[u8; 32]> {
     }
     bytes.truncate(32);
     bytes.try_into().ok()
+}
+
+/// Whether `passed` is the word of the person that a session is over (`hub/over.rs`).
+fn says_over(passed: &Passed<'_>) -> bool {
+    passed.method() == Method::Post.name() && Own::of(passed.path()) == Some(Own::Over)
 }
 
 fn refused(code: ErrorCode, message: &str) -> Answer {
@@ -10088,6 +10111,7 @@ pub(crate) mod testing {
 
 mod fold;
 mod follow;
+pub mod over;
 pub mod search;
 mod spawned;
 mod turn;

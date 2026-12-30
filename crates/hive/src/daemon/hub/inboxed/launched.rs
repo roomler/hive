@@ -46,7 +46,7 @@ impl Processes for UnderAKeeper {
 }
 
 /// The sessions that the part of the launches holds, as the test says them, or `None` where it does not say.
-struct Holds(Mutex<Option<BTreeSet<SessionId>>>);
+pub(super) struct Holds(Mutex<Option<BTreeSet<SessionId>>>);
 
 impl Launches for Holds {
     fn version(&self, _: &str, _: &str) -> Option<HarnessVersion> {
@@ -59,7 +59,7 @@ impl Launches for Holds {
 }
 
 /// A hub over `home` that serves with steer on, with what the part of its launches says.
-fn over(home: &Home) -> (Hubbed, Arc<Holds>) {
+pub(super) fn over(home: &Home) -> (Hubbed, Arc<Holds>) {
     let (mut hubbed, _) = hubbed(true, None);
     hubbed.hub.home = Some(home.folder().to_path_buf());
     hubbed.hub.watch_with(Arc::new(UnderAKeeper));
@@ -68,6 +68,15 @@ fn over(home: &Home) -> (Hubbed, Arc<Holds>) {
         .hub
         .launched_by(Arc::clone(&holds) as Arc<dyn Launches>);
     (hubbed, holds)
+}
+
+/// The part of the launches holds `session`, whose keeper wrote down its processes in `home`: the ids of them.
+pub(super) fn held(home: &Home, holds: &Holds, session: SessionId) -> [u32; 2] {
+    let record = record_under(Some(1), HARNESS, Some(1));
+    write_record(home.folder(), session, &record);
+    write_reach(home.folder(), session, KEEPER);
+    *holds.0.lock().expect("the launches of the test") = Some(BTreeSet::from([session]));
+    [HARNESS, KEEPER]
 }
 
 /// The requests that the hub asks about with the token of `api.json`, by the method and the path of each.

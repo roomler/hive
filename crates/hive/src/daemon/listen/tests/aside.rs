@@ -1295,6 +1295,12 @@ fn the_record_of_a_keeper_is_read_for(tells: Tells) {
 /// is asked again, against the harness as well. Where one comes at every question, the request is refused.
 #[test]
 fn what_the_system_said_before_a_hook_named_a_harness_makes_nobody_the_person() {
+    for path in [COMMAND, paths::OVER] {
+        what_the_system_said_is_old_for(path);
+    }
+}
+
+fn what_the_system_said_is_old_for(path: &str) {
     let daemon = of_harnesses(Box::<Tells>::default());
     let headers = (daemon.head.lines())
         .filter_map(|line| line.split_once(": "))
@@ -1302,7 +1308,7 @@ fn what_the_system_said_before_a_hook_named_a_harness_makes_nobody_the_person() 
         .collect();
     let owned = Arc::new(Owned {
         method: "POST".to_owned(),
-        path: COMMAND.to_owned(),
+        path: path.to_owned(),
         query: String::new(),
         headers,
     });
@@ -1349,7 +1355,7 @@ fn a_route_that_does_not_ask_is_judged_without_the_question_for_a_name() {
         .enable_all()
         .build()
         .expect("a runtime of the test");
-    for (path, asks) in [("/v1/codes", false), (COMMAND, true)] {
+    for (path, asks) in [("/v1/codes", false), (COMMAND, true), (paths::OVER, true)] {
         let owned = Arc::new(Owned {
             method: "POST".to_owned(),
             path: path.to_owned(),
@@ -1372,6 +1378,45 @@ fn a_route_that_does_not_ask_is_judged_without_the_question_for_a_name() {
         };
         assert_eq!(sent.expect("nobody is refused by it"), expected, "{path}");
     }
+    daemon.stops();
+}
+
+/// The word that a session is over goes over the socket from the person, and not from a process of another session. Its
+/// answer comes once the log holds the end.
+#[test]
+fn a_process_of_a_session_says_over_no_connection_that_another_is_over() {
+    let daemon = Daemon::start(Bounds::DAEMON, true);
+    lock(&daemon.hub).watch_with(Arc::new(Mine(Shown::Open)));
+    let json = "Content-Type: application/json\r\n";
+    let hook = |more: &str, name: &str| {
+        let (status, body) = daemon.ask("POST", "/hooks/claude-code", more, &session_start(name));
+        assert_eq!(status, 200, "{body}");
+    };
+    let listed = || {
+        let (status, body) = daemon.ask("GET", paths::OVER, "", "");
+        assert_eq!(status, 200, "{body}");
+        let list: crate::daemon::hub::over::Silents = serde_json::from_str(&body).expect("a list");
+        let sessions = list.sessions.into_iter().map(|one| one.session);
+        sessions.collect::<Vec<_>>()
+    };
+    let says = |session| {
+        let body = serde_json::json!({ "session": session }).to_string();
+        daemon.ask("POST", paths::OVER, json, &body)
+    };
+    hook(json, "first");
+    hook(json, "second");
+    let [first, second] = listed()[..] else {
+        panic!("two sessions that nobody knows");
+    };
+    let (status, body) = says(first);
+    assert_eq!(status, 200, "of the person: {body}");
+    assert_eq!(listed(), [second]);
+    let mine = std::process::id();
+    hook(&format!("{HARNESS_PROCESS}: {mine}\r\n{json}"), "mine");
+    let (status, body) = says(second);
+    assert_eq!(status, 422, "of a session: {body}");
+    assert!(body.contains("Only the person says"), "{body}");
+    assert_eq!(listed(), [second]);
     daemon.stops();
 }
 
