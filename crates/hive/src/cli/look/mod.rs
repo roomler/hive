@@ -77,7 +77,7 @@ use super::client::{Api, Client, NoPort, NotTheDaemon, NothingListens, Silent, S
 use super::code::Code;
 use super::out::text::printable;
 use crate::daemon::home::NotOwn;
-use crate::daemon::starting::{self, Step, Word};
+use crate::daemon::starting::{self, Step};
 
 /// The first words of the message of a daemon that starts (`daemon/listen/front.rs`). It is said as it
 /// is: the daemon refused nothing that would not pass in a moment.
@@ -464,26 +464,31 @@ fn asked(error: &io::Error) -> Fault {
 /// waited for as a look waits for it, up to ten seconds in all (the module doc of [`super::client`], The
 /// wait). It sends nothing but the question whether the start is over, and that only while one goes on.
 /// The client waits for no start after it ([`Client::waits_no_more`]), so a command asks the person behind
-/// this door, and what they said goes out at once or not at all.
+/// this door, and what they said is not held back until a daemon has started.
 ///
 /// # Errors
 ///
 /// The fault of a look: how far the start is, where it goes on, and that no daemon runs, where none does or
 /// the one that started ended.
 pub fn started(home: &Path) -> Result<Client, Fault> {
-    let client = Client::find_started(home).map_err(|error| found(home, &error))?;
+    let find = |found_by: fn(&Path) -> io::Result<Client>| {
+        found_by(home).map_err(|error| found(home, &error))
+    };
+    let mut client = find(Client::find_started)?;
     if starting::word(home).is_some() {
         // The front of a daemon that starts answers every request that it does.
         value_of(&client, "installation.get", "/v1/installation", false)
-            .map_err(|fault| of_a_start(fault, starting::word(home)))?;
+            .map_err(|fault| of_a_start(fault, home))?;
+        // The file that was read first may be that of the daemon before, at another port.
+        client = find(Client::find)?;
     }
     Ok(client.waits_no_more())
 }
 
-/// `fault`, of a daemon whose word of its start is `word`. One that opened no port starts where the word says
-/// so: an `api.json` that an earlier daemon left names a port that this one does not hold yet.
-fn of_a_start(fault: Fault, word: Option<Word>) -> Fault {
-    match (fault, word) {
+/// `fault`, of the daemon of `home`. One that opened no port starts where its word says so: an `api.json` that
+/// an earlier daemon left names a port that this one does not hold yet.
+fn of_a_start(fault: Fault, home: &Path) -> Fault {
+    match (fault, starting::word(home)) {
         (Fault::NoPort { .. }, Some(word)) => Fault::Starts { step: word.step },
         (fault, _) => fault,
     }

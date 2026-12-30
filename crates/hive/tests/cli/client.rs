@@ -6,8 +6,11 @@
 //! Each server is a thread of the test on a port that the system hands out. Its pauses are waits on
 //! a channel that nothing sends on, the bound of a socket by another name, and the test waits for
 //! the binary within a bound far past its wait, after which it ends it.
+//!
+//! A look that waits for a daemon that starts says so on its standard error while it waits: the daemon is the
+//! word of the test's own process, and the test takes it back once it read that line.
 
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
 use std::process::{Child, Stdio};
@@ -17,6 +20,8 @@ use std::time::Duration;
 
 use hive::cli::client::WAIT;
 use hive::daemon::home::write_api_file;
+use hive::daemon::sources::process;
+use hive::daemon::starting::{STARTING_FILE, Step, Word, write_word};
 use hive_api::contract::MAJOR;
 use hive_api::contract::door::{ApiFile, Token};
 use hive_api::contract::proof::ProofKey;
@@ -40,6 +45,44 @@ fn api_file(home: &Path, port: u16) {
         },
     )
     .expect("api.json is written");
+}
+
+#[test]
+fn a_look_says_on_the_standard_error_that_it_waits_for_a_start() {
+    let home = Home::new("cli-client").expect("a home of the test");
+    let process = process(std::process::id()).expect("this process");
+    let step = Step::Reads { read: 40, of: 1800 };
+    write_word(home.folder(), &Word { process, step }).expect("the word is written");
+    let mut child = hive()
+        .arg("status")
+        .env("HIVE_HOME", home.folder())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary runs");
+    let errors = child.stderr.take().expect("the standard error is a pipe");
+    let (says, heard) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(errors).lines() {
+            let _ = says.send(line.expect("a line is text"));
+        }
+    });
+    let waits = heard
+        .recv_timeout(BOUND)
+        .expect("the look says that it waits");
+    assert_eq!(
+        waits,
+        "hive: Hive starts: it has read 40 of its 1800 events. The command waits for it, 10 s at most."
+    );
+    std::fs::remove_file(home.folder().join(STARTING_FILE)).expect("the word goes");
+    let ends = heard.recv_timeout(BOUND).expect("the look ends");
+    assert!(
+        ends.starts_with("hive status: No daemon runs in the home "),
+        "{ends}"
+    );
+    reader.join().expect("the errors end");
+    assert_eq!(child.wait().expect("the binary ends").code(), Some(3));
 }
 
 /// What `child` ended with within `within`: its code and its standard error, or `None` where it

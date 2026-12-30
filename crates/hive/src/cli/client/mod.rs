@@ -41,12 +41,14 @@
 //! again, every [`STARTS_AGAIN`], until the daemon serves or the wait of the request is over: then it
 //! has the last answer, which says how far the start is. A daemon that opens its store writes no
 //! `api.json` yet, and a look waits for the file in the same way ([`Client::find_started`]). Both
-//! are one wait, of [`WAIT`] in all. No other request waits so: a hook goes to the spool instead, and
+//! are one wait, of [`WAIT`] in all, which the command says once it lasts longer than [`SAID_AFTER`]
+//! ([`says_a_wait`]). No other request waits so: a hook goes to the spool instead, and
 //! a `503` with no such word is the answer of a daemon that serves and is busy.
 //!
 //! A command that sends something waits before it asks the person, and not again after that: the client
 //! that the door of such a command gives (`cli::look::started`) has no wait for a start left
-//! ([`Client::waits_no_more`]).
+//! ([`Client::waits_no_more`]). It still connects again to a daemon that runs and whose port takes no
+//! connect yet, as every request does.
 //!
 //! # The proof
 //!
@@ -84,9 +86,12 @@
 //! have read and done. So such an answer is the error [`Unsure`], with what the daemon said, and a
 //! caller says that nothing was done only of an answer to a first send.
 
+use std::cell::Cell;
 use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hive_api::contract::command::{Accepted, COMMAND};
@@ -99,7 +104,7 @@ use hive_core::time::Timestamp;
 use crate::daemon::home::read_api_file;
 use crate::daemon::lock::HomeLock;
 use crate::daemon::sources::{SystemClock, SystemEntropy, nonce_bytes, pause};
-use crate::daemon::starting::{self, Step};
+use crate::daemon::starting::{self, STARTING_FILE, Step};
 
 /// The most bytes of an answer that a command reads.
 pub const ANSWER_MOST: u64 = 16 * 1024 * 1024;
@@ -137,6 +142,8 @@ pub struct Client {
     /// daemon already: a look waits [`WAIT`] for a start in all. It is long past where the client
     /// waits for none any more ([`Client::waits_no_more`]).
     waits_until: Option<Timestamp>,
+    /// Whether the person was told that it waits, or `None` where it tells nobody ([`says_a_wait`]).
+    told: Option<Arc<AtomicBool>>,
 }
 
 /// Where a request is asked once more, with `api.json` read again (the module doc, The proof).
@@ -444,6 +451,42 @@ fn waiting<T>(look: impl FnOnce(&dyn Clock, &dyn Fn(Duration)) -> T) -> T {
     look(&SystemClock, &pause)
 }
 
+/// How long a wait for a daemon that starts passes without a word.
+pub const SAID_AFTER: Duration = Duration::from_secs(1);
+
+thread_local! {
+    /// What tells the person that the command that this thread runs waits ([`says_a_wait`]).
+    static SAYS_A_WAIT: Cell<Option<fn(&str)>> = const { Cell::new(None) };
+}
+
+/// The command line that this thread runs from now on tells the person by `says` that it waits for a daemon that
+/// starts: one line, once the wait lasts longer than [`SAID_AFTER`]. A command line with `--json` gives `None`
+/// and says nothing of it, and nor does a client that no command line found by [`Client::find_started`].
+pub fn says_a_wait(says: Option<fn(&str)>) {
+    SAYS_A_WAIT.set(says);
+}
+
+/// Tells the person that the command waits for a daemon whose start is at `step`, where `left` of the wait is
+/// left and `told` says that they were not told yet.
+fn tells_of_a_wait(told: Option<&AtomicBool>, left: Duration, step: Step) {
+    let is_long = left.saturating_add(SAID_AFTER) <= WAIT;
+    if !is_long || told.is_none_or(|told| told.swap(true, Ordering::Relaxed)) {
+        return;
+    }
+    let line = format!(
+        "hive: Hive starts: {step}. The command waits for it, {} at most.",
+        within(WAIT)
+    );
+    #[cfg(test)]
+    if let Some(hand) = testing::hand() {
+        hand.says(line);
+        return;
+    }
+    if let Some(says) = SAYS_A_WAIT.get() {
+        says(&line);
+    }
+}
+
 /// Whether an answer is `503 busy`, as the front of a daemon that starts gives it.
 fn is_busy(answered: &Answered) -> bool {
     answered.status == 503
@@ -469,19 +512,22 @@ impl Client {
             file,
             home: Some(home.to_owned()),
             waits_until: None,
+            told: None,
         })
     }
 
     /// [`Client::find`] for a look: where the home has no `api.json` and its daemon says that it
     /// starts, it waits for the file, [`WAIT`] at the most (the module doc, The wait). Where none
-    /// came by then the error is [`Starts`].
+    /// came by then the error is [`Starts`]. A wait that lasts is said ([`says_a_wait`]).
     pub fn find_started(home: &Path) -> io::Result<Self> {
         waiting(|clock, pause| Self::find_started_by(home, clock, pause))
     }
 
     /// This client with its wait for a daemon that starts over: a daemon that starts from now on
     /// answers it at once that it does. So a command that has asked the person sends what they said, or
-    /// says that it did not, and never holds their yes back until a daemon has started.
+    /// says that it did not, and does not wait until a daemon has started. Only where the next daemon holds
+    /// the home and its port takes no connect yet, the request connects again until its own deadline, and is
+    /// then sent once.
     pub fn waits_no_more(self) -> Self {
         Self {
             waits_until: Some(Timestamp::MIN),
@@ -496,26 +542,36 @@ impl Client {
         pause: &dyn Fn(Duration),
     ) -> io::Result<Self> {
         let deadline = Deadline::after(clock, WAIT);
+        let told = SAYS_A_WAIT.get().map(|_| Arc::default());
         let mut waited = false;
+        // How far the start was, where the last look read its word.
+        let mut last: Option<Step> = None;
         loop {
-            // The word is read before the file: a start that ends between the two wrote the file.
             let word = starting::word(home);
             let error = match Self::find(home) {
-                Ok(mut client) => {
-                    client.waits_until = waited.then_some(deadline.end);
-                    return Ok(client);
+                Ok(client) => {
+                    return Ok(Self {
+                        waits_until: waited.then_some(deadline.end),
+                        told,
+                        ..client
+                    });
                 }
                 Err(error) => error,
             };
-            let Some(word) = word.filter(|_| error.kind() == io::ErrorKind::NotFound) else {
-                return Err(error);
+            let step = match (word, last) {
+                _ if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                (Some(word), _) => word.step,
+                // A daemon takes its word back and then writes its file, and on Windows the word is away for a
+                // moment each time that it is written anew. So where the word went one more look is taken. The
+                // word of a daemon that died stays.
+                (None, Some(step)) if !home.join(STARTING_FILE).exists() => step,
+                (None, _) => return Err(error),
             };
             let Some(left) = deadline.left() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    Starts { step: word.step },
-                ));
+                return Err(io::Error::new(io::ErrorKind::NotFound, Starts { step }));
             };
+            tells_of_a_wait(told.as_deref(), left, step);
+            last = word.map(|word| word.step);
             waited = true;
             pause(left.min(STARTS_AGAIN));
         }
@@ -536,11 +592,7 @@ impl Client {
                 .waits_until
                 .map_or(deadline.end, |end| end.min(deadline.end)),
         };
-        let starts = || {
-            self.home
-                .as_deref()
-                .is_some_and(|home| starting::word(home).is_some())
-        };
+        let starts = || self.home.as_deref().and_then(starting::word);
         let mut said = None;
         loop {
             let before = starts();
@@ -554,12 +606,11 @@ impl Client {
                 (asked, _) => asked?,
             };
             // The word may go between the answer and this look: the daemon serves then.
-            if !is_busy(&answered) || !(before || starts()) {
-                return Ok(answered);
-            }
-            let Some(left) = waits.left() else {
+            let word = is_busy(&answered).then(|| before.or_else(starts)).flatten();
+            let (Some(word), Some(left)) = (word, waits.left()) else {
                 return Ok(answered);
             };
+            tells_of_a_wait(self.told.as_deref(), left, word.step);
             pause(left.min(STARTS_AGAIN));
             if waits.left().is_none() {
                 return Ok(answered);
@@ -1053,7 +1104,8 @@ pub(crate) mod testing {
     use std::rc::Rc;
     use std::time::Duration;
 
-    use hive_core::clock::SimulatedClock;
+    use hive_core::clock::{Clock as _, SimulatedClock};
+    use hive_core::time::Timestamp;
     use socket2::{Domain, Socket, Type};
 
     /// The clock of the waits for a daemon that starts, moved by a test, and what the test does at each
@@ -1061,6 +1113,10 @@ pub(crate) mod testing {
     pub(crate) struct Hand {
         pub clock: SimulatedClock,
         at_a_pause: Box<dyn Fn()>,
+        /// When this hand began to move the clock.
+        began: Timestamp,
+        /// What the client told the person of a wait, and after how many milliseconds.
+        said: RefCell<Vec<(u64, String)>>,
     }
 
     impl Hand {
@@ -1069,6 +1125,12 @@ pub(crate) mod testing {
             let by = hive_core::time::Duration::from_millis(super::whole_millis(by));
             self.clock.advance(by.expect("a short time"));
             (self.at_a_pause)();
+        }
+
+        /// Keeps `line`, which the client tells the person now.
+        pub fn says(&self, line: String) {
+            let after = self.clock.now().since(self.began).map_or(0, u64::from);
+            self.said.borrow_mut().push((after, line));
         }
     }
 
@@ -1097,11 +1159,19 @@ pub(crate) mod testing {
             }
         }
         HAND.set(Some(Rc::new(Hand {
+            began: clock.now(),
             clock,
             at_a_pause: Box::new(at_a_pause),
+            said: RefCell::default(),
         })));
         let _away = Away;
         run()
+    }
+
+    /// What the client told the person of a wait since the hand of this thread moves it, and after how many
+    /// milliseconds.
+    pub(crate) fn said() -> Vec<(u64, String)> {
+        hand().map_or_else(Vec::new, |hand| hand.said.borrow().clone())
     }
 
     /// A port of the loopback address at which nothing listens, for as long as the socket is held:
@@ -1163,6 +1233,7 @@ mod tests {
             },
             home: None,
             waits_until: None,
+            told: None,
         }
     }
 
@@ -2056,6 +2127,56 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         let waited = clock.now().since(start).map(u64::from);
         assert_eq!(waited, Some(whole_millis(super::WAIT)));
+    }
+
+    /// A daemon takes its word back and then writes its `api.json`: a look that falls between the two looks
+    /// once more, and one that finds no file then says that no daemon runs.
+    #[test]
+    fn a_look_between_the_word_and_the_file_of_a_daemon_looks_once_more() {
+        for writes in [true, false] {
+            let home = Home::new("client").expect("a home of the test");
+            says_that_it_starts(home.folder());
+            let clock = standing();
+            let end = Deadline::after(&clock, super::WAIT).end;
+            let pauses = std::cell::Cell::new(0);
+            let found = Client::find_started_by(home.folder(), &clock, &|by| {
+                moves(&clock, by);
+                pauses.set(pauses.get() + 1);
+                if pauses.get() == 1 {
+                    serves_now(home.folder());
+                } else if writes {
+                    api_file(home.folder(), 1, 7, 8);
+                }
+            });
+            assert_eq!(pauses.get(), 2);
+            match found {
+                Ok(client) => {
+                    assert!(writes && client.port() == 1);
+                    assert_eq!(client.waits_until, Some(end), "one wait in all");
+                }
+                Err(error) => assert!(!writes && Starts::of(&error).is_none(), "{error:?}"),
+            }
+        }
+    }
+
+    /// A word that is away for one look, as on Windows while the daemon writes it anew, ends no wait.
+    #[test]
+    fn a_look_that_finds_the_word_away_for_a_moment_waits_on() {
+        let home = Home::new("client").expect("a home of the test");
+        says_that_it_starts(home.folder());
+        let clock = standing();
+        let pauses = std::cell::Cell::new(0);
+        let found = Client::find_started_by(home.folder(), &clock, &|by| {
+            moves(&clock, by);
+            pauses.set(pauses.get() + 1);
+            match pauses.get() {
+                1 | 3 => serves_now(home.folder()),
+                2 | 4 => says_that_it_starts(home.folder()),
+                _ => api_file(home.folder(), 1, 7, 8),
+            }
+        });
+        assert_eq!(found.expect("the client of api.json").port(), 1);
+        assert_eq!(pauses.get(), 5);
     }
 
     #[test]
