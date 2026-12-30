@@ -2166,7 +2166,7 @@ pub fn drain_holding<G>(
             (Taking::Now(took), holding)
         },
         |never: std::convert::Infallible, _: &mut G| match never {},
-        |_| {},
+        |_, _| {},
     )
 }
 
@@ -2193,7 +2193,7 @@ pub enum Taking<W> {
 /// hooks beside it. An error that ends the pass ends the handing: the outcomes of the hooks handed
 /// before it are still waited for and counted, and the hooks after it wait for the next pass.
 /// `asides` searches what is set aside, without which it stays in the spool ([`aside`]).
-/// `synced` is handed the outcomes of each batch, and that of each hook whose outcome comes at
+/// `synced` is handed the outcomes of each batch with the stamps of its hooks, and that of each hook whose outcome comes at
 /// once, before any of them counts, and may turn a hook taken into an error, which leaves it for
 /// a later pass: the daemon waits there until the store is synced through the takes (the module
 /// doc, The drain).
@@ -2207,7 +2207,7 @@ pub fn drain_batched<W, G>(
     asides: &Asides<'_>,
     mut hand: impl FnMut(&Spooled, &[u8]) -> (Taking<W>, G),
     mut wait: impl FnMut(W, &mut G) -> io::Result<()>,
-    mut synced: impl FnMut(&mut [io::Result<()>]),
+    mut synced: impl FnMut(&[Stamp], &mut [io::Result<()>]),
 ) -> Result<Drained, Cut> {
     let scan = scanned(home, Some(&mut passing))?;
     let mut drained = Drained {
@@ -2246,6 +2246,9 @@ struct Became {
     refused: BTreeSet<PathBuf>,
 }
 
+/// What is handed the stamps and the outcomes of a batch before they count ([`drain_batched`]).
+type Synced<'a> = dyn FnMut(&[Stamp], &mut [io::Result<()>]) + 'a;
+
 /// Where a pass counts what became of the hooks that it took ([`take_each`]).
 struct Counts<'a, G> {
     /// What the pass did.
@@ -2256,8 +2259,7 @@ struct Counts<'a, G> {
     held: &'a mut Vec<G>,
     /// How a hook that is refused is set aside.
     asides: &'a Asides<'a>,
-    /// What is handed the outcomes before they count ([`drain_batched`]).
-    synced: &'a mut dyn FnMut(&mut [io::Result<()>]),
+    synced: &'a mut Synced<'a>,
 }
 
 /// Takes the hooks of a scan, as [`drain_batched`] does, into `counts`, and gives the error that
@@ -2339,7 +2341,7 @@ fn take_one<'a, W, G>(
                 // The outcomes count in the order of the stamps: those of the batch first.
                 let before = waited(batch, wait, counts);
                 let mut took = [took];
-                (counts.synced)(&mut took);
+                (counts.synced)(&[hook.stamp], &mut took);
                 let [took] = took;
                 let now = outcome(hook, took, holding, counts);
                 return before.and(now);
@@ -2365,7 +2367,8 @@ fn waited<W, G>(
     }
     // Nothing of the batch is settled before the store is synced through its takes.
     if !took.is_empty() {
-        (counts.synced)(&mut took);
+        let stamps: Vec<Stamp> = hooks.iter().map(|(hook, _)| hook.stamp).collect();
+        (counts.synced)(&stamps, &mut took);
     }
     let mut first = None;
     for ((hook, holding), took) in hooks.into_iter().zip(took) {
@@ -2689,6 +2692,11 @@ impl Handed {
     #[must_use]
     pub fn got(&self) -> &Got {
         &self.got
+    }
+
+    /// The stamps of the hooks handed, in the order in which they were handed.
+    pub fn stamps(&self) -> Vec<Stamp> {
+        self.hooks.iter().map(|hook| hook.stamp).collect()
     }
 
     /// Whether the spool held nothing from before the hook: no hook was handed, and nothing is
@@ -3208,6 +3216,26 @@ fn unused(unread: &Path, name: &str) -> io::Result<PathBuf> {
         });
     }
     Ok(path)
+}
+
+/// Sets an input of `harness` aside that lies in no file of the spool, as one that waited for the folder of its session
+/// (`waits.rs`), and that the log refused for what it holds: beside the hooks that were refused, searched as they are, under a name
+/// that no start takes back. It gives the file, or `None` where nothing can search the input now.
+///
+/// # Errors
+///
+/// Where the system does not let it be written.
+pub fn set_aside(
+    home: &Path,
+    harness: &str,
+    (stamp, note, body): (&Stamp, &Note, &[u8]),
+    asides: &Asides<'_>,
+) -> io::Result<Option<PathBuf>> {
+    let folder = home.join(SPOOL).join(harness);
+    let frame = noted(stamp, note, body)?;
+    let _lock = SEGMENTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let name = format!("{}.{REFUSED}", stamp.text());
+    aside::set(&folder, &name, &frame, asides)
 }
 
 /// Whether `bytes` are one whole frame that this build reads and that the first builds with flags set
@@ -5897,7 +5925,7 @@ mod tests {
                 steps.borrow_mut().push(Some(stamp));
                 Ok(())
             },
-            |_| {},
+            |_, _| {},
         )
         .expect("the pass drains");
         assert_eq!(
@@ -5959,7 +5987,7 @@ mod tests {
                     Ok(())
                 }
             },
-            |_| {},
+            |_, _| {},
         )
         .expect_err("the failed hook ends the pass");
         assert_eq!(cut.error.to_string(), "the keeper failed the hook");
@@ -6016,7 +6044,8 @@ mod tests {
                 }
             },
             |(), ()| Ok(()),
-            |taken| {
+            |stamps, taken| {
+                assert_eq!(stamps, [1, 2, 3, 4].map(stamp), "in their order");
                 handed.borrow_mut().push(taken.len());
                 assert_eq!(spooled(&home), 5, "nothing is settled before the sync");
                 for taken in taken.iter_mut() {
@@ -6045,7 +6074,10 @@ mod tests {
                 }
             },
             |(), ()| Ok(()),
-            |taken| handed.borrow_mut().push(taken.len()),
+            |stamps, taken| {
+                assert_eq!(stamps.len(), taken.len());
+                handed.borrow_mut().push(taken.len());
+            },
         )
         .expect("the later pass drains");
         assert_eq!(drained.taken, 5, "{drained:?}");

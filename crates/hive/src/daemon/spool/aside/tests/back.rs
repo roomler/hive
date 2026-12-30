@@ -84,7 +84,7 @@ fn a_frame_that_an_earlier_build_set_aside_goes_back_once() {
             asides,
             take,
             |(), ()| Ok(()),
-            |_| {},
+            |_, _| {},
         )
     })
     .expect("the pass drains");

@@ -22,21 +22,40 @@
 //! `taken.rs`), so a daemon that ends in the middle hands all of the file at its next start, and what it hands once more
 //! writes nothing.
 //!
+//! The one that comes twice and is kept twice is a hook that the daemon answered too late. Its shim gave it up and brings it
+//! once more, with what the shim did. That one goes to the log behind the first, and takes back there what did not come about.
+//!
 //! **In the order of the stamps.** An input that waited in the spool comes later than those after it, and goes to the log
-//! before them.
+//! before them. One that is posted goes behind all that waited as it came, as in the log ([`Said::order`]), also where the
+//! clock of the machine was set back in between.
+//!
+//! **What became of an input lies beside it.** What is decided of a hook is decided as it comes, and what is told of a secret in
+//! it follows from that. The events of both stand in the file, with what the daemon answered ([`Answered`]). Nothing of it is
+//! asked again when the input goes to the log, since the rules, the vault and the launch may be others by then. An input that
+//! does not say what the daemon answered is one that its shim answered: it went on, unless the shim says by which rule it closed
+//! the point. One that tells of no secret had none that anybody knew, one that names no version was in no launch, and one that says
+//! nothing of its session is one by which the session goes on ([`Life`]).
+//!
+//! **A session that waits may run,** and no list shows it. So whoever asks which sessions do is told of it ([`Waits::running`]):
+//! until its end is among what is kept, or until nothing was heard of it for an hour ([`QUIET_FOR_MS`]), as of a session that the
+//! log holds and no hook watches. One whose file does not read counts without that end ([`Waits::unread`]).
 //!
 //! **A bound, and what goes past it is counted.** One session keeps [`BOUNDS`] at most, and all of them together too.
 //! An input that has no room is lost, and how many were is kept beside the file ([`Loss`]), so that the person is told, also
 //! after a start of the daemon and where nothing of the session had room. An input counts as often as it came without room,
 //! as from its shim and then from the drain, also where it has room later. So no more were lost than that.
 //!
-//! **A file that somebody removed** while the daemon runs held inputs that are lost, and they count as such. Whoever asks next
-//! for a sync hears of it, once, whoever met it first ([`Waits::sync`]). So he brings again what he still has. That is kept
-//! then, and counts on. What is no file, as a folder in its place, does not read now, and nothing is lost by it.
+//! **A file that somebody removed** while the daemon runs held inputs that are lost, and they count as such. The next
+//! sync says it, once, where a call found it or where the file held what came since the last one ([`Waits::sync`]). So
+//! whoever asked brings again what he still has. That is kept then, and counts on. What the disk held already nobody has any
+//! more, so no sync looks at it. What is no file, as a folder in its place, does not read now, and nothing is lost by it.
 //!
-//! **Where the disk answers, a wait has an end.** It may say that nothing is where the way to the folder leads
-//! (`Why::leads_to_nothing` in `picture/asked.rs`). The drive is out then, or it is gone for good. Such a session waits for a
-//! day from the time of its oldest input, or until its inputs pass the bound ([`Waits::is_over`]), and is filed without a
+//! **A file that the disk may not hold,** as one that does not open or sync now, keeps the hooks of its session in the spool
+//! as well ([`Waits::sync`]). The drain hands them again, and those of the other sessions leave the spool.
+//!
+//! **Where the disk answers, a wait has an end.** It may say that nothing is where the way to the folder leads, or give an error
+//! of the device at the folder (`Why::has_an_end` in `picture/asked.rs`). The drive is out then, or it is gone for good. Such a
+//! session waits for a day from the time of its oldest input, or until its inputs pass the bound ([`Waits::is_over`]), and is filed without a
 //! project then. Where all of them together pass their bound, the wait of each such session is over, also of one that holds
 //! little: it is filed as it would be without this module. None of its inputs is lost for want of room
 //! ([`Waits::keep_past_the_bound`]). So it is with one whose oldest input is more than a minute from now, as of a clock that
@@ -59,13 +78,15 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use hive_core::event::workspace::Folder;
-use hive_core::event::{Event, ReadEvent};
+use hive_core::event::{Data, Event, Keying, ReadEvent, Source};
 use hive_core::id::SessionId;
+use hive_core::name::RuleName;
 use hive_core::time::Timestamp;
 use hive_store::contract::StoreError;
 use serde::{Deserialize, Serialize};
 
 use super::home::{append_own, cut_own, make_own_folder, open_own, read_own, write_own};
+use super::quiet::QUIET_FOR_MS;
 use super::spool::{Note, SPOOL, frame_at, next_mark, noted, plain};
 use super::stamp::{SEED_BYTES, Stamp};
 
@@ -87,7 +108,7 @@ const LOSS_MOST: usize = 1024 * 1024;
 /// The most that is read of a file of inputs. What is written has a bound, and what was written reads.
 const READ_MOST: usize = isize::MAX as usize;
 
-/// How long a session waits, in milliseconds, for a folder of which the disk says that nothing is there: a day.
+/// How long a session waits, in milliseconds, for a folder of which the disk says that nothing is there or that it is broken: a day.
 const LONGEST: u64 = 24 * 60 * 60 * 1000;
 
 /// How far after now the time of an input may be, in milliseconds: the shim that gave it and the daemon ask the same clock one
@@ -128,6 +149,59 @@ pub enum Kind {
     Telemetry(String),
 }
 
+/// What the daemon answered to an input that waits, where it did.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answered {
+    /// What passed went on, also where a rule wrote something else into its place.
+    On,
+    /// It was refused.
+    Refused,
+    /// It was held for the person.
+    Held {
+        /// The rule that held it.
+        by: RuleName,
+        /// Its reason.
+        reason: String,
+    },
+}
+
+/// What an input says of whether its session goes on.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Life {
+    /// It went on.
+    #[default]
+    GoesOn,
+    /// It ended.
+    Ended,
+    /// Neither, as its start and a reading of its status: a harness may send that one a moment after the end.
+    Unsaid,
+}
+
+impl Life {
+    /// What `events` say, those of one session in one input, by the rule of the tree of the log: an end stands where the session
+    /// did not go on after it.
+    pub fn of<'e>(events: impl IntoIterator<Item = &'e Event>) -> Self {
+        let mut life = Self::Unsaid;
+        for event in events {
+            match &event.data {
+                Data::SessionEnded(_) => return Self::Ended,
+                Data::SessionResumed(_) => life = Self::GoesOn,
+                Data::SessionStarted(_)
+                | Data::SessionStatusRead(_)
+                | Data::AgentFinished(_)
+                | Data::RunEnded(_) => {}
+                data if event.source != Source::Hive && data.keying() != Keying::Report => {
+                    life = Self::GoesOn;
+                }
+                _ => {}
+            }
+        }
+        life
+    }
+}
+
 /// What is said of an input that waits, beside what its shim said of it.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Said {
@@ -141,21 +215,65 @@ pub struct Said {
     /// The texts of the events of what was decided on it when it came.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decided: Vec<String>,
+    /// The texts of the events of the secrets that stood in it, as it went on or was kept back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
+    /// What the daemon answered. `None` where its shim answered it, by what it said of it ([`Input::note`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<Answered>,
+    /// The version of the harness with which Hive launched the session, as it was known when the input came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stated: Option<String>,
+    /// What it says of its session.
+    #[serde(default)]
+    pub life: Life,
+    /// The time by which it goes to the log, where it was posted. That is the one of its stamp, or a later one where an input of a
+    /// later time was posted before it: the clock may have been set back in between.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<Timestamp>,
 }
 
 impl Said {
+    /// What is said of an input of this kind for which its session waits for `folder`, and nothing more.
+    pub fn of(kind: Kind, folder: String) -> Self {
+        Self {
+            kind,
+            folder,
+            by_key: false,
+            decided: Vec::new(),
+            secrets: Vec::new(),
+            answered: None,
+            stated: None,
+            life: Life::default(),
+            order: None,
+        }
+    }
+
     /// The events of what was decided on the input when it came.
     ///
     /// # Errors
     ///
     /// Where one does not read as an event of this build. No input that [`Waits`] gives has such a one.
-    pub fn events(&self) -> Result<Vec<Event>, StoreError> {
-        let read = |text: &String| match text.parse() {
-            Ok(ReadEvent::Read(event)) => Ok(*event),
-            _ => Err(StoreError::new(format!("a decision does not read: {text}"))),
-        };
-        self.decided.iter().map(read).collect()
+    pub fn decided(&self) -> Result<Vec<Event>, StoreError> {
+        events_of(&self.decided)
     }
+
+    /// The events of the secrets that stood in it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Said::decided`].
+    pub fn secrets(&self) -> Result<Vec<Event>, StoreError> {
+        events_of(&self.secrets)
+    }
+}
+
+fn events_of(texts: &[String]) -> Result<Vec<Event>, StoreError> {
+    let read = |text: &String| match text.parse() {
+        Ok(ReadEvent::Read(event)) => Ok(*event),
+        _ => Err(StoreError::new(format!("an event does not read: {text}"))),
+    };
+    texts.iter().map(read).collect()
 }
 
 /// One input of a session that waits.
@@ -205,13 +323,61 @@ struct Loss {
     lost: u64,
     folder: Folder,
     since: Timestamp,
+    /// What the inputs that it lost said of whether the session runs, each with the time of the last that said so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    heard: Vec<(Life, Timestamp)>,
 }
 
-/// An input by its stamp, in the order of time.
-type Key = (Timestamp, [u8; SEED_BYTES]);
+impl Loss {
+    fn hears(&mut self, (at, life): (Timestamp, Life)) {
+        match self.heard.iter_mut().find(|(of, _)| *of == life) {
+            Some((_, last)) => *last = at.max(*last),
+            None => self.heard.push((life, at)),
+        }
+    }
+}
 
-fn key_of(stamp: &Stamp) -> Key {
-    (stamp.at, stamp.seed)
+/// An input by its stamp, in the order in which they go to the log.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Key {
+    /// The time of its stamp, or the one that it was given ([`Said::order`]).
+    order: Timestamp,
+    seed: [u8; SEED_BYTES],
+    at: Timestamp,
+    /// Whether its shim answered it. Of a hook that the daemon answered too late this one stands behind the other.
+    by_the_shim: bool,
+}
+
+impl Key {
+    fn of(input: &Input) -> Self {
+        let Stamp { at, seed } = input.stamp;
+        Self {
+            order: input.said.order.unwrap_or(at),
+            seed,
+            at,
+            by_the_shim: input.said.answered.is_none(),
+        }
+    }
+
+    fn stamp(&self) -> Stamp {
+        Stamp {
+            at: self.at,
+            seed: self.seed,
+        }
+    }
+}
+
+/// An input in its file.
+#[derive(Clone, Copy)]
+struct Place {
+    at: u64,
+    length: u64,
+    life: Life,
+}
+
+/// Whether `at` is further from now than two clocks that are asked one after the other can be.
+fn is_ahead(at: Timestamp, now: Timestamp) -> bool {
+    at.since(now).is_some_and(|ahead| ahead.as_millis() > AHEAD)
 }
 
 /// A session, which waits where anything of it was kept or lost.
@@ -221,7 +387,7 @@ struct Waiter {
     /// The end of the last whole input in its file, behind which the next one goes.
     end: u64,
     /// Where the inputs that did not go to the log yet stand in the file.
-    left: BTreeMap<Key, (u64, u64)>,
+    left: BTreeMap<Key, Place>,
     /// Those that went.
     went: BTreeSet<Key>,
     /// Where the inputs stand that this build does not read, which a later one wrote.
@@ -231,13 +397,52 @@ struct Waiter {
     loss: Option<Loss>,
     /// Whether the disk may not hold all of the file.
     is_new: bool,
+    /// Whether the last sync of it failed.
+    is_unsynced: bool,
+    /// When it was first seen that the time of an input is after now, as of a clock that was ahead, since the last one came: that
+    /// time tells nothing of when the session was heard.
+    ahead: Option<Timestamp>,
 }
 
 /// A session whose file does not read now.
 struct Unread {
     harness: String,
+    /// The file of the two that does not.
+    file: PathBuf,
     /// What the person is told of it.
     line: String,
+}
+
+/// What a file did not read by.
+struct NotRead {
+    file: PathBuf,
+    error: io::Error,
+}
+
+impl From<NotRead> for io::Error {
+    fn from(not: NotRead) -> Self {
+        not.error
+    }
+}
+
+/// What the disk does not hold of what came to wait, as far as anybody knows ([`Waits::sync`]).
+#[derive(Default, Debug)]
+pub struct Unsynced {
+    /// The inputs of the files of which the system does not say that the disk holds them.
+    of: BTreeSet<Key>,
+    /// What the person is told of each such file, once until the disk holds it.
+    pub says: Vec<String>,
+}
+
+impl Unsynced {
+    /// Whether the input of this stamp is one of them.
+    pub fn holds(&self, stamp: &Stamp) -> bool {
+        self.of.iter().any(|key| key.stamp() == *stamp)
+    }
+
+    fn takes(&mut self, waiter: &Waiter) {
+        self.of.extend(waiter.left.keys());
+    }
 }
 
 /// The sessions that wait.
@@ -248,8 +453,8 @@ pub struct Waits {
     unread: BTreeMap<SessionId, Unread>,
     /// What the person is told of each folder that does not list now.
     unlisted: Vec<String>,
-    /// The files that somebody removed with what they held, of which no sync said so yet.
-    gone: Vec<PathBuf>,
+    /// What files held that somebody removed, of which no sync said so yet.
+    gone: Unsynced,
     /// The sessions of whose files the person was told that they hold bytes of no input.
     told: BTreeSet<SessionId>,
 }
@@ -286,8 +491,7 @@ impl Waits {
         (waits, lines)
     }
 
-    /// Takes from the disk what no build needs of `file`, one of the two of a session. It gives a line where a file goes that
-    /// holds something.
+    /// Takes from the disk what no build needs of `file`, one of the two of a session. It gives a line where anything goes.
     fn cleans(
         &self,
         (harness, session): (&str, SessionId),
@@ -309,10 +513,16 @@ impl Waits {
             }
         };
         let is_of_inputs = file.extension().is_some_and(|ending| ending == INPUTS);
-        if is_of_inputs && fs::symlink_metadata(file)?.len() > end {
-            cut_own(file, end)?;
+        let length = fs::symlink_metadata(file)?.len();
+        if !is_of_inputs || length <= end {
+            return Ok(None);
         }
-        Ok(None)
+        cut_own(file, end)?;
+        Ok(Some(format!(
+            "the last {} bytes of {} are what a write left, and are cut off",
+            length - end,
+            file.display()
+        )))
     }
 
     /// The sessions that wait in `home`, with a line for each file that does not read whole and each folder that does not list.
@@ -325,14 +535,20 @@ impl Waits {
             of: BTreeMap::new(),
             unread: BTreeMap::new(),
             unlisted: Vec::new(),
-            gone: Vec::new(),
+            gone: Unsynced::default(),
             told: BTreeSet::new(),
         };
         waits.lists();
         let mut lines = waits.reads_again();
-        lines.extend(waits.unlisted.iter().cloned());
-        lines.extend(waits.unread.values().map(|unread| unread.line.clone()));
+        lines.extend(waits.does_not_read());
         (waits, lines)
+    }
+
+    /// A line for each folder that does not list now, and then one for each session of which a file does not read, with the
+    /// place and the error.
+    pub fn does_not_read(&self) -> Vec<String> {
+        let unread = self.unread.values().map(|unread| unread.line.clone());
+        self.unlisted.iter().cloned().chain(unread).collect()
     }
 
     /// Finds the sessions that have a file and are not known yet. Their files are to be read.
@@ -344,7 +560,12 @@ impl Waits {
                 && !self.of.contains_key(&session)
             {
                 let line = String::new();
-                self.unread.insert(session, Unread { harness, line });
+                let unread = Unread {
+                    harness,
+                    file,
+                    line,
+                };
+                self.unread.insert(session, unread);
             }
         }
     }
@@ -368,12 +589,18 @@ impl Waits {
                     }
                     self.puts(session, waiter);
                 }
-                Err(error) => {
+                Err(NotRead { file, error }) => {
                     let line = format!(
                         "the inputs of a session that waits for its folder do not read now, {}: {error}",
                         file.display()
                     );
-                    self.unread.insert(session, Unread { line, ..unread });
+                    let harness = unread.harness;
+                    let unread = Unread {
+                        harness,
+                        file,
+                        line,
+                    };
+                    self.unread.insert(session, unread);
                 }
             }
         }
@@ -437,6 +664,50 @@ impl Waits {
     /// How many inputs of the session had no room.
     pub fn lost(&self, session: SessionId) -> u64 {
         self.of.get(&session).map_or(0, Waiter::lost)
+    }
+
+    /// The first moment behind all that waits of the session, for an input that is posted. By its stamp alone it would go before the
+    /// one that opens the run, where the clock was set back.
+    pub fn behind(&self, session: SessionId) -> Option<Timestamp> {
+        let (last, _) = self.of.get(&session)?.left.last_key_value()?;
+        Timestamp::from_unix_millis(last.order.unix_millis() + 1).ok()
+    }
+
+    /// Whether an input with this stamp waits.
+    pub fn has(&self, stamp: &Stamp) -> bool {
+        (self.of.values()).any(|waiter| waiter.order_of(stamp).is_some())
+    }
+
+    /// The time by which the input of the session with this stamp goes to the log, where it waits.
+    pub fn order_of(&self, session: SessionId, stamp: &Stamp) -> Option<Timestamp> {
+        self.of.get(&session)?.order_of(stamp)
+    }
+
+    /// The sessions that wait and whose end is not among what is kept, for whoever lets go of those that are over: also of which
+    /// nothing was heard for long, and each whose file does not read.
+    pub fn unended(&self) -> BTreeSet<SessionId> {
+        let of = self.of.iter().filter(|(_, waiter)| !waiter.is_ended());
+        let of = of.map(|(session, _)| *session);
+        of.chain(self.unread.keys().copied()).collect()
+    }
+
+    /// The sessions that wait and may run now, each with the time at which it was heard last: whose end is not among what is
+    /// kept, and of which something was heard within the last hour. What the log holds of one is not looked at.
+    pub fn running(&mut self, now: Timestamp) -> BTreeMap<SessionId, Timestamp> {
+        let of = self.of.iter_mut();
+        of.filter_map(|(session, waiter)| Some((*session, waiter.runs(now)?)))
+            .collect()
+    }
+
+    /// The sessions of which a file does not read, each with the place of that file. Any of them may run.
+    pub fn unread(&self) -> impl Iterator<Item = (SessionId, &Path)> {
+        let unread = self.unread.iter();
+        unread.map(|(session, unread)| (*session, unread.file.as_path()))
+    }
+
+    /// Whether every folder of these files lists, so that no session waits of which nobody knows.
+    pub fn are_listed(&self) -> bool {
+        self.unlisted.is_empty()
     }
 
     /// Keeps `input` of a session of `harness` until its folder answers.
@@ -505,7 +776,7 @@ impl Waits {
             return Ok(Vec::new());
         };
         let (mut inputs, mut read) = (Vec::new(), 0);
-        for &(at, length) in waiter.left.values().take(most) {
+        for &Place { at, length, .. } in waiter.left.values().take(most) {
             read += length;
             if read > bytes && !inputs.is_empty() {
                 break;
@@ -523,8 +794,8 @@ impl Waits {
         Ok(inputs)
     }
 
-    /// Lets go of the inputs of the session with these stamps, which went to the log. With the last one the session waits
-    /// no more, and gives how many of its inputs were lost.
+    /// Lets go of the inputs of the session with these stamps, which went to the log: of two that bear one stamp the first goes by
+    /// it. With the last one the session waits no more, and gives how many of its inputs were lost.
     ///
     /// # Errors
     ///
@@ -534,8 +805,15 @@ impl Waits {
         let Some(waiter) = self.of.get_mut(&session) else {
             return Ok(None);
         };
-        for key in stamps.iter().map(key_of) {
-            if waiter.left.remove(&key).is_some() {
+        for stamp in stamps {
+            // They went in this order, so it is one of the first.
+            let key = waiter
+                .left
+                .keys()
+                .find(|key| key.stamp() == *stamp)
+                .copied();
+            if let Some(key) = key {
+                waiter.left.remove(&key);
                 waiter.went.insert(key);
             }
         }
@@ -548,30 +826,33 @@ impl Waits {
         Ok(Some(lost))
     }
 
-    /// Has the disk hold what was kept since the last time, for whoever removes the place where it stood before.
-    ///
-    /// # Errors
-    ///
-    /// Where the system does not say that it does, for the first of them: the others are held all the same. And where somebody
-    /// removed a file with what it held since the last time. That is said once, also where another call found it, and what the
-    /// file held counts as lost, also where it comes again.
-    pub fn sync(&mut self) -> io::Result<()> {
-        let mut synced = Ok(());
+    /// Has the disk hold what was kept since the last time, for whoever removes the place where it stood before. It gives what the
+    /// system does not say that it holds: that stays where it stood, and the rest is held all the same. What stood in a file that
+    /// somebody removed is among it once, where another call found that since the last time or where the file held what came since
+    /// then. It counts as lost, also where it comes again.
+    pub fn sync(&mut self) -> Unsynced {
         for waiter in self.of.values_mut().filter(|waiter| waiter.is_new) {
-            synced = synced.and(waiter.syncs(&mut self.gone));
+            let synced = waiter.syncs(&mut self.gone);
+            let Err(error) = synced else {
+                waiter.is_unsynced = false;
+                continue;
+            };
+            self.gone.takes(waiter);
+            if !std::mem::replace(&mut waiter.is_unsynced, true) {
+                self.gone.says.push(format!(
+                    "the disk may not hold {}, so what comes of its session stays where it came as well: {error}",
+                    waiter.file.display()
+                ));
+            }
         }
-        let gone = std::mem::take(&mut self.gone);
-        synced.and(gone.first().map_or(Ok(()), |file| {
-            let gone = format!("{} is gone, with what it held", file.display());
-            Err(io::Error::new(io::ErrorKind::NotFound, gone))
-        }))
+        std::mem::take(&mut self.gone)
     }
 
     /// The stamps of the inputs that stand in the files, those among them that went to the log. Those of a file that does not
     /// read now are not among them. So whoever forgets the stamps that are not here asks [`Waits::are_known`] first.
     pub fn stamps(&self) -> impl Iterator<Item = Stamp> + '_ {
         let keys = (self.of.values()).flat_map(|waiter| waiter.left.keys().chain(&waiter.went));
-        keys.map(|&(at, seed)| Stamp { at, seed })
+        keys.map(Key::stamp)
     }
 
     /// The sessions that wait, the one that waits longest first.
@@ -594,14 +875,68 @@ impl Waits {
 }
 
 impl Waiter {
+    /// The time by which the input with this stamp goes to the log, where it waits: that of the stamp or a later one.
+    fn order_of(&self, stamp: &Stamp) -> Option<Timestamp> {
+        let first = Key {
+            order: stamp.at,
+            seed: [0; SEED_BYTES],
+            at: Timestamp::MIN,
+            by_the_shim: false,
+        };
+        let mut from_there = self.left.range(first..).map(|(key, _)| key);
+        from_there
+            .find(|key| key.stamp() == *stamp)
+            .map(|key| key.order)
+    }
+
     /// The folder for which it waits and since when, where it waits for any.
     fn waits_for(&self) -> Option<(&Folder, Timestamp)> {
-        let oldest = self.oldest.as_ref().map(|((at, _), folder)| (folder, *at));
+        let oldest = self.oldest.as_ref().map(|(key, folder)| (folder, key.at));
         oldest.or_else(|| self.loss.as_ref().map(|loss| (&loss.folder, loss.since)))
     }
 
     fn lost(&self) -> u64 {
         self.loss.as_ref().map_or(0, |loss| loss.lost)
+    }
+
+    /// What the inputs that wait and those that were lost say of whether the session runs, each with its time.
+    fn heard(&self) -> impl Iterator<Item = (Timestamp, Life)> {
+        let kept = self.left.iter().map(|(key, place)| (key.at, place.life));
+        let lost = self.loss.iter().flat_map(|loss| &loss.heard);
+        kept.chain(lost.map(|&(life, at)| (at, life)))
+    }
+
+    /// Whether the session ended, by all that waits of it: an end stands where it did not go on after that.
+    fn is_ended(&self) -> bool {
+        let last = |of: Life| {
+            let said = self.heard().filter(|(_, life)| *life == of);
+            said.map(|(at, _)| at).max()
+        };
+        let ended = last(Life::Ended);
+        ended.is_some() && last(Life::GoesOn) <= ended
+    }
+
+    /// When the session was heard of last, where it may run now ([`Waits::running`]).
+    fn runs(&mut self, now: Timestamp) -> Option<Timestamp> {
+        if self.is_ended() {
+            return None;
+        }
+        // Some of it went to the log. What is left says nothing of whether it runs, and the log does.
+        if !self.went.is_empty() && self.heard().all(|(_, life)| life == Life::Unsaid) {
+            return None;
+        }
+        let times = self.heard().map(|(at, _)| at);
+        let last = times.filter(|at| !is_ahead(*at, now)).max();
+        if self.heard().any(|(at, _)| is_ahead(at, now)) {
+            self.ahead.get_or_insert(now);
+        } else {
+            self.ahead = None;
+        }
+        let last = last.max(self.ahead)?;
+        let is_quiet = now
+            .since(last)
+            .is_some_and(|gone| gone.as_millis() >= QUIET_FOR_MS);
+        (!is_quiet).then_some(last)
     }
 
     /// The file, or `None` where somebody removed it. One that is shorter than what was written is another.
@@ -614,7 +949,7 @@ impl Waiter {
     }
 
     /// Has the disk hold the file.
-    fn syncs(&mut self, gone: &mut Vec<PathBuf>) -> io::Result<()> {
+    fn syncs(&mut self, gone: &mut Unsynced) -> io::Result<()> {
         let Some(file) = self.opens()? else {
             return self.is_gone(gone);
         };
@@ -625,12 +960,16 @@ impl Waiter {
 
     /// The file is not there. What it held and did not go to the log counts as lost, and the next sync tells it by `gone`. Where it
     /// held no such input, as one that the daemon itself removed, there is nothing to tell.
-    fn is_gone(&mut self, gone: &mut Vec<PathBuf>) -> io::Result<()> {
+    fn is_gone(&mut self, gone: &mut Unsynced) -> io::Result<()> {
         let held = self.left.len() as u64;
-        if let Some(((since, _), folder)) = self.oldest.clone().filter(|_| held > 0) {
-            self.loses(held, &folder, since)?;
+        if let Some((oldest, folder)) = self.oldest.clone().filter(|_| held > 0) {
+            let heard = self.left.iter().map(|(key, place)| (key.at, place.life));
+            let heard: Vec<_> = heard.collect();
+            self.loses(held, &heard, (&folder, oldest.at))?;
+            gone.takes(self);
             self.left.clear();
-            gone.push(self.file.clone());
+            let file = self.file.display();
+            gone.says.push(format!("{file} is gone, with what it held"));
         }
         self.end = 0;
         self.went.clear();
@@ -644,17 +983,24 @@ impl Waiter {
         input: &Input,
         bounds: Bounds,
         of_others: u64,
-        gone: &mut Vec<PathBuf>,
+        gone: &mut Unsynced,
     ) -> io::Result<Kept> {
-        let key = key_of(&input.stamp);
-        if self.left.contains_key(&key) {
+        let key = Key::of(input);
+        // The shim of a hook brings it once more where the answer came too late, and says what it did. That is kept. The daemon
+        // answers one alike however often it is posted.
+        let by_the_shim = Key {
+            by_the_shim: true,
+            ..key
+        };
+        if self.left.contains_key(&key) || self.left.contains_key(&by_the_shim) {
             return Ok(Kept::Waits);
         }
         let frames = frames_of(input)?;
         let length = frames.len() as u64;
         let folder = folder_of(&input.said)?;
         if !bounds.hold(self.end + length, of_others) {
-            self.loses(1, &folder, input.stamp.at)?;
+            let heard = (input.stamp.at, input.said.life);
+            self.loses(1, &[heard], (&folder, input.stamp.at))?;
             return Ok(Kept::Lost);
         }
         let mut file = in_its_folder(&self.file, append_own)?;
@@ -676,11 +1022,13 @@ impl Waiter {
             return Err(error);
         }
         self.is_new = true;
+        self.ahead = None;
         if self.left.is_empty() && self.went.is_empty() {
             // The file holds none of those from before, so none of them opens the run.
             self.oldest = None;
         }
-        self.left.insert(key, (self.end, length));
+        let (at, life) = (self.end, input.said.life);
+        self.left.insert(key, Place { at, length, life });
         self.end += length;
         self.names(key, folder);
         Ok(Kept::Waits)
@@ -738,14 +1086,24 @@ impl Waiter {
         }
     }
 
-    /// Counts `more` inputs as lost, the first of which named `folder` at `since`.
-    fn loses(&mut self, more: u64, folder: &Folder, since: Timestamp) -> io::Result<()> {
+    /// Counts `more` inputs as lost, of which `heard` is what each said of its session, and the first of which named `folder` at
+    /// `since`.
+    fn loses(
+        &mut self,
+        more: u64,
+        heard: &[(Timestamp, Life)],
+        (folder, since): (&Folder, Timestamp),
+    ) -> io::Result<()> {
         let mut loss = self.loss.clone().unwrap_or_else(|| Loss {
             lost: 0,
             folder: folder.clone(),
             since,
+            heard: Vec::new(),
         });
         loss.lost += more;
+        for one in heard {
+            loss.hears(*one);
+        }
         let text = serde_json::to_vec(&loss)?;
         in_its_folder(&self.file.with_extension(LOST), |file| {
             write_own(file, &text)
@@ -862,9 +1220,15 @@ fn folder_of(said: &Said) -> io::Result<Folder> {
 
 /// The session of `file` as an earlier daemon left it, with nothing where it left none, and how many bytes of the file hold no
 /// input that this build reads.
-fn earlier(harness: &str, file: PathBuf) -> io::Result<(Waiter, u64)> {
-    let loss = there(read_own(&file.with_extension(LOST), LOSS_MOST))?;
-    let bytes = there(read_own(&file, READ_MOST))?;
+fn earlier(harness: &str, file: PathBuf) -> Result<(Waiter, u64), NotRead> {
+    let read = |file: &Path, most| {
+        there(read_own(file, most)).map_err(|error| NotRead {
+            file: file.to_owned(),
+            error,
+        })
+    };
+    let loss = read(&file.with_extension(LOST), LOSS_MOST)?;
+    let bytes = read(&file, READ_MOST)?;
     let mut waiter = Waiter {
         harness: harness.to_owned(),
         file,
@@ -876,6 +1240,8 @@ fn earlier(harness: &str, file: PathBuf) -> io::Result<(Waiter, u64)> {
         // One that does not read counts from nothing.
         loss: loss.and_then(|text| serde_json::from_slice(&text).ok()),
         is_new: bytes.is_some(),
+        is_unsynced: false,
+        ahead: None,
     };
     let bytes = bytes.unwrap_or_default();
     let (mut at, mut passed) = (0, 0);
@@ -886,11 +1252,17 @@ fn earlier(harness: &str, file: PathBuf) -> io::Result<(Waiter, u64)> {
             at += next;
             continue;
         };
-        let input = input.filter(|one| one.said.events().is_ok());
+        let reads = |said: &Said| said.decided().is_ok() && said.secrets().is_ok();
+        let input = input.filter(|one| reads(&one.said));
         let folder = input.as_ref().and_then(|one| folder_of(&one.said).ok());
         if let (Some(input), Some(folder)) = (input, folder) {
-            let key = key_of(&input.stamp);
-            waiter.left.insert(key, (at as u64, length as u64));
+            let key = Key::of(&input);
+            let place = Place {
+                at: at as u64,
+                length: length as u64,
+                life: input.said.life,
+            };
+            waiter.left.insert(key, place);
             waiter.names(key, folder);
         } else {
             passed += length as u64;

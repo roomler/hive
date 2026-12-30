@@ -50,7 +50,8 @@ impl Daemon {
         let (hub, writer) = hub_at(&clock);
         let case = Case::with([SHOP, TILL]);
         if by_the_picture {
-            lock(&hub).go_by(&case.picture);
+            let (waits, _) = Waits::open(home.folder(), BOUNDS);
+            lock(&hub).go_by(&case.picture, waits);
         }
         lock(&hub).resolve_on(Arc::clone(&case.disk) as _);
         lock(&hub).declare(Arc::new(Lists));

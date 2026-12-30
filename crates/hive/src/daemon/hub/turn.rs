@@ -15,8 +15,8 @@
 //! 3. the hub.
 //! 4. the projections.
 //! 5. the rows that wait for the writer and the screen of the keys (`fold.rs`), the hooks that wait for a
-//!    session that comes back (`fold/line.rs`), what is known of the disk and what was left for it
-//!    (`waiting.rs`), and the records of the
+//!    session that comes back (`fold/line.rs`), the sessions that wait for their folder with what is known
+//!    of the disk (`waiting.rs`), and the records of the
 //!    takes, the twins and the answers and the watch of the harnesses, each of which a job takes for
 //!    a moment and waits for nothing under it. The scheduler too, which only who has the turn takes.
 //!

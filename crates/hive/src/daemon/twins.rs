@@ -38,6 +38,14 @@
 //! An input is the twin of one other and of no more: the second takes the first out of the record.
 //! So where an agent starts twice within the bound, each start is kept once.
 //!
+//! # Where the session waits
+//!
+//! Where the folder of its session gives no answer an input waits (`hub/waiting.rs`), and so does its twin. The hub looks for
+//! the twin of such an input twice: as it comes, for the answer that both get, and as it goes to the log, for what is
+//! written ([`Twins::found_in_the_log`]). One that waits is known here since it came. What is told of the secrets in both lies
+//! beside the one that came first, and goes to the log with it, also behind the other. One that found no room to wait is not
+//! known here: nothing of it comes to the log, so what the other says counts by itself.
+//!
 //! # What stays twice
 //!
 //! An input of another point has no id of its own: `PermissionRequest` names no call, and a prompt
@@ -143,12 +151,17 @@ impl Name {
     }
 }
 
-/// An input that the hub took, whose twin has not come.
+/// An input that the hub took, whose twin has not come. One that waits for the folder of its session looks for its own twice: as it
+/// comes, for its answer, and as it goes to the log behind all that came before it (`waits.rs`).
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Took {
     name: Name,
     door: Door,
     stamp: Stamp,
+    /// Whether it waits, so that the log does not hold it yet.
+    waits: bool,
+    /// Whether its twin came, and waits.
+    is_found: bool,
 }
 
 /// The twin of an input.
@@ -160,33 +173,99 @@ pub struct Twin {
     pub same: bool,
 }
 
+impl Took {
+    /// It, as the twin of an input that names `name`.
+    fn twin_of(&self, name: &Name) -> Twin {
+        Twin {
+            stamp: self.stamp,
+            same: self.name.says == name.says,
+        }
+    }
+}
+
 /// The inputs that the hub took of late and whose twins have not come (the module doc).
 #[derive(Default, Debug)]
-pub struct Twins(VecDeque<Took>);
+pub struct Twins(VecDeque<Took>, Option<Took>);
 
 impl Twins {
     /// The twin that the hub took of the input that names `name`, came through `door`
     /// and has the stamp `stamp`, or `None` where it took none. The twin is then found, and is the
     /// twin of no other.
     pub fn found(&mut self, name: &Name, door: Door, stamp: &Stamp) -> Option<Twin> {
-        let at = self.0.iter().position(|took| {
-            took.name.names(name)
+        let at = self.position((name, door, stamp), |took| !took.is_found)?;
+        let took = if self.0[at].waits {
+            self.0[at].is_found = true;
+            self.0[at].clone()
+        } else {
+            self.0.remove(at)?
+        };
+        let twin = took.twin_of(name);
+        self.1 = Some(took);
+        Some(twin)
+    }
+
+    /// The same, for an input that waited and goes to the log now. What waits still came behind it.
+    pub fn found_in_the_log(&mut self, name: &Name, door: Door, stamp: &Stamp) -> Option<Twin> {
+        let at = self.position((name, door, stamp), |took| !took.waits)?;
+        self.0.remove(at).map(|took| took.twin_of(name))
+    }
+
+    fn position(
+        &self,
+        (name, door, stamp): (&Name, Door, &Stamp),
+        is_one: impl Fn(&Took) -> bool,
+    ) -> Option<usize> {
+        self.0.iter().position(|took| {
+            is_one(took)
+                && took.name.names(name)
                 && (took.door != door || name.is_of_one_firing())
                 && took.stamp != *stamp
                 && apart(&took.stamp, stamp) <= WITHIN_MS
-        });
-        self.0.remove(at?).map(|took| Twin {
-            stamp: took.stamp,
-            same: took.name.says == name.says,
         })
     }
 
-    /// The hub took the input that names `name`, came through `door` and has the stamp `stamp`.
+    /// The input for which the twin of the stamp `stamp` was found last waits. A twin in the log stands here for it until it goes
+    /// there too.
+    pub fn back(&mut self, stamp: &Stamp) {
+        if let Some(took) = self.1.take_if(|took| took.stamp == *stamp && !took.waits) {
+            self.holds(Took {
+                is_found: true,
+                ..took
+            });
+        }
+    }
+
+    /// The log holds the input that names `name`, came through `door` and has the stamp `stamp`.
     pub fn take(&mut self, name: Name, door: Door, stamp: Stamp) {
+        // One that waited is known here since it came.
+        let is_it = |took: &Took| took.waits && took.stamp == stamp;
+        let waited = self.0.iter().position(is_it);
+        let waited = waited.and_then(|at| self.0.remove(at));
+        self.holds(Took {
+            name,
+            door,
+            stamp,
+            waits: false,
+            is_found: waited.is_some_and(|took| took.is_found),
+        });
+    }
+
+    /// The hub keeps that input until the folder of its session answers.
+    pub fn waits(&mut self, name: Name, door: Door, stamp: Stamp) {
+        self.holds(Took {
+            name,
+            door,
+            stamp,
+            waits: true,
+            is_found: false,
+        });
+    }
+
+    fn holds(&mut self, took: Took) {
         if self.0.len() >= MOST {
             self.0.pop_front();
         }
-        self.0.push_back(Took { name, door, stamp });
+        self.0.push_back(took);
     }
 
     /// The input of the stamp `stamp` was not kept, so it is no twin of any other.

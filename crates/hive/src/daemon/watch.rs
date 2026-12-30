@@ -355,6 +355,7 @@ use super::diagnostics::Diagnostics;
 use super::harness::{self, Role};
 use super::launched::keeper;
 use super::sources::{self, Process, Seen, Shown};
+use super::spool::Named;
 
 mod keepers;
 mod kept;
@@ -768,6 +769,19 @@ impl Watched {
             Seen::Gone | Seen::Unanswered => false,
         };
         if is_another { Seen::Gone } else { seen }
+    }
+
+    /// The process `called` as the frame of a hook names it, so that it is known later as well, when its id may be that of
+    /// another one. Nothing where the system does not say now which one it is.
+    pub fn framed(&self, called: Called) -> Option<Named> {
+        match (called.made, self.seen(called)) {
+            (Some((made, boot)), _) => {
+                let id = called.id;
+                Some(Named::One(Process { id, made }, boot))
+            }
+            (None, Seen::Runs(process)) => Some(Named::One(process, keeper::boot())),
+            (None, _) => None,
+        }
     }
 
     /// Watches the process `called` for each of `sessions`, as a hook fired at `fired` named it, and as

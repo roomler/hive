@@ -90,6 +90,12 @@ impl Why {
         matches!(self.kind, Kind::Of(Way::IsNotThere | Way::LeadsToNothing))
     }
 
+    /// Whether nobody waits for good. Nothing is there, or the disk gives an error of which nobody knows whether an answer comes
+    /// behind it, as a broken one does. The folder may come back, and it may be gone.
+    pub fn has_an_end(&self) -> bool {
+        self.leads_to_nothing() || self.is_unruled()
+    }
+
     /// Whether that is so at the end of a link.
     pub(super) fn is_behind_a_link(&self) -> bool {
         self.kind == Kind::Of(Way::LeadsToNothing)
@@ -154,17 +160,18 @@ impl std::fmt::Display for Why {
 
 impl std::error::Error for Why {}
 
-/// The folder that a session reports as its own, by its hook or in its transcript, and no other one: none that a file names for
-/// anything else or a repository holds, and none below it.
+/// The folder that a session reports as its own, by its hook, by the stream of a harness that Hive launched or in its transcript,
+/// and no other one: none that a file names for anything else or a repository holds, and none below it.
 ///
 /// Its program runs there already, or ran there. So where the picture may not judge the way to it, or a link of a repository
 /// leads it to another machine, the search of the ingest is made for it as the text has it, by a reader and at the end of its
 /// reading. The session has the project, the checkout and the folder of that search then. So it is where the folder is there and
-/// its driver gives no final path of it, and where a file of git in it names something behind a link that leads to nothing: the
-/// disk answered, and says no more later.
+/// its driver gives no final path of it, where a file of git in it names something behind a link that leads to nothing, and where
+/// the disk gives an error of the device at such a file: the disk answered, and says no more later.
 ///
 /// **By a hook,** where the way to the folder itself leads to nothing, a checkout that this search finds is there all the same,
-/// and without one the drive may be away. That session waits, but not for good ([`Why::leads_to_nothing`]).
+/// and without one the drive may be away. That session waits, but not for good ([`Why::has_an_end`]). So it is with an error of
+/// which no rule knows anything, at the folder itself.
 ///
 /// **In a transcript,** somebody else may have written the file. So the search is the one of the ingest for a folder that a file
 /// names (`Resolve::resolve_named`), which asks no other machine for it than that of the file. It is made as well where the

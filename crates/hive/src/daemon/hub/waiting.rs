@@ -1,9 +1,12 @@
-//! What the jobs of the hub do with a file whose folder gives no answer.
+//! What the jobs of the hub do with a session whose folder gives no answer (`waits.rs`).
 //!
-//! Each line of a transcript names the folder of its session. The job that takes the lines asks no disk for it: it goes by what
-//! was read last (`picture.rs`). Where nobody knows the folder of a session whose run it would open, the lines are left where
-//! they are, and the part that read them hands them again. A session that the log holds already waits for no folder that gives no
-//! answer: its run has its project, and only the record of that folder is left to a later line, where one comes.
+//! A job of the writer asks no disk. It goes by what was read last (`picture.rs`), and where nobody knows the folder of a
+//! session whose run it would open, the input waits in the place of the log. What is decided of it is decided before, as
+//! ever, so whoever asked has an answer. A session that the log holds already waits for nothing: its run has its project,
+//! and only the record of a folder that nobody knows is left to a later input, where one comes.
+//!
+//! Each line of a transcript names the folder of its session as well. Where nobody knows it, the lines are left where they are,
+//! and the part that read them hands them again.
 //!
 //! **The first file of a session that is left opens its run.** The transcripts of the workers of a session name it too, and each
 //! its own folder, and the run is filed by the folder of whichever is taken first. So while something of a session is left that
@@ -23,6 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::io;
 use std::sync::{Arc, Mutex};
 
 use hive_core::event::Event;
@@ -32,8 +36,11 @@ use hive_store::contract::StoreError;
 use hive_store::ingest::Seen;
 use hive_store::projections::tree::Tree;
 
-use super::super::picture::{NotRead, Picture};
+use super::super::diagnostics::Diagnostics;
+use super::super::picture::{NotRead, Picture, Reported};
+use super::super::stamp::Stamp;
 use super::super::through::JobDoor;
+use super::super::waits::{Input, Kept, Life, Waits};
 use super::{Viewed, lock};
 use crate::import::importer::HEAD_TICKS;
 
@@ -47,12 +54,16 @@ const FORGOTTEN_AFTER: u64 = 5 * HEAD_TICKS;
 /// that is gone for longer than an hour of such ticks.
 const CUT_SHORT: u64 = 12;
 
-/// What the jobs know of the disk in the place of asking it, and what was left for it.
+/// The sessions that wait, as the jobs hold them, and what they know of the disk.
 #[derive(Clone)]
 pub(super) struct Folders {
     pub(super) picture: Picture,
+    pub(super) waits: Arc<Mutex<Waits>>,
+    pub(super) said: Diagnostics,
     /// What was left of the files that the parts read ([`InItsJob::leaves`]).
     left: Arc<Mutex<AllLeft>>,
+    /// The sessions of which the person was told that what comes of them is not kept now.
+    unkept: Arc<Mutex<BTreeSet<SessionId>>>,
 }
 
 /// All that was left, and what the looks of the importer count.
@@ -289,6 +300,12 @@ impl Of<'_> {
         self.through.placed(here(seen, self.node)?).err()
     }
 
+    /// The folder of a session as its input named it.
+    fn named(&self, seen: &Seen) -> Option<String> {
+        let folder = self.through.real(here(seen, self.node)?);
+        Some(folder.as_str().to_owned())
+    }
+
     /// Whether the log holds what the disk said of the folder of the session, which it is told once.
     fn is_recorded(&self, seen: &Seen) -> bool {
         let workspace = seen.folder.as_ref().map(|(_, workspace)| *workspace);
@@ -317,7 +334,7 @@ pub(in crate::daemon) struct Later;
 
 impl std::fmt::Display for Later {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("no answer came yet for the folder of a session in it")
+        f.write_str("a session in it waits for its folder, or no answer came yet for that one")
     }
 }
 
@@ -348,11 +365,12 @@ impl InItsJob {
         }
     }
 
-    /// Makes `seen`, the sessions of what a part read in a file, fit for the ingest.
+    /// Makes `seen`, the sessions of what a part read in a file, fit for the ingest. A session that waits keeps its file waiting
+    /// too: taken before its hooks, the lines would open its run without a project.
     ///
     /// # Errors
     ///
-    /// [`Later`], where no answer came yet for the folder of one that the log does not hold. A folder
+    /// [`Later`], where one of them waits, or no answer came yet for the folder of one that the log does not hold. A folder
     /// that the log does not hold is waited for too, but only while it may answer at once: that of a session which goes on
     /// may be named by no later line. Or another file was left before which opens the run of one.
     pub(super) fn leaves(
@@ -381,12 +399,135 @@ impl InItsJob {
     }
 }
 
+/// Why what came of a session that waits could not be kept now, as its file does not read or is not written. Whoever brought it
+/// brings it again, and no other session waits for that.
+#[derive(Debug)]
+pub(in crate::daemon) struct NotKept(io::Error);
+
+impl std::fmt::Display for NotKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "what comes of a session that waits is not kept now: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NotKept {}
+
+/// Whether `error` is that of a job which could not keep what came of a session that waits.
+pub(super) fn is_not_kept(error: &StoreError) -> bool {
+    use std::error::Error as _;
+    error.source().is_some_and(|why| why.is::<NotKept>())
+}
+
 impl Folders {
-    pub(super) fn new(picture: Picture) -> Self {
+    pub(super) fn new(picture: Picture, waits: Waits, said: Diagnostics) -> Self {
         Self {
             picture,
+            waits: Arc::new(Mutex::new(waits)),
+            said,
             left: Arc::default(),
+            unkept: Arc::default(),
         }
+    }
+
+    /// Whether the disk says of the folder for which a session waits what gives its wait an end (`waits.rs`).
+    fn has_an_end(&self, folder: &str) -> bool {
+        let folder = Folder::new(folder.to_owned()).map(Reported::by_a_hook);
+        let known = folder.map(|folder| self.picture.reported(&folder));
+        matches!(known, Ok(Err(NotRead { why: Some(why), .. })) if why.has_an_end())
+    }
+
+    /// Keeps an input of a session that waits. One whose wait has an end loses nothing, and one that is posted goes behind what waits
+    /// already, as it would in the log. One that comes again keeps its place.
+    fn keeps_one(
+        &self,
+        waits: &mut Waits,
+        (harness, session): (&str, SessionId),
+        mut input: Input,
+    ) -> Result<Kept, StoreError> {
+        let behind = |own| {
+            let behind = waits.behind(session);
+            behind.map_or(own, |behind| behind.max(own))
+        };
+        let kept = waits.order_of(session, &input.stamp);
+        input.said.order = kept.or(input.said.order.map(behind));
+        let input = &input;
+        let waits_for = waits.folder_of(session);
+        let has_an_end = self.has_an_end(waits_for.as_ref().unwrap_or(&input.said.folder));
+        let kept = if has_an_end {
+            waits.keep_past_the_bound((harness, session), input)
+        } else {
+            waits.keep((harness, session), input)
+        };
+        if waits_for.is_none() && matches!(kept, Ok(Kept::Waits)) {
+            self.said.say(if has_an_end {
+                format!(
+                    "hive daemon: nothing is at the folder of session {session}, or its disk is broken. It may come back, so what comes of it waits for a day at most"
+                )
+            } else {
+                format!(
+                    "hive daemon: the folder of session {session} gives no answer, so what comes of it waits and goes to the log once the folder answers"
+                )
+            });
+        }
+        let mut unkept = lock(&self.unkept);
+        let Err(error) = kept else {
+            unkept.remove(&session);
+            return kept.map_err(StoreError::new);
+        };
+        if unkept.insert(session) {
+            self.said.say(format!(
+                "hive daemon: what comes of session {session}, which waits for its folder, is not kept now and is brought again: {error}"
+            ));
+        }
+        Err(StoreError::new(NotKept(error)))
+    }
+
+    /// Has the input of the sessions `seen` wait, where one of them does, and gives what became of it. `input` makes it, with the
+    /// folder that it names, and that for which its session waits where it names none. Where it is `None` the session goes on, and a
+    /// folder that nobody knows is taken out of `seen`.
+    ///
+    /// # Errors
+    ///
+    /// Where it could not be kept. Whoever brought it brings it again.
+    pub(super) fn keeps(
+        &self,
+        harness: &str,
+        seen: &mut [Seen],
+        of: &Of<'_>,
+        input: impl FnOnce(String) -> Result<Input, StoreError>,
+    ) -> Result<Option<Kept>, StoreError> {
+        let mut waits = lock(&self.waits);
+        let waits_for = seen.iter().find_map(|one| {
+            // What came before it waits still, whatever is known of the folder by now.
+            if let Some(folder) = waits.folder_of(one.session) {
+                return Some((one.session, of.named(one).unwrap_or(folder)));
+            }
+            of.unknown(one).filter(|_| !of.is_filed(one.session))?;
+            Some((one.session, of.named(one)?))
+        });
+        let Some((session, folder)) = waits_for else {
+            drop(waits);
+            goes_on(seen, of);
+            return Ok(None);
+        };
+        let kept = self.keeps_one(&mut waits, (harness, session), input(folder)?)?;
+        let lost = waits.lost(session);
+        drop(waits);
+        if lost == 1 && kept == Kept::Lost {
+            self.said.say(format!(
+                "hive daemon: session {session} waits for its folder and has no more room, so what comes of it now is lost"
+            ));
+        }
+        Ok(Some(kept))
+    }
+
+    /// Whether an input with this stamp waits.
+    pub(super) fn has(&self, stamp: &Stamp) -> bool {
+        lock(&self.waits).has(stamp)
     }
 
     /// Notes that the importer looked at its transcripts, and whether that look was cut short.
@@ -403,8 +544,12 @@ impl Folders {
         of: &Of<'_>,
         filed: &[SessionId],
     ) -> bool {
+        let waits = lock(&self.waits);
         let is_left = |one: &&Seen| {
             let is_known = of.unknown(one).is_none();
+            if waits.holds(one.session) {
+                return true;
+            }
             if of.is_filed(one.session) || filed.contains(&one.session) {
                 !is_known && !of.is_recorded(one) && !of.is_silent(one)
             } else {
@@ -412,6 +557,32 @@ impl Folders {
             }
         };
         seen.iter().filter(is_left).count() > 0
+    }
+
+    /// Takes the events of each session that waits out of a body of telemetry, which names no folder and would open its
+    /// run without one. `input` makes the body wait with the session, by the folder for which it waits and what the body says of it.
+    ///
+    /// # Errors
+    ///
+    /// Where the body could not be kept.
+    pub(super) fn keeps_telemetry(
+        &self,
+        harness: &str,
+        events: &mut Vec<Event>,
+        input: impl Fn(String, Life) -> Input,
+    ) -> Result<(), StoreError> {
+        let mut waits = lock(&self.waits);
+        let sessions: BTreeSet<_> = events.iter().filter_map(|event| event.session).collect();
+        for session in sessions {
+            let Some(folder) = waits.folder_of(session) else {
+                continue;
+            };
+            let of_it = events.iter().filter(|event| event.session == Some(session));
+            let input = input(folder, Life::of(of_it));
+            self.keeps_one(&mut waits, (harness, session), input)?;
+            events.retain(|event| event.session != Some(session));
+        }
+        Ok(())
     }
 }
 

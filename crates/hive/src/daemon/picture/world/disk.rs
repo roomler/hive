@@ -19,7 +19,7 @@
 //! each beside the file that names it. For the folder that a session reports, and for no other, it is asked so also where no
 //! walk ends ([`Steps::searched_by_its_text`]): of a name that nobody may look at, or a link that nobody reads, only the system
 //! says where it leads. What it says of a folder that is there counts as well where its driver gives no final path, or where a
-//! file of git in it leads to nothing.
+//! file of git in it leads to nothing or does not read, as on a broken disk.
 //!
 //! The folder that a session has in its transcript is one of those, and no other path in that file is. The ingest asks for it
 //! beside the file, and also where the system gave up on the way, as for a worktree whose repository lies on a share that is
@@ -300,7 +300,7 @@ impl Steps<'_> {
             return given.flatten().ok_or_else(|| why.clone());
         }
         let is_nowhere = why.is_behind_a_link();
-        if !(is_nowhere || why.is_unjudged()) {
+        if !(is_nowhere || why.is_unjudged() || why.is_unruled()) {
             return Err(why.clone());
         }
         let given = places.resolve(folder.folder());
