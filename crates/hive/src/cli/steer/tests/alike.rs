@@ -234,3 +234,10 @@ fn the_panel_of_the_terminal_ui_and_the_command_take_the_same_options_of_a_permi
         assert_eq!(sent, *taken, "{case}: the command");
     }
 }
+
+/// The form of the terminal UI leaves out the project for unfiled work by the path that the daemon gives it.
+#[test]
+fn the_form_knows_the_project_for_unfiled_work_by_the_name_that_the_daemon_gives_it() {
+    let given = crate::daemon::hub::UNFILED;
+    assert_eq!(hive_tui::actions::start::UNFILED, given);
+}

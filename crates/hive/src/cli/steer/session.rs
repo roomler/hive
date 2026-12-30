@@ -7,8 +7,9 @@
 //!    version with 5, before anything is asked of the person.
 //!    A daemon of a later revision is said on the standard error, and an answer of it that does not
 //!    read ends with 5.
-//! 2. The word names one session, as it does for every command (`crate::cli::look::named`): a word
-//!    that names none ends the command with 4, and one that fits several lists them and ends with 2.
+//! 2. The word names one session, as it does for every command (`crate::cli::look::named`), and also one that
+//!    Hive launched and that has not started yet ([`session_of`]): a word that names none ends the command with 4,
+//!    and one that fits several lists them and ends with 2.
 //! 3. A stop asks once more, unless `--yes` gives the answer: the question goes to the standard
 //!    error, and one line of the standard input answers it. `y` or `yes`, in any case, stops; any
 //!    other line, and an input that ends or fails before the end of a line, leaves the session as
@@ -28,6 +29,7 @@
 //!
 //! The command line reads no clock: what it says comes from the daemon's answer.
 
+use std::fmt::Write as _;
 use std::io::{self, Read};
 
 use hive_api::contract::command::Accepted;
@@ -39,7 +41,9 @@ use crate::cli::client::{
     Answered, Api, Client, Commanded, NoPort, NotTheDaemon, NothingListens, Silent, WAIT,
 };
 use crate::cli::code::Code;
-use crate::cli::look::{self, Fault, Look, named};
+use crate::cli::look::named::{self, LEAST, Not};
+use crate::cli::look::{self, Fault, Look};
+use crate::cli::out::text::printable;
 use crate::cli::words::Call;
 
 /// An action on one session.
@@ -136,24 +140,127 @@ pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, action: Action) -> Code
         let _ = writeln!(call.errors, "{command}: {newer}");
     }
     let word = call.parsed.one("<session>").unwrap_or_default();
-    let session = match named::session(&look, word) {
+    let is_yes = action.asks() && call.parsed.flag("--yes");
+    let session = match session_of(call, &look, word, is_yes) {
         Ok(session) => session,
         Err(not) => return not.said(call),
     };
-    if action.asks() && !call.parsed.flag("--yes") && !confirmed(call, &question(session)) {
+    if action.asks() && !is_yes && !confirmed(call, &question(session)) {
         let command = call.command();
         let _ = writeln!(call.errors, "{command}: {KEPT}");
         return Code::Failed;
     }
     let commanded = daemon.command(&action.target(session), b"");
     let took = judged(action.route(), commanded, newer.is_some());
-    if took.as_ref().is_err_and(NotTaken::is_not_found) && is_starting(&look, session) {
-        let command = call.command();
-        let _ = writeln!(call.errors, "{command}: {}", starting(session));
-        return Code::Failed;
+    if let Some(code) = said_starting(call, &look, session, &took) {
+        return code;
     }
     // A second stop or pause does nothing more, so nothing is said of one that may stand.
     told(call, took, None, |accepted| action.done(session, accepted))
+}
+
+/// The session that `word` names, as it does for every command ([`named::session`]), and beside those that the
+/// lists hold one that Hive launched and that has not started yet: no list holds it, and the daemon names it among
+/// those that it launched.
+///
+/// Where the daemon does not say which these are, or not that it knows all, another one may fit and nobody can tell.
+/// The command says so ([`NOT_ALL`]), and the person sees the session before it is reached. With `is_yes` no question
+/// shows it to them, so the word is refused then.
+///
+/// An id begins with the time at which it was made, so two sessions that were launched together begin alike. A word
+/// that fits one of a list and another of these takes neither.
+pub(super) fn session_of(
+    call: &mut Call<'_, '_>,
+    look: &Look<'_>,
+    word: &str,
+    is_yes: bool,
+) -> Result<SessionId, Not> {
+    let listed = named::session(look, word);
+    let one = match &listed {
+        Ok(one) => Some(*one),
+        Err(Not::Named(_, Code::NotThere)) => None,
+        Err(_) => return listed,
+    };
+    if !is_part_of_id(word) {
+        return listed;
+    }
+    let said = all::stands(look);
+    let knows_all = matches!(&said, Ok(said) if said.unknown().is_none());
+    let launched = said.and_then(|said| all::launched(look, &said));
+    let may_be_another = !knows_all || launched.is_err();
+    let launched = launched.unwrap_or_default();
+    let part = word.to_ascii_lowercase();
+    let mut fits: Vec<SessionId> = (launched.into_iter())
+        .filter(|session| {
+            let id = session.to_string();
+            id.starts_with(&part) || id.ends_with(&part)
+        })
+        .chain(one)
+        .collect();
+    fits.sort_unstable();
+    fits.dedup();
+    if may_be_another && is_yes && fits.len() == 1 {
+        return Err(Not::Named(guessed(word), Code::Words));
+    }
+    if may_be_another && fits.len() < 2 {
+        let command = call.command();
+        let _ = writeln!(call.errors, "{command}: {NOT_ALL}");
+    }
+    match fits.as_slice() {
+        [] => listed,
+        [one] => Ok(*one),
+        fits => Err(Not::Named(several(word, fits), Code::Words)),
+    }
+}
+
+/// Whether `word` may be the start or the end of an id and is no whole one, as a name of a session is not.
+fn is_part_of_id(word: &str) -> bool {
+    let is_of_id = |letter: u8| letter.is_ascii_hexdigit() || letter == b'-';
+    (LEAST..ID_LEN).contains(&word.len()) && word.bytes().all(is_of_id)
+}
+
+/// How many characters a whole id has.
+const ID_LEN: usize = 36;
+
+/// What is said of a word that is a part of an id, where one that has not started may have the same part and nobody
+/// can tell.
+pub const NOT_ALL: &str = "The daemon does not say all the sessions that it launched, so one that has not started yet may fit the word.";
+
+/// What is said of such a word where `--yes` leaves out the question that would show the session.
+pub fn guessed(word: &str) -> String {
+    format!(
+        "{NOT_ALL} So \"{}\" is not taken with --yes. Name the session by its whole id.",
+        printable(word)
+    )
+}
+
+/// What is said where `word` fits each of `fits`, of which one at least has not started yet.
+fn several(word: &str, fits: &[SessionId]) -> String {
+    let mut said = format!(
+        "\"{}\" fits {} sessions, and none is taken. Name one by its id:",
+        printable(word),
+        fits.len()
+    );
+    for one in fits {
+        let _ = write!(said, "\n  {one}");
+    }
+    said
+}
+
+/// Says that `session` is just being started, where that is why the daemon did not take the command, and gives the
+/// code that the command ends with.
+pub(super) fn said_starting(
+    call: &mut Call<'_, '_>,
+    look: &Look<'_>,
+    session: SessionId,
+    took: &Result<Accepted, NotTaken>,
+) -> Option<Code> {
+    if !(took.as_ref().is_err_and(NotTaken::is_not_found) && is_starting(look, session)) {
+        return None;
+    }
+    let command = call.command();
+    let _ = writeln!(call.errors, "{command}: {}", starting(session));
+    Some(Code::Failed)
 }
 
 /// Whether the daemon names `session` among those that it launched and that may run, though it knew none of that id as
@@ -224,7 +331,7 @@ pub(super) fn sent(
 }
 
 /// Says `took`, what became of a command, as [`sent`] does.
-fn told(
+pub(super) fn told(
     call: &mut Call<'_, '_>,
     took: Result<Accepted, NotTaken>,
     may_stand: Option<&str>,

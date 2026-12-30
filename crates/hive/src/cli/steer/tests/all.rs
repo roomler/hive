@@ -1,5 +1,6 @@
 //! `hive steer stop --all` against a daemon of a unit test: which sessions it names, what it asks, what it
-//! sends, how long it looks for the ends, and what it says of each.
+//! sends, how long it looks for the ends, and what it says of each. And how a command on one session finds one
+//! that Hive launched and that has not started yet, by its short id.
 
 use std::cell::{Cell, RefCell};
 use std::io;
@@ -11,8 +12,10 @@ use serde_json::{Value, json};
 use super::super::all::{
     self, ENDS_WITHIN, KEPT, NONE, NOT_ASKED, NOT_KNOWN, STARTS_WITHIN, STEER_IS_OFF, question,
 };
-use super::super::session::{Action, Daemon, act, starting};
+use super::super::launch::prompt;
+use super::super::session::{self, Action, Daemon, NOT_ALL, act, starting};
 use super::super::switch::RUNS_UNKNOWN;
+use super::launching::called;
 use super::{EVENT, Ran, Stub, Then};
 use crate::cli::client::{Answered, Api, Commanded};
 use crate::cli::code::Code;
@@ -520,4 +523,133 @@ fn a_stop_of_one_that_is_just_being_launched_says_so() {
         assert_eq!(says, is_starting, "{}", ran.errors);
         assert_eq!(ran.errors.lines().count(), 1, "{}", ran.errors);
     }
+}
+
+/// One that was launched and that no list of sessions holds yet.
+const NEW: &str = "019af463-90aa-7abc-8203-0a0b0c0d0e0f";
+
+/// Three sessions that started, with one more that the daemon launched and that has not started.
+fn with_a_new_one() -> Of {
+    let mut daemon = of(&[&[1, 2]]);
+    daemon.lists[0].push(NEW.parse().expect("an id"));
+    daemon
+}
+
+#[test]
+fn a_session_that_has_not_started_is_found_by_its_short_id() {
+    let asks = session::question(NEW.parse().expect("an id"));
+    for word in ["0c0d0e0f", "0C0D0E0F", "019af463-90aa", NEW] {
+        let daemon = with_a_new_one();
+        let stopped = ran(&daemon, &[word], b"yes\n", true);
+        assert_eq!(stopped.code, Code::Done, "{word}: {}", stopped.errors);
+        assert!(stopped.errors.starts_with(&asks), "{}", stopped.errors);
+        let words = ["steer", "prompt", word, "Go on."];
+        let prompted = called(Path::new("home"), &words, &b""[..], |call| {
+            prompt(call, &daemon)
+        });
+        assert_eq!(prompted.code, Code::Done, "{word}: {}", prompted.errors);
+        let sent = ["stop", "prompt"].map(|last| format!("/v1/sessions/{NEW}/{last}"));
+        assert_eq!(*daemon.asked.borrow(), sent, "{word}");
+    }
+    // A part of an id that no surface shows is none, and so is every word where the daemon does not say what it
+    // launched.
+    for (word, unread_from) in [("c0d0e0f", usize::MAX), ("0c0d0e0f", 0)] {
+        let mut daemon = with_a_new_one();
+        daemon.unread_from = unread_from;
+        let ran = ran(&daemon, &[word, "--yes"], b"", false);
+        assert_eq!(ran.code, Code::NotThere, "{word}: {}", ran.errors);
+        let said = format!("hive steer stop: No session is \"{word}\".");
+        assert!(ran.errors.contains(&said), "{}", ran.errors);
+        assert!(daemon.asked.borrow().is_empty(), "{word}");
+    }
+}
+
+/// So much of an id of these tests names one session alone.
+const PART: usize = "019af463-8f9b-7001".len();
+
+/// A session that runs stands in a list and among those that the daemon launched, and is one all the same.
+#[test]
+fn a_session_that_runs_is_stopped_by_its_short_id_though_the_list_and_the_daemon_both_name_it() {
+    let id = session(1).to_string();
+    let daemon = of(&[&[1, 2]]);
+    let ran = ran(&daemon, &[&id[..PART], "--yes"], b"", false);
+    assert_eq!((ran.code, ran.errors.as_str()), (Code::Done, ""));
+    assert_eq!(*daemon.asked.borrow(), [format!("/v1/sessions/{id}/stop")]);
+}
+
+/// Where the daemon does not name all that it launched, one that has not started may fit the word too. The person
+/// is told, and sees the session in the question. With `--yes` there is none, so only a whole id is taken.
+#[test]
+fn a_short_id_is_no_guess_where_the_daemon_does_not_name_all_that_it_launched() {
+    let id = session(1).to_string();
+    let part = &id[..PART];
+    let stop = [format!("/v1/sessions/{id}/stop")];
+    for (unread_from, unknown_from) in [(0, usize::MAX), (usize::MAX, 0)] {
+        let not_sure = || {
+            let mut daemon = of(&[&[1, 2]]);
+            (daemon.unread_from, daemon.unknown_from) = (unread_from, unknown_from);
+            daemon
+        };
+        let daemon = not_sure();
+        let asked = ran(&daemon, &[part], b"yes\n", true);
+        assert_eq!(asked.code, Code::Done, "{}", asked.errors);
+        let question = session::question(session(1));
+        let said = format!("hive steer stop: {NOT_ALL}\n{question}");
+        assert!(asked.errors.starts_with(&said), "{}", asked.errors);
+        assert_eq!(*daemon.asked.borrow(), stop);
+
+        let daemon = not_sure();
+        let refused = ran(&daemon, &[part, "--yes"], b"", false);
+        assert_eq!(refused.code, Code::Words, "{}", refused.errors);
+        assert_eq!(
+            refused.errors,
+            format!("hive steer stop: {}\n", session::guessed(part))
+        );
+        assert!(daemon.asked.borrow().is_empty());
+
+        let daemon = not_sure();
+        let whole = ran(&daemon, &[&id, "--yes"], b"", false);
+        assert_eq!((whole.code, whole.errors.as_str()), (Code::Done, ""));
+        assert_eq!(*daemon.asked.borrow(), stop);
+
+        // A name of a session is no part of an id, so none that has not started fits it.
+        let daemon = not_sure();
+        let named = ran(&daemon, &["no-such-name", "--yes"], b"", false);
+        assert_eq!(named.code, Code::NotThere);
+        assert!(!named.errors.contains(NOT_ALL), "{}", named.errors);
+    }
+}
+
+/// The start of an id is the time at which it was made, so one that has not started may begin as one of the list.
+#[test]
+fn a_word_that_fits_a_session_of_the_list_and_one_that_has_not_started_takes_neither() {
+    let mut daemon = with_a_new_one();
+    let listed = json!([fake::session(3, (801, 701), "running", None, None)]);
+    daemon.stub.fake = Fake::new().with("/v1/sessions", fake::page(listed));
+    daemon.lists[0].retain(|one| one.to_string() == NEW);
+    let ran = ran(&daemon, &["019af463", "--yes"], b"", false);
+    assert_eq!(ran.code, Code::Words, "{}", ran.errors);
+    let both = format!(
+        "hive steer stop: \"019af463\" fits 2 sessions, and none is taken. Name one by its id:\n  {}\n  {NEW}\n",
+        session(3)
+    );
+    assert_eq!(ran.errors, both);
+    assert!(daemon.asked.borrow().is_empty());
+}
+
+/// A prompt to one that the daemon names and does not hold yet says so, as a stop does.
+#[test]
+fn a_prompt_to_one_that_is_just_being_launched_says_so() {
+    let new: SessionId = NEW.parse().expect("an id");
+    let mut daemon = with_a_new_one();
+    daemon.unknown = Some((new, Cell::new(usize::MAX)));
+    let words = ["steer", "prompt", "0c0d0e0f", "Go on."];
+    let ran = called(Path::new("home"), &words, &b""[..], |call| {
+        prompt(call, &daemon)
+    });
+    assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+    assert_eq!(
+        ran.errors,
+        format!("hive steer prompt: {}\n", starting(new))
+    );
 }
