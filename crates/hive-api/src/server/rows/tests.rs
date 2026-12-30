@@ -973,6 +973,34 @@ fn a_page_reads_the_trees_of_its_own_empty_runs_alone() {
     assert!(without > 0 && with > 0, "pages with empty runs and without");
 }
 
+/// A page that leaves out a few empty runs reads a few rows to count them, and not a whole scan: each
+/// row that lies behind the page is read for nothing.
+#[test]
+fn a_count_of_few_reads_few_rows() {
+    let store = store();
+    let world = World::default();
+    let unfolded = followed(&store);
+    let memory = over(&unfolded, &world, None);
+    let mut followers = followed(&store);
+    let at = *followers.at().expect("the projections took the log");
+    let groups = groups(memory.tree, |_| true);
+    let mut folds = MemoryFolds::default();
+    (folds.fold(&folded(&memory, at, &groups))).expect("the rows are written");
+    for group in &groups {
+        followers.forget_group(group);
+    }
+    for ((route, _), family) in LISTS.iter().zip([EMPTY_RUNS, EMPTY_AGENTS, EMPTY_SESSIONS]) {
+        let list = (*route, "limit=2&empty=false");
+        let (said, _, asked) = read_ahead(&followers, &world, &folds, list);
+        assert_eq!(said, got(&memory, list.0, list.1), "{route}");
+        let of_the_count: Vec<usize> = (asked.iter())
+            .filter(|ask| ask.starts_with(&format!("page {family} ")))
+            .filter_map(|ask| ask.rsplit(' ').next()?.parse().ok())
+            .collect();
+        assert_eq!(of_the_count, [128], "{route}: {asked:?}");
+    }
+}
+
 /// The reads of a count grow, so that a list which leaves out thousands of empty runs reads its
 /// rows in few rounds too, and counts each of them.
 #[test]

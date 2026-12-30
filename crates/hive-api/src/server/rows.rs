@@ -121,8 +121,13 @@ pub const FORMAT: u32 = 4;
 /// How many rows a scan reads at a time.
 const SCAN: usize = 1000;
 
-/// The most rows that a count of the empty runs reads at a time ([`left_out`]), which hold no data.
-/// Its reads grow to it from [`SCAN`], so that a count of many takes few reads.
+/// The rows that a count of the empty runs reads first ([`left_out`]). It counts those between the
+/// first and the last item of a page, which are mostly few, and a row takes about 4 µs to read: with
+/// a first read of [`SCAN`] rows a list that left out 15 took 8.3 ms, and with this one 4.8.
+const COUNTED_FIRST: usize = 128;
+
+/// The most rows that a count of the empty runs reads at a time, which hold no data. Its reads grow to
+/// it from [`COUNTED_FIRST`], each eight times the one before, so that a count of many takes few reads.
 const COUNTED: usize = 64 * SCAN;
 
 /// A session as its row holds it: its view, the accounts that its placements name, which the list
@@ -1041,7 +1046,8 @@ pub(crate) fn left_out(
     };
     let mut left_out = up_to(places, order, until);
     if let Some((rows, narrow)) = state.rows.zip(narrowed(state, list, &keep)) {
-        let sizes = core::iter::successors(Some(SCAN), |size| Some((size * 4).min(COUNTED)));
+        let sizes =
+            core::iter::successors(Some(COUNTED_FIRST), |size| Some((size * 8).min(COUNTED)));
         rows.each_by(family, order, after, &narrow, sizes, |row| {
             let within = until.is_none_or(|until| !order.after(place_of(row), until));
             left_out += u64::from(within && !in_memory(state, list, row));
