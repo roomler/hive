@@ -11,7 +11,7 @@ use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Clock as _, SeededEntropy, SimulatedClock};
 use hive_core::event::needs::Answered;
-use hive_core::event::secret::FileAllowed;
+use hive_core::event::secret::{Allowed, FileAllowed};
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
 use hive_core::handle::PatternName;
 use hive_core::id::{PersonId, ProjectId, RANDOM_BYTES, SessionId};
@@ -19,10 +19,12 @@ use hive_core::needs::NeedsYouId;
 use hive_core::time::Timestamp;
 use hive_registry::kinds::sanitizer::{AllowedText, InForce, SanitizerDefinition};
 use hive_rules::sanitizer::rules::Guards;
-use hive_store::contract::{Blobs as _, Writer as _};
+use hive_store::blobs::clean::Clean;
+use hive_store::contract::{Blobs as _, Passed, Writer as _};
 use hive_testkit::runner::home::Home;
 use hive_vault::folder::Files as _;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use super::asked::{Launched, WITHIN};
 use super::testing::{Hubbed, PORT, hub_with};
@@ -71,12 +73,19 @@ impl Case {
 
     /// The same, where `first` is what the file of the home adds at the start: the daemon gives it to the sanitizer before
     /// it makes the hub, which reads the log.
-    fn started(
+    fn started(home: &Home, on: bool, log: (Vec<String>, u8), first: Option<InForce>) -> Self {
+        Self::holding(home, on, log, first, None)
+    }
+
+    /// The same, where the store has the body `words`.
+    fn holding(
         home: &Home,
         on: bool,
         (texts, minutes): (Vec<String>, u8),
         first: Option<InForce>,
+        words: Option<&str>,
     ) -> Self {
+        let words = words.map(str::to_owned);
         let (sanitizer, told, clock) = guarding();
         told.stands_in(home.folder());
         sanitizer.ready();
@@ -104,6 +113,10 @@ impl Case {
             parts.clock = moved;
             parts.diagnostics = diagnostics;
             parts.door.steer = on;
+            if let Some(words) = words {
+                let words = Passed::through(&Clean, words.into_bytes());
+                (parts.store.put(words.expect("it passes"))).expect("the store takes a body");
+            }
             parts.store.append(texts).expect("the store takes the log");
             Hub::with(
                 parts,
@@ -1102,23 +1115,13 @@ fn a_yes_ends_where_its_entry_went_while_no_daemon_ran() {
     }
 }
 
-/// The log records the yes to a file by a kind of its own, and the daemon reads it at its start as it reads that to a text:
-/// by the id of the event, which is made of the entry. The end of it counts as well.
-///
-/// No entry for a file reaches the daemon yet, so the event has the id of one for a text here, which none that the daemon
-/// writes has: the ids of the two are made with another word at their beginning.
-#[test]
-fn the_log_holds_a_yes_by_the_kind_of_a_file_too() {
-    let home = Home::new("allows-kinds").expect("a home");
-    let one = entry(&home);
-    let with = file(std::slice::from_ref(&one));
+/// The event that records the yes to `entry`, by `data`.
+fn recorded(case: &Case, entry: &AllowedText, data: Data) -> String {
     let at = Timestamp::from_unix_millis(T0).expect("a time");
-    let case = Case::over(&home, true, Vec::new(), 0);
-    let node = case.hubbed.hub.installation.node;
-    let given = Event::new(EventFields {
-        id: first(&one).0,
+    let event = Event::new(EventFields {
+        id: first(entry).0,
         at,
-        node,
+        node: case.hubbed.hub.installation.node,
         source: Source::Hive,
         run: None,
         agent: None,
@@ -1127,22 +1130,135 @@ fn the_log_holds_a_yes_by_the_kind_of_a_file_too() {
         actor: Some(Actor::Person {
             person: PersonId::new(at, [8; RANDOM_BYTES]),
         }),
-        data: Data::SecretFileAllowed(FileAllowed {
-            project: ProjectId::new(at, [9; RANDOM_BYTES]),
-            answered: item_of(&one),
-        }),
+        data,
     });
-    let given = serde_json::to_string(&given.expect("an event")).expect("JSON");
+    serde_json::to_string(&event.expect("an event")).expect("JSON")
+}
+
+/// A yes that the log records opens nothing where the inbox has no item about its entry, by whichever kind it is recorded.
+/// So the person is asked, and once. The end of it counts by its id: the entry then needs the next yes.
+#[test]
+fn a_recorded_yes_opens_nothing_without_its_item() {
+    let home = Home::new("allows-kinds").expect("a home");
+    let one = entry(&home);
+    let with = file(std::slice::from_ref(&one));
+    let at = Timestamp::from_unix_millis(T0).expect("a time");
+    let case = Case::over(&home, true, Vec::new(), 0);
+    let of_a_text = Data::SecretAllowed(Allowed {
+        pattern: shop(),
+        project: None,
+        within: None,
+    });
+    let of_a_file = Data::SecretFileAllowed(FileAllowed {
+        project: ProjectId::new(at, [9; RANDOM_BYTES]),
+        answered: item_of(&one),
+    });
+    let node = case.hubbed.hub.installation.node;
     let ended = consent::ended(first(&one), at, node).expect("an event");
     let ended = serde_json::to_string(&ended).expect("JSON");
-    for (texts, holds) in [
-        (vec![], true),
-        (vec![given.clone()], false),
-        (vec![given, ended], true),
-    ] {
-        let mut next = Case::started(&home, true, (texts.clone(), 10), Some(with.clone()));
-        assert_eq!(next.holds(), holds, "{} events", texts.len());
+    for data in [of_a_text, of_a_file] {
+        let given = recorded(&case, &one, data);
+        for (texts, item) in [
+            (vec![given.clone()], first(&one).item()),
+            (vec![given, ended.clone()], second(&one).item()),
+        ] {
+            let mut next = Case::started(&home, true, (texts, 10), Some(with.clone()));
+            assert!(next.holds());
+            next.ticks();
+            next.ticks();
+            assert!(next.holds());
+            assert_eq!(next.asked(), [json!(item)]);
+            let said = next.said.taken();
+            assert!(
+                said.contains("at line 5 has no yes of the person"),
+                "{said}"
+            );
+            next.answers(item, &json!({ "choice": consent::YES }));
+            assert!(!next.holds());
+        }
     }
+}
+
+/// A yes that the log records opens nothing where its item asked in other words. The person is asked again, by the next
+/// item, and is told that they said yes to the same entry where the words of then open with its code, as those of another
+/// version of Hive do. What they are told is part of the question, so their yes holds over a start of the daemon.
+#[test]
+fn a_recorded_yes_to_other_words_is_asked_for_again() {
+    const TOLD: &str = "You said yes to this same entry before.";
+    let home = Home::new("allows-anew").expect("a home");
+    let one = entry(&home);
+    let with = file(std::slice::from_ref(&one));
+    let opens = consent::opening(code(&home, &one));
+    let of_another = consent::opening(code(&home, &of_another_text(&home)));
+    let same = format!("{opens} In the words of then.");
+    let another = format!("{of_another} In the words of then.");
+    for (words, is_there, is_answered, is_told) in [
+        (&same, true, true, true),
+        // The person gave no answer.
+        (&same, true, false, false),
+        // The store has the words no more.
+        (&same, false, true, false),
+        (&another, true, true, false),
+        (&format!("Hive says: {opens}"), true, true, false),
+    ] {
+        // What the log of then has: the item, the yes to it, and the record of the yes.
+        let then = with_a_yes(&home, &one);
+        let mut texts = Vec::new();
+        for text in then.hubbed.texts() {
+            let mut event: Value = serde_json::from_str(&text).expect("an event reads");
+            match event["kind"].as_str() {
+                Some("needs_you.raised") => event["data"]["question"] = json!(refers(words)),
+                Some("needs_you.answered" | "secret.allowed") if !is_answered => continue,
+                _ => {}
+            }
+            texts.push(event.to_string());
+        }
+        let log = (texts, 10);
+        let body = is_there.then_some(words.as_str());
+        let mut next = Case::holding(&home, true, log.clone(), Some(with.clone()), body);
+        assert!(next.holds(), "{words}");
+        // Nothing is asked where the setting is off, and the log of the daemon says it.
+        let mut off = Case::holding(&home, false, log, Some(with.clone()), body);
+        off.ticks();
+        assert!(off.holds() && off.asked().len() == 1, "{words}");
+        let said = off.said.taken();
+        assert!(
+            said.contains("at line 5 has no yes of the person"),
+            "{said}"
+        );
+        next.ticks();
+        next.ticks();
+        assert!(next.holds(), "{words}");
+        assert_eq!(next.asked(), items_of(&one)[..2], "{words}");
+        let anew = first(&one).items().nth(1).expect("the next item");
+        next.answers(anew, &json!({ "choice": consent::YES }));
+        assert!(!next.holds(), "{words}");
+        next.ticks();
+        assert_eq!(next.of_kind("secret.allowed").len(), 1, "it is recorded");
+        let texts = next.hubbed.texts();
+        let asked = question_of(next, 1);
+        assert!(asked.starts_with(&opens), "{asked}");
+        assert_eq!(asked.contains(TOLD), is_told, "{words}: {asked}");
+        let mut later = Case::started(&home, true, (texts, 20), Some(with.clone()));
+        assert!(!later.holds(), "{words}");
+        assert!(later.hubbed.hub.fall_due().is_none(), "the log has the yes");
+        assert_eq!(later.asked().len(), 2, "{words}");
+    }
+}
+
+/// The reference by which a store has `words`.
+fn refers(words: &str) -> String {
+    let digest = Sha256::digest(words);
+    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sha256:{digest}")
+}
+
+/// The question of the item that was raised as the `nth`, from 0 on.
+fn question_of(case: Case, nth: usize) -> String {
+    let question = case.of_kind("needs_you.raised")[nth]["data"]["question"].clone();
+    let store = case.hubbed.hub.into_store().expect("the store");
+    let of: BodyRef = serde_json::from_value(question).expect("a body");
+    String::from_utf8(store.get(&of).expect("it is there")).expect("words")
 }
 
 /// The yes to an entry that came back holds over another start of the daemon, also where no tick recorded it: the file has
