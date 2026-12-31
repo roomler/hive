@@ -20,7 +20,11 @@
 //!   index, which SQLite removes at its close (decision T79a; a read that makes no file at all,
 //!   SQLite's `immutable=1`, is a later change of block B08, which alone names SQLite). No file
 //!   is a `warn` where the daemon has never run, and a `fail` where the record says that setup
-//!   started it.
+//!   started it. The quick check reads no text of the log. So of a database that passes, the daemon of the home says
+//!   whether events of the log are lost (`GET /v1/unknown-events`), as it knows them from its start: a `warn` where some wait
+//!   for the word of the person, in the words of `hive status`, with the command that takes the word or the backup where
+//!   nobody can give one. Those that the person accepted are said in the `pass`. Where no daemon answers, nothing is said of
+//!   them, and the check `daemon` says that.
 //! - `bodies`: the folder of the bodies (`hive_store::blobs::FOLDER`) lists, and each entry in it,
 //!   to the depth that the store writes, gives its metadata and each file opens to be read. A
 //!   folder that does not list is a `fail`: the store's sweep of the bodies is owed for ever then,
@@ -35,14 +39,17 @@ use std::fs;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
+use hive_api::contract::unknown_events::UnknownEvents;
 use hive_store::blobs;
 use hive_store::sqlite::backup::{self, Depth};
 use hive_store::sqlite::local;
 use hive_store::sqlite::schema::{self, NotTaken};
 
-use super::{Given, earlier, needs};
+use super::{Given, daemon, earlier, needs};
 use crate::daemon::home::{others_may_write, rights_line};
+use crate::daemon::placing::lost::Waits;
 use crate::doctor::report::{Check, Findings, Id, State};
+use crate::enforce::launch;
 use crate::setup::past::size;
 use crate::setup::shell::{Shell, quoted_for};
 
@@ -400,12 +407,40 @@ pub fn database(given: &Given<'_>, done: &[Check]) -> Check {
             ),
         );
     }
-    Check::pass(
+    let says = format!(
+        "the database passes the quick check: schema {}, {} events",
+        integrity.schema, integrity.counts.held
+    );
+    with_the_lost(says, daemon::unknown_events(given).as_ref())
+}
+
+/// The finding of a database that passes the quick check, as `says` tells it, with what its log lost by the `list` of the
+/// daemon, where that gives one.
+fn with_the_lost(says: String, list: Option<&UnknownEvents>) -> Check {
+    let Some(list) = list else {
+        return Check::pass(Id::Database, says);
+    };
+    let accepted = match list.accepted.get() {
+        0 => String::new(),
+        1 => ", and 1 lost event, which you accepted".to_owned(),
+        many => format!(", and {many} lost events, which you accepted"),
+    };
+    let says = format!("{says}{accepted}");
+    let Some(waits) = Waits::of(list) else {
+        return Check::pass(Id::Database, says);
+    };
+    let told = waits.told();
+    let apart = waits.apart();
+    let apart = apart.map(|apart| format!(" {apart}")).unwrap_or_default();
+    let nobody_can = told.indexes() == 0 && told.nameless() == told.events();
+    Check::warn(
         Id::Database,
-        format!(
-            "the database passes the quick check: schema {}, {} events",
-            integrity.schema, integrity.counts.held
-        ),
+        format!("{says}. {}{apart}", launch::lost(told.into())),
+        if nobody_can {
+            "take back a backup from before the damage, as hive db accept says"
+        } else {
+            "run hive db accept in a terminal of your own, which shows what waits and asks for your word"
+        },
     )
 }
 
@@ -595,6 +630,78 @@ mod tests {
         assert!(
             synced.says.contains("a sync client of the test"),
             "{synced:?}"
+        );
+    }
+
+    /// The whole finding of a database that passes, by the list of the daemon: a warning with the number and the command
+    /// while an event waits, the backup where nobody can accept it, and half a sentence in the pass once the person did.
+    /// Without a list, and where nothing is lost, it says what it always said.
+    #[test]
+    fn what_the_log_lost_is_said_until_the_person_accepted_it_and_half_a_sentence_after() {
+        const PASSES: &str = "the database passes the quick check: schema 8, 402 events";
+        let of = |held: u64, accepted: u64, unlisted: u64, hidden: u64| {
+            let rows: Vec<_> = (0..held - unlisted)
+                .map(|row| serde_json::json!({ "change": row + 1, "why": "its text is no JSON" }))
+                .collect();
+            let list = serde_json::json!({
+                "held": held, "accepted": accepted, "unlisted": unlisted, "hidden": hidden, "rows": rows,
+            });
+            let list: UnknownEvents = serde_json::from_value(list).expect("a list");
+            with_the_lost(PASSES.to_owned(), Some(&list))
+        };
+        let pass = |says: String| Check::pass(Id::Database, says);
+        assert_eq!(
+            with_the_lost(PASSES.to_owned(), None),
+            pass(PASSES.to_owned())
+        );
+        assert_eq!(of(0, 0, 0, 0), pass(PASSES.to_owned()));
+        let one = pass(format!("{PASSES}, and 1 lost event, which you accepted"));
+        assert_eq!(of(0, 1, 0, 0), one);
+        let two = pass(format!("{PASSES}, and 2 lost events, which you accepted"));
+        assert_eq!(of(0, 2, 0, 0), two);
+
+        const ASKS: &str = "run hive db accept in a terminal of your own, which shows what waits and asks for your word";
+        const BACK: &str = "take back a backup from before the damage, as hive db accept says";
+        let told = |events: u64, nameless: u64| {
+            let events = std::num::NonZeroU64::new(events).expect("a number");
+            let told = crate::daemon::placing::lost::Told::new(events, 0);
+            launch::lost(told.lacking(nameless).into())
+        };
+        for (check, says, advice) in [
+            (of(3, 0, 0, 0), format!("{PASSES}. {}", told(3, 0)), ASKS),
+            (
+                of(1, 2, 0, 0),
+                format!(
+                    "{PASSES}, and 2 lost events, which you accepted. {}",
+                    told(1, 0)
+                ),
+                ASKS,
+            ),
+            (of(1, 0, 1, 0), format!("{PASSES}. {}", told(1, 1)), BACK),
+            (of(3, 0, 1, 0), format!("{PASSES}. {}", told(3, 1)), ASKS),
+            (
+                of(2, 0, 1, 1),
+                format!(
+                    "{PASSES}. {} 1 of these is only hidden by a damaged index: nothing of it is lost, and Hive makes that index anew where it can, once the rest is accepted.",
+                    told(2, 0)
+                ),
+                ASKS,
+            ),
+        ] {
+            assert_eq!(check, Check::warn(Id::Database, says, advice));
+        }
+        // Beside one that nobody can accept an index waits, which the person can.
+        let list = serde_json::json!({
+            "held": 2, "accepted": 0, "unlisted": 1, "hidden": 0, "rows": [],
+            "indexes": [{ "index": "kinds", "why": "it does not agree" }],
+        });
+        let list: UnknownEvents = serde_json::from_value(list).expect("a list");
+        let events = std::num::NonZeroU64::new(2).expect("a number");
+        let told = crate::daemon::placing::lost::Told::new(events, 1).lacking(1);
+        let says = format!("{PASSES}. {}", launch::lost(told.into()));
+        assert_eq!(
+            with_the_lost(PASSES.to_owned(), Some(&list)),
+            Check::warn(Id::Database, says, ASKS)
         );
     }
 
