@@ -29,6 +29,8 @@
 //! A span is cut to the minute, so a figure of time changes once a minute at most, and the
 //! cockpit wakes once a minute when nothing else happens ([`crate::cockpit`]).
 
+use std::num::NonZeroU32;
+
 use hive_api::contract::views::{CostSum, SanitizerState, SecretsToRotate};
 use hive_core::account::{LimitWindow, Share};
 use hive_core::spine::{AgentOutcome, RunOutcome};
@@ -158,6 +160,22 @@ pub fn rotate(secrets: &SecretsToRotate, named: &[String]) -> Option<String> {
     Some(format!(
         "Rotate {which}: hive secrets rotated <handle>, once the source has a new value. This line goes when {goes} rotated."
     ))
+}
+
+/// The words of the events of the log that are not known, as where a disk lost what they said: how many they are, what may be
+/// among them and the command that names them, and then what holds until each is known. Two rows of
+/// [`crate::draw::NARROWEST`] columns hold them whole below a million events, and one row holds the command.
+///
+/// The web UI says the same. A person who is asked nothing reads here why nothing starts, so the words
+/// promise no question: Hive asks about a worker only where the router holds workers.
+pub fn lost(events: NonZeroU32) -> String {
+    let (count, them) = match events.get() {
+        1 => ("1 log event".to_owned(), "it"),
+        events => (format!("{events} log events"), "them"),
+    };
+    format!(
+        "{count} not known, maybe your stop or a limit: hive db check names {them}. Meanwhile Hive starts nothing on its own, and a launch needs your yes."
+    )
 }
 
 /// A window of a limit: `5h`, `wk`, or the name that the harness reported.

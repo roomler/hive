@@ -8,7 +8,7 @@
 //!
 //! | Figures | Route |
 //! |---|---|
-//! | the zone, the node, and what the sanitizer cannot do | `installation.get`, with the lists |
+//! | the zone, the node, what the sanitizer cannot do, and how many events are not known | `installation.get`, with the lists |
 //! | the head | `nodes.list`, and `projects.list` asked whole, since the picker names every project |
 //! | needs you | `sessions.list?needs_you=true`, and `inbox.list` where it is served ([`inbox`]) |
 //! | the live runs | `runs.list?ended=false&empty=false` |
@@ -486,7 +486,7 @@ pub fn inbox(
 /// loader holds the targets in order.
 ///
 /// The lists are asked where they are stale, and the installation with them, since it says what the
-/// sanitizer cannot do now. The trees asked are those of the stale runs that the
+/// sanitizer cannot do now and how many events of the log are not known. The trees asked are those of the stale runs that the
 /// page holds and of the live runs whose tree is not kept; where everything is stale, those of
 /// every live run and of every run that ended today whose tree was kept, as a run that the person
 /// opened. A tree of a run that left the page is dropped. The uses are kept where they are not
@@ -895,6 +895,36 @@ mod tests {
         assert_eq!(said(&shut).as_deref(), Some(why));
         shuts(&mut table, serde_json::Value::Null);
         assert_eq!(said(&again(&mut table, &lists, Some(&shut))), None);
+    }
+
+    /// So is how many events of the log are not known: a page that stays open says it once some are, and says nothing
+    /// more once each is known.
+    #[test]
+    fn how_many_events_are_not_known_is_asked_with_the_lists() {
+        let mut table = Table::new();
+        let lists = Stale {
+            lists: true,
+            ..Stale::default()
+        };
+        let mut before = None;
+        for unknown in [None, Some(3), Some(1), None] {
+            let answer = table.answers.get_mut("/v1/installation");
+            let installation = answer.expect("the installation").as_object_mut();
+            let installation = installation.expect("a view is an object");
+            match unknown {
+                Some(events) => installation.insert("unknown_events".to_owned(), events.into()),
+                None => installation.remove("unknown_events"),
+            };
+            let stale = before.as_ref().map_or_else(Stale::all, |_| lists.clone());
+            let loaded = load(&mut table, &ProjectSet::default(), &stale, before.as_ref())
+                .expect("the sample loads");
+            let said = crate::page::Page::of(&loaded, loaded.at, &Zone::or_utc("UTC")).lost;
+            assert_eq!(
+                said,
+                (unknown.and_then(std::num::NonZeroU32::new)).map(crate::page::words::lost)
+            );
+            before = Some(loaded);
+        }
     }
 
     #[test]

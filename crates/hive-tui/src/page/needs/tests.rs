@@ -2,10 +2,14 @@
 //! order, the sessions that no item names, a read that failed, what a row says, and that the words
 //! of an item move no terminal.
 
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Color;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::draw::{Shown, text};
+use crate::draw::colour::{Depth, Ink, style};
+use crate::draw::{Shown, cells, text};
 use crate::load::{self, Asked, Stale};
 use crate::page::Page;
 use crate::page::sample::{AT, Table, id, id_of};
@@ -631,10 +635,12 @@ fn what_the_sanitizer_cannot_do_stands_above_the_items() {
 /// The rows of NEEDS YOU in a window of `width` columns, without the borders, where the installation says `state` of its
 /// sanitizer and `items` wait beside the sessions of the table.
 fn needs_beside(items: Vec<Value>, state: Value, width: u16) -> Vec<String> {
-    let mut table = table(items, false);
-    let answer = table.answers.get_mut("/v1/installation");
-    answer.expect("the installation")["sanitizer"] = state;
-    let screen = drawn(&page_of(table), None, width);
+    needs_where(items, json!({ "sanitizer": state }), width)
+}
+
+/// The same where the installation says each member of `says`.
+fn needs_where(items: Vec<Value>, says: Value, width: u16) -> Vec<String> {
+    let screen = drawn(&page_of(table_where(items, says)), None, width);
     let rows = screen
         .lines()
         .skip_while(|line| !line.contains("NEEDS YOU"));
@@ -647,6 +653,17 @@ fn needs_beside(items: Vec<Value>, state: Value, width: u16) -> Vec<String> {
         inner.as_str().trim().to_owned()
     })
     .collect()
+}
+
+/// The table of `items` whose installation says each member of `says`.
+fn table_where(items: Vec<Value>, says: Value) -> Table {
+    let mut table = table(items, false);
+    let answer = table.answers.get_mut("/v1/installation");
+    let answer = answer.expect("the installation");
+    for (member, said) in says.as_object().expect("the members") {
+        answer[member] = said.clone();
+    }
+    table
 }
 
 fn to_rotate(count: u32, handles: &[&str]) -> Value {
@@ -719,24 +736,26 @@ fn the_words_of_a_count_that_the_handles_do_not_fit() {
     assert!(two.starts_with("Rotate 2 secrets: "), "{two}");
 }
 
-/// Below a row of the sanitizer or of a secret, neither the panel nor the open list says that nothing needs the person, and an
-/// inbox that was not read is said as such in both.
+/// Below a row of the sanitizer, of a secret or of the log, neither the panel nor the open list says that nothing needs the
+/// person, and an inbox that was not read is said as such in both.
 #[test]
 fn no_list_says_that_nothing_needs_the_person_below_a_row_of_the_installation() {
     let closed = json!({ "closed": { "since": after(-12), "why": "a reason" } });
-    let rotate = json!({ "rotate": to_rotate(1, &["vault:acme/till"]) });
+    let closed = json!({ "sanitizer": closed });
+    let rotate = json!({ "sanitizer": { "rotate": to_rotate(1, &["vault:acme/till"]) } });
+    let lost = json!({ "unknown_events": 1 });
     for (state, is_read, says) in [
-        (Value::Null, true, "Nothing needs you."),
+        (json!({}), true, "Nothing needs you."),
         (closed.clone(), true, "Nothing else needs you."),
         (rotate.clone(), true, "Nothing else needs you."),
+        (lost.clone(), true, "Nothing else needs you."),
         (closed, false, UNREAD),
         (rotate, false, UNREAD),
+        (lost, false, UNREAD),
     ] {
-        let mut table = table(Vec::new(), false);
+        let mut table = table_where(Vec::new(), state.clone());
         let sessions = table.answers.get_mut("/v1/sessions?needs_you=true");
         sessions.expect("the sessions that wait")["items"] = json!([]);
-        let answer = table.answers.get_mut("/v1/installation");
-        answer.expect("the installation")["sanitizer"] = state.clone();
         if !is_read {
             table.answers.remove("/v1/inbox");
         }
@@ -796,6 +815,111 @@ fn a_closed_sanitizer_and_the_secrets_to_rotate_leave_an_item_its_row() {
     let rotate = "Rotate vault:acme/reports-db and 1 more: hive secrets rotated <handle>, onc~";
     assert_eq!(shown[2], rotate);
     assert!(shown[4].contains("more"), "{shown:?}");
+}
+
+/// How many events of the log are not known stands above the items, at 80 columns and wider: the count, what may be among
+/// them and the command in the first row, what holds meanwhile in the second. It takes no item from a panel that has the room,
+/// and nothing is said where each is known.
+#[test]
+fn the_events_that_are_not_known_stand_above_the_items() {
+    let one = || vec![item(961, 1, json!({}))];
+    let rows = |unknown: Value, width: u16| {
+        needs_where(one(), json!({ "unknown_events": unknown }), width)
+    };
+    let meanwhile = "Meanwhile Hive starts nothing on its own, and a launch needs your yes.";
+    let open = rows(Value::Null, 80);
+    assert!(!open.concat().contains("hive db check"), "{open:?}");
+    for (events, first, second) in [
+        (
+            1,
+            "1 log event not known, maybe your stop or a limit: hive db check names it.",
+            meanwhile.to_owned(),
+        ),
+        (
+            2,
+            "2 log events not known, maybe your stop or a limit: hive db check names",
+            format!("them. {meanwhile}"),
+        ),
+        (
+            99_999,
+            "99999 log events not known, maybe your stop or a limit: hive db check names",
+            format!("them. {meanwhile}"),
+        ),
+        (
+            999_999,
+            "999999 log events not known, maybe your stop or a limit: hive db check names",
+            format!("them. {meanwhile}"),
+        ),
+    ] {
+        let shown = rows(json!(events), 80);
+        assert_eq!(shown[..2], [first, second.as_str()]);
+        assert_eq!(shown[2..], open[..], "the items stand below as before");
+        let wide = rows(json!(events), 160);
+        assert_eq!(wide[0], format!("{first} {second}"));
+        assert_eq!(wide.len(), open.len() + 1, "{wide:?}");
+    }
+    // The most that the contract holds takes two rows as well: the command stands whole, and the end is cut.
+    let most = rows(json!(u32::MAX), 80);
+    assert_eq!(most.len(), open.len() + 2, "{most:?}");
+    assert!(most[0].ends_with(": hive db check"), "{most:?}");
+    assert!(most[1].starts_with("names them. Meanwhile"), "{most:?}");
+    assert!(most[1].ends_with('~'), "{most:?}");
+}
+
+/// Beside what is said of the sanitizer and of the secrets the events have one row, which holds the count, what may be among
+/// them and the command, and an item keeps its own row.
+#[test]
+fn the_events_that_are_not_known_have_one_row_below_the_others() {
+    let items = || (0..4).map(|n| item(961 + n, u32::from(n) + 1, json!({})));
+    let closed = json!({ "since": after(-12), "why": "the store that keeps the key of the vault does not answer" });
+    let rotate = to_rotate(2, &["vault:acme/reports-db", "vault:acme/till"]);
+    let lost = "23 log events not known, maybe your stop or a limit: hive db check names th~";
+    for (state, above) in [
+        (json!({ "closed": closed.clone() }), 2),
+        (json!({ "rotate": rotate.clone() }), 2),
+        (json!({ "closed": closed, "rotate": rotate }), 3),
+    ] {
+        let says = json!({ "sanitizer": state, "unknown_events": 23 });
+        let shown = needs_where(items().collect(), says, 80);
+        assert_eq!(shown.len(), 5, "{shown:?}");
+        assert_eq!(shown[above], lost, "{shown:?}");
+        assert!(shown[4].contains("more"), "{shown:?}");
+        assert_eq!(
+            shown[..above],
+            needs_beside(items().collect(), state, 80)[..above]
+        );
+    }
+}
+
+/// The line is an alarm in a terminal with colours, and in one with none.
+#[test]
+fn the_events_that_are_not_known_are_an_alarm_with_colours_and_without() {
+    let page = page_of(table_where(
+        vec![item(961, 1, json!({}))],
+        json!({ "unknown_events": 23 }),
+    ));
+    let view = View::new();
+    let shown = Shown {
+        page: Some(&page),
+        view: &view,
+        trouble: None,
+        outcome: None,
+        extensions: &[],
+    };
+    for depth in [Depth::Plain, Depth::Sixteen] {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 80, 40));
+        cells(&mut buffer, &shown, depth);
+        let alarm = style(Ink::Alarm, depth);
+        // The head and the title of the panel stand above the two rows.
+        for (y, begins) in [(2, "23 log events"), (3, "them. Meanwhile")] {
+            for (x, letter) in (2..).zip(begins.chars()) {
+                let cell = &buffer[(x, y)];
+                assert_eq!(cell.symbol(), letter.to_string(), "{depth:?}");
+                assert_eq!(Some(cell.fg), alarm.fg.or(Some(Color::Reset)), "{depth:?}");
+                assert_eq!(cell.modifier, alarm.add_modifier, "{depth:?}");
+            }
+        }
+    }
 }
 
 /// An item of a kind that this build does not know stands in its place, and takes no other.

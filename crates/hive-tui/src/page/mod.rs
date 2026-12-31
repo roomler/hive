@@ -68,6 +68,9 @@ pub struct Page {
     /// The secrets that the person has to rotate ([`words::rotate`]), which stand between the two, or `None`
     /// where there is none.
     pub rotate: Option<SecretsToRotate>,
+    /// What is said of the events of the log that are not known ([`words::lost`]), which stands below the two, or
+    /// `None` where each is known.
+    pub lost: Option<String>,
     /// The runs: the live ones first, newest first, the quiet ones among them after those that
     /// run, then those that ended today.
     pub runs: Vec<RunBlock>,
@@ -393,6 +396,7 @@ impl Page {
                 .map(|state| words::sanitizer(state, now))
                 .unwrap_or_default(),
             rotate: (loaded.installation.sanitizer.as_ref()).and_then(|state| state.rotate.clone()),
+            lost: loaded.installation.unknown_events.map(words::lost),
             runs,
             live: u32::try_from(running.len()).unwrap_or(u32::MAX),
             quiet: u32::try_from(quiet_runs.len()).unwrap_or(u32::MAX),
