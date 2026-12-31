@@ -26,7 +26,9 @@
 //! `422 command_refused` with the reason in words: nothing is decided and nothing has changed, and
 //! the proposal waits on. A proposal that is decided already, the reference of another diff, and a decision
 //! that comes while another one on the same proposal is under way are `409 command_conflict`: whoever sent
-//! it reads the proposal again.
+//! it reads the proposal again. So is the rejection of a proposal whose change stands already, as where the
+//! server ended between the commit and its record: the message says what stands, and accepting the proposal
+//! again records it.
 //!
 //! **The decision is the person's alone**, as the confirmation of the standing rules is: a command
 //! that a process of a session sends, or of which the server cannot tell yet whether one sent it, is
@@ -37,7 +39,8 @@
 //! **No client goes by the sentence of a refusal.** One code says that the sender is not the person and that
 //! the change cannot be made, so after `422 command_refused` a client reads `proposals.get`.
 //! `403 origin_refused` there says that a process of a session is taken to be the sender, and
-//! [`ProposalWhole::blocked`] says why the change cannot be made. Where the read says neither, the client shows
+//! [`ProposalWhole::blocked`] says why the change cannot be made, after an acceptance alone: a rejection changes
+//! nothing, so of a refused one it says nothing. Where the read says neither, the client shows
 //! the sentence as it came. So it is where the server knows no process of a session that runs: any program may
 //! then be of that session, so nothing is decided, and the reads go on, since else one such session would keep
 //! the person from all of them.
@@ -364,9 +367,12 @@ pub struct UnusedSets {
     /// empty then, and that says nothing of what was used.
     pub count: Option<SetsCount>,
     /// Whether a new count is being made now. A request has one made where the last one is some minutes old or
-    /// there is none, and a later request gives it.
+    /// there is none, and a later request gives it. One that failed is made again with the next request, so
+    /// `true` beside a `count` of `null` may stand for long: the log of the server says why.
     pub counting: bool,
-    /// The roles of which something is told, by their projects and their names, at most [`ROLES_MOST`].
+    /// The roles of which something is told, by their projects and their names, at most [`ROLES_MOST`]. One is
+    /// missing where nothing is told of it: each server, each skill and each tool of the harness that at least 20
+    /// of its sessions were given is taken for used, or nothing was given to so many.
     pub roles: Vec<RoleSetView>,
     /// How many more roles there are.
     pub left_out: Count,
@@ -391,7 +397,9 @@ pub struct RoleSetView {
     /// How many sessions were counted: those that say what they were given and made a request.
     pub sessions: Count,
     /// What none of them used, the servers before the skills before the tools, at most [`THINGS_MOST`]. A tool
-    /// of a server that is here too is not here by itself.
+    /// of a server that a list names is never here by itself, also where the server is used and the tool is not.
+    /// Only what at least 20 sessions of the role were given is looked at: a thing that fewer were given is
+    /// neither here nor in `held`, whether it was used or not.
     pub unused: Vec<UnusedThing>,
     /// How many more things there are.
     pub left_out: Count,

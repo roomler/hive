@@ -59,7 +59,9 @@ pub enum ErrorCode {
     /// The server still starts, or it takes no more live streams now, or no more work of the kind that
     /// the request asks for, such as a page of a conversation. Or it does not know yet every session
     /// that runs, one of which may have sent a command that is the person's. It has done nothing of what
-    /// was asked, so the client asks again after a short while, a command with the same id. `503`.
+    /// was asked, so the client asks again after a short while, a command with the same id. One case is
+    /// otherwise: the same command, by its id, is still under way, and what it does may stand yet. The message
+    /// says so, and the same command sent again gets its answer. `503`.
     Busy,
     /// A fault of the server. `500`.
     Internal,

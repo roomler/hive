@@ -4115,7 +4115,7 @@
           },
           {
             "const": "busy",
-            "description": "The server still starts, or it takes no more live streams now, or no more work of the kind that\nthe request asks for, such as a page of a conversation. Or it does not know yet every session\nthat runs, one of which may have sent a command that is the person's. It has done nothing of what\nwas asked, so the client asks again after a short while, a command with the same id. `503`.",
+            "description": "The server still starts, or it takes no more live streams now, or no more work of the kind that\nthe request asks for, such as a page of a conversation. Or it does not know yet every session\nthat runs, one of which may have sent a command that is the person's. It has done nothing of what\nwas asked, so the client asks again after a short while, a command with the same id. One case is\notherwise: the same command, by its id, is still under way, and what it does may stand yet. The message\nsays so, and the same command sent again gets its answer. `503`.",
             "type": "string"
           },
           {
@@ -8755,7 +8755,7 @@
             "description": "How many sessions were counted: those that say what they were given and made a request."
           },
           "unused": {
-            "description": "What none of them used, the servers before the skills before the tools, at most [`THINGS_MOST`]. A tool\nof a server that is here too is not here by itself.",
+            "description": "What none of them used, the servers before the skills before the tools, at most [`THINGS_MOST`]. A tool\nof a server that a list names is never here by itself, also where the server is used and the tool is not.\nOnly what at least 20 sessions of the role were given is looked at: a thing that fewer were given is\nneither here nor in `held`, whether it was used or not.",
             "items": {
               "$ref": "#/components/schemas/UnusedThing"
             },
@@ -13388,7 +13388,7 @@
             "description": "The count that the answer shows, or `null` where none was made since the server started: `roles` is\nempty then, and that says nothing of what was used."
           },
           "counting": {
-            "description": "Whether a new count is being made now. A request has one made where the last one is some minutes old or\nthere is none, and a later request gives it.",
+            "description": "Whether a new count is being made now. A request has one made where the last one is some minutes old or\nthere is none, and a later request gives it. One that failed is made again with the next request, so\n`true` beside a `count` of `null` may stand for long: the log of the server says why.",
             "type": "boolean"
           },
           "cursor": {
@@ -13410,7 +13410,7 @@
             ]
           },
           "roles": {
-            "description": "The roles of which something is told, by their projects and their names, at most [`ROLES_MOST`].",
+            "description": "The roles of which something is told, by their projects and their names, at most [`ROLES_MOST`]. One is\nmissing where nothing is told of it: each server, each skill and each tool of the harness that at least 20\nof its sessions were given is taken for used, or nothing was given to so many.",
             "items": {
               "$ref": "#/components/schemas/RoleSetView"
             },
@@ -13908,7 +13908,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.50.0"
+    "version": "1.51.0"
   },
   "openapi": "3.1.1",
   "paths": {
@@ -25846,7 +25846,7 @@
                 }
               }
             },
-            "description": "Accepts or rejects a proposal, by the reference of the diff that the person was shown. Accepting makes one commit that holds that diff and nothing else, or writes the file where it lies in no repository. Where that cannot be done it is 422 command_refused with the reason and nothing has changed; a proposal that is decided already, another diff, and a decision while another one on the same proposal is under way are 409 command_conflict. It is the person's alone, as an answer is: a command that a process of a session sends is refused, 422 command_refused.",
+            "description": "Accepts or rejects a proposal, by the reference of the diff that the person was shown. Accepting makes one commit that holds that diff and nothing else, or writes the file where it lies in no repository. Where that cannot be done it is 422 command_refused with the reason and nothing has changed; a proposal that is decided already, another diff, and a decision while another one on the same proposal is under way are 409 command_conflict. So is the rejection of a proposal whose change stands already, as where the server ended between the commit and its record: the message says what stands, and accepting the proposal again records it. It is the person's alone, as an answer is: a command that a process of a session sends is refused, 422 command_refused.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
@@ -26138,7 +26138,7 @@
             "token": []
           }
         ],
-        "summary": "Accepts or rejects a proposal, by the reference of the diff that the person was shown. Accepting makes one commit that holds that diff and nothing else, or writes the file where it lies in no repository. Where that cannot be done it is 422 command_refused with the reason and nothing has changed; a proposal that is decided already, another diff, and a decision while another one on the same proposal is under way are 409 command_conflict. It is the person's alone, as an answer is: a command that a process of a session sends is refused, 422 command_refused.",
+        "summary": "Accepts or rejects a proposal, by the reference of the diff that the person was shown. Accepting makes one commit that holds that diff and nothing else, or writes the file where it lies in no repository. Where that cannot be done it is 422 command_refused with the reason and nothing has changed; a proposal that is decided already, another diff, and a decision while another one on the same proposal is under way are 409 command_conflict. So is the rejection of a proposal whose change stands already, as where the server ended between the commit and its record: the message says what stands, and accepting the proposal again records it. It is the person's alone, as an answer is: a command that a process of a session sends is refused, 422 command_refused.",
         "tags": [
           "proposals"
         ],
