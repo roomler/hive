@@ -12,6 +12,13 @@
 //! nothing where the parts pass it, as they do at a checkpoint after an end written early (the note
 //! of B06). A run's duration runs from its start to its end or the reading; its agent time is the
 //! sum of its agents' totals, which may be longer than its duration and is never added to it.
+//!
+//! The tool time of an agent is not known where the agent called tools and no call that counts under
+//! it took a time ([`Split::tools_unknown`]). Then its tool time reads as nothing. The time of its tools
+//! is in its model time or in what is left of the total, and nothing tells how much of it is in either,
+//! so what is left is neither tools nor waiting. Where some of its calls have a time and others do not,
+//! as in a session that was imported and then gone on with, the tool time is that of the calls that
+//! have one, and counts as known.
 
 use hive_core::id::{AgentId, RunId, SessionId};
 use hive_core::spine::Run;
@@ -27,9 +34,17 @@ pub struct Split {
     pub total: Duration,
     /// The time its requests took.
     pub model: Duration,
-    /// The time its tool calls took.
+    /// The time its tool calls took, nothing where that is not known.
     pub tools: Duration,
-    /// The rest: the total less the model time and the tool time, nothing where they pass it.
+    /// Whether the tool time is not known. That is so where none of its calls that ran has a time that
+    /// counts, and either its record of a session begins with work that the import of a transcript
+    /// read, which writes no call ([`super::Eye`]), or an end of a call stands without its call, or a
+    /// report of a call without its end. The tool time of an agent that a source watched and that called
+    /// no tool, or whose calls were all refused, is known to be nothing, and so is that of an agent that
+    /// has no start yet.
+    pub tools_unknown: bool,
+    /// The rest: the total less the model time and the tool time, nothing where they pass it. Where
+    /// the tool time is not known, some of it may be in the rest and some in the model time.
     pub waiting: Duration,
 }
 
@@ -64,19 +79,24 @@ impl Time {
                 total: Duration::ZERO,
                 model: Duration::ZERO,
                 tools: Duration::ZERO,
+                tools_unknown: false,
                 waiting: Duration::ZERO,
             });
         };
         let (mut model, mut tools) = (0_u128, 0_u128);
-        for (session, track) in self.counting(spine, agent) {
+        let (mut timed, mut unpaired) = (false, false);
+        let counting = self.counting(spine, agent);
+        for (session, track) in &counting {
             visited();
-            let Some(counted) = spine.session(*session) else {
+            let Some(counted) = spine.session(**session) else {
                 continue;
             };
             for (envelope, spent) in &track.spent {
-                if spine.counts_under(*envelope, *session) == Some(agent) {
+                if spine.counts_under(*envelope, **session) == Some(agent) {
                     model += spent.model;
                     tools += spent.tools;
+                    timed |= spent.timed > 0;
+                    unpaired |= spent.unpaired > 0;
                 }
             }
             let until = counted
@@ -85,16 +105,25 @@ impl Time {
                 .as_ref()
                 .map_or(ran, |end| end.at.min(at));
             for (point, call) in track.open_calls() {
-                if spine.counts_under(call.agent, *session) == Some(agent) {
+                if spine.counts_under(call.agent, **session) == Some(agent) {
                     tools += u128::from(between(point.0, until).as_millis());
+                    timed = true;
                 }
             }
         }
+        let unseen = || {
+            (counting.iter()).any(|(session, track)| {
+                let counts = |envelope| spine.counts_under(envelope, **session) == Some(agent);
+                track.unseen(counts) || track.reports_alone(counts)
+            })
+        };
+        let tools_unknown = !timed && (unpaired || unseen());
         let (model, tools) = (duration(model), duration(tools));
         Some(Split {
             total,
             model,
             tools,
+            tools_unknown,
             waiting: waiting(total, model, tools),
         })
     }
@@ -203,10 +232,276 @@ mod tests {
                 total: seconds(10),
                 model: seconds(8),
                 tools: seconds(6),
+                tools_unknown: false,
                 waiting: Duration::ZERO,
             }),
             "an agent whose parts pass its total waited for nothing"
         );
+    }
+
+    /// What the projection says of the tools of an agent at second 100: their time, and whether it is
+    /// known. The rest of the total is waiting, whether it is or not.
+    fn tools(log: &Log, agent: AgentId) -> (Duration, bool) {
+        let (projection, tree) = rebuilt(&log.texts);
+        let split = projection
+            .agent(&Spine::of(&tree), agent, time(100))
+            .expect("the run of the agent started");
+        assert_eq!(
+            split.waiting,
+            waiting(split.total, split.model, split.tools),
+            "the parts add up to the total, whether the tool time is known or not"
+        );
+        (split.tools, !split.tools_unknown)
+    }
+
+    /// The run, the agent and the session of a test, begun at second 0 by Hive, which sees no call.
+    fn begun() -> (Log, Place) {
+        let mut log = Log::new();
+        let place = Place {
+            run: run_id(1),
+            agent: agent_id(1),
+            session: session_id(1),
+        };
+        log.run(0, place.run);
+        log.agent(
+            0,
+            (place.run, place.agent),
+            None,
+            "coordinator",
+            Hosting::OwnSession,
+        );
+        log.session(0, place);
+        (log, place)
+    }
+
+    const NOT_KNOWN: (Duration, bool) = (Duration::ZERO, false);
+    const KNOWN_NOTHING: (Duration, bool) = (Duration::ZERO, true);
+
+    #[test]
+    fn the_tool_time_of_a_run_that_was_only_imported_is_not_known() {
+        let (mut log, place) = begun();
+        log.request_by((4, Source::TranscriptImport), place);
+        let worker = log.worker((6, Source::TranscriptImport), place, "one");
+        log.request_by((9, Source::TranscriptImport), worker);
+        log.worker_ended((12, Source::TranscriptImport), worker, "one");
+        // A worker whose file is gone: the result of its call alone says that it ran.
+        let gone = log.worker((13, Source::TranscriptImport), place, "two");
+        log.worker_ended((19, Source::TranscriptImport), gone, "two");
+        log.request_by((20, Source::TranscriptImport), place);
+        for (agent, which) in [
+            (place.agent, "the agent of the session"),
+            (worker.agent, "a worker"),
+            (gone.agent, "a worker of which no request was read"),
+        ] {
+            assert_eq!(
+                tools(&log, agent),
+                NOT_KNOWN,
+                "the import writes no call, so the tool time of {which} is not known: Track::unseen in crates/hive-store/src/projections/time/mod.rs"
+            );
+        }
+    }
+
+    #[test]
+    fn an_agent_that_a_source_watched_and_that_called_no_tool_has_a_known_tool_time_of_nothing() {
+        // The hook of the prompt stands before the request that the import read, as in every session
+        // that Hive watches.
+        let (mut log, place) = begun();
+        log.turn(1, place);
+        log.request_by((4, Source::TranscriptImport), place);
+        let worker = log.worker((6, Source::Hook), place, "one");
+        log.request_by((9, Source::TranscriptImport), worker);
+        assert_eq!(tools(&log, place.agent), KNOWN_NOTHING);
+        assert_eq!(
+            tools(&log, worker.agent),
+            KNOWN_NOTHING,
+            "the hook of its start watched the worker"
+        );
+        // An agent of which the log holds nothing but its start, and one that has no start.
+        let (mut log, place) = begun();
+        assert_eq!(tools(&log, place.agent), KNOWN_NOTHING);
+        let planned = agent_id(7);
+        log.agent(1, (place.run, planned), None, "next", Hosting::OwnSession);
+        assert_eq!(tools(&log, planned), KNOWN_NOTHING);
+    }
+
+    #[test]
+    fn a_source_watches_the_calls_of_an_agent_where_it_sees_them() {
+        for (source, known) in [
+            (Source::Hook, true),
+            (Source::Telemetry, true),
+            (
+                "a_new_surface".to_owned().try_into().expect("a source"),
+                true,
+            ),
+            // The stream of a launch leaves the calls to the hooks, and these may not have arrived.
+            (Source::LaunchStream, false),
+            (Source::StatusLine, false),
+            (Source::Hive, false),
+            (Source::TranscriptImport, false),
+        ] {
+            let (mut log, place) = begun();
+            let first = log.request_by((4, Source::TranscriptImport), place);
+            // At the very time of the first request, where the source that watches stands.
+            log.request_took((4, source.clone()), place, first, 1);
+            log.request_by((9, Source::TranscriptImport), place);
+            assert_eq!(
+                tools(&log, place.agent),
+                (Duration::ZERO, known),
+                "{source:?}: Eye::of in crates/hive-store/src/projections/time/mod.rs"
+            );
+        }
+    }
+
+    #[test]
+    fn an_end_without_its_call_is_a_call_whose_time_is_not_known() {
+        // As telemetry writes the end of a call that no hook saw.
+        let (mut log, place) = begun();
+        log.turn(1, place);
+        let end = log.call_ended(5, place, (Some("a"), "Read"), ToolOutcome::Ok);
+        log.call_took(5, place, end, 3);
+        assert_eq!(
+            tools(&log, place.agent),
+            NOT_KNOWN,
+            "a call ran, and no time of it counts: Track::count_unpaired in crates/hive-store/src/projections/time/mod.rs"
+        );
+        // Its call comes late, and gives the time.
+        log.called(2, place, (Some("a"), "Read"), Some(ToolClass::Read));
+        assert_eq!(tools(&log, place.agent), (seconds(3), true));
+
+        // A call that was refused never ran: with its call or without it, that is no time of tools.
+        let (mut log, place) = begun();
+        log.turn(1, place);
+        log.call_ended(5, place, (Some("a"), "Read"), ToolOutcome::Refused);
+        assert_eq!(tools(&log, place.agent), KNOWN_NOTHING);
+        log.called(2, place, (Some("a"), "Read"), Some(ToolClass::Read));
+        assert_eq!(tools(&log, place.agent), KNOWN_NOTHING);
+
+        // The end counts under the agent of its envelope, and says nothing of another.
+        let (mut log, place) = begun();
+        log.turn(1, place);
+        let worker = log.worker((2, Source::Hook), place, "one");
+        log.call_ended(5, worker, (Some("a"), "Read"), ToolOutcome::Ok);
+        assert_eq!(tools(&log, place.agent), KNOWN_NOTHING);
+        assert_eq!(tools(&log, worker.agent), NOT_KNOWN);
+        // Its call comes late, under the other one: the time counts there, and no end is left without
+        // its call.
+        log.called(4, place, (Some("a"), "Read"), Some(ToolClass::Read));
+        assert_eq!(tools(&log, place.agent), (seconds(1), true));
+        assert_eq!(
+            tools(&log, worker.agent),
+            KNOWN_NOTHING,
+            "a paired end is none without its call: Track::count_pair in crates/hive-store/src/projections/time/mod.rs"
+        );
+    }
+
+    #[test]
+    fn a_report_without_the_end_of_its_call_is_a_call_whose_time_is_not_known() {
+        // Telemetry writes no end of a call that failed, and reports how long it took.
+        let (mut log, place) = begun();
+        log.turn(1, place);
+        let worker = log.worker((2, Source::Hook), place, "one");
+        let at = log.texts.len();
+        let end = log.call_ended(5, worker, (Some("a"), "Read"), ToolOutcome::Failed);
+        log.call_took(5, worker, end, 3);
+        let end = log.texts.remove(at);
+        assert_eq!(
+            tools(&log, worker.agent),
+            NOT_KNOWN,
+            "a call ran, and no time of it counts: Track::reports_alone in crates/hive-store/src/projections/time/mod.rs"
+        );
+        assert_eq!(
+            tools(&log, place.agent),
+            KNOWN_NOTHING,
+            "the report counts under the agent of its envelope"
+        );
+        // A hook that comes late gives the call and its end, and the report the time.
+        log.texts.push(end);
+        assert_eq!(tools(&log, worker.agent), NOT_KNOWN);
+        log.called(4, worker, (Some("a"), "Read"), Some(ToolClass::Read));
+        assert_eq!(tools(&log, worker.agent), (seconds(3), true));
+
+        // A report that says the size of the result and no duration tells of a call as well.
+        let (mut log, place) = begun();
+        log.turn(1, place);
+        let at = log.texts.len();
+        let end = log.call_ended(5, place, (Some("a"), "Read"), ToolOutcome::Failed);
+        log.call_gave(5, place, end);
+        log.texts.remove(at);
+        assert_eq!(tools(&log, place.agent), NOT_KNOWN);
+
+        // A report about the end of a call that was refused says of no call that it ran.
+        let (mut log, place) = begun();
+        log.turn(1, place);
+        let end = log.call_ended(5, place, (Some("a"), "Read"), ToolOutcome::Refused);
+        log.call_took(5, place, end, 3);
+        assert_eq!(tools(&log, place.agent), KNOWN_NOTHING);
+    }
+
+    #[test]
+    fn where_some_calls_have_a_time_the_tool_time_is_theirs_and_known() {
+        // A session that was imported, and gone on with under the hooks.
+        let (mut log, place) = begun();
+        log.request_by((4, Source::TranscriptImport), place);
+        log.turn(50, place);
+        log.request_by((55, Source::TranscriptImport), place);
+        assert_eq!(
+            tools(&log, place.agent),
+            NOT_KNOWN,
+            "nobody saw the calls of the part that was imported, and no call after it has a time"
+        );
+        // A call that was refused has no time either.
+        log.called(56, place, (Some("a"), "Bash"), Some(ToolClass::Execute));
+        log.call_ended(57, place, (Some("a"), "Bash"), ToolOutcome::Refused);
+        assert_eq!(tools(&log, place.agent), NOT_KNOWN);
+        // One that took less than a millisecond has: it is known to be nothing.
+        let mut short = log.texts.clone();
+        core::mem::swap(&mut short, &mut log.texts);
+        log.called(58, place, (Some("b"), "Read"), Some(ToolClass::Read));
+        log.call_ended(58, place, (Some("b"), "Read"), ToolOutcome::Ok);
+        assert_eq!(tools(&log, place.agent), KNOWN_NOTHING);
+        // And one that has not ended counts to the reading.
+        core::mem::swap(&mut short, &mut log.texts);
+        log.called(90, place, (Some("c"), "Read"), Some(ToolClass::Read));
+        assert_eq!(
+            tools(&log, place.agent),
+            (seconds(10), true),
+            "a call that has not ended has a time: Time::agent in crates/hive-store/src/projections/time/split.rs"
+        );
+    }
+
+    #[test]
+    fn a_session_that_was_imported_counts_beside_one_that_was_watched() {
+        let (mut log, place) = begun();
+        log.turn(1, place);
+        let later = Place {
+            session: session_id(2),
+            ..place
+        };
+        log.session(20, later);
+        log.request_by((24, Source::TranscriptImport), later);
+        assert_eq!(
+            tools(&log, place.agent),
+            NOT_KNOWN,
+            "no call has a time, and nobody saw those of the second session"
+        );
+        log.called(5, place, (Some("a"), "Read"), Some(ToolClass::Read));
+        log.call_ended(9, place, (Some("a"), "Read"), ToolOutcome::Ok);
+        assert_eq!(tools(&log, place.agent), (seconds(4), true));
+    }
+
+    /// The envelope of an event may name an agent whose run never started. It counts under the agent
+    /// of its session, and so does what it says of whether the calls were seen.
+    #[test]
+    fn what_was_seen_counts_under_the_agent_that_its_event_counts_under() {
+        let (mut log, place) = begun();
+        let unstarted = Place {
+            agent: agent_id(9),
+            ..place
+        };
+        log.request_by((4, Source::TranscriptImport), unstarted);
+        assert_eq!(tools(&log, place.agent), NOT_KNOWN);
+        log.turn(1, place);
+        assert_eq!(tools(&log, place.agent), KNOWN_NOTHING);
     }
 
     #[test]
@@ -249,6 +544,7 @@ mod tests {
                 total: seconds(15),
                 model: seconds(2),
                 tools: seconds(2),
+                tools_unknown: false,
                 waiting: seconds(11),
             }),
             "the worker counts from its own start at second 5, not from the start of the session it is hosted in"
@@ -259,6 +555,7 @@ mod tests {
                 total: seconds(20),
                 model: seconds(11),
                 tools: Duration::ZERO,
+                tools_unknown: false,
                 waiting: seconds(9),
             }),
             "the parent counts its own request, from its own turn at second 1 and not from the last event of its worker, and none of what its worker did in its session"
@@ -468,12 +765,14 @@ mod tests {
                         total: seconds(100),
                         model: Duration::ZERO,
                         tools: seconds(80),
+                        tools_unknown: false,
                         waiting: seconds(20),
                     }),
                     Some(Split {
                         total: seconds(30),
                         model: Duration::ZERO,
                         tools: Duration::ZERO,
+                        tools_unknown: false,
                         waiting: seconds(30),
                     }),
                 ],

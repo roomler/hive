@@ -28,13 +28,15 @@ fn count(number: u64) -> Count {
     Count::new(number).expect("the counts of a golden log lie within the bounds of the API")
 }
 
-/// An agent's time as the API writes it.
-fn agent_time(split: Split) -> AgentTime {
-    AgentTime {
-        total: split.total,
-        model: split.model,
-        tools: split.tools,
-        waiting: split.waiting,
+/// An agent's time as the projection gives it. A source that sees the calls of tools watched every
+/// agent of the golden logs, so the tool time of each is known.
+fn split_of(time: &AgentTime) -> Split {
+    Split {
+        total: time.total,
+        model: time.model,
+        tools: time.tools,
+        tools_unknown: false,
+        waiting: time.waiting,
     }
 }
 
@@ -91,9 +93,8 @@ fn every_golden_log_gives_its_times_and_uses_at_every_checkpoint() {
             let views = &checkpoint.views;
             for view in &views.agents {
                 assert_eq!(
-                    time.agent(&spine, view.agent.id, checkpoint.at)
-                        .map(agent_time),
-                    Some(view.time),
+                    time.agent(&spine, view.agent.id, checkpoint.at),
+                    Some(split_of(&view.time)),
                     "the time of the agent {} of {at}",
                     view.agent.name.as_str()
                 );
