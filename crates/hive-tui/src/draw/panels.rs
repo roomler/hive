@@ -1546,7 +1546,12 @@ fn details(
     match uses {
         Some((of, tools)) if *of == agent => {
             if tools.is_empty() {
-                lines.push(vec![label("uses"), ("no tool called".to_owned(), Ink::Dim)]);
+                let none = if card.tools_unknown {
+                    "not known, the log holds no call"
+                } else {
+                    "no tool called"
+                };
+                lines.push(vec![label("uses"), (none.to_owned(), Ink::Dim)]);
             }
             for (at, tool) in tools.iter().enumerate() {
                 let head = if at == 0 { "uses" } else { "" };
@@ -3085,6 +3090,31 @@ mod tests {
             !drawn(&whole, None, 80, 20).contains("nightly"),
             "at 80x20 the ended run is left out"
         );
+    }
+
+    #[test]
+    fn the_details_say_that_an_agent_called_no_tool_only_where_that_is_known() {
+        use crate::page::sample::id_of;
+        use crate::page::zone::Zone;
+        let loaded = crate::page::sample::loaded();
+        let page = Page::of(&loaded, loaded.at, &Zone::utc());
+        let mut card = page.runs[0].cards[0].clone();
+        let none = (id_of(930), Vec::new());
+        for (unknown, words) in [
+            (false, "no tool called"),
+            (true, "not known, the log holds no call"),
+        ] {
+            card.tools_unknown = unknown;
+            let lines = details(&card, Some(&none), id_of(930));
+            let last: String = (lines.last().expect("the uses").iter())
+                .map(|(text, _)| text.as_str())
+                .collect();
+            assert_eq!(
+                last,
+                format!("uses      {words}"),
+                "details in crates/hive-tui/src/draw/panels.rs"
+            );
+        }
     }
 
     #[test]

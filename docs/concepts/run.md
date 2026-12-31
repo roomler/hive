@@ -126,7 +126,7 @@ The time of tools of an agent is not known in two cases, and only where no call 
 - **Nobody saw its calls.** Its record in a session begins with what the import read, as in a session that was only imported.
 - **The log holds the end of a call and not the call, or a report of a call and not its end.** Telemetry writes the end of a call that went well, and of one that failed only how long it took, and it writes neither call. So a session that reported by telemetry and by no hook is such a case.
 
-What the model leaves of the total is then neither tools nor waiting, since nothing tells the two apart. An agent that a hook watched and that called no tool is no such case, nor is one whose calls were all refused: its time of tools is known to be nothing. Where some calls have a time and others have none, the time of tools is that of the calls that have one.
+What the model leaves of the total is then neither tools nor waiting, since nothing tells the two apart. The details of a card in the terminal cockpit say so: `model 12m  tools not known  other 2h10m`. An agent that a hook watched and that called no tool is no such case, nor is one whose calls were all refused: its time of tools is known to be nothing. Where some calls have a time and others have none, the time of tools is that of the calls that have one.
 
 One case cannot be told. Where a hook saw the agent begin and the hooks after it were lost, as when no daemon ran, the calls after it are in no event. The time of tools of such an agent reads as known, and is nothing or too small.
 
