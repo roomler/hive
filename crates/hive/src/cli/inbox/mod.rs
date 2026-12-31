@@ -46,6 +46,10 @@
 //! that, nothing else needs the person, and the inbox says it so. It says it also where the inbox itself
 //! does not read.
 //!
+//! The daemon gives no item of the inbox while steer is off, and nobody can say then whether one waits. So where
+//! something stands above and no session waits, the inbox says those two and not that nothing else needs the person
+//! ([`cockpit::NO_INBOX`]).
+//!
 //! Where the daemon does not serve the inbox, a row is a session that waits for the person
 //! (`sessions.list?needs_you=true`), newest first, as the API orders them, and its number is its
 //! place in this list, from 1:
@@ -82,6 +86,7 @@ use super::code::Code;
 use super::look::{Look, cockpit};
 use super::out::figure;
 use super::out::text::{Align, Column, Table, WIDTH};
+use super::router::report::wrap;
 use super::sessions::{Names, state};
 use super::words::{Call, Command, Kind, Run};
 
@@ -107,6 +112,9 @@ pub const NOTHING: &str = "Nothing needs you.";
 
 /// What it says where nothing needs the person but what stands above it.
 pub const NOTHING_ELSE: &str = "Nothing else needs you.";
+
+/// What it says in that place where the daemon does not serve the inbox, before [`cockpit::NO_INBOX`].
+pub const NO_SESSION: &str = "No session waits for you.";
 
 /// What the inbox says on its last line where more needs the person than one page holds.
 pub const MORE: &str = "More need you than are shown here.";
@@ -180,12 +188,15 @@ fn waiting_cells(
     ]
 }
 
-/// The list with no row, below `said`, what the installation says of the sanitizer.
-fn empty(said: &str) -> String {
-    let nothing = if said.is_empty() {
-        NOTHING
-    } else {
-        NOTHING_ELSE
+/// The list with no row, below `said`, what the installation says of the sanitizer and of the log. `serves` says whether the
+/// daemon gave the items of the inbox.
+fn empty(said: &str, serves: bool) -> String {
+    let nothing = match (said.is_empty(), serves) {
+        (true, _) => NOTHING.to_owned(),
+        (false, true) => NOTHING_ELSE.to_owned(),
+        (false, false) => {
+            wrap(&format!("{NO_SESSION} {}", cockpit::NO_INBOX), WIDTH - 1).join("\n")
+        }
     };
     format!("{said}{nothing}\n")
 }
@@ -195,7 +206,7 @@ fn empty(said: &str) -> String {
 /// installation says of the sanitizer.
 pub fn render(page: &SessionPage, names: &Names, numbered: bool, said: &str) -> String {
     if page.items.is_empty() {
-        return empty(said);
+        return empty(said, false);
     }
     let mut table = Table::new(COLUMNS);
     for (at, session) in page.items.iter().enumerate() {
@@ -278,7 +289,7 @@ pub fn render_items(
     said: &str,
 ) -> String {
     if page.items.is_empty() && waiting.items.is_empty() {
-        return empty(said);
+        return empty(said, true);
     }
     let mut table = Table::new(COLUMNS);
     for item in &page.items {
@@ -455,6 +466,9 @@ mod tests {
     use crate::cli::out::text::width_of;
     use crate::daemon::placing::lost::Told;
 
+    /// What stands below what the installation says, where no session waits and the daemon gives no inbox.
+    const BELOW_NO_INBOX: &str = "No session waits for you. The daemon gives no inbox now, as while steer is off,\nso an item may wait that is not shown here.\n";
+
     /// An open question `n` with the number `number`, raised four minutes before the answer, of no
     /// session, with the members of `more` in the place of its own.
     fn item(n: u16, number: u32, more: Value) -> Value {
@@ -590,8 +604,8 @@ mod tests {
     }
 
     /// The sanitizer that is closed, and the secrets to rotate, stand above the rows, also where the inbox does not
-    /// read or is not served, in the words of the status. Below them nothing else needs the person. The JSON holds
-    /// what it held.
+    /// read or is not served, in the words of the status. Below them nothing else needs the person, but where the daemon gives
+    /// no inbox: an item may wait there that nobody sees. The JSON holds what it held.
     #[test]
     fn what_the_sanitizer_asks_of_the_person_stands_first_and_then_nothing_else_needs_them() {
         let closed = json!({"since": after(-62), "why": "the vault is away"});
@@ -618,7 +632,12 @@ mod tests {
             for serves in [true, false] {
                 let (code, text, errors) = fake::ran(&of(Fake::new(), serves), &["inbox"]);
                 assert_eq!((code, errors.as_str()), (Code::Done, ""));
-                assert_eq!(text, format!("{said}Nothing else needs you.\n"), "{serves}");
+                let below = if serves {
+                    "Nothing else needs you.\n"
+                } else {
+                    BELOW_NO_INBOX
+                };
+                assert_eq!(text, format!("{said}{below}"), "{serves}");
                 let (_, plain, _) = fake::ran(&two_wait(), &["inbox"]);
                 let (code, text, _) = fake::ran(&of(two_wait(), true), &["inbox"]);
                 assert_eq!((code, text), (Code::Done, format!("{said}{plain}")));
@@ -639,6 +658,38 @@ mod tests {
         }
         let (_, text, _) = fake::ran(&Fake::new(), &["inbox"]);
         assert_eq!(text, "Nothing needs you.\n");
+    }
+
+    /// The whole output while the only thing that waits is an event that no command names: what ends it stands there, and no
+    /// command that names none. With no inbox it says that an item may wait too.
+    #[test]
+    fn the_inbox_says_how_an_event_that_nothing_names_ends_with_and_without_the_items() {
+        for serves in [true, false] {
+            let mut installation = fake::installation("UTC");
+            installation["unknown_events"] = json!(1);
+            if !serves {
+                let all = installation["serves"].as_array_mut().expect("a list");
+                all.retain(|resource| resource != "inbox");
+            }
+            let list = json!({
+                "held": 1, "accepted": 0, "unlisted": 1, "hidden": 0, "rows": [], "indexes": [],
+            });
+            let fake = (Fake::new().with("/v1/installation", installation))
+                .with("/v1/unknown-events", one(list));
+            let (code, text, errors) = fake::ran(&fake, &["inbox"]);
+            assert_eq!((code, errors.as_str()), (Code::Done, ""));
+            let below = if serves {
+                "Nothing else needs you.\n"
+            } else {
+                BELOW_NO_INBOX
+            };
+            assert_eq!(
+                text,
+                format!(
+                    " What one event of Hive's log said is lost, and it may have been a stop or a\n limit of yours. `hive db accept` cannot name it, so nobody can accept it, and\n Hive goes on asking until a backup from before the damage is back. `hive db\n accept`, at a terminal of yours, says how the backup is taken back. Meanwhile\n Hive starts nothing on its own, and a launch needs your yes.\n{below}"
+                )
+            );
+        }
     }
 
     /// How many events of the log are lost stands above the rows, below what is said of the sanitizer and without
