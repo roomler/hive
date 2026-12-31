@@ -163,7 +163,7 @@ mod tests {
         ] {
             let denied: DeniedCommand = text.parse().unwrap_or_else(|why| panic!("{text}: {why}"));
             assert_eq!(denied.0.join(" "), words, "{text}");
-            let refused = Judged::Refused(Refused::Runs(words.to_owned()));
+            let refused = Judged::Refused(Refused::Denied(words.to_owned()));
             for tool in ["Bash", "PowerShell"] {
                 let is_a_string = tool == "PowerShell" && text.starts_with('\'');
                 if !is_a_string {

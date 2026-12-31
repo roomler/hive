@@ -13,6 +13,7 @@ use super::*;
 use crate::contract::{Can, Go, RuleList, SanitizerRules, Through, Typed};
 use crate::list::asker::{ASK_MOST, Asked, Asker};
 use crate::list::{Ordered, Unreachables};
+use crate::sanitizer::denied::Lifted;
 use crate::sanitizer::images::data_in;
 use crate::sanitizer::patterns::Added;
 use crate::sanitizer::strings::by_strings;
@@ -319,7 +320,7 @@ fn a_call_that_shows_secrets_is_refused_by_the_name_of_its_rule() {
         by("printenv | sort"),
         refused(
             FILES,
-            "Hive refuses this call: it runs `printenv`, which shows secrets. Whether a variable is set is said by `echo ${NAME:+set}`, and in PowerShell by `Test-Path env:NAME`. A variable that holds no secret passes under a name that says none. For anything else ask the person"
+            "Hive refuses this call: it runs `printenv`, which shows secrets. One variable whose name does not read as that of a secret is shown by `printenv NAME`, and in PowerShell by `$env:NAME`. Whether any other is set is said by `echo ${NAME:+set}`, and in PowerShell by `Test-Path env:NAME`. For anything else ask the person"
         )
     );
     // For a file of Hive's own nobody is told how to use it unseen.
@@ -334,6 +335,110 @@ fn a_call_that_shows_secrets_is_refused_by_the_name_of_its_rule() {
     // What it says of the call holds no value, also where the path would.
     let reason = format!("{:?}", by(&format!("cat {}/.env", token())));
     assert!(!reason.contains(&token()), "{reason}");
+}
+
+/// The words of a refusal name ways that work: each of them passes, and the refused call itself does not.
+#[test]
+fn a_look_into_the_environment_is_refused_with_ways_that_pass() {
+    let run = |tool: &str, text: &str| {
+        let input = to_raw_value(&json!({ "command": text })).expect("JSON");
+        Denied::new([], []).call(tool, &ToolClass::Execute, &input)
+    };
+    for (tool, text) in [
+        ("Bash", "env | grep NODE_ENV"),
+        ("Bash", "printenv | grep NODE_ENV"),
+        ("Bash", "export -p | grep NODE_ENV"),
+        ("Bash", "echo $GITHUB_TOKEN"),
+        ("PowerShell", "Get-ChildItem Env:"),
+        ("PowerShell", "$env:GITHUB_TOKEN"),
+    ] {
+        assert!(matches!(run(tool, text), Judged::Refused(_)), "{text}");
+    }
+    let Some((_, Action::Deny { reason })) = answer(&runs(&json!({"command": "env"})), true) else {
+        panic!("a refusal");
+    };
+    let ways: Vec<&str> = reason.split('`').skip(3).step_by(2).collect();
+    for (way, tool, name) in [
+        ("printenv NAME", "Bash", "NODE_ENV"),
+        ("$env:NAME", "PowerShell", "NODE_ENV"),
+        ("echo ${NAME:+set}", "Bash", "GITHUB_TOKEN"),
+        ("Test-Path env:NAME", "PowerShell", "GITHUB_TOKEN"),
+    ] {
+        assert!(ways.contains(&way), "{reason}");
+        let text = way.replace("NAME", name);
+        assert_eq!(run(tool, &text), Judged::Passes, "{text}");
+    }
+    assert_eq!(ways.len(), 4, "{reason}");
+}
+
+/// A command that the person denied themselves is refused in words of its own: the ways into the environment could be
+/// what they denied.
+#[test]
+fn a_command_that_the_person_denied_is_refused_without_another_way() {
+    struct Of(Denied);
+    impl Guards for Of {
+        fn look(&self, ask: &Ask) -> Look {
+            Look {
+                seen: Arc::new(searched(ask)),
+                open: true,
+                shows: self.0.judges(&ask.subject),
+            }
+        }
+    }
+    let commands = ["printenv", "kubectl get secret"].map(|text| text.parse().expect("a command"));
+    let guards: Arc<dyn Guards> = Arc::new(Of(Denied::new([], commands)));
+    let asked = rules(&guards);
+    let files = asked.iter().find(|rule| rule.name().as_str() == FILES);
+    let files = files.expect("the rule");
+    for (text, denied) in [
+        ("printenv NODE_ENV", "printenv"),
+        ("printenv", "printenv"),
+        ("printenv GITHUB_TOKEN", "printenv"),
+        ("kubectl get secret db", "kubectl get secret"),
+    ] {
+        let ask = runs(&json!({ "command": text }));
+        let Some(Verdict::Act(Action::Deny { reason })) = files.evaluate(&ask) else {
+            panic!("a refusal");
+        };
+        assert_eq!(
+            reason,
+            format!(
+                "Hive refuses this call: it runs `{denied}`, which the person denied in `sanitizer.toml`. Go on without it, or ask the person"
+            )
+        );
+    }
+}
+
+/// Where the person allowed a file that the rule names, the refusal says how that one passes, and no path.
+#[test]
+fn a_refusal_beside_an_allowed_file_says_how_that_one_passes() {
+    struct Beside;
+    impl Guards for Beside {
+        fn look(&self, ask: &Ask) -> Look {
+            let files = ["/srv/shop/.env.test".parse().expect("a path")];
+            let lifted = Lifted {
+                files: &files,
+                stands: &|_| true,
+            };
+            Look {
+                seen: Arc::new(searched(ask)),
+                open: true,
+                shows: Denied::new([], []).judges_beside(&ask.subject, lifted),
+            }
+        }
+    }
+    let guards: Arc<dyn Guards> = Arc::new(Beside);
+    let asked = rules(&guards);
+    let files = asked.iter().find(|rule| rule.name().as_str() == FILES);
+    let ask = runs(&json!({"command": "cat .env.test"}));
+    let Some(Verdict::Act(Action::Deny { reason })) = files.expect("the rule").evaluate(&ask)
+    else {
+        panic!("a refusal");
+    };
+    assert_eq!(
+        reason,
+        "Hive refuses this call: it reads a file that holds secrets, by the rule `**/.env.*` of the sanitizer. The person allowed one file that this rule names in the checkout in which this session runs, and that one is read with `Read` or `Grep` of the harness, by its whole path, letter for letter as the system spells it. A command, a sign for several files and a tool of a connector are refused with it too. Work with any other file that the rule names without showing it, as `source` and `--env-file` do, and in PowerShell `Get-Content` in a pipe to `ForEach-Object` with `SetEnvironmentVariable`, or ask the person"
+    );
 }
 
 /// Nobody knows what a call shows that was not read, so the person decides, and it is refused where nobody

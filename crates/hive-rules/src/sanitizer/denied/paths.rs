@@ -221,6 +221,11 @@ impl HiveHomes {
         Self(all)
     }
 
+    /// Whether `path` lies in one of them, whatever it names there.
+    pub(super) fn hold(&self, path: &Written) -> bool {
+        self.0.iter().any(|home| path.names.starts_with(home))
+    }
+
     /// The path of [`OF_HIVE`] by which `path` is denied.
     pub(super) fn denied(&self, path: &Written) -> Option<DeniedPath> {
         let is_in_a_home = |names: &[String], file: &str| {

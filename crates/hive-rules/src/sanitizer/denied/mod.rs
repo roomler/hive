@@ -28,6 +28,9 @@
 //! that is late holds up those of every other session.
 //!
 //! A refusal names the path or the command of the rule and nothing of the call, which could hold a value.
+//!
+//! **The person can allow one file** (`allowed.rs`). The tools of the harness that read a file are given it then where
+//! they name it by its whole path, and every other call is judged as before.
 
 use std::cell::RefCell;
 
@@ -41,6 +44,7 @@ use crate::guard::answers::commands::{
 };
 use crate::guard::halves::made_whole;
 
+mod allowed;
 mod commands;
 mod goes;
 mod paths;
@@ -50,6 +54,8 @@ mod variables;
 #[cfg(test)]
 mod tests;
 
+use allowed::can_be_lifted;
+pub use allowed::{ALLOWED_MOST, AllowedPath, GIVEN, LIFTED, Lifted, NotAllowed};
 pub use commands::{DeniedCommand, NoCommand};
 use goes::{into_a_file, is_put_away};
 pub use paths::{DeniedPath, NoPath};
@@ -160,8 +166,13 @@ pub struct Denied {
 pub enum Refused {
     /// It reads a file that this path names.
     Reads(DeniedPath),
-    /// It runs this command, which prints the environment or which the person denied.
+    /// The same, where the person allowed a file that this path names and that is given to a call which names it as it
+    /// has to be named ([`Lifted`]).
+    ReadsBeside(DeniedPath),
+    /// It runs this command, which prints the environment.
     Runs(String),
+    /// It runs this command, which the person denied.
+    Denied(String),
 }
 
 /// What a call shows, as it was judged before the list is asked about it.
@@ -210,12 +221,8 @@ impl Denied {
         paths: impl IntoIterator<Item = DeniedPath>,
         commands: impl IntoIterator<Item = DeniedCommand>,
     ) -> Self {
-        let shipped = PATHS.iter().map(|path| {
-            path.parse()
-                .unwrap_or_else(|why| unreachable!("{path} is a path: {why:?}"))
-        });
         Self {
-            shipped: shipped.collect(),
+            shipped: shipped(),
             added: paths.into_iter().collect(),
             commands: commands.into_iter().map(|command| command.0).collect(),
             homes: HiveHomes::default(),
@@ -235,19 +242,43 @@ impl Denied {
 
     /// What the call that `subject` is shows. What is no call of a tool of a known class passes.
     pub fn judges(&self, subject: &Subject) -> Judged {
-        match subject {
-            Subject::ToolCall {
-                tool,
-                class: Some(class),
-                input,
-            } => self.call(tool.as_str(), class, input),
-            _ => Judged::Passes,
+        self.judges_beside(subject, Lifted::NONE)
+    }
+
+    /// The same, where the person allowed the files of `lifted`.
+    pub fn judges_beside(&self, subject: &Subject, lifted: Lifted<'_>) -> Judged {
+        let Subject::ToolCall {
+            tool,
+            class: Some(class),
+            input,
+        } = subject
+        else {
+            return Judged::Passes;
+        };
+        match self.call_beside(tool.as_str(), class, input, lifted) {
+            Judged::Refused(Refused::Reads(rule))
+                if lifted.has_one_of(&rule, |file| self.can_be_allowed(file)) =>
+            {
+                Judged::Refused(Refused::ReadsBeside(rule))
+            }
+            judged => judged,
         }
     }
 
     /// What a call of a tool shows: of one that runs what it is given the commands of its `input` say it, and
     /// of one of the class of those that read, or of a connector whose name says that it reads, the paths.
     pub fn call(&self, tool: &str, class: &ToolClass, input: &RawValue) -> Judged {
+        self.call_beside(tool, class, input, Lifted::NONE)
+    }
+
+    /// The same, where the person allowed the files of `lifted`, of which the tools of [`GIVEN`] alone are given one.
+    fn call_beside(
+        &self,
+        tool: &str,
+        class: &ToolClass,
+        input: &RawValue,
+        lifted: Lifted<'_>,
+    ) -> Judged {
         let reads = match class {
             ToolClass::Execute => {
                 let first = First {
@@ -280,22 +311,45 @@ impl Denied {
         if *class == ToolClass::Read && is_a_search_for_names(&input) {
             return Judged::Passes;
         }
-        (self.within(&input, false)).map_or(Judged::Passes, Judged::Refused)
+        // The one member of a tool of the harness that can hold the path of an allowed file. What stands beside it is
+        // judged as ever.
+        let mut given = GIVEN.iter().filter(|_| *class == ToolClass::Read);
+        let given = given.find(|(name, _)| *name == tool);
+        let given = given.map(|(_, member)| *member);
+        let is_given = |member: &str, value: &Value| {
+            given == Some(member)
+                && (value.as_str())
+                    .is_some_and(|text| self.can_be_allowed(text) && lifted.lets(text))
+        };
+        let refused = match &input {
+            Value::Object(members) => (members.iter()).find_map(|(name, value)| {
+                let refused = self.member(name, value, false)?;
+                (!is_given(name, value)).then_some(refused)
+            }),
+            value => self.within(value, false),
+        };
+        refused.map_or(Judged::Passes, Judged::Refused)
     }
 
-    /// The first path in `value` that is denied. Where `named`, the member that holds it says that it is a
-    /// path.
+    /// The first path in `value` that is denied. Where `named`, the member that holds it says that it is a path.
     fn within(&self, value: &Value, named: bool) -> Option<Refused> {
         match value {
             Value::String(text) if named => self.path(text),
             Value::Array(values) => values.iter().find_map(|value| self.within(value, named)),
-            Value::Object(members) => members.iter().find_map(|(name, value)| match value {
-                Value::String(text) if name.contains("glob") => (globs(text))
-                    .filter(|glob| !leaves_out(glob))
-                    .find_map(|glob| self.path(glob)),
-                value => self.within(value, named || is_of_a_path(name)),
-            }),
+            Value::Object(members) => {
+                (members.iter()).find_map(|(name, value)| self.member(name, value, named))
+            }
             _ => None,
+        }
+    }
+
+    /// The same of the member `name` with `value`, which stands in one that is `named`.
+    fn member(&self, name: &str, value: &Value, named: bool) -> Option<Refused> {
+        match value {
+            Value::String(text) if name.contains("glob") => (globs(text))
+                .filter(|glob| !leaves_out(glob))
+                .find_map(|glob| self.path(glob)),
+            value => self.within(value, named || is_of_a_path(name)),
         }
     }
 
@@ -318,6 +372,17 @@ impl Denied {
         })
     }
 
+    /// Whether the person can allow the file at the path `text`: each rule that names it can be lifted, no path that they
+    /// added does, and it lies in no home of Hive, also in one that is known by its place alone.
+    fn can_be_allowed(&self, text: &str) -> bool {
+        written(text).all(|path| {
+            let mut shipped = self.shipped.iter().filter(|rule| rule.names(&path));
+            shipped.all(can_be_lifted)
+                && !self.added.iter().any(|rule| rule.names(&path))
+                && !self.homes.hold(&path)
+        })
+    }
+
     /// Why a command is refused.
     pub fn command(&self, ran: Ran<'_>) -> Option<Refused> {
         // `foreach ($line in Get-Content .env)` runs what stands behind the `in`.
@@ -336,6 +401,16 @@ impl Denied {
     }
 
     fn refused(&self, ran: Ran<'_>) -> Option<Refused> {
+        // What the person denied goes first: the words for a command that prints the environment name another way to use
+        // the same one.
+        let denied = (self.commands.iter())
+            .filter(|_| ran.value.is_none())
+            .find(|words| {
+                words[0] == ran.program && (words.len() == 1 || follow(&words[1..], ran.words))
+            });
+        if let Some(denied) = denied {
+            return Some(Refused::Denied(denied.join(" ")));
+        }
         if let Some(form) = prints_a_secret(ran) {
             return Some(Refused::Runs(form));
         }
@@ -345,7 +420,7 @@ impl Denied {
         self.runs(ran).or_else(|| self.shows(ran))
     }
 
-    /// Whether the command prints the environment, or is one that the person denied.
+    /// Whether the command prints the environment.
     fn runs(&self, ran: Ran<'_>) -> Option<Refused> {
         let is_shown = |word: &&str| {
             word.split_at_checked(4).is_some_and(|(drive, name)| {
@@ -354,18 +429,14 @@ impl Denied {
                     && (name.is_empty() || name.contains(['*', '?']) || is_of_a_secret(name))
             })
         };
-        if !into_a_file(ran) {
-            if LISTS.contains(&ran.program) && ran.words.iter().any(is_shown) {
-                return Some(Refused::Runs(format!("{} env:", ran.program)));
-            }
-            if COMMANDS.contains(&ran.program) && prints(ran.program, ran.words) {
-                return Some(Refused::Runs(ran.program.to_owned()));
-            }
+        if into_a_file(ran) {
+            return None;
         }
-        let denied = self.commands.iter().find(|words| {
-            words[0] == ran.program && (words.len() == 1 || follow(&words[1..], ran.words))
-        })?;
-        Some(Refused::Runs(denied.join(" ")))
+        if LISTS.contains(&ran.program) && ran.words.iter().any(is_shown) {
+            return Some(Refused::Runs(format!("{} env:", ran.program)));
+        }
+        let is_one = COMMANDS.contains(&ran.program) && prints(ran.program, ran.words);
+        is_one.then(|| Refused::Runs(ran.program.to_owned()))
     }
 
     /// Whether the command shows a file that is denied.
@@ -389,6 +460,15 @@ impl Denied {
         });
         refused.filter(|_| !is_put_away(ran))
     }
+}
+
+/// The rules of [`PATHS`].
+fn shipped() -> Vec<DeniedPath> {
+    let shipped = PATHS.iter().map(|path| {
+        path.parse()
+            .unwrap_or_else(|why| unreachable!("{path} is a path: {why:?}"))
+    });
+    shipped.collect()
 }
 
 /// The first command of a text that is refused.

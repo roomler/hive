@@ -52,8 +52,8 @@ fn why(judged: Judged) -> Option<Refused> {
 /// The rule by which a call is refused, in words.
 fn by(refused: Option<Refused>) -> Option<String> {
     refused.map(|refused| match refused {
-        Refused::Reads(path) => path.as_str().to_owned(),
-        Refused::Runs(command) => command,
+        Refused::Reads(path) | Refused::ReadsBeside(path) => path.as_str().to_owned(),
+        Refused::Runs(command) | Refused::Denied(command) => command,
     })
 }
 
@@ -1418,7 +1418,7 @@ fn what_the_person_adds_is_denied_beside_what_ships() {
     };
     assert_eq!(of("cat a/customers.csv"), Some(reads("**/customers.csv")));
     assert_eq!(of("cat .env"), Some(reads("**/.env")));
-    let secret = Some(Refused::Runs("kubectl get secret".into()));
+    let secret = Some(Refused::Denied("kubectl get secret".into()));
     assert_eq!(of("kubectl get secret db -o yaml"), secret);
     assert_eq!(of("kubectl -n shop get secret"), secret);
     assert_eq!(of("kubectl get -o yaml secret"), secret);
@@ -1430,10 +1430,10 @@ fn what_the_person_adds_is_denied_beside_what_ships() {
     assert_eq!(of("kubectl get pods"), None);
     assert_eq!(of("kubectl get"), None);
     // A word that stands twice is one word of the command, and not the next one as well.
-    let exported = Some(Refused::Runs("gcloud secrets versions access".into()));
+    let exported = Some(Refused::Denied("gcloud secrets versions access".into()));
     assert_eq!(of("gcloud secrets versions access 1"), exported);
     assert_eq!(of("gcloud secrets versions versions access"), None);
-    assert_eq!(of("vault read x"), Some(Refused::Runs("vault".into())));
+    assert_eq!(of("vault read x"), Some(Refused::Denied("vault".into())));
     // It is denied wherever its output goes.
     for text in [
         "kubectl get secret db > a",
@@ -1469,8 +1469,14 @@ fn what_is_added_holds_for_a_name_that_passes_otherwise() {
     };
     assert_eq!(of("cat a/ca.pem"), Some(reads("**/ca.pem")));
     assert_eq!(of("cat .env.example"), Some(reads("**/.env.example")));
-    assert_eq!(of("printenv PATH"), Some(Refused::Runs("printenv".into())));
-    assert_eq!(of("export A=1"), Some(Refused::Runs("export".into())));
+    assert_eq!(
+        of("printenv PATH"),
+        Some(Refused::Denied("printenv".into()))
+    );
+    assert_eq!(of("export A=1"), Some(Refused::Denied("export".into())));
+    // Hive's own list has it too.
+    assert_eq!(of("printenv"), Some(Refused::Denied("printenv".into())));
+    assert_eq!(of("env"), Some(Refused::Runs("env".into())));
 }
 
 #[test]
