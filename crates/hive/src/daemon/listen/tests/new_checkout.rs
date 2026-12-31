@@ -68,6 +68,7 @@ impl Serve for Launches {
             run: RunId::new(at, random),
             opens: true,
             cap: None,
+            knows: None,
             agent: AgentId::new(at, random),
             session: SessionId::new(at, random),
         };

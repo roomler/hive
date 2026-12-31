@@ -266,25 +266,38 @@ fn after_a_turn_that_this_build_does_not_read_steer_is_off() {
     });
     assert_eq!(read(&store, &here).off, Some(Why::Unread), "of any node");
 
-    // One that says no time may be later than any other.
+    // One that says no time may be later than any other before it, and is not later than one that came after it.
     turned(&mut timeless, true, 1, 1, &here);
     put(&mut timeless, 2, &here, |text| {
         version(text).replace(&at(2).to_string(), "some day")
     });
     let stands = read(&timeless, &here);
     assert_eq!((stands.off, stands.at), (Some(Why::Unread), None));
-    let refused = turn(
-        true,
-        &stands,
-        &Turning {
-            node: node(1),
-            person: person(),
-            here: &here,
-            clock: &SimulatedClock::new(at(9)),
-            entropy: &SeededEntropy::new(9),
-        },
-    );
-    assert!(matches!(refused, Err(NotTurned::Unread)), "{refused:?}");
+    assert_eq!(turned(&mut timeless, true, 9, 1, &here), Some(at(9)));
+    assert!(read(&timeless, &here).on(), "the person turned it on since");
+    put(&mut timeless, 10, &here, |text| {
+        version(text).replace(&at(10).to_string(), "some day")
+    });
+    assert_eq!(read(&timeless, &here).off, Some(Why::Unread), "once more");
+    assert_eq!(turned(&mut timeless, false, 11, 1, &here), Some(at(11)));
+    assert_eq!(read(&timeless, &here).off, Some(Why::Off));
+}
+
+/// The last turn says no time, and the clock was set back since the one before. The person turns steer off, and that
+/// comes after every turn that says its time.
+#[test]
+fn a_turn_after_one_without_a_time_comes_after_every_time_of_the_log() {
+    let here = here("machine", "/home");
+    let mut store = empty();
+    assert_eq!(turned(&mut store, true, 20, 1, &here), Some(at(20)));
+    put(&mut store, 21, &here, |text| {
+        text.replace(r#""version":1"#, r#""version":2"#)
+            .replace(&at(21).to_string(), "some day")
+    });
+    let stands = read(&store, &here);
+    assert_eq!((stands.off, stands.at), (Some(Why::Unread), None));
+    assert_eq!(turned(&mut store, false, 5, 1, &here), Some(at(21)));
+    assert_eq!(read(&store, &here).off, Some(Why::Off));
 }
 
 /// Neither where the machine is not known nor where the home is not: a copy would be on as well.
@@ -295,6 +308,7 @@ fn steer_is_not_turned_on_where_the_system_does_not_say_the_place() {
         off: Some(Why::Never),
         at: None,
         by: None,
+        latest: None,
     };
     for here in [
         Here {
@@ -319,6 +333,7 @@ fn steer_is_not_turned_on_where_the_system_does_not_say_the_place() {
             off: Some(Why::Elsewhere),
             at: Some(at(0)),
             by: Some(person()),
+            latest: Some(at(0)),
         };
         let off = turn(false, &was_on, &turning).expect("off needs no place");
         assert!(off.is_some());
@@ -353,6 +368,7 @@ fn a_command_tells_how_steer_stands_once_the_person_turned_it() {
             off,
             at: None,
             by: None,
+            latest: None,
         };
         serde_json::to_vec(&said(holds, &stands, None, (&[], true))).expect("a body")
     };
@@ -375,6 +391,7 @@ fn a_command_tells_how_steer_stands_once_the_person_turned_it() {
         off: None,
         at: Some(at(2)),
         by: Some(person()),
+        latest: Some(at(2)),
     };
     let body = serde_json::to_vec(&said(true, &turned, None, (&[], true))).expect("a body");
     let on = told(&body).expect("it is told");

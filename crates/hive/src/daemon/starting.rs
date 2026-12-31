@@ -79,6 +79,10 @@ pub enum Step {
         /// The events that the store held as the reading began.
         of: u64,
     },
+    /// It has read the events, and makes an index of them anew that is damaged.
+    MakesAnew,
+    /// It holds the whole file of its store before it keeps such an index.
+    HoldsWhole,
     /// It has read the events, and does the rest of its start.
     Readies,
     /// A step that this build does not know, said by a daemon of another build.
@@ -93,6 +97,12 @@ impl fmt::Display for Step {
                 "it moves its store to a newer schema, which can take minutes where the store is large",
             ),
             Self::Reads { read, of } => write!(f, "it has read {read} of its {of} events"),
+            Self::MakesAnew => f.write_str(
+                "it makes a damaged index of its store anew, which can take a minute where the store is large",
+            ),
+            Self::HoldsWhole => f.write_str(
+                "it holds the whole file of its store before it keeps an index that it made anew, which can take minutes where the store is large",
+            ),
             Self::Readies => f.write_str("it has read its events, and is almost ready"),
             Self::Other => f.write_str("it is in its start"),
         }
@@ -143,6 +153,8 @@ fn word_of(home: &Path, seen: impl FnOnce(u32) -> Seen) -> Option<Word> {
             (Some(read), Some(of)) => Step::Reads { read, of },
             _ => Step::Other,
         },
+        Some("makes_anew") => Step::MakesAnew,
+        Some("holds_whole") => Step::HoldsWhole,
         Some("readies") => Step::Readies,
         _ => Step::Other,
     };
@@ -164,6 +176,8 @@ pub fn write_word(home: &Path, word: &Word) -> io::Result<()> {
             text["of"] = of.into();
             "reads"
         }
+        Step::MakesAnew => "makes_anew",
+        Step::HoldsWhole => "holds_whole",
         Step::Readies => "readies",
         Step::Other => "other",
     }
@@ -379,6 +393,8 @@ mod tests {
             Step::Opens,
             Step::Migrates,
             Step::Reads { read: 3, of: 10 },
+            Step::MakesAnew,
+            Step::HoldsWhole,
             Step::Readies,
             Step::Other,
         ] {

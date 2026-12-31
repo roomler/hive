@@ -58,7 +58,15 @@
 //!
 //! The last event is the one with the latest time, and of two at one time the one that says off. So
 //! the writer gives a turn a time after that of the last one that it finds, also where the clock was
-//! set back ([`turn`]).
+//! set back ([`turn`]), and also where the last one says no time.
+//!
+//! # A turn that does not read
+//!
+//! It may say either, so steer is off where it is the last one. So it is of a later build, and of a row of the
+//! log that is damaged (`super::placing::lost`). Of one that says no time its place in the log decides: it is the last
+//! one until the log takes another turn after it. A damaged row of which nothing says the kind is known only once
+//! the whole log was read. So a start that found steer on reads the setting once more then, and can only turn it
+//! off by that.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -72,7 +80,7 @@ use hive_core::event::{Data, Event, EventFields, EventId, KindName, ReadEvent, S
 use hive_core::id::{NodeId, PersonId, SessionId};
 use hive_core::time::{Duration, Timestamp};
 use hive_orch::inbox::record::Inbox;
-use hive_store::contract::{ReadError, Reader, StoreError};
+use hive_store::contract::{ReadError, Reader, StoreError, Stored};
 use hive_store::log::follow::Followers;
 use hive_store::projections::tree::Tree;
 use hive_store::projections::tree::activity::{Activity, State};
@@ -167,6 +175,8 @@ pub struct Stands {
     pub at: Option<Timestamp>,
     /// Who made that turn, where this build reads it.
     pub by: Option<PersonId>,
+    /// The latest time that any turn of the log says, after which the next one comes ([`turn`]).
+    pub latest: Option<Timestamp>,
 }
 
 impl Stands {
@@ -181,14 +191,19 @@ impl Stands {
 struct Last {
     /// How steer stands by it: off, or on with whether it is on here.
     read: Option<(Timestamp, Stands)>,
-    /// The time of the last one that this build does not read: `None` inside where it says none.
-    unread: Option<Option<Timestamp>>,
+    /// The time of the last one that this build does not read and that says its time.
+    unread: Option<Timestamp>,
+    /// The last place in the log of a turn that this build reads.
+    reads_to: Option<NonZeroU64>,
+    /// The last place in the log of one that this build does not read and that says no time.
+    timeless: Option<NonZeroU64>,
 }
 
 impl Last {
     /// Takes a turn in.
-    fn take(&mut self, event: &ReadEvent, node: NodeId, here: &Here) {
-        match event {
+    fn take(&mut self, turn: &Stored, node: NodeId, here: &Here) {
+        let place = Some(turn.position.change());
+        match &turn.event {
             ReadEvent::Read(event) => {
                 let Data::SteerSwitched(turned) = &event.data else {
                     return;
@@ -196,6 +211,7 @@ impl Last {
                 if event.node != node {
                     return;
                 }
+                self.reads_to = self.reads_to.max(place);
                 let off = if !turned.on {
                     Some(Why::Off)
                 } else if turned.place.is_some() && turned.place == here.mark(event.id) {
@@ -213,7 +229,13 @@ impl Last {
                         _ => None,
                     };
                     let at = Some(event.at);
-                    self.read = Some((event.at, Stands { off, at, by }));
+                    let stands = Stands {
+                        off,
+                        at,
+                        by,
+                        latest: at,
+                    };
+                    self.read = Some((event.at, stands));
                 }
             }
             ReadEvent::Unread(unread) => {
@@ -221,12 +243,10 @@ impl Last {
                 if unread.node().is_some_and(|named| named != node) {
                     return;
                 }
-                self.unread = Some(match self.unread {
-                    // One without a time may be later than every other.
-                    Some(None) => None,
-                    Some(Some(held)) => unread.at().map(|at| at.max(held)),
-                    None => unread.at(),
-                });
+                match unread.at() {
+                    Some(at) => self.unread = self.unread.max(Some(at)),
+                    None => self.timeless = self.timeless.max(place),
+                }
             }
         }
     }
@@ -234,22 +254,28 @@ impl Last {
     /// How steer stands by what it took.
     fn stands(&self) -> Stands {
         let read = self.read;
+        let latest = self.unread.max(read.map(|(at, _)| at));
         match self.unread {
-            Some(None) => Stands {
+            // One without a time may be later than every other that the log held before it. The person made each
+            // that the log took after it with that one in view.
+            _ if self.timeless > self.reads_to => Stands {
                 off: Some(Why::Unread),
                 at: None,
                 by: None,
+                latest,
             },
-            Some(Some(unread)) if read.is_none_or(|(at, _)| at <= unread) => Stands {
+            Some(unread) if read.is_none_or(|(at, _)| at <= unread) => Stands {
                 off: Some(Why::Unread),
                 at: Some(unread),
                 by: None,
+                latest: Some(unread),
             },
             _ => read.map_or(
                 Stands {
                     off: Some(Why::Never),
                     at: None,
                     by: None,
+                    latest: None,
                 },
                 |(_, stands)| stands,
             ),
@@ -269,7 +295,7 @@ pub fn stands(reader: &dyn Reader, node: NodeId, here: &Here) -> Result<Stands, 
     loop {
         let page = reader.of_kind(&kind, after.as_ref(), PAGE)?;
         for stored in page.entries.iter().filter_map(|entry| entry.event()) {
-            last.take(&stored.event, node, here);
+            last.take(stored, node, here);
         }
         if !page.more {
             return Ok(last.stands());
@@ -297,9 +323,6 @@ pub struct Turning<'a> {
 pub enum NotTurned {
     /// The system does not say which machine this is, or where the home lies.
     NoPlace,
-    /// The log holds a turn that this build does not read and that says no time, so none that this
-    /// build writes comes after it.
-    Unread,
     /// The store, or an event that could not be made.
     Store(StoreError),
 }
@@ -323,9 +346,6 @@ pub fn turn(on: bool, stands: &Stands, turning: &Turning<'_>) -> Result<Option<E
     if stands_so {
         return Ok(None);
     }
-    if on && stands.off == Some(Why::Unread) && stands.at.is_none() {
-        return Err(NotTurned::Unread);
-    }
     let drawn = draw(turning.clock, turning.entropy)
         .map_err(|error| NotTurned::Store(StoreError::new(error)))?;
     let id = drawn.id(EventId::new);
@@ -334,7 +354,7 @@ pub fn turn(on: bool, stands: &Stands, turning: &Turning<'_>) -> Result<Option<E
         return Err(NotTurned::NoPlace);
     }
     let now = turning.clock.now();
-    let after = stands.at.map(|last| {
+    let after = stands.latest.map(|last| {
         let next = Duration::from_millis(1).ok();
         next.and_then(|next| last.checked_add(next)).unwrap_or(last)
     });
@@ -538,7 +558,7 @@ fn line(stands: &Stands) -> Option<String> {
             "hive daemon: steer is off{at}: it was turned on for another place or another machine, as this home was copied or moved, or the system does not say which machine this is. hive steer on turns it on here"
         ),
         Why::Unread => format!(
-            "hive daemon: steer is off{at}: this build of Hive does not read that turn. Update Hive, or turn it on with this build"
+            "hive daemon: steer is off{at}: this build of Hive does not read that turn, as a later build wrote it or its row in the log is damaged (hive db check says which rows are). Update Hive, or turn it on with this build"
         ),
     })
 }

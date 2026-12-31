@@ -8,6 +8,8 @@
 //! item that a reached budget raises stand in [`item`], and the command that sets a budget in [`setting`].
 //! A worker ([`worker`]) and a launch ([`launch`]) are asked about with all of that.
 //!
+//! While events of the log are lost, both are the person's to decide ([`lost`]).
+//!
 //! Nothing here decides: the router does, and `crate::enforce` says what becomes of each.
 
 pub mod budgets;
@@ -21,6 +23,7 @@ pub mod laid;
 pub mod launch;
 pub mod learning;
 pub mod line;
+pub mod lost;
 pub mod near;
 pub mod prices;
 pub mod runs;

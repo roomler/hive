@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::num::NonZeroU32;
 
 use hive_api::contract::launch::LaunchBody;
 use hive_core::clock::{Clock, SimulatedClock};
@@ -905,7 +906,7 @@ fn the_router_places_a_launch_and_says_what_the_budgets_leave_it() {
             brief: "Pick the apples.".to_owned(),
             workspace: None,
             tier: Some(Tier::Fast),
-            unknown_events: None,
+            unknown_events: NonZeroU32::new(2),
         },
         actor: Some(Actor::Person { person }),
         node: node(7),
@@ -964,6 +965,7 @@ fn the_router_places_a_launch_and_says_what_the_budgets_leave_it() {
         panic!("the router was asked {} times", says.asked.len());
     };
     assert_eq!(to_place.tier, Some((Tier::Fast, person)));
+    assert_eq!(to_place.knows, NonZeroU32::new(2));
     assert_eq!(to_place.project, project(SHOP));
     assert_eq!((to_place.node, to_place.run), (asked.node, run));
     assert_eq!(
@@ -1013,6 +1015,16 @@ fn the_router_places_a_launch_and_says_what_the_budgets_leave_it() {
         "{refused}"
     );
     assert_eq!(says.asked.len(), 6, "the router was not asked for it");
+    let without_a_tier = ToPlace {
+        body: LaunchBody {
+            tier: None,
+            ..asked.body.clone()
+        },
+        ..by_an_agent
+    };
+    let _ = words(router.place(&without_a_tier, &mut says));
+    let last = says.asked.last().expect("the router was asked");
+    assert_eq!(last.knows, None, "an agent says no yes of the person");
 }
 
 /// The text of a settings file with a hook that runs `command`.

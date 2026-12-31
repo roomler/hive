@@ -24,6 +24,7 @@ use crate::daemon::once::{self, Acted, Once};
 use crate::daemon::parts::Serve;
 use crate::daemon::placing::door::testing::by_the_places;
 use crate::daemon::placing::laid::{LAUNCHES, Looked, Looks, OtherFiles, Said};
+use crate::daemon::placing::lost::Lost;
 use crate::daemon::placing::world::{
     UNFILED, account_id, agent_id, at, declares, held, link_to_folder, run_id, session_id, unlink,
 };
@@ -68,6 +69,7 @@ impl Serve for Launching {
             run: joins.unwrap_or_else(|| run_id(100 + n)),
             opens: joins.is_none(),
             cap: None,
+            knows: serde_json::from_value(body["unknown_events"].clone()).expect("a number"),
             agent: agent_id(100 + n),
             session: session_id(100 + n),
         };
@@ -418,6 +420,7 @@ fn of_two_launches_at_the_last_of_a_budget_the_second_reads_what_is_held_for_the
         run: run_id(101),
         opens: true,
         cap: None,
+        knows: None,
         agent: agent_id(101),
         session: session_id(101),
     };
@@ -2322,4 +2325,48 @@ fn a_launch_is_looked_at_once_more_where_another_checkout_was_read_for_it() {
         let times = notes.times.load(Ordering::SeqCst);
         assert_eq!(times, 1 + usize::from(names), "{names}: {RULES}");
     }
+}
+
+/// The refusal comes before every other, at every level, and the log gets nothing of it.
+#[test]
+fn while_an_event_of_the_log_is_lost_a_launch_without_a_yes_to_that_is_refused() {
+    for level in [None, Some(Level::Advise), Some(Level::Enforce)] {
+        let mut hive = Hive::over(for_one_session("launch-lost"), level);
+        hive.played.desk.counts_lost(Lost::counted(|| 1));
+        let before = hive.played.events().len();
+        let (status, text) = hive.launches(None);
+        assert_eq!(status, 422, "{level:?}: {text}");
+        for says in [
+            "What one event of Hive's log said is lost",
+            "hive db check",
+            "hive steer launch",
+        ] {
+            assert!(text.contains(says), "{level:?}: {text}");
+        }
+        assert_eq!(hive.launched(), [], "{level:?}: {RULES}");
+        assert_eq!(hive.held(), 0, "{level:?}: {RULES}");
+        assert_eq!(hive.played.events().len(), before, "{level:?}: {RULES}");
+    }
+}
+
+/// A yes is one to the number that the person was shown. With another number the launch is refused as without one, and
+/// the next launch needs a yes of its own.
+#[test]
+fn a_launch_that_says_how_many_events_are_lost_goes_and_the_next_one_says_it_again() {
+    let mut hive = Hive::over(for_one_session("launch-known"), Some(Level::Advise));
+    hive.played.desk.counts_lost(Lost::counted(|| 2));
+    for other in [1, 3] {
+        hive.names["unknown_events"] = json!(other);
+        let (status, text) = hive.launches(None);
+        assert_eq!(status, 422, "{other}: {text}");
+        assert!(text.contains("What 2 events of Hive's log said"), "{text}");
+    }
+    assert_eq!(hive.launched(), [], "{RULES}");
+    hive.names["unknown_events"] = json!(2);
+    let (status, text) = hive.launches(None);
+    assert_eq!(status, 202, "{text}");
+    assert_eq!(hive.launched().len(), 1, "{RULES}");
+    hive.names = json!({});
+    let (status, text) = hive.launches(None);
+    assert_eq!(status, 422, "the yes before is not kept: {text}");
 }

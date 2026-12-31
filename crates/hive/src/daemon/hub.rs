@@ -305,6 +305,7 @@ use super::inbox::uninterrupted::{self, NotInterrupted};
 use super::inbox::unstopped::{self, NotStopped, Still};
 use super::inbox::{self as items, Unwritten};
 use super::keep::{Busy, Keeper};
+use super::launching::OfThisHome;
 use super::live::{Ending, Growth, OwnReader, Place, Places, Room, Watch};
 use super::memory::{GivesBack, give_back};
 use super::once::{self, Before, Once};
@@ -320,6 +321,7 @@ use super::placing::kept::Moved;
 use super::placing::laid::{self, Laid};
 use super::placing::launch::{Became, ToPlace};
 use super::placing::learning::Learning;
+use super::placing::lost::Lost as LostEvents;
 use super::placing::runs::Runs;
 use super::placing::{budgets, setting, step};
 use super::quiet::{Due, Look, Quiet, Spent};
@@ -2972,6 +2974,14 @@ where
         }
     }
 
+    /// The store of the hub as the start may change it, before the keeper takes it.
+    pub fn own_store(&mut self) -> Option<&mut S> {
+        match &mut self.writes {
+            Writes::Own(store) => Some(store),
+            Writes::Kept(_) | Writes::Gone => None,
+        }
+    }
+
     /// The store of the hub, where it still writes it itself: the daemon closes it so where its
     /// start ends before the keeper takes it.
     pub fn into_store(self) -> Option<S> {
@@ -3263,6 +3273,18 @@ where
     /// Knows the launches of `launches` from now on, in place of those that it knew.
     pub fn launched_by(&mut self, launches: Arc<dyn Launches>) {
         self.launches.becomes(launches);
+    }
+
+    /// Reads once more what the start read by an index of the events before the read of the whole log found one of them
+    /// damaged: under which launch each session of `launches` stands whose record did not read, and whether there was a
+    /// command to lose where the file of the commands is lost (`once.rs`). It gives what the log of the daemon says of
+    /// it.
+    pub fn reads_again(&mut self, launches: Option<OfThisHome>) -> Option<String> {
+        if let Some(launches) = launches {
+            self.launched_by(Arc::new(launches.placed_by(self.apart.as_ref())));
+        }
+        let once = self.once.as_ref()?;
+        once.asks_again(self.clock.now(), || once::last_act(self.apart.as_ref()))
     }
 
     /// Takes telemetry of a harness through `receiver`, in place of the receiver of
@@ -3899,9 +3921,27 @@ where
         Some(waiting)
     }
 
+    /// Has nothing go on by itself while `lost` says that events of the log are lost (`placing/lost.rs`): no standing
+    /// rule, and no worker and no launch of the desk that [`Self::place_workers`] gets after it. The log was
+    /// read to its end by now, so where steer is on it is judged once more, by `here`: a turn off may be among the
+    /// events of which nothing said the kind before. It gives what the log of the daemon says where that turns it off.
+    pub fn counts_lost(&mut self, lost: LostEvents, here: &steered::Here) -> Option<String> {
+        self.standing.counts_lost(lost);
+        if !self.door.steer {
+            return None;
+        }
+        let stands = steered::stands(self.apart.as_ref(), self.installation.node, here);
+        let (on, line) = steered::at_start(&stands);
+        self.door.steer = on;
+        line.filter(|_| !on)
+    }
+
     /// Has the job of each hook lay the facts of a worker on `desk`, which the rule of the router asks,
     /// with the files that `grounds` gives for the place of its session (`hub/spawned.rs`).
     pub fn place_workers(&mut self, desk: Arc<Desk>, grounds: Arc<dyn Grounds>) {
+        if let Some(lost) = self.standing.lost() {
+            desk.counts_lost(lost.clone());
+        }
         self.placing = Some(Placing {
             desk,
             grounds,
@@ -4805,7 +4845,8 @@ where
         let rotate = one_of::<ToRotate>(followers).told();
         let is_said = closed.is_some() || rotate.is_some();
         let sanitizer = is_said.then_some(SanitizerState { closed, rotate });
-        server::installation_beside(&self.installation, &beside, sanitizer, waits, None)
+        let unknown = self.standing.unknown_events();
+        server::installation_beside(&self.installation, &beside, sanitizer, waits, unknown)
     }
 
     /// Hands the job of `command` to the writer of the store, judged first by the ledger of the
@@ -6190,10 +6231,6 @@ where
                 ErrorCode::CommandRefused,
                 "Steer is not turned on: the system does not say which machine this is, or where the home of Hive lies, and without that a copy of the home would be on as well.",
             ),
-            Err(NotTurned::Unread) => refused(
-                ErrorCode::CommandRefused,
-                "Steer is not turned on: the log holds a turn of it that a later build of Hive wrote and that this one does not read. Update Hive.",
-            ),
             Err(NotTurned::Store(_)) => server::refuse(ErrorCode::Internal),
         }
     }
@@ -6705,6 +6742,13 @@ where
             ) {
                 spawned.refused_by_its_shim(&events);
             }
+            // The shim of a launch keeps a hook only where it handed no answer to its harness.
+            if let Some(spawned) = spawned
+                .as_ref()
+                .filter(|_| shim.is_some() && stated.is_some())
+            {
+                spawned.had_no_answer(&events);
+            }
             let asks = rules
                 .filter(|_| known.is_none() && of_no_launch.is_none())
                 .zip(due)
@@ -6724,7 +6768,11 @@ where
                     let mut decided = ruled::unasked(rules.asker(), ask, now);
                     if of_router {
                         step::unanswered(&mut decided, level);
+                        if let Some(spawned) = &spawned {
+                            spawned.asks_the_person(&mut decided, &events);
+                        }
                     }
+                    ruled::refuses_what_nobody_is_asked(&mut decided, &harness, &body);
                     not_reached = NotReached::of(&decided, None);
                     Some(decided)
                 } else {
@@ -6750,7 +6798,6 @@ where
                     let mut decided = rules.decide(ask, cache, within, hub_clock.as_ref());
                     without_answer = without_answer.next();
                     ruled::let_go(&mut decided, &harness, &body);
-                    ruled::refuses_what_nobody_is_asked(&mut decided, &harness, &body);
                     // A call that a rule closes would be refused for want of an answer alone, and so would a
                     // text that is searched be held back.
                     let is_closed = closed.is_some() && point == Point::ToolAboutToRun;
@@ -6762,8 +6809,11 @@ where
                         step::unanswered(&mut decided, level);
                         if let Some(spawned) = &spawned {
                             spawned.words(&mut decided);
+                            // Last of all, so that whatever refuses the call comes first.
+                            spawned.asks_the_person(&mut decided, &events);
                         }
                     }
+                    ruled::refuses_what_nobody_is_asked(&mut decided, &harness, &body);
                     // What the sanitizer knew before the ask is said all the same.
                     if let Some(guards) = guards {
                         ruled::heard::heard_after_all(guards, &mut decided);

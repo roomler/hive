@@ -323,6 +323,8 @@ struct Held {
     unread_at_start: bool,
     /// Whether it was said that the file is at half of its length.
     said_half: bool,
+    /// What the log said of its commands at the start, where there was no file or an empty one.
+    asked: Option<Acted>,
 }
 
 /// When the client made the id of a command.
@@ -648,10 +650,14 @@ impl Once {
         };
         let said = match read {
             Ok(Some(bytes)) => held.found(home, &bytes, now),
-            Ok(None) => match acted() {
-                Acted::Never => None,
-                Acted::Last(last) => Some(held.lost(home, last, now)),
-            },
+            Ok(None) => {
+                let acted = acted();
+                held.asked = Some(acted);
+                match acted {
+                    Acted::Never => None,
+                    Acted::Last(last) => Some(held.lost(home, last, now)),
+                }
+            }
             Err(error) => {
                 (held.unread, held.unread_at_start) = (Some(error.to_string()), true);
                 Some(format!(
@@ -665,6 +671,24 @@ impl Once {
             held: Mutex::new(held),
         };
         (once, said)
+    }
+
+    /// Asks the log once more at `now` what it says of the commands of a file that is lost, as [`Once::open`] did, and
+    /// gives what the log of the daemon says where that is another answer. The start asks it where an index of the
+    /// events by which it was answered was damaged (`listen.rs`), and before it takes a command.
+    pub(crate) fn asks_again(
+        &self,
+        now: Timestamp,
+        acted: impl FnOnce() -> Acted,
+    ) -> Option<String> {
+        let mut held = self.held();
+        let before = held.asked?;
+        let acted = acted();
+        held.asked = Some(acted);
+        match acted {
+            Acted::Last(last) if acted != before => Some(held.lost(&self.home, last, now)),
+            _ => None,
+        }
     }
 
     fn held(&self) -> MutexGuard<'_, Held> {

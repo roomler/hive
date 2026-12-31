@@ -113,7 +113,8 @@
 //!
 //! What the last ask leaves without an answer goes by the level of the router (`placing/step.rs`): at `enforce` it
 //! is refused, with words that ask for the same call again, and at `advise` it goes on, and the answer to the
-//! harness says that nothing holds the worker. It counts as below. So it is where no time was left to ask at all,
+//! harness says that nothing holds the worker. While an event of the log is lost the person is asked about it as about
+//! every other (`placing/lost.rs`). It counts as below. So it is where no time was left to ask at all,
 //! up to the end of the shim's wait: such a call gets no `503`, which would say nothing.
 //!
 //! Of an ask that no rule answered the log says nothing where what passed went on, but where it is
@@ -184,6 +185,7 @@ use super::sources::Deadline;
 use super::spool::Note;
 use super::stamp::{Stamp, StampClock};
 use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION, WAITED_ANSWER_WAIT, WAITS};
+use crate::enforce::NAME;
 use crate::rules::fallback::CLOSED_WAIT;
 use crate::rules::hook::{self as way_back, Decided, decisions};
 use crate::rules::ids::RuleEntropy;
@@ -318,9 +320,7 @@ pub fn refuses_what_nobody_is_asked(decided: &mut Decided, harness: &str, input:
         #[serde(default)]
         permission_mode: Option<String>,
     }
-    let Asked::Answered(answer) = &mut decided.asked else {
-        return;
-    };
+    let (Asked::Answered(answer) | Asked::Unreached { answer, .. }) = &mut decided.asked;
     let Go::Held { by, reason, .. } = &answer.go else {
         return;
     };
@@ -332,7 +332,12 @@ pub fn refuses_what_nobody_is_asked(decided: &mut Decided, harness: &str, input:
         return;
     }
     for decision in &mut decided.decisions {
-        if decision.rule == *by {
+        // What the same rule made of the call or said of it stands beside that.
+        let is_beside = matches!(
+            decision.asked,
+            record::Asked::Rewrite | record::Asked::AddContext
+        );
+        if decision.rule == *by && !is_beside {
             decision.asked = record::Asked::Deny;
         }
     }
@@ -643,6 +648,10 @@ enum Then {
     OfNoLaunch(RuleName),
     /// This rule fails closed, and an end was refused before this one, so it is let go ([`let_go`]).
     LetGo(RuleName),
+    /// The person is asked about the call, since events of the log are lost (`placing/lost.rs`).
+    AskedAbout,
+    /// So they would be, and the harness asks nobody, so the daemon refused it.
+    NobodyToAsk,
 }
 
 impl NotReached {
@@ -657,11 +666,19 @@ impl NotReached {
             let did = said.find(|decision| decision.outcome == outcome)?;
             Some(did.rule.clone())
         };
+        let is_the_question = |by: &RuleName| {
+            let mut said = decided.decisions.iter();
+            by.as_str() == NAME
+                && said.any(|said| said.rule == *by && said.outcome == Outcome::Applied)
+        };
         Some(Self {
             rule,
             why: *why,
             point: decided.ask.point,
             then: match &answer.go {
+                // The step after the list asks in the name of the router, which no list without an answer does.
+                Go::Held { by, .. } if is_the_question(by) => Then::AskedAbout,
+                Go::Refused { by, .. } if is_the_question(by) => Then::NobodyToAsk,
                 Go::Refused { by, .. } => Then::Refused(by.clone()),
                 // Of a list that gave no answer, only a rule whose end is let go has such a decision, and only one of
                 // the sanitizer was applied.
@@ -721,12 +738,13 @@ impl NotReached {
     /// What became of what passed the point.
     pub fn went(&self) -> Went {
         match self.then {
-            Then::WentOn | Then::LetGo(_) => Went::On,
+            Then::WentOn | Then::LetGo(_) | Then::AskedAbout => Went::On,
             Then::Refused(_)
             | Then::LeftToTheShim(_)
             | Then::HeldBackByTheShim(_)
             | Then::HeardAfterAll(_)
-            | Then::OfNoLaunch(_) => Went::Refused,
+            | Then::OfNoLaunch(_)
+            | Then::NobodyToAsk => Went::Refused,
         }
     }
 
@@ -773,6 +791,12 @@ impl NotReached {
             Then::LetGo(rule) => format!(
                 "the end is let go without the rule {rule}, which fails closed, since an end was refused before"
             ),
+            Then::AskedAbout => {
+                "the person is asked about the worker, since events of the log are lost".to_owned()
+            }
+            Then::NobodyToAsk => {
+                "the worker is refused, since events of the log are lost and nobody is asked in its session".to_owned()
+            }
         };
         // Whether the time went by in the queue or in the asks tells a busy machine from a rule that hangs.
         let after = self.after.map_or_else(String::new, |(gone, asks)| {

@@ -14,6 +14,8 @@
 //!   they say, and reads none by itself: it is on the thread that writes the log.
 //! - **What was spent** is kept as sums, which the hub brings up to its projections with each batch
 //!   ([`Placing::keep_up`]). The job sums the lines of cost only where the sums lack a part.
+//! - **While an event of the log is lost** that may have been a stop or a limit, the person is asked about the call
+//!   after the list, where the session has no yes to that yet ([`Spawned::asks_the_person`], `placing/lost.rs`).
 //! - **After the list answered** the desk is closed ([`Spawned::close`]), and a refusal of a budget is
 //!   written in the batch of the input.
 //! - **Where the list gave no answer in time** and is asked again (`ruled.rs`, A call that starts workers), the
@@ -54,7 +56,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::MutexGuard;
 use std::sync::atomic::AtomicUsize;
 
@@ -65,10 +67,11 @@ use hive_claude::versions::worker;
 use hive_core::account::Account;
 use hive_core::event::ReadEvent;
 use hive_core::event::placement::{Decided as Placed, Level};
-use hive_core::id::{AgentId, ProjectId, RunId, SessionId};
+use hive_core::id::{AgentId, ExternalId, ProjectId, RunId, SessionId};
 use hive_core::name::RuleName;
-use hive_rules::contract::{Ask, Go, StartsOn};
+use hive_rules::contract::{Ask, Go, Point, StartsOn};
 use hive_rules::list::asker::Asked;
+use hive_rules::list::record;
 use hive_store::contract::{Blobs, Entry, Scope};
 use hive_store::projections::cost::day::Zone;
 use hive_store::projections::tree::places::Place;
@@ -92,6 +95,7 @@ use crate::daemon::placing::launch::{
 };
 use crate::daemon::placing::learning::{Learning, Unlearned};
 use crate::daemon::placing::line::Lines;
+use crate::daemon::placing::lost::allowed;
 use crate::daemon::placing::runs::Runs;
 use crate::daemon::placing::step::{self, EndedBy, Stood, Unplaced, Untested};
 use crate::daemon::placing::types::Types;
@@ -100,9 +104,9 @@ use crate::daemon::ruled::NotReached;
 #[cfg(test)]
 use crate::daemon::sources::Hand;
 use crate::daemon::through::JobDoor;
-use crate::enforce::launch::Left;
+use crate::enforce::launch::{Left, not_known};
 use crate::enforce::worker::Record;
-use crate::enforce::{Becomes, Spawn, spawned};
+use crate::enforce::{Becomes, Spawn, lost, spawned};
 use crate::rules::daemon::Rules;
 use crate::rules::hook::{Decided, NotRecorded};
 
@@ -309,6 +313,8 @@ pub(super) struct Spawned {
     unknown: Cell<Vec<RuleName>>,
     /// The events of this job that say that a budget was reached, each with what of it is an estimate.
     reached: RefCell<Vec<(Event, Option<item::Estimated>)>>,
+    /// The call about which this job asks the person since so many events of the log are lost, with its session.
+    asks: Cell<Option<(SessionId, ExternalId, NonZeroU64)>>,
 }
 
 impl Spawned {
@@ -321,6 +327,7 @@ impl Spawned {
             nowhere: Cell::new(None),
             unknown: Cell::default(),
             reached: RefCell::default(),
+            asks: Cell::default(),
         }
     }
 
@@ -382,6 +389,58 @@ impl Spawned {
         let session = observed.iter().find_map(|event| event.session);
         if let Some((session, call)) = session.zip(step::called(observed)) {
             lock(&self.steps).extend(self.placing.desk.refused(session, &call));
+        }
+    }
+
+    /// The harness went on without the answer of the daemon to the hook of the call that `observed` holds. So where the
+    /// daemon asked the person about it, they never saw that, and what becomes of the call is no word of theirs.
+    pub(super) fn had_no_answer(&self, observed: &[Event]) {
+        let session = observed.iter().find_map(|event| event.session);
+        if let Some((session, call)) = session.zip(step::called(observed)) {
+            self.placing.desk.not_asked(session, &call);
+        }
+    }
+
+    /// Asks the person about the call of `decided`, which starts workers and which the hook of `observed` names,
+    /// while events of the log are lost and its session has no yes to that yet (`crate::enforce::lost`,
+    /// `placing/lost.rs`). It comes after the whole list, also where that gave no answer.
+    pub(super) fn asks_the_person(&self, decided: &mut Decided, observed: &[Event]) {
+        let desk = &self.placing.desk;
+        let ask = &decided.ask;
+        let Some((session, events)) = ask.session.zip(desk.lost().events()) else {
+            return;
+        };
+        // The harness asks for the permission of the call after that, and gets no second question.
+        if ask.point != Point::ToolAboutToRun {
+            return;
+        }
+        let log = self.taken.log.as_ref();
+        let before = desk.asked_of(session, events);
+        if before.iter().any(|call| allowed(log, session, call)) {
+            return;
+        }
+        let (can, point) = (ask.can.and(ask.point.most()), ask.point);
+        let (Asked::Answered(answer) | Asked::Unreached { answer, .. }) = &mut decided.asked;
+        // That nothing holds the worker is said to the coordinator, and the person has to know it as well.
+        let unheld = answer.context.iter();
+        let unheld: Vec<String> = unheld
+            .filter(|words| step::names_nothing(words))
+            .cloned()
+            .collect();
+        let asked = lost::asks(answer, can, events, &unheld);
+        if let Go::Held { .. } = &answer.go {
+            let call = step::called(observed);
+            self.asks.set(call.map(|call| (session, call, events)));
+        }
+        if let (Some(asked), Go::Held { by, .. } | Go::Refused { by, .. }) = (asked, &answer.go) {
+            let outcome = record::Outcome::Applied;
+            decided.decisions.push(record::Decision {
+                rule: by.clone(),
+                point,
+                asked,
+                outcome,
+                found: Vec::new(),
+            });
         }
     }
 
@@ -641,6 +700,13 @@ impl Spawned {
     ) -> Result<Became, NotRecorded> {
         let taken = &self.taken;
         let now = taken.clock.now();
+        // Before anything else is asked: no place, no file and no level of the router changes it.
+        let lost = self.placing.desk.lost();
+        if let Some(events) = lost.events()
+            && asked.knows != lost.shown()
+        {
+            return Ok(Became::refused_as(Kind::Lost, not_known(events)));
+        }
         let (folder, files) = match laid {
             Some(Laid::Read {
                 place: Some(place),
@@ -766,7 +832,7 @@ impl Spawned {
     pub(super) fn words(&self, decided: &mut Decided) {
         let through = &self.taken.through;
         let (Asked::Answered(answer) | Asked::Unreached { answer, .. }) = &mut decided.asked;
-        if let Go::Refused { by, reason } = &mut answer.go {
+        if let Go::Refused { by, reason } | Go::Held { by, reason, .. } = &mut answer.go {
             let is_fixed = |words: &str| !step::is_of_router(by) || step::names_nothing(words);
             *reason = through.words(std::mem::take(reason), true, is_fixed);
         }
@@ -793,6 +859,11 @@ impl Spawned {
         runs: Runs<'_>,
         made: (&dyn Clock, &dyn Entropy),
     ) -> Result<Vec<Event>, NotRecorded> {
+        let answer = decided.map(|decided| decided.asked.answer());
+        let holds = answer.is_some_and(|answer| matches!(answer.go, Go::Held { .. }));
+        if let Some((session, call, events)) = self.asks.take().filter(|_| holds) {
+            self.placing.desk.asked(session, call, events);
+        }
         let (laid, unknown) = (self.laid.take(), self.unknown.take());
         if !laid && unknown.is_empty() {
             return Ok(Vec::new());
