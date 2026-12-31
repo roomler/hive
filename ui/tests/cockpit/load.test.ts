@@ -154,6 +154,29 @@ test("what the sanitizer cannot do is asked with the lists, and kept by a load o
   assert.equal((await load(api(send), asking, lists, shut, counter())).sanitizer, null);
 });
 
+test("how many events of the log are not known is asked with the lists, and a page that stays open says it no more once each is known", async () => {
+  let unknown: number | undefined;
+  const recorded = replay(fixtures("export-214", 4332), false);
+  const send: Send = async (target, init) => {
+    const answer = await recorded(target, init);
+    if (target !== "/v1/installation") return answer;
+    const body = (await answer.json()) as Record<string, unknown>;
+    return new Response(JSON.stringify({ ...body, unknown_events: unknown }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  const asking = { chosen: null, zone: ZONE, inbox: true, opened: new Set<string>() };
+  const lists = { all: false, lists: true, runs: new Set<string>() };
+  let page = await load(api(send), asking, all(), null, counter());
+  assert.equal(page.unknownEvents, 0);
+  unknown = 3;
+  page = await load(api(send), asking, { all: false, lists: false, runs: new Set(page.trees.keys()) }, page, counter());
+  assert.equal(page.unknownEvents, 0, "a load of a tree alone keeps what was said");
+  page = await load(api(send), asking, lists, page, counter());
+  assert.equal(page.unknownEvents, 3);
+  unknown = undefined;
+  page = await load(api(send), asking, lists, page, counter());
+  assert.equal(page.unknownEvents, 0);
+});
+
 test("a mark of one run asks its tree alone, and the load stands on that answer", async () => {
   const before = await whole("export-214", 4332);
   const run = "01b8ee4e-5040-7ead-a39c-b96328600a86";

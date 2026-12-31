@@ -39,6 +39,7 @@ import {
   type CacheRow,
   type CockpitPage,
   type EndedSaid,
+  eventsLost,
   type HeadRow,
   type Level,
   type More,
@@ -81,6 +82,7 @@ export function pageOf(loaded: Loaded, seen: Seen): CockpitPage {
     needs: needsOf(loaded, seen),
     inboxUnread: loaded.inbox.read === "failed",
     sanitizer: sanitizerOf(loaded, seen),
+    lost: eventsLost(loaded.unknownEvents),
     runs: runsOf(loaded, seen),
     live: loaded.live.items.filter((view) => !isQuiet(view, seen)).length,
     quiet: loaded.live.items.filter((view) => isQuiet(view, seen)).length,
@@ -89,7 +91,7 @@ export function pageOf(loaded: Loaded, seen: Seen): CockpitPage {
     spend: spendOf(loaded, seen),
     cache: cacheOf(loaded, seen),
     today: todayOf(loaded),
-    nothing: nothingOf(loaded) && loaded.sanitizer === null,
+    nothing: nothingOf(loaded) && loaded.sanitizer === null && loaded.unknownEvents === 0,
   };
 }
 

@@ -14,7 +14,7 @@ import type { InboxItemView, InboxItemViewPage, SanitizerState, SessionView, Wor
 import { all } from "../../src/shell/live/marks.ts";
 import { type Inbox, load, type Loaded } from "../../src/tabs/cockpit/load.ts";
 import { needsOf, pageOf, type Seen } from "../../src/tabs/cockpit/model/page.ts";
-import { cutHere, INBOX_UNREAD, MAY_GO_ON, MISSING, type NeedRow, NO_QUESTION, NO_TEXT, NO_THEN, PARTIAL, READ_FIRST, READ_IN_SESSION, SANITIZER_OTHER } from "../../src/tabs/cockpit/model/rows.ts";
+import { type CockpitPage, cutHere, INBOX_UNREAD, MAY_GO_ON, MISSING, type NeedRow, NO_QUESTION, NO_TEXT, NO_THEN, PARTIAL, READ_FIRST, READ_IN_SESSION, SANITIZER_OTHER } from "../../src/tabs/cockpit/model/rows.ts";
 import { readsAgainIn, takesAnswer, WENT_NOT_KNOWN, wentSaid, type WentWord } from "../../src/tabs/cockpit/model/went.ts";
 import type { CockpitPart } from "../../src/tabs/cockpit/parts.ts";
 import { fixtures, replay } from "../kit/record.ts";
@@ -406,8 +406,8 @@ after(async () => {
 });
 
 /** The HTML of the panel, a line for each block. */
-async function draw(rows: NeedRow[], unread: boolean, parts: CockpitPart[] = [], sanitizer: string[] = []): Promise<string> {
-  const html = await renderer.render("/src/tabs/cockpit/panels/NeedsYou.vue", { rows, more: false, unread, sanitizer, parts });
+async function draw(rows: NeedRow[], unread: boolean, parts: CockpitPart[] = [], sanitizer: string[] = [], lost: string | null = null): Promise<string> {
+  const html = await renderer.render("/src/tabs/cockpit/panels/NeedsYou.vue", { rows, more: false, unread, sanitizer, lost, parts });
   return html.split(/<!--[^>]*-->/).join("").replace(/<(section|h2|p|ol|li)\b/g, "\n<$1").trim();
 }
 
@@ -581,6 +581,33 @@ test("the secrets to rotate stand above the rows by their handles, with how many
   assert.match(said(rotate(1, "vault:acme/\u202etill"))[0]!, /^Rotate vault:acme\/\\u\{202e\}till:/);
   const html = await draw([], false, [], said(rotate(1, till)));
   assert.match(html, /class="alarm sanitizer">Rotate vault:acme\/till: hive secrets rotated &lt;handle&gt;,[^]*Nothing else needs you/);
+});
+
+test("the events of the log that are not known are said above the rows, one and many, and keep the panels where nothing has run", async () => {
+  const loaded = await holding({ read: "not_served" });
+  const of = (unknownEvents: number, more: Partial<Loaded> = {}): CockpitPage => pageOf({ ...loaded, unknownEvents, ...more }, seen(loaded));
+  const meanwhile = "Meanwhile Hive starts nothing on its own, and a launch needs your yes.";
+  assert.equal(of(0).lost, null);
+  assert.equal(of(1).lost, `1 log event not known, maybe your stop or a limit: hive db check names it. ${meanwhile}`);
+  const lost = of(23).lost;
+  assert.equal(lost, `23 log events not known, maybe your stop or a limit: hive db check names them. ${meanwhile}`);
+
+  // It stands below what is said of the sanitizer and above the rows, in the order in which a reader of the screen reads it.
+  const { needs, sanitizer } = of(23, { sanitizer: { closed: { since: later(loaded, -12), why: "the vault is away" } } });
+  const [title = "", first = "", second = "", list = ""] = (await draw(needs, false, [], sanitizer, lost)).split("\n").slice(1);
+  assert.match(title, /Needs you/);
+  assert.ok(first.startsWith('<p class="alarm sanitizer">'), first);
+  assert.ok(second.startsWith('<p class="alarm lost">23 log events not known') && !/role=|aria-/.test(second), second);
+  assert.ok(list.startsWith("<ol"), list);
+  assert.match(await draw([], false, [], [], lost), /23 log events[^]*Nothing else needs you/);
+  assert.match(await draw([], false), /Nothing needs you/);
+  const unread = await draw([], true, [], [], lost);
+  assert.ok(unread.includes(INBOX_UNREAD) && unread.includes("23 log events") && !unread.includes("needs you."), unread);
+  assert.doesNotMatch(await draw(needs, false), /class="alarm lost"/);
+
+  const none = { ...loaded.live, items: [] };
+  const bare = { live: none, ended: none, needs: { ...loaded.needs, items: [] }, accounts: { ...loaded.accounts, items: [] }, trees: new Map(), everEnded: none };
+  assert.deepEqual([of(0, bare).nothing, of(1, bare).nothing], [true, false]);
 });
 
 test("a panel whose inbox was not read says so, and never that nothing needs the person", async () => {

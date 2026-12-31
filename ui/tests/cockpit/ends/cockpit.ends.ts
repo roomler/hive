@@ -603,6 +603,50 @@ test("at 320 pixels nothing leaves a panel or the page, and a long name wraps wh
   });
 });
 
+test("the events of the log that are not known are said in both schemes and at every width, and go from a page that stays open", async () => {
+  const LOG = SAMPLES[0];
+  await within(LOG, async (running, browser, tabs) => {
+    const [before, some, last] = checkpoints(LOG).slice(-3) as [number, number, number];
+    await release(running, before);
+    const tab = await tabOf(running, browser, tabs);
+    await open(running, tab);
+    await shows(tab, running);
+    const line = ".cockpit .panel.needs > .lost";
+    assert.deepEqual(await tab.texts(line), []);
+    // The mock's log is whole, so the page reads the number of the flow in the answer of the installation.
+    await tab.run(`{
+      globalThis.unknown = 23;
+      const json = Response.prototype.json, text = Response.prototype.text;
+      const other = (body, url) => (new URL(url).pathname === "/v1/installation" && globalThis.unknown > 0 ? { ...body, unknown_events: globalThis.unknown } : body);
+      Response.prototype.json = async function () { return other(await json.call(this), this.url); };
+      Response.prototype.text = async function () { const body = await text.call(this); try { return JSON.stringify(other(JSON.parse(body), this.url)); } catch { return body; } };
+      null
+    }`);
+    await release(running, some);
+    await tab.wait(line);
+    const [said] = await tab.texts(line);
+    assert.match(said!, /^23 log events not known, .*: hive db check names them\. Meanwhile .* your yes\.$/);
+    for (const width of [320, 390, 1280]) {
+      await tab.size(width, 800);
+      assert.deepEqual(await tab.overflow(CONTAINERS, FIGURES), [], `${width}`);
+      for (const scheme of ["light", "dark"] as const) {
+        await tab.scheme(scheme);
+        assert.deepEqual(await tab.contrast(), [], `${width}, ${scheme}`);
+      }
+      await pictures(tab, `lost-${width}`);
+    }
+    // A reader of the screen comes to it behind the title of the panel and before what waits, as to a text of its own.
+    const [, title, next] = (await tab.aria(".cockpit .panel.needs", "[data-part]")).split("\n").map((role) => role.trim());
+    assert.match(title!, /^- heading "Needs you/);
+    assert.ok(next!.startsWith("- paragraph: ") && next!.includes(said!), next);
+
+    await tab.run("globalThis.unknown = 0; null");
+    await release(running, last);
+    await tab.waitFor((of) => document.querySelector(of) === null, line);
+    await shows(tab, running);
+  });
+});
+
 /** A command of eight lines, whose last one matters most. */
 const SCRIPT = [
   "cd /srv/shop-backend && git fetch origin",
