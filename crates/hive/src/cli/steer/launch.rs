@@ -21,7 +21,8 @@
 //!    or those of the folder let no launch start, or something that is brought there does not read, the daemon
 //!    starts nothing. Then the command says what to mend and asks nothing, whether steer is on or off.
 //!    While the log of the daemon holds events that are not known (`daemon/placing/lost.rs`), the question says how
-//!    many, and the yes counts for them too, for this launch alone. `--yes` gives no answer to that either.
+//!    many, and which of them are not lost, and the yes counts for them too, for this launch alone.
+//!    `--yes` gives no answer to that either.
 //!    `--yes` does not go round the daemon's own question whose the launch is either (`daemon/inbox/sender.rs`): one that comes from a process of a session is refused,
 //!    whatever its words.
 //! 5. The folder is resolved once more, and one that leads to another place than the one that was shown, or that
@@ -78,6 +79,7 @@ use super::session::{
 use super::started::{self, follow};
 use crate::cli::client::Commanded;
 use crate::cli::code::Code;
+use crate::cli::look::cockpit::apart;
 use crate::cli::look::{self, Look, named};
 use crate::cli::out::text::printable;
 use crate::cli::words::Call;
@@ -89,7 +91,6 @@ use crate::daemon::launched::spawn::{POLICY, policy_under};
 use crate::daemon::launching::named as left;
 use crate::daemon::sources::{SystemClock, SystemEntropy, pause};
 use crate::doctor::machine::{Machine as _, Real};
-use crate::enforce::launch::lost;
 
 /// The words of the tiers, as the files write them.
 pub const TIERS: &[&str] = &["deep", "standard", "fast", "bulk", "max"];
@@ -232,6 +233,7 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
     let list = |most| brought.refusals() + &brought.list(most).unwrap_or_default();
     let yes = call.parsed.flag("--yes");
     let unknown = look.installation.typed.unknown_events;
+    let of_events = unknown.map(|events| apart(&look).said(events));
     let is_asked = !yes && here.is_terminal;
     let ends = match brought.starts_nowhere() {
         Some(Nowhere::Unread) => Some(NOT_READ),
@@ -243,8 +245,8 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
     };
     if yes || ends.is_some() {
         let _ = write!(call.errors, "{}", list(usize::MAX));
-        if let Some(events) = unknown {
-            let _ = writeln!(call.errors, "{}", lost(events.into()));
+        if let Some(events) = &of_events {
+            let _ = writeln!(call.errors, "{events}");
         }
     }
     if let Some(words) = ends {
@@ -262,12 +264,8 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
             Err(fault) => return call.fault(&fault),
         };
         let mut last = list(LINES) + &unshown;
-        if let Some(events) = unknown {
-            let _ = writeln!(
-                last,
-                "{} Your yes counts for this launch alone.",
-                lost(events.into())
-            );
+        if let Some(events) = &of_events {
+            let _ = writeln!(last, "{events} Your yes counts for this launch alone.");
         }
         let question = question(&at, tier, &brief, &beside, &last, here);
         if !confirmed(call, &question) {
