@@ -141,8 +141,14 @@ fn ends_as_not_started(daemon: &Daemon, session: SessionId, how: &str) {
     );
 }
 
-/// The part over `home` starts again, over what `daemon` holds, until it holds no session.
+/// The part over `home` starts again, over what `daemon` holds, until it holds no session. The keeper of a session that
+/// ended tells the end before it removes its reach. A part that finds the reach follows that keeper, is told the end,
+/// and holds the session until its next start, so each reach is waited for to go first.
 fn starts_again(home: &Home, kit: &Path, daemon: &Daemon) -> Launched {
+    daemon.within("the keeper of each session that ended is done", || {
+        let mut kept = kept_folders(home.folder()).into_values();
+        kept.all(|folder| !folder.join(REACH).exists())
+    });
     let mut again = part(every_seam(home.folder()), kit, &Arc::default());
     daemon.start(&mut again);
     daemon.within("the part lets the session go", || again.held().is_empty());

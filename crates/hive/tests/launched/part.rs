@@ -12174,9 +12174,34 @@ fn an_answer_to_a_session_that_a_stop_lets_go_is_told_as_gone() {
     );
 }
 
+/// The reach that the keeper of the session in a folder wrote, put back as the test ends, whatever it asserts: [`Ends`]
+/// ends the keeper by it.
+struct OwnReach(PathBuf, Vec<u8>);
+
+impl OwnReach {
+    /// Puts it back, where the keeper did not remove it since.
+    fn is_back(&self) -> io::Result<()> {
+        let reach = self.0.join(REACH);
+        if reach.exists() {
+            std::fs::write(reach, &self.1)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OwnReach {
+    fn drop(&mut self) {
+        let _ = self.is_back();
+    }
+}
+
 /// After a start of the daemon, a keeper that takes a connection and says nothing holds back the take-up of no other
 /// session: the last of three is read from its first line while the two before it still wait for a word of theirs. Each
 /// of them is taken up once its keeper answers.
+///
+/// The part asks a keeper on two threads: one takes the session up, and the other hands the keeper what its session is
+/// searched for. The first connection to a silent port may be of either. So each session keeps the reach of the silent
+/// port until the part said that the keeper did not answer the take-up.
 #[test]
 fn a_keeper_that_says_nothing_holds_back_no_other_session_after_a_start() {
     let home = Home::new("launched-part-silent-start").expect("a folder");
@@ -12207,6 +12232,7 @@ fn a_keeper_that_says_nothing_holds_back_no_other_session_after_a_start() {
                 serde_json::from_slice(&own).expect("the reach reads");
             let port = silent.local_addr().expect("the port's address").port();
             reach["port"] = serde_json::json!(port);
+            let own = OwnReach(folder.clone(), own);
             std::fs::write(folder.join(REACH), reach.to_string()).expect("the reach");
             (silent, own)
         })
@@ -12225,14 +12251,14 @@ fn a_keeper_that_says_nothing_holds_back_no_other_session_after_a_start() {
         !daemon.diagnosed().contains("did not answer"),
         "a silent keeper was waited for first: look at Attacher::run in crates/hive/src/daemon/launched/part.rs"
     );
-    for ((session, folder), (_, own)) in folders.iter().zip(&silent) {
+    for (session, _) in &folders {
         assert_eq!(taken.count(*session), 0, "a silent keeper gives no line");
-        std::fs::write(folder.join(REACH), own).expect("the reach");
     }
     // The silent ports close each connection from now on, and stay open to the end of the test: a port that refuses says
     // that the keeper is gone.
     drop(asked);
-    let silent = silent.into_iter().map(|(silent, _)| {
+    let (silent, own): (Vec<_>, Vec<_>) = silent.into_iter().unzip();
+    let silent = silent.into_iter().map(|silent| {
         let (open, over) = mpsc::channel::<()>();
         silent.set_nonblocking(true).expect("a port that waits not");
         std::thread::spawn(move || {
@@ -12244,6 +12270,13 @@ fn a_keeper_that_says_nothing_holds_back_no_other_session_after_a_start() {
         open
     });
     let _open: Vec<_> = silent.collect();
+    for ((session, _), own) in folders.iter().zip(&own) {
+        let unanswered = format!("the keeper of the session {session} did not answer");
+        daemon.within("the take-up of each other session is not answered", || {
+            daemon.diagnosed().contains(&unanswered)
+        });
+        own.is_back().expect("the reach");
+    }
     for (session, folder) in &folders {
         daemon.within("each other session is taken up again", || {
             taken.count(*session) == stream_lines(folder).len()
