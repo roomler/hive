@@ -127,6 +127,24 @@ const ACROSS: &[(&str, &str, Edge, &str)] = &[
         "a late firing is late by the time from its due to its beginning",
     ),
     (
+        "log.loss_accepted",
+        "/data/rows",
+        Edge::Empty,
+        "a yes to lost events names a row or an index at least",
+    ),
+    (
+        "log.loss_accepted",
+        "/data/rows/#/change",
+        Edge::Lowest,
+        "a yes to lost events names their rows in the order of the log",
+    ),
+    (
+        "log.loss_accepted",
+        "/data/rows/#/change",
+        Edge::Highest,
+        "a yes to lost events names their rows in the order of the log",
+    ),
+    (
         "loop.iteration",
         "/data/checked/exit/code",
         Edge::Lowest,

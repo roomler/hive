@@ -1498,6 +1498,7 @@ fn subject(data: &Data) -> Option<Named> {
         | Data::ImportProgressed(_)
         | Data::NeedsYouRulesConfirmed(_)
         | Data::SteerSwitched(_)
+        | Data::LogLossAccepted(_)
         | Data::TemplateConfirmed(_) => None,
     }
 }

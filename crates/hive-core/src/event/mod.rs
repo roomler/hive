@@ -61,6 +61,7 @@ pub mod budget;
 mod id;
 pub mod import;
 mod kind;
+pub mod log;
 pub mod model_request;
 pub mod needs;
 pub mod permission;
@@ -466,6 +467,8 @@ kinds! {
     SecretAllowanceEnded(secret::AllowanceEnded),
     /// `secret.file_allowed`
     SecretFileAllowed(secret::FileAllowed),
+    /// `log.loss_accepted`
+    LogLossAccepted(log::LossAccepted),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),
@@ -957,6 +960,9 @@ pub enum EventError {
     /// A turn of the setting steer from a source other than Hive, or one that turns it on and names no
     /// home.
     Steer,
+    /// A yes to lost events from a source other than Hive, or one that names no row of the log and no index,
+    /// too many rows, or its rows or its indexes out of their order or one twice.
+    Loss,
     /// What goes on after a turn that did not finish, or that names its kinds out of their order or one
     /// twice.
     GoesOn,
@@ -1008,6 +1014,9 @@ impl fmt::Display for EventError {
             ),
             Self::Steer => f.write_str(
                 "only Hive says that steer was turned, and one that turns it on names its home",
+            ),
+            Self::Loss => f.write_str(
+                "only Hive says that lost events were accepted, and it names a row or an index at least, the rows in the order of the log and the indexes in theirs, each once",
             ),
             Self::GoesOn => f.write_str(
                 "what goes on after a turn is said of one that finished, each kind of work once and in the order of the kinds",
@@ -1188,6 +1197,9 @@ impl EventError {
             ),
             Self::Steer => Across(
                 "only Hive says that steer was turned, and one that turns it on names its home, a rule across the source and the data",
+            ),
+            Self::Loss => Across(
+                "only Hive says that lost events were accepted, and it names a row or an index at least, the rows in the order of the log and the indexes in theirs, each once, a rule across the source and the data, across two lists and an order across the items of a list",
             ),
             Self::GoesOn => Across(
                 "what goes on after a turn is said of one that finished, each kind of work once and in the order of the kinds, a rule across two fields and an order across the items of a list",
