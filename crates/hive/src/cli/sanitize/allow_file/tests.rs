@@ -729,6 +729,41 @@ fn a_full_file_takes_no_other_file() {
     assert_eq!(case.toml(), Some(full));
 }
 
+/// A name in which a mark stands behind its letter is refused by its letters, and the refusal says what helps, which it does. A
+/// Mac finds the file by the letter as one sign as well, and gives back the name that stands on the disk. On the other systems
+/// that is the name of another file, which is not there.
+#[test]
+fn a_name_with_a_mark_apart_is_refused_with_what_helps() {
+    let case = Case::new("PORT=1\n");
+    let (apart, as_one) = (case.at(".env.e\u{301}"), case.at(".env.\u{e9}"));
+    fs::write(&apart, "PORT=1\n").expect("a file");
+    let by_its_letters = |path: &str| {
+        let (code, words) = case.allows(path, DIGITS, &Desk::default());
+        assert_eq!(code, Code::Failed, "{words}");
+        assert!(!words.contains("Type 4827"), "{words}");
+        assert_eq!(case.toml(), None);
+        let says = [
+            "nobody can allow",
+            "it holds the letter U+0301",
+            "macOS can give back a name so",
+            "make the file or the folder anew under a name in which each letter is typed as one sign",
+            "or under one without such a letter",
+        ];
+        says.iter().all(|says| words.contains(says))
+    };
+    assert!(by_its_letters(&apart));
+    assert_eq!(by_its_letters(&as_one), cfg!(target_os = "macos"));
+
+    fs::remove_file(&apart).expect("it goes");
+    fs::write(&as_one, "PORT=1\n").expect("a file");
+    let (code, words) = case.allows(&as_one, DIGITS, &Desk::default());
+    assert_eq!(code, Code::Done, "{words}");
+    let [one] = &case.force().adds.files[..] else {
+        panic!("one entry");
+    };
+    assert_eq!(one.path.as_str(), as_one);
+}
+
 /// Letters that look like others and blanks are named behind the path, since the person reads it.
 #[test]
 fn the_question_names_the_letters_that_can_deceive() {
