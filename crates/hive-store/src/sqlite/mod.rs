@@ -753,17 +753,6 @@ impl SqliteStore {
         self.makes_anew(&differ, accepted, holding)
     }
 
-    /// The same under the name that took one index, for a test that still names one: whatever it names, each that differs is
-    /// made. It goes once that test calls [`SqliteStore::makes_accepted_anew`].
-    pub fn makes_index_anew(
-        &mut self,
-        _index: Index,
-        accepted: &Accepted,
-        holding: impl FnOnce(),
-    ) -> Result<(), StoreError> {
-        self.makes_accepted_anew(accepted, holding)
-    }
-
     /// Makes indexes anew that a read of the whole log found to be others than it gives, where no sign of a lost event is
     /// there but those that are `accepted`. Where the making fails, the damaged rows note that the indexes stay
     /// ([`DamagedRows::left_the_indexes`]).

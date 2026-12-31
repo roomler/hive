@@ -1,5 +1,5 @@
 //! `hive db`: the check and the backup of the database of the home, which run beside a daemon
-//! that writes it.
+//! that writes it, and the word of the person on what its log lost.
 //!
 //! - `hive db check` reads the whole file (`PRAGMA integrity_check` and the rules of the schema),
 //!   and prints the version of its schema, its counts and what is wrong. It ends with 1 where
@@ -14,6 +14,8 @@
 //!   `<file>.part`, and the message says so. Where rows of the log do not read, it says how many of the
 //!   copy do not, and that the older backup is to be kept. Where the copy does not give an event that the
 //!   database gives, it says that the copy is not whole. No command removes a backup.
+//! - `hive db accept` asks the person about the events that the log lost, and gives the daemon their word that
+//!   they know of them ([`accept`]). It is the one of the three that needs the daemon.
 //!
 //! `--help` or `-h` anywhere among the words shows the usage and does nothing else, and a name of a file
 //! that begins with `-` is refused: `./-name` is one.
@@ -21,7 +23,7 @@
 //! A restore is a copy put back while the daemon is stopped. A client's cursor of the store before
 //! the restore is then stale, as the contract of the store says.
 
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -31,11 +33,14 @@ use hive_store::sqlite::backup::{self, Backup, Depth, Integrity};
 use hive_store::sqlite::damaged::NotRead;
 use hive_store::sqlite::moving::{self, Onto, Pause};
 
+use super::words::Streams;
 use super::words::engine::HELP;
 use crate::daemon::sources::Deadline;
 
+pub mod accept;
+
 /// What `hive db` prints where it does not know its words.
-pub const USAGE: &str = "usage: hive db check | hive db backup <file>\n";
+pub const USAGE: &str = "usage: hive db check | hive db backup <file> | hive db accept\n";
 
 /// The pause between two tries of a move onto a name that another program holds.
 pub const MOVE_PAUSE: Duration = Duration::from_millis(100);
@@ -60,12 +65,11 @@ fn waited(wait: Duration) {
 }
 
 /// Runs `hive db` with the words after `db`.
-pub fn run(
-    home: &Path,
-    words: &[&str],
-    output: &mut dyn Write,
-    errors: &mut dyn Write,
-) -> ExitCode {
+pub fn run(home: &Path, words: &[&str], streams: &mut Streams<'_>) -> ExitCode {
+    if words == ["accept"] {
+        return accept::run(home, streams);
+    }
+    let (output, errors) = (&mut *streams.output, &mut *streams.errors);
     // A backup into a file of the name `--help` is what nobody asks for.
     if words.iter().any(|word| HELP.contains(word)) {
         let _ = output.write_all(USAGE.as_bytes());
@@ -278,7 +282,7 @@ mod tests {
 
     use hive_store::sqlite::moving::Pause;
 
-    use super::{lost, moved, part_of, run, waited};
+    use super::{Streams, lost, moved, part_of, run, waited};
 
     /// How long a test waits for what the writer thread sends, by the timeout of a channel: far
     /// past what it takes.
@@ -294,7 +298,15 @@ mod tests {
     /// Runs `hive db` in a home with the words after `db`.
     fn db(home: &Path, words: &[&str]) -> Said {
         let (mut output, mut errors) = (Vec::new(), Vec::new());
-        let code = run(home, words, &mut output, &mut errors);
+        let code = run(
+            home,
+            words,
+            &mut Streams {
+                input: &mut std::io::empty(),
+                output: &mut output,
+                errors: &mut errors,
+            },
+        );
         Said {
             code,
             output: String::from_utf8(output).expect("the output is UTF-8"),
