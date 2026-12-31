@@ -1881,6 +1881,30 @@ fn a_sender_that_does_not_read_is_refused_while_a_session_with_more_rights_runs(
     }
 }
 
+/// The yes to lost events takes the token of `api.json` alone. The credential of a page, which a session can have made itself,
+/// is refused by the door whoever sent it, before anybody is asked whose it is, and nothing is recorded.
+#[test]
+fn a_page_says_no_yes_to_lost_events() {
+    let (mut hubbed, _) = hubbed(true, None);
+    let body = serde_json::json!({ "shown": LossMark::of(b"a list") }).to_string();
+    let before = hubbed.texts();
+    let page = hubbed.page.clone();
+    let command = ("Hive-Command", "019af463-8f9b-7000-8000-0000000000a1");
+    let answer = hubbed.ask(
+        "POST",
+        "/v1/unknown-events/accept",
+        &page,
+        &[command],
+        body.as_bytes(),
+    );
+    let refusal: Value = serde_json::from_slice(&answer.body).expect("a problem");
+    assert_eq!(
+        (answer.status, &refusal["error"]),
+        (403, &serde_json::json!("token_needed"))
+    );
+    assert_eq!(hubbed.texts(), before, "nothing is recorded");
+}
+
 /// A launch, an interrupt and a stop that carry the token of `api.json` are refused to the processes of
 /// every session, and to a sender that the system does not name. A launch waits until each session that
 /// runs is known, since any of them may have sent it, and an interrupt and a stop do not. The credential
@@ -2433,7 +2457,12 @@ fn the_refusal_of_a_decision_names_every_session_that_is_not_known_and_the_way_t
     let confirms = Persons::Confirms(Confirms::Losses);
     let not = not_the_persons(Whose::NoSession, confirms, first, None).expect("it is refused");
     let words = hubbed.hub.refusal_of(not, &confirms, &unheld).message;
-    for named in [of(1), of(2), "Only the person accepts what is lost"] {
+    for named in [
+        of(1),
+        of(2),
+        "Only the person accepts what is lost",
+        "which process runs 2 sessions, ",
+    ] {
         assert!(words.contains(named), "{named}: {words}");
     }
 }

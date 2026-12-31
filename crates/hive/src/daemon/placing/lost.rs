@@ -39,6 +39,7 @@ use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use hive_api::contract::unknown_events::UnknownEvents;
 use hive_core::event::permission::{self, PermissionVerdict};
 use hive_core::event::{Data, EventId, EventKey, KindName, ReadEvent, skill, tool, turn};
 use hive_core::id::{ExternalId, SessionId};
@@ -54,11 +55,22 @@ pub struct Told {
     all: NonZeroU64,
     /// How many of these are no event, but an index of the store that does not agree with the log ([`Listed::indexes`]).
     indexes: u64,
+    /// How many of these `hive db accept` cannot name ([`Listed::nameless`]).
+    nameless: u64,
 }
 
 impl Told {
     pub fn new(all: NonZeroU64, indexes: u64) -> Self {
-        Self { all, indexes }
+        Self {
+            all,
+            indexes,
+            nameless: 0,
+        }
+    }
+
+    /// The same, where `hive db accept` cannot name `nameless` of them.
+    pub fn lacking(self, nameless: u64) -> Self {
+        Self { nameless, ..self }
     }
 
     /// How many are told as lost events, those among them that a damaged index only hides.
@@ -69,6 +81,12 @@ impl Told {
     /// How many are indexes.
     pub fn indexes(self) -> u64 {
         self.indexes.min(self.all.get())
+    }
+
+    /// How many of [`Self::events`] nobody can accept, since `hive db accept` cannot name them. No word and no start ends the
+    /// waiting for one of these, and a backup from before the damage does.
+    pub fn nameless(self) -> u64 {
+        self.nameless.min(self.events())
     }
 }
 
@@ -87,11 +105,25 @@ pub struct Waits {
     hidden: u64,
     /// How many of these are indexes ([`Told`]).
     indexes: u64,
+    /// How many of these `hive db accept` cannot name ([`Told::nameless`]).
+    nameless: u64,
     /// How many the person had accepted by then, which only grows. What they said while it was less was said of others.
     accepted: u64,
 }
 
 impl Waits {
+    /// Those that wait by the list of the API, or `None` where none does.
+    pub fn of(list: &UnknownEvents) -> Option<Self> {
+        let hidden = list.hidden.get();
+        Some(Self {
+            events: NonZeroU64::new(list.held.get())?,
+            hidden,
+            indexes: list.indexes.len().try_into().unwrap_or(u64::MAX),
+            nameless: list.unlisted.get().saturating_sub(hidden),
+            accepted: list.accepted.get(),
+        })
+    }
+
     /// What is said after the words on [`Waits::events`] of those that are not lost, where there are some
     /// ([`only_hidden`]).
     pub fn apart(&self) -> Option<String> {
@@ -100,12 +132,13 @@ impl Waits {
 
     /// What waits, for the words that tell of it.
     pub fn told(&self) -> Told {
-        Told::new(self.events, self.indexes)
+        Told::new(self.events, self.indexes).lacking(self.nameless)
     }
 }
 
 /// What is said of `hidden` of the events that are `told` as lost: a damaged index hides them, and nothing of them is. A
-/// start makes that index anew where nothing else waits. Where something does, Hive does it after the word of the person.
+/// start makes that index anew where nothing else waits. Where something does, Hive does it after the word of the person, and
+/// where nobody can accept one of these no index is made anew, so the backup is the way back for them too.
 pub fn only_hidden(told: Told, hidden: u64) -> Option<String> {
     let is_all = told.indexes() == 0 && hidden >= told.events();
     let (which, them) = match (told.events(), hidden) {
@@ -115,9 +148,14 @@ pub fn only_hidden(told: Told, hidden: u64) -> Option<String> {
         (_, 1) => ("1 of these is".to_owned(), "it"),
         (_, hidden) => (format!("{hidden} of these are"), "them"),
     };
-    let ends = match is_all {
-        true => "`hive daemon restart` makes that index anew where it can",
-        false => "Hive makes that index anew where it can, once the rest is accepted",
+    let ends = if told.nameless() > 0 {
+        format!(
+            "no start makes that index anew while events are lost that nobody can accept, so the backup brings {them} back too"
+        )
+    } else if is_all {
+        "`hive daemon restart` makes that index anew where it can".to_owned()
+    } else {
+        "Hive makes that index anew where it can, once the rest is accepted".to_owned()
     };
     Some(format!(
         "{which} only hidden by a damaged index: nothing of {them} is lost, and {ends}."
@@ -127,7 +165,7 @@ pub fn only_hidden(told: Told, hidden: u64) -> Option<String> {
 /// Whether an event of the kind `kind` says what an agent does and nothing else: nobody is named who caused it, it stops
 /// and sets nothing, and no sum of what was spent is made of it. A kind belongs here only where that is so of each of
 /// its events: a message from one agent to another is none, since it may say that the other one is to stop.
-pub(super) fn is_of_the_work(kind: &KindName) -> bool {
+pub fn is_of_the_work(kind: &KindName) -> bool {
     [
         KindName::of::<tool::Called>(),
         KindName::of::<tool::Finished>(),
@@ -155,6 +193,7 @@ impl Lost {
                     events: NonZeroU64::new(listed.held)?,
                     hidden: listed.hidden(),
                     indexes: listed.indexes().len().try_into().unwrap_or(u64::MAX),
+                    nameless: listed.nameless(),
                     accepted,
                 })
             },
@@ -192,6 +231,7 @@ impl Lost {
                 events: NonZeroU64::new(events)?,
                 hidden: 0,
                 indexes: 0,
+                nameless: 0,
                 accepted: before.1,
             })
         }))
@@ -200,10 +240,17 @@ impl Lost {
     /// `events` of them, of which a damaged index hides `hidden`, and of which so many are `indexes`.
     #[cfg(test)]
     pub fn hiding(events: u64, hidden: u64, indexes: u64) -> Self {
+        Self::lacking(events, hidden, indexes, 0)
+    }
+
+    /// The same, of which `hive db accept` cannot name `nameless`.
+    #[cfg(test)]
+    pub fn lacking(events: u64, hidden: u64, indexes: u64, nameless: u64) -> Self {
         let waits = NonZeroU64::new(events).map(|events| Waits {
             events,
             hidden,
             indexes,
+            nameless,
             accepted: 0,
         });
         Self(Arc::new(move || waits))
@@ -366,21 +413,31 @@ fn line_of(known: u64, listed: &Listed) -> Option<String> {
         .into_iter()
         .flatten()
         .collect();
-    let unlisted = listed.unlisted().saturating_sub(hidden);
-    let mut ways = "hive db check names them".to_owned();
-    if counts > unlisted || !indexes.is_empty() {
-        ways.push_str(", and hive db accept takes the word of the person that they know of those that something waits for");
-    }
-    if unlisted > 0 {
-        ways.push_str(&format!(
-            ". Nobody can accept {} of these, since no list names them: a backup is the way back",
-            of(unlisted)
-        ));
-    }
-    if hidden > 0 {
-        ways.push_str(&format!(". {HIDDEN}"));
-    }
-    (!said.is_empty()).then(|| format!("hive daemon: {}. {ways}", said.join("; ")))
+    let nameless = listed.nameless();
+    // An event of which the number alone is left is named by nothing, so no command is given for it that names none.
+    let others =
+        known + listed.accepted + listed.of_the_work + listed.held.saturating_sub(nameless);
+    let names = (others > 0).then(|| {
+        let which = match nameless {
+            0 => "them",
+            _ => "those of which the log still says the place",
+        };
+        let takes = match counts > nameless || !indexes.is_empty() {
+            true => ", and hive db accept takes the word of the person that they know of those that something waits for",
+            false => "",
+        };
+        format!("hive db check names {which}{takes}")
+    });
+    let gone = (nameless > 0).then(|| {
+        format!(
+            "hive db accept cannot name {} of these, so nobody can accept {}, and Hive goes on asking: a backup from before the damage is the way back",
+            of(nameless),
+            if nameless == 1 { "it" } else { "them" }
+        )
+    });
+    let hides = (hidden > 0).then(|| HIDDEN.to_owned());
+    let ways: Vec<String> = [names, gone, hides].into_iter().flatten().collect();
+    (!said.is_empty()).then(|| format!("hive daemon: {}. {}", said.join("; "), ways.join(". ")))
 }
 
 #[cfg(test)]
@@ -422,6 +479,7 @@ mod tests {
             events: number(events),
             hidden: 0,
             indexes: 0,
+            nameless: 0,
             accepted,
         }
     }
@@ -666,7 +724,7 @@ mod tests {
         ] {
             assert!(line.contains(says), "{says}: {line}");
         }
-        assert!(!line.contains("Nobody can accept"), "{line}");
+        assert!(!line.contains("nobody can accept"), "{line}");
         // What tells of it beside the list says the indexes apart, and no start mends one of them.
         let told = |waits: Lost| waits.waits().map(|waits| (waits.told(), waits.apart()));
         let (all, apart) = told(Lost::hiding(3, 2, 1)).expect("some wait");
@@ -677,12 +735,60 @@ mod tests {
             "{apart}"
         );
         assert!(apart.ends_with(" once the rest is accepted."), "{apart}");
+        // Beside one that nobody can accept, neither a start nor a yes brings the hidden ones back.
+        let told = |all: u64| Told::new(NonZeroU64::new(all).expect("a number"), 0).lacking(1);
+        for (all, hidden, says) in [
+            (
+                2,
+                1,
+                "1 of these is only hidden by a damaged index: nothing of it is lost, and no start makes that index anew while events are lost that nobody can accept, so the backup brings it back too.",
+            ),
+            (
+                4,
+                2,
+                "2 of these are only hidden by a damaged index: nothing of them is lost, and no start makes that index anew while events are lost that nobody can accept, so the backup brings them back too.",
+            ),
+        ] {
+            assert_eq!(only_hidden(told(all), hidden).as_deref(), Some(says));
+        }
         let line = line_of(0, &listed(3, vec![word.clone()], &nobody)).expect("a line");
         assert!(
-            line.contains(
-                "Nobody can accept 2 events of these, since no list names them: a backup is"
+            line.ends_with(
+                ". hive db check names those of which the log still says the place, and hive db accept takes the word of the person that they know of those that something waits for. hive db accept cannot name 2 events of these, so nobody can accept them, and Hive goes on asking: a backup from before the damage is the way back"
             ),
             "{line}"
+        );
+        // Of one of which the number alone is left no command is said to name it.
+        let bare = Found {
+            unknown: Unknown {
+                missing: 1,
+                ..Unknown::default()
+            },
+            ..Found::default()
+        };
+        let bare = Listed::of(bare, &Named::new());
+        assert_eq!((bare.held, bare.nameless(), bare.hidden()), (1, 1, 0));
+        let line = line_of(0, &bare).expect("a line");
+        assert!(
+            line.ends_with(
+                " lets no standing rule answer. hive db accept cannot name 1 event of these, so nobody can accept it, and Hive goes on asking: a backup from before the damage is the way back"
+            ),
+            "{line}"
+        );
+        assert!(
+            !line.contains("hive db check") && !line.contains("restart"),
+            "{line}"
+        );
+        // What the API lists of it says the same.
+        for listed in [&bare, &listed(3, vec![word.clone()], &nobody)] {
+            let waits = Waits::of(&listed.view()).expect("some wait");
+            assert_eq!(waits.events.get(), listed.held);
+            let told = waits.told();
+            assert_eq!((told.nameless(), told.indexes()), (listed.nameless(), 0));
+        }
+        assert_eq!(
+            Waits::of(&Listed::of(Found::default(), &nobody).view()),
+            None
         );
         for (rows, missed, begins, says) in [
             (
@@ -715,7 +821,7 @@ mod tests {
             assert_eq!((view.unlisted.get(), view.hidden.get()), (2, missed));
             let line = line_of(0, &listed).expect("a line");
             assert!(line.starts_with(begins) && line.contains(says), "{line}");
-            let gone = "Nobody can accept 1 event of these, since no list names them: a backup is the way back. ";
+            let gone = ". hive db accept cannot name 1 event of these, so nobody can accept it, and Hive goes on asking: a backup from before the damage is the way back. ";
             assert_eq!(line.contains(gone), missed == 1, "{line}");
             let ends = "once nothing else waits, and each of these events is served meanwhile";
             assert!(line.ends_with(ends), "{line}");

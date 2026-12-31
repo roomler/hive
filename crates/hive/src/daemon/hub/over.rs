@@ -80,6 +80,7 @@ use super::{
     not_written, tree_of,
 };
 use crate::daemon::inbox::sender::{self, Learns};
+use crate::daemon::ruled::Launches;
 use crate::daemon::watch::Watched;
 
 /// The body of `POST /daemon/over`, by which the person says that this session is over.
@@ -328,6 +329,24 @@ where
             silents,
             hold_a_launch: Some(hold_a_launch),
         }
+    }
+
+    /// Those of `sessions` that Hive launched and holds no more, of which it knows no process. The person may not say it of
+    /// one, and no tick ends it: its end stood in the log and was lost there, or the home lost what it kept of it. There is
+    /// none while nobody says what Hive holds, as before the part of the launches runs.
+    pub(super) fn launched_and_let_go(&self, sessions: &[SessionId]) -> Vec<SessionId> {
+        let launches = self.launches.now();
+        let of = |launches: &Arc<dyn Launches>| Some((launches.held()?, launches.beginning()));
+        let Some((held, beginning)) = launches.as_ref().and_then(of) else {
+            return Vec::new();
+        };
+        let is_held = |one: &SessionId| beginning.contains_key(one) || held.contains(one);
+        let followers = self.projections();
+        let (tree, watch) = (tree_of(&followers), lock(&self.watch));
+        (sessions.iter().copied())
+            .filter(|one| judged(tree, &watch, *one) == Err(NotOver::Launched))
+            .filter(|one| watch.may_run(*one).is_none() && !is_held(one))
+            .collect()
     }
 
     /// The sessions that the person may say it of.

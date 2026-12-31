@@ -454,6 +454,12 @@ impl Listed {
         self.missed.min(self.unlisted())
     }
 
+    /// How many of [`Self::unlisted`] are lost, so that a backup alone brings them back: nothing says which they were, or the list
+    /// ends before them.
+    pub fn nameless(&self) -> u64 {
+        self.unlisted().saturating_sub(self.hidden())
+    }
+
     /// The hash of the list, which a yes to it names, or `None` where it is empty. The mark of a row says its
     /// change and its store as well, and that of an index its name, so the marks in their order are the whole list.
     pub fn shown(&self) -> Option<LossMark> {
