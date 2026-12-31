@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use hive_core::event::permission;
 use hive_core::event::rule::Done;
 
+use super::super::kept::as_all_moves_give;
 use super::super::waits::refused;
 use super::*;
 use crate::contract::{Entry, Scope};
@@ -98,7 +99,8 @@ fn forms(texts: &[Value], of: usize) -> Vec<(&'static str, Value)> {
     forms
 }
 
-/// Holds projections equal to a rebuild from the start of the log.
+/// Holds projections equal to a rebuild from the start of the log, and the state that is kept of each
+/// session to the one that all its moves give.
 pub(super) fn as_rebuilt(kept: &Followers, reader: &dyn Reader, when: &dyn Fn() -> String) {
     let mut rebuilt = followers(true);
     rebuilt.rebuild(reader).expect("the store in memory reads");
@@ -109,6 +111,8 @@ pub(super) fn as_rebuilt(kept: &Followers, reader: &dyn Reader, when: &dyn Fn() 
         when(),
         Unequal::Projections(differs)
     );
+    let (tree, activity, _) = of(kept);
+    as_all_moves_give(tree, activity, when);
 }
 
 /// Holds projections equal to those to which the events that stand came the other way round: what
@@ -304,6 +308,46 @@ fn asked_for() -> Data {
     .into()
 }
 
+/// Two sessions raise one item as a question, and the answer moves the one that raised it first. Where
+/// its raise comes again as no question, the answer moves the other session, whose state was kept.
+#[test]
+fn a_raise_that_comes_again_as_no_question_leaves_the_answer_to_the_other_session() {
+    let mut log = Log::new();
+    let ids = ["first", "second"].map(|name| log.by_hand(10, name));
+    let at = |ids: Ids| (ids.0, Some(ids.1), Some(ids.2));
+    ids.iter().for_each(|ids| log.turn(12, *ids));
+    let of_first = log.texts.len();
+    let item = raise(&mut log, 20, at(ids[0]), (1, NeedsYouKind::Question {}));
+    raise(&mut log, 30, at(ids[1]), (1, NeedsYouKind::Question {}));
+    answer(&mut log, 40, at(ids[0]), item);
+    let mut store = store();
+    let reader = store.reader();
+    let mut kept = followers(true);
+    store
+        .append(log.texts.clone())
+        .expect("the store in memory appends");
+    kept.catch_up(&reader).expect("the store in memory reads");
+    let states = |kept: &Followers| {
+        let (tree, activity, _) = of(kept);
+        let last = |ids: Ids| tree.states(ids.2, activity).last().map(|last| last.state);
+        ids.map(last)
+    };
+    as_rebuilt(&kept, &reader, &|| "the raises as they came".to_owned());
+    assert_eq!(states(&kept), [Some(State::Running), Some(State::Waiting)]);
+
+    let from = log.texts.len();
+    raise(&mut log, 20, at(ids[0]), (1, NeedsYouKind::Plan {}));
+    let (first, plan) = (value(&log.texts[of_first]), value(&log.texts[from]));
+    let mut again = with(&first, &plan, &["data"]);
+    again["at"] = moved(&again["at"], -1);
+    store
+        .append(vec![again.to_string()])
+        .expect("the store in memory appends");
+    kept.catch_up(&reader).expect("the store in memory reads");
+    as_rebuilt(&kept, &reader, &|| "the first raise as a plan".to_owned());
+    assert_eq!(states(&kept), [Some(State::Running), Some(State::Running)]);
+}
+
 /// The withdrawal of a question names another item when it comes again, and the refusal of a request is none then:
 /// neither leaves what its earlier text said.
 #[test]
@@ -332,6 +376,8 @@ fn what_closed_or_refused_and_comes_again_as_another_leaves_what_a_rebuild_gives
             .append(log.texts.clone())
             .expect("the store in memory appends");
         kept.catch_up(&reader).expect("the store in memory reads");
+        // The state is asked for, and so kept, before the first text comes again.
+        as_rebuilt(&kept, &reader, &|| format!("the first text of {kind}"));
         for (step, says) in (1_i64..).zip([other, first, other]) {
             let mut again = with(first, says, &["data"]);
             again["at"] = moved(&again["at"], -step);
