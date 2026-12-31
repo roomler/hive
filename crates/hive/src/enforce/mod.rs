@@ -35,6 +35,9 @@
 //! It fails open: where Hive cannot be reached the worker starts as the coordinator asked, as the
 //! page of the interceptor says of a rule that saves money.
 //!
+//! **While what some events of the log said is lost** the rule answers as ever, and the person is asked after the
+//! whole list ([`lost`]).
+//!
 //! **A call that runs a script** ([`SCRIPT`]) starts as many workers as the script asks for, each with
 //! no call of its own. A reached budget refuses the call, and an account that the project may not use
 //! refuses it or is said, as for a worker. Nothing else becomes of the call: no worker of it is placed
@@ -64,6 +67,7 @@ use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::value::{RawValue, to_raw_value};
 
 pub mod launch;
+pub mod lost;
 pub mod record;
 pub mod worker;
 

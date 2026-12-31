@@ -45,8 +45,12 @@
 //!   launch would have opened is not: the log holds no such run, and the refusal opens none.
 //! - **A launch that only waits** for money held for other work is no refusal of a budget, and nothing is
 //!   recorded of it.
+//! - **While what some events of the log said is lost**, one of them may have been a stop or a limit of the
+//!   person. So a launch is refused that does not carry the person's yes to that ([`not_known`]), at every level
+//!   and before anything else is asked of it. No yes is kept, and nothing is recorded of the refusal.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 
 use hive_core::cost::Money;
 use hive_core::event::budget::{BudgetWork, Reached};
@@ -316,6 +320,20 @@ impl NoLaunch {
             since: None,
         }
     }
+}
+
+/// The refusal of a launch that does not say that the person knows of the `events` events of the log whose content is
+/// lost.
+pub fn not_known(events: NonZeroU64) -> NoLaunch {
+    let lost = lost(events);
+    NoLaunch::saying(format!(
+        "{lost} So Hive launches nothing without your yes to that, for each launch anew. `hive steer launch` asks you for it at a terminal, and `--yes` does not give it."
+    ))
+}
+
+/// What the person reads of the `events` events of the log whose content is lost, before they say yes to a launch.
+pub fn lost(events: NonZeroU64) -> String {
+    super::lost::not_known(events, "yours")
 }
 
 /// A launch that is asked for.
