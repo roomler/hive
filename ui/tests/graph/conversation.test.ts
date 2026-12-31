@@ -27,7 +27,7 @@ const session = (id: string, agent: string, generation: number) => ({
   requests: 0,
   cost: { known: null, unknown: 0 },
 });
-const agent = (id: string, parent: string | null, hosting: string) => ({ agent: { id, name: id, parent, hosting }, started_at: "2030-01-04T21:30:00.000Z", tokens: { input: 0, output: 0, cache_read: 0, cache_write: [] } });
+const agent = (id: string, parent: string | null, hosting: string) => ({ agent: { id, name: id, parent, hosting }, started_at: "2030-01-04T21:30:00.000Z", time: { total: 0, model: 0, tools: 0, waiting: 0 }, tokens: { input: 0, output: 0, cache_read: 0, cache_write: [] } });
 const AGENTS = [agent("lead", null, "own_session"), agent("counter", "lead", "in_session")];
 
 /** The open card of an agent of a run of a lead with two sessions, and of a worker that it started in the

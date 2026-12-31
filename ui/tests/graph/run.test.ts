@@ -51,6 +51,20 @@ test("the open card says what it loaded", async () => {
   assert.match(html, /aria-pressed="true"[^>]*>#2 worker-a2</);
 });
 
+test("the open card says that the agent called no tool and loaded no skill only where that is known", async () => {
+  const loaded = await loadRun(answering(made()).api, "r1", "a2", [], null, null, all(), () => 0);
+  const none = [/It called no tool\./, /It called no tool of an MCP server\./, /It loaded no skill\./];
+  const unknown = [/Which tools it called is not known: the log holds no call of it\./, /Which tools of MCP servers it called is not known\./, /Which skills it loaded is not known\./];
+  for (const [tools_unknown, said, unsaid] of [[undefined, none, unknown], [false, none, unknown], [true, unknown, none]] as const) {
+    const view = loaded.tree.item.agents.find((one) => one.agent.id === "a2")!;
+    if (tools_unknown === undefined) delete view.time.tools_unknown;
+    else view.time.tools_unknown = tools_unknown;
+    const html = await renderer.render(VIEW, { kinds: [], loaded, zone: "UTC", card: "a2" });
+    for (const words of said) assert.match(html, words);
+    for (const words of unsaid) assert.doesNotMatch(html, words);
+  }
+});
+
 test("the run card, each agent card and a card of another kind say their words", async () => {
   const plan = { id: "plan:p1", kind: "plan", parent: "a1", at: "2026-03-02T09:30:00Z", ended: false, words: ["plan of the docs", "3 steps"], data: null };
   const kinds: CardKind[] = [{ name: "plan", load: async () => [plan], component: {} }];

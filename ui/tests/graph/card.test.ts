@@ -49,6 +49,19 @@ test("an agent card says its time and its parts: model, tools and waiting", () =
   assert.equal(finish.hosting, "own session");
 });
 
+test("an agent card says that the time of its tools is not known, and counts the rest as neither tools nor waiting", () => {
+  const tree = ep7();
+  const said = (time: object): string[] => {
+    const finish = tree.agents.find((view) => view.agent.name === "finish")!;
+    finish.time = { ...finish.time, ...time };
+    const card = cardsOf(tree, tree.run.run.started_at).find((one) => one.name === "finish")!;
+    return [card.duration, card.model, card.tools, card.waiting];
+  };
+  const rest = { tools: 0, waiting: 87 * 60_000 };
+  assert.deepEqual(said({ ...rest, tools_unknown: true }), ["2h41m", "model 1h14m", "tools not known", "other 1h27m"]);
+  assert.deepEqual(said({ ...rest, tools_unknown: false }), ["2h41m", "model 1h14m", "tools <1m", "waiting 1h27m"]);
+});
+
 test("the run card says its run time beside its agent time, and what started it", () => {
   const card = runCardOf(ep7().run, "UTC");
   assert.equal(card.name, "ep-7");

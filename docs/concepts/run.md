@@ -128,6 +128,8 @@ The time of tools of an agent is not known in two cases, and only where no call 
 
 What the model leaves of the total is then neither tools nor waiting, since nothing tells the two apart. An agent that a hook watched and that called no tool is no such case, nor is one whose calls were all refused: its time of tools is known to be nothing. Where some calls have a time and others have none, the time of tools is that of the calls that have one.
 
+The card of the execution graph says `tools not known` of such an agent too. In a session that was imported and then gone on with under the hooks, the time of tools is that of the part that the hooks saw. The lists of the open card hold that part alone as well, so its `It loaded no skill.` says nothing of the part before it.
+
 One case cannot be told. Where a hook saw the agent begin and the hooks after it were lost, as when no daemon ran, the calls after it are in no event. The time of tools of such an agent reads as known, and is nothing or too small.
 
 The end of a worker ends its time. Where a worker ended and is taken up again, its next request takes the time since the latest event of the session after that end, whatever its agent, and nothing where there is none. That event stands for what woke the worker, so where it is what woke it, the pause is none of its model. It is not always that, and then the number is wrong in one of two ways:

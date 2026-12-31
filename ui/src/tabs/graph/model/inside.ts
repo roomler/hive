@@ -173,6 +173,9 @@ export interface Lists {
   classes: ClassBlock[];
   servers: ServerLine[];
   skills: SkillLine[];
+  /** Whether nobody saw its calls, or the log holds the end of one alone, so that a list that is
+   * empty does not say that the agent called nothing or loaded nothing. */
+  unknown: boolean;
   /** Whether more events happened than the page of events holds, so that more skills may have
    * been loaded. */
   moreSkills: boolean;
@@ -273,7 +276,9 @@ export function timelineOf(tree: RunTree, agent: AgentId, events: readonly Event
 /** The lists of an agent from its uses, the page of events of its loads of skills (`skills`), and
  * the page of the starts of its sessions and the reports on them (`given`), with the times of day
  * in the zone of the installation beside the day of the answer `at`. `generations` gives the
- * generation of each session of the agent in the tree, by its id. */
+ * generation of each session of the agent in the tree, by its id. `unknown` says that the time of the
+ * agent's tools is not known (`tools_unknown` of its time): which tools it called and which skills it
+ * loaded, whose loads the hooks write as they write the calls, is not known then either. */
 export function listsOf(
   uses: Uses,
   skills: EventsRead,
@@ -281,6 +286,7 @@ export function listsOf(
   at: string,
   zone: string,
   generations: ReadonlyMap<string, number> = new Map(),
+  unknown = false,
 ): Lists {
   const classes: ClassBlock[] = [];
   const tools = new Map<string, Uses["tools"]>();
@@ -318,7 +324,7 @@ export function listsOf(
   const loaded = [...loads]
     .sort(([a, one], [b, other]) => one.first - other.first || (a < b ? -1 : a > b ? 1 : 0))
     .map(([skill, seen]): SkillLine => ({ skill, first: when(seen.first, now, zone), loads: `${seen.loads} ${seen.loads === 1 ? "load" : "loads"}` }));
-  return { classes, servers, skills: loaded, moreSkills: skills.more, ...givenOf(given.items, generations, now, zone), moreGiven: given.more };
+  return { classes, servers, skills: loaded, unknown, moreSkills: skills.more, ...givenOf(given.items, generations, now, zone), moreGiven: given.more };
 }
 
 /** What the reports on one start state, added. */

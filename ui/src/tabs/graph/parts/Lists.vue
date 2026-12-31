@@ -3,7 +3,8 @@ the sums of each class, the MCP servers that it called, and the skills that it l
 session was given is said from the reports `session.given` on its start, and a session of no report
 is named; where no session has one it is said as not recorded, and never as an empty list. Where the
 page of the starts and the reports was cut, it says that a session may have been given more, and
-never that what the agent was given is not recorded. -->
+never that what the agent was given is not recorded. Where the time of the agent's tools is not known,
+nobody saw its calls, so an empty list says that it is not known and never that there was none. -->
 <script setup lang="ts">
 import { GIVEN_NOT_RECORDED, type Lists } from "../model/inside.ts";
 
@@ -13,7 +14,7 @@ defineProps<{ lists: Lists }>();
 <template>
   <section class="used" aria-labelledby="inside-used">
     <h4 id="inside-used">What it used</h4>
-    <p v-if="lists.classes.length === 0" class="empty">It called no tool.</p>
+    <p v-if="lists.classes.length === 0" class="empty">{{ lists.unknown ? "Which tools it called is not known: the log holds no call of it." : "It called no tool." }}</p>
     <div v-else class="table" role="region" aria-label="Tools by class" tabindex="0">
       <table class="tools">
         <caption>
@@ -47,11 +48,12 @@ defineProps<{ lists: Lists }>();
     <ul v-if="lists.servers.length > 0" class="servers">
       <li v-for="line in lists.servers" :key="line.server">{{ line.server }}: {{ line.called }}</li>
     </ul>
-    <p v-else class="empty">It called no tool of an MCP server.</p>
+    <p v-else class="empty">{{ lists.unknown ? "Which tools of MCP servers it called is not known." : "It called no tool of an MCP server." }}</p>
     <h5>Skills</h5>
     <ul v-if="lists.skills.length > 0" class="skills">
       <li v-for="line in lists.skills" :key="line.skill">{{ line.skill }}: first at {{ line.first }}, {{ line.loads }}</li>
     </ul>
+    <p v-else-if="lists.unknown" class="empty">Which skills it loaded is not known.</p>
     <p v-else class="empty">It loaded no skill{{ lists.moreSkills ? " in the events read" : "" }}.</p>
     <p v-if="lists.moreSkills" class="more">More events of this agent happened than one page holds: it may have loaded more skills.</p>
   </section>
