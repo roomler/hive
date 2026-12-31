@@ -50,7 +50,6 @@
 //!   and before anything else is asked of it. No yes is kept, and nothing is recorded of the refusal.
 
 use std::collections::BTreeSet;
-use std::num::NonZeroU64;
 
 use hive_core::cost::Money;
 use hive_core::event::budget::{BudgetWork, Reached};
@@ -71,6 +70,7 @@ use hive_router::enforce::{
 use hive_router::rules::Rules;
 use hive_router::rules::ways::Why;
 
+use super::lost::Unknown;
 use super::record::{self, Refusal, limits_of};
 use super::worker::{
     About, Apart, Reader, amounts, apart, check, not_loaded, not_named, nowhere, of,
@@ -322,18 +322,17 @@ impl NoLaunch {
     }
 }
 
-/// The refusal of a launch that does not say that the person knows of the `events` events of the log whose content is
-/// lost.
-pub fn not_known(events: NonZeroU64) -> NoLaunch {
-    let lost = lost(events);
+/// The refusal of a launch that does not say that the person knows of what is lost of the log.
+pub fn not_known(what: Unknown) -> NoLaunch {
+    let lost = lost(what);
     NoLaunch::saying(format!(
-        "{lost} So Hive launches nothing without your yes to that, for each launch anew. `hive steer launch` asks you for it at a terminal, and `--yes` does not give it."
+        "{lost} Until then Hive launches nothing without your yes, for each launch anew. `hive steer launch` asks you for it at a terminal, and `--yes` does not give it."
     ))
 }
 
-/// What the person reads of the `events` events of the log whose content is lost, before they say yes to a launch.
-pub fn lost(events: NonZeroU64) -> String {
-    super::lost::not_known(events, "yours")
+/// What the person reads of the events of the log that are lost, before they say yes to a launch.
+pub fn lost(what: Unknown) -> String {
+    super::lost::not_known(what, "yours")
 }
 
 /// A launch that is asked for.

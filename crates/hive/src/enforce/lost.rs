@@ -15,46 +15,100 @@
 //!
 //! Whether the person said yes in the session already is the daemon's to know (`crate::daemon::placing::lost`).
 
-use std::num::NonZeroU64;
+use std::num::NonZeroU32;
 
 use hive_rules::contract::{Answer, Can, Go};
 use hive_rules::list::record;
 
 use super::NAME;
+use crate::daemon::placing::lost::Told;
 
-/// What nobody knows any more where the content of `events` events of the log is lost, in one sentence with the
-/// command that names them. `of` is whose stop or limit one of them may have been.
-pub(super) fn not_known(events: NonZeroU64, of: &str) -> String {
-    match events.get() {
-        1 => format!(
-            "What one event of Hive's log said is lost, and it may have been a stop or a limit of {of} (`hive db check` names it)."
-        ),
-        events => format!(
-            "What {events} events of Hive's log said is lost, and a stop or a limit of {of} may be among them (`hive db check` names them)."
-        ),
+/// What waits for the word of the person: lost events, and indexes of the store of which nothing says whether an event is
+/// lost with one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Unknown {
+    events: u64,
+    indexes: u64,
+}
+
+impl From<NonZeroU32> for Unknown {
+    /// So many lost events, and no index.
+    fn from(events: NonZeroU32) -> Self {
+        Self {
+            events: events.get().into(),
+            indexes: 0,
+        }
     }
 }
 
-/// What the person reads where they are asked about a worker, since what `events` events of the log said is lost.
-/// The coordinator reads it where nobody is asked.
-pub fn question(events: NonZeroU64) -> String {
-    let lost = not_known(events, "the person");
+impl From<Told> for Unknown {
+    fn from(told: Told) -> Self {
+        Self {
+            events: told.events(),
+            indexes: told.indexes(),
+        }
+    }
+}
+
+/// What nobody knows any more where the content of events of the log is lost, in one sentence with the
+/// command that names them, and in another the command that shows what ends the waiting: the word of the person at that
+/// command, a start or a backup. `of` is whose stop or limit one of them may have been, and at whose terminal that
+/// command takes a word.
+///
+/// An index that does not agree with the log is what a loss of power leaves, mostly with no event lost. So it is told as
+/// that and never as a lost event.
+pub(super) fn not_known(what: Unknown, of: &str) -> String {
+    let lost = match what.events {
+        0 => None,
+        1 => Some(format!(
+            "What one event of Hive's log said is lost, and it may have been a stop or a limit of {of} (`hive db check` names it)."
+        )),
+        events => Some(format!(
+            "What {events} events of Hive's log said is lost, and a stop or a limit of {of} may be among them (`hive db check` names them)."
+        )),
+    };
+    let served =
+        "Every event that the log holds is served, and nothing says whether one more is missing.";
+    let indexes = match what.indexes {
+        0 => None,
+        1 => Some(format!(
+            "An index of Hive's store does not agree with the log, as after the power went. {served}"
+        )),
+        indexes => Some(format!(
+            "{indexes} indexes of Hive's store do not agree with the log, as after the power went. {served}"
+        )),
+    };
+    let ends = match lost {
+        Some(_) => "shows what is lost and what ends this",
+        None => "shows more of it and ends this with a yes",
+    };
+    let said: Vec<String> = lost.into_iter().chain(indexes).collect();
     format!(
-        "{lost} So no worker of this session starts before the person says yes to one. After that Hive does not ask about it again in this session, unless more is lost."
+        "{} `hive db accept`, at a terminal of {of}, {ends}.",
+        said.join(" ")
+    )
+}
+
+/// What the person reads where they are asked about a worker, since events of the log are lost or an index does not agree
+/// with it. The coordinator reads it where nobody is asked.
+pub fn question(what: Unknown) -> String {
+    let lost = not_known(what, "the person");
+    format!(
+        "{lost} Until then no worker of this session starts before the person says yes to one. After that Hive does not ask about it again in this session, unless more is lost."
     )
 }
 
 /// Asks the person about a call that starts workers, to which the list gave `answer` at a point that lets an answer
-/// do what `can` says: the question for `events`, and then `more`, what else they have to know before they say yes.
+/// do what `can` says: the question for `what` waits, and then `more`, what else they have to know before they say yes.
 /// It gives what the router asked for by that, for the record, or `None` where a rule refused the call or holds it
 /// already. Whether the person is asked is what the answer says then.
 pub fn asks(
     answer: &mut Answer,
     can: Can,
-    events: NonZeroU64,
+    what: Unknown,
     more: &[String],
 ) -> Option<record::Asked> {
-    let mut words = question(events);
+    let mut words = question(what);
     for more in more {
         words.push(' ');
         words.push_str(more);
@@ -95,10 +149,36 @@ pub fn asks(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     use super::*;
 
-    fn number(events: u64) -> NonZeroU64 {
-        NonZeroU64::new(events).unwrap_or_else(|| panic!("a number"))
+    fn number(events: u32) -> Unknown {
+        let events = NonZeroU32::new(events).unwrap_or_else(|| panic!("a number"));
+        events.into()
+    }
+
+    /// An index that does not agree with the log is told as that and as no lost event, beside those that are lost and alone.
+    #[test]
+    fn an_index_that_does_not_agree_is_told_as_no_lost_event() {
+        // The daemon counts an index as one of those that wait.
+        let of = |events: u64, indexes: u64| {
+            let all = NonZeroU64::new(events + indexes).unwrap_or_else(|| panic!("a number"));
+            question(Told::new(all, indexes).into())
+        };
+        let one = of(0, 1);
+        let begins = "An index of Hive's store does not agree with the log, as after the power went. Every event that the log holds is served, and nothing says whether one more is missing. `hive db accept`, at a terminal of the person, shows more of it and ends this with a yes. Until then no worker";
+        assert!(one.starts_with(begins), "{one}");
+        assert!(!one.contains("said is lost"), "{one}");
+        assert!(of(0, 2).starts_with("2 indexes of Hive's store do not agree"));
+        let both = of(1, 1);
+        assert!(both.starts_with("What one event of Hive's log said is lost"));
+        let after = "names it). An index of Hive's store does not agree with the log";
+        assert!(both.contains(after), "{both}");
+        assert!(
+            both.contains("shows what is lost and what ends this"),
+            "{both}"
+        );
     }
 
     fn answer(go: Go) -> Answer {
@@ -122,6 +202,7 @@ mod tests {
             assert!(words.starts_with(says), "{words}");
             for says in [
                 "`hive db check`",
+                "`hive db accept`, at a terminal of the person, shows what is lost and what ends this. Until then no worker",
                 "a limit of the person",
                 "before the person says yes to one",
                 "not ask about it again in this session, unless more is lost",
