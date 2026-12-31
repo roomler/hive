@@ -691,9 +691,10 @@ fn a_session_that_was_to_stop_and_whose_harness_runs_may_still_start() {
     assert!(run_ends(&daemon).is_empty(), "its harness runs");
     assert!(never_started(&daemon).is_empty(), "{}", daemon.diagnosed());
     refuses_a_line(&folder);
-    daemon.within("its run ends once its harness is gone", || {
+    // The line of the log is written behind the end of the run.
+    daemon.within("its run ends, and the log says so", || {
         looks_on(&clock, 1);
-        !run_ends(&daemon).is_empty()
+        !run_ends(&daemon).is_empty() && !never_started(&daemon).is_empty()
     });
     assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted]);
     assert_eq!(never_started(&daemon).len(), 1, "{}", daemon.diagnosed());
