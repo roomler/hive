@@ -30,7 +30,7 @@ const PLANTED: &str = "planted_value_01";
 /// The types whose text is none from outside: an id, a hash, a time, or a word that a closed list
 /// names, which the schema calls by its words. A field of another type is read with a value in it, by
 /// the test, and masked.
-const CLOSED: [&str; 27] = [
+const CLOSED: [&str; 28] = [
     "AccountFingerprint",
     "AccountId",
     "AgentId",
@@ -52,6 +52,7 @@ const CLOSED: [&str; 27] = [
     "RunId",
     "SessionId",
     "TaskId",
+    "TextHash",
     "TimerId",
     "Timestamp",
     "TurnId",
@@ -61,7 +62,7 @@ const CLOSED: [&str; 27] = [
 ];
 
 /// The kinds that Hive alone writes, whose source is no word from outside.
-const BY_HIVE: [&str; 25] = [
+const BY_HIVE: [&str; 26] = [
     "agent.review_finished",
     "agent.review_started",
     "agent.worker_allowed",
@@ -76,6 +77,7 @@ const BY_HIVE: [&str; 25] = [
     "run.paused",
     "run.resumed",
     "run.stopping",
+    "session.instructed",
     "steer.switched",
     "template.confirmed",
     "timer.cancelled",
