@@ -599,6 +599,10 @@ impl DamagedRows {
             .filter(|((_, log), index)| Some(*log) != **index)
             .map(|((name, log), index)| (name, met.hides(log, *index)))
             .collect();
+        // What the check of the opening found stays until the index is made anew, whatever this read finds.
+        for index in met.stopped.clone() {
+            met.indexes.entry(index).or_insert(1);
+        }
         met.unlooked.clear();
         met.stays = false;
         met.log = (!met.indexes.is_empty()).then(|| Log {
@@ -608,10 +612,6 @@ impl DamagedRows {
             lost,
             counted,
         });
-        // What the check of the opening found stays until the index is made anew, whatever this read finds.
-        for index in met.stopped.clone() {
-            met.indexes.entry(index).or_insert(1);
-        }
         met.is_compared = true;
         Ok(())
     }

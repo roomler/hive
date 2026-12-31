@@ -1,17 +1,20 @@
-//! An event that the store counts and the log does not give, of which neither the table nor `changes` says anything any more:
-//! the indexes that still name it say which one it is, and a person can let it go.
+//! An event that the store counts and the log does not give. `changes` may name it, or the note of the change that it left, or
+//! an index alone: whatever does says which one it is, and a person can let it go.
 
 use core::ops::Range;
+use std::collections::BTreeSet;
+use std::sync::atomic::AtomicBool;
 
 use hive_testkit::runner::home::Home;
 use rusqlite::Connection;
 
 use super::signs::{PAGE, file_of, whole};
-use super::tests::{Hurt, again, by_a_word, id_at, opened, stops_at_once, texts};
+use super::tests::{Harm, Hurt, again, by_a_word, id_at, opened, stops_at_once, texts};
 use super::*;
 use crate::contract::{Appended, Writer as _};
 use crate::sqlite::SqliteStore;
-use crate::sqlite::indexes::{Disagrees, Index};
+use crate::sqlite::indexes::{self, Disagrees, Index};
+use crate::sqlite::seek::steps;
 
 /// Each index with its name in the schema.
 const NAMES: [(Index, &str); 4] = [
@@ -35,11 +38,16 @@ fn of_events() -> (Home, Vec<String>) {
 
 /// Where the page of an index stands in the closed file. Each is one page.
 fn page_of(home: &Home, index: Index) -> Range<usize> {
+    let named = NAMES.into_iter().find(|(of, _)| *of == index);
+    page_named(home, named.expect("it is one of four").1)
+}
+
+/// The same of any index or table whose rows stand in the order of a key.
+fn page_named(home: &Home, name: &str) -> Range<usize> {
     let connection = Connection::open(file_of(home)).expect("the file opens");
-    let (_, name) = (NAMES.into_iter().find(|(of, _)| *of == index)).expect("it is one of four");
     let root = "SELECT rootpage FROM sqlite_schema WHERE name = ?1";
     let root = connection.query_row(root, [name], |row| row.get::<_, i64>(0));
-    let root = usize::try_from(root.expect("the index is there")).expect("a page");
+    let root = usize::try_from(root.expect("it is there")).expect("a page");
     connection.close().expect("it closes");
     let page = (root - 1) * PAGE..root * PAGE;
     let bytes = std::fs::read(file_of(home)).expect("the file reads");
@@ -63,7 +71,11 @@ fn changes_but(home: &Home, sql: &str, kept: &[Index]) {
 
 /// The page of an index is again as it was in an older file of the store.
 fn comes_back(home: &Home, before: &[u8], index: Index) {
-    let page = page_of(home, index);
+    has_page(home, before, page_of(home, index));
+}
+
+/// A page of the file is again as it was in an older file of the store.
+fn has_page(home: &Home, before: &[u8], page: Range<usize>) {
     let mut after = std::fs::read(file_of(home)).expect("the file reads");
     after[page.clone()].copy_from_slice(&before[page]);
     std::fs::write(file_of(home), &after).expect("the file is written");
@@ -327,13 +339,11 @@ fn a_row_of_moved_without_a_change_ends_no_start() {
             has_zeros_in_moved(&home, zeros.clone());
             for _ in 0..2 {
                 let (store, named, missing, disagree) = start(&home);
-                // Nothing says any more that an event left the change 50, and `changes` names it.
-                let of = if held == 64 { vec![50] } else { vec![] };
+                // The newer row says that its event left the change 50, and the index alone names the change 40.
+                let is_lost = held == 64;
+                let of = if is_lost { vec![40] } else { vec![] };
                 assert_eq!((named, missing), (of, 0), "{what}");
-                assert!(
-                    !disagree.is_empty(),
-                    "{what}: the index names the change 40"
-                );
+                assert_eq!(disagree.is_empty(), is_lost, "{what}: {disagree:?}");
                 store.close().expect("the store closes");
             }
         }
@@ -348,13 +358,9 @@ const CHANGE_OF_THE_HEAD: Range<usize> = 2..3;
 
 /// The head of the only row of `moved` holds zeros in some places.
 fn has_zeros_in_moved(home: &Home, zeros: Range<usize>) {
-    let connection = Connection::open(file_of(home)).expect("the file opens");
-    let root = "SELECT rootpage FROM sqlite_schema WHERE name = 'moved'";
-    let root = connection.query_row(root, [], |row| row.get::<_, i64>(0));
-    let root = usize::try_from(root.expect("the table is there")).expect("a page");
-    connection.close().expect("it closes");
+    let page = page_named(home, "moved");
     let mut bytes = std::fs::read(file_of(home)).expect("the file reads");
-    let page = &mut bytes[(root - 1) * PAGE..root * PAGE];
+    let page = &mut bytes[page];
     assert_eq!(
         (page[0], page[3], page[4]),
         (10, 0, 1),
@@ -374,4 +380,247 @@ fn has_zeros_in_moved(home: &Home, zeros: Range<usize>) {
     let none = connection.query_row(none, [], |row| row.get::<_, i64>(0));
     assert_eq!(none.expect("it reads"), 1, "the row has no change");
     connection.close().expect("it closes");
+}
+
+/// An event came again, and of that write only what `moved` says of the change that it left reached the disk, with the row that
+/// went from there. The store counts the event, no row holds it, and an index names the change that it left. That is the lost
+/// one, and one word ends it, whether the index says its id or another thing of it.
+#[test]
+fn an_event_whose_newer_row_is_lost_is_named_by_the_change_that_it_left() {
+    for kept in [
+        &[Index::Kinds][..],
+        &[Index::Ids],
+        &[Index::Kinds, Index::Runs, Index::Ids],
+    ] {
+        let what = format!("{kept:?}");
+        let (home, texts) = of_events();
+        let id = id_at(&texts, 40).simple();
+        let sql = format!(
+            "INSERT INTO moved (id, change) VALUES (x'{id}', 40); DELETE FROM events WHERE change = 40;"
+        );
+        changes_but(&home, &sql, kept);
+        for _ in 0..2 {
+            let (store, named, missing, disagree) = start(&home);
+            assert_eq!((named, missing, disagree), (vec![40], 0, vec![]), "{what}");
+            assert_eq!(store.damaged_rows().count(), 1, "{what}");
+            store.close().expect("the store closes");
+        }
+        let (mut store, ..) = start(&home);
+        by_a_word(&mut store).unwrap_or_else(|error| panic!("{what}: {error}"));
+        store.close().expect("the store closes");
+        is_whole(&home, 63, &what);
+        let connection = Connection::open(file_of(&home)).expect("the file opens");
+        let notes = "SELECT count(*) FROM moved WHERE change = 40";
+        let notes = connection.query_row(notes, [], |row| row.get::<_, i64>(0));
+        assert_eq!(
+            notes.expect("it reads"),
+            1,
+            "{what}: one note of the change"
+        );
+        connection.close().expect("it closes");
+        let mut store = opened(&home).expect("the store opens");
+        let made = store.append(vec![texts[39].clone()]).expect("it is taken");
+        assert!(matches!(made[..], [Appended::New(_)]), "{what}: {made:?}");
+        store.close().expect("the store closes");
+        is_whole(&home, 64, &what);
+    }
+}
+
+/// After a stop that was not clean, the check of the opening finds an index with fewer entries than the table has rows, and the
+/// read of the whole log finds no difference: what the index lacks is the entry of a row that does not read. A person who was
+/// shown both lets the index be made anew, and the row alone counts from then on.
+#[test]
+fn an_index_that_the_opening_alone_finds_is_made_anew_by_a_word() {
+    let (home, texts) = of_events();
+    let before = std::fs::read(file_of(&home)).expect("the file reads");
+    let mut store = opened(&home).expect("the store opens");
+    store.append(vec![texts[64].clone()]).expect("it is taken");
+    Harm::Cut.done(&store.connection, 65);
+    store.close().expect("the store closes");
+    comes_back(&home, &before, Index::Kinds);
+    stops_at_once(&file_of(&home));
+    for _ in 0..2 {
+        let (store, _, _, disagree) = start(&home);
+        let of: Vec<Index> = disagree.into_iter().map(Disagrees::index).collect();
+        assert_eq!(of, [Index::Kinds]);
+        store.close().expect("the store closes");
+    }
+    let (mut store, ..) = start(&home);
+    by_a_word(&mut store).expect("a person said so");
+    store.close().expect("the store closes");
+    for _ in 0..2 {
+        let (store, named, missing, disagree) = start(&home);
+        assert_eq!((named, missing, disagree), (vec![], 0, vec![]));
+        let rows = store.damaged_rows();
+        assert_eq!((rows.count(), rows.indexes()), (1, vec![]));
+        store.close().expect("the store closes");
+    }
+}
+
+/// The table alone lost a row, with its entry in each index. As many changes stand in `changes` as the store holds events, so
+/// their number says nothing, and one of them has no row. That is the event that is missing.
+#[test]
+fn an_event_that_is_missing_is_the_one_that_its_change_alone_names() {
+    for is_clean in [true, false] {
+        let (home, _) = of_events();
+        changes_but(&home, "DELETE FROM events WHERE change = 40;", &[]);
+        if !is_clean {
+            stops_at_once(&file_of(&home));
+        }
+        for _ in 0..2 {
+            let (store, named, missing, disagree) = start(&home);
+            assert_eq!(
+                (named, missing, disagree),
+                (vec![40], 0, vec![]),
+                "clean {is_clean}"
+            );
+            assert_eq!(store.damaged_rows().count(), 1, "clean {is_clean}");
+            store.close().expect("the store closes");
+        }
+    }
+}
+
+/// Events came again, so `changes` names many changes with no row. A start of a store that misses
+/// nothing asks for none of them, and none is named. Where an event is missing they are asked for, and the lost one alone is named.
+#[test]
+fn a_store_that_misses_nothing_is_not_asked_for_its_changes() {
+    let (home, texts) = of_events();
+    let mut store = opened(&home).expect("the store opens");
+    for change in [5, 20, 30, 50] {
+        store
+            .append(again(&texts[change]).to_vec())
+            .expect("it is taken");
+    }
+    store.close().expect("the store closes");
+    let asked = |home: &Home| {
+        let store = opened(home).expect("the store opens");
+        let mut held = indexes::Held::default();
+        let events = whole(&store);
+        events.iter().for_each(|event| held.take(event));
+        let sums = indexes::sums(&store.connection, held.unread(), &AtomicBool::new(false));
+        let sums = sums.expect("they read").expect("nothing stops it");
+        let missing = 64 - events.len() as u64;
+        steps::taken();
+        let told = indexes::told(&store.connection, &held, &sums, &BTreeSet::new(), missing);
+        let named = told
+            .expect("it reads")
+            .named
+            .into_iter()
+            .map(NonZeroU64::get);
+        let named: Vec<u64> = named.collect();
+        store.close().expect("the store closes");
+        (named, steps::taken() > 0)
+    };
+    assert_eq!(asked(&home), (vec![], false));
+    let (store, named, missing, disagree) = start(&home);
+    assert_eq!((named, missing, disagree), (vec![], 0, vec![]));
+    store.close().expect("the store closes");
+    changes_but(&home, "DELETE FROM events WHERE change = 40;", &[]);
+    assert_eq!(asked(&home), (vec![40], true));
+}
+
+/// A person let an event go, and a disk took the change from the note of that. An index that names a change without a row asks
+/// for those notes too, and no start ends by it.
+#[test]
+fn a_note_of_what_was_let_go_without_a_change_ends_no_start() {
+    let (home, texts) = of_events();
+    let id = id_at(&texts, 40).simple();
+    let sql = format!(
+        "INSERT INTO moved (id, change) VALUES (x'{id}', 40); {} UPDATE store SET held = 63;",
+        goes(&[40])
+    );
+    changes_but(&home, &sql, &[Index::Kinds]);
+    has_zeros_in_moved(&home, CHANGE_OF_THE_HEAD);
+    for _ in 0..2 {
+        let (store, named, missing, disagree) = start(&home);
+        assert_eq!((named, missing), (vec![], 0));
+        assert!(!disagree.is_empty(), "the index names the change 40");
+        store.close().expect("the store closes");
+    }
+}
+
+/// A closed store of 64 events, of which the one of the change 50 came again, with the change of its newer row.
+fn of_one_that_came_again() -> (Home, u64) {
+    let (home, texts) = of_events();
+    let mut store = opened(&home).expect("the store opens");
+    store
+        .append(again(&texts[49]).to_vec())
+        .expect("it is taken");
+    let events = whole(&store);
+    let newer = events.last().expect("it holds events").position.change();
+    store.close().expect("the store closes");
+    (home, newer.get())
+}
+
+/// An event came again, and of that write the note of the change that it left did not reach the disk, and neither may have the
+/// entry of the row in the index of what came again. Its newer row did and says that change, so nothing is lost and nothing
+/// counts. Where another event is lost, that one alone is named.
+#[test]
+fn an_event_that_came_again_is_not_lost_with_the_note_of_it() {
+    for (is_clean, has_its_entry) in [(true, true), (false, true), (true, false)] {
+        let what = format!("clean {is_clean}, in the index {has_its_entry}");
+        let (home, _) = of_events();
+        let before = std::fs::read(file_of(&home)).expect("the file reads");
+        drop(home);
+        let (home, _) = of_one_that_came_again();
+        changes_but(&home, "DELETE FROM moved;", &[]);
+        if !has_its_entry {
+            has_page(&home, &before, page_named(&home, "events_again"));
+        }
+        if !is_clean {
+            stops_at_once(&file_of(&home));
+        }
+        is_whole(&home, 64, &what);
+        changes_but(&home, "DELETE FROM events WHERE change = 40;", &[]);
+        names_the_change_40(&home, &what);
+    }
+}
+
+/// The table lost a row, and a disk changed the number in another one, so that this says that its event left that change first.
+/// It explains nothing where the store has a note of the change that its event left. Where there is none, as of an event that
+/// never came again, no check holds the number: then the event that is missing counts still, by the number of the store. A row
+/// that does not read says no change.
+#[test]
+fn a_row_whose_first_change_is_another_explains_no_lost_event() {
+    let gone = "DELETE FROM events WHERE change = 40;";
+    for held in [64, 63] {
+        let gone = format!("{gone} UPDATE store SET held = {held};");
+
+        let (home, _) = of_events();
+        let sql = format!("{gone} UPDATE events SET first = 40 WHERE change = 60;");
+        changes_but(&home, &sql, &[]);
+        for _ in 0..2 {
+            let (store, named, missing, _) = start(&home);
+            assert_eq!(
+                (named, missing),
+                (vec![], held - 63),
+                "no note, {held} held"
+            );
+            store.close().expect("the store closes");
+        }
+
+        let (home, newer) = of_one_that_came_again();
+        let sql = format!("{gone} UPDATE events SET first = 40 WHERE change = {newer};");
+        changes_but(&home, &sql, &[]);
+        names_the_change_40(&home, &format!("one with a note, {held} held"));
+    }
+
+    // The note is lost, and the row that would say it does not read.
+    let (home, newer) = of_one_that_came_again();
+    changes_but(&home, "DELETE FROM moved;", &[]);
+    let connection = Connection::open(file_of(&home)).expect("the file opens");
+    Harm::Cut.done(&connection, newer);
+    connection.close().expect("it closes");
+    let (store, named, missing, _) = start(&home);
+    assert_eq!((named, missing), (vec![50], 0), "a row that does not read");
+    store.close().expect("the store closes");
+}
+
+/// The event of the change 40 counts as a lost one, and no other.
+fn names_the_change_40(home: &Home, what: &str) {
+    for _ in 0..2 {
+        let (store, named, missing, _) = start(home);
+        assert_eq!((named, missing), (vec![40], 0), "{what}");
+        store.close().expect("the store closes");
+    }
 }

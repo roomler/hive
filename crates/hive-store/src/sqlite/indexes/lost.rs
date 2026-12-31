@@ -8,13 +8,15 @@
 //!
 //! - **An event that is named.** The table holds no row of a change, and nothing says that the event left it: `moved` holds
 //!   each change at which an event stood that came again since, and a roll-up says from which change to which it removed some.
+//!   Where that note alone is lost, the row of the event says which change it left first ([`LEFT_FIRST`]).
 //!   `changes` names such a change. Such an event counts as a row that the table lost
 //!   (`NotRead::Lost`), and what the indexes still name of it stands in the text for it.
 //! - **An event that the store counts and that indexes alone name.** An index alone says of no event that it is lost. Where the
 //!   log gives fewer events than the store says it holds, the index is not alone: as many events as are missing are lost, and the
 //!   changes that indexes name, with no row and nothing that explains them, are taken for them, no more than are missing. Those that
 //!   the most indexes name come first, and then the newest. None of them lies behind the last change of the store, as its
-//!   number counts none of those. They count in the place of the missing ones, so that a person is shown each and can let it go. Of an event of which the number alone is left there is nothing to show.
+//!   number counts none of those. An event may have left such a change as it came again, and no row holds it any more, nor
+//!   did a roll-up take it: its newer row is the lost one then, and the change that it left is all that says so. They count in the place of the missing ones, so that a person is shown each and can let it go. Of an event of which the number alone is left there is nothing to show.
 //! - **An index that has more entries than the log,** where no such event explains it, as where one leaf of it is again as
 //!   it was before SQLite made two of it, **or an entry that no row says**, as one behind the last change of the store or one
 //!   at the change of another event. Whether an event is lost, nobody can say ([`Disagrees::More`]).
@@ -60,8 +62,9 @@ const REMOVED: &str = "SELECT coalesce((SELECT at FROM latest WHERE least <= ?1 
 const IS_A_CHANGE: &str = "SELECT EXISTS (SELECT 1 FROM changes WHERE change = ?1)";
 
 /// The changes of the lost events that left the log by a person's word ([`leave`]). Any other event of `moved` stands in the
-/// table since, or a roll-up removed it.
-const LET_GO: &str = "SELECT change FROM moved WHERE typeof(change) = 'integer' AND id NOT IN (SELECT id FROM events NOT INDEXED) AND id NOT IN (SELECT id FROM removed)";
+/// table since, or a roll-up removed it. The ids of the table are taken as an expression (`+id`): of a bare column SQLite asks
+/// the index of the ids, which may name one that the table lost, although `NOT INDEXED` stands there.
+const LET_GO: &str = "SELECT change FROM moved WHERE typeof(change) = 'integer' AND id NOT IN (SELECT +id FROM events NOT INDEXED) AND id NOT IN (SELECT id FROM removed)";
 
 /// An index that does not agree with the log, where nothing says which event is lost, or whether one is.
 ///
@@ -167,12 +170,14 @@ pub(in crate::sqlite) fn told(
 ) -> rusqlite::Result<Told> {
     let mut told = Told::default();
     let mut look = Look::new(connection, log.unread())?;
-    if connection.query_row(HOLDS_MORE, [], |row| row.get(0))? {
+    // Where an event is missing, `changes` may be all that names it, though as many stand there as the store says.
+    if missing > 0 || connection.query_row(HOLDS_MORE, [], |row| row.get(0))? {
         look.at_the_changes()?;
     }
     let differ = log.differ(sums).map(|index| Ok((index, look.at(index)?)));
     let differ: Vec<(Index, Named)> = differ.collect::<rusqlite::Result<_>>()?;
-    let counted = look.counted(differ.iter().map(|(_, named)| &named.alone), missing)?;
+    let names = differ.iter().map(|(_, named)| &named.alone | &named.left);
+    let counted = look.counted(names.collect(), missing)?;
     for (index, named) in differ {
         let Some((entries, sum)) = more(index, log, sums) else {
             told.disagree.insert(Disagrees::Unread { index });
@@ -229,7 +234,7 @@ pub(in crate::sqlite) struct Leaves {
 /// Notes in the transaction of the caller that the lost events left the log, as an event does that comes again: `moved` holds
 /// at which change each stood, so that `changes` names none of them any more, and the store no longer says that it holds
 /// those that it `counted`. Of one that `changes` does not name `moved` holds nothing, as each of its changes has one there
-/// ([`HOLDS_MORE`]): the indexes alone named it, and they are made anew.
+/// ([`HOLDS_MORE`]): the indexes alone named it, and they are made anew. One that it holds already stays as it is.
 pub(super) fn leave(
     connection: &Connection,
     lost: &[Leaves],
@@ -249,11 +254,19 @@ pub(super) fn leave(
     Ok(())
 }
 
-/// The place that an id left, where `changes` names it.
-const LEAVES: &str = "INSERT OR IGNORE INTO moved (id, change, run, session) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM changes WHERE change = ?2)";
+/// The place that an id left, where `changes` names it and `moved` does not.
+const LEAVES: &str = "INSERT OR IGNORE INTO moved (id, change, run, session) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM changes WHERE change = ?2) AND NOT EXISTS (SELECT 1 FROM moved WHERE change = ?2)";
 
 /// The changes that events left as they came again. A row of which a disk took the head holds none, and says nothing.
 const LEFT: &str = "SELECT change FROM moved WHERE typeof(change) = 'integer'";
+
+/// The rows of the events that came again, each with its id and the change that it says its event left first. They are asked of
+/// the table, as a page of `events_again` from before that write names none of them.
+const LEFT_FIRST: &str = "SELECT e.change, e.first, e.id FROM events e NOT INDEXED WHERE typeof(e.first) = 'integer' AND typeof(e.id) = 'blob' AND e.first < e.change";
+
+/// Whether `moved` holds a note of an event from before a change. Of a note without a change SQLite says that it is one, so its
+/// type is asked for as well.
+const HAS_A_NOTE: &str = "SELECT EXISTS (SELECT 1 FROM moved WHERE id = ?1 AND change < ?2 AND typeof(change) = 'integer')";
 
 /// The last change of the store.
 const LAST: &str = "SELECT last FROM store WHERE one = 1";
@@ -268,6 +281,9 @@ struct Named {
     /// The changes up to the last one of the store of which nothing else says anything: no row holds them, no event left them
     /// and `changes` does not name them.
     alone: BTreeSet<i64>,
+    /// Those of `changes` that events left of which no row and no roll-up says anything since: a person let them go, or they
+    /// came again and the newer row is lost.
+    left: BTreeSet<i64>,
     /// Whether one is of none of these.
     others: bool,
 }
@@ -303,15 +319,49 @@ impl<'a> Look<'a> {
         let earlier = match &self.earlier {
             Some(earlier) => earlier,
             None => {
-                let mut moved = self.connection.prepare(LEFT)?;
-                let moved = moved.query_map([], |row| row.get(0))?;
-                (self.earlier).insert(moved.collect::<rusqlite::Result<_>>()?)
+                let earlier = self.left()?;
+                self.earlier.insert(earlier)
             }
         };
         if earlier.contains(&change) {
             return Ok(true);
         }
         self.removed.query_row([change], |row| row.get(0))
+    }
+
+    /// The changes that events left as they came again: those that `moved` holds, and where it holds no note of an event, the one
+    /// that its row says. No check holds that number of a row. So it says nothing beside a note of its event, and an event that is
+    /// missing counts by the number of the store whatever a row says. A row that does not read says none, and neither does one
+    /// behind a page that SQLite refuses.
+    fn left(&self) -> rusqlite::Result<BTreeSet<i64>> {
+        let mut moved = self.connection.prepare(LEFT)?;
+        let moved = moved.query_map([], |row| row.get(0))?;
+        let mut left = moved.collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        let mut has_a_note = self.connection.prepare(HAS_A_NOTE)?;
+        let mut rows = self.connection.prepare(LEFT_FIRST)?;
+        let mut rows = rows.query([])?;
+        loop {
+            let row = match rows.next() {
+                Err(error) if seek::refused(&error) => return Ok(left),
+                row => row?,
+            };
+            let Some(row) = row else {
+                return Ok(left);
+            };
+            let (change, id): (i64, Vec<u8>) = (row.get(0)?, row.get(2)?);
+            if self.is_unread(change) {
+                continue;
+            }
+            let noted = has_a_note.query_row(params![id, change], |row| row.get(0));
+            // A note that SQLite refuses says no change.
+            let noted = match noted {
+                Err(error) if seek::refused(&error) => false,
+                noted => noted?,
+            };
+            if !noted {
+                left.insert(row.get(1)?);
+            }
+        }
     }
 
     /// Whether a person said that the lost event of a change may go. Where SQLite refuses a page of the table, nobody knows.
@@ -337,6 +387,8 @@ impl<'a> Look<'a> {
         let mut without = Vec::new();
         let mut changes = self.connection.prepare(WITHOUT_A_ROW)?;
         for change in changes.query_map([], |row| row.get(0))? {
+            #[cfg(test)]
+            seek::steps::passed();
             without.push(change?);
         }
         for change in without {
@@ -371,12 +423,12 @@ impl<'a> Look<'a> {
         let last: i64 = connection.query_row(LAST, [], |row| row.get(0))?;
         let mut named = BTreeSet::new();
         let mut alone = BTreeSet::new();
-        let (mut let_go, mut others) = (0, false);
+        let (mut left, mut others) = (BTreeSet::new(), false);
         for (change, has_a_row) in entries {
             if has_a_row {
                 others = true;
             } else if self.is_let_go(change)? {
-                let_go += 1;
+                left.insert(change);
             } else if self.is_explained(change)? {
                 others = true;
             } else if is_a_change.query_row([change], |row| row.get(0))? {
@@ -387,34 +439,31 @@ impl<'a> Look<'a> {
                 others = true;
             }
         }
-        let changes = i64::try_from(named.len() + let_go).unwrap_or(i64::MAX);
+        let changes = i64::try_from(named.len() + left.len()).unwrap_or(i64::MAX);
         self.found.extend(named);
         Ok(Named {
             changes,
             alone,
+            left,
             others,
         })
     }
 
-    /// The changes of the events that the store counts and that indexes name `alone`: as many as are `missing` beside those
+    /// The changes of the events that the store counts, of those that each index `names`: as many as are `missing` beside those
     /// found, first those that the most indexes name, and then the newest.
-    fn counted<'i>(
-        &self,
-        alone: impl Iterator<Item = &'i BTreeSet<i64>>,
-        missing: u64,
-    ) -> rusqlite::Result<BTreeSet<i64>> {
+    fn counted(&self, names: Vec<BTreeSet<i64>>, missing: u64) -> rusqlite::Result<BTreeSet<i64>> {
         let missing = usize::try_from(missing).unwrap_or(usize::MAX);
         let missing = missing.saturating_sub(self.lost(&self.found)?.len());
         if missing == 0 {
             return Ok(BTreeSet::new());
         }
-        let mut names = BTreeMap::<i64, usize>::new();
-        for change in alone.flatten() {
-            *names.entry(*change).or_default() += 1;
+        let mut times = BTreeMap::<i64, usize>::new();
+        for change in names.into_iter().flatten() {
+            *times.entry(change).or_default() += 1;
         }
-        let lost = self.lost(&names.keys().copied().collect())?;
+        let lost = self.lost(&times.keys().copied().collect())?;
         let mut lost: Vec<(usize, i64)> = (lost.into_iter())
-            .map(|change| (names[&change], change))
+            .map(|change| (times[&change], change))
             .collect();
         lost.sort_unstable_by(|a, b| b.cmp(a));
         lost.truncate(missing);

@@ -877,7 +877,16 @@ fn an_event_that_no_row_holds_is_missing_from_the_log() {
     read(|at| reader.read(&Scope::All, at, limit(7)).expect("it reads"));
     assert_eq!(count.count(), 0, "a page alone does not say it");
     assert_eq!((whole(&hurt), count.count(), count.unknown()), (62, 2, 2));
-    assert_eq!(count.rows(), [], "nothing says which they are");
+    let named = count
+        .rows()
+        .into_iter()
+        .map(|row| (row.change.get(), row.why));
+    let named: Vec<_> = named.collect();
+    assert_eq!(
+        named,
+        [(3, NotRead::Lost), (40, NotRead::Lost)],
+        "their changes say which they are"
+    );
 }
 
 /// Another store that took the text that stands for a damaged row, as from an export, takes the event

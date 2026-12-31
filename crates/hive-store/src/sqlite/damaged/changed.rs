@@ -649,6 +649,10 @@ fn a_changed_row_is_found_in_a_table_out_of_order() {
     let events = read_on(|at| ahead.read(&Scope::All, at, limit(10)));
     assert_eq!(events.expect("it reads").len(), 63);
     let rows = hurt.store.damaged_rows();
-    assert_eq!(whys(&rows), [(AT, NotRead::OtherColumns)]);
+    // No read gives the event of the row that lost its change, and the list of the checks names that change.
+    assert_eq!(
+        whys(&rows),
+        [(20, NotRead::Lost), (AT, NotRead::OtherColumns)]
+    );
     assert_eq!((rows.unknown(), missed(&rows)), (2, 0));
 }
