@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::cli::client::Client;
+use crate::cli::words::Streams;
 use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::kept;
 use crate::daemon::listen::{Config, serve, start};
@@ -173,7 +174,15 @@ fn a_daemon_over_damaged_rows_starts_and_serves_every_event_of_the_log() {
     let into = other.folder().join(FILE);
     let (mut said, mut errors) = (Vec::new(), Vec::new());
     let words = ["backup", into.to_str().expect("the name is UTF-8")];
-    let code = super::run(home.folder(), &words, &mut said, &mut errors);
+    let code = super::run(
+        home.folder(),
+        &words,
+        &mut Streams {
+            input: &mut std::io::empty(),
+            output: &mut said,
+            errors: &mut errors,
+        },
+    );
     let errors = String::from_utf8(errors).expect("the errors are UTF-8");
     assert_eq!(code, ExitCode::SUCCESS, "{errors}");
     assert_eq!(
@@ -190,7 +199,15 @@ fn a_daemon_over_damaged_rows_starts_and_serves_every_event_of_the_log() {
     serving.join().expect("the thread of the daemon ends");
     // The events that the start wrote came after the damage, and the rows are as they were.
     let (mut said, mut errors) = (Vec::new(), Vec::new());
-    let code = super::run(home.folder(), &["check"], &mut said, &mut errors);
+    let code = super::run(
+        home.folder(),
+        &["check"],
+        &mut Streams {
+            input: &mut std::io::empty(),
+            output: &mut said,
+            errors: &mut errors,
+        },
+    );
     let said = String::from_utf8(said).expect("the output is UTF-8");
     assert_eq!(code, ExitCode::FAILURE, "{said}");
     assert!(said.contains("\n4 rows of the log do not read: "), "{said}");

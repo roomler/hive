@@ -340,10 +340,10 @@ const DB: Command = Command {
     words: &[
         Word {
             name: "<what>",
-            value: Value::OneOf(&["check", "backup"]),
+            value: Value::OneOf(&["check", "backup", "accept"]),
             many: false,
             required: true,
-            about: "check reads the whole database and says what is wrong; backup copies it into <file>.",
+            about: "check says what is wrong; backup copies it into <file>; accept takes your word on lost events.",
         },
         Word {
             name: "<file>",
@@ -453,7 +453,7 @@ fn check(home: &Path, words: &[&str], streams: &mut Streams<'_>) -> ExitCode {
 
 /// `hive db` with the words after `db`.
 fn db(home: &Path, words: &[&str], streams: &mut Streams<'_>) -> ExitCode {
-    db::run(home, words, streams.output, streams.errors)
+    db::run(home, words, streams)
 }
 
 /// `hive daemon` with the words after `daemon`.
