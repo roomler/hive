@@ -487,6 +487,10 @@ fn two_reports_on_a_session_are_taken_together() {
 
 /// What is told as unused where one session of enough made these calls and loads.
 fn after(given: [&[&str]; 3], uses: &[Use]) -> Vec<Gift> {
+    unused(&sets_after(given, uses))
+}
+
+fn sets_after(given: [&[&str]; 3], uses: &[Use]) -> Vec<RoleSet> {
     let mut log = Log::new();
     enough(&mut log, 1, None, &given.map(list));
     for one in uses {
@@ -497,7 +501,7 @@ fn after(given: [&[&str]; 3], uses: &[Use]) -> Vec<Gift> {
             Use::Loads(id, skill) => log.loaded_as((1, 1), Some(id), skill),
         }
     }
-    unused(&log.sets(0).of_roles())
+    log.sets(0).of_roles()
 }
 
 /// One use of a session.
@@ -691,9 +695,19 @@ fn each_doubt_about_a_use_is_a_use() {
             own.to_vec(),
         ),
         (
-            "a tool of nobody knows whom that is not in the list",
-            vec![Call("post", None)],
-            [&press_and_tracker[..], &own].concat(),
+            "a tool that is not in the list and has no class",
+            vec![Call("TodoWrite", None)],
+            own.to_vec(),
+        ),
+        (
+            "a tool that waits for servers and reads none",
+            vec![Call("WaitForMcpServers", None)],
+            own.to_vec(),
+        ),
+        (
+            "a tool that the harness gave the name of a server without its class",
+            vec![Call("shop__other__post", None)],
+            press_and_tracker.to_vec(),
         ),
         (
             "a skill without what the harness puts before it",
@@ -754,10 +768,181 @@ fn each_doubt_about_a_use_is_a_use() {
     }
 }
 
+/// What a doubt held back is counted, and the doubt is named: nothing told is not nothing unused.
+#[test]
+fn a_role_says_what_a_doubt_held_back_and_which_doubt() {
+    use Use::{Call, Load, Loads, Wants};
+    let given: [&[&str]; 3] = [
+        &[
+            "Edit",
+            "Skill",
+            "mcp__shop-press__post",
+            "mcp__tracker__find",
+        ],
+        &["shop-press", "tracker"],
+        &["deploy", "review"],
+    ];
+    let held = |uses: &[Use]| {
+        let sets = sets_after(given, uses);
+        let [set] = sets.as_slice() else {
+            panic!("one role: {sets:?}");
+        };
+        (set.unused.len(), set.held.clone())
+    };
+    let by = |things: u64, by: &[Doubt]| Held {
+        things,
+        by: by.iter().cloned().collect(),
+    };
+    let named = |name: &str| Doubt::Tool(name.to_owned());
+    assert_eq!(held(&[]), (6, Held::default()));
+    assert_eq!(held(&[Call("Edit", None)]), (5, Held::default()));
+    // The tool that loads skills was used, and four things may have been.
+    let wants = [Wants(Some("toolu_1"))];
+    assert_eq!(held(&wants), (1, by(4, &[Doubt::Wanted])));
+    // What was used for sure is held back by nothing.
+    let and_used = [
+        Wants(Some("toolu_1")),
+        Call("mcp__tracker__find", None),
+        Load("review"),
+    ];
+    assert_eq!(held(&and_used), (1, by(2, &[Doubt::Wanted])));
+    let resolved = [Wants(Some("toolu_1")), Loads("toolu_1", "deploy")];
+    assert_eq!(held(&resolved), (4, Held::default()));
+    // One thing is counted once, whatever holds it back.
+    let several = [
+        Call("mcp__other__post", None),
+        Call("ReadMcpResourceTool", None),
+        Load("other:draft"),
+        Call("TodoWrite", None),
+    ];
+    let doubts = [
+        Doubt::Resources,
+        Doubt::Skill("other:draft".to_owned()),
+        named("TodoWrite"),
+        named("mcp__other__post"),
+    ];
+    // Nothing is left to tell, and the role is there all the same.
+    assert_eq!(held(&several), (0, by(6, &doubts)));
+
+    // What too few sessions were given would not be told, so nothing holds it back.
+    let mut log = Log::new();
+    enough(&mut log, 1, None, &given.map(list));
+    let more = [json!(null), list(&["notes"]), json!(null)];
+    some(&mut log, 21..22, None, &more);
+    log.called((1, 1), "mcp__other__post", None);
+    assert_eq!(
+        log.sets(0).of_roles()[0].held,
+        by(2, &[named("mcp__other__post")])
+    );
+    // For the finder of what nobody uses, what may have been used was.
+    let carried = log.sets(0).carried();
+    let used = |gift: Gift| {
+        carried
+            .iter()
+            .find(|one| one.gift == gift)
+            .map(|one| one.used)
+    };
+    assert_eq!(used(server("tracker")), Some(1));
+    assert_eq!(used(tool("Edit")), Some(0));
+    let mut few = Log::new();
+    some(&mut few, 1..3, None, &given.map(list));
+    few.called((1, 1), "mcp__other__post", None);
+    assert_eq!(few.sets(0).of_roles(), []);
+}
+
+/// What another project was given says nothing of a use in this one.
+#[test]
+fn a_use_is_held_against_what_its_own_project_was_given() {
+    let mut log = Log::new();
+    enough(
+        &mut log,
+        1,
+        None,
+        &[list(&["Edit"]), list(&["tracker"]), json!(null)],
+    );
+    log.run_of(2);
+    let given = [json!(null), list(&["press"]), json!(null)];
+    enough(&mut log, 101, None, &given);
+    log.called((101, 101), "mcp__tracker__find", None);
+    let sets = log.sets(0).of_roles();
+    let of = sets.iter().find(|set| set.project.to_string() == made(2));
+    let of = of.expect("the second project");
+    let doubt = Doubt::Tool("mcp__tracker__find".to_owned());
+    assert_eq!((of.unused.len(), of.held.things), (0, 1));
+    assert_eq!(of.held.by, BTreeSet::from([doubt]));
+}
+
+/// Where no list names the servers, a doubt about them holds back their tools.
+#[test]
+fn a_doubt_about_servers_holds_back_the_tools_of_those_that_no_list_names() {
+    use Use::{Load, Wants};
+    let given: [&[&str]; 3] = [&["Edit", "Skill", "mcp__tracker__find"], &[], &[]];
+    let (edit, loads) = (tool("Edit"), tool("Skill"));
+    let all = [edit.clone(), loads.clone(), tool("mcp__tracker__find")];
+    assert_eq!(after(given, &[]), all);
+    assert_eq!(after(given, &[Wants(None)]), [tool("Edit")]);
+    assert_eq!(after(given, &[Load("other:draft")]), [edit, loads]);
+    // One that names no server may be one of none.
+    assert_eq!(after(given, &[Load("draft")]), all);
+}
+
+/// The name of a server in a list and in the name of a tool may differ in its case and in its signs.
+#[test]
+fn a_server_is_known_by_its_letters() {
+    let given: [&[&str]; 3] = [&["mcp__Shop_Press__post"], &["shop-press"], &[]];
+    let press = server("shop-press");
+    assert!(after(given, &[]).contains(&press));
+    let called = [Use::Call("mcp__Shop_Press__post", None)];
+    assert!(!after(given, &called).contains(&press));
+}
+
+#[test]
+fn two_skills_that_share_the_last_part_of_their_names_are_two() {
+    let given: [&[&str]; 3] = [&[], &[], &["books:deploy", "shop:deploy"]];
+    let left = after(given, &[Use::Load("shop:deploy")]);
+    assert_eq!(left, [skill("books:deploy")]);
+    // By the last part alone it may be either.
+    assert_eq!(after(given, &[Use::Load("deploy")]), []);
+}
+
+/// One source lists the tools of a session, and another its servers. The order of the two says nothing.
+#[test]
+fn a_server_brought_no_tool_where_any_report_lists_the_tools() {
+    for (first, second) in [("hive", "hook"), ("hook", "hive")] {
+        let mut log = Log::new();
+        // The reports of a session are read in no order, so of many sessions either is the last one of enough.
+        for n in 1..=3 * SESSIONS_AT_LEAST as usize {
+            log.agent(n, None, None);
+            let start = log.session(n, n, 1, None);
+            let of = (Some(n), Some(n));
+            let tools = [list(&["Edit"]), json!(null), json!(null)];
+            log.reported(&start, of, first, tools);
+            let servers = [json!(null), list(&["notes"]), json!(null)];
+            log.reported(&start, of, second, servers);
+            log.asked(n, n);
+        }
+        assert_eq!(unused(&log.sets(0).of_roles()), [tool("Edit")], "{first}");
+    }
+}
+
+/// The hook that writes the load may know less of where it stands than the call does.
+#[test]
+fn a_load_at_another_place_of_the_agent_ends_the_doubt_of_its_call() {
+    let mut log = Log::new();
+    enough(&mut log, 1, None, &full());
+    log.agent(50, None, Some(1));
+    log.called_as((50, 1), Some("toolu_1"), "Skill", None);
+    assert!(log.sets(0).of_roles()[0].held.things > 0);
+    log.loaded_as((1, 1), Some("toolu_1"), "deploy");
+    let sets = log.sets(0).of_roles();
+    assert!(!sets[0].held.by.contains(&Doubt::Wanted), "{sets:?}");
+    assert!(unused(&sets).contains(&skill("review")));
+}
+
 #[test]
 fn an_event_that_this_build_cannot_read_is_a_use_of_everything() {
     for kind in ["tool.called", "skill.loaded"] {
-        // Its session, its run and nothing of it are known, and how many of three runs are told then.
+        // Its session, its run and nothing of it are known, and of how many of three runs something is told then.
         for (of, has_run, told) in [
             ((Some(1), Some(1)), true, 2),
             ((None, Some(1)), true, 2),
@@ -774,7 +959,12 @@ fn an_event_that_this_build_cannot_read_is_a_use_of_everything() {
             assert_eq!(log.sets(0).of_roles().len(), 3);
             log.unread(kind, of, has_run);
             let sets = log.sets(0).of_roles();
-            assert_eq!(sets.len(), told, "{kind} {of:?} {has_run}: {sets:?}");
+            let of_all = sets.iter().filter(|set| !set.unused.is_empty());
+            assert_eq!(of_all.count(), told, "{kind} {of:?} {has_run}: {sets:?}");
+            let held = sets
+                .iter()
+                .filter(|set| set.held.by.contains(&Doubt::Unread));
+            assert_eq!(held.count(), 3 - told, "{kind} {of:?} {has_run}: {sets:?}");
         }
     }
     // A request that it cannot read is a request.

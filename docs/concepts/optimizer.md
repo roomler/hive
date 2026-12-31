@@ -96,8 +96,10 @@ Each doubt counts as a use, since a person takes a server away on the word of th
 
 - A worker inside the session of another uses what that one was given.
 - A server is used where one of its tools was called or one of its skills was loaded. Its name is compared by the letters and digits alone, as the harness writes it in another way in the names of its tools. A server whose name has none is told never.
-- A call or a load that names nothing which a session of the project was given counts as a use of all that it may have been: of every tool, of every server or of every skill. So does a call for a skill that no load follows, and one that reads the resources of servers without saying of which.
+- A call or a load that names nothing which a session of the project was given counts as a use of all that it may have been: of every skill, of every server with its tools, or, where its name is that of no server's tool, of every tool of the harness. So does a call for a skill that no load follows, and one that reads the resources of servers without saying of which.
 - An event of a call or a load that this version of Hive cannot read counts as a use of everything.
+
+One such use in one session can hold back every server and every skill of a role. So with what a role never used comes how many things a doubt held back, and which use it was: where nothing is told, that is not yet to say that nothing is unused.
 
 Three things it does not see. Look at them before you take a thing away:
 

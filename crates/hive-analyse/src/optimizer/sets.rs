@@ -12,7 +12,9 @@
 //!
 //! A person may take it away on the word of this module, so each doubt counts as a use. What was called and
 //! loaded is laid to what the sessions of the project were given ([`laid`]), and a use that names none of that
-//! counts as a use of everything that it may have been.
+//! counts as a use of everything that it may have been. One such use can hide all servers and all skills of a role,
+//! so what a role is told says as well how much a doubt held back and which doubt it was ([`Held`]): nothing told
+//! is not the same as nothing unused.
 //!
 //! - **A worker hosted in the session of another** has what that one was given, so its calls and its
 //!   loads are uses of the agent whose session it is. They are never uses of its own role, since no
@@ -26,7 +28,9 @@
 //!   only the letters and digits of the two are compared. One without any is told never.
 //! - **A server is used** by a call of a tool of it, by a load of a skill of it, which the harness names
 //!   `<server>:<skill>`, and by a call that reads the resources of servers, which names none and so counts
-//!   for each.
+//!   for each. The harness has a tool of its own for that, with `Mcp` and `Resource` in its name.
+//! - **A tool that no list names** is one of a server where its name or its class says so, as the names of the
+//!   tools of each server do. Any other is one of the harness's own, so it says nothing of the servers.
 //! - **The tool that starts a worker** has two names, one in the list and one in the calls.
 //! - **The name of a skill** may come with what the harness puts before it, or without. A call for a skill
 //!   that no load follows wanted some skill, and nobody can say which.
@@ -90,22 +94,11 @@ const LOADS: &str = "Skill";
 /// Where an event of a use stands: its run, its agent and its session, as far as it says them.
 type Place = (Option<RunId>, Option<AgentId>, Option<SessionId>);
 
-/// Whose tool was called, as the class of the call says it.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Of {
-    /// The harness's own.
-    Harness,
-    /// One of this server.
-    Server(String),
-    /// The call says it of nobody.
-    Nobody,
-}
-
 /// What was called and loaded at one place.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 struct Used {
-    /// The tools that were called, each with whose it is.
-    tools: BTreeSet<(String, Of)>,
+    /// The tools that were called, each with the server that the class of the call names.
+    tools: BTreeSet<(String, Option<String>)>,
     /// The skills that were loaded.
     skills: BTreeSet<String>,
     /// The calls for a skill, by the harness's id of the call where it gave one.
@@ -153,6 +146,55 @@ pub struct RoleSet {
     pub sessions: u64,
     /// What none of those that were given it used, the servers before the skills before the tools.
     pub unused: Vec<Needless>,
+    /// What is not among them since it may have been used.
+    pub held: Held,
+}
+
+/// What nobody was seen to use and is not told, since a use that names nothing which was given may have been one
+/// of it.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Held {
+    /// How many things.
+    pub things: u64,
+    /// What may have been a use of one of them.
+    pub by: BTreeSet<Doubt>,
+}
+
+/// A use that nobody can lay to what was given.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Doubt {
+    /// An event of a use that this build cannot read.
+    Unread,
+    /// A call for a skill that no load follows, as one that was refused.
+    Wanted,
+    /// A call that reads what servers hold, and names none.
+    Resources,
+    /// The load of a skill of this name, which no list names.
+    Skill(String),
+    /// A call of a tool of this name, where no list names it or no list names its server.
+    Tool(String),
+}
+
+/// The sorts of things of which a use may have been one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct Sorts {
+    /// The tools of the harness.
+    own: bool,
+    servers: bool,
+    /// The tools of servers.
+    theirs: bool,
+    skills: bool,
+}
+
+impl Sorts {
+    fn takes(self, gift: &Gift) -> bool {
+        match gift {
+            Gift::Tool(name) if is_of_a_server(name) => self.theirs,
+            Gift::Tool(_) => self.own,
+            Gift::Server(_) => self.servers,
+            Gift::Skill(_) => self.skills,
+        }
+    }
 }
 
 /// One thing that a role was given and never used.
@@ -180,9 +222,17 @@ struct Told<'a> {
     gifts: BTreeMap<&'a Gift, u64>,
     /// The tools that it was given of servers that the sessions of the project were given.
     of_servers: BTreeSet<&'a Gift>,
-    /// What it used, or may have, of what the sessions of the project were given.
+    /// What it used of what the sessions of the project were given.
     used: BTreeSet<&'a Gift>,
+    /// What it may have used of that, by each doubt.
+    doubts: BTreeMap<Doubt, BTreeSet<&'a Gift>>,
     requests: u64,
+}
+
+impl Told<'_> {
+    fn may_have_used(&self, gift: &Gift) -> bool {
+        self.used.contains(gift) || self.doubts.values().any(|held| held.contains(gift))
+    }
 }
 
 /// Who answers for each use.
@@ -342,6 +392,7 @@ impl Sets {
                 gifts.retain(|gift, tools| {
                     !(has_tools && *tools == 0 && matches!(gift, Gift::Server(_)))
                 });
+                let (used, doubts) = laid(uses.chain(&borne.all).copied(), things);
                 Some(Told {
                     project,
                     of: match &worker.role {
@@ -352,7 +403,8 @@ impl Sets {
                     role: worker.role.as_ref(),
                     gifts,
                     of_servers,
-                    used: laid(uses.chain(&borne.all).copied(), things),
+                    used,
+                    doubts,
                     requests: by.into_iter().flatten().sum(),
                 })
             });
@@ -367,11 +419,13 @@ impl Sets {
         for one in &told {
             // One that made no request says nothing but by what it used.
             let given = one.gifts.keys().filter(|_| one.requests > 0);
-            let given: BTreeSet<&Gift> = given.chain(&one.used).copied().collect();
+            let used = one.used.iter().chain(one.doubts.values().flatten());
+            let used: BTreeSet<&Gift> = used.copied().collect();
+            let given: BTreeSet<&Gift> = given.chain(&used).copied().collect();
             for gift in given {
                 let count = counts.entry((one.project, gift)).or_default();
                 count.0 += 1;
-                count.1 += u64::from(one.used.contains(gift));
+                count.1 += u64::from(used.contains(gift));
             }
         }
         let carried = counts.into_iter();
@@ -385,8 +439,8 @@ impl Sets {
             .collect()
     }
 
-    /// What each role was given and never used, where enough of its sessions were given it. A role with
-    /// nothing of it is left out.
+    /// What each role was given and never used, where enough of its sessions were given it, and what a
+    /// doubt held back. A role with neither is left out.
     pub fn of_roles(&self) -> Vec<RoleSet> {
         let told = self.told();
         let mut roles: BTreeMap<(ProjectId, &str), Vec<&Told<'_>>> = BTreeMap::new();
@@ -398,6 +452,7 @@ impl Sets {
                 .flat_map(|one| one.gifts.keys())
                 .copied()
                 .collect();
+            let mut held = Held::default();
             let unused = gifts.into_iter().filter_map(|gift| {
                 let is_told = sessions
                     .iter()
@@ -408,16 +463,27 @@ impl Sets {
                 let asked = sessions.iter().filter(|one| one.requests > 0);
                 let with = asked.filter_map(|one| Some((one.requests, *one.gifts.get(gift)?)));
                 let with: Vec<(u64, u64)> = with.collect();
+                if (with.len() as u64) < SESSIONS_AT_LEAST {
+                    return None;
+                }
+                let doubts = sessions.iter().flat_map(|one| &one.doubts);
+                let doubts = doubts.filter(|(_, held)| held.contains(gift));
+                let mut doubts = doubts.map(|(doubt, _)| doubt.clone()).peekable();
+                if doubts.peek().is_some() {
+                    held.things += 1;
+                    held.by.extend(doubts);
+                    return None;
+                }
                 let others = roles
                     .iter()
                     .filter(|(role, _)| role.0 == *project && role.1 != *of);
                 let mut others = others.flat_map(|(_, sessions)| sessions);
-                (with.len() as u64 >= SESSIONS_AT_LEAST).then(|| Needless {
+                Some(Needless {
                     gift: gift.clone(),
                     sessions: with.len() as u64,
                     requests: with.iter().map(|(requests, _)| requests).sum(),
                     tools: with.iter().map(|(_, tools)| *tools).max().unwrap_or(0),
-                    elsewhere: others.any(|one| one.used.contains(gift)),
+                    elsewhere: others.any(|one| one.may_have_used(gift)),
                 })
             });
             let mut unused: Vec<Needless> = unused.collect();
@@ -426,11 +492,12 @@ impl Sets {
                 Gift::Skill(_) => 1,
                 Gift::Tool(_) => 2,
             });
-            (!unused.is_empty()).then(|| RoleSet {
+            (!unused.is_empty() || held.things > 0).then(|| RoleSet {
                 project: *project,
                 role: sessions.first().and_then(|one| one.role.cloned()),
                 sessions: sessions.iter().filter(|one| one.requests > 0).count() as u64,
                 unused,
+                held,
             })
         });
         sets.collect()
@@ -438,34 +505,52 @@ impl Sets {
 }
 
 /// What a session used of what the sessions of its project were given, since its own list may come before its
-/// servers are there. A use that names none of it counts as a use of everything that it may have been: a tool
-/// may be one of a server or bear another name in the list, and a skill may be one of a server.
-fn laid<'a>(uses: impl Iterator<Item = &'a Used>, things: &Things<'a>) -> BTreeSet<&'a Gift> {
+/// servers are there, and what it may have used of that: a use that names none of it is a doubt, and holds back
+/// everything that it may have been.
+fn laid<'a>(
+    uses: impl Iterator<Item = &'a Used>,
+    things: &Things<'a>,
+) -> (BTreeSet<&'a Gift>, BTreeMap<Doubt, BTreeSet<&'a Gift>>) {
     let uses: Vec<&Used> = uses.collect();
-    if uses.iter().any(|one| one.is_unread) {
-        return things.all.clone();
-    }
-    let mut used = BTreeSet::new();
-    // What may have been used of each sort, the tools of servers apart from those of the harness.
-    let (mut all_tools, mut all_servers, mut all_theirs, mut all_skills) =
-        (false, false, false, false);
+    // One without a letter that could be compared is told never.
+    let nameless = things.all.iter();
+    let nameless =
+        nameless.filter(|gift| matches!(gift, Gift::Server(name) if letters(name).is_empty()));
+    let mut used: BTreeSet<&Gift> = nameless.copied().collect();
+    let mut doubts: BTreeMap<Doubt, Sorts> = BTreeMap::new();
     let calls: BTreeSet<_> = uses.iter().flat_map(|one| &one.tools).collect();
-    for (tool, of) in calls {
+    for (tool, server) in calls {
         let mut keys = servers_of(tool);
-        if let Of::Server(name) = of {
-            keys.push(letters(name));
-        }
+        keys.extend(server.as_deref().map(letters));
         let (servers, tools) = (things.servers(&keys), things.tools(tool));
-        let (no_server, no_tool) = (servers.is_empty(), tools.is_empty());
+        let (no_server, is_listed) = (servers.is_empty(), !tools.is_empty());
         used.extend(servers.into_iter().chain(tools));
-        // The harness names the tools of servers so, and has the word in the names of those that read
-        // what servers hold.
-        let is_of_one = matches!(of, Of::Server(_)) || tool.starts_with("mcp__");
-        let is_of_some = is_of_one || tool.to_ascii_lowercase().contains("mcp");
-        all_tools |= no_server && no_tool && !is_of_one;
-        all_servers |= no_server && (is_of_some || no_tool && *of == Of::Nobody);
-        // One that the list names is no other, also where the list names no server.
-        all_theirs |= no_server && is_of_some && (no_tool || !is_of_one);
+        if !no_server {
+            continue;
+        }
+        if server.is_some() || is_of_a_server(tool) {
+            // One that the list names is no other tool, and its server may be any.
+            let sorts = Sorts {
+                servers: true,
+                theirs: !is_listed,
+                ..Sorts::default()
+            };
+            doubts.insert(Doubt::Tool(tool.clone()), sorts);
+        } else if reads_resources(tool) {
+            let sorts = Sorts {
+                own: !is_listed,
+                servers: true,
+                theirs: true,
+                skills: false,
+            };
+            doubts.insert(Doubt::Resources, sorts);
+        } else if !is_listed {
+            let own = Sorts {
+                own: true,
+                ..Sorts::default()
+            };
+            doubts.insert(Doubt::Tool(tool.clone()), own);
+        }
     }
     for skill in uses.iter().flat_map(|one| &one.skills) {
         let before = skill.match_indices(':').map(|(at, _)| at);
@@ -476,24 +561,54 @@ fn laid<'a>(uses: impl Iterator<Item = &'a Used>, things: &Things<'a>) -> BTreeS
             .iter()
             .filter(|gift| matches!(gift, Gift::Skill(name) if is_same_skill(name, skill)));
         named.extend(skills.copied());
-        let is_any = named.is_empty();
-        let is_theirs = is_any && !before.is_empty();
-        all_skills |= is_any;
-        (all_servers, all_theirs) = (all_servers || is_theirs, all_theirs || is_theirs);
+        if named.is_empty() {
+            let may_be_theirs = !before.is_empty();
+            let sorts = Sorts {
+                own: false,
+                servers: may_be_theirs,
+                theirs: may_be_theirs,
+                skills: true,
+            };
+            doubts.insert(Doubt::Skill(skill.clone()), sorts);
+        }
         used.extend(named);
     }
     let loaded: BTreeSet<&ExternalId> = uses.iter().flat_map(|one| &one.loaded).collect();
     let mut wanted = uses.iter().flat_map(|one| &one.wanted);
     if wanted.any(|call| call.as_ref().is_none_or(|call| !loaded.contains(call))) {
-        (all_skills, all_servers, all_theirs) = (true, true, true);
+        let sorts = Sorts {
+            own: false,
+            servers: true,
+            theirs: true,
+            skills: true,
+        };
+        doubts.insert(Doubt::Wanted, sorts);
     }
-    let may_be = things.all.iter().filter(|gift| match gift {
-        Gift::Tool(name) => all_tools || all_theirs && !servers_of(name).is_empty(),
-        Gift::Server(name) => all_servers || letters(name).is_empty(),
-        Gift::Skill(_) => all_skills,
+    if uses.iter().any(|one| one.is_unread) {
+        let all = Sorts {
+            own: true,
+            servers: true,
+            theirs: true,
+            skills: true,
+        };
+        doubts.insert(Doubt::Unread, all);
+    }
+    let held = doubts.into_iter().map(|(doubt, sorts)| {
+        let held = things.all.iter().filter(|gift| sorts.takes(gift));
+        (doubt, held.copied().collect())
     });
-    used.extend(may_be.copied());
-    used
+    (used, held.collect())
+}
+
+/// Whether a tool is one of a server, as the harness writes the names of all of them.
+fn is_of_a_server(tool: &str) -> bool {
+    tool.starts_with("mcp__") || !servers_of(tool).is_empty()
+}
+
+/// Whether a tool of the harness reads or lists what servers hold.
+fn reads_resources(tool: &str) -> bool {
+    let name = tool.to_ascii_lowercase();
+    name.contains("mcp") && name.contains("resource")
 }
 
 /// Whether two names are of one skill, where one of them may lack what the harness puts before it.
@@ -617,12 +732,12 @@ impl Projection for Sets {
                 if call.tool.as_str() == LOADS {
                     used.wanted.insert(call.harness_id.clone());
                 }
-                let of = match &call.class {
-                    Some(ToolClass::Connector(name)) => Of::Server(name.to_string()),
-                    Some(_) => Of::Harness,
-                    None => Of::Nobody,
+                let server = match &call.class {
+                    Some(ToolClass::Connector(name)) => Some(name.to_string()),
+                    _ => None,
                 };
-                used.tools.insert((call.tool.reported().into_owned(), of));
+                used.tools
+                    .insert((call.tool.reported().into_owned(), server));
             }
             (Data::SkillLoaded(skill), ..) => {
                 let used = self.used.entry(place).or_default();
