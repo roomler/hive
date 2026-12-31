@@ -25,9 +25,16 @@ use std::thread::{self, Scope, ScopedJoinHandle};
 use hive_core::event::ReadEvent;
 use hive_core::id::{ProjectId, RunId};
 use hive_core::name::RunName;
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, Row};
+use serde_json::value::RawValue;
+use uuid::Uuid;
 
 use super::ahead::{Starts, Threads};
-use super::append;
+use super::damaged::{self, NotRead};
+use super::seek::{self, At, Found};
+use super::{append, read};
+use crate::contract::StoreId;
 
 /// The bytes of the texts that wait for a thread or were decoded and not taken yet, from which on no
 /// further part is read.
@@ -40,9 +47,74 @@ const NAME: &str = "hive-reread";
 #[derive(Debug)]
 pub(super) struct Held {
     pub change: i64,
-    /// Whether the build before could not read it.
+    /// Whether the build before could not read it, as its row says.
     pub unread: bool,
-    pub text: String,
+    /// The id of its row.
+    pub id: Option<Uuid>,
+    /// The first change of that id.
+    pub first: Option<i64>,
+    pub text: Result<String, NotRead>,
+}
+
+impl Held {
+    /// The row that [`read::REREAD`] selects.
+    fn of(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            change: row.get(0)?,
+            text: damaged::text_of(row, 1)?,
+            unread: row.get_ref(2)? == ValueRef::Integer(1),
+            id: damaged::id_of(row, 3)?,
+            first: damaged::number_of(row, 4)?,
+        })
+    }
+
+    /// Whether it stands at its own change.
+    fn is_placed(&self, came: &mut append::Came<'_>) -> rusqlite::Result<bool> {
+        let text = self.text.as_deref().ok();
+        came.is_placed(self.change, self.id, self.first, text)
+    }
+}
+
+/// The first `take` held events after a change, each by the changes that the index of the ids names where
+/// the table lost keys among them (`seek`).
+pub(super) fn held(
+    connection: &Connection,
+    store: StoreId,
+    after: i64,
+    take: i64,
+) -> rusqlite::Result<Vec<Held>> {
+    let (mut held, mut placed) = (Vec::new(), true);
+    let mut came = append::Came::new(connection, store);
+    let in_order = seek::after(connection, read::REREAD, after, take, |row| {
+        let row = Held::of(row)?;
+        placed = row.is_placed(&mut came)?;
+        held.push(row);
+        Ok(placed)
+    });
+    match in_order {
+        Ok(true) if placed => return Ok(held),
+        Err(error) if !seek::refused(&error) => return Err(error),
+        Ok(_) | Err(_) => {}
+    }
+    let changes = seek::changes_after(connection, after, take)?;
+    let mut at = At::new(connection, read::REREAD_AT)?;
+    let mut found = at.rows(&changes, Held::of)?;
+    at.own(&changes, &mut found, Held::of, |held| {
+        held.is_placed(&mut came)
+    })?;
+    let row = |(change, found): (i64, rusqlite::Result<Found<Held>>)| {
+        Ok(match found? {
+            Found::Whole(held) | Found::Torn(held) => held,
+            Found::Lost => Held {
+                change,
+                unread: false,
+                id: None,
+                first: None,
+                text: Err(NotRead::Lost),
+            },
+        })
+    };
+    changes.into_iter().zip(found).map(row).collect()
 }
 
 /// What this build reads in the text of a held event.
@@ -57,8 +129,11 @@ pub(super) struct Again {
 /// What a reading of a text gives that the opening writes or counts.
 #[derive(Debug)]
 pub(super) enum Now {
-    /// The build cannot read it.
-    Unread,
+    /// The row does not read, for no build (`damaged`).
+    Damaged,
+    /// The build cannot read it, and this is its text, by which the opening tells whether it is the one
+    /// that came where the build before read it.
+    Unread(Box<RawValue>),
     /// An event that claims no name.
     Read,
     /// The start of a run, which claims a name of its project.
@@ -66,11 +141,8 @@ pub(super) enum Now {
 }
 
 impl Now {
-    fn of(event: Option<ReadEvent>) -> Self {
-        let Some(event) = event else {
-            return Self::Unread;
-        };
-        append::start_of(&event).map_or(Self::Read, |(project, name, run)| {
+    fn of(event: &ReadEvent) -> Self {
+        append::start_of(event).map_or(Self::Read, |(project, name, run)| {
             Self::Start(project, name.clone(), run)
         })
     }
@@ -126,7 +198,8 @@ pub(super) fn in_order<E>(
                 && waiting.len() < most
                 && (waiting.is_empty() || bytes < means.bytes)
             {
-                let size = part.iter().map(|held| held.text.len()).sum::<usize>();
+                let texts = part.iter().filter_map(|held| held.text.as_ref().ok());
+                let size = texts.map(String::len).sum::<usize>();
                 threads[turn].give(part);
                 waiting.push_back((turn, size));
                 bytes += size;
@@ -166,11 +239,24 @@ fn here<E>(
     Ok(())
 }
 
+/// What a held row reads as.
 fn decode(held: Held, read: &impl Fn(String) -> Option<ReadEvent>) -> Again {
+    let Held {
+        change,
+        unread,
+        id,
+        first: _,
+        text,
+    } = held;
+    let event = text.clone().ok().and_then(read);
+    let now = match event.filter(|event| Some(event.id()) == id) {
+        None => damaged::read_of(id, text).map_or(Now::Damaged, Now::Unread),
+        Some(event) => Now::of(&event),
+    };
     Again {
-        change: held.change,
-        unread: held.unread,
-        now: Now::of(read(held.text)),
+        change,
+        unread,
+        now,
     }
 }
 

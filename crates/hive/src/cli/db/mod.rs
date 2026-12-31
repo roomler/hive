@@ -11,7 +11,12 @@
 //!   program holds the new file open, as a scanner of endpoint protection does, so the move is
 //!   tried again, [`MOVE_PAUSE`] apart ([`pause`]), `MOVE_TRIES` times at the most, waiting on the
 //!   timer of the daemon's sources. Where the move still fails, the copy stays whole in
-//!   `<file>.part`, and the message says so.
+//!   `<file>.part`, and the message says so. Where rows of the log do not read, it says how many of the
+//!   copy do not, and that the older backup is to be kept. Where the copy does not give an event that the
+//!   database gives, it says that the copy is not whole. No command removes a backup.
+//!
+//! `--help` or `-h` anywhere among the words shows the usage and does nothing else, and a name of a file
+//! that begins with `-` is refused: `./-name` is one.
 //!
 //! A restore is a copy put back while the daemon is stopped. A client's cursor of the store before
 //! the restore is then stale, as the contract of the store says.
@@ -23,8 +28,10 @@ use std::time::Duration;
 
 use hive_store::sqlite::FILE;
 use hive_store::sqlite::backup::{self, Backup, Depth, Integrity};
+use hive_store::sqlite::damaged::NotRead;
 use hive_store::sqlite::moving::{self, Onto, Pause};
 
+use super::words::engine::HELP;
 use crate::daemon::sources::Deadline;
 
 /// What `hive db` prints where it does not know its words.
@@ -59,6 +66,11 @@ pub fn run(
     output: &mut dyn Write,
     errors: &mut dyn Write,
 ) -> ExitCode {
+    // A backup into a file of the name `--help` is what nobody asks for.
+    if words.iter().any(|word| HELP.contains(word)) {
+        let _ = output.write_all(USAGE.as_bytes());
+        return ExitCode::SUCCESS;
+    }
     let file = home.join(FILE);
     match words {
         ["check"] => match backup::check(&file, Depth::Full) {
@@ -75,6 +87,13 @@ pub fn run(
                 ExitCode::FAILURE
             }
         },
+        ["backup", into] if into.starts_with('-') => {
+            let _ = writeln!(
+                errors,
+                "hive db backup: {into} begins as a word of a command does, and none of this one is called so. For a file of that name, write ./{into}"
+            );
+            ExitCode::from(2)
+        }
         ["backup", into] => match backed_up(&file, Path::new(into), &pause()) {
             Ok(copy) => {
                 let _ = writeln!(
@@ -82,6 +101,7 @@ pub fn run(
                     "{}: schema {}, {} bytes, the log without the bodies under blobs/",
                     into, copy.schema, copy.bytes
                 );
+                let _ = errors.write_all(lost(copy.unread, copy.lacks).as_bytes());
                 ExitCode::SUCCESS
             }
             Err(error) => {
@@ -96,8 +116,35 @@ pub fn run(
     }
 }
 
+/// What `hive db backup` says beside its output of a copy in which so many rows of the log do not read, and which
+/// lacks so many events that the database gives: the older backup is the one to keep then. Nothing where each reads.
+/// A search by a change may find a row where the read of the whole log passes it, so the start over a damaged copy may
+/// count more of both.
+fn lost(rows: usize, lacks: usize) -> String {
+    if lacks > 0 {
+        let events = if lacks == 1 { "event" } else { "events" };
+        let unread = match rows {
+            0 => String::new(),
+            1 => ", and at least 1 of its rows does not read".to_owned(),
+            rows => format!(", and at least {rows} of its rows do not read"),
+        };
+        return format!(
+            "hive db backup: this copy is not whole. It lacks at least {lacks} {events} that the database gives{unread}. Keep the database, and the backup that you made before\n"
+        );
+    }
+    let (rows, what) = match rows {
+        0 => return String::new(),
+        1 => ("1 row of the log does".to_owned(), "it"),
+        rows => (format!("{rows} rows of the log do"), "them"),
+    };
+    format!(
+        "hive db backup: at least {rows} not read, in the copy as in the database (`hive db check` names {what}). Keep the backup that you made before: it may hold {what} whole\n"
+    )
+}
+
 /// What `hive db check` prints of what it found: the version of the schema and the counts on one
-/// line, and then each problem on a line of its own.
+/// line, how many rows of the log do not read where any does not, and then each problem on a line of
+/// its own.
 fn said(found: &Integrity) -> String {
     let counts = found.counts;
     let mut text = format!(
@@ -113,6 +160,26 @@ fn said(found: &Integrity) -> String {
     );
     if found.problems.is_empty() {
         text.push_str("nothing is wrong\n");
+    }
+    let unchecked = found.damaged.iter();
+    let unchecked = unchecked.filter(|row| row.why == NotRead::NoCheck).count();
+    match found.damaged.len() - unchecked {
+        0 => {}
+        1 => text.push_str(
+            "1 row of the log does not read: it stays as it is, and Hive gives it as an unread event\n",
+        ),
+        rows => text.push_str(&format!(
+            "{rows} rows of the log do not read: they stay as they are, and Hive gives each as an unread event\n"
+        )),
+    }
+    match unchecked {
+        0 => {}
+        1 => text.push_str(
+            "1 row of the log lost its check: Hive gives it as the event that it holds\n",
+        ),
+        rows => text.push_str(&format!(
+            "{rows} rows of the log lost their checks: Hive gives each as the event that it holds\n"
+        )),
     }
     for problem in &found.problems {
         text.push_str("wrong: ");
@@ -175,6 +242,9 @@ fn synced(file: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
+mod damaged;
+
+#[cfg(test)]
 mod tests {
     use core::num::NonZeroUsize;
     use std::collections::BTreeMap;
@@ -196,7 +266,7 @@ mod tests {
 
     use hive_store::sqlite::moving::Pause;
 
-    use super::{moved, part_of, run, waited};
+    use super::{lost, moved, part_of, run, waited};
 
     /// How long a test waits for what the writer thread sends, by the timeout of a channel: far
     /// past what it takes.
@@ -616,6 +686,65 @@ mod tests {
         }
     }
 
+    /// A word that asks for the help shows the usage, wherever it stands, and no command runs: no backup is
+    /// made into a file of its name.
+    #[test]
+    fn a_backup_says_how_much_of_it_does_not_read_and_what_it_lacks() {
+        assert_eq!(lost(0, 0), "");
+        assert_eq!(
+            lost(1, 0),
+            "hive db backup: at least 1 row of the log does not read, in the copy as in the database (`hive db check` names it). Keep the backup that you made before: it may hold it whole\n"
+        );
+        assert!(lost(2, 0).contains("at least 2 rows of the log do not read"));
+        assert_eq!(
+            lost(3, 2),
+            "hive db backup: this copy is not whole. It lacks at least 2 events that the database gives, and at least 3 of its rows do not read. Keep the database, and the backup that you made before\n"
+        );
+        assert_eq!(
+            lost(0, 1),
+            "hive db backup: this copy is not whole. It lacks at least 1 event that the database gives. Keep the database, and the backup that you made before\n"
+        );
+        assert!(lost(1, 1).contains(", and at least 1 of its rows does not read. "));
+    }
+
+    #[test]
+    fn a_word_of_help_shows_the_usage_and_makes_no_backup() {
+        let home = Home::new("db-help").expect("a home of the kit");
+        for help in ["--help", "-h"] {
+            for words in [
+                &[help][..],
+                &["check", help],
+                &["backup", help],
+                &["backup", "a file", help],
+            ] {
+                // No store is there: a command that ran would say so.
+                let said = db(home.folder(), words);
+                assert_eq!(said.code, ExitCode::SUCCESS, "{words:?}");
+                assert_eq!(said.output, super::USAGE, "{words:?}");
+                assert_eq!(said.errors, "", "{words:?}");
+            }
+        }
+    }
+
+    /// A name of a file that begins as a word of a command is no file, and the refusal says how to name
+    /// one so.
+    #[test]
+    fn a_backup_into_a_name_that_begins_with_a_dash_is_refused() {
+        let home = Home::new("db-dash").expect("a home of the kit");
+        store_of(home.folder()).close().expect("the store closes");
+        for name in ["-copy", "--into", "-"] {
+            let said = db(home.folder(), &["backup", name]);
+            assert_eq!(said.code, ExitCode::from(2), "{name}");
+            assert_eq!(said.output, "", "{name}");
+            assert!(
+                said.errors.contains(&format!("write ./{name}\n")),
+                "{}",
+                said.errors
+            );
+            assert!(!Path::new(name).exists(), "{name}");
+        }
+    }
+
     /// A backup of a store that holds `ep-7` opens as that store: the same id, every event at its
     /// position with its text byte for byte, and the same counts. The output names the copy, the
     /// version of its schema and its size.
@@ -741,6 +870,8 @@ mod tests {
             said.output,
             said.errors
         );
+        let first: serde_json::Value = serde_json::from_str(&texts[0]).expect("a text is JSON");
+        let id = first["id"].as_str().expect("an event has an id");
 
         // A digit of the id of the first event, in every place of the file that holds the start of
         // its text, is changed into another: the text keeps its length and stays JSON.
@@ -773,9 +904,9 @@ mod tests {
             said.errors
         );
         assert!(
-            said.output.ends_with(
-                "wrong: the check of the change 1 is not the check of its event: the text of the event or the check changed after the append\n"
-            ) && said.output.matches("wrong: ").count() == 1,
+            said.output.ends_with(&format!(
+                "1 row of the log does not read: it stays as it is, and Hive gives it as an unread event\nwrong: the row of the change 1, {id}, does not read: its text is an event of another id\n"
+            )) && said.output.matches("wrong: ").count() == 1,
             "{}",
             said.output
         );
@@ -805,9 +936,8 @@ mod tests {
         assert!(
             wrong.len() >= 2
                 && !wrong[0].starts_with("the rules")
-                && wrong
-                    .iter()
-                    .any(|line| line.starts_with("the rules of the schema cannot be read: ")),
+                && wrong.iter().any(|line| line
+                    .contains(" of the store cannot be held to the rules of the schema: ")),
             "{}",
             said.output
         );

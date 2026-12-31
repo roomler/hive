@@ -11,15 +11,24 @@
 //!   in their order, each after the end of the one before and with the same limit. Every other call,
 //!   one after another position among them, goes to a plain reader and leaves the pages alone.
 //! - **What does not read.** An event that this build cannot read is a part of its page, as for a
-//!   plain reader. A row whose text is no event fails the read of its page, after the pages before it
-//!   were given, and the thread ends there: the next read is a plain one. A plain reader decodes one
-//!   row more than it gives, so it may fail a page earlier, and a text that is not even UTF-8 fails
-//!   the whole stretch that it is in.
+//!   plain reader, and so is a row that does not read (`damaged`): what stands for it is made on the
+//!   thread that reads, once the texts of its stretch are decoded. A read that the store fails, as at a
+//!   damaged page of the file, fails the stretch that it is in, and the thread ends there: the next
+//!   read is a plain one.
 //! - **How much waits.** One stretch waits, held by the thread until the caller has given out the
 //!   stretch before it. The thread reads no further meanwhile. A stretch has at most [`PAGES`] pages,
-//!   and none after the one with which its texts reach [`BYTES`].
+//!   and none after the one with which its texts reach [`BYTES`]. Over a part of the table that lost keys it has
+//!   four times as many, whatever their texts hold.
+//! - **What is missing.** Whoever takes the log from the beginning to its end, a page after the other, was
+//!   given each event that the store holds. The reader counts them, and at the end it holds the number
+//!   against the one of the store's row, and notes how many it did not give (`DamagedRows::ended`). An
+//!   event that another took the place of meanwhile may be given twice, and hides one that is missing.
+//! - **What an index lacks.** The same reader holds what it gives against the indexes of the events, through which
+//!   a thread of its own walks meanwhile (`super::indexes`). Where the store took a change since the read began it
+//!   says nothing of this, as an event that moved meanwhile was given twice.
 //! - **How it ends.** The thread ends with the log, with an error, and when the reader is dropped or
-//!   starts anew, which waits for it: it is then in one read of the store at most. It holds no
+//!   starts anew, which waits for it: it is then in one read of the store at most. The one that walks through the
+//!   indexes ends then as well, and it is one read of the store. The first holds no
 //!   transaction while it decodes and while it waits, so the journal of the store can be copied and
 //!   cut meanwhile. A thread that panics gives an error to the caller, which never waits for a page
 //!   that nobody reads.
@@ -27,10 +36,11 @@
 //!   where the system gives no thread to read, and one that gives none to decode has the texts decoded
 //!   on the thread that reads.
 
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU64, NonZeroUsize};
 use core::{iter, mem};
 use std::collections::VecDeque;
 use std::io;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle, ScopedJoinHandle};
@@ -40,8 +50,10 @@ use hive_core::id::{ProjectId, RunId, SessionId};
 use hive_core::name::RunName;
 use uuid::Uuid;
 
+use super::damaged::{Damage, looks_at_what_came_again};
+use super::indexes::{self, Beside, Held, Walked};
 use super::read::{self, Raw};
-use super::{Reads as _, SqliteReader};
+use super::{Reads as _, SqliteReader, signed};
 use crate::contract::{
     Counts, Difference, Earlier, Entry, KindOrFamily, Page, Position, ReadError, Reader, Scope,
     StoreError, StoreId, Stored,
@@ -62,7 +74,16 @@ const DECODERS: NonZeroUsize = NonZeroUsize::new(4).expect("one thread decodes")
 const PART: usize = 128;
 
 /// How the text of a row is decoded.
-type Decode = fn(Raw, StoreId) -> Result<Stored, StoreError>;
+type Decode = fn(Raw, StoreId) -> Result<Stored, Damage>;
+
+/// Why a row was not decoded.
+#[derive(Debug)]
+enum NotDecoded {
+    /// It does not read, and the store gives what stands for it.
+    Damaged(Damage),
+    /// The thread of its part panicked.
+    Failed(StoreError),
+}
 
 /// What a thread is started with, or why the system gives none.
 pub(super) type Starts = fn() -> io::Result<thread::Builder>;
@@ -124,6 +145,20 @@ pub struct LogAhead {
     threads: Threads,
     means: Means,
     run: Mutex<Option<Run>>,
+    given: Mutex<Option<Given>>,
+}
+
+/// How many events a read from the beginning gave so far, and where its next page starts.
+#[derive(Debug)]
+struct Given {
+    /// The last change of the store before the first page.
+    began: u64,
+    events: u64,
+    at: Option<Position>,
+    /// What they come to for each index.
+    held: Held,
+    /// The walk over the indexes, where a thread is there for it and more than one page.
+    beside: Option<Beside>,
 }
 
 /// A thread that reads the log, and what the caller took of it.
@@ -152,6 +187,7 @@ impl LogAhead {
             threads,
             means,
             run: Mutex::new(None),
+            given: Mutex::new(None),
         }
     }
 
@@ -182,6 +218,95 @@ impl LogAhead {
             _ => *run = None,
         }
         Some(page)
+    }
+
+    /// Adds a page to the events that a read from the beginning gave, where it is the next one of it, and
+    /// at its end holds them against the store (the module doc). A change that came after the page has
+    /// this read say nothing.
+    fn counts_what_is_given(
+        &self,
+        (began, after): (Option<u64>, Option<&Position>),
+        page: &Page,
+    ) -> Result<(), StoreError> {
+        let mut given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(began) = began {
+            *given = Some(Given {
+                began,
+                events: 0,
+                at: None,
+                held: Held::default(),
+                beside: (page.more && self.threads != Threads::None)
+                    .then(|| Beside::begin(self.reader.another(), self.means.starts))
+                    .flatten(),
+            });
+        }
+        let Some(so_far) = given.as_mut().filter(|given| given.at.as_ref() == after) else {
+            return Ok(());
+        };
+        for event in page.entries.iter().filter_map(Entry::event) {
+            so_far.events += 1;
+            so_far.held.take(event);
+        }
+        so_far.at = page.until;
+        if page.more {
+            return Ok(());
+        }
+        let Some(Given {
+            began,
+            events,
+            held: log,
+            beside,
+            ..
+        }) = given.take()
+        else {
+            return Ok(());
+        };
+        let last = page.until.map_or(0, |until| until.change().get());
+        let damaged = self.reader.of().damaged;
+        let Some(held) = (self.reader).reading(|connection| read::holds(connection, last))? else {
+            return Ok(());
+        };
+        damaged.ended(events, held);
+        // So that no read waits for it later. What fails here the read that needs it does again, and fails there.
+        let _ = (self.reader).reading(|connection| {
+            looks_at_what_came_again(connection, damaged, (0, signed(last)?))
+        });
+        if began != last {
+            return Ok(());
+        }
+        self.compares(last, &log, beside.and_then(Beside::ended))
+    }
+
+    /// Holds the `log` up to the change `last` against the indexes, as a thread `walked` through them, or as this one
+    /// does. Where the store took a change before that walk, it says nothing.
+    fn compares(&self, last: u64, log: &Held, walked: Option<Walked>) -> Result<(), StoreError> {
+        let is_enough = |walked: &Walked| log.are(&walked.sums) || log.unread().is_empty();
+        let walked = match walked.filter(is_enough) {
+            Some(walked) => Some(walked),
+            // No thread walked through them, or a difference is there: that of a row that does not read is none,
+            // so its entries are left out.
+            None => self.reader.reading(|connection| {
+                indexes::walked(connection, log.unread(), &AtomicBool::new(false))
+            })?,
+        };
+        let Some(walked) = walked.filter(|walked| walked.last == last) else {
+            return Ok(());
+        };
+        let damaged = self.reader.of().damaged;
+        self.reader.reading(|connection| {
+            if read::last(connection)?.0 != last {
+                return Ok(());
+            }
+            // An event may be lost though the store holds as many as it says.
+            let told = indexes::told(
+                connection,
+                log,
+                &walked.sums,
+                &damaged.stopped(log.differ(&walked.sums)),
+            )
+            .map_err(StoreError::new)?;
+            damaged.compared(connection, last, log, &walked.sums, told)
+        })
     }
 
     /// A thread that reads from the beginning, or `None` where the machine runs none.
@@ -269,13 +394,15 @@ fn stretch(
     means: Means,
 ) -> Stretch {
     let store = reader.id();
-    let read = reader
-        .reading(|connection| read::stretch(connection, store, after, limit, PAGES, means.bytes));
+    let read = reader.reading(|connection| {
+        read::stretch(connection, reader.of(), after, limit, PAGES, means.bytes)
+    });
     let (rows, end, more) = match read {
         Ok(Ok(read::Stretch { rows, end, more })) => (rows, end, more),
         Ok(Err(stale)) => return Stretch::from([Err(ReadError::Stale(stale))]),
         Err(error) => return Stretch::from([Err(ReadError::Store(error))]),
     };
+    let unchecked: Vec<NonZeroU64> = rows.iter().filter_map(Raw::unchecked).collect();
     let last = rows.len().saturating_sub(1) / limit;
     let mut decoded = decoded(rows, store, threads, means).into_iter();
     let mut pages = Stretch::new();
@@ -283,7 +410,25 @@ fn stretch(
         let entries: Result<Vec<Entry>, StoreError> = decoded
             .by_ref()
             .take(limit.get())
-            .map(|stored| stored.map(|stored| Entry::Event(Box::new(stored))))
+            .map(|stored| {
+                let stored = match stored {
+                    Ok(stored) => {
+                        if unchecked.contains(&stored.position.change()) {
+                            reader.of().damaged.unchecked(&stored);
+                        }
+                        stored
+                    }
+                    Err(NotDecoded::Failed(error)) => return Err(error),
+                    Err(NotDecoded::Damaged(damage)) => {
+                        let of = reader.of();
+                        let stored = reader.reading(|connection| {
+                            damage.stored(connection, of.store, of.damaged)
+                        })?;
+                        Box::new(stored)
+                    }
+                };
+                Ok(Entry::Event(stored))
+            })
             .collect();
         let entries = match entries {
             Ok(entries) => entries,
@@ -314,13 +459,16 @@ fn decoded(
     store: StoreId,
     threads: NonZeroUsize,
     means: Means,
-) -> Vec<Result<Stored, StoreError>> {
+) -> Vec<Result<Box<Stored>, NotDecoded>> {
     let size = rows.len().div_ceil(threads.get()).max(PART);
     // A part is taken out of its place by the thread that decodes it.
-    let of = move |part: &Mutex<Vec<Raw>>| -> Vec<Result<Stored, StoreError>> {
+    let of = move |part: &Mutex<Vec<Raw>>| -> Vec<Result<Box<Stored>, NotDecoded>> {
         let part = mem::take(&mut *part.lock().unwrap_or_else(PoisonError::into_inner));
         let decoded = part.into_iter().map(|raw| (means.decode)(raw, store));
-        decoded.collect()
+        // Each thread boxes its own, so that the parts are put together by their pointers.
+        decoded
+            .map(|stored| stored.map(Box::new).map_err(NotDecoded::Damaged))
+            .collect()
     };
     let mut rows = rows.into_iter();
     let parts: Vec<Mutex<Vec<Raw>>> = iter::from_fn(|| {
@@ -341,9 +489,9 @@ fn decoded(
         for (part, thread) in others.iter().zip(threads) {
             match thread.map(ScopedJoinHandle::join) {
                 Ok(Ok(part)) => events.extend(part),
-                Ok(Err(_)) => events.push(Err(StoreError::new(
+                Ok(Err(_)) => events.push(Err(NotDecoded::Failed(StoreError::new(
                     "a thread that decodes the log ahead panicked",
-                ))),
+                )))),
                 Err(_) => events.extend(of(part)),
             }
         }
@@ -362,12 +510,19 @@ impl Reader for LogAhead {
         after: Option<&Position>,
         limit: NonZeroUsize,
     ) -> Result<Page, ReadError> {
-        if matches!(scope, Scope::All)
-            && let Some(page) = self.next(after, limit)
-        {
-            return page;
+        if !matches!(scope, Scope::All) {
+            return self.reader.read(scope, after, limit);
         }
-        self.reader.read(scope, after, limit)
+        let began = match after {
+            None => Some((self.reader).reading(|connection| Ok(read::last(connection)?.0))?),
+            Some(_) => None,
+        };
+        let page = match self.next(after, limit) {
+            Some(page) => page,
+            None => self.reader.read(scope, after, limit),
+        }?;
+        self.counts_what_is_given((began, after), &page)?;
+        Ok(page)
     }
 
     fn of_kind(

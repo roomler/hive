@@ -541,7 +541,7 @@ mod tests {
             matches!(Blobs::get(&opened.store, &body), Err(BlobError::Store(_))),
             "the row of the body cannot be read"
         );
-        opened.store.close().expect("the store closes");
+        opened.store.close_read().expect("the store closes");
         assert!(
             opened_again_is_swept(&home),
             "the close after a sweep that could not read a row wrote the store clean"
@@ -554,7 +554,7 @@ mod tests {
         let sweeps = visits(Point::Swept);
         let again = opened(home);
         let swept = again.checked.is_some() && visits(Point::Swept) == sweeps + 1;
-        again.store.close().expect("the store closes");
+        again.store.close_read().expect("the store closes");
         swept
     }
 
@@ -577,7 +577,7 @@ mod tests {
             failed.checked.is_some(),
             "the opening after an unclean stop checks the file"
         );
-        failed.store.close().expect("the store closes");
+        failed.store.close_read().expect("the store closes");
         assert!(
             opened_again_is_swept(&home),
             "the close after a sweep that failed wrote the store clean"
@@ -685,7 +685,7 @@ mod tests {
             first.checked.is_some(),
             "the opening after an unclean stop checks the file"
         );
-        first.store.close().expect("the store closes");
+        first.store.close_read().expect("the store closes");
         drop(listed);
         assert!(
             orphan.exists(),
@@ -774,7 +774,7 @@ mod tests {
             "the sweep removed a file through a link: {}",
             behind.display()
         );
-        swept.store.close().expect("the store closes");
+        swept.store.close_read().expect("the store closes");
         assert!(
             !opened_again_is_swept(&home),
             "a link among the folders of the bodies left the store to be swept"
@@ -819,7 +819,7 @@ mod tests {
             "the sweep removed a file through a link at the folder of the scheme: {}",
             behind.display()
         );
-        swept.store.close().expect("the store closes");
+        swept.store.close_read().expect("the store closes");
         assert!(
             !opened_again_is_swept(&home),
             "a link at the folder of the scheme left the store to be swept"
@@ -854,7 +854,7 @@ mod tests {
             swept.checked.is_some(),
             "the opening after an unclean stop checks the file"
         );
-        swept.store.close().expect("the store closes");
+        swept.store.close_read().expect("the store closes");
         for (link, behind) in &links {
             assert!(
                 std::fs::symlink_metadata(link).is_ok_and(|found| found.file_type().is_symlink()),
@@ -922,7 +922,7 @@ mod tests {
             Blobs::get(&swept.store, &kept).expect("the body that a row holds"),
             b"a body behind a link"
         );
-        swept.store.close().expect("the store closes");
+        swept.store.close_read().expect("the store closes");
         assert!(
             !opened_again_is_swept(&home),
             "the folder of the bodies behind a link left the store to be swept"
@@ -1167,6 +1167,8 @@ mod tests {
             let mut store = opened_at(&home).store;
             let put = store.put(clean::passed(b"a new body"));
             assert!(matches!(put, Err(BlobError::Store(_))), "{case}: {put:?}");
+            // Nobody reads the log of a home that went, so that alone would leave the mark of the stop.
+            store.damaged.is_as_after_a_clean_stop();
             store.close().expect("the store closes");
             if how.another() {
                 let mut stand = files_below(&home.join(FOLDER));
@@ -1226,7 +1228,7 @@ mod tests {
             "the put of a job that failed left its file"
         );
         assert!(matches!(Blobs::get(&store, &body), Err(BlobError::Unknown)));
-        store.close().expect("the store closes");
+        store.close_read().expect("the store closes");
         let sweeps = visits(Point::Swept);
         let again = opened(&home);
         assert!(again.checked.is_none(), "the close was clean");
@@ -1344,7 +1346,7 @@ mod tests {
         );
         assert!(matches!(Blobs::get(&store, &body), Err(BlobError::Removed)));
         assert!(file.exists(), "the system keeps the file while it is held");
-        store.close().expect("the store closes");
+        store.close_read().expect("the store closes");
         drop(holder);
         let again = opened(&home);
         assert!(
@@ -1382,7 +1384,7 @@ mod tests {
         let holder = held(&file);
         store.commit_group().expect("the group commits");
         assert!(matches!(Blobs::get(&store, &body), Err(BlobError::Removed)));
-        store.close().expect("the store closes");
+        store.close_read().expect("the store closes");
         drop(holder);
         let again = opened(&home);
         assert!(again.checked.is_some(), "the next opening sweeps");
@@ -1415,7 +1417,7 @@ mod tests {
             "the removal finds the body"
         );
         assert!(matches!(Blobs::get(&store, &body), Err(BlobError::Removed)));
-        store.close().expect("the store closes");
+        store.close_read().expect("the store closes");
 
         for round in 0..2 {
             let sweeps = visits(Point::Swept);
@@ -1425,14 +1427,14 @@ mod tests {
                 "the opening {round} after a close with a file that waits does not sweep"
             );
             assert!(file.exists(), "the folder under the name of the body stays");
-            again.store.close().expect("the store closes");
+            again.store.close_read().expect("the store closes");
         }
 
         std::fs::remove_dir_all(&file).expect("the person removes the folder");
         let sweeps = visits(Point::Swept);
         let swept = opened(&home);
         assert_eq!(visits(Point::Swept), sweeps + 1);
-        swept.store.close().expect("the store closes");
+        swept.store.close_read().expect("the store closes");
         let sweeps = visits(Point::Swept);
         let clean = opened(&home);
         assert!(

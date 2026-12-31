@@ -350,6 +350,10 @@ fn blob(bytes: &[u8; 16]) -> Value {
 /// the pages are merged in that order: one statement over the set would read every row of the
 /// family in order to find the rows of the set, or every row of the set to sort them. A row names
 /// one project, so the merge holds no row twice.
+///
+/// A list goes on from the last row of the page before it. Where a page of an index stands in it twice, its
+/// entries go back, and whoever follows the list would take the same rows for ever. The rows are read without an index then,
+/// and sorted.
 fn page(
     connection: &Connection,
     mark: &Mark,
@@ -360,10 +364,22 @@ fn page(
     limit: NonZeroUsize,
 ) -> Result<Vec<Row>, StoreError> {
     no_family_of_keys(family)?;
-    let Some(projects) = narrow.projects.as_ref().filter(|set| set.len() > 1) else {
+    let read = |narrow: &Narrow| {
         let (sql, values) = statement(mark, family, order, after, narrow, limit);
-        let read = all(connection, &sql, params_from_iter(values), row_of)?;
-        return with_data(connection, read);
+        let rows = all(connection, &sql, params_from_iter(&values), row_of)?;
+        let mut before = after;
+        let goes_on = rows.iter().all(|read| {
+            let place = read.row.place;
+            (before.replace(place)).is_none_or(|before| order.after(place, before))
+        });
+        if goes_on {
+            return Ok(rows);
+        }
+        let without = sql.replace("FROM folded_rows", "FROM folded_rows NOT INDEXED");
+        all(connection, &without, params_from_iter(&values), row_of)
+    };
+    let Some(projects) = narrow.projects.as_ref().filter(|set| set.len() > 1) else {
+        return with_data(connection, read(narrow)?);
     };
     let mut rows = Vec::new();
     for project in projects {
@@ -371,8 +387,7 @@ fn page(
             projects: Some(BTreeSet::from([*project])),
             ..narrow.clone()
         };
-        let (sql, values) = statement(mark, family, order, after, &one, limit);
-        rows.extend(all(connection, &sql, params_from_iter(values), row_of)?);
+        rows.extend(read(&one)?);
     }
     rows.sort_by_key(|read: &Read| read.row.place.key());
     if order == Order::NewestFirst {
