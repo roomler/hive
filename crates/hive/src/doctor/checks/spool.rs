@@ -749,47 +749,14 @@ mod tests {
     /// The check asks the daemon of the home for the folders: one that answers with sessions that wait has them named.
     #[test]
     fn the_folders_come_from_the_daemon_that_answers() {
-        use std::io::{BufRead as _, BufReader, Write as _};
-        use std::net::{Ipv4Addr, TcpListener};
-
-        use hive_api::contract::MAJOR;
-        use hive_api::contract::door::{ApiFile, Token};
-        use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
-
         let home = Home::new("doctor-spool-asks").expect("a home of the test");
         assert_eq!(
             comes(&home, BOUNDS, session(1), (0, "/work/planted")),
             Kept::Waits
         );
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
-        let file = ApiFile {
-            api: MAJOR,
-            port: listener.local_addr().expect("its address").port(),
-            token: Token::from_bytes([7; 32]),
-            proof: ProofKey::from_bytes([8; 32]),
-        };
-        crate::daemon::home::write_api_file(home.folder(), &file).expect("api.json");
         let mut body = crate::cli::look::fake::installation("UTC");
         body["waits"] = serde_json::to_value(told(1, &[Some("/srv/a")])).expect("JSON");
-        let body = body.to_string();
-        // It answers each request with the installation, for as long as the test runs.
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().map_while(Result::ok) {
-                let lines = BufReader::new(&stream).lines().map_while(Result::ok);
-                let head: Vec<String> = lines.take_while(|line| !line.is_empty()).collect();
-                let mut fields = head.iter().filter_map(|line| line.split_once(": "));
-                let nonce = fields.find(|(name, _)| name.eq_ignore_ascii_case(NONCE));
-                let Some(nonce) = nonce.and_then(|(_, nonce)| Nonce::read(nonce)) else {
-                    continue;
-                };
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\n{PROOF}: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    file.proof.prove(&nonce),
-                    body.len()
-                );
-            }
-        });
+        crate::cli::sanitize::fake::daemon(home.folder(), move |_| (200, body.to_string()));
         let machine = Fake::in_folder(home.folder());
         let found = spool(&machine.given(home.folder()), &[]);
         assert!(
