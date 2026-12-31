@@ -10,10 +10,10 @@
 use core::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use hive_core::spine::{AgentEnd, AgentFields, SessionEnd};
+use hive_core::spine::{AgentEnd, AgentFields};
 use uuid::Uuid;
 
-use super::{Map, Said, SessionStart};
+use super::{HeldEnd, Map, Said, SessionStart};
 
 /// A fact of which one stands among those that the log states of one thing.
 pub(super) trait Fact {
@@ -52,7 +52,7 @@ impl Fact for AgentEnd {
 }
 
 /// The later end of a session stands.
-impl Fact for SessionEnd {
+impl Fact for HeldEnd {
     type Rank = Reverse<Said>;
 
     fn rank(&self, said: Said) -> Reverse<Said> {

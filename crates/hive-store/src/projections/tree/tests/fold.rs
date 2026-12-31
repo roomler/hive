@@ -27,7 +27,7 @@ mod start;
 /// The versions of the tree since a daemon folds by it, each with what changed in the rows that a
 /// fold of an earlier build wrote. Two changes that each raise the version by one write two reasons
 /// here at one place, so that they do not merge into one raise.
-const RAISES: [(u32, &str); 4] = [
+const RAISES: [(u32, &str); 5] = [
     (4, "a part shares no event with the rest of its group"),
     (5, "the rows of a part are kept only with those of its rest"),
     (
@@ -37,6 +37,10 @@ const RAISES: [(u32, &str); 4] = [
     (
         7,
         "a run that a launch opened by itself closes an hour after its last session",
+    ),
+    (
+        8,
+        "a session went on by an event after its end of which the content is lost",
     ),
 ];
 
@@ -1190,6 +1194,164 @@ fn a_late_event_brings_its_group_back_and_the_group_folds_again() {
         time(7 * DAY),
         "after the second fold",
     );
+}
+
+/// An event of which the content is lost brings the folded group of its session back, as a turn of it would, and takes
+/// its end back. Without a time it stands after what the log holds before it, so where an event of the group comes
+/// again behind it, the group is read again and stands as one that is built anew.
+#[test]
+fn a_lost_event_of_a_folded_session_brings_its_group_back_and_stands_at_its_place() {
+    let mut log = Log::new();
+    let ended = done(&mut log, 10, "ended", workspace(1));
+    log.by_hand_in(100, "stays", workspace(1));
+    let end = log
+        .texts
+        .iter()
+        .find(|text| text.contains(session::Ended::NAME))
+        .cloned()
+        .expect("the end of the session");
+    let world = World::of(&log.texts);
+    let (mut folds, mut never) = (Daemon::new(true), Daemon::new(false));
+    take_both(&log, 0, &mut folds, &mut never);
+    assert_eq!(folds.fold(time(2 * DAY), hold()), [ended.0]);
+    let without = held(&folds.followers);
+
+    let from = log.texts.len();
+    log.turn(2 * DAY + 10, ended);
+    let turn = log.texts.pop().expect("a text");
+    log.texts
+        .push(super::lost::lost(&turn, &["kind", "session"]));
+    folds.net(&log.texts[from..]);
+    never.net(&log.texts[from..]);
+    assert_eq!(
+        folds.back, 1,
+        "the lost event brought the group back: {FOLD}"
+    );
+    let at = time(2 * DAY + 20);
+    same(&folds, &never, &world, at, "after a lost event");
+    let open = |daemon: &Daemon| {
+        of(&daemon.followers)
+            .0
+            .run(ended.0)
+            .is_some_and(|run| run.end.is_none())
+    };
+    assert!(
+        open(&folds) && open(&never),
+        "it takes the ends back: {FOLD}"
+    );
+    assert_eq!(
+        folds.fold(time(4 * DAY), hold()),
+        [],
+        "the session has no end"
+    );
+
+    // The end of the session comes again, by another source and at another time. The lost event stands before it.
+    let from = log.texts.len();
+    let hook = r#""source":"hook""#;
+    assert!(end.contains(hook), "{end}");
+    let end = end.replacen(hook, r#""source":"launch_stream""#, 1);
+    log.texts.push(end);
+    folds.net(&log.texts[from..]);
+    never.net(&log.texts[from..]);
+    let mut anew = Daemon::new(false);
+    anew.net(&log.texts);
+    same(&folds, &anew, &world, at, "after the end came again");
+    same(&never, &anew, &world, at, "after the end came again");
+    assert!(!open(&folds), "the end stands behind it: {FOLD}");
+    assert_eq!(folds.fold(time(4 * DAY), hold()), [ended.0]);
+    let again = held(&folds.followers);
+    assert_eq!(again, without, "nothing of it stays: {FOLD}");
+}
+
+/// An event of which the content was lost comes again whole, and it is from before the end of its session: the session
+/// did not go on by it, and stands as in a projection that is built anew.
+#[test]
+fn a_lost_event_that_comes_again_whole_is_what_it_says() {
+    for known in [
+        &["kind", "session"][..],
+        &["kind", "run", "agent", "session"],
+    ] {
+        comes_again_whole(known);
+    }
+}
+
+/// The same for an event of which these fields were still known.
+fn comes_again_whole(known: &[&str]) {
+    let mut log = Log::new();
+    let ended = done(&mut log, 10, "ended", workspace(1));
+    log.turn(DAY, ended);
+    let turn = log.texts.pop().expect("a text");
+    let field = |text: &str, name: &str| {
+        serde_json::from_str::<serde_json::Value>(text).expect("JSON")[name].to_string()
+    };
+    log.texts.push(super::lost::lost(&turn, known));
+    let world = World::of(&log.texts);
+    let mut kept = Daemon::new(false);
+    kept.net(&log.texts);
+    let open = |daemon: &Daemon| {
+        let run = of(&daemon.followers).0.run(ended.0);
+        run.is_some_and(|run| run.end.is_none())
+    };
+    assert!(open(&kept), "it may have gone on by it: {FOLD}");
+    let begin = field(&log.texts[0], "at");
+    let whole = turn.replacen(&field(&turn, "at"), &begin, 1);
+    assert_ne!(whole, turn);
+    let from = log.texts.len();
+    log.texts.push(whole);
+    kept.net(&log.texts[from..]);
+    assert!(!open(&kept), "it did not go on by it: {FOLD}");
+    let mut anew = Daemon::new(false);
+    anew.net(&log.texts);
+    same(&kept, &anew, &world, time(DAY + 10), "after it came whole");
+
+    // The tree by itself, which no other projection has its group read again for.
+    let (mut store, rows) = (store(), MemoryFolds::default());
+    let mut alone = Followers::new();
+    (alone.add_parted(Tree::default())).expect("one projection is added once");
+    for (texts, is_open) in [(&log.texts[..from], true), (&log.texts[from..], false)] {
+        (store.append(texts.to_vec())).expect("the store in memory appends");
+        (alone.catch_up_folded(&store.reader(), &rows)).expect("the store in memory reads");
+        let tree = alone.get::<Tree>().expect("the tree");
+        let run = tree.run(ended.0).expect("the run");
+        assert_eq!(run.end.is_none(), is_open, "{known:?}: {FOLD}");
+    }
+}
+
+/// The agent of [`daily`], which finishes with its run on the fourth day. A turn of its session of the second day comes
+/// on the seventh day, and of its row nothing but the kind and the session reads.
+fn daily_with_a_lost_turn(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
+    let (run, agent) = (run_id(1), agent_id(1));
+    if day < 4 {
+        daily(log, day, before, second);
+    }
+    match day {
+        3 => {
+            log.finished(second + 4, (run, agent));
+            log.run_ended(second + 5, run, RunOutcome::Met);
+        }
+        6 => {
+            log.turn(second, (run, agent, session_id(101)));
+            let turn = log.texts.pop().expect("a text");
+            log.texts
+                .push(super::lost::lost(&turn, &["kind", "session"]));
+        }
+        _ => {}
+    }
+}
+
+/// A lost event names its session alone, which folded as a part, and its agent and its run folded after it. All come
+/// back, as it takes their ends back too: every answer equals that of projections that never fold.
+#[test]
+fn a_lost_event_of_a_part_brings_back_the_group_of_its_agent() {
+    for hub in [true, false] {
+        let what = format!("an agent with a lost turn of a session that folded, hub {hub},");
+        let (folded, taken) = days(daily_with_a_lost_turn, 1, hub, &what);
+        assert!(folded[5][0] < folded[2][0], "{what} folded: {folded:?}");
+        assert!(
+            taken[6][0] > folded[5][0] + 3,
+            "{what} came back: {taken:?}"
+        );
+    }
 }
 
 /// On a path that passes no keys, as the start pass and `Hub::refold` do, the net of the catch-up
