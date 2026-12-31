@@ -320,12 +320,27 @@ impl Case {
         clock
     }
 
-    /// Kills the keeper, and the harness where it outlived it.
+    /// Waits until nothing runs on of the parts that the case started and dropped, whose keeper takes no ask. The stop of a
+    /// part waits for the thread of its commands and not for the one that takes a session up: that one asks the keeper on
+    /// for a moment, and where the keeper is gone by then, it ends what the keeper left and removes its reach, while the
+    /// test already makes the next state in the folder. Each thread of a part holds what the part takes the streams into.
+    fn nothing_runs_on(&self) {
+        self.daemon.within("nothing of a dropped part runs", || {
+            Arc::strong_count(&self.taken) == 1
+        });
+    }
+
+    /// Kills the keeper, and the harness where it outlived it. A killed keeper leaves its reach, and the test goes on with
+    /// that: where it is gone, something else of the test took it away.
     fn both_are_killed(&self) {
         for process in [self.keeper(), self.record.harness] {
             kill(process);
             assert!(gone_within(process), "a killed process runs on");
         }
+        assert!(
+            self.folder.join(REACH).exists(),
+            "the reach of a killed keeper is gone: where a part was dropped before, look at Case::nothing_runs_on"
+        );
     }
 
     /// The end of the session that stands in the log, read anew from its first event.
@@ -806,6 +821,7 @@ fn a_start_that_finds_nothing_left_of_a_session_takes_away_what_was_told_of_it()
         case.daemon
             .within("the person is told", || case.told.found() == [found]);
         drop(part);
+        case.nothing_runs_on();
         case.answers();
         case.both_are_killed();
         assert!(case.told.over.lock().expect("the list").is_empty());
@@ -835,6 +851,7 @@ fn a_session_that_went_on_after_a_stop_that_failed_is_lost_as_any_other() {
     case.daemon
         .within("neither is kept", || left_pending(&case.folder) == 0);
     drop(part);
+    case.nothing_runs_on();
     case.answers();
     case.both_are_killed();
     let last = case.starts();
@@ -965,6 +982,7 @@ fn a_session_whose_record_does_not_tell_is_held_over_each_start_and_its_stop_is_
         case.stops(&part);
         case.runs_on();
         drop(part);
+        case.nothing_runs_on();
         case.answers();
         case.both_are_killed();
         let whole = case.holds(&harness);
@@ -1530,7 +1548,9 @@ fn the_end_of_a_session_whose_harness_is_gone_stands_soon_after_the_log_takes_it
 
 /// The keeper of a session that the part follows is ended while it ends itself: it removed the record of the tree, whose
 /// harness is gone, and not its reach, and another program listens on its port since. The stop then lets the session go,
-/// by the keeper that is gone and not by that program.
+/// by the keeper that is gone and not by that program. The harness alone is killed, so that its keeper ends itself and
+/// gives the part the stream to its end first, and the reach that it removed last is put back. A keeper that is killed is
+/// another case: on Windows its port may be closed before the system says that the process ended.
 #[test]
 fn a_keeper_ended_before_it_removed_its_reach_holds_no_session() {
     let mut case = Case::new("launched-part-half-ended", false);
@@ -1539,10 +1559,13 @@ fn a_keeper_ended_before_it_removed_its_reach_holds_no_session() {
     let part = case.starts();
     case.is_followed();
     let _ = busy_keeper(&case.folder);
+    let taken = std::fs::read(case.folder.join(REACH)).expect("the reach");
     case.stops(&part);
     case.runs_on();
-    case.both_are_killed();
-    std::fs::remove_file(case.folder.join(TREE)).expect("the record");
+    kill(case.record.harness);
+    assert!(gone_within(case.keeper()), "the keeper runs on");
+    assert!(!case.folder.join(TREE).exists(), "the record stays");
+    std::fs::write(case.folder.join(REACH), taken).expect("the reach");
     case.daemon.within(
         "the session is let go: look at Worker::ends_left in crates/hive/src/daemon/launched/part.rs",
         || {
