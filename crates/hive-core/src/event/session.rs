@@ -746,8 +746,10 @@ impl Kind for Given {
 /// that was running, holds the old text long after.
 ///
 /// It says what the checkout held and not what the session loaded: a file in a folder below, or a
-/// rule for some paths, is loaded later or never. It names the file by the proposal alone, and holds
-/// no text of it and no path. A proposal changes one file, so one entry says it all.
+/// rule for some paths, is loaded later or never. Hive looks at the `at` of the report, a little later than the
+/// start and a minute later at most, and an edit in between is taken for what the session started with. It
+/// names the file by the proposal alone, and holds no text of it and no path. A proposal changes one file,
+/// so one entry says it all.
 ///
 /// It names at least one proposal, each once, and [`Instructed::MOST`] at most: the writer names those
 /// first that were accepted last, and leaves the older ones out. Of a proposal that it does not name

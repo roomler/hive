@@ -1161,7 +1161,7 @@ pub const ROUTES: &[Route] = &[
         request: Some(schema::<DecideRequest>),
         answer: Answer::Accepted,
         errors: COMMAND_ON_ONE,
-        summary: "Accepts or rejects a proposal, by the reference of the diff that the person was shown. Accepting makes one commit that holds that diff and nothing else, or writes the file where it lies in no repository. Where that cannot be done it is 422 command_refused with the reason and nothing has changed; a proposal that is decided already, another diff, and a decision while another one on the same proposal is under way are 409 command_conflict. It is the person's alone, as an answer is: a command that a process of a session sends is refused, 422 command_refused.",
+        summary: "Accepts or rejects a proposal, by the reference of the diff that the person was shown. Accepting makes one commit that holds that diff and nothing else, or writes the file where it lies in no repository. Where that cannot be done it is 422 command_refused with the reason and nothing has changed; a proposal that is decided already, another diff, and a decision while another one on the same proposal is under way are 409 command_conflict. So is the rejection of a proposal whose change stands already, as where the server ended between the commit and its record: the message says what stands, and accepting the proposal again records it. It is the person's alone, as an answer is: a command that a process of a session sends is refused, 422 command_refused.",
     },
     Route {
         id: "codes.make",
