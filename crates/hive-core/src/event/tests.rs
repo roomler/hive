@@ -1215,6 +1215,14 @@ pub(crate) const TABLE: &[Row] = &[
         &[By::Nobody],
     ),
     (
+        "session.instructed",
+        Depth::Session,
+        Depth::Session,
+        Who::Absent,
+        Keying::Report,
+        &[By::Nobody],
+    ),
+    (
         "run.defined",
         Depth::Run,
         Depth::Run,
@@ -1801,7 +1809,8 @@ fn every_kind_declares_what_the_table_says_and_refuses_an_unknown_field() {
 
 /// Every example and every generated event names a source that may write its kind: Hive for a
 /// kind that only Hive writes, a source of a harness for a kind keyed by its occurrence and for a
-/// report, and any source for the rest. A kind that only Hive writes has no key.
+/// report, and any source for the rest. A kind that only Hive writes has no key, but for Hive's own report on an
+/// event.
 #[test]
 fn every_event_names_a_source_that_may_write_its_kind() {
     let only_hive: BTreeSet<&str> = ONLY_HIVE.iter().copied().collect();
@@ -1810,7 +1819,9 @@ fn every_event_names_a_source_that_may_write_its_kind() {
     for name in &only_hive {
         let example = examples.iter().find(|event| event.data.name() == *name);
         let example = example.unwrap_or_else(|| panic!("{name} is no kind"));
-        assert_eq!(example.data.keying(), Keying::Unkeyed, "{name}");
+        let keying = example.data.keying();
+        let is_report = *name == "session.instructed" && keying == Keying::Report;
+        assert!(keying == Keying::Unkeyed || is_report, "{name}");
     }
     for example in &examples {
         let writer = Writer::of(&example.data);

@@ -26,14 +26,17 @@
 //! beside the report on the start, which says what the session started with, and beside the
 //! requests of a model, which say what each request used.
 
+use core::fmt;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Depth, EventError, EventFields, EventId, Keying, Kind, Version, Who};
+use super::{Depth, EventError, EventFields, EventId, Keying, Kind, Source, Version, Who};
 use crate::account::{LimitReading, LimitWindow};
 use crate::body::BodyRef;
 use crate::cost::{CacheLifetime, Count, Money};
-use crate::id::{ExternalId, ProfileKey, SessionId, WorkspaceId};
+use crate::finding::ProposalId;
+use crate::id::{ExternalId, ProfileKey, SessionId, WorkspaceId, sha256};
 use crate::name::HarnessName;
 use crate::placement::{AccountRef, DialSetting, Placement};
 use crate::spine::{EndCause, RotationCause};
@@ -732,6 +735,213 @@ impl Kind for Given {
     }
 }
 
+/// `session.instructed`: which of the changes that a person accepted in their instruction files the
+/// checkout of a session held as the session started. It is a report on the start.
+///
+/// The daemon writes it, beside its other work, once it takes the start of a session, for the
+/// proposals that a person accepted not long before, and writes none where there is no such proposal.
+/// Only Hive writes the kind, from the source `hive`, which its check holds.
+/// By it a reader tells the sessions that ran with the text before a change from those that ran with
+/// the text after it. The time of the change does not tell them apart: another checkout, or a session
+/// that was running, holds the old text long after.
+///
+/// It says what the checkout held and not what the session loaded: a file in a folder below, or a
+/// rule for some paths, is loaded later or never. It names the file by the proposal alone, and holds
+/// no text of it and no path. A proposal changes one file, so one entry says it all.
+///
+/// It names at least one proposal, each once, and [`Instructed::MOST`] at most: the writer names those
+/// first that were accepted last, and leaves the older ones out. Of a proposal that it does not name
+/// it says nothing, so the session is neither one with that change nor one without it. Serialised as
+/// `{"about":"<id>","on":{"kind":"started","changes":[{"proposal":"<id>","held":{"kind":"text","hash":"sha256:...","stands":"after"}}]}}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Instructed {
+    /// The id of the start that this report adds to.
+    pub about: EventId,
+    /// The kind of that event, with the changes.
+    pub on: InstructedOn,
+}
+
+/// The kind of the event of the session family that a report of accepted changes is about, by the
+/// second word of its name, with the changes. A session's start is the one kind reported on.
+/// Serialised as `{"kind":"started","changes":[...]}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "SessionInstructedOn")]
+pub enum InstructedOn {
+    /// A `session.started`.
+    Started {
+        /// The accepted proposals, each named once, those that were accepted last first.
+        #[schemars(length(min = 1, max = Instructed::MOST), extend("uniqueItems" = true))]
+        changes: Vec<InstructedChange>,
+    },
+}
+
+/// An accepted proposal and what a checkout held of the file that it changed. Serialised as its
+/// fields.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InstructedChange {
+    /// The proposal, whose event names the project and the repository of the file, and whose diff names
+    /// its path.
+    pub proposal: ProposalId,
+    /// What the checkout held at that path.
+    pub held: InstructionHeld,
+}
+
+/// What a checkout held at the path of an instruction file. Serialised as
+/// `{"kind":"text","hash":"sha256:...","stands":"after"}`, `{"kind":"absent","stands":"neither"}` or
+/// `{"kind":"unread"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InstructionHeld {
+    /// A text.
+    Text {
+        /// The hash that names its version.
+        hash: TextHash,
+        /// Whether it is the text before the change or after it.
+        stands: ChangeStands,
+    },
+    /// No file. It is a version like any other, since a change can take a file away or make one.
+    Absent {
+        /// Where no file is there, that is `before` for a change that makes the file, `after` for one that
+        /// takes it away, and `neither` for one that changes its lines.
+        stands: ChangeStands,
+    },
+    /// Nobody can say, since the file could not be read. It is no version.
+    Unread {},
+}
+
+/// Whether a file stands as before a change or as after it.
+///
+/// Of a text it is judged by the lines of the change alone, so an edit elsewhere in the file does not
+/// matter. Each hunk of the diff has two sides: the old one is its lines that stay and those that go,
+/// the new one its lines that stay and those that come. A side is found where its lines stand in the
+/// text one behind the other, wherever that is, whatever ends each line. Where a change adds or takes
+/// lines at an end of the file, the shorter side is a part of the longer one, and is not counted where
+/// it is found within that. Where neither side of a hunk is found, both are looked for again with one
+/// line less of those that stay at either end, and so on while each side has a line left that is not
+/// empty. So where a change only takes lines out, a line that stays beside them has to show that they
+/// are gone, and where a line stands twice in the file, the lines around it tell which of the two is
+/// meant.
+///
+/// The hash beside it stays true should a later build judge by a better rule. Serialised as
+/// `"before"`, `"after"` or `"neither"`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeStands {
+    /// The old side of every hunk is found, and the new side of none.
+    Before,
+    /// The new side of every hunk is found, and the old side of none.
+    After,
+    /// Anything else, as where somebody rewrote the lines since, or undid a part of the change.
+    Neither,
+}
+
+/// The hash of a text by which two versions of it are told apart: the SHA-256 of its bytes, with
+/// each end of a line read as one line feed, since git writes one version with other ends of lines on
+/// another system.
+///
+/// It names no body: Hive holds no text for it. Serialised as `sha256:` with 64 lowercase
+/// hexadecimal digits.
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(try_from = "String", into = "String")]
+#[schemars(schema_with = "text_hash_schema")]
+pub struct TextHash(String);
+
+impl TextHash {
+    /// What stands before the digits.
+    const SCHEME: &'static str = "sha256:";
+    /// How many digits it has.
+    const DIGITS: usize = 64;
+
+    /// The hash of a text.
+    pub fn of(text: &str) -> Self {
+        let digest = sha256(text.replace("\r\n", "\n").as_bytes());
+        let digits: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        Self(format!("{}{digits}", Self::SCHEME))
+    }
+
+    /// The hash as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for TextHash {
+    type Error = TextHashError;
+
+    fn try_from(text: String) -> Result<Self, TextHashError> {
+        let fits = text.strip_prefix(Self::SCHEME).is_some_and(|digits| {
+            let is_one = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+            digits.len() == Self::DIGITS && digits.bytes().all(is_one)
+        });
+        if fits {
+            Ok(Self(text))
+        } else {
+            Err(TextHashError)
+        }
+    }
+}
+
+impl From<TextHash> for String {
+    fn from(hash: TextHash) -> Self {
+        hash.0
+    }
+}
+
+/// The schema of the hash of a text: `sha256:` and 64 lowercase hexadecimal digits.
+fn text_hash_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let long = TextHash::SCHEME.len() + TextHash::DIGITS;
+    crate::schema::text("^sha256:[0-9a-f]{64}$", long, long)
+}
+
+/// A text that is no hash of a text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TextHashError;
+
+impl fmt::Display for TextHashError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the hash of a text is sha256: and 64 lowercase hexadecimal digits")
+    }
+}
+
+impl core::error::Error for TextHashError {}
+
+impl Instructed {
+    /// The most proposals that one report names.
+    pub const MOST: usize = 32;
+}
+
+impl Kind for Instructed {
+    const NAME: &'static str = "session.instructed";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Session, Depth::Session);
+    const WHO: Who = Who::Absent;
+    const KEYING: Keying = Keying::Report;
+
+    /// Only Hive looks at the checkout, so the source is `hive`. The report names at least one proposal, each
+    /// once, and no more than fit.
+    fn check(&self, event: &EventFields) -> Result<(), EventError> {
+        let InstructedOn::Started { changes } = &self.on;
+        let mut names: Vec<ProposalId> = changes.iter().map(|change| change.proposal).collect();
+        names.sort_unstable();
+        let is_twice = names.windows(2).any(|pair| pair[0] == pair[1]);
+        let by_hive = event.source == Source::Hive;
+        if by_hive && !names.is_empty() && names.len() <= Self::MOST && !is_twice {
+            Ok(())
+        } else {
+            Err(EventError::Changes)
+        }
+    }
+
+    fn about(&self) -> Option<EventId> {
+        Some(self.about)
+    }
+}
+
 /// `session.met`: Hive met a session first in an event that is not its start, a kind that only
 /// Hive writes.
 ///
@@ -823,7 +1033,7 @@ mod tests {
     use crate::clock::{SeededEntropy, SimulatedClock, draw};
     use crate::event::{Data, Event, EventKey, KindName, ReportKey, Source};
     use crate::id::NodeId;
-    use crate::strategy::kinds_without_fields;
+    use crate::strategy::{HARNESS_SOURCES, kinds_without_fields};
 
     const OBSERVED: &str = r#"{"kind":"observed","harness":"claude-code","node":"019af463-8f9b-7005-8203-040506070809","workspace":"019af463-8f9b-7006-8203-040506070809","model":null,"effort":null,"account":null}"#;
     const HANDOFF: &str = r#"{"how":"handoff","body":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}"#;
@@ -983,6 +1193,106 @@ mod tests {
             Err(EventError::Duplicate)
         );
         assert_eq!(given("null", PERSON), Err(EventError::Actor));
+    }
+
+    #[test]
+    fn a_report_of_accepted_changes_names_each_proposal_once_and_at_least_one() {
+        let said = |changes: &str| {
+            text(
+                EVENT,
+                "session.instructed",
+                &format!(
+                    r#"{{"about":"{EVENT}","on":{{"kind":"started","changes":[{changes}]}}}}"#
+                ),
+                "null",
+                Depth::Session,
+            )
+            .replace(r#""source":"hook""#, r#""source":"hive""#)
+        };
+        let hash = TextHash::of("- Run it.\n");
+        let stands = |stands: &str| {
+            format!(
+                r#"{{"kind":"text","hash":"{}","stands":"{stands}"}}"#,
+                hash.as_str()
+            )
+        };
+        let change = |at: usize, held: &str| {
+            let proposal = format!("019af463-8f9b-7{at:03}-8203-040506070809");
+            format!(r#"{{"proposal":"{proposal}","held":{held}}}"#)
+        };
+        let held = [
+            stands("before"),
+            stands("after"),
+            stands("neither"),
+            r#"{"kind":"absent","stands":"after"}"#.to_owned(),
+            r#"{"kind":"unread"}"#.to_owned(),
+        ];
+        let all: Vec<String> = (0..5).map(|at| change(at, &held[at])).collect();
+        let full = said(&all.join(","));
+        round_trip(&full);
+        // Every other source, a named one and one that a later build may name.
+        let sources = HARNESS_SOURCES.map(|source| source.as_str().to_owned());
+        for source in sources.into_iter().chain(["api".to_owned()]) {
+            let elsewhere = full.replace(r#""source":"hive""#, &format!(r#""source":"{source}""#));
+            assert_eq!(
+                read(&elsewhere).unwrap_err(),
+                EventError::Changes,
+                "{source}"
+            );
+        }
+        let refused = |changes: &str| read(&said(changes)).map(|_| ()).unwrap_err();
+        assert_eq!(refused(""), EventError::Changes);
+        let twice = [
+            change(0, &held[0]),
+            change(1, &held[1]),
+            change(0, &held[3]),
+        ];
+        assert_eq!(refused(&twice.join(",")), EventError::Changes);
+        let many = |most: usize| -> String {
+            let all: Vec<String> = (0..most).map(|at| change(at, &held[1])).collect();
+            all.join(",")
+        };
+        round_trip(&said(&many(Instructed::MOST)));
+        assert_eq!(refused(&many(Instructed::MOST + 1)), EventError::Changes);
+        let unsaid = format!(r#"{{"kind":"text","hash":"{}"}}"#, hash.as_str());
+        for unsaid in [
+            &*unsaid,
+            r#"{"kind":"absent"}"#,
+            r#"{"kind":"unread","stands":"after"}"#,
+        ] {
+            let refused = refused(&change(0, unsaid));
+            assert!(
+                matches!(refused, EventError::Data { .. }),
+                "{unsaid}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_has_one_hash_whatever_ends_its_lines() {
+        let hash = TextHash::of("- Run it.\n- Say it.\n");
+        assert_eq!(hash, TextHash::of("- Run it.\r\n- Say it.\r\n"));
+        assert_ne!(hash, TextHash::of("- Run it.\n- Say it."));
+        // The known answer of FIPS 180-4 for `abc`.
+        let known = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(TextHash::of("abc").as_str(), known);
+        assert_eq!(
+            TextHash::try_from(known.to_owned()),
+            Ok(TextHash::of("abc"))
+        );
+        for text in [
+            &known[7..],
+            &known[..70],
+            &known.to_uppercase(),
+            "",
+            "sha256:",
+        ] {
+            assert_eq!(
+                TextHash::try_from(text.to_owned()),
+                Err(TextHashError),
+                "{text}"
+            );
+        }
     }
 
     #[test]

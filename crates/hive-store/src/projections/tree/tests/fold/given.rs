@@ -54,7 +54,10 @@ fn given(start: &Value, name: &str, second: u64) -> Vec<Value> {
             &json!(time(second).to_string()),
             20 * i64::try_from(texts.len()).expect("few"),
         );
-        text["source"] = json!("transcript_import");
+        // This report is written by Hive alone, and is not read from another source.
+        if kind != session::Instructed::NAME {
+            text["source"] = json!("transcript_import");
+        }
         let (mut at_agent, mut in_session) = (agent, Some(session));
         let data = &mut text["data"];
         if example.data.keying() == Keying::Report {

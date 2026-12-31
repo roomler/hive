@@ -625,7 +625,10 @@ fn given(start: &Value) -> Vec<Value> {
         let (family, _) = kind.split_once('.').expect("a name of two words");
         let mut text = serde_json::to_value(example).expect("an event is written as JSON");
         text["at"] = moved(&start["at"], 20 * i64::try_from(texts.len()).expect("few"));
-        text["source"] = json!("transcript_import");
+        // This report is written by Hive alone, and is not read from another source.
+        if kind != "session.instructed" {
+            text["source"] = json!("transcript_import");
+        }
         let (mut agent, mut in_session) = (start["agent"].clone(), start["session"].clone());
         let data = &mut text["data"];
         if example.data.keying() == Keying::Report {

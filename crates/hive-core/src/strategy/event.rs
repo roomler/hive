@@ -117,6 +117,7 @@ fn spine_kinds() -> Vec<Generator> {
         kind(external_id().prop_map(|harness_id| session::PromptReached { harness_id })),
         kind(Just(session::Interrupted {})),
         kind(session_given()),
+        kind(session_instructed()),
         kind(
             (name::<HarnessName>(), external_id()).prop_map(|(harness, harness_id)| session::Met {
                 harness,
@@ -150,6 +151,40 @@ fn turn_ended() -> impl Strategy<Value = turn::Ended> {
                 .with(turn::GoesOn::counted(work, count(timed_prompts)))
         });
     prop_oneof![every().prop_map(turn::Ended::of), said]
+}
+
+/// The hash of a text of any characters.
+pub fn text_hash() -> impl Strategy<Value = session::TextHash> {
+    ".{0,12}".prop_map(|text| session::TextHash::of(&text))
+}
+
+/// Some accepted changes, each proposal once, with what the checkout of a session held: a report on a
+/// start.
+fn session_instructed() -> impl Strategy<Value = session::Instructed> {
+    let stands = || {
+        prop_oneof![
+            Just(session::ChangeStands::Before),
+            Just(session::ChangeStands::After),
+            Just(session::ChangeStands::Neither),
+        ]
+    };
+    let held = prop_oneof![
+        (text_hash(), stands())
+            .prop_map(|(hash, stands)| session::InstructionHeld::Text { hash, stands }),
+        stands().prop_map(|stands| session::InstructionHeld::Absent { stands }),
+        Just(session::InstructionHeld::Unread {}),
+    ];
+    let changes = proptest::collection::btree_map(id(ProposalId::new), held, 1..4);
+    let changes = changes.prop_map(|changes| {
+        let changes = changes.into_iter();
+        changes
+            .map(|(proposal, held)| session::InstructedChange { proposal, held })
+            .collect()
+    });
+    (event_id(), changes).prop_map(|(about, changes)| session::Instructed {
+        about,
+        on: session::InstructedOn::Started { changes },
+    })
 }
 
 /// What a session was given: a report on a start, with lists that name each thing once, or that
@@ -831,13 +866,14 @@ pub fn generators() -> Vec<Generator> {
 pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.ended"];
 
 /// The kinds that only Hive writes, by their stored names, as their doc comments and the pages
-/// say: the one place that names them. Such a kind has no key, and its events name the source
-/// `hive`. This is no check on a source when an event is made, since a source is an open name: the
+/// say: the one place that names them. Such a kind has no key, but for Hive's report of the accepted
+/// changes that a session started with, and its events name the source `hive`. This is no check on a source when an event is made, since a source is an open name: the
 /// record of a workspace, the progress of an import, the events of a timer, the record of the
-/// definitions of a run, the confirmation and the lapse of standing rules, the confirmation of the
+/// definitions of a run, that report of the accepted changes, the confirmation and the lapse of standing rules, the confirmation of the
 /// templates, the turn of the setting steer, and the yes to lost events alone hold their source in
 /// their own checks.
-pub const ONLY_HIVE: [&str; 58] = [
+pub const ONLY_HIVE: [&str; 59] = [
+    "session.instructed",
     "session.launched",
     "placement.decided",
     "schedule.fired",

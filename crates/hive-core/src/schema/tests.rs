@@ -19,6 +19,7 @@ use crate::event::import::{Head, Resume};
 use crate::event::log::LossMark;
 use crate::event::model_request::{Attempt, Status};
 use crate::event::schedule::OutputName;
+use crate::event::session::TextHash;
 use crate::event::steer::HomeMark;
 use crate::event::template::Point;
 use crate::event::tool::ToolClass;
@@ -40,7 +41,7 @@ use crate::spine::Generation;
 use crate::strategy::{
     account_ref, body_ref, config, dial, event_id, external_id, folder, handle, home_mark, id,
     import_resume, loss_mark, name, profile_key, reported_name, reported_text, runner_of, source,
-    timestamp, tool_class, transcript_head,
+    text_hash, timestamp, tool_class, transcript_head,
 };
 use crate::task::{ChecklistItemId, TaskId};
 use crate::time::Duration;
@@ -634,6 +635,20 @@ fn leaves() -> Vec<Leaf> {
                 "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a0",
                 "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a080",
                 "sha512:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                "sha256:",
+                "",
+            ],
+        ),
+        leaf::<TextHash>(
+            text_hash().prop_map(String::from),
+            &[
+                "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                "sha256:9F86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a0",
+                "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a080",
+                "sha256:gf86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                "sha512:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
                 "sha256:",
                 "",
             ],

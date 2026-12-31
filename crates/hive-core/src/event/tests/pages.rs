@@ -934,11 +934,47 @@ const LISTS: &[List] = &[
         page: "docs/concepts/event.md",
         place: "the row of session, column Carries",
         form: Form::Text(
-            "Given is each source's report `about` (in reported and given) a start, `on` (in reported and given) which",
+            "Given is each source's report `about` (in reported, given and instructed) a start, `on` (in reported, given and instructed) which",
         ),
         words: &[("a start", "started")],
         of: "SessionGivenOn",
         values: values::<crate::event::session::GivenOn>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of session, column Carries",
+        form: Form::Text("held of its file as the session started"),
+        words: &[("started", "started")],
+        of: "SessionInstructedOn",
+        values: values::<crate::event::session::InstructedOn>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of session, column Carries",
+        form: Form::Text(
+            "what was `held` there: a text by its `hash`, no file, or a file that nobody could read",
+        ),
+        words: &[
+            ("a text by its `hash`", "text"),
+            ("no file", "absent"),
+            ("a file that nobody could read", "unread"),
+        ],
+        of: "InstructionHeld",
+        values: values::<crate::event::session::InstructionHeld>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of session, column Carries",
+        form: Form::Text(
+            "`stands` says whether it is as before the change, as after it, or neither, by the lines of the change alone",
+        ),
+        words: &[
+            ("as before the change", "before"),
+            ("as after it", "after"),
+            ("neither", "neither"),
+        ],
+        of: "ChangeStands",
+        values: values::<crate::event::session::ChangeStands>,
     },
     List {
         page: "docs/concepts/event.md",
