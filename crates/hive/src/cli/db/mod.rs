@@ -163,7 +163,10 @@ fn said(found: &Integrity) -> String {
     }
     let unchecked = found.damaged.iter();
     let unchecked = unchecked.filter(|row| row.why == NotRead::NoCheck).count();
-    match found.damaged.len() - unchecked {
+    let changed = (found.damaged.iter())
+        .filter(|row| row.why.reads() && row.why != NotRead::NoCheck)
+        .count();
+    match found.damaged.len() - unchecked - changed {
         0 => {}
         1 => text.push_str(
             "1 row of the log does not read: it stays as it is, and Hive gives it as an unread event\n",
@@ -179,6 +182,15 @@ fn said(found: &Integrity) -> String {
         ),
         rows => text.push_str(&format!(
             "{rows} rows of the log lost their checks: Hive gives each as the event that it holds\n"
+        )),
+    }
+    match changed {
+        0 => {}
+        1 => text.push_str(
+            "1 row of the log changed after it came: Hive gives it as the event that its text is\n",
+        ),
+        rows => text.push_str(&format!(
+            "{rows} rows of the log changed after they came: Hive gives each as the event that its text is\n"
         )),
     }
     for problem in &found.problems {

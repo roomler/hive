@@ -292,20 +292,25 @@ impl LogAhead {
         let Some(walked) = walked.filter(|walked| walked.last == last) else {
             return Ok(());
         };
-        let damaged = self.reader.of().damaged;
+        let of = self.reader.of();
         self.reader.reading(|connection| {
             if read::last(connection)?.0 != last {
                 return Ok(());
+            }
+            // What differs may be the index or the row of an event.
+            if !log.are(&walked.sums) {
+                return indexes::apart::compared(connection, of, last, log);
             }
             // An event may be lost though the store holds as many as it says.
             let told = indexes::told(
                 connection,
                 log,
                 &walked.sums,
-                &damaged.stopped(log.differ(&walked.sums)),
+                &of.damaged.stopped(log.differ(&walked.sums)),
+                of.damaged.missing(),
             )
             .map_err(StoreError::new)?;
-            damaged.compared(connection, last, log, &walked.sums, told)
+            (of.damaged).compared(connection, last, log, &walked.sums, told)
         })
     }
 

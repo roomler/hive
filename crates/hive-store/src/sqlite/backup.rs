@@ -23,6 +23,7 @@ use std::time::Duration;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Row};
 
 use super::damaged::{self, DamagedRow, NotRead};
+use super::indexes::apart::columns_of;
 use super::seek::{self, Found};
 use super::{append, read, schema};
 use crate::contract::{Counts, StoreError};
@@ -163,7 +164,7 @@ fn closed(copy: &Path) -> rusqlite::Result<()> {
     copy.close().map_err(|(_, error)| error)
 }
 
-/// How many rows of the log of a copy do not read, where one that lost its check alone reads, and how many events the
+/// How many rows of the log of a copy do not read ([`NotRead::reads`]), and how many events the
 /// store gives that the copy does not give at their changes with their texts.
 ///
 /// A copy that has every row that it states, each with the text that came for its change, lacks nothing, and the store
@@ -178,7 +179,7 @@ pub(super) fn lost_in(store: &Connection, copy: &Connection) -> rusqlite::Result
         return Ok((0, 0));
     }
     let unread = texts.damaged.iter();
-    let unread = unread.filter(|row| row.why != NotRead::NoCheck).count();
+    let unread = unread.filter(|row| !row.why.reads()).count();
     let given = |connection| -> rusqlite::Result<BTreeMap<i64, u32>> {
         let mut texts = Texts::new(connection, &id);
         texts.given = Some(BTreeMap::new());
@@ -212,7 +213,7 @@ pub struct Integrity {
     pub counts: Counts,
     /// What is wrong, as SQLite and the rules of the schema say it. Empty where nothing is.
     pub problems: Vec<String>,
-    /// The rows of the log that do not read ([`damaged`]), each of which is one of the problems. A
+    /// The damaged rows of the log ([`damaged`]), each of which is one of the problems. A
     /// [`Depth::Quick`] check reads no text and finds none.
     pub damaged: Vec<DamagedRow>,
 }
@@ -424,10 +425,10 @@ fn referred(connection: &Connection, problems: &mut Vec<String>) -> rusqlite::Re
 
 /// The held texts of the log, each with its check and the one of the change before it, from a change on
 /// (`seek::after`).
-const TEXTS: &str = r#"SELECT e.change, e.text, c."check", b."check", e.id, e.unread, e.first FROM events e LEFT JOIN changes c ON c.change = e.change LEFT JOIN changes b ON b.change = e.change - 1 WHERE e.change >= ?1 ORDER BY e.change LIMIT ?2"#;
+const TEXTS: &str = r#"SELECT e.change, e.text, c."check", b."check", e.id, e.at, e.kind, e.version, e.source, e.node, e.run, e.agent, e.session, e.turn, e.unread, e.first FROM events e LEFT JOIN changes c ON c.change = e.change LEFT JOIN changes b ON b.change = e.change - 1 WHERE e.change >= ?1 ORDER BY e.change LIMIT ?2"#;
 
 /// The held text of a change, as [`TEXTS`] selects it.
-const TEXT_AT: &str = r#"SELECT e.change, e.text, c."check", b."check", e.id, e.unread, e.first FROM events e LEFT JOIN changes c ON c.change = e.change LEFT JOIN changes b ON b.change = e.change - 1 WHERE e.change = ?1"#;
+const TEXT_AT: &str = r#"SELECT e.change, e.text, c."check", b."check", e.id, e.at, e.kind, e.version, e.source, e.node, e.run, e.agent, e.session, e.turn, e.unread, e.first FROM events e LEFT JOIN changes c ON c.change = e.change LEFT JOIN changes b ON b.change = e.change - 1 WHERE e.change = ?1"#;
 
 /// How many events the store says it holds.
 const HELD: &str = "SELECT held FROM store WHERE one = 1";
@@ -511,14 +512,14 @@ impl<'c> Texts<'c> {
             came: None,
             placed: true,
         };
-        let (id, first) = (damaged::id_of(row, 4)?, damaged::number_of(row, 6)?);
+        let (id, first) = (damaged::id_of(row, 4)?, damaged::number_of(row, 15)?);
         let is_placed = |is_doubtful: bool| -> rusqlite::Result<bool> {
             Ok(first == Some(change)
                 || !is_doubtful
                 || append::is_named(self.connection, change, id)?)
         };
-        let text = match damaged::read_of(id, damaged::text_of(row, 1)?) {
-            Ok(text) => text,
+        let (text, stated) = match damaged::stated_of(id, damaged::text_of(row, 1)?) {
+            Ok(read) => read,
             Err(why) => {
                 judged.placed = is_placed(first.is_some())?;
                 judged.why = Some(why);
@@ -537,7 +538,7 @@ impl<'c> Texts<'c> {
         judged.placed = is_placed(judged.came == Some(false))?;
         // Nothing says that this is the text that came, so where Hive read that one, it has to read this one too.
         if judged.came != Some(true)
-            && damaged::read_before(row, 5)?
+            && damaged::read_before(row, 14)?
             && let Err(why) = damaged::event_of(id, Ok(text.get().to_owned()), true)
         {
             judged.why = Some(why);
@@ -546,9 +547,13 @@ impl<'c> Texts<'c> {
         if self.given.is_some() {
             judged.text = Some(append::check_of(&[], text.get()));
         }
-        if check.is_none() {
-            judged.why = Some(NotRead::NoCheck);
-        }
+        // The columns are held against the text that came. Of another text its check says that it changed.
+        let columns = match judged.came {
+            Some(false) => None,
+            Some(true) => columns_of(row, 4, &stated)?.why(),
+            None => (columns_of(row, 4, &stated)?.why()).map(|_| NotRead::OtherColumns),
+        };
+        judged.why = columns.or(check.is_none().then_some(NotRead::NoCheck));
         Ok(judged)
     }
 

@@ -210,7 +210,7 @@ fn an_older_text_whose_newer_one_is_lost_is_given_as_unread() {
 
 /// The row of before is back in the table, the newer one is not there, and everything else of the file agrees with the
 /// table. So nothing but `moved` says it.
-fn older_is_back(word: &str) -> (Home, Vec<String>, String) {
+pub(super) fn older_is_back(word: &str) -> (Home, Vec<String>, String) {
     let (home, [before, after], texts, newer) = came_again(word, true);
     let apart = home.folder().join("before.db");
     std::fs::write(&apart, before).expect("the file is written");
@@ -393,7 +393,7 @@ fn a_whole_store_of_events_that_came_again_has_no_such_row() {
             .collect(),
         indexes: BTreeSet::new(),
     };
-    let made = store.makes_index_anew(Index::Kinds, &accepted, || {});
+    let made = store.makes_accepted_anew(&accepted, || {});
     made.expect("a person said so");
     whole(&store);
     store

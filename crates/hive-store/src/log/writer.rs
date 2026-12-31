@@ -46,6 +46,10 @@
 //! failed may be found done all the same once the store is opened again, since the journal may
 //! hold it (`SqliteStore::commit_group`).
 //!
+//! **A job that runs alone** ([`Log::try_alone`]) opens transactions of its own, which no group holds: the making of an
+//! index is one, since it has to know that no row was written since it read the log, and holds the whole file before it
+//! commits. The group before it commits and is answered first, and every job behind it waits until it is done.
+//!
 //! The queue is bounded: [`Log::try_run`] refuses a job when it is full, so the daemon can answer
 //! that it is busy, and [`Log::run`] waits for room, for a caller on a thread of its own.
 //! [`Running::stop`] lets the jobs queued before it run, and gives the store back to be closed.
@@ -108,10 +112,25 @@ impl Drop for Deferred {
 /// its group failed before it: whether to keep what it wrote, and its answer.
 type Job = Box<dyn FnOnce(Option<&mut SqliteStore>) -> (bool, Finish) + Send>;
 
+/// A job that runs outside of every group and tells what became of it itself.
+type Alone = Box<dyn FnOnce(&mut SqliteStore) + Send>;
+
+/// What ends a group before every job that waits is in it.
+enum End {
+    /// The group ended with the queue, or is full.
+    None,
+    /// This job runs next, alone.
+    Alone(Alone),
+    /// The thread stops.
+    Stop,
+}
+
 /// What the queue carries.
 enum Command {
     /// A job, and what it asks before it is answered.
     Job(Job, Durability),
+    /// A job outside of every group.
+    Alone(Alone),
     /// The end: the jobs before it run, and the thread gives the store back.
     Stop,
 }
@@ -218,6 +237,20 @@ impl Log {
         }
     }
 
+    /// Queues a job that runs alone, once the group before it was committed and answered, where there is room (the module
+    /// doc). It opens its own transactions, and what comes behind it waits for as long as it takes. A job that panics
+    /// leaves no transaction open.
+    pub fn try_alone(
+        &self,
+        job: impl FnOnce(&mut SqliteStore) + Send + 'static,
+    ) -> Result<(), Refused> {
+        match self.queue.try_send(Command::Alone(Box::new(job))) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(Refused::Full),
+            Err(TrySendError::Disconnected(_)) => Err(Refused::Stopped),
+        }
+    }
+
     /// How far the store of the thread is synced, which stays readable once the thread stopped.
     pub fn syncs(&self) -> &Syncs {
         &self.syncs
@@ -302,13 +335,19 @@ fn work(mut store: SqliteStore, queue: &Receiver<Command>) -> SqliteStore {
             }
             Err(TryRecvError::Disconnected) => break,
         };
-        let (jobs, durability, stop) = gather(first, queue);
+        let (jobs, durability, end) = gather(first, queue);
         if !jobs.is_empty() {
             run_group(&mut store, jobs, durability);
             store.sync_behind(false);
         }
-        if stop {
-            break;
+        match end {
+            End::None => {}
+            End::Alone(job) => {
+                if catch_unwind(AssertUnwindSafe(|| job(&mut store))).is_err() {
+                    store.rollback_group();
+                }
+            }
+            End::Stop => break,
         }
     }
     store.sync_behind(true);
@@ -317,9 +356,9 @@ fn work(mut store: SqliteStore, queue: &Receiver<Command>) -> SqliteStore {
 
 /// The jobs of one group: the first command and every job that waits behind it, up to
 /// [`GROUP_MOST`], what the group asks before its jobs are answered, a sync where one of them asks
-/// for it, and whether the end came among them. What waits behind the end is not taken: it is
+/// for it, and what ended it. What waits behind the end of the thread is not taken: it is
 /// dropped with the queue once the thread gives the store back.
-fn gather(first: Command, queue: &Receiver<Command>) -> (Vec<Job>, Durability, bool) {
+fn gather(first: Command, queue: &Receiver<Command>) -> (Vec<Job>, Durability, End) {
     let mut jobs = Vec::new();
     let mut durability = Durability::Written;
     let mut next = Some(first);
@@ -331,14 +370,15 @@ fn gather(first: Command, queue: &Receiver<Command>) -> (Vec<Job>, Durability, b
                 }
                 jobs.push(job);
             }
-            Command::Stop => return (jobs, durability, true),
+            Command::Alone(job) => return (jobs, durability, End::Alone(job)),
+            Command::Stop => return (jobs, durability, End::Stop),
         }
         if jobs.len() == GROUP_MOST {
             break;
         }
         next = queue.try_recv().ok();
     }
-    (jobs, durability, false)
+    (jobs, durability, End::None)
 }
 
 /// Runs the jobs of one group in one transaction, each in a savepoint, commits, and answers each
@@ -698,6 +738,50 @@ mod tests {
         );
         drop(reader);
         stopped(running);
+    }
+
+    /// A job alone finds what the jobs before it wrote committed, and no group open. The jobs behind it run after it, also
+    /// where it panics in a transaction of its own.
+    #[test]
+    fn a_job_alone_runs_between_two_groups() {
+        let (_home, store) = opened("writer-alone");
+        let reader = Arc::new(store.reader());
+        let (log, running) = Log::start(store, queue(8)).expect("the thread starts");
+        let go = hold(&log);
+        let (tell, told) = channel();
+        let (first, last) = (ended(1), ended(2));
+        let (before, after) = (first.0, last.0);
+        let writes = |text: String| {
+            let tell = tell.clone();
+            log.try_run(
+                move |store: &mut SqliteStore| store.append(vec![text]).map(|_| ()),
+                move |wrote| tell.send(("a group", wrote.is_ok())).expect("it is told"),
+            )
+            .expect("there is room");
+        };
+        writes(first.1);
+        for panics in [false, true] {
+            let (tell, reader) = (tell.clone(), Arc::clone(&reader));
+            log.try_alone(move |store| {
+                let is_alone = store.begin_group(Durability::Synced).is_ok();
+                let is_between = seen(&reader, before) && !seen(&reader, after);
+                tell.send(("alone", is_alone && is_between))
+                    .expect("it is told");
+                assert!(!panics, "it ends within its transaction");
+                store.rollback_group();
+            })
+            .expect("there is room");
+        }
+        writes(last.1);
+        drop(go);
+        let came: Vec<_> = (0..4)
+            .map(|_| told.recv_timeout(WAIT).expect("each ends"))
+            .collect();
+        let expected = ["a group", "alone", "alone", "a group"].map(|which| (which, true));
+        assert_eq!(came, expected);
+        assert!(seen(&reader, after));
+        stopped(running);
+        log.try_alone(|_| {}).expect_err("the thread is gone");
     }
 
     #[test]

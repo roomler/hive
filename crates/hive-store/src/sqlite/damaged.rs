@@ -34,15 +34,25 @@
 //!   store never looks through the log for them on its own: `hive db check` does, in a file
 //!   (`backup::check`).
 //!
+//! - **What is left of it has a mark** ([`DamagedRows::lost`]): a digest of the id of the store, of the change
+//!   and of every byte that the row holds. By it a row is known again that a person looked at
+//!   (`hive_core::event::log`), after a restart as well, and a row that lost more since is another one.
+//!
 //! A row whose text reads, and of whose change the log lost the check, is read as its event. It is
 //! counted all the same ([`NotRead::NoCheck`]), since nothing holds its text against what came.
 //!
-//! Some damage is none of these. A text that was changed into another event of the same id reads as that
-//! event, or as one of a later build where it was one, and `hive db check` alone finds it, by the check of
-//! its change. A column that no longer says
-//! what the text states is found by nothing: the text decides what the row is, and a read by a run, a
-//! session or a kind goes by the index. An index that lost entries hides their events from the reads that
-//! go by it, and from no other: `hive db check` finds that too.
+//! **A row that reads as another event than the one that came** is damaged as well: one letter of its text
+//! changed, as in the id of its session, or one of its columns. Every read gives it as the event that its text is,
+//! since nothing tells the two apart but the check of its change and its columns, and a read holds no text against
+//! these. The read of the whole log does so where an index of the events is not that of the log
+//! (`super::indexes::apart`): it finds such a row by its change, and notes it as one whose event is lost
+//! ([`NotRead::OtherColumns`], [`NotRead::PlaceChanged`], [`NotRead::OtherText`], [`NotRead::Unproven`]), since what it
+//! says is not what was said, or since a read of its run or of its session may miss it. Where the text is the one that
+//! came and another column changed ([`NotRead::ColumnChanged`]), the row counts as damaged and its event as known: the
+//! text decides what the row is, and no read goes by such a column but that by a kind, which gives the row of a changed
+//! one all the same. Where each index is that of the log, `hive db check` alone finds such a text, by the check of its
+//! change, and such a column, by the text. An index that lost entries hides their events from the reads that go by it,
+//! and from no other: `hive db check` finds that too.
 //!
 //! **The indexes** of the kinds, the ids, the runs and the sessions are held against the log all the same, by the
 //! reader that takes the whole of it, and what they lack counts among the events of which not all is known, since
@@ -54,12 +64,14 @@ use core::ops::Bound;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use hive_core::event::log::LossMark;
 use hive_core::event::{ReadEvent, Stated};
 use hive_core::time::Timestamp;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension as _, Row, Rows, params};
 use serde_json::json;
 use serde_json::value::RawValue;
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use super::indexes::{Accepted, Disagrees, Held, Index, Leaves, Sum, Sums, Told};
@@ -149,8 +161,43 @@ pub enum NotRead {
     /// length. Or the row holds the older text of an event that came again, and the newer one is lost.
     Torn,
     /// Its text reads, and the log holds no check of its change, which the positions of the log are made
-    /// of. It is the one damage under which the row is given as its event.
+    /// of. The row is given as its event, and counts as no lost one.
     NoCheck,
+    /// Its text reads, and says another thing of its envelope than the columns, which the append wrote from the text
+    /// that came. The row is given as the event that its text is, and that is not the one that came, or a column of
+    /// it is damaged.
+    OtherColumns,
+    /// Its text is the one that came, by the check of its change, and a column by which no read finds it says another
+    /// thing of its envelope. Every read gives the event that came, and it counts as no lost one.
+    ColumnChanged,
+    /// Its text is the one that came, by the check of its change, and the column of its run or of its session says another
+    /// one. A read of the run or of the session may miss it, so it counts among the lost ones.
+    PlaceChanged,
+    /// Its text reads, and is not the one of the check of its change. The row is given as the event that its text is.
+    OtherText,
+    /// Its text reads, an index lacks its entry, and no check says whether the text is the one that came. The row is
+    /// given as the event that its text is.
+    Unproven,
+}
+
+impl NotRead {
+    /// Whether the row is read as an event all the same.
+    pub fn reads(self) -> bool {
+        matches!(
+            self,
+            Self::NoCheck
+                | Self::OtherColumns
+                | Self::ColumnChanged
+                | Self::PlaceChanged
+                | Self::OtherText
+                | Self::Unproven
+        )
+    }
+
+    /// Whether every read gives the row as the event that came, as far as anything says so. Nothing is lost of it then.
+    pub fn is_known(self) -> bool {
+        matches!(self, Self::NoCheck | Self::ColumnChanged)
+    }
 }
 
 impl fmt::Display for NotRead {
@@ -166,6 +213,21 @@ impl fmt::Display for NotRead {
             Self::Lost => "a part of the file that held its head is lost",
             Self::Torn => "a part of the file that held its text is lost",
             Self::NoCheck => "the log holds no check of its change",
+            Self::OtherColumns => {
+                "its text and its columns say two things, so one of the two changed after it came"
+            }
+            Self::ColumnChanged => {
+                "a column of its row changed after it came, and its text is as it came"
+            }
+            Self::PlaceChanged => {
+                "the run or the session in its row changed after it came, so a read of it may miss the event, and its text is as it came"
+            }
+            Self::OtherText => {
+                "its text does not fit the checks of the log, so it or one beside it changed after it came"
+            }
+            Self::Unproven => {
+                "an index lacks it, and the log lost the check that would say whether its text is as it came"
+            }
         })
     }
 }
@@ -189,9 +251,9 @@ impl fmt::Display for DamagedRow {
             stated,
         } = self;
         let id = stated.id;
-        match why {
-            NotRead::NoCheck => write!(f, "the row of the change {change}, {id}: {why}"),
-            _ => write!(
+        match why.reads() {
+            true => write!(f, "the row of the change {change}, {id}: {why}"),
+            false => write!(
                 f,
                 "the row of the change {change}, {id}, does not read: {why}"
             ),
@@ -206,13 +268,18 @@ pub struct DamagedRows(Arc<Mutex<Met>>);
 
 #[derive(Debug, Default)]
 struct Met {
+    /// The store whose rows they are, or none for a log in memory, which has no damaged row.
+    store: Option<StoreId>,
     /// The change of each. None leaves again, as no damaged row leaves the log, but for what was none
     /// ([`DamagedRows::made_anew`]).
     changes: BTreeSet<NonZeroU64>,
     /// Those that SQLite refuses or does not find.
     refused: BTreeMap<NonZeroU64, NotRead>,
-    /// Those of them that are read as their event ([`NotRead::NoCheck`]).
-    unchecked: BTreeSet<NonZeroU64>,
+    /// Those of them that every read gives as their event ([`NotRead::is_known`]).
+    known: BTreeSet<NonZeroU64>,
+    /// Those that count as lost for as long as an index lacks them ([`NotRead::Unproven`]), each with whether it was one
+    /// of [`Met::known`].
+    unproven: BTreeMap<NonZeroU64, bool>,
     /// The rows that hold the older text of an event whose newer one is lost ([`older`]), as the opening found them.
     older: Arc<BTreeSet<NonZeroU64>>,
     /// Those that are unread and whose row does not say so, which the row of the store does not count.
@@ -239,10 +306,17 @@ struct Met {
     is_compared: bool,
     /// The indexes in which the check of the opening found a fault after such a stop, or a read of the whole log since.
     stopped: BTreeSet<Index>,
-    /// The indexes that are not those of the log, each with how many events it lacks at the least.
+    /// The indexes that are not those of the log, each with how many events it lacks at the least, without the rows of
+    /// [`Met::changes`].
     indexes: BTreeMap<Index, u64>,
+    /// Those of them that no read of the whole log held against each row yet, so that what they lack may be damaged.
+    unlooked: BTreeSet<Index>,
     /// What the read of the whole log gave of which that was found.
     log: Option<Log>,
+    /// Whether these indexes stay as they are since that read, as their making failed.
+    stays: bool,
+    /// The changes of the rows that say no kind, or another one, where an index says it.
+    kind_by_an_index: BTreeSet<NonZeroU64>,
     /// The ids that the table holds and the index of the ids does not give, or gives at the change of another row, in
     /// their order, each with its change.
     hidden: Vec<(Uuid, NonZeroU64)>,
@@ -252,8 +326,40 @@ struct Met {
     nowhere: BTreeSet<Uuid>,
     /// The first [`MOST`] of them.
     rows: BTreeMap<NonZeroU64, DamagedRow>,
+    /// What is left of each of these whose event is lost ([`Left`]).
+    left: BTreeMap<NonZeroU64, Left>,
     /// What stands for those of these whose columns are lost, which takes a walk through the indexes.
     sought: BTreeMap<NonZeroU64, StandsFor>,
+}
+
+/// How many events the log holds of which only a part is known, or nothing, apart by what says so.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct Unknown {
+    /// The rows that do not read, or that read and are not the ones that came, or not surely.
+    pub rows: u64,
+    /// The events that a read of the whole log did not find. Nothing says where they stood.
+    pub missing: u64,
+    /// The indexes that are not those of the log, each with how many events it lacks at the least besides those rows.
+    pub lacks: BTreeMap<Index, Lacks>,
+}
+
+/// What an index lacks.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Lacks {
+    pub events: u64,
+    /// Whether the read of the whole log held the row of each of them against its columns and the check of its change, so
+    /// that nothing of them is lost (`super::indexes::apart`).
+    pub are_whole: bool,
+    /// Whether the index stays as it is, since it was to be made anew and that failed. A read finds the events by the table.
+    pub stays: bool,
+}
+
+impl Unknown {
+    /// All of them. One event may be lacking in two of the indexes, so only the most that one of them lacks counts.
+    pub fn all(&self) -> u64 {
+        let lacks = self.lacks.values().map(|lacks| lacks.events);
+        (self.rows.saturating_add(self.missing)).saturating_add(lacks.max().unwrap_or(0))
+    }
 }
 
 /// What a read of the whole log gave, by which an index is made anew.
@@ -272,6 +378,14 @@ pub(super) struct Log {
 }
 
 impl DamagedRows {
+    /// None yet, of the store `store`.
+    pub(super) fn of(store: StoreId) -> Self {
+        Self(Arc::new(Mutex::new(Met {
+            store: Some(store),
+            ..Met::default()
+        })))
+    }
+
     /// How many there are, with the events of the log that no row was found for and those that an index lacks. One
     /// event may be lacking in two of the indexes, so only the most that one of them lacks counts.
     pub fn count(&self) -> u64 {
@@ -279,11 +393,38 @@ impl DamagedRows {
         number(met.changes.len()).saturating_add(met.beside_the_rows())
     }
 
+    /// How many of [`DamagedRows::count`] an index lacks and nothing else is wrong with: the read of the whole log held
+    /// the row of each against its columns and the check of its change (`super::indexes::apart`). So nothing of
+    /// them is lost: a read by that index may miss them until the index is made anew. None of them is among
+    /// [`DamagedRows::lost`]. What an index lacks that was found to be damaged since that read is not among them.
+    pub fn missed(&self) -> u64 {
+        let met = self.met();
+        let looked = (met.indexes.iter()).filter(|(index, _)| !met.unlooked.contains(index));
+        looked.map(|(_, lacks)| *lacks).max().unwrap_or(0)
+    }
+
     /// How many events the log holds of which only a part is known, or nothing, or that a read by an index may have
     /// missed: [`DamagedRows::count`] without the rows that are read as their event.
     pub fn unknown(&self) -> u64 {
+        self.unknown_apart().all()
+    }
+
+    /// [`DamagedRows::unknown`], apart by what says so.
+    pub fn unknown_apart(&self) -> Unknown {
         let met = self.met();
-        number(met.unknown().count()).saturating_add(met.beside_the_rows())
+        let lacks = met.indexes.iter().map(|(index, events)| {
+            let lacks = Lacks {
+                events: *events,
+                are_whole: !met.unlooked.contains(index),
+                stays: met.stays,
+            };
+            (*index, lacks)
+        });
+        Unknown {
+            rows: number(met.unknown().count()),
+            missing: met.missing,
+            lacks: lacks.collect(),
+        }
     }
 
     /// How many of [`DamagedRows::count`] stand there only because an index is not that of the log ([`DamagedRows::indexes`]).
@@ -293,9 +434,30 @@ impl DamagedRows {
         self.met().indexes.values().max().copied().unwrap_or(0)
     }
 
+    /// The store whose rows they are, or none for a log in memory.
+    pub(super) fn store(&self) -> Option<StoreId> {
+        self.met().store
+    }
+
     /// The rows, in the order of the log: the first [`MOST`] that were met.
     pub fn rows(&self) -> Vec<DamagedRow> {
         self.met().rows.values().cloned().collect()
+    }
+
+    /// The rows of [`DamagedRows::rows`] whose event is lost, each with the mark of what is left of it: the
+    /// same at every read and after every opening, until the row loses more. No other row of any store has it.
+    /// While the store is open the first mark of a row stays, also where it loses more: the next opening finds
+    /// that.
+    pub fn lost(&self) -> Vec<(DamagedRow, LossMark)> {
+        let met = self.met();
+        let Some(store) = met.store else {
+            return Vec::new();
+        };
+        let marked = |(change, left): (&NonZeroU64, &Left)| {
+            let row = met.rows.get(change)?.clone();
+            Some((row, left.mark(store, *change)))
+        };
+        met.left.iter().filter_map(marked).collect()
     }
 
     /// The change of the row of an id and what is damaged of it, where a read met it as one that SQLite
@@ -385,6 +547,12 @@ impl DamagedRows {
         self.met().missing = held.saturating_sub(given);
     }
 
+    /// How many events a read of the whole log gave fewer than the store says that it holds, without the lost ones that are
+    /// named.
+    pub(super) fn missing(&self) -> u64 {
+        self.met().missing
+    }
+
     /// The indexes of the events that are not those of the log, as a read of the whole log found.
     pub fn indexes(&self) -> Vec<Index> {
         self.met().indexes.keys().copied().collect()
@@ -392,7 +560,7 @@ impl DamagedRows {
 
     /// The indexes that do not agree with the log, where nothing says which event is lost, or whether one is, each once
     /// (`super::indexes::lost`). Each keeps every index from being made anew until a person says that it may go
-    /// (`SqliteStore::makes_index_anew`).
+    /// (`SqliteStore::makes_accepted_anew`).
     pub fn disagree(&self) -> Vec<Disagrees> {
         self.met().disagree.iter().copied().collect()
     }
@@ -423,19 +591,16 @@ impl DamagedRows {
         }
         let log = held.sums();
         let mut met = self.met();
-        let is_told = !named.is_empty();
         let counted = met.missing.min(number(named.len()));
         met.missing -= counted;
         met.lost = named;
         met.disagree = disagree;
         met.indexes = (Index::ALL.into_iter().zip(log).zip(indexes))
             .filter(|((_, log), index)| Some(*log) != **index)
-            .map(|((name, log), index)| {
-                let is_counted = (met.missing > 0 || is_told) && log.fewer_than(*index);
-                let least = u64::from(!is_counted);
-                (name, log.lacking(*index).max(least))
-            })
+            .map(|((name, log), index)| (name, met.hides(log, *index)))
             .collect();
+        met.unlooked.clear();
+        met.stays = false;
         met.log = (!met.indexes.is_empty()).then(|| Log {
             last,
             held: log,
@@ -487,11 +652,26 @@ impl DamagedRows {
         !met.is_after_a_crash || (met.is_compared && met.stopped.is_empty())
     }
 
+    /// Notes how many events an index lacks besides those that count as damaged themselves, where the log without
+    /// these comes to `log` and the entries of the index to `entries`.
+    pub(super) fn lacks(&self, index: Index, log: Sum, entries: Option<Sum>) {
+        let mut met = self.met();
+        let hides = met.hides(log, entries);
+        if let Some(lacks) = met.indexes.get_mut(&index) {
+            *lacks = hides;
+        }
+    }
+
     /// Notes that an index is not that of the log before a read of the whole log says how much of it is lost: SQLite
     /// refused a page of it, a read by it was led back, or the check of the opening found another number of entries than
     /// of rows.
     pub(super) fn refuses(&self, index: Index) {
-        self.met().indexes.entry(index).or_insert(1);
+        let mut met = self.met();
+        if met.indexes.contains_key(&index) {
+            return;
+        }
+        met.indexes.insert(index, 1);
+        met.unlooked.insert(index);
     }
 
     /// Whether an index is that of the log, as far as anybody knows.
@@ -533,6 +713,31 @@ impl DamagedRows {
         log.ok_or_else(|| "no read of the whole log says yet what it is to hold".to_owned())
     }
 
+    /// Notes that the indexes that differ stay as they are, since their making failed.
+    pub(super) fn leaves_the_indexes(&self) {
+        self.met().stays = true;
+    }
+
+    /// Whether the indexes that differ stay as they are ([`Lacks::stays`]).
+    pub fn left_the_indexes(&self) -> bool {
+        self.met().stays
+    }
+
+    /// What the read of the whole log up to the change `last` gave, where that is what it was read to and an index differs.
+    pub(super) fn read_to(&self, last: u64) -> bool {
+        (self.met().log.as_ref()).is_some_and(|log| log.last == last)
+    }
+
+    /// The changes of the rows of which an index alone says the kind, and that stay when it is made anew: from then on nothing
+    /// says it. A lost event that something names leaves the log with the making.
+    pub fn kinds_that_go(&self) -> BTreeSet<NonZeroU64> {
+        let met = self.met();
+        met.kind_by_an_index
+            .difference(&met.lost)
+            .copied()
+            .collect()
+    }
+
     /// Notes that these indexes are those of the `log`. What counted as a row that the table lost and is none of the log was
     /// an entry of an index, which is no more. A row that does not read counts as before.
     pub(super) fn made_anew(&self, indexes: &BTreeSet<Index>, log: &Log) {
@@ -549,16 +754,40 @@ impl DamagedRows {
                 met.unmarked = met.unmarked.saturating_sub(1);
             }
             met.kindless.remove(&change);
+            met.kind_by_an_index.remove(&change);
             met.rows.remove(&change);
+            met.left.remove(&change);
             met.sought.remove(&change);
         }
         met.indexes.retain(|index, _| !indexes.contains(index));
+        met.unlooked.retain(|index| !indexes.contains(index));
         met.stopped.retain(|index| !indexes.contains(index));
         met.disagree.retain(|of| !indexes.contains(&of.index()));
         met.lost.clear();
+        // Each index holds them now, and each reads.
+        let unproven = match met.indexes.is_empty() {
+            true => core::mem::take(&mut met.unproven),
+            false => BTreeMap::new(),
+        };
+        for (change, was_unchecked) in unproven {
+            met.left.remove(&change);
+            match was_unchecked {
+                true => {
+                    met.known.insert(change);
+                    if let Some(row) = met.rows.get_mut(&change) {
+                        row.why = NotRead::NoCheck;
+                    }
+                }
+                false => {
+                    met.changes.remove(&change);
+                    met.rows.remove(&change);
+                }
+            }
+        }
         met.hidden.clear();
         met.looked_through = false;
         met.log = None;
+        met.stays = false;
         // What came again is looked at once more by the new index.
         met.looked = (0, 0);
     }
@@ -603,16 +832,74 @@ impl DamagedRows {
 
     /// Notes a row that is read as its event, though the log holds no check of its change.
     pub(super) fn unchecked(&self, event: &Stored) {
+        self.unchecked_at(event.position.change(), event.stated.clone());
+    }
+
+    /// The same of the row of a change whose text states this. The log may hold a number in the place of the check that is
+    /// not the one of the change (`super::indexes::apart`).
+    pub(super) fn unchecked_at(&self, change: NonZeroU64, stated: Stated) {
         let row = DamagedRow {
-            change: event.position.change(),
+            change,
             why: NotRead::NoCheck,
-            stated: event.stated.clone(),
+            stated,
         };
         let mut met = self.met();
-        let change = row.change;
         if met.note(row) {
-            met.unchecked.insert(change);
+            met.known.insert(change);
         }
+    }
+
+    /// Notes a row that every read gives as the event that its text is, and that is not the event that came, or not
+    /// surely (`super::indexes::apart`). It counts as one whose event is lost. `text` is what the text states of its
+    /// envelope, with whether that is the text that came: where it is not, or none is given, the columns say what the
+    /// event was.
+    pub(super) fn differs(
+        &self,
+        connection: &Connection,
+        change: NonZeroU64,
+        why: NotRead,
+        text: Option<(Stated, bool)>,
+    ) -> rusqlite::Result<()> {
+        let stands = stands_for(connection, change, why)?;
+        let kind_by_an_index = stands.kind_by_an_index;
+        let columns = stands.text.1;
+        // Each of the two may be its kind, so a read of some kinds gives it whichever these are.
+        let is_of_two_kinds = (text.as_ref()).is_some_and(|(text, _)| text.kind != columns.kind);
+        let row = DamagedRow {
+            change,
+            why,
+            stated: match text {
+                Some((text, true)) => text,
+                _ => columns,
+            },
+        };
+        let mut met = self.met();
+        let was_unchecked = met.known.remove(&change);
+        if was_unchecked {
+            met.changes.remove(&change);
+            met.rows.remove(&change);
+        }
+        if !met.note(row) {
+            return Ok(());
+        }
+        if why == NotRead::Unproven {
+            met.unproven.insert(change, was_unchecked);
+        }
+        if is_of_two_kinds {
+            met.kindless.insert(change);
+        }
+        if kind_by_an_index {
+            met.kind_by_an_index.insert(change);
+        }
+        // Its text says all that an index may name of it, and nobody is asked about it.
+        if why.is_known() {
+            met.known.insert(change);
+            return Ok(());
+        }
+        if met.rows.contains_key(&change) {
+            met.left.insert(change, stands.left);
+        }
+        Ok(())
     }
 
     /// Notes a row that does not read, and what stands for it.
@@ -630,6 +917,12 @@ impl DamagedRows {
             if kindless {
                 met.kindless.insert(change);
             }
+            if stands.kind_by_an_index {
+                met.kind_by_an_index.insert(change);
+            }
+        }
+        if met.rows.contains_key(&change) {
+            met.left.entry(change).or_insert(stands.left);
         }
         if stands.sought && met.rows.contains_key(&change) {
             met.sought.insert(change, stands.clone());
@@ -650,13 +943,23 @@ impl DamagedRows {
 impl Met {
     /// The changes of the rows of which the event is not known, or a part of it alone.
     fn unknown(&self) -> impl Iterator<Item = &NonZeroU64> {
-        self.changes.difference(&self.unchecked)
+        self.changes.difference(&self.known)
     }
 
     /// How many events count beside those of the rows.
     fn beside_the_rows(&self) -> u64 {
         let lacking = self.indexes.values().max().copied().unwrap_or(0);
         self.missing.saturating_add(lacking)
+    }
+
+    /// How many events an index lacks at the least, whose entries come to `entries` where the log comes to `log`.
+    fn hides(&self, log: Sum, entries: Option<Sum>) -> u64 {
+        // Where no row is left that is to stand in it, it hides none.
+        if entries == Some(log) || log == Sum::default() {
+            return 0;
+        }
+        let is_counted = (self.missing > 0 || !self.lost.is_empty()) && log.fewer_than(entries);
+        log.lacking(entries).max(u64::from(!is_counted))
     }
 
     /// Whether the row is met for the first time.
@@ -1018,6 +1321,10 @@ pub(super) struct StandsFor {
     marked: bool,
     /// Whether it was sought through the indexes.
     sought: bool,
+    /// Whether one of these says its kind, and the row does not.
+    kind_by_an_index: bool,
+    /// What is left of it.
+    left: Left,
 }
 
 /// What stands for the row of a change, which is noted in `rows`.
@@ -1062,15 +1369,21 @@ fn stands_for(
         NotRead::Lost => Found::Lost,
         _ => seek::At::new(connection, ROW)?.row(at, Columns::of)?,
     };
-    let mut columns = match columns {
-        Found::Whole(columns) | Found::Torn(columns) => columns,
-        Found::Lost => Columns::default(),
+    let (mut columns, is_there) = match columns {
+        Found::Whole(columns) | Found::Torn(columns) => (columns, true),
+        Found::Lost => (Columns::default(), false),
     };
     // Where the text is of another id, one of the two is damaged.
     let sought = !columns.whole() || why == NotRead::OtherId;
+    let kind = columns.kind.clone();
     if sought {
         columns.sought(connection, at);
     }
+    let kind_by_an_index = columns.kind != kind;
+    let left = match is_there {
+        true => columns.raw,
+        false => columns.named(),
+    };
     let first = first_of(connection, columns.id, change)?;
     // A row of which nothing says the id gets one of its place, which is the same at every read of it.
     let id = columns
@@ -1091,6 +1404,8 @@ fn stands_for(
         first,
         marked: columns.marked,
         sought,
+        kind_by_an_index,
+        left,
     })
 }
 
@@ -1101,6 +1416,71 @@ fn name_of(value: ValueRef<'_>) -> Option<&str> {
     };
     let name = str::from_utf8(bytes).ok()?;
     (!name.is_empty() && !name.contains(char::is_control)).then_some(name)
+}
+
+/// The digest of what is left of a damaged row, of which its mark is made.
+///
+/// The log keeps the mark for ever in the word of the person (`hive_core::event::log`), so the way in which it is made
+/// stays as it is: with another one no accepted row would be known again. It is the SHA-256 of these bytes, one after
+/// the other:
+///
+/// 1. [`Left::MADE`], the 16 bytes of the id of the store, and the change in 8 bytes, the greatest first;
+/// 2. the SHA-256 of what is left, which begins with the byte 1 where the table holds a row at the change, and with 0
+///    where it holds none.
+///
+/// Of a row, what is left are these eleven columns, in this order: `id`, `at`, `kind`, `version`, `source`, `node`,
+/// `run`, `agent`, `session`, `turn` and `text`. They are those that [`ROW`] selects but for `unread`, which says
+/// whether Hive reads the event: an opening by another build writes that anew ([`super::reread`]). Where that statement
+/// changes, these stay. Each column is one byte for its
+/// type (0 nothing, 1 a whole number, 2 another number, 3 a text, 4 bytes), its length in 8 bytes, the greatest first,
+/// and its bytes, where a number is its 8 bytes, the greatest first. A text that SQLite refuses is nothing. So the mark
+/// is made of the row alone, and an index that is damaged or made anew changes none.
+///
+/// Of a row that the table does not hold, what is left are the id, the run, the session and the kind as the indexes name
+/// them, in this order and written as the columns are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct Left([u8; 32]);
+
+impl Left {
+    /// The first bytes of what the mark of a row is made of. They change with the way in which it is made.
+    const MADE: &'static [u8] = b"hive-lost-row/\x01";
+
+    /// The mark of the row of `change` in `store`.
+    fn mark(self, store: StoreId, change: NonZeroU64) -> LossMark {
+        let store = store.as_uuid();
+        let change = change.get().to_be_bytes();
+        LossMark::of(&[Self::MADE, store.as_bytes(), &change, &self.0].concat())
+    }
+
+    /// The digest of a row that [`ROW`] selects.
+    fn of(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let mut digest = Sha256::new_with_prefix([1]);
+        for at in (0..12).filter(|at| *at != 10) {
+            Self::takes(&mut digest, row.get_ref(at)?);
+        }
+        Ok(Self(digest.finalize().into()))
+    }
+
+    /// Takes a column into the digest, so that no two rows give the same bytes.
+    fn takes(digest: &mut Sha256, column: ValueRef<'_>) {
+        let number;
+        let (kind, bytes): (u8, &[u8]) = match column {
+            ValueRef::Null => (0, &[]),
+            ValueRef::Integer(value) => {
+                number = value.to_be_bytes();
+                (1, &number)
+            }
+            ValueRef::Real(value) => {
+                number = value.to_be_bytes();
+                (2, &number)
+            }
+            ValueRef::Text(bytes) => (3, bytes),
+            ValueRef::Blob(bytes) => (4, bytes),
+        };
+        digest.update([kind]);
+        digest.update((bytes.len() as u64).to_be_bytes());
+        digest.update(bytes);
+    }
 }
 
 /// What a row holds of the envelope of its event.
@@ -1118,6 +1498,8 @@ struct Columns {
     turn: Option<Uuid>,
     /// Whether the row says that it is unread.
     marked: bool,
+    /// What the row holds, byte for byte.
+    raw: Left,
     state: State,
 }
 
@@ -1201,6 +1583,7 @@ impl Columns {
             session: id(8)?,
             turn: id(9)?,
             marked: row.get_ref(10)? == ValueRef::Integer(1),
+            raw: Left::of(row)?,
             state,
         })
     }
@@ -1235,9 +1618,22 @@ impl Columns {
                 session: self.session,
                 kind: self.kind.take(),
                 marked: self.marked,
+                raw: self.raw,
                 ..Self::default()
             };
         }
+    }
+
+    /// What is left of a row that the table does not hold: what the indexes name.
+    fn named(&self) -> Left {
+        let mut digest = Sha256::new_with_prefix([0]);
+        for id in [&self.id, &self.run, &self.session] {
+            let id = id.as_ref().map(|id| ValueRef::Blob(id.as_bytes()));
+            Left::takes(&mut digest, id.unwrap_or(ValueRef::Null));
+        }
+        let kind = (self.kind.as_ref()).map(|kind| ValueRef::Text(kind.as_bytes()));
+        Left::takes(&mut digest, kind.unwrap_or(ValueRef::Null));
+        Left(digest.finalize().into())
     }
 
     /// The parts by their names in a text.
@@ -1261,7 +1657,15 @@ impl Columns {
 }
 
 #[cfg(test)]
+mod both;
+#[cfg(test)]
 pub(super) mod bytes;
+#[cfg(test)]
+mod changed;
+#[cfg(test)]
+mod marks;
+#[cfg(test)]
+mod number;
 #[cfg(test)]
 mod older;
 #[cfg(test)]

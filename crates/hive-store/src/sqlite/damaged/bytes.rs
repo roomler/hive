@@ -2045,7 +2045,7 @@ fn an_id_whose_entry_names_another_place_is_read_from_its_own_row() {
             indexes: count.disagree().into_iter().collect(),
         };
         store
-            .makes_index_anew(Index::Ids, &accepted, || {})
+            .makes_accepted_anew(&accepted, || {})
             .unwrap_or_else(|error| panic!("{what}: {error}"));
         assert_eq!((count.unknown(), count.rows()), (0, vec![]), "{what}");
         store.close().expect("the store closes");
