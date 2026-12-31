@@ -329,6 +329,29 @@ const FORMS: &[(&str, Asks)] = &[
         "project moves",
         Asks::Once(Resource::ProjectMoves, &["project moves"]),
     ),
+    (
+        "proposals look",
+        Asks::Left("it asks git, and no command of the suite finds a program"),
+    ),
+    (
+        "proposals list",
+        Asks::Once(
+            Resource::Proposals,
+            &["proposals list", "proposals list --all"],
+        ),
+    ),
+    (
+        "proposals show",
+        Asks::Once(Resource::Proposals, &["proposals show {proposal}"]),
+    ),
+    (
+        "proposals accept",
+        Asks::Left("it makes a commit, once the person says so"),
+    ),
+    (
+        "proposals reject",
+        Asks::Left("it records what the person says"),
+    ),
     ("answer", Asks::Once(Resource::Inbox, &["answer {item}"])),
     (
         "rotate",
