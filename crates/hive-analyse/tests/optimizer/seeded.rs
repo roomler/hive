@@ -105,7 +105,7 @@ fn found(repo: &Repo, of_shop: &str, others: &str, carried: &[Carried]) -> Vec<F
     find(&Opening {
         layers: &layers,
         projects: &projects,
-        repositories: BTreeMap::from([(id(SHOP), tracked)]),
+        repositories: BTreeMap::from([((id(SHOP), None), tracked)]),
         carried,
         ..Opening::default()
     })

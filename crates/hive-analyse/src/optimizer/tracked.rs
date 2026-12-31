@@ -94,6 +94,30 @@ impl Tracked {
         })
     }
 
+    /// The instruction files that git tracks, by their paths and in their order. A link is none of them.
+    pub fn instructions(&self) -> impl Iterator<Item = &str> {
+        let files = self.files.iter();
+        let plain = files.filter(|(path, entry)| entry.mode.starts_with("100") && instructs(path));
+        plain.map(|(path, _)| path.as_str())
+    }
+
+    /// Whether both are checkouts of one repository: they share the folder of git, as worktrees do, or
+    /// their first commit, as clones do. That is the one at the end of the first parents, so a history
+    /// that was merged in makes no other repository the same. A shallow clone does not hold it, and
+    /// counts as another repository.
+    pub fn is_same(&self, other: &Self) -> bool {
+        let common = |one: &Self| {
+            let folder = one.git.line(&["rev-parse", "--git-common-dir"]).ok()?;
+            std::fs::canonicalize(one.git.folder().join(folder)).ok()
+        };
+        let first = |one: &Self| {
+            let args = ["rev-list", "--first-parent", "--max-parents=0", "HEAD"];
+            one.git.line(&args).ok().filter(|commit| !commit.is_empty())
+        };
+        let is_one = common(self).is_some_and(|folder| common(other) == Some(folder));
+        is_one || first(self).is_some_and(|commit| first(other) == Some(commit))
+    }
+
     /// Whether questions were left without an answer since there were too many or git was too slow, so
     /// that something may be stale that nobody was told of.
     pub fn was_cut_short(&self) -> bool {

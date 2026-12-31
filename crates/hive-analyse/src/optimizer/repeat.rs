@@ -109,7 +109,10 @@ fn repeats(
         (Owner::Node(one), Owner::Node(two)) => one == two && below && is_later,
         (Owner::Node(_), Owner::Project(_)) => true,
         (Owner::Project(_), Owner::Node(_)) => false,
-        (Owner::Project(p), Owner::Project(q)) if p == q => below && is_later,
+        // A session in one repository of a project does not load the files of another.
+        (Owner::Project(p), Owner::Project(q)) if p == q => {
+            one.repository == two.repository && below && is_later
+        }
         // Of a project above only the file at its root is read in one below.
         (Owner::Project(p), Owner::Project(q)) => {
             other_folder.is_empty() && within.get(&p).is_some_and(|line| line.contains(&q))

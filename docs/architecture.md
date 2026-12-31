@@ -314,7 +314,7 @@ A look asks the daemon through the API and never opens the database. It takes `-
 | `hive secrets` | 2 | B29 | yes | The vault's handles, never a value; changes wait for the daemon. |
 | `hive answer` | 2 | B33 | yes | Answers an item of the inbox. |
 | `hive transcript` | 2 | B69 | yes | The conversation of a session, and with --follow as it goes on. |
-| `hive proposals` | 2 | B37 | no | The proposals of the optimizer, by the saving they expect. |
+| `hive proposals` | 2 | B37 | yes | What the optimizer finds in your instruction files. |
 | `hive rotate` | 2 | B35 | no | Continues an agent in a new session. |
 | `hive sanitize` | 2 | B30 | yes | The sanitizer, on a text. |
 | `hive steer` | 2 | B38 | yes | Turns steer on or off, launches, prompts and stops a session. |

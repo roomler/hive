@@ -85,6 +85,9 @@ pub struct Layer {
     /// Its path with `/` between the names: below the root of its repository, or below the folder of
     /// its owner where it lies in none.
     pub path: String,
+    /// The name by which its repository stands in [`Opening::repositories`], `None` where it lies in
+    /// none or where nobody tells several of a project apart.
+    pub repository: Option<String>,
     /// Its text, each value of a secret in it masked.
     pub text: Text,
     /// The lines that the sanitizer changed, `None` where its answer has other lines than the file,
@@ -134,6 +137,7 @@ impl Layer {
             owner,
             sort,
             path: path.into(),
+            repository: None,
             text: Text::through(&came, passed),
             masked,
         })
@@ -292,8 +296,9 @@ pub struct Opening<'a> {
     pub projects: &'a [Project],
     /// The names of the nodes that Hive knows.
     pub nodes: &'a [(NodeId, String)],
-    /// The repository of each project that has one.
-    pub repositories: BTreeMap<ProjectId, &'a dyn Repository>,
+    /// The repositories of the projects, each by its project and the name that its layers give. One of
+    /// several checkouts of a repository stands here alone.
+    pub repositories: BTreeMap<(ProjectId, Option<String>), &'a dyn Repository>,
     /// What the sessions of each project were given and used.
     pub carried: &'a [Carried],
 }
