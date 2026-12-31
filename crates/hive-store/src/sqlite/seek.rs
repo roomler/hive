@@ -497,6 +497,8 @@ pub mod steps {
     std::thread_local! {
         /// The steps of the machine of SQLite that the reads of a page took on this thread.
         static STEPS: Cell<i64> = const { Cell::new(0) };
+        /// The rows that the walks for the changes which events left passed on this thread.
+        static WALKED: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Adds the steps that a statement took since it was asked last, a measure of the rows and of
@@ -509,6 +511,16 @@ pub mod steps {
     /// Adds a row that a walk over the whole table passed.
     pub fn passed() {
         STEPS.set(STEPS.get() + 1);
+    }
+
+    /// Adds a row that a walk for the changes which events left passed.
+    pub fn walked() {
+        WALKED.set(WALKED.get() + 1);
+    }
+
+    /// The rows of those walks since this was asked last.
+    pub fn rows_walked() -> usize {
+        WALKED.replace(0)
     }
 
     /// The steps since this was asked last.
