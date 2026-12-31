@@ -17,7 +17,7 @@ use crate::cli::answer::terminal::{Size, Terminal};
 use crate::cli::client::Answered;
 use crate::cli::code::Code;
 use crate::cli::out::{Out, Style};
-use crate::cli::steer::rules::ask::{LEAST, question};
+use crate::cli::steer::rules::ask::{LEAST, MORE, question};
 use crate::cli::steer::switch::{
     Here, NO_DAEMON, NO_TERMINAL, NOT_ASKED, OLDER_BUILD, RUNS_UNKNOWN, SHOWN, Said, Switch, off,
     on, turn,
@@ -267,6 +267,31 @@ fn the_digits_of_the_question_turn_steer_on_and_the_daemon_is_started_again() {
         !errors.contains(&question(SECOND)),
         "one question is enough here"
     );
+}
+
+/// On a low terminal the text before the question goes over screens, and each of its sentences stands on one of them.
+#[test]
+fn each_sentence_before_the_question_stands_on_one_screen() {
+    let whole = {
+        let (_, _, errors) = at(&Desk::new(&[""]), &Stub::never(), &["on"], true);
+        errors
+    };
+    assert!(!whole.contains(MORE), "{whole}");
+    let between = format!("{MORE}\n");
+    for rows in 12..=24 {
+        let desk = Desk {
+            size: Size { columns: 80, rows },
+            ..Desk::new(&[""; 40])
+        };
+        let (code, _, errors) = at(&desk, &Stub::never(), &["on"], true);
+        assert_eq!(code, Code::Failed);
+        assert_eq!(errors.replace(&between, ""), whole, "{rows} rows");
+        let screens: Vec<&str> = errors.split(&between).collect();
+        assert!(screens.len() > 1, "{rows} rows: {errors}");
+        for screen in &screens[..screens.len() - 1] {
+            assert!(screen.ends_with("\n\n"), "{rows} rows: {screen}");
+        }
+    }
 }
 
 /// Nothing is turned by a yes, by other digits, by Enter, or by a line that a script holds, and no word
