@@ -423,6 +423,8 @@ pub(super) const TOLD_TO_A_SESSION: &[&str] = &[
     // which a session of the same person can read anyway, so the references tell it no more than those do.
     "tasks.list",
     "templates.list",
+    // Of each lost event its ids, its time and its kind, and why its row does not read in words of Hive.
+    "unknown-events.list",
 ];
 
 /// One request, as the socket read it.

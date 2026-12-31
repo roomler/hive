@@ -68,6 +68,7 @@ use super::secrets::{RotatedBody, ScopeBody, SecretOne, SecretPage, StoreBody, U
 use super::tasks::TaskPage;
 use super::templates::{ConfirmTemplatesRequest, DeclaredTemplates};
 use super::transcripts::{TRANSCRIPT_FRAMES, TitlePage, TranscriptPage};
+use super::unknown_events::{AcceptUnknownRequest, UnknownEvents};
 use super::views::{
     AccountPage, ActorView, AgentView, Installation, NodePage, One, PlacementPage, ProjectPage,
     RunTree, RunView, SessionView, SiftedAgents, SiftedRuns, SiftedSessions, Uses,
@@ -1078,6 +1079,32 @@ pub const ROUTES: &[Route] = &[
         summary: "Sends a message from the agent of the session whose process asks to another agent of its run, and records it as agent.message_sent. The receiver is told that an agent wrote it: it is never the word of the person. 202 says that it is kept, and not that it was read. Past the bound of what waits for its receiver, or of what the two sent each other, and while the installation's setting steer is off, it is refused, 422 command_refused.",
     },
     Route {
+        id: "unknown-events.list",
+        method: Method::Get,
+        path: "/v1/unknown-events",
+        resource: Resource::UnknownEvents,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<One<UnknownEvents>>),
+        errors: &[ErrorCode::BadParameter],
+        summary: "The events that the log holds and that are not known any more, since a disk lost what they said: how many wait for the person's word, how many the person accepted, and each of those that wait with its place in the log, why it does not read and what is still known of it. It names each index of the store too that may be the last trace of a lost event. The hash of it all is what unknown-events.accept takes.",
+    },
+    Route {
+        id: "unknown-events.accept",
+        method: Method::Post,
+        path: "/v1/unknown-events/accept",
+        resource: Resource::UnknownEvents,
+        takes: Takes::Installation,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<AcceptUnknownRequest>),
+        answer: Answer::Accepted,
+        errors: COMMAND,
+        summary: "Says that the person looked at the events and the indexes of the list and knows of them, by the hash that they were shown, so that Hive asks about these no more and makes such an index anew. Where the list is another one by now, as after a further row was damaged, it is 409 command_conflict and nothing is recorded: a client shows what is new and asks again. It is the person's alone, and a client asks for it at a terminal: it takes no credential of a page, and a command that a process of a session sends is refused, 422 command_refused, as is one while a session runs of which the server knows no process. It turns nothing on.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -1315,6 +1342,8 @@ mod tests {
         ),
         ("kept-tasks.words", "GET", "/v1/kept-tasks/{task}/words"),
         ("messages.send", "POST", "/v1/messages"),
+        ("unknown-events.list", "GET", "/v1/unknown-events"),
+        ("unknown-events.accept", "POST", "/v1/unknown-events/accept"),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];
@@ -1345,6 +1374,7 @@ mod tests {
         "kept-tasks.tick",
         "kept-tasks.untick",
         "messages.send",
+        "unknown-events.accept",
         "codes.make",
         "open.redeem",
     ];

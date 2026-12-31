@@ -61,6 +61,20 @@
       }
     },
     "schemas": {
+      "AcceptUnknownRequest": {
+        "additionalProperties": false,
+        "description": "`POST /v1/unknown-events/accept`: the person looked at the events and the indexes of the list and knows of them. The\ncommand that records it as `log.loss_accepted`. An item of the inbox that was raised before it waits for the person\nalone from then on, and no standing rule answers it, since their own answer may be among what is lost.",
+        "properties": {
+          "shown": {
+            "$ref": "#/components/schemas/LossMark",
+            "description": "The hash of the list that the person was shown, as `unknown-events.list` gave it."
+          }
+        },
+        "required": [
+          "shown"
+        ],
+        "type": "object"
+      },
       "Accepted": {
         "description": "The answer to a command that the server took.",
         "properties": {
@@ -5056,7 +5070,7 @@
             "type": "array"
           },
           "unknown_events": {
-            "description": "How many events of the log of the server are not known that may have been a stop or a limit of the person, or\nmoney that was spent, as where a disk lost what they said. It is left out where there is none. The command\n`hive db check` names each event that is not known.",
+            "description": "How many events of the log of the server are not known that may have been a stop or a limit of the person, or\nmoney that was spent, as where a disk lost what they said. One that the person accepted\n(`unknown-events.accept`) is not counted. It is left out where there is none. The command `hive db check`\nnames each event that is not known.",
             "maximum": 4294967295,
             "minimum": 1,
             "type": [
@@ -5925,6 +5939,13 @@
         "maxLength": 36,
         "minLength": 36,
         "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
+      },
+      "LossMark": {
+        "description": "What was left of a damaged row of a log when the person looked at it, or how an index of the store\ndiffered from the log, as a digest that says nothing of it.\n\nThe store makes it from its own id, the change of the row and every byte that the row still holds\n([`LossMark::of`]). So a row that loses more later has another mark, and so has the row of the same\nchange in another store. A reader makes the mark of the row anew and holds it against this one.\n\nThe mark of an index is made of the id of the store, of the index and of how that differs from the log. So an\nindex that differs in another way has another one. No mark of an index is that of a row.\n\nIt is the SHA-256 as 64 lowercase hexadecimal digits after `sha256:`. It is no reference to a\nbody, since no body is behind it. Serialised as that text.",
+        "maxLength": 71,
+        "minLength": 71,
+        "pattern": "^sha256:[0-9a-f]{64}$",
         "type": "string"
       },
       "Measure": {
@@ -7850,6 +7871,11 @@
           {
             "const": "messages",
             "description": "The messages between agents (phase 2): built, and served by a server that delivers them.",
+            "type": "string"
+          },
+          {
+            "const": "unknown-events",
+            "description": "The events of the log that are not known any more, and the person's word that they looked at them\n(phase 2): built, and served by a server that counts them.",
             "type": "string"
           },
           {
@@ -10526,6 +10552,36 @@
         ],
         "type": "object"
       },
+      "StoreIndex": {
+        "description": "An index of the store, by what it finds the events by. Serialised as its name.",
+        "oneOf": [
+          {
+            "const": "ids",
+            "description": "That of the ids of the events.",
+            "type": "string"
+          },
+          {
+            "const": "kinds",
+            "description": "That of their kinds.",
+            "type": "string"
+          },
+          {
+            "const": "runs",
+            "description": "That of their runs.",
+            "type": "string"
+          },
+          {
+            "const": "sessions",
+            "description": "That of their sessions.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "An index that this build does not know, from a later revision. `why` names it in words, and `shown` covers it as\nit covers the others.",
+            "type": "string"
+          }
+        ]
+      },
       "SwarmName": {
         "description": "The name of a swarm: a team formation that a run can take, such as `feature-delivery`.",
         "maxLength": 64,
@@ -12020,6 +12076,174 @@
           }
         ]
       },
+      "UnknownEvent": {
+        "description": "A row of the log whose event is not known, with what is still known of it. What it says of itself may be what was\naltered.",
+        "properties": {
+          "at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When it happened, where that is still known."
+          },
+          "change": {
+            "$ref": "#/components/schemas/CountFrom1",
+            "description": "Its change, which is its place in the log."
+          },
+          "id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EventId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The id of its event, where something still says it."
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/KindName"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The kind of its event, where that is still known. It says what may be lost with it."
+          },
+          "run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its run, where that is still known."
+          },
+          "session": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its session, where that is still known."
+          },
+          "why": {
+            "description": "Why its event is not known, in the words in which `hive db check` says it: its row does not read, or it reads\nand is not what was written, or nothing proves that it is.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "change",
+          "why"
+        ],
+        "type": "object"
+      },
+      "UnknownEvents": {
+        "description": "The events of the log that are not known, as they stand now.",
+        "properties": {
+          "accepted": {
+            "$ref": "#/components/schemas/Count",
+            "description": "How many the person accepted before, whose rows are still as they were shown then."
+          },
+          "held": {
+            "$ref": "#/components/schemas/Count",
+            "description": "How many wait for the person's word. Hive starts nothing by itself while it is more than none. An event\nthat said no more than what an agent did, as the call of a tool, is not counted: nothing waits for it. An\nindex of `indexes` counts as one, since nobody can tell how many events it stands for."
+          },
+          "hidden": {
+            "$ref": "#/components/schemas/Count",
+            "description": "How many of `unlisted` are whole in the log and only hidden from a read by a damaged index. The start of the\nserver found the row of each to say the same in its text and in its columns, and to be the one that was\nwritten, so nothing of them is lost. A start makes the index anew by itself where it can and nothing\nelse waits, and beside what waits the server does once the person accepted that. For the rest of `unlisted` a\nstart looks at each row once more, and what it does not find only a backup brings back."
+          },
+          "indexes": {
+            "description": "The indexes of the store that do not agree with the log and that Hive does not make anew by itself, since an\nevent may be missing that nothing else names. Each stands in it once at the most. Once the person accepted\none, it counts no more, and the server makes it anew where it can. The list is left out where there is none.",
+            "items": {
+              "$ref": "#/components/schemas/UnknownIndex"
+            },
+            "type": "array"
+          },
+          "rows": {
+            "description": "The others, in the order of the log.",
+            "items": {
+              "$ref": "#/components/schemas/UnknownEvent"
+            },
+            "type": "array"
+          },
+          "shown": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LossMark"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The hash of `rows` and `indexes`, which `unknown-events.accept` takes. It is left out where both are empty."
+          },
+          "unlisted": {
+            "$ref": "#/components/schemas/Count",
+            "description": "How many of `held` neither `rows` nor `indexes` names, since the server lists no more than 1,000 rows, since\nnothing says where in the log they stood, or since a damaged index hides them from a read. Nobody can accept\nthese."
+          }
+        },
+        "required": [
+          "held",
+          "accepted",
+          "unlisted",
+          "hidden",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "UnknownEventsOne": {
+        "description": "One thing. Serialised as `{\"cursor\":\"...\",\"at\":\"...\",\"item\":{...}}`.",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the server made the answer."
+          },
+          "cursor": {
+            "$ref": "#/components/schemas/Cursor",
+            "description": "The cursor of the last event that the answer reflects."
+          },
+          "item": {
+            "$ref": "#/components/schemas/UnknownEvents",
+            "description": "The thing."
+          }
+        },
+        "required": [
+          "cursor",
+          "at",
+          "item"
+        ],
+        "type": "object"
+      },
+      "UnknownIndex": {
+        "description": "An index of the store that does not agree with the log, where nothing says by itself whether an event is missing.",
+        "properties": {
+          "index": {
+            "$ref": "#/components/schemas/StoreIndex",
+            "description": "Which one, by what it finds the events by."
+          },
+          "why": {
+            "description": "How it differs, in words that name it: it holds what the log does not, a stop that was not clean left it so, or a\npart of it does not read. No event is known to be missing with it, and Hive cannot rule it out.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "index",
+          "why"
+        ],
+        "type": "object"
+      },
       "UnreadEvent": {
         "description": "An event that the server's build keeps as the text that came: what the text states of its\nenvelope, as the one reading of `hive-core` reads it, why it is unread, and the whole text as a\nstring of JSON, so that it travels byte for byte.",
         "properties": {
@@ -12690,7 +12914,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.46.0"
+    "version": "1.47.0"
   },
   "openapi": "3.1.1",
   "paths": {
@@ -31141,6 +31365,612 @@
         ],
         "x-hive-credential": "any"
       }
+    },
+    "/v1/unknown-events": {
+      "get": {
+        "operationId": "unknown-events.list",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnknownEventsOne"
+                }
+              }
+            },
+            "description": "The events that the log holds and that are not known any more, since a disk lost what they said: how many wait for the person's word, how many the person accepted, and each of those that wait with its place in the log, why it does not read and what is still known of it. It names each index of the store too that may be the last trace of a lost event. The hash of it all is what unknown-events.accept takes.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: busy. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "busy"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "The events that the log holds and that are not known any more, since a disk lost what they said: how many wait for the person's word, how many the person accepted, and each of those that wait with its place in the log, why it does not read and what is still known of it. It names each index of the store too that may be the last trace of a lost event. The hash of it all is what unknown-events.accept takes.",
+        "tags": [
+          "unknown-events"
+        ],
+        "x-hive-credential": "any"
+      }
+    },
+    "/v1/unknown-events/accept": {
+      "post": {
+        "operationId": "unknown-events.accept",
+        "parameters": [
+          {
+            "description": "The id of the command: a UUID of version 7 that the client makes once for the command and sends again with the same command. The same id again gives the same answer, and the same id with another body is 409 command_conflict.",
+            "in": "header",
+            "name": "Hive-Command",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcceptUnknownRequest"
+              }
+            }
+          },
+          "description": "One JSON object of at most 16384 bytes, read strictly.",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            },
+            "description": "Says that the person looked at the events and the indexes of the list and knows of them, by the hash that they were shown, so that Hive asks about these no more and makes such an index anew. Where the list is another one by now, as after a further row was damaged, it is 409 command_conflict and nothing is recorded: a client shows what is new and asks again. It is the person's alone, and a client asks for it at a terminal: it takes no credential of a page, and a command that a process of a session sends is refused, 422 command_refused, as is one while a session runs of which the server knows no process. It turns nothing on.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused, token_needed. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused",
+              "token_needed"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_conflict. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_refused"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: busy. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "busy"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Says that the person looked at the events and the indexes of the list and knows of them, by the hash that they were shown, so that Hive asks about these no more and makes such an index anew. Where the list is another one by now, as after a further row was damaged, it is 409 command_conflict and nothing is recorded: a client shows what is new and asks again. It is the person's alone, and a client asks for it at a terminal: it takes no credential of a page, and a command that a process of a session sends is refused, 422 command_refused, as is one while a session runs of which the server knows no process. It turns nothing on.",
+        "tags": [
+          "unknown-events"
+        ],
+        "x-hive-credential": "installation"
+      }
     }
   },
   "security": [
@@ -31238,6 +32068,9 @@
     },
     {
       "name": "messages"
+    },
+    {
+      "name": "unknown-events"
     }
   ],
   "x-hive-event-schema": "crates/hive-core/schema/event.schema.json",

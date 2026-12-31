@@ -100,10 +100,10 @@
 //! `Options::budgets`): the seed log holds no conversation, and a command that sets a budget would
 //! write. Nor does the mock take the two commands of `account-order` unless it was started with them
 //! (`Options::account_order`), since they would write as well. The mock leaves `project-moves`,
-//! `templates`, `kept-tasks` and `messages` out: its log holds no project that moved and no task, it reads
-//! no file that declares a template, and the commands on a task and of a message would write. So the check
-//! asks their door, their paths and their refusals on a server that names them, and the tests of each server
-//! hold their answers. It asks those of
+//! `templates`, `kept-tasks`, `messages` and `unknown-events` out: its log holds no project that moved and no
+//! task, it reads no file that declares a template, its log lies in memory and loses nothing, and the commands
+//! on a task and of a message would write. So the check asks their door, their paths and their refusals on a
+//! server that names them, and the tests of each server hold their answers. It asks those of
 //! `account-order` with the credential of a page that it opens: a server may refuse them to a terminal
 //! while it does not know the process of a live session, whatever else is wrong with the request.
 //!
@@ -204,9 +204,10 @@
 //! stream that it asks again. Against the mock it opens 2,234, and 2,237 against a server that names
 //! the conversations.
 //!
-//! Each bound stands a route above the count of a server that names the conversations. The first,
-//! 12,350, stands 126 above 12,224: a list that pages and narrows asks about as many as the route
-//! of the router, which asks 126 by a count of the requests of a run on its path and on the paths
+//! Each bound stands a route above the count of the server that asks the most, the first of one that names
+//! the conversations and takes the command that sets a budget, the second of one that names the
+//! conversations. The first, 12,557, stands 126 above 12,431: a list that pages and narrows asks about as
+//! many as the route of the router, which asks 126 by a count of the requests of a run on its path and on the paths
 //! near it, 21 of them pages of the walks of its narrowed lists. The second, 2,363, stands the same
 //! 126 above 2,237: a route opens at most one connection for each request that it asks, where each
 //! of its answers ends its connection, though the route of the router opens 1 against the mock. The
@@ -227,7 +228,8 @@
 //! templates, of which it serves nothing either, by 150, the two of the order of the accounts, of
 //! which it serves nothing either, by 148 again, and the six of the tasks that Hive keeps and of the
 //! messages, of which it serves nothing either, by 451. The two events of the question of a session
-//! raised the two bounds by 245 and 80.
+//! raised the two bounds by 245 and 80. The two of the lost events, of which the mock serves nothing either,
+//! raise the count by 150, and the first bound by 57 more, by which the margin had shrunk.
 //!
 //! # The place of an ended stream
 //!
@@ -304,6 +306,7 @@ use hive_api::contract::secrets::{SecretOne, SecretPage};
 use hive_api::contract::tasks::{TaskPage, TaskView};
 use hive_api::contract::templates::DeclaredTemplates;
 use hive_api::contract::transcripts::{TitlePage, TranscriptFrame, TranscriptPage};
+use hive_api::contract::unknown_events::UnknownEvents;
 use hive_api::contract::views::{
     AccountPage, AccountState, ActorView, AgentView, Installation, NodePage, One, PlacementPage,
     ProjectPage, RunTree, RunView, SessionView, SiftedAgents, SiftedRuns, SiftedSessions, Uses,
@@ -325,7 +328,7 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 12_350;
+pub const RUN_CONNECTIONS_MOST: u64 = 12_557;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
@@ -3058,7 +3061,9 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         | "kept-tasks.change"
         | "kept-tasks.tick"
         | "kept-tasks.untick"
-        | "messages.send" => through::<Accepted>(&body),
+        | "messages.send"
+        | "unknown-events.accept" => through::<Accepted>(&body),
+        "unknown-events.list" => through::<One<UnknownEvents>>(&body),
         "inbox.list" => through::<InboxPage>(&body),
         "inbox.get" => through::<One<InboxItemView>>(&body),
         "inbox.words" => through::<One<ItemWords>>(&body),
@@ -3557,6 +3562,15 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
                 })),
             ),
         ),
+        // The events that a disk lost, of which the log of the mock holds none.
+        ("unknown-events.list", get("/v1/unknown-events".to_owned())),
+        (
+            "unknown-events.accept",
+            post(
+                "/v1/unknown-events/accept",
+                Some(serde_json::json!({ "shown": format!("sha256:{}", "0".repeat(64)) })),
+            ),
+        ),
         ("codes.make", post("/v1/codes", None)),
         (
             "open.redeem",
@@ -3938,7 +3952,8 @@ mod tests {
                 "templates",
                 "account-order",
                 "kept-tasks",
-                "messages"
+                "messages",
+                "unknown-events"
             ]),
             "the check says which resources it left out, by their names, so that the test of a server holds them to those that it is not built for yet (Asked::unserved)"
         );
@@ -3966,7 +3981,8 @@ mod tests {
                 "templates",
                 "account-order",
                 "kept-tasks",
-                "messages"
+                "messages",
+                "unknown-events"
             ])
         );
         for (route, param) in [
@@ -4014,7 +4030,8 @@ mod tests {
                 "messages",
                 "project-moves",
                 "secrets",
-                "templates"
+                "templates",
+                "unknown-events"
             ])
         );
         let opened = api.accepted();
@@ -4725,13 +4742,14 @@ mod tests {
                         | Resource::Templates
                         | Resource::AccountOrder
                         | Resource::KeptTasks
+                        | Resource::UnknownEvents
                 )
             })
             .map(|route| route.id)
             .collect();
         assert_eq!(
             left, left_out,
-            "the examples that the mock answers 501 not_built are those of secrets, transcripts, budgets, titles, project-moves, templates, account-order and kept-tasks, which it leaves out: the command of messages is refused before that, as steer is off"
+            "the examples that the mock answers 501 not_built are those of secrets, transcripts, budgets, titles, project-moves, templates, account-order, kept-tasks and unknown-events, which it leaves out: the command of messages is refused before that, as steer is off"
         );
     }
 

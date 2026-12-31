@@ -1,0 +1,20 @@
+{
+  "route": "unknown-events.accept",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/unknown-events/accept",
+    "body": {
+      "shown": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "answer": {
+    "status": 501,
+    "body": {
+      "cursor": null,
+      "error": "not_built",
+      "message": "This server does not serve the resource unknown-events yet: GET /v1/installation names those that it serves.",
+      "parameter": null
+    }
+  }
+}
