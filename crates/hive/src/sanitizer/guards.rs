@@ -43,6 +43,7 @@ use hive_store::projections::tree::Tree;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use super::stands::Runs;
 use super::{HomeSanitizer, Known, Values, lock};
 
 /// What was seen in the text of an ask before it.
@@ -213,18 +214,37 @@ pub fn unsearched(input: &[u8], why: Unsearched) -> Option<Answer> {
 /// What the job that makes an ask knows beside it.
 #[derive(Clone, Debug, Default)]
 pub struct Beside {
-    /// The project of the session, or `None` where nobody can say it.
-    pub project: Option<ProjectId>,
+    /// The project of the session and where it runs, or `None` where nobody can say the project.
+    pub project: Option<InProject>,
     /// What was seen in the text of the ask before it, or `None` where nobody searched it.
     pub before: Option<SeenBefore>,
+}
+
+/// Where a session runs.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct InProject {
+    /// The project of its run.
+    pub project: ProjectId,
+    /// The place in which it was started, or `None` where nobody can say it.
+    pub runs: Option<Runs>,
 }
 
 impl Beside {
     /// What `tree` says beside `ask`, in whose text `before` was seen.
     pub fn of(tree: &Tree, ask: &Ask, before: Option<SeenBefore>) -> Self {
         let run = ask.run.and_then(|run| tree.run(run));
+        let placed = ask.session.map(|session| tree.placements(session));
+        let placed = placed.and_then(|mut placed| placed.pop());
+        let place = placed.and_then(|(_, placement)| tree.place(placement.workspace()));
         Self {
-            project: run.map(|run| run.project),
+            project: run.map(|run| InProject {
+                project: run.project,
+                // A folder that did not resolve is one of which the harness alone says where it is.
+                runs: place.filter(|place| place.resolved).map(|place| Runs {
+                    top: place.checkout.unwrap_or_else(|| place.folder.clone()),
+                    folder: place.folder,
+                }),
+            }),
             before,
         }
     }
@@ -324,6 +344,7 @@ impl HomeGuards {
 
     fn told(&self, beside: Beside, of: Of<'_>) -> Put {
         let Beside { project, before } = beside;
+        let (project, runs) = project.map_or((None, None), |of| (Some(of.project), of.runs));
         let (subject, ask) = match of {
             Of::Ask(ask) => (&ask.subject, Some(ask)),
             Of::Text(subject) => (subject, None),
@@ -344,7 +365,7 @@ impl HomeGuards {
             ask: ask.map(OfAsk::of),
             seen: before.seen,
             unchecked,
-            shows: self.sanitizer.denied_in(project).judges(subject),
+            shows: self.sanitizer.judges((project, runs.as_ref()), subject),
         }
     }
 
