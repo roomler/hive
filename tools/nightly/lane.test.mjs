@@ -314,7 +314,10 @@ test("the job of the lane tests runs the lane kill after it, where the tests fai
 test("the job of the lane tests installs on Linux the secret service that the store tests of the vault start, as the job everything does, before the tests", () => {
   const workflow = fs.readFileSync(path.join(ROOT, ".github", "workflows", "nightly.yml"), "utf8");
   const stepsOf = (/** @type {string} */ name) => (new RegExp(`\\n {2}${name}:\\n([\\s\\S]*?)\\n {2}\\S`).exec(workflow)?.[1] ?? "").split(/\n {6}- name: /).slice(1);
-  const installs = (/** @type {string} */ step) => /apt-get install .*\bgnome-keyring\b.*\bdbus\b/.test(step);
+  // The step runs the script, and the script installs both packages: its own tests say how.
+  const script = fs.readFileSync(path.join(ROOT, "tools", "ci", "install-secret-service.sh"), "utf8");
+  assert.match(script, /^ +apt-get .*\binstall .*\bgnome-keyring\b.*\bdbus\b/m, "the script installs gnome-keyring and dbus");
+  const installs = (/** @type {string} */ step) => /\n {8}run: bash tools\/ci\/install-secret-service\.sh(\n|$)/.test(step);
   const everything = stepsOf("everything").find(installs);
   assert.ok(everything, "the job everything installs gnome-keyring and dbus");
   const steps = stepsOf("tests");
