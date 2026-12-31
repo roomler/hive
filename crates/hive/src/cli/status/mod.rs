@@ -110,14 +110,15 @@ pub fn render(status: &Status) -> String {
 
 /// [`render`], with the marks coloured where `style` colours.
 pub fn render_in(status: &Status, style: Style) -> String {
-    render_counting(status, 0, style)
+    render_counting(status, 0, cockpit::Apart::default(), style)
 }
 
-/// [`render_in`], with how many empty runs the lists left out.
-fn render_counting(status: &Status, left_out: u64, style: Style) -> String {
+/// [`render_in`], with how many empty runs the lists left out, and how many of the events that are counted as lost
+/// are not.
+fn render_counting(status: &Status, left_out: u64, apart: cockpit::Apart, style: Style) -> String {
     let page = cockpit::page(status);
     let mut text = head(&page);
-    let said = cockpit::above(&status.installation, status.at, style);
+    let said = cockpit::above(&status.installation, apart, status.at, style);
     text.push_str(&said);
     if let Some(waits) = waits(status) {
         text.push_str(&labelled("waits", &waits, style));
@@ -514,7 +515,10 @@ fn run(call: &mut Call<'_, '_>) -> Code {
     };
     let left_out = left_out(&recorder.answers);
     let json = json_of(&recorder.answers);
-    call.show(&json, |style| render_counting(&loaded, left_out, style))
+    // The text alone says it, so `--json` asks for nothing more.
+    call.show(&json, |style| {
+        render_counting(&loaded, left_out, cockpit::apart(look), style)
+    })
 }
 
 /// How many empty runs the lists of the runs say that they left out.
@@ -556,7 +560,7 @@ fn json_of(answers: &[cockpit::Recorded]) -> Value {
 mod tests {
     use std::num::NonZeroU64;
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::MEMBERS;
     use crate::cli::code::Code;
@@ -564,6 +568,7 @@ mod tests {
     use crate::cli::look::fake::{self, Fake, ran};
     use crate::cli::out::text::width_of;
     use crate::cli::out::{Mark, Style};
+    use crate::daemon::placing::lost::Told;
 
     /// The time of the lists of the tests: 20:00 in UTC, 05:00 of the next day in Tokyo.
     const EVENING: &str = "2030-01-07T20:00:00.000Z";
@@ -764,13 +769,65 @@ mod tests {
             (1, "What one event of Hive's log said is lost, and it may"),
             (23, "What 23 events of Hive's log said is lost, and a stop"),
         ] {
-            let says = crate::enforce::launch::lost(NonZeroU64::new(events).expect("a number"));
+            let told = Told::new(NonZeroU64::new(events).expect("a number"), 0);
+            let says = crate::enforce::launch::lost(told.into());
             assert!(says.starts_with(begins), "{says}");
             let said = format!(
                 "{says} Meanwhile Hive starts nothing on its own, and a launch needs your yes."
             );
             assert_eq!(of(false, json!(events)), said);
             assert_eq!(of(true, json!(events)), format!("{sanitizer} {said}"));
+        }
+    }
+
+    /// Those that a damaged index only hides are said apart, in `hive status` and in `hive inbox` alike. The list that says
+    /// it is read only where some events are lost and only for the text. A daemon that does not give it changes nothing else.
+    #[test]
+    fn what_a_damaged_index_only_hides_is_said_apart() {
+        const LIST: &str = "/v1/unknown-events";
+        let with = |unknown: Option<u32>, hidden: u32, indexes: Value| {
+            let mut installation = fake::installation("UTC");
+            if let Some(unknown) = unknown {
+                installation["unknown_events"] = json!(unknown);
+            }
+            let list = json!({
+                "held": unknown, "accepted": 0, "unlisted": hidden, "hidden": hidden, "rows": [], "indexes": indexes,
+            });
+            (daemon("UTC").with("/v1/installation", installation)).with(LIST, fake::one(list))
+        };
+        let of = |unknown: Option<u32>, hidden: u32| with(unknown, hidden, json!([]));
+        let asked = |daemon: &fake::Fake| daemon.asked().iter().any(|target| target == LIST);
+        for command in ["status", "inbox"] {
+            let text = |daemon: &fake::Fake| {
+                let (code, output, errors) = ran(daemon, &[command]);
+                assert_eq!((code, errors.as_str()), (Code::Done, ""), "{command}");
+                output.split_whitespace().collect::<Vec<_>>().join(" ")
+            };
+            let some = of(Some(3), 2);
+            let says = "2 of these are only hidden by a damaged index: nothing of them is lost, and Hive makes that index anew where it can, once the rest is accepted. Meanwhile Hive";
+            let said = text(&some);
+            assert!(said.contains(says), "{command}: {said}");
+            for daemon in [
+                of(Some(3), 0),
+                of(Some(3), 2).refusing(LIST, 501, "not_built"),
+            ] {
+                let said = text(&daemon);
+                assert!(said.contains("What 3 events of Hive's log said is lost"));
+                assert!(!said.contains("only hidden"), "{command}: {said}");
+            }
+            // An index that does not agree is told apart too, and never as a hidden event.
+            let index = json!([{ "index": "kinds", "why": "it does not agree" }]);
+            let said = text(&with(Some(3), 2, index));
+            let says = "All of these are only hidden by a damaged index";
+            assert!(said.contains(says), "{command}: {said}");
+            let none = of(None, 0);
+            assert!(!text(&none).contains("is lost"));
+            assert!(!asked(&none), "{command}");
+            let some = of(Some(3), 2);
+            let (code, output, _) = ran(&some, &[command, "--json"]);
+            assert_eq!(code, Code::Done);
+            assert!(!output.contains("only hidden"), "{command}: {output}");
+            assert!(!asked(&some), "{command}");
         }
     }
 

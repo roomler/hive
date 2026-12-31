@@ -13,14 +13,16 @@
 //! - [`page`] is the page of the answers at their own time: the command line reads no clock for
 //!   a figure;
 //! - [`above`] is what stands above the items that need the person: what the cockpit says of the sanitizer,
-//!   and how many events of the log are lost.
+//!   and how many events of the log are lost, with how many of these are said [`apart`].
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 
 use hive_api::contract::cost::{CostAmounts, CostTable};
 use hive_api::contract::cursor::Cursor;
 use hive_api::contract::routes::{Method, ROUTES};
-use hive_api::contract::views::Installation;
+use hive_api::contract::unknown_events::UnknownEvents;
+use hive_api::contract::views::{Installation, One};
 use hive_core::time::Timestamp;
 use hive_tui::load::{self, Asked, Loaded, More, Stamp};
 use hive_tui::page::zone::Zone;
@@ -31,6 +33,7 @@ use super::{Fault, Look};
 use crate::cli::out::text::{WIDTH, printable};
 use crate::cli::out::{Mark, Style, figure};
 use crate::cli::router::report::wrap;
+use crate::daemon::placing::lost::{Told, only_hidden};
 use crate::enforce::launch::lost;
 
 /// The most secrets to rotate that are named. The text says how many more there are, and `hive status --json`
@@ -177,11 +180,47 @@ pub fn page(loaded: &Loaded) -> Page {
     Page::of(loaded, loaded.at, &Zone::or_utc(&loaded.installation.zone))
 }
 
+/// How many of the events that an installation counts as lost are none that is lost.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Apart {
+    /// Those that a damaged index only hides.
+    pub hidden: u64,
+    /// The indexes among them, of which nothing says whether an event is lost with one.
+    pub indexes: u64,
+}
+
+impl Apart {
+    /// What is said of these events, of which the installation counts `events`.
+    pub fn said(self, events: NonZeroU32) -> String {
+        let told = Told::new(events.into(), self.indexes);
+        let hidden = only_hidden(told, self.hidden);
+        let hidden = hidden
+            .map(|hidden| format!(" {hidden}"))
+            .unwrap_or_default();
+        format!("{}{hidden}", lost(told.into()))
+    }
+}
+
+/// How many of the events that the installation of `look` counts as lost are not, by the list of these events. The list is
+/// read only where some are counted. Where it does not answer, none is said to be apart, and the number stands as the
+/// installation gives it.
+pub fn apart(look: &Look<'_>) -> Apart {
+    if look.installation.typed.unknown_events.is_none() {
+        return Apart::default();
+    }
+    look.get::<One<UnknownEvents>>("unknown-events.list", "/v1/unknown-events", &[])
+        .map_or(Apart::default(), |list| Apart {
+            hidden: list.typed.item.hidden.get(),
+            indexes: list.typed.item.indexes.len().try_into().unwrap_or(u64::MAX),
+        })
+}
+
 /// What stands above the items that need the person: what the sanitizer cannot do at `at`, and below it the
 /// first of the secrets to rotate, by their handles, both in the words of the cockpit ([`words`]), and then how
-/// many events of the log are lost, in the words of the question about a launch. Each is whole, in lines of at
-/// most [`WIDTH`] columns that are marked as an alarm. It is empty where the installation says nothing of them.
-pub fn above(installation: &Installation, at: Timestamp, style: Style) -> String {
+/// many events of the log are lost, in the words of the question about a launch, with those that are not said `apart`.
+/// Each is whole, in lines of at most [`WIDTH`] columns that are marked as an alarm. It is empty where the
+/// installation says nothing of them.
+pub fn above(installation: &Installation, apart: Apart, at: Timestamp, style: Style) -> String {
     let state = installation.sanitizer.as_ref();
     let closed = state
         .map(|state| words::sanitizer(state, at))
@@ -192,8 +231,8 @@ pub fn above(installation: &Installation, at: Timestamp, style: Style) -> String
         let named: Vec<String> = first.map(|one| one.handle.as_str().to_owned()).collect();
         words::rotate(secrets, &named)
     });
-    let events =
-        (installation.unknown_events).map(|events| format!("{} {MEANWHILE}", lost(events.into())));
+    let events = installation.unknown_events;
+    let events = events.map(|events| format!("{} {MEANWHILE}", apart.said(events)));
     let mut text = String::new();
     for said in closed.iter().chain(&rotate).chain(&events) {
         for line in wrap(&printable(said), WIDTH - 1) {

@@ -41,7 +41,8 @@
 //! list never shows itself empty.
 //!
 //! Where the sanitizer is closed, a secret waits to be rotated or events of the log are lost, the inbox says so
-//! first, in the words that `hive status` has for it ([`cockpit::above`]). Where no row stands below
+//! first, in the words that `hive status` has for it ([`cockpit::above`]), with those of these events that
+//! are not lost said apart. Where no row stands below
 //! that, nothing else needs the person, and the inbox says it so. It says it also where the inbox itself
 //! does not read.
 //!
@@ -363,7 +364,12 @@ fn run(call: &mut Call<'_, '_>) -> Code {
         Err(fault) => return call.fault(&fault),
     };
     let installation = &look.installation.typed;
-    let said = cockpit::above(installation, sessions.typed.at, call.out.style);
+    let apart = if parsed.json() {
+        cockpit::Apart::default()
+    } else {
+        cockpit::apart(look)
+    };
+    let said = cockpit::above(installation, apart, sessions.typed.at, call.out.style);
     match inbox {
         None => {
             if parsed.json() {
@@ -447,6 +453,7 @@ mod tests {
     use crate::cli::events::testing::{mock, ran};
     use crate::cli::look::fake::{self, Fake, after, id, one, page, run_view, session};
     use crate::cli::out::text::width_of;
+    use crate::daemon::placing::lost::Told;
 
     /// An open question `n` with the number `number`, raised four minutes before the answer, of no
     /// session, with the members of `more` in the place of its own.
@@ -652,7 +659,7 @@ mod tests {
         let events = core::num::NonZeroU64::new(2).expect("a number");
         let says = format!(
             "{} Meanwhile Hive starts nothing on its own, and a launch needs your yes.",
-            crate::enforce::launch::lost(events)
+            crate::enforce::launch::lost(Told::new(events, 0).into())
         );
         assert!(
             says.starts_with("What 2 events of Hive's log said is lost, and a stop or a limit")
