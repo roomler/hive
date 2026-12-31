@@ -974,6 +974,14 @@ impl Ids {
         } else {
             BTreeSet::new()
         };
+        let proposals = if serves.contains(&Resource::Proposals) {
+            let proposals = told("/v1/proposals?limit=100");
+            let items = proposals["items"].as_array().expect("the proposals");
+            let id = |item: &Value| item["proposal"].as_str().map(str::to_owned);
+            items.iter().filter_map(id).collect()
+        } else {
+            BTreeSet::new()
+        };
         let archive = |kind: &str| [place.archive(kind).display().to_string()].into();
         // A file of an archive that holds the value.
         let brief = place
@@ -985,6 +993,7 @@ impl Ids {
             ("session", named("session")),
             ("event", named("id")),
             ("item", items),
+            ("proposal", proposals),
             ("handle", [GRANTED, PASTED].map(segment).into()),
             ("projects", [place.projects.display().to_string()].into()),
             ("handoffs", archive("handoffs")),
@@ -996,11 +1005,12 @@ impl Ids {
         Self { serves, of }
     }
 
-    /// Every value of `name`, of which the suite has one at least.
+    /// Every value of `name`, of which the suite has one at least. A proposal alone may be missing: the daemon of
+    /// this build makes none, and one that serves them has none to show then ([`NO_PROPOSAL`]).
     fn named(&self, name: &str) -> &BTreeSet<String> {
         self.of
             .get(name)
-            .filter(|values| !values.is_empty())
+            .filter(|values| !values.is_empty() || name == "proposal")
             .unwrap_or_else(|| panic!("the suite has a value for {{{name}}}"))
     }
 
