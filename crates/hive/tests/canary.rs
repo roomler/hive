@@ -245,6 +245,7 @@ const UNSERVED: &[(&str, &str)] = &[
         "the daemon of this build keeps no place of a project",
     ),
     ("proposals.list", NO_PROPOSAL),
+    ("proposals.sets", NO_PROPOSAL),
     ("proposals.get", NO_PROPOSAL),
     (
         "rotations.get",
@@ -343,6 +344,10 @@ const FORMS: &[(&str, Asks)] = &[
     (
         "proposals show",
         Asks::Once(Resource::Proposals, &["proposals show {proposal}"]),
+    ),
+    (
+        "proposals sets",
+        Asks::Once(Resource::Proposals, &["proposals sets"]),
     ),
     (
         "proposals accept",
