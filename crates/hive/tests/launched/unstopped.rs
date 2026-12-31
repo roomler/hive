@@ -322,8 +322,8 @@ impl Case {
 
     /// Waits until nothing runs on of the parts that the case started and dropped, whose keeper takes no ask. The stop of a
     /// part waits for the thread of its commands and not for the one that takes a session up: that one asks the keeper on
-    /// for a moment, and where the keeper is gone by then, it ends what the keeper left and removes its reach, while the
-    /// test already makes the next state in the folder. Each thread of a part holds what the part takes the streams into.
+    /// for a moment, reads the folder for it, and would follow a keeper that answers again, while the test already makes the
+    /// next state there. Each thread of a part holds what the part takes the streams into.
     fn nothing_runs_on(&self) {
         self.daemon.within("nothing of a dropped part runs", || {
             Arc::strong_count(&self.taken) == 1
@@ -1026,6 +1026,73 @@ fn a_session_whose_record_does_not_tell_is_held_over_each_start_and_its_stop_is_
         assert_eq!(case.end(), Some(EndCause::Stopped {}), "{short:?}");
         assert!(!case.folder.join(KEPT).exists(), "{short:?}");
     }
+}
+
+/// A port in the place of the keeper's that takes each ask and says nothing, until it lets all of them go.
+struct Mute(Arc<Mutex<Option<Vec<TcpStream>>>>);
+
+impl Mute {
+    fn in_place_of(case: &Case) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        let mut reach: Reach = serde_json::from_slice(&case.own).expect("the reach reads");
+        reach.port = listener.local_addr().expect("the port's address").port();
+        let asks = Arc::new(Mutex::new(Some(Vec::new())));
+        let held = Arc::clone(&asks);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if let Some(asks) = held.lock().expect("the asks").as_mut() {
+                    asks.push(stream);
+                }
+            }
+        });
+        let reach = serde_json::to_vec(&reach).expect("JSON");
+        std::fs::write(case.folder.join(REACH), reach).expect("the reach");
+        Self(asks)
+    }
+
+    /// How many asks it holds.
+    fn asks(&self) -> usize {
+        self.0
+            .lock()
+            .expect("the asks")
+            .as_ref()
+            .map_or(0, Vec::len)
+    }
+
+    /// Closes each ask unanswered, and each that comes from now on.
+    fn lets_go(&self) {
+        drop(self.0.lock().expect("the asks").take());
+    }
+}
+
+/// The part shuts while it asks the keeper of a session that it takes up, and the keeper is killed before that ask ends.
+/// The part does nothing more then: what the keeper left is there for the next start, which ends it.
+#[test]
+fn a_part_that_shut_while_it_asked_a_keeper_changes_nothing_of_its_session() {
+    let case = Case::new("launched-part-shut-asking", false);
+    let mut harness = waiting();
+    case.holds(&harness);
+    let port = Mute::in_place_of(&case);
+    let taken = Arc::clone(&case.taken);
+    let mut part = part_with(every_seam(case.home.folder()), taken, helper(&case.kit, 1));
+    case.daemon.start(&mut part);
+    // One asks for the stream, and the other hands over what the stream is searched by.
+    case.daemon
+        .within("both threads of the part ask", || port.asks() == 2);
+    drop(part);
+    case.both_are_killed();
+    port.lets_go();
+    case.nothing_runs_on();
+    let look = "look at Attacher::take_up in crates/hive/src/daemon/launched/part.rs";
+    assert!(
+        case.folder.join(REACH).exists(),
+        "the reach is gone: {look}"
+    );
+    assert!(harness.runs(), "the harness is ended: {look}");
+    let part = case.starts();
+    case.lets_go(&part);
+    assert!(!harness.runs(), "the next start ends no harness");
+    assert_eq!(case.end(), Some(EndCause::Lost {}));
 }
 
 /// The part knows the harness of a session from its launch or from the start of the daemon on. Where another hand takes

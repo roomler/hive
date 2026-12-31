@@ -52,7 +52,9 @@
 //! keeper that closes an ask of a follower unanswered, as it does where its places are all taken,
 //! still runs: the follower asks again after a pause of [`AGAIN_PACE`] by the daemon's clock, and
 //! gives up once [`AGAIN_MOST`] have passed by that clock, or once it asked as many times as that
-//! many paces hold, whichever comes first, so that a clock set back does not stretch it. One that proves
+//! many paces hold, whichever comes first, so that a clock set back does not stretch it. So it asks again, within the
+//! same bound, a keeper whose port refuses while its process still runs: Windows closes the port of a killed process a
+//! moment before the process counts as ended, and refuses for a full backlog as well. One that proves
 //! itself and closes the follow without a word is followed again after pauses that grow, and given up once
 //! they reach the same bound. A follower
 //! that ends for any reason but the end of the session says so in the daemon's log, naming the
@@ -638,7 +640,7 @@ fn follow(
     lines: Arc<dyn Lines>,
 ) -> io::Result<()> {
     let (clock, most) = (Arc::clone(&spawn.clock), spawn.again_most);
-    let mut connection = asked_again(&*clock, most, reach, &Ask::Follow { from })?;
+    let mut connection = asked_again(&*clock, most, reach, &Ask::Follow { from }, unanswered)?;
     let reach = reach.clone();
     let diagnostics = spawn.diagnostics.clone();
     let (kept, folder) = (spawn, process);
@@ -715,7 +717,11 @@ fn follow(
                 waited += now;
                 pause = (pause * 2).min(MUTE_MOST);
             }
-            match asked_again(&*clock, most, &reach, &Ask::Follow { from: next }) {
+            // A port that refuses says alone neither that the keeper is gone nor that it stays.
+            let not_known = |error: &io::Error| {
+                unanswered(error) || gone(error) && !keeper_ended(reach.keeper)
+            };
+            match asked_again(&*clock, most, &reach, &Ask::Follow { from: next }, not_known) {
                 Ok(again) => connection = again,
                 Err(error) if gone(&error) && keeper_ended(reach.keeper) => {
                     lines.over();
@@ -886,7 +892,7 @@ const MUTE_FIRST: u64 = 100;
 const MUTE_MOST: u64 = 5_000;
 
 /// How long, in milliseconds by the daemon's clock, a follower asks again a keeper that closes its
-/// asks unanswered, before it gives up.
+/// asks unanswered, or whose port refuses while its process runs, before it gives up.
 pub const AGAIN_MOST: u64 = 60_000;
 
 /// Whether `error`, of an ask of a keeper, is a connection closed unanswered: the keeper runs, and
@@ -899,20 +905,21 @@ fn unanswered(error: &io::Error) -> bool {
 }
 
 /// The connection of `ask` to the keeper at `reach`, asked again after each pause of
-/// [`AGAIN_PACE`] by `clock` while the keeper closes it unanswered, until `most` milliseconds have
+/// [`AGAIN_PACE`] by `clock` while `again` holds of its error, until `most` milliseconds have
 /// passed by `clock` or it was asked as many times as `most` holds paces.
 fn asked_again(
     clock: &dyn Clock,
     most: u64,
     reach: &Reach,
     ask: &Ask,
+    again: impl Fn(&io::Error) -> bool,
 ) -> io::Result<BufReader<TcpStream>> {
     let first = clock.now();
     let asks = (most / AGAIN_PACE).max(1);
     let mut asked = 0;
     loop {
         let error = match keeper::ask(reach, ask) {
-            Err(error) if unanswered(&error) => error,
+            Err(error) if again(&error) => error,
             answered => return answered,
         };
         asked += 1;
