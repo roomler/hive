@@ -14,8 +14,13 @@
 //!   and no wall: a program that runs as the person can read the key, and can write on their terminal too.
 //! - **A yes is one to the words of the question** ([`Asking::says`]). A yes to other words, as another version of Hive
 //!   asks, is none to the entry. So the entry is asked about again, by the next one of its items ([`Yes::items`]).
-//! - **The log holds the yes**, as the event `secret.allowed`, or `secret.file_allowed` for a file, with an id that is made of the entry ([`Yes::now`]). So
-//!   the daemon knows after a restart what the person said, and no file beside the entry says that it holds.
+//! - **The log holds the yes**, as the event `secret.allowed`, or `secret.file_allowed` for a file, with an id that is made
+//!   of the entry ([`Yes::now`]). So the daemon knows after a restart what the person said, and no file beside the entry
+//!   says that it holds.
+//! - **A yes is held against the words that the person read, and not against the id alone** ([`To`]). The item that asked
+//!   has them. So a yes of the log opens nothing until its item is found and asked in the words of the entry. Where another
+//!   version of Hive asked in other words, the person is asked once more, and is told that it is the same entry
+//!   ([`Asking::is_known`]).
 //! - **A yes ends with its entry.** Once the file reads and has the entry no more, the yes is spent, and the event
 //!   `secret.allowance_ended` says so. So is a yes that was given before the entry came into the file. Where the same
 //!   entry comes back, the person is asked anew: the ids are then made of the entry and of the event that ended the yes
@@ -168,6 +173,9 @@ pub struct Asking {
     pub code: Code,
     /// Whether the person said yes to it before, and it left the file since.
     pub is_back: bool,
+    /// Whether the person said yes to it before, by an item that asked about it in other words ([`Self::opens`]). Whoever
+    /// asks finds it out, and the question says it.
+    pub is_known: bool,
 }
 
 /// What an item says of the entry that it is about.
@@ -204,8 +212,40 @@ impl Asking {
             item: yes.item(),
             code: key.code(&entry),
             is_back: yes != Yes::now(&entry, &Spent::default()),
+            is_known: false,
             entry,
         }
+    }
+
+    /// The yes that it asks for, with all of the entry.
+    pub fn to(&self) -> To {
+        To::of(self.yes, &self.entry)
+    }
+
+    /// Whether `question` opens like the question about this entry, with its code. So another version of Hive asked about
+    /// the same entry by it, whatever its other words are.
+    pub fn opens(&self, question: &[u8]) -> bool {
+        question.starts_with(self.opening().as_bytes())
+    }
+
+    /// How its question opens.
+    fn opening(&self) -> String {
+        match self.entry {
+            Entry::Text(_) => opening(self.code),
+            Entry::File(_) => opening_of_a_file(self.code),
+        }
+    }
+
+    /// Whether `asked` refers to its question. Whether the person said yes to it before may be told in it or not, as
+    /// whoever asked knew it.
+    fn asks_by(&self, asked: &BodyRef) -> bool {
+        [false, true].into_iter().any(|is_known| {
+            let one = Self {
+                is_known,
+                ..self.clone()
+            };
+            is_of(asked, &question(&one))
+        })
     }
 
     /// The line of the file at which its entry stands now.
@@ -253,7 +293,7 @@ impl Asking {
         if answer.is_some() && !is_yes {
             return Says::No;
         }
-        match (is_of(asked, &question(self)), is_yes) {
+        match (self.asks_by(asked), is_yes) {
             (false, _) => Says::OtherWords,
             (true, true) => Says::Yes,
             (true, false) => Says::Waits,
@@ -321,15 +361,8 @@ impl Yes {
 
     /// The yes to `entry` after the event `end`, which ended the one before, or the first one.
     fn after(entry: &Entry, end: Option<EventId>) -> Self {
-        let to = if entry.is_of_a_file() {
-            "yes to a file"
-        } else {
-            "yes"
-        };
-        let [what, whose, at, note] = entry.parts();
         let end = end.map(|end| end.to_string()).unwrap_or_default();
-        let parts = [to, &what, &whose, &at, &note, &end];
-        Self(EventId::new(entry.at(), seed(&parts)))
+        Self(EventId::new(entry.at(), first_of(hash_of(entry, &end))))
     }
 
     /// The event that says that this yes is spent.
@@ -357,6 +390,38 @@ impl Yes {
     fn at(self) -> Timestamp {
         self.0.made_at().unwrap_or(Timestamp::MIN)
     }
+}
+
+/// A yes with all of the entry to which it is one. An id has room for a part of it alone, so what holds is held against this.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct To {
+    /// The yes.
+    pub yes: Yes,
+    /// The hash of all that the entry says.
+    entry: [u8; 32],
+}
+
+impl To {
+    /// The yes that `entry` needs now, as [`Yes::now`] gives it.
+    pub fn now(entry: &Entry, spent: &Spent) -> Self {
+        Self::of(Yes::now(entry, spent), entry)
+    }
+
+    fn of(yes: Yes, entry: &Entry) -> Self {
+        let entry = hash_of(entry, "");
+        Self { yes, entry }
+    }
+}
+
+/// The hash of all that `entry` says and of `end`, the id of the event that ended the yes before, or no text.
+fn hash_of(entry: &Entry, end: &str) -> [u8; 32] {
+    let to = if entry.is_of_a_file() {
+        "yes to a file"
+    } else {
+        "yes"
+    };
+    let [what, whose, at, note] = entry.parts();
+    hash(&[to, &what, &whose, &at, &note, end])
 }
 
 /// The bytes of the id of the event that says that a yes is spent ([`Yes::end`]).
@@ -412,18 +477,31 @@ pub fn is_an_end(kind: Option<&KindName>) -> bool {
 
 /// What an id is made of: each of `parts`, with its length before it. The first names the use.
 fn seed(parts: &[&str]) -> [u8; RANDOM_BYTES] {
+    first_of(hash(parts))
+}
+
+/// The hash of `parts`, each with its length before it.
+fn hash(parts: &[&str]) -> [u8; 32] {
     let mut hash = Sha256::new();
     for part in parts {
         hash.update(part.len().to_be_bytes());
         hash.update(part);
     }
-    let hash = hash.finalize();
+    hash.finalize().into()
+}
+
+/// The first bytes of `hash`, as many as an id has room for.
+fn first_of(hash: [u8; 32]) -> [u8; RANDOM_BYTES] {
     let mut seed = [0; RANDOM_BYTES];
     for (byte, of) in seed.iter_mut().zip(hash) {
         *byte = of;
     }
     seed
 }
+
+/// What the question says where the person said yes before, and that yes was one to other words.
+const KNOWN: &str = " You said yes to this same entry before. Another version of Hive asked you then, in other words, so \
+                     this one asks once more.";
 
 /// How the question about the entry of `code` opens, which no other question does.
 pub fn opening(code: Code) -> String {
@@ -451,12 +529,13 @@ pub fn question(asking: &Asking) -> String {
     } else {
         ""
     };
+    let known = if asking.is_known { KNOWN } else { "" };
     format!(
-        "{}{back} `hive sanitize --allow` showed you the code when you allowed it: compare all sixteen signs. Say no \
+        "{}{back}{known} `hive sanitize --allow` showed you the code when you allowed it: compare all sixteen signs. Say no \
          where it showed another one, or where you allowed nothing. The pattern `{}` takes the text for a secret, and \
          `{FILE}` in the home of Hive has an entry for it, of {}. Until you say yes, Hive holds the text like any other \
          secret. A session can write such an entry too, with any note. This one has the note {}",
-        opening(asking.code),
+        asking.opening(),
         entry.pattern.as_str(),
         entry.at,
         quoted(entry.note.trim()),
@@ -472,15 +551,16 @@ fn question_of_a_file(asking: &Asking, entry: &AllowedFile) -> String {
     } else {
         ""
     };
+    let known = if asking.is_known { KNOWN } else { "" };
     format!(
-        "{}{back} `hive sanitize --allow-file` showed you the code when you allowed it: compare all sixteen signs. Say \
+        "{}{back}{known} `hive sanitize --allow-file` showed you the code when you allowed it: compare all sixteen signs. Say \
          no where it showed another one, or where you allowed nothing. It is {}. The rule `{}` keeps it from every \
          session, and `{FILE}` in the home of Hive has an entry for it, of {}. With your yes the sessions of the \
          project {} that were started in the checkout of the file read it, for as long as the entry stands in \
          `{FILE}`, whatever the file holds by then, and Hive masks only what it knows for a secret. Until you say yes, Hive \
          refuses it like any other file with secrets. A session can write such an entry too, with any note. This one \
          has the note {}",
-        opening_of_a_file(asking.code),
+        asking.opening(),
         named(&entry.path),
         entry.path.rule(),
         entry.at,
@@ -614,6 +694,15 @@ mod tests {
         }
     }
 
+    /// The reference by which a store has `words`.
+    fn body(words: &str) -> BodyRef {
+        let digest: String = Sha256::digest(words)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        BodyRef::try_from(format!("sha256:{digest}")).expect("a reference")
+    }
+
     /// The code of an entry is 80 bits of the key and of all of the entry. It is written out here, since the person has
     /// it on a screen while another version of Hive asks, and since a shorter one would read alike.
     #[test]
@@ -635,19 +724,56 @@ mod tests {
         }
     }
 
+    /// The question tells whoever said yes before to other words that it is the same entry, right behind the code. An item
+    /// with or without that sentence asked in the words of the entry. What opens with the code of another entry, or has the
+    /// code elsewhere, was not asked about this one.
+    #[test]
+    fn a_question_says_that_the_person_said_yes_to_other_words() {
+        let key = AllowKey::new([7; 32]);
+        let one = asking(&entry("a test"), &key);
+        let known = Asking {
+            is_known: true,
+            ..one.clone()
+        };
+        let (first, again) = (question(&one), question(&known));
+        let opens = opening(one.code);
+        assert!(!first.contains(KNOWN));
+        assert_eq!(again, first.replacen(&opens, &format!("{opens}{KNOWN}"), 1));
+        for asked in [&first, &again] {
+            assert_eq!(one.says(&body(asked), None), Says::Waits);
+            assert_eq!(known.says(&body(asked), None), Says::Waits);
+        }
+        assert!(one.opens(first.as_bytes()));
+        assert!(one.opens(format!("{opens} Other words.").as_bytes()));
+        let other = asking(&entry("a tests"), &key);
+        assert!(!one.opens(question(&other).as_bytes()));
+        assert!(!one.opens(format!("Look: {opens}").as_bytes()));
+    }
+
+    /// The yes that an entry needs is held against all that the entry says, beside its id. Where the entry stands in the file
+    /// is no part of it.
+    #[test]
+    fn a_yes_is_held_against_the_whole_entry() {
+        let (one, other) = (Entry::from(entry("a test")), Entry::from(entry("a tests")));
+        let none = Spent::default();
+        let to = To::now(&one, &none);
+        assert_eq!(to.yes, Yes::now(&one, &none));
+        assert_ne!(To::of(to.yes, &other), to, "the id is the same");
+        let mut moved = entry("a test");
+        moved.line = 9;
+        assert_eq!(To::now(&moved.into(), &none), to);
+        // The entry is the same after a yes was spent, and the yes is another.
+        let spent = Spent::from_iter([*to.yes.end().as_bytes()]);
+        let next = To::now(&one, &spent);
+        assert!(next.yes != to.yes && next.entry == to.entry);
+    }
+
     /// A yes counts where the item asked in the words of the entry. A no stands, in whichever words it was asked, and what
     /// was asked in other words and has no answer, or a yes, says nothing.
     #[test]
     fn an_item_says_yes_in_the_words_of_its_entry_alone() {
         let key = AllowKey::new([7; 32]);
         let one = asking(&entry("a test"), &key);
-        let body = |words: &str| {
-            let digest: String = Sha256::digest(words)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            BodyRef::try_from(format!("sha256:{digest}")).expect("a reference")
-        };
         let (own, other) = (body(&question(&one)), body("Did you allow it?"));
         let person = hive_core::id::PersonId::new(Timestamp::MIN, [8; RANDOM_BYTES]);
         let person = Decider::Person { person };

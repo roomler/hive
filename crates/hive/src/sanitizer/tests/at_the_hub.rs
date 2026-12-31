@@ -605,6 +605,24 @@ fn a_yes_holds_over_a_start_and_a_folder_that_did_not_resolve_is_no_place() {
     assert!(!checkouts.reads("one", "shop", FILE_OF));
 }
 
+/// The entry of a file that goes while no daemon runs takes its yes with it, as that of a text does. The log has the yes by a
+/// kind of its own, so the next daemon knows it, and where the entry comes back the person is asked anew.
+#[test]
+fn a_yes_to_a_file_ends_where_its_entry_went_while_no_daemon_ran() {
+    let mut checkouts = Checkouts::new("hub-away");
+    let entry = checkouts.entry(FILE_OF, 3);
+    checkouts.allows(std::slice::from_ref(&entry));
+    checkouts.answers(&entry, YES);
+    checkouts.starts("one", "shop");
+    let mut checkouts = checkouts.again(&[], |text| text);
+    checkouts.ticks();
+    assert_eq!(checkouts.of_kind("secret.allowance_ended").len(), 1);
+    checkouts.allows(std::slice::from_ref(&entry));
+    assert!(!checkouts.reads("one", "shop", FILE_OF));
+    assert_eq!(checkouts.of_kind("needs_you.raised").len(), 2);
+    assert_eq!(checkouts.of_kind("secret.file_allowed").len(), 1);
+}
+
 /// A session of which the tree holds no start is in no project and at no place.
 #[test]
 fn a_session_whose_place_was_never_recorded_is_nowhere() {

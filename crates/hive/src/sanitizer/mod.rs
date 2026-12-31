@@ -100,7 +100,7 @@ pub mod stands;
 pub(crate) mod tests;
 
 use allowed::{AllowKey, Allowed};
-use consent::{Asking, End, Entry, Spent, Yes};
+use consent::{Asking, End, Entry, Spent, To, Yes};
 use keeping::Vaults;
 use own::{OfHive, Own};
 pub use searched::{Reading, Searched};
@@ -322,23 +322,34 @@ enum Entries {
 /// What the person said yes to, and what of it is spent.
 #[derive(Default)]
 struct Yeses {
-    /// The yeses that hold.
-    said: BTreeSet<Yes>,
+    /// The yeses that hold, each with the entry about which the person was asked.
+    said: BTreeSet<To>,
+    /// Those of the log of which nobody found the words yet that the person read. None of them opens anything.
+    logged: BTreeSet<Yes>,
+    /// Those that hold by their id alone, until the daemon takes them in with their entries ([`HomeSanitizer::said_to`]).
+    by_id: BTreeSet<Yes>,
     /// Those that hold no more, since the file had their entry no more.
     spent: Spent,
     /// Those of them that the log may not have yet.
     unwritten: BTreeSet<Yes>,
     /// The yeses that the entries of the file need, as the last file that read had them. `None` before the first one,
     /// when nobody knows which entries it has.
-    stand: Option<BTreeSet<Yes>>,
+    stand: Option<BTreeSet<To>>,
     /// When an entry came into the file, by the yes that it needs, for each that the first file did not have.
-    since: BTreeMap<Yes, Timestamp>,
+    since: BTreeMap<To, Timestamp>,
 }
 
 impl Yeses {
     /// Whether the person said yes to `entry` and the yes holds.
     fn holds(&self, entry: &Entry) -> bool {
-        self.said.contains(&Yes::now(entry, &self.spent))
+        let needs = To::now(entry, &self.spent);
+        self.said.contains(&needs) || self.by_id.contains(&needs.yes)
+    }
+
+    /// The yeses that the entries of `file` need.
+    fn needed(&self, file: &InForce) -> BTreeSet<To> {
+        let entries = Entry::all(&file.adds);
+        entries.map(|one| To::now(&one, &self.spent)).collect()
     }
 
     /// Spends each yes whose entry `file` has no more. A file that does not read spends none, since nobody knows what
@@ -347,28 +358,37 @@ impl Yeses {
         if file.unread.is_some() {
             return;
         }
-        let entries = Entry::all(&file.adds);
-        let stand: BTreeSet<Yes> = entries.map(|one| Yes::now(one, &self.spent)).collect();
-        for yes in self.said.extract_if(.., |yes| !stand.contains(yes)) {
-            self.spent.takes(yes);
-            self.unwritten.insert(yes);
+        let stand = self.needed(file);
+        let ids: BTreeSet<Yes> = stand.iter().map(|to| to.yes).collect();
+        let said = self.said.extract_if(.., |to| !stand.contains(to));
+        let logged = self.logged.extract_if(.., |yes| !ids.contains(yes));
+        let by_id = self.by_id.extract_if(.., |yes| !ids.contains(yes));
+        let gone = said.map(|to| to.yes).chain(logged).chain(by_id);
+        for yes in gone.collect::<Vec<Yes>>() {
+            self.ends(yes);
         }
-        self.since.retain(|yes, _| stand.contains(yes));
+        let stand = self.needed(file);
+        self.since.retain(|to, _| stand.contains(to));
         if let Some(before) = &self.stand {
-            for yes in stand.difference(before) {
-                self.since.entry(*yes).or_insert(now);
+            for to in stand.difference(before) {
+                self.since.entry(*to).or_insert(now);
             }
         }
         self.stand = Some(stand);
     }
 
-    /// Spends `yes`, which was given at `at`, where the entry came into the file only then or later: the file did not
-    /// have it all the time since. It says whether it did.
-    fn was_away(&mut self, yes: Yes, at: Timestamp) -> bool {
-        let is_away = self.since.get(&yes).is_some_and(|since| at <= *since);
+    /// From now on `yes` holds no more, which the log is to say.
+    fn ends(&mut self, yes: Yes) {
+        self.spent.takes(yes);
+        self.unwritten.insert(yes);
+    }
+
+    /// Spends the yes `to`, which was given at `at`, where the entry came into the file only then or later: the file did
+    /// not have it all the time since. It says whether it did.
+    fn was_away(&mut self, to: To, at: Timestamp) -> bool {
+        let is_away = self.since.get(&to).is_some_and(|since| at <= *since);
         if is_away {
-            self.spent.takes(yes);
-            self.unwritten.insert(yes);
+            self.ends(to.yes);
         }
         is_away
     }
@@ -875,7 +895,7 @@ impl HomeSanitizer {
     ///
     /// **What the file allows is looked for until the person said yes to it.** A process of a session runs as the same
     /// user as the person and can write an entry. So a door of Hive lets a text pass by the entries alone to which the
-    /// person said yes in the inbox ([`Self::person_said`], [`consent`]), and `hive sanitize` by each
+    /// person said yes in the inbox ([`Self::said_to`], [`consent`]), and `hive sanitize` by each
     /// ([`Self::adds_and_allows`]). It says whether anything is another than before.
     ///
     /// **A yes ends with its entry.** Where a file that reads has an entry no more, its yes is spent, and the same entry
@@ -888,15 +908,37 @@ impl HomeSanitizer {
 
     /// Takes in what the log has: the yeses that the person gave, and the ends of those that are spent. An entry that left
     /// the file while no daemon ran is found here, or as soon as the file is given.
+    ///
+    /// An event of the log names a yes by its id. So none of these opens anything until its item was found and the person
+    /// said yes to its words ([`Self::said_to`]).
+    pub fn log_names(
+        &self,
+        said: impl IntoIterator<Item = Yes>,
+        spent: impl IntoIterator<Item = End>,
+    ) {
+        self.log_gives(said, spent, |held, those| held.logged.extend(those));
+    }
+
+    /// The same, where each of `said` holds by its id.
     pub fn log_has(
         &self,
         said: impl IntoIterator<Item = Yes>,
         spent: impl IntoIterator<Item = End>,
     ) {
+        self.log_gives(said, spent, |held, those| held.by_id.extend(those));
+    }
+
+    /// Hands to `takes` those of `said` that are not spent.
+    fn log_gives(
+        &self,
+        said: impl IntoIterator<Item = Yes>,
+        spent: impl IntoIterator<Item = End>,
+        takes: impl FnOnce(&mut Yeses, Vec<Yes>),
+    ) {
         let mut held = lock(&self.0.yeses);
         held.spent.extend(spent);
         let said: Vec<Yes> = (said.into_iter().filter(|yes| !held.spent.has(*yes))).collect();
-        held.said.extend(said);
+        takes(&mut held, said);
         let file = lock(&self.0.added).of.clone();
         // A file that came before the log was looked at without knowing what is spent. So no entry of it is one that came
         // into the file since, but each stands there from the start.
@@ -925,17 +967,38 @@ impl HomeSanitizer {
         lock(&self.0.yeses).unwritten.remove(&yes);
     }
 
-    /// Takes in what the person said yes to, as the log has it. A text passes at the doors by the entry from then on,
-    /// where the file has it as it was then. It says whether anything is another than before.
+    /// Takes in what the person said yes to, as the inbox has it: each entry about which an item asked in its words. A text
+    /// passes at the doors by the entry from then on, and a session reads its file, where `sanitizer.toml` has the entry
+    /// as it was then. It says whether anything is another than before.
     ///
     /// Each comes with the time at which it was given. One that is older than the entry in the file is spent at once.
+    pub fn said_to<'a>(&self, given: impl IntoIterator<Item = (&'a Asking, Timestamp)>) -> bool {
+        let mut held = lock(&self.0.yeses);
+        for (asking, at) in given {
+            let to = asking.to();
+            if !held.spent.has(to.yes) && !held.was_away(to, at) {
+                held.logged.remove(&to.yes);
+                held.said.insert(to);
+            }
+        }
+        self.goes_by(held)
+    }
+
+    /// The same, where each yes holds by its id.
     pub fn person_said(&self, yeses: impl IntoIterator<Item = (Yes, Timestamp)>) -> bool {
         let mut held = lock(&self.0.yeses);
         for (yes, at) in yeses {
-            if !held.spent.has(yes) && !held.was_away(yes, at) {
-                held.said.insert(yes);
+            let to = held.stand.iter().flatten().find(|to| to.yes == yes);
+            let was_away = to.copied().is_some_and(|to| held.was_away(to, at));
+            if !held.spent.has(yes) && !was_away {
+                held.by_id.insert(yes);
             }
         }
+        self.goes_by(held)
+    }
+
+    /// Has the doors go by `held` from now on.
+    fn goes_by(&self, mut held: MutexGuard<'_, Yeses>) -> bool {
         let file = lock(&self.0.added).of.clone();
         if held.stand.is_some() {
             held.spends(&file, self.0.clock.now());
