@@ -2,6 +2,7 @@
 //! definition files on the disk: what the question says of the session, what goes to the daemon, and what
 //! is refused before anything does.
 
+use core::num::NonZeroU64;
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::{self, Read};
@@ -35,7 +36,9 @@ use crate::daemon::launched::conversation::testing::others_may_write;
 use crate::daemon::launched::said::{self, NO_YES};
 use crate::daemon::launching::named as left;
 use crate::daemon::placing::launch::folder;
+use crate::daemon::placing::lost::Told;
 use crate::daemon::sources::SystemClock;
+use crate::enforce::launch::lost;
 use crate::setup::claude::files::OsFiles;
 use crate::setup::claude::{Context, OsDaemon, run as setup};
 
@@ -1083,6 +1086,41 @@ fn events_that_are_not_known_need_the_yes_of_the_person_to_each_launch() {
         assert_eq!(ran.errors.contains(says), unknown.is_some());
         let ends = format!("hive steer launch: {ends}\n");
         assert!(ran.errors.ends_with(&ends), "{}", ran.errors);
+    }
+}
+
+/// Those of the events that a damaged index only hides are said apart, in the question and where nobody can be asked, and the
+/// yes names the number of all. Where the list of the daemon does not say how many they are, the rest is said as before.
+#[test]
+fn events_that_an_index_only_hides_are_said_apart_before_a_launch() {
+    let at = At::new("steer-launch-hidden");
+    let shop = at.folder("shop");
+    let words = ["--brief", "Go on.", "--yes"];
+    let says = "2 of these are only hidden by a damaged index: nothing of them is lost, and Hive makes that index anew where it can, once the rest is accepted.";
+    let lost = lost(Told::new(NonZeroU64::new(3).expect("a number"), 0).into());
+    for (hidden, apart) in [
+        (Some(2), format!("{lost} {says}")),
+        (Some(0), lost.clone()),
+        (None, lost.clone()),
+    ] {
+        let stub = || Stub {
+            unknown: Some(3),
+            hidden,
+            ..takes()
+        };
+        let ran = at.launch(&stub(), &shop, &words, b"");
+        assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+        assert!(
+            ran.errors.starts_with(&format!("{apart}\n")),
+            "{}",
+            ran.errors
+        );
+        let asked = stub();
+        let ran = at.launch(&asked, &shop, &words[..2], b"yes\n");
+        assert_eq!(ran.code, Code::Done, "{}", ran.errors);
+        let question = format!("{apart} Your yes counts for this launch alone.\n");
+        assert!(ran.errors.contains(&question), "{}", ran.errors);
+        assert_eq!(body(&asked).1["unknown_events"], 3);
     }
 }
 

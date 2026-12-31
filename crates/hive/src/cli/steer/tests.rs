@@ -58,6 +58,8 @@ struct Stub {
     later: bool,
     /// How many events of its log are not known, as its installation says it.
     unknown: Option<u32>,
+    /// How many of them a damaged index only hides, as the list of them says it. Without a number it answers no such list.
+    hidden: Option<u32>,
     commands: RefCell<Vec<(String, Vec<u8>)>>,
 }
 
@@ -69,6 +71,7 @@ impl Stub {
             down: false,
             later: false,
             unknown: None,
+            hidden: None,
             commands: RefCell::new(Vec::new()),
         }
     }
@@ -97,6 +100,10 @@ impl Api for Stub {
     fn get(&self, target: &str) -> io::Result<Answered> {
         if self.down {
             return Err(nothing());
+        }
+        if let (Some(hidden), "/v1/unknown-events") = (self.hidden, target) {
+            let list = json!({"held": self.unknown, "accepted": 0, "unlisted": hidden, "hidden": hidden, "rows": []});
+            return Fake::new().with(target, fake::one(list)).get(target);
         }
         let mut answered = self.fake.get(target)?;
         if target == "/v1/installation" {
