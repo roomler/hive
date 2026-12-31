@@ -91,9 +91,8 @@ jobs:
       # images of Ubuntu carry no gnome-keyring. The test jobs of ci.yml install the same.
       - name: Install a secret service for the store tests of the vault
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends gnome-keyring dbus
+        timeout-minutes: 20
+        run: bash tools/ci/install-secret-service.sh
       - name: Everything that is checked before a merge
         run: just ci
 
@@ -234,9 +233,8 @@ jobs:
       # own and fail where none can start, so it installs what the job everything installs.
       - name: Install a secret service for the store tests of the vault
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends gnome-keyring dbus
+        timeout-minutes: 20
+        run: bash tools/ci/install-secret-service.sh
       - name: Every test, tried once more where it fails
         env:
           SYSTEM: ${{ matrix.system }}
