@@ -439,6 +439,7 @@ pub fn agent_view(n: u16, run: u16, name: &str) -> Value {
             total: Duration::ZERO,
             model: Duration::ZERO,
             tools: Duration::ZERO,
+            tools_unknown: false,
             waiting: Duration::ZERO,
         },
         cost: CostSum::default(),

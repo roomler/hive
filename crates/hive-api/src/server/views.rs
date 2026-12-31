@@ -1128,6 +1128,7 @@ fn agent_time(split: Split) -> AgentTime {
         total: split.total,
         model: split.model,
         tools: split.tools,
+        tools_unknown: split.tools_unknown,
         waiting: split.waiting,
     }
 }
@@ -1138,6 +1139,7 @@ fn no_time() -> AgentTime {
         total: Duration::ZERO,
         model: Duration::ZERO,
         tools: Duration::ZERO,
+        tools_unknown: false,
         waiting: Duration::ZERO,
     }
 }
