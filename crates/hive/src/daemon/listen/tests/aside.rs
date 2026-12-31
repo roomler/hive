@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use hive_api::contract::door::Asked;
 use hive_api::contract::resource::Resource;
-use hive_api::contract::routes::{Method, ROUTES};
+use hive_api::contract::routes::{Method, ROUTES, Route};
 use hive_api::contract::transcripts::VIEWERS_MOST;
 use hive_api::server::Asking;
 use hive_api::server::read::Keep;
@@ -1604,6 +1604,16 @@ pub(super) fn with_a_session(
     (hubbed, session)
 }
 
+/// Whether a daemon of this build serves `route` where its setting steer is as `steer` says: the server of phase 1,
+/// or a crate that the daemon names. The contract has a route before a daemon serves it, and such a one is
+/// `501 not_built` whoever sent it.
+pub(super) fn is_served(route: &Route, steer: bool) -> bool {
+    server::SERVES.contains(&route.resource)
+        || crate::daemon::parts::serves()
+            .iter()
+            .any(|serve| serve.stands(steer) && serve.resources().contains(&route.resource))
+}
+
 /// The request that reads `path` with `headers`.
 pub(super) fn read<'a>(path: &'a str, headers: &'a [(&'a str, &'a str)]) -> Asked<'a> {
     Asked {
@@ -1971,14 +1981,20 @@ where
 }
 
 /// The requests that the socket asks about are those for what only the person does or reads, told by
-/// their route alone: the way to a page, the command that sets a budget and what is the person's to read
-/// whatever the setting steer says, and an answer, a confirmation and the commands on a
+/// their route alone: the way to a page, the command that sets a budget, the decision of a proposal and what is
+/// the person's to read whatever the setting steer says, and an answer, a confirmation and the commands on a
 /// session where they do something. The reads are held by `reads.rs`, but the one that the stand says is
 /// the person's.
 #[test]
 fn the_door_tells_by_the_route_what_only_the_person_does() {
     let host = format!("127.0.0.1:{PORT}");
-    let always = ["budgets.set", "codes.make", "findings.list", "open.redeem"];
+    let always = [
+        "budgets.set",
+        "codes.make",
+        "findings.list",
+        "open.redeem",
+        "proposals.decide",
+    ];
     let steered = [
         "agents.rotate",
         "inbox.answer",
@@ -2014,8 +2030,14 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
             .map(|route| route.id)
             .collect();
         asked_about.sort_unstable();
+        // What the setting does not hang on is asked about once a daemon serves it.
+        let is_here = |id: &&&str| {
+            let mut routes = ROUTES.iter();
+            routes.any(|route| route.id == **id && is_served(route, steer))
+        };
+        let always = always.iter().filter(is_here);
         let steered = steered.iter().filter(|_| steer);
-        let held = always.iter().chain(steered).copied();
+        let held = always.chain(steered).copied();
         let mut held: Vec<_> = held.filter(in_the_contract).collect();
         held.sort_unstable();
         assert_eq!(asked_about, held, "steer {steer}");
@@ -2055,7 +2077,12 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
     posts.sort_unstable();
     let mut named: Vec<_> = (not_asked_about.iter())
         .chain(&steered)
-        .chain(&["budgets.set", "codes.make", "open.redeem"])
+        .chain(&[
+            "budgets.set",
+            "codes.make",
+            "open.redeem",
+            "proposals.decide",
+        ])
         .copied()
         .filter(in_the_contract)
         .collect();

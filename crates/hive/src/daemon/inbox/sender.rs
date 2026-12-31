@@ -264,6 +264,7 @@ use std::path::Path;
 
 use hive_api::contract::budgets::BudgetOf;
 use hive_api::contract::error::{ErrorCode, Problem};
+use hive_core::finding::ProposalId;
 use hive_core::id::{AgentId, SessionId};
 use hive_core::needs::NeedsYouId;
 use hive_tui::page::words;
@@ -314,7 +315,7 @@ pub enum Persons {
     },
     /// A prompt into a session.
     Prompt(SessionId),
-    /// Another command on a session that Hive launches.
+    /// Another command: on a session that Hive launches, or on a proposal.
     Command(Commanded),
     /// The making of a one-time code, the first step on the way to the credential of a page.
     Code,
@@ -344,12 +345,13 @@ impl Persons {
         }
     }
 
-    /// Whether it is a command that starts a session, which any live session may have sent, or one that sets a
-    /// budget, which any of them may have sent whose work that budget holds. Both come after every hook that the
-    /// spool holds, and the two kinds of session that hold up no launch (the module doc) hold up neither.
+    /// Whether it is a command that starts a session or decides a proposal, which any live session may have sent,
+    /// or one that sets a budget, which any of them may have sent whose work that budget holds. Each comes after
+    /// every hook that the spool holds, and the two kinds of session that hold up no launch (the module doc)
+    /// hold up none of them.
     pub fn judged_as_a_start(self) -> bool {
         match self {
-            Self::Command(command) => command.starts(),
+            Self::Command(command) => command.starts() || matches!(command, Commanded::Decide(_)),
             Self::Budget(_) => true,
             Self::Item(_)
             | Self::Confirms(_)
@@ -362,7 +364,7 @@ impl Persons {
     }
 }
 
-/// A command on a session that Hive launches, beside its prompt.
+/// A command on a session that Hive launches, beside its prompt, or the decision of a proposal.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Commanded {
     /// The launch of a new one.
@@ -375,6 +377,8 @@ pub enum Commanded {
     Rotate(AgentId),
     /// The return to this one, which ended.
     Continue(SessionId),
+    /// The decision of this proposal, by which Hive changes a file of the person.
+    Decide(ProposalId),
 }
 
 impl Commanded {
@@ -382,7 +386,7 @@ impl Commanded {
     pub fn starts(self) -> bool {
         match self {
             Self::Launch | Self::Rotate(_) | Self::Continue(_) => true,
-            Self::Interrupt(_) | Self::Stop(_) => false,
+            Self::Interrupt(_) | Self::Stop(_) | Self::Decide(_) => false,
         }
     }
 
@@ -394,6 +398,7 @@ impl Commanded {
             Self::Stop(_) => "stop",
             Self::Rotate(_) => "rotation",
             Self::Continue(_) => "return to a session",
+            Self::Decide(_) => "decision",
         }
     }
 
@@ -405,6 +410,7 @@ impl Commanded {
             Self::Stop(_) => "stops a session",
             Self::Rotate(_) => "rotates an agent",
             Self::Continue(_) => "goes on with a session that ended",
+            Self::Decide(_) => "decides a proposal",
         }
     }
 
@@ -413,7 +419,9 @@ impl Commanded {
         match self {
             Self::Launch => "launch again",
             Self::Rotate(_) => "rotate again",
-            Self::Interrupt(_) | Self::Stop(_) | Self::Continue(_) => "send it again",
+            Self::Interrupt(_) | Self::Stop(_) | Self::Continue(_) | Self::Decide(_) => {
+                "send it again"
+            }
         }
     }
 
@@ -424,7 +432,7 @@ impl Commanded {
             Self::Launch | Self::Rotate(_) | Self::Continue(_) => {
                 "Send it in a terminal that no session started"
             }
-            Self::Interrupt(_) | Self::Stop(_) => {
+            Self::Interrupt(_) | Self::Stop(_) | Self::Decide(_) => {
                 "Send it in a terminal that no session started, or in the web UI, which hive open opens there"
             }
         }
@@ -498,6 +506,9 @@ pub enum NotThePersons {
     /// It is this command, which starts a session, and the watch knows no process of this live session,
     /// which may have sent it.
     StartUnheld(Commanded, SessionId),
+    /// It is the decision of a proposal, and the watch knows no process of this live session, which may
+    /// have sent it.
+    DecisionUnheld(SessionId),
     /// It is this command on a session, and may come from the processes of a session whose harness
     /// runs as the process of this id with more rights than the daemon.
     CommandMayBeOfASession(Commanded, SessionId, u32),
@@ -534,7 +545,10 @@ fn sent(asked: Persons) -> &'static str {
 /// refused for that.
 fn where_the_terminal_is_refused(asked: Persons) -> &'static str {
     match asked {
-        Persons::Item(_) | Persons::Confirms(_) | Persons::Prompt(_) => {
+        Persons::Item(_)
+        | Persons::Confirms(_)
+        | Persons::Prompt(_)
+        | Persons::Command(Commanded::Decide(_)) => {
             " Where the terminal is refused too, since Hive does not know the process of a session yet, use that session once and send it again."
         }
         Persons::Steer { .. }
@@ -814,6 +828,7 @@ impl NotThePersons {
             Self::StartUnheld(command, session) => {
                 return start_unheld(command, &[session], Learns::ByUse);
             }
+            Self::DecisionUnheld(session) => return decision_unheld(&[session], Learns::ByUse),
             Self::UntoldByAPage(asked, why) => {
                 let (sent, too) = (sent(asked), where_the_terminal_is_refused(asked));
                 let says = match why {
@@ -972,6 +987,18 @@ pub fn budget_unheld(sessions: &[SessionId], learns: Learns) -> Problem {
     )
 }
 
+/// The refusal of the decision of a proposal, while the watch knows no process of any of `sessions`, the live
+/// sessions that are in the way and come to be known as `learns` says.
+pub fn decision_unheld(sessions: &[SessionId], learns: Learns) -> Problem {
+    let (which, shown, helps) = unheld(sessions, learns, "send it again");
+    Problem::new(
+        ErrorCode::CommandRefused,
+        format!(
+            "Only the person decides a proposal, and the daemon does not know which process runs {which}, so the decision may come from there: decide it in the web UI, which hive open opens. Or have the daemon know the process first: hive sessions shows {shown} by the last characters of its id. {helps}"
+        ),
+    )
+}
+
 /// The refusal of a turn on of steer while the watch knows no process of any of `sessions`, the live
 /// sessions that are in the way and come to be known as `learns` says. One whose process is gone stands among
 /// them until the ticks end it, since it may go on in a process that no hook named yet (`Watched::knows`).
@@ -1091,8 +1118,11 @@ pub fn not_the_persons(
             Some(NotThePersons::CommandUntold(command))
         }
         (Persons::Command(command), Whose::NoSession | Whose::Unplaced(..)) => unheld
-            .filter(|_| command.starts())
-            .map(|session| NotThePersons::StartUnheld(command, session))
+            .and_then(|session| match command {
+                Commanded::Decide(_) => Some(NotThePersons::DecisionUnheld(session)),
+                _ if command.starts() => Some(NotThePersons::StartUnheld(command, session)),
+                _ => None,
+            })
             .or_else(|| {
                 closed.map(|(session, process)| {
                     NotThePersons::CommandMayBeOfASession(command, session, process)
@@ -1378,6 +1408,9 @@ fn named(asked: Persons) -> Option<String> {
         Persons::Command(Commanded::Continue(session)) => {
             format!("the return to the session {session}")
         }
+        Persons::Command(Commanded::Decide(proposal)) => {
+            format!("a decision of the proposal {proposal}")
+        }
         Persons::Budget(_) => "a command that sets a budget".to_owned(),
         Persons::Code | Persons::Page | Persons::Conversation => return None,
     })
@@ -1447,6 +1480,10 @@ mod tests {
 
     fn rotation() -> Commanded {
         Commanded::Rotate(AgentId::new(Timestamp::MIN, [8; RANDOM_BYTES]))
+    }
+
+    fn proposal() -> ProposalId {
+        ProposalId::new(Timestamp::MIN, [5; RANDOM_BYTES])
     }
 
     fn item() -> Persons {
@@ -1964,6 +2001,27 @@ mod tests {
                 Some("the web UI"),
             ),
             (
+                NotThePersons::CommandOfASession(Commanded::Decide(proposal()), session(1), 41),
+                ErrorCode::CommandRefused,
+                &[
+                    "The decision",
+                    "only the person decides a proposal",
+                    "a terminal that no session started, or in the web UI, which hive open opens there",
+                    session(1).to_string().as_str(),
+                ],
+                None,
+            ),
+            (
+                NotThePersons::DecisionUnheld(session(1)),
+                ErrorCode::CommandRefused,
+                &[
+                    "the decision",
+                    "in the web UI, which hive open opens",
+                    session(1).to_string().as_str(),
+                ],
+                Some("a terminal"),
+            ),
+            (
                 NotThePersons::CommandMayBeOfASession(Commanded::Launch, session(1), 41),
                 ErrorCode::CommandRefused,
                 &[
@@ -2070,6 +2128,41 @@ mod tests {
                 let judged = judged(Whose::Untold(why), None);
                 assert_eq!(judged, Some(untold), "{asked:?}, {why:?}");
             }
+        }
+    }
+
+    /// The decision of a proposal is refused to a session, and to a terminal while the watch knows no
+    /// process of a live one. The web UI is a way that is open then, and it needs a browser that the system names.
+    #[test]
+    fn a_decision_of_a_proposal_is_refused_to_a_session_and_the_web_ui_stays_open() {
+        let command = Commanded::Decide(proposal());
+        let asked = Persons::Command(command);
+        assert!(asked.asked_of_a_page() && asked.judged_as_a_start() && !command.starts());
+        let (own, other) = (Whose::Session(session(1), 41), Some(session(2)));
+        let of_a_session = Some(NotThePersons::CommandOfASession(command, session(1), 41));
+        for unheld in [None, other] {
+            assert_eq!(not_the_persons(own, asked, unheld, None), of_a_session);
+            assert_eq!(
+                not_the_persons_by_a_page(own, asked, unheld, None),
+                of_a_session
+            );
+        }
+        let not_placed = WHYS.map(|why| Whose::Unplaced(why, Around::Silent));
+        for whose in [Whose::NoSession].into_iter().chain(not_placed) {
+            assert_eq!(not_the_persons(whose, asked, None, None), None, "{whose:?}");
+            assert_eq!(
+                not_the_persons(whose, asked, other, None),
+                Some(NotThePersons::DecisionUnheld(session(2))),
+                "{whose:?}"
+            );
+            assert_eq!(not_the_persons_by_a_page(whose, asked, other, None), None);
+        }
+        for why in WHYS {
+            let whose = Whose::Untold(why);
+            let untold = Some(NotThePersons::CommandUntold(command));
+            assert_eq!(not_the_persons(whose, asked, None, None), untold, "{why:?}");
+            let by_a_page = not_the_persons_by_a_page(whose, asked, other, None);
+            assert_eq!(by_a_page, Some(NotThePersons::UntoldByAPage(asked, why)));
         }
     }
 
@@ -2316,6 +2409,14 @@ mod tests {
                 NotThePersons::CommandMayBeOfASession(Commanded::Stop(session(2)), session(1), 41),
             ),
             (
+                Persons::Command(Commanded::Decide(proposal())),
+                NotThePersons::CommandMayBeOfASession(
+                    Commanded::Decide(proposal()),
+                    session(1),
+                    41,
+                ),
+            ),
+            (
                 Persons::Budget(None),
                 NotThePersons::BudgetMayBeOfASession(session(1), 41),
             ),
@@ -2386,6 +2487,7 @@ mod tests {
     fn a_sender_that_ended_or_does_not_say_what_started_it_is_refused_all_that_only_the_person_does()
      {
         let stop = Commanded::Stop(session(2));
+        let decision = Commanded::Decide(proposal());
         for (asked, ended) in [
             (item(), NotThePersons::Untold),
             (
@@ -2400,6 +2502,10 @@ mod tests {
                 NotThePersons::CommandUntold(Commanded::Launch),
             ),
             (Persons::Command(stop), NotThePersons::CommandUntold(stop)),
+            (
+                Persons::Command(decision),
+                NotThePersons::CommandUntold(decision),
+            ),
             (Persons::Budget(None), NotThePersons::BudgetUntold),
             (Persons::Code, NotThePersons::PageUntold(Untold::Ended)),
             (Persons::Page, NotThePersons::PageUntold(Untold::Ended)),
@@ -2822,6 +2928,10 @@ mod tests {
                 (
                     Commanded::Continue(session(3)),
                     format!("the return to the session {}", session(3)),
+                ),
+                (
+                    Commanded::Decide(proposal()),
+                    format!("a decision of the proposal {}", proposal()),
                 ),
             ] {
                 let said = not_placed(unplaced, Persons::Command(command)).expect("a line");

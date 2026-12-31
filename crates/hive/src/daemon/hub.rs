@@ -5630,6 +5630,7 @@ where
                     sender::allowed_unheld(&unheld, self.learns())
                 }
                 NotThePersons::HeldUnheld(_) => sender::budget_unheld(&unheld, self.learns()),
+                NotThePersons::DecisionUnheld(_) => sender::decision_unheld(&unheld, self.learns()),
                 not => not.refuses(),
             };
             server::problem(&self.says_who_waits(refusal, &unheld), &[])
@@ -5741,8 +5742,8 @@ where
 
     /// The live sessions that `persons` is about: the one that asked the item, where the view holds
     /// the item and one asked it, the one that a prompt goes to, for a command that starts a session every
-    /// one that may have sent it ([`Hub::may_have_sent_it`]), for a budget each of those whose work it
-    /// holds or may hold ([`Hub::held_by`]), and for a confirmation every live one, since any of them may
+    /// one that may have sent it ([`Hub::may_have_sent_it`]), and so for the decision of a proposal, for a budget
+    /// each of those whose work it holds or may hold ([`Hub::held_by`]), and for a confirmation every live one, since any of them may
     /// have written the files that it is about. So it is for a turn of the setting steer that turns it on,
     /// which any of them may have sent. `None` where it is for the budget of a place
     /// that nothing in the log or in the files names (`placing/setting.rs`).
@@ -5958,8 +5959,8 @@ where
     /// What of that which only the person does or reads `passed` asks for, or `None` for any other request.
     /// While the setting steer is off, an answer, a confirmation of the standing rules, a prompt and the
     /// other commands on a session do nothing, and nobody is asked about them. The way to a page, the
-    /// reads of [`Hub::is_the_persons`] and the command that sets a budget stand without it, and so does the
-    /// question. So does the turn of the setting itself, which is no command of the contract but a path of the
+    /// reads of [`Hub::is_the_persons`], the command that sets a budget and the decision of a proposal stand
+    /// without it, and so does the question. So does the turn of the setting itself, which is no command of the contract but a path of the
     /// daemon. The place of the budget stands in the `body` of the request, and nobody is told of it before that
     /// was read.
     ///
@@ -5999,6 +6000,12 @@ where
                     Some(Persons::Budget(body.map(|body| body.place)))
                 }
                 "codes.make" => Some(Persons::Code),
+                // It makes a commit in a repository of the person, and no session is steered by it. One that
+                // nothing serves is answered so to everybody, as a read is.
+                "proposals.decide" if self.served_by(reached).is_some() => {
+                    (path_value(params, "proposal").ok())
+                        .map(|proposal| Persons::Command(Commanded::Decide(proposal)))
+                }
                 _ => None,
             },
             Reached::Code { route, .. } => (route.id == "open.redeem").then_some(Persons::Page),
