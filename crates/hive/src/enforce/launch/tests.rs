@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 use hive_adapter::{AdapterLevel, Declaration, IdScope};
@@ -22,6 +23,7 @@ use hive_router::tiers::UNPRICED;
 use hive_store::projections::cost::day::{Day, Zone};
 
 use super::*;
+use crate::daemon::placing::lost::Told;
 
 const NOW: i64 = 1_797_895_800_000;
 const FILE: &str = "acme/.hive/project.toml";
@@ -1353,20 +1355,21 @@ fn a_launch_without_a_yes_to_the_events_that_are_lost_is_refused_with_their_numb
     for (events, says) in [
         (
             1,
-            "What one event of Hive's log said is lost, and it may have been a stop or a limit of yours (`hive db check` names it).",
+            "What one event of Hive's log said is lost, and it may have been a stop or a limit of yours (`hive db check` names it). `hive db accept`, at a terminal of yours, shows what is lost and what ends this.",
         ),
         (
             12,
-            "What 12 events of Hive's log said is lost, and a stop or a limit of yours may be among them (`hive db check` names them).",
+            "What 12 events of Hive's log said is lost, and a stop or a limit of yours may be among them (`hive db check` names them). `hive db accept`, at a terminal of yours, shows what is lost and what ends this.",
         ),
     ] {
         let events = NonZeroU64::new(events).unwrap_or_else(|| panic!("a number"));
+        let events = Told::new(events, 0).into();
         assert_eq!(lost(events), says);
         let no = not_known(events);
         assert!(no.words.starts_with(says), "{}", no.words);
         assert!(
             no.words
-                .contains("`hive steer launch` asks you for it at a terminal")
+                .contains(" Until then Hive launches nothing without your yes, for each launch anew. `hive steer launch` asks you for it at a terminal")
         );
         assert!(no.record.is_none() && no.since.is_none());
     }
