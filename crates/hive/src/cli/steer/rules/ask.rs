@@ -2,7 +2,8 @@
 //! the digits of the question confirm them.
 //!
 //! It shows and drops what was typed as `hive answer` does (`crate::cli::answer`): a screen at a
-//! time, a line that goes on in the next row counted as the rows that it takes at most. It asks for
+//! time, a line that goes on in the next row counted as the rows that it takes at most. A screen ends between two sentences
+//! where the command says which rows are one ([`Asking::confirms_parts`]), and inside one that is higher than a screen. It asks for
 //! more than a yes, since a text that says yes may lie in a clipboard and the digits cannot: they are
 //! drawn for this question, and stand nowhere before it.
 //!
@@ -11,6 +12,7 @@
 //! Hive's begins. One that got lower does not show the whole of a screen that was made for its height.
 //! Both end the command, and a screen is made for the height that the terminal has as it begins.
 
+use std::collections::VecDeque;
 use std::io::{self, BufRead as _, BufReader, Read, Write};
 
 use crate::cli::answer::show::columns_of;
@@ -95,8 +97,27 @@ impl Asking<'_> {
         digits: &str,
         columns: usize,
     ) -> Result<(), Not> {
+        let rows: Vec<&str> = text.split_inclusive('\n').collect();
+        self.confirms_parts(&rows, beside, digits, columns)
+    }
+
+    /// The same of `parts`, each of whole lines that are read as one, as the rows of a sentence are. No screen ends inside a
+    /// part that has room on one screen, but in the last one where nothing stands `beside` the question: that one is shown row by row
+    /// where it has no room with the question under it.
+    ///
+    /// # Errors
+    ///
+    /// Why nothing is confirmed.
+    pub fn confirms_parts<P: AsRef<str>>(
+        &mut self,
+        parts: &[P],
+        beside: &str,
+        digits: &str,
+        columns: usize,
+    ) -> Result<(), Not> {
         let question = question(digits);
-        let size = self.screens(text, beside, &question, columns)?;
+        let parts = parts.iter().map(AsRef::as_ref).collect();
+        let size = self.screens(parts, beside, &question, columns)?;
         match self.line(&question, size)? {
             Some(line) if line.trim() == digits => Ok(()),
             _ => Err(Not::Digits),
@@ -109,33 +130,49 @@ impl Asking<'_> {
         self.terminal.size().filter(fits).ok_or(Not::Size)
     }
 
-    /// Shows `text` in screens and then `beside`, which stands whole on the last one with room for `question`
-    /// (the last line of `text` does where that is empty), and gives the size for which the last one was made.
+    /// Shows `parts` in screens and then `beside`, which stands whole on the last one with room for `question`
+    /// (the last line of them does where that is empty), and gives the size for which the last one was made.
     fn screens(
         &mut self,
-        text: &str,
+        parts: VecDeque<&str>,
         beside: &str,
         question: &str,
         columns: usize,
     ) -> Result<Size, Not> {
-        let rows = |text: &str| -> usize { text.lines().map(|line| rows_of(line, columns)).sum() };
+        // An empty line is one row.
+        let rows =
+            |text: &str| -> usize { (text.split('\n').map(|line| rows_of(line, columns))).sum() };
         let least = Size { columns, ..LEAST };
         let mut size = self.size(least)?;
         let beside = Some(beside.trim_end()).filter(|beside| !beside.is_empty());
-        let mut parts = text.split_terminator('\n').chain(beside).peekable();
+        let mut parts = parts;
+        for part in &mut parts {
+            *part = part.strip_suffix('\n').unwrap_or(part);
+        }
+        parts.extend(beside);
         let mut used = 0;
-        while let Some(part) = parts.next() {
-            // The last row of a screen is that of the question between two of them. An empty line is one row.
+        while let Some(part) = parts.pop_front() {
+            // The last row of a screen is that of the question between two of them.
             let room = size.rows - 1;
-            let last = parts.peek().is_none();
-            let takes = rows(part).max(1);
+            let last = parts.is_empty();
+            let takes = rows(part);
             let needs = takes + if last { rows(question) } else { 0 };
+            // One that no screen holds is shown row by row, but for what stands beside the question.
+            if needs > room && part.contains('\n') && !(last && beside.is_some()) {
+                for row in part.rsplit('\n') {
+                    parts.push_front(row);
+                }
+                continue;
+            }
             if used > 0 && used + needs > room {
                 if !(self.line(MORE, size)?).is_some_and(|line| line.trim().is_empty()) {
                     return Err(Not::ReadOn);
                 }
+                // The next screen may be a lower one.
                 size = self.size(least)?;
                 used = 0;
+                parts.push_front(part);
+                continue;
             }
             writeln!(self.errors, "{part}").map_err(|_| Not::Shown)?;
             used += takes;

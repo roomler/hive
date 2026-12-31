@@ -232,8 +232,14 @@ fn not_yet(fault: &Fault) -> bool {
 /// `lines` laid out for `fit`: Hive's own words broken between two of them, the words of the files
 /// behind their mark.
 pub fn laid_out(lines: &[Line], fit: Fit) -> String {
-    let mut text = String::new();
-    for line in lines {
+    parts_of(lines, fit).concat()
+}
+
+/// The same, each of `lines` with the rows that it takes as one part, for a question whose screens end between two of them
+/// ([`Asking::confirms_parts`]).
+pub fn parts_of(lines: &[Line], fit: Fit) -> Vec<String> {
+    let laid = |line: &Line| {
+        let mut text = String::new();
         match line {
             Line::Gap => text.push('\n'),
             Line::Says(words) => own(&mut text, words, fit),
@@ -241,8 +247,9 @@ pub fn laid_out(lines: &[Line], fit: Fit) -> String {
                 set_in(&mut text, words, fit);
             }
         }
-    }
-    text
+        text
+    };
+    lines.iter().map(laid).collect()
 }
 
 /// Adds Hive's own `words`, broken between two of them.
@@ -253,17 +260,15 @@ fn own(text: &mut String, words: &str, fit: Fit) {
 }
 
 /// The lines that name `home` where it is not the person's default one.
-fn of_home(home: &Path, here: &Here<'_>, fit: Fit) -> String {
-    let mut text = String::new();
-    if here.default_home.as_deref() != Some(home) {
-        own(
-            &mut text,
-            "This is the Hive of another home than your default one:",
-            fit,
-        );
-        set_in(&mut text, &home.to_string_lossy(), fit);
+fn of_home(home: &Path, here: &Here<'_>) -> Vec<Line> {
+    if here.default_home.as_deref() == Some(home) {
+        return Vec::new();
     }
-    text
+    let says = "This is the Hive of another home than your default one:";
+    vec![
+        Line::Says(says.to_owned()),
+        Line::Words(home.to_string_lossy().into_owned()),
+    ]
 }
 
 /// Shows the rules, and confirms them where the words of `call` say so, in the order of the module.
@@ -286,7 +291,7 @@ pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> Cod
     };
     let size = here.terminal.size();
     let fit = Fit::of(Rows::All, size.map(|size| size.columns));
-    let text = laid_out(&shown.lines, fit) + &of_home(call.home, here, fit);
+    let text = laid_out(&shown.lines, fit) + &laid_out(&of_home(call.home, here), fit);
     let falls = falls_in(&shown, &raw);
     if !call.parsed.flag("--confirm") {
         return call.show(&raw, |_| text + &closing(&shown, falls, fit));
@@ -365,13 +370,14 @@ fn asks(
     fit: Fit,
     columns: usize,
 ) -> Code {
-    let of_home = of_home(call.home, here, fit);
-    let mut text = laid_out(&shown.lines, fit) + &of_home;
+    let of_home = parts_of(&of_home(call.home, here), fit);
+    let laid = |lines: &[Line]| [parts_of(lines, fit), of_home.clone()].concat();
+    let mut parts = laid(&shown.lines);
     loop {
         let command = match &shown.command {
             Ok(command) => command,
             Err(unsent) => {
-                tell(call, &text);
+                tell(call, &parts.concat());
                 return said(
                     call,
                     Code::Failed,
@@ -395,7 +401,7 @@ fn asks(
             input: &mut *call.input,
             terminal: here.terminal,
         };
-        if let Err(not) = asking.confirms(&text, &beside, &digits_of(drawn), columns) {
+        if let Err(not) = asking.confirms_parts(&parts, &beside, &digits_of(drawn), columns) {
             return said(call, Code::Failed, not.sentence());
         }
         let now = match read(look) {
@@ -408,7 +414,7 @@ fn asks(
         if now == shown {
             return send(call, daemon, look, command, fit);
         }
-        text = laid_out(&differs(&shown.lines, &now.lines), fit) + &of_home;
+        parts = laid(&differs(&shown.lines, &now.lines));
         shown = now;
     }
 }

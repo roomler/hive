@@ -476,15 +476,15 @@ fn consents(call: &mut Call<'_, '_>, here: &Here<'_>, stands: &Said) -> Result<(
             terminal: here.terminal,
         };
         let text = laid_out(&text, screen.columns);
-        if let Err(not) = asking.confirms(&text, "", &digits_of(drawn), screen.columns) {
+        if let Err(not) = asking.confirms_parts(&text, "", &digits_of(drawn), screen.columns) {
             return Err(said(call, Code::Failed, sentence(not)));
         }
     }
     Ok(())
 }
 
-/// The lines of `text` broken for `columns`, with an empty line after each.
-fn laid_out(text: &[String], columns: usize) -> String {
+/// The lines of `text` broken for `columns`, with an empty line after each: each is one part of the screens.
+fn laid_out(text: &[String], columns: usize) -> Vec<String> {
     let room = u16::try_from(columns.saturating_sub(1)).unwrap_or(u16::MAX);
     (text.iter())
         .map(|line| hive_tui::draw::layout::wrap(line, room).join("\n") + "\n\n")

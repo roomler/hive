@@ -20,7 +20,7 @@ use crate::cli::code::Code;
 use crate::cli::events::testing::{mock, ran};
 use crate::cli::look::fake::{Fake, one};
 use crate::cli::out::{Out, Style};
-use crate::cli::steer::rules::ask::{MORE, question};
+use crate::cli::steer::rules::ask::{Asking, MORE, Not, question};
 use crate::cli::steer::rules::{
     ANEW, CHANGED, DIFFERS, GONE, Here, MAY_STAND, NO_MORE, NOT_NAMED, NOT_YET, REFUSED, UNREAD,
     WHOLE, act, digits_of,
@@ -396,8 +396,11 @@ fn the_rules_are_read_to_their_end_and_nothing_that_was_typed_before_counts() {
         assert!(screen.lines().count() <= small.rows + 1, "{screen}");
     }
     let stub = Stub::new([declared()], took);
-    let (code, _, errors) = at(&Desk::new(small, &["\n", "4827\n"]), &stub, &["--confirm"]);
+    // The digits pass no screen, though every question after them would be answered with Enter.
+    let desk = Desk::new(small, &[&["\n", "4827\n"][..], &["\n"; 40]].concat());
+    let (code, _, errors) = at(&desk, &stub, &["--confirm"]);
     assert_eq!(code, Code::Failed);
+    assert_eq!(errors.matches(MORE).count(), 2, "{errors}");
     assert!(
         errors.ends_with("the rules were not read to their end.\n"),
         "{errors}"
@@ -1012,6 +1015,110 @@ fn no_screen_is_higher_than_the_terminal() {
             assert!(taken + usize::from(!last) <= rows, "{rows} rows: {screen}");
         }
     }
+}
+
+/// Hive says each sentence on one screen, whatever the height, and nothing of the text is lost or stands twice for it. The rows
+/// of one that no screen holds stand on more than one.
+#[test]
+fn a_screen_ends_between_two_sentences() {
+    let asks = |parts: &[String], rows: usize| {
+        let columns = 40;
+        let desk = Desk::new(Size { columns, rows }, &["\n"; 200]);
+        let mut errors = Vec::new();
+        let mut asking = Asking {
+            errors: &mut errors,
+            input: &mut std::io::repeat(b'\n'),
+            terminal: &desk,
+        };
+        let not = asking.confirms_parts(parts, "", DIGITS, columns);
+        assert_eq!(not, Err(Not::Digits), "{rows} rows");
+        let errors = String::from_utf8(errors).expect("text");
+        let shown = errors.strip_suffix(&format!("{}\n", question(DIGITS)));
+        shown.expect("the question").to_owned()
+    };
+    let sentence = |n: usize, rows: usize| -> String {
+        (0..rows).map(|row| format!("{n}: row {row}\n")).collect()
+    };
+    let parts: Vec<String> = (0..30)
+        .map(|n| match n % 4 {
+            3 => "\n".to_owned(),
+            rows => sentence(n, rows + 1),
+        })
+        .collect();
+    let between = format!("{MORE}\n");
+    for rows in 8..=40 {
+        let shown = asks(&parts, rows);
+        assert_eq!(shown.replace(&between, ""), parts.concat(), "{rows} rows");
+        let mut ends = Vec::new();
+        for part in &parts {
+            ends.push(ends.last().copied().unwrap_or(0) + part.len());
+        }
+        let mut read = 0;
+        for screen in shown.split(&between) {
+            assert!(screen.lines().count() < rows, "{rows} rows: {screen}");
+            read += screen.len();
+            assert!(ends.contains(&read), "{rows} rows: {screen}");
+        }
+        assert_eq!(
+            shown.contains(MORE),
+            parts.concat().lines().count() + 2 > rows
+        );
+    }
+    // Twelve rows have no room on a screen of eight, and what comes before them stays on the first screen.
+    let shown = asks(&[sentence(0, 2), sentence(1, 12), sentence(2, 1)], 8);
+    let whole = [sentence(0, 2), sentence(1, 12), sentence(2, 1)].concat();
+    assert_eq!(shown.replace(&between, ""), whole);
+    let counts: Vec<usize> = (shown.split(&between))
+        .map(|one| one.lines().count())
+        .collect();
+    assert_eq!(counts, [7, 7, 1], "{shown}");
+}
+
+/// What stands beside the question stands whole on its screen, also where it is higher than the terminal: no question for the
+/// next screen comes inside it.
+#[test]
+fn what_stands_beside_the_question_is_not_broken_whatever_its_height() {
+    let (columns, rows) = (40, 8);
+    let sentence = "It is read first.\n";
+    let beside: String = (0..12).map(|row| format!("beside {row}\n")).collect();
+    let desk = Desk::new(Size { columns, rows }, &["\n"; 40]);
+    let mut errors = Vec::new();
+    let mut asking = Asking {
+        errors: &mut errors,
+        input: &mut std::io::repeat(b'\n'),
+        terminal: &desk,
+    };
+    let not = asking.confirms_parts(&[sentence], &beside, DIGITS, columns);
+    assert_eq!(not, Err(Not::Digits));
+    assert_eq!(
+        String::from_utf8(errors).expect("text"),
+        format!("{sentence}{MORE}\n{beside}{}\n", question(DIGITS))
+    );
+}
+
+/// The command asks so: no sentence of Hive's own goes on behind the question for the next screen.
+#[test]
+fn the_rules_are_asked_with_each_sentence_on_one_screen() {
+    let mut between = 0;
+    for rows in 12..=40 {
+        let desk = Desk::new(Size { rows, ..LARGE }, &["\n"; 200]);
+        let (code, _, errors) = at(&desk, &Stub::new([declared()], took), &["--confirm"]);
+        assert_eq!(code, Code::Failed);
+        let screens: Vec<&str> = errors.split(&format!("{MORE}\n")).collect();
+        for two in screens.windows(2) {
+            let last = two[0].lines().last().expect("a row");
+            let next = two[1].lines().next().expect("a row");
+            // A row with which a sentence goes on begins with a small letter somewhere among so many heights.
+            assert!(
+                last.is_empty()
+                    || last.ends_with(['.', ':'])
+                    || !next.starts_with(char::is_lowercase),
+                "{rows} rows: {last:?} ends a screen, and {next:?} begins one"
+            );
+            between += 1;
+        }
+    }
+    assert!(between > 29, "{between} screens end before another");
 }
 
 /// A terminal that got lower as the rules are read gets lower screens.
