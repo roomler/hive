@@ -23,7 +23,7 @@ use hive_vault::matcher::{Known, MatchKey, Matcher};
 use hive_vault::vault::Add;
 
 use super::allowed::{AllowKey, KEY};
-use super::consent::{Spent, Yes};
+use super::consent::{Asking, Entry, Spent, Yes};
 use super::own::Own;
 use super::{
     AGAIN_MS, Closed, FAULT, FILES, FOLDERS, Guarded, HomeSanitizer, LOST, MAKES, Mark, OVERTAKEN,
@@ -34,7 +34,9 @@ use crate::vault::files::HomeFiles;
 use crate::vault::tests::away::{LINKS, unlink};
 use crate::vault::{self, By, Gone, Place};
 
+mod at_the_hub;
 mod fields;
+mod files;
 
 pub(crate) const HANDLE: &str = "vault:acme/reports-db";
 /// The handle as it stands inside a path.
@@ -1178,6 +1180,85 @@ fn a_command_goes_by_the_file_as_it_stands() {
     );
 }
 
+/// A yes of the log is known by its id, and opens nothing until the person is found to have said yes to the words of the
+/// entry. One to another entry opens nothing either, whichever id it has.
+#[test]
+fn a_yes_is_held_against_the_words_that_the_person_read() {
+    let home = Home::new("allowed-words").expect("a home");
+    let text = format!("one_{}", "planted-word".replace('-', "x"));
+    let key = AllowKey::made(home.folder(), &SeededEntropy::new(7)).expect("a key");
+    let name: PatternName = "one".parse().expect("a name");
+    let entry = AllowedText {
+        print: key.print(&name, text.as_bytes()),
+        pattern: name,
+        at: at(1),
+        note: "a test".to_owned(),
+        line: 3,
+    };
+    let (with, without) = (allows(&entry), file_of("one"));
+    let asking = Asking::of(&entry, &key, &Spent::default());
+    let over = |file: &InForce| {
+        let (sanitizer, told, _) = guarding();
+        told.stands_in(home.folder());
+        sanitizer.ready();
+        sanitizer.adds(file.clone());
+        sanitizer
+    };
+    let finds = |one: &HomeSanitizer| matches!(one.sent_in(None, &text), SentIn::Found(_));
+    // Whether the sanitizer has the file before the log or behind it.
+    for is_first in [true, false] {
+        let sanitizer = over(if is_first { &with } else { &without });
+        sanitizer.log_names([asking.yes], []);
+        sanitizer.adds(with.clone());
+        if !is_first {
+            // The entry was not in the file as the log came, so the yes ended with it.
+            assert_eq!(sanitizer.unwritten(), [asking.yes]);
+            assert!(!sanitizer.said_to([(&asking, Timestamp::MAX)]) && finds(&sanitizer));
+            continue;
+        }
+        assert!(finds(&sanitizer), "the id alone opens nothing");
+        assert_eq!(sanitizer.waits(), [Entry::from(&entry)]);
+        assert_eq!(
+            sanitizer.asks().expect("the key"),
+            std::slice::from_ref(&asking)
+        );
+        assert!(sanitizer.said_to([(&asking, Timestamp::MAX)]));
+        assert!(!finds(&sanitizer) && sanitizer.waits().is_empty());
+        sanitizer.adds(without.clone());
+        assert_eq!(
+            sanitizer.unwritten(),
+            [asking.yes],
+            "it ends with the entry"
+        );
+    }
+    // The person said yes to other words, under the id of this entry.
+    let other = AllowedText {
+        note: "another test".to_owned(),
+        ..entry.clone()
+    };
+    let other = Asking {
+        yes: asking.yes,
+        ..Asking::of(&other, &key, &Spent::default())
+    };
+    let sanitizer = over(&with);
+    sanitizer.log_names([asking.yes], []);
+    assert!(!sanitizer.said_to([(&other, Timestamp::MAX)]));
+    assert!(finds(&sanitizer));
+    assert_eq!(sanitizer.waits(), [Entry::from(&entry)]);
+    // What the log says to be spent holds no more, whatever the inbox has.
+    let sanitizer = over(&with);
+    sanitizer.log_names([asking.yes], [*asking.yes.end().as_bytes()]);
+    assert!(!sanitizer.said_to([(&asking, Timestamp::MAX)]) && finds(&sanitizer));
+    assert!(sanitizer.asks().expect("the key")[0].is_back);
+}
+
+/// The file with the pattern `one` and `entry`.
+fn allows(entry: &AllowedText) -> InForce {
+    let mut file = file_of("one");
+    file.adds.allowed.push(entry.clone());
+    file
+}
+
 /// A text that the person allowed passes by the key of the home. Without the key none does, and the words say so. A
 /// door of Hive, which takes the file with [`HomeSanitizer::adds`], lets it by once the person said yes to its entry.
 #[test]
@@ -1231,7 +1312,7 @@ fn what_the_person_allowed_passes_by_the_key_of_the_home_alone() {
     );
     assert!(!sanitizer.adds(file.clone()), "it is the same");
     let entry = file.adds.allowed[0].clone();
-    assert_eq!(sanitizer.waits(), std::slice::from_ref(&entry));
+    assert_eq!(sanitizer.waits(), [Entry::from(&entry)]);
     // A yes belongs to the entry as it reads: one to another print, time, note or pattern opens nothing.
     let other = |change: &dyn Fn(&mut AllowedText)| {
         let mut other = entry.clone();
@@ -1267,7 +1348,7 @@ fn what_the_person_allowed_passes_by_the_key_of_the_home_alone() {
         changed.adds.allowed = vec![other.clone()];
         sanitizer.adds(changed);
         assert!(finds(), "{other:?}");
-        assert_eq!(sanitizer.waits(), [other]);
+        assert_eq!(sanitizer.waits(), [Entry::from(&other)]);
     }
     // It left the file, so its yes is spent, and the same one given again opens nothing. The next one does, where it is
     // younger than the entry in the file.
