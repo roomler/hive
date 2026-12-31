@@ -3,9 +3,13 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use hive_analyse::optimizer::git::Git;
+use hive_analyse::optimizer::{Owner, find};
+use hive_analyse::proposals::accept::offer;
+use hive_analyse::proposals::plan::plan;
 use hive_testkit::runner::home::Home;
 
 use super::{Around, Places, USAGE, look};
+use crate::daemon::proposals::Looked;
 use crate::daemon::sources::SystemClock;
 use crate::sanitizer::HomeSanitizer;
 
@@ -61,6 +65,12 @@ impl Desk {
         String::from_utf8(ran.stdout).expect("git prints text")
     }
 
+    fn as_hive(&self, folder: &Path) -> Git {
+        Git::new(folder)
+            .with("GIT_CONFIG_GLOBAL", self.at("settings"))
+            .with("GIT_CONFIG_NOSYSTEM", "1")
+    }
+
     fn commit(&self) {
         self.git(&["add", "-A"]);
         self.git(&["commit", "-q", "-m", "As it stands"]);
@@ -68,12 +78,7 @@ impl Desk {
 
     /// The command from the folder of the repository: its code, its output and its errors.
     fn looks(&self, words: &[&str]) -> (ExitCode, String, String) {
-        let settings = self.at("settings");
-        let git = |folder: &Path| {
-            Git::new(folder)
-                .with("GIT_CONFIG_GLOBAL", &settings)
-                .with("GIT_CONFIG_NOSYSTEM", "1")
-        };
+        let git = |folder: &Path| self.as_hive(folder);
         let (home, person, harness) = (self.at("home"), self.at("person"), self.at("harness"));
         let sanitizer = HomeSanitizer::of(&home, Arc::new(SystemClock));
         sanitizer.ready();
@@ -226,6 +231,84 @@ fn a_second_checkout_of_a_repository_is_not_looked_through() {
         let said = format!("{other}: another checkout of its repository was looked through.");
         assert!(errors.contains(&said), "{errors}");
     }
+}
+
+/// Git for Windows writes the working copy so by its first setting.
+#[test]
+fn a_working_copy_with_other_ends_of_lines_is_looked_through_as_git_holds_it() {
+    let desk = seeded();
+    let project = "019a3c00-0000-7000-8000-000000000006".parse();
+    let project = project.expect("an id");
+    let file = desk.at("shop/AGENTS.md");
+    let text = std::fs::read_to_string(&file).expect("it reads");
+    let sanitizer = HomeSanitizer::of(&desk.at("home"), Arc::new(SystemClock));
+    sanitizer.ready();
+    let offers = |ends: &str| {
+        std::fs::write(&file, text.replace('\n', ends)).expect("the file");
+        let around = Around {
+            home: &desk.at("home"),
+            harness: None,
+            sanitizer: &sanitizer,
+            git: &|folder| desk.as_hive(folder),
+        };
+        let shop = std::fs::canonicalize(desk.at("shop")).expect("a folder");
+        let read = Looked::of(&around, &[shop]);
+        let opening = &read.opening();
+        assert_eq!(opening.layers[0].owner, Owner::Project(project));
+        let planned = plan(opening, &find(opening));
+        let diff = planned[0].draft.diff();
+        offer(&desk.as_hive(&desk.at("shop")), diff, &sanitizer).map(|one| one.to_string())
+    };
+    desk.git(&["config", "core.autocrlf", "true"]);
+    let offered = offers("\r\n").expect("it is offered");
+    assert!(!offered.contains('\r'), "{offered}");
+    desk.git(&["config", "core.autocrlf", "false"]);
+    assert_eq!(offers("\n"), Ok(offered));
+}
+
+/// Git would write no such file, so the change would be refused.
+#[test]
+fn a_file_with_ends_of_both_sorts_is_not_said_to_get_a_change() {
+    let desk = seeded();
+    let file = desk.at("shop/AGENTS.md");
+    let text = std::fs::read_to_string(&file).expect("it reads");
+    let (can, cannot) = (
+        "Hive can propose a change for it.",
+        "Hive proposes no change for it while some lines of the file end in CR LF and others in LF.",
+    );
+    for (now, said, not_said) in [
+        (text.clone(), can, cannot),
+        (text.replacen('\n', "\r\n", 1), cannot, can),
+    ] {
+        std::fs::write(&file, now).expect("the file");
+        let (_, output, _) = desk.looks(&[]);
+        assert!(
+            output.contains(said) && !output.contains(not_said),
+            "{output}"
+        );
+    }
+}
+
+/// What is said of a file that is not read is said of no other one.
+#[test]
+fn the_ends_of_a_file_that_does_not_read_are_not_those_of_the_next() {
+    let desk = seeded();
+    desk.write("shop/A/AGENTS.md", "# A\n\nOne.\n");
+    desk.commit();
+    std::fs::write(desk.at("shop/A/AGENTS.md"), b"# A \xff\r\n\nOne.\n").expect("the file");
+    let (_, output, errors) = desk.looks(&[]);
+    assert!(
+        errors.contains("A/AGENTS.md: it is no text in UTF-8."),
+        "{errors}"
+    );
+    assert!(
+        output.contains("Hive can propose a change for it."),
+        "{output}"
+    );
+    assert!(
+        !output.contains("Hive proposes no change for it"),
+        "{output}"
+    );
 }
 
 /// One project can have several repositories, and no session in one loads the files of another.

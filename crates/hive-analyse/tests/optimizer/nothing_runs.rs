@@ -85,7 +85,7 @@ fn a_program_that_the_repository_names_is_not_run() {
     let draft = Draft::new(&instructions(2, "Two\n"), &[Edit::removes(0..1)]);
     let diff = draft.expect("a draft").diff().clone();
     let diff = offer(&repo.as_hive(), &diff, &Clean).expect("it is offered");
-    accept(&repo.as_hive(), &diff, "Empty it", &Clean).expect("it is committed");
+    accept(&repo.as_hive(), &diff, None, "Empty it", &Clean).expect("it is committed");
     assert!(
         !ran.exists(),
         "Hive ran a program that the repository names"

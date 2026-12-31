@@ -1,10 +1,15 @@
 //! A proposal from its fault to its commit, through the log: what is kept is what is committed.
 
+use std::collections::BTreeMap;
+
+use hive_analyse::optimizer::git::Git;
+use hive_analyse::optimizer::stale::Repository;
+use hive_analyse::optimizer::tracked::Tracked;
 use hive_analyse::optimizer::{Opening, Owner, find};
-use hive_analyse::proposals::accept::{Offered, accept, offer};
+use hive_analyse::proposals::accept::{Offered, Refusal, accept, offer};
 use hive_analyse::proposals::diff::Diff;
 use hive_analyse::proposals::draft::{Draft, Edit};
-use hive_analyse::proposals::kept::{Known, Now, Proposals, State, Unsaid};
+use hive_analyse::proposals::kept::{Checkout, Known, Now, Proposals, State, Unsaid};
 use hive_analyse::proposals::plan::{plan, plan_without};
 use hive_analyse::proposals::record::{Made, NotRecorded, Proposed, decision, events};
 use hive_core::body::BodyRef;
@@ -34,6 +39,15 @@ fn at(second: u64) -> Timestamp {
 struct Log {
     store: MemoryStore,
     drawn: u8,
+    /// The repository that the proposals name from here on.
+    names: Option<ExternalId>,
+}
+
+/// The one checkout that is at hand, which does not say of which repository it is.
+fn one(file: Result<Option<&Now>, Unsaid>) -> Vec<Checkout> {
+    let file = file.map(|now| now.cloned());
+    let repository = None;
+    vec![Checkout { repository, file }]
 }
 
 impl Log {
@@ -42,6 +56,7 @@ impl Log {
         Self {
             store: MemoryStore::new(id),
             drawn: 0,
+            names: None,
         }
     }
 
@@ -63,7 +78,7 @@ impl Log {
     fn known(&self, now: Option<&Now>) -> Known {
         let stand = |_: Option<ProjectId>, path: &str| {
             assert_eq!(path, "AGENTS.md");
-            Ok(now.cloned())
+            one(Ok(now))
         };
         self.proposals().known(&|body| self.read(body), &stand)
     }
@@ -77,7 +92,7 @@ impl Log {
     /// The same, each with how it stands.
     fn states(&self, now: Result<Option<&Now>, Unsaid>) -> Vec<(ProposalId, State)> {
         let kept = self.proposals();
-        let shown = kept.shown(&|body| self.read(body), &|_, _| now.map(|now| now.cloned()));
+        let shown = kept.shown(&|body| self.read(body), &|_, _| one(now));
         let states = shown.iter().map(|one| (one.kept.proposed.id, one.state));
         states.collect()
     }
@@ -117,7 +132,7 @@ impl Log {
             offered,
             saving: saving.map(|text| Money::from_dollars(text).expect("an amount")),
             reverts: None,
-            repository: None,
+            repository: self.names.clone(),
         };
         let made = Made {
             at: at(second),
@@ -223,11 +238,17 @@ fn what_the_log_keeps_is_what_is_committed() {
     assert_eq!(shown, diff);
     let known = log.known(Some(&now(&repo)));
     let project = Some(id(2));
-    assert!(known.has(project, diff.diff()), "it is not proposed again");
-    assert!(!known.has(Some(id(3)), diff.diff()), "in another project");
+    assert!(
+        known.has(project, None, diff.diff()),
+        "it is not proposed again"
+    );
+    assert!(
+        !known.has(Some(id(3)), None, diff.diff()),
+        "in another project"
+    );
 
-    let made =
-        accept(&repo.as_hive(), &shown, "Shorten AGENTS.md", &Clean).expect("it is committed");
+    let made = accept(&repo.as_hive(), &shown, None, "Shorten AGENTS.md", &Clean)
+        .expect("it is committed");
     let file = repo.git(&["show", "HEAD:AGENTS.md"]);
     assert_eq!(
         file,
@@ -291,7 +312,7 @@ fn a_rejected_change_does_not_come_again_when_the_file_changes_elsewhere() {
     let owner = Owner::Project(id(2));
     let made = log.propose(owner, &first, None, 1, &Clean);
     let proposal = made.expect("it is recorded");
-    let known = |log: &Log, diff: &Diff| log.known(None).has(Some(id(2)), diff);
+    let known = |log: &Log, diff: &Diff| log.known(None).has(Some(id(2)), None, diff);
     // The same change of the file with one more line above, and of another line.
     let changed = |goes: &str| {
         let text = format!("Above.\n{TEXT}");
@@ -386,13 +407,13 @@ fn a_proposal_whose_file_changed_since_is_made_anew() {
     repo.write("AGENTS.md", &format!("{TEXT}- Two.\n"));
     repo.commit("Another line");
     let since = now(&repo);
-    assert!(!log.known(Some(&since)).has(Some(id(2)), first.diff()));
+    assert!(!log.known(Some(&since)).has(Some(id(2)), None, first.diff()));
     assert_eq!(log.shown(&since), [], "nobody could accept it");
 
     let second = offer(&repo.as_hive(), first.diff(), &Clean).expect("it is offered again");
     let new = log.propose(owner, &second, None, 2, &Clean);
     let new = new.expect("it is recorded");
-    assert!(log.known(Some(&since)).has(Some(id(2)), first.diff()));
+    assert!(log.known(Some(&since)).has(Some(id(2)), None, first.diff()));
     assert_eq!(log.shown(&since), [new], "the new one alone");
     log.decide(new, ProposalVerdict::Rejected, None, 3);
     assert_eq!(log.shown(&since), [new], "the old one does not come back");
@@ -412,7 +433,7 @@ fn an_acceptance_that_was_stopped_behind_its_commit_stays_in_the_list() {
 
     let (index, lock) = (".git/index", ".git/index.lock");
     let old = std::fs::read(repo.root().join(index)).expect("the index");
-    let accept = || accept(&repo.as_hive(), &diff, "Shorten AGENTS.md", &Clean);
+    let accept = || accept(&repo.as_hive(), &diff, None, "Shorten AGENTS.md", &Clean);
     let first = accept().expect("it is committed");
     // The new index is still the lock, as before the last step.
     std::fs::rename(repo.root().join(index), repo.root().join(lock)).expect("the lock");
@@ -420,7 +441,7 @@ fn an_acceptance_that_was_stopped_behind_its_commit_stays_in_the_list() {
 
     let stands = now(&repo);
     assert_eq!(log.states(Ok(Some(&stands))), [(made, State::Begun)]);
-    assert!(!log.known(Some(&stands)).has(Some(id(2)), diff.diff()));
+    assert!(!log.known(Some(&stands)).has(Some(id(2)), None, diff.diff()));
     let elsewhere = Now {
         branch: Some("refs/heads/side".to_owned()),
         ..stands.clone()
@@ -449,7 +470,7 @@ fn a_proposal_of_which_nobody_can_say_how_it_stands_is_shown_as_that() {
     let stand = now(&repo);
     for text in [None, Some("no diff of Hive")] {
         let read = |_: &BodyRef| text.map(ToOwned::to_owned);
-        let shown = kept.shown(&read, &|_, _| Ok(Some(stand.clone())));
+        let shown = kept.shown(&read, &|_, _| one(Ok(Some(&stand))));
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].state, State::Unknown, "{text:?}");
     }
@@ -467,12 +488,12 @@ fn a_proposal_holds_on_its_branch_alone() {
     let made = made.expect("it is recorded");
     let side = now(&repo);
     assert_eq!(main.version, side.version, "the same file");
-    assert!(log.known(Some(&side)).has(Some(id(2)), first.diff()));
+    assert!(log.known(Some(&side)).has(Some(id(2)), None, first.diff()));
     assert_eq!(log.shown(&side), [made]);
-    assert!(!log.known(Some(&main)).has(Some(id(2)), first.diff()));
+    assert!(!log.known(Some(&main)).has(Some(id(2)), None, first.diff()));
     assert_eq!(log.shown(&main), []);
     log.decide(made, ProposalVerdict::Rejected, None, 2);
-    assert!(log.known(Some(&main)).has(Some(id(2)), first.diff()));
+    assert!(log.known(Some(&main)).has(Some(id(2)), None, first.diff()));
 }
 
 /// The old one would be there to be rejected, with all of its changes.
@@ -536,4 +557,250 @@ fn a_diff_that_the_sanitizer_changes_or_holds_is_not_recorded() {
     let refused = log.propose(Owner::Node(id(9)), &diff, None, 1, &Clean);
     assert!(matches!(refused, Err(NotRecorded::OfNode)), "{refused:?}");
     assert_eq!(log.proposals(), Proposals::default());
+}
+
+/// Two repositories of one project, begun from one template: each holds the same file on the same branch.
+fn two() -> [(Repo, ExternalId); 2] {
+    ["ours", "theirs"].map(|message| {
+        let repo = Repo::new(message);
+        repo.write("AGENTS.md", TEXT);
+        repo.commit(message);
+        let first = repo.as_hive().first_commit().expect("git answers");
+        (repo, first.expect("a first commit"))
+    })
+}
+
+fn checkout(repository: Option<&ExternalId>, file: Option<&Now>) -> Checkout {
+    Checkout {
+        repository: repository.cloned(),
+        file: Ok(file.cloned()),
+    }
+}
+
+/// Every clone and every worktree says the same, and a shallow clone nothing: the commit that it holds
+/// as its oldest is none.
+#[test]
+fn a_repository_is_told_by_its_first_commit() {
+    let repo = Repo::new("told");
+    let first = |git: &Git| git.first_commit().expect("git answers");
+    assert_eq!(first(&repo.as_hive()), None, "no commit yet");
+    repo.write("AGENTS.md", TEXT);
+    let begun = repo.commit("The shop");
+    repo.git(&["switch", "-q", "--orphan", "other"]);
+    repo.write("OTHER.md", "Another history\n");
+    repo.commit("Another one");
+    repo.git(&["switch", "-q", "main"]);
+    let args = [
+        "merge",
+        "-q",
+        "--allow-unrelated-histories",
+        "-m",
+        "Both",
+        "other",
+    ];
+    repo.git(&args);
+    let begun = ExternalId::from_reported(&begun).ok();
+    assert_eq!(first(&repo.as_hive()), begun, "a history merged in is none");
+    repo.git(&["worktree", "add", "-q", "-b", "side", "../beside"]);
+    repo.git(&["clone", "-q", ".", "../cloned"]);
+    repo.git(&[
+        "clone",
+        "-q",
+        "--no-local",
+        "--depth",
+        "1",
+        ".",
+        "../shallow",
+    ]);
+    assert_eq!(first(&Git::new(repo.beside("beside"))), begun);
+    assert_eq!(first(&Git::new(repo.beside("cloned"))), begun);
+    assert_eq!(first(&Git::new(repo.beside("shallow"))), None);
+    // What a file named as the last commit holds, or one that gives a commit other parents, says nothing.
+    repo.write(".git/info/grafts", &repo.git(&["rev-parse", "HEAD"]));
+    repo.name_a_file_head();
+    assert_eq!(first(&repo.as_hive()), begun);
+    let said = repo.as_hive().run(&["rev-list", "HEAD", "--"], b"");
+    let said = said.expect("git runs").stderr;
+    assert!(said.is_empty(), "{}", String::from_utf8_lossy(&said));
+}
+
+/// A repository whose history does not read, or has a file by the name of the last commit, is still
+/// another one than that which the proposal names.
+#[test]
+fn a_repository_that_cannot_be_asked_gets_no_commit() {
+    let [(ours, our), (theirs, their)] = two();
+    let diff = offered(&ours);
+    let refused = || {
+        let before = theirs.git(&["rev-parse", "HEAD", "--"]);
+        let git = theirs.as_hive();
+        let answer = accept(&git, &diff, Some(&our), "Shorten AGENTS.md", &Clean);
+        assert_eq!(theirs.git(&["rev-parse", "HEAD", "--"]), before);
+        answer.expect_err("it is the other one")
+    };
+    theirs.write("OTHER.md", "A second file\n");
+    theirs.commit("A second one");
+    theirs.name_a_file_head();
+    assert_eq!(refused(), Refusal::OtherRepository);
+    let (folder, name) = their.as_str().split_at(2);
+    let object = theirs.root().join(".git/objects").join(folder).join(name);
+    std::fs::rename(object, theirs.beside("gone")).expect("the first commit goes");
+    let answer = refused();
+    assert!(matches!(answer, Refusal::Git(_)), "{answer:?}");
+    let not = Tracked::new(&theirs.as_hive()).map(|_| ());
+    assert!(not.is_err(), "no proposal is made there that names none");
+}
+
+/// The folder is moved away and the other repository into its place, after the first look at it.
+#[cfg(unix)]
+#[test]
+fn a_repository_that_takes_the_place_of_another_gets_no_commit() {
+    for (command, nth) in [("config", 1), ("symbolic-ref", 1), ("commit-tree", 1)] {
+        let [(ours, our), (theirs, _)] = two();
+        let diff = offered(&ours);
+        let (here, there) = (ours.root(), theirs.root());
+        let (here, there) = (here.display(), there.display());
+        let does = format!("mv '{here}' '{here}.away'; mv '{there}' '{here}'; cd '{here}'");
+        let git = ours.as_hive_while(command, nth, &does);
+        let answer = accept(&git, &diff, Some(&our), "Shorten AGENTS.md", &Clean);
+        assert!(answer.is_err(), "{command}: {answer:?}");
+        assert_eq!(ours.git(&["log", "--format=%s"]), "theirs\n", "{command}");
+        assert_eq!(ours.git(&["status", "--porcelain"]), "", "{command}");
+    }
+}
+
+/// Without the name the diff would be committed to either, since each holds its file.
+#[test]
+fn a_proposal_is_committed_to_the_repository_that_it_names_alone() {
+    let [(ours, our), (theirs, their)] = two();
+    assert_ne!(our, their);
+    let diff = offered(&ours);
+    assert_eq!(diff, offered(&theirs), "the same file");
+    ours.git(&[
+        "clone",
+        "-q",
+        "--no-local",
+        "--depth",
+        "1",
+        ".",
+        "../shallow",
+    ]);
+    let shallow = Git::new(ours.beside("shallow"))
+        .with("GIT_CONFIG_GLOBAL", ours.beside("settings"))
+        .with("GIT_CONFIG_NOSYSTEM", "1");
+    let accept = |git: &Git, named| accept(git, &diff, named, "Shorten AGENTS.md", &Clean);
+    let before = theirs.git(&["rev-parse", "HEAD"]);
+    let refused = accept(&theirs.as_hive(), Some(&our));
+    assert_eq!(refused.err(), Some(Refusal::OtherRepository));
+    assert_eq!(theirs.git(&["rev-parse", "HEAD"]), before);
+    assert_eq!(theirs.git(&["status", "--porcelain"]), "");
+    accept(&ours.as_hive(), Some(&our)).expect("it is committed");
+    // One of the two does not say which it is, and the file decides.
+    accept(&shallow, Some(&our)).expect("a shallow clone");
+    accept(&theirs.as_hive(), None).expect("a proposal that names none");
+}
+
+/// What was rejected in one repository may be proposed in another. Where the proposal or the checkout
+/// cannot say which it is, the rejection holds.
+#[test]
+fn a_rejection_holds_in_the_repository_that_it_names() {
+    let [(ours, our), (theirs, their)] = two();
+    let diff = offered(&ours);
+    let known = |names: Option<&ExternalId>| {
+        let mut log = Log::new();
+        log.names = names.cloned();
+        let made = log.propose(Owner::Project(id(2)), &diff, None, 1, &Clean);
+        let made = made.expect("it is recorded");
+        let named = log
+            .proposals()
+            .one(made)
+            .and_then(|one| one.proposed.repository.clone());
+        assert_eq!(named.as_ref(), names, "the log names it");
+        log.decide(made, ProposalVerdict::Rejected, None, 2);
+        log.known(None)
+    };
+    let (named, unnamed) = (known(Some(&our)), known(None));
+    for (repository, is) in [(Some(&our), true), (Some(&their), false), (None, true)] {
+        assert_eq!(named.has(Some(id(2)), repository, diff.diff()), is);
+        assert!(unnamed.has(Some(id(2)), repository, diff.diff()));
+    }
+    // A pass asks for the repository in which each file lies.
+    for (repo, planned) in [(&ours, 0), (&theirs, 1)] {
+        let tracked = Tracked::new(&repo.as_hive()).expect("a repository");
+        let (layers, projects) = ([instructions(2, TEXT)], [project(2, "shop", None)]);
+        let opening = Opening {
+            layers: &layers,
+            projects: &projects,
+            repositories: BTreeMap::from([((id(2), None), &tracked as &dyn Repository)]),
+            ..Opening::default()
+        };
+        let made = plan_without(&opening, &find(&opening), &named);
+        assert_eq!(made.len(), planned);
+    }
+}
+
+/// How the file stands is asked of the repository that the proposal names.
+#[test]
+fn a_proposal_that_waits_stands_as_its_own_repository_does() {
+    let [(ours, our), (_theirs, their)] = two();
+    let diff = offered(&ours);
+    let was = now(&ours);
+    let is = Now {
+        version: diff.diff().objects.as_ref().expect("objects").is.clone(),
+        ..was.clone()
+    };
+    let side = Now {
+        branch: Some("refs/heads/side".to_owned()),
+        ..was.clone()
+    };
+    let unsaid = |repository: Option<&ExternalId>| Checkout {
+        file: Err(Unsaid),
+        ..checkout(repository, None)
+    };
+    let (open, begun, unknown) = (Some(State::Open), Some(State::Begun), Some(State::Unknown));
+    let (our, their) = (Some(&our), Some(&their));
+    let of = |repository, file| checkout(repository, Some(file));
+    // The checkouts at hand, how the proposal stands, and in which of the two repositories it is known.
+    let named = [
+        (vec![of(our, &was), of(their, &side)], open, [true, false]),
+        (vec![of(their, &was), of(our, &side)], None, [false, false]),
+        (vec![of(our, &side), of(our, &was)], open, [true, false]),
+        (vec![of(our, &is), of(their, &was)], begun, [false, false]),
+        (vec![unsaid(our), of(our, &was)], open, [true, false]),
+        (vec![unsaid(our), of(our, &side)], unknown, [false, false]),
+        (vec![of(their, &was)], unknown, [false, false]),
+        (vec![], unknown, [false, false]),
+        (vec![unsaid(our)], unknown, [false, false]),
+        (vec![checkout(our, None)], None, [false, false]),
+        (vec![of(None, &was)], open, [true, false]),
+        (vec![of(None, &side)], unknown, [false, false]),
+        (vec![of(None, &side), of(our, &side)], None, [false, false]),
+    ];
+    let unnamed = [
+        (vec![of(our, &was), of(their, &side)], open, [true, true]),
+        (vec![of(our, &was), of(their, &was)], unknown, [true, true]),
+        (vec![of(our, &was), of(their, &is)], unknown, [true, true]),
+        (vec![of(None, &was), of(None, &was)], unknown, [true, true]),
+        (vec![of(our, &side), of(our, &was)], open, [true, true]),
+        (vec![of(our, &was), of(our, &is)], open, [true, true]),
+        (vec![of(our, &side), of(their, &side)], None, [false, false]),
+        (vec![of(our, &side), unsaid(their)], unknown, [false, false]),
+        (vec![], unknown, [false, false]),
+    ];
+    for (names, cases) in [(our, &named[..]), (None, &unnamed[..])] {
+        let mut log = Log::new();
+        log.names = names.cloned();
+        let made = log.propose(Owner::Project(id(2)), &diff, None, 1, &Clean);
+        made.expect("it is recorded");
+        let kept = log.proposals();
+        let read = |body: &BodyRef| log.read(body);
+        for (at, (all, state, known)) in cases.iter().enumerate() {
+            let stand = |_: Option<ProjectId>, _: &str| all.clone();
+            let shown = kept.shown(&read, &stand);
+            let shown = shown.first().map(|one| one.state);
+            assert_eq!(shown, *state, "{at} of {names:?}: {all:?}");
+            let changes = kept.known(&read, &stand);
+            let is = [our, their].map(|of| changes.has(Some(id(2)), of, diff.diff()));
+            assert_eq!(is, *known, "{at} of {names:?}: {all:?}");
+        }
+    }
 }

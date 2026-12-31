@@ -34,7 +34,7 @@ fn offer(repo: &Repo, diff: &Diff) -> Result<Offered, Refusal> {
 }
 
 fn accept(repo: &Repo, diff: &Offered) -> Result<Accepted, Refusal> {
-    accept::accept(&repo.as_hive(), diff, MESSAGE, &Clean)
+    accept::accept(&repo.as_hive(), diff, None, MESSAGE, &Clean)
 }
 
 /// The objects that a diff names, and the diff.
@@ -240,11 +240,11 @@ fn a_linked_working_copy_has_the_hooks_of_its_repository() {
     let main = repo.git(&["rev-parse", "main"]);
     let folder = repo.root().join(".git/hooks");
     hook(&folder, "pre-commit");
-    let answer = accept::accept(&git, &diff, MESSAGE, &Clean);
+    let answer = accept::accept(&git, &diff, None, MESSAGE, &Clean);
     assert_eq!(answer.err(), Some(Refusal::Hook("pre-commit".into())));
     assert_eq!(repo.git(&["rev-parse", "side"]), main);
     std::fs::remove_file(folder.join("pre-commit")).expect("the hook goes");
-    let made = accept::accept(&git, &diff, MESSAGE, &Clean).expect("it is accepted");
+    let made = accept::accept(&git, &diff, None, MESSAGE, &Clean).expect("it is accepted");
     assert_eq!(repo.git(&["rev-parse", "side"]).trim(), made.commit);
     assert_eq!(repo.git(&["rev-parse", "main"]), main);
     assert_eq!(
@@ -343,7 +343,7 @@ fn what_another_program_does_in_between_is_not_undone() {
         repo.git(&["branch", "other"]);
         let diff = offered(&repo).expect("it is offered");
         let git = repo.as_hive_while(command, nth, does);
-        let answer = accept::accept(&git, &diff, MESSAGE, &Clean);
+        let answer = accept::accept(&git, &diff, None, MESSAGE, &Clean);
         let ran = std::fs::read(repo.beside(&format!("while-{command}-{nth}/count")));
         assert!(ran.is_ok_and(|ran| ran.len() >= 2 * nth), "{word}: it ran");
         assert!(!repo.root().join(".git/index.lock").exists(), "{word}");
@@ -701,7 +701,7 @@ fn a_diff_of_another_door_passes_the_same_rails() {
         let text = String::from_utf8_lossy(body).replace("Three", "[..]");
         Checked::Rewritten(text.into_bytes())
     };
-    let answer = accept::accept(&repo.as_hive(), &diff, MESSAGE, &Says(masks));
+    let answer = accept::accept(&repo.as_hive(), &diff, None, MESSAGE, &Says(masks));
     assert_eq!(answer.err(), Some(Refusal::Rail(Refused::Masked)));
     let code = diff.to_string().replace("AGENTS.md", "cart.rs");
     let code = Offered::read(&code).expect("it is read");

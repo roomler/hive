@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use hive_analyse::detectors::facts::Gift;
 use hive_analyse::optimizer::git::Git;
+use hive_analyse::optimizer::objects::Objects;
 use hive_analyse::optimizer::stale::{Gone, Reference, Renamed, Repository, Runner, Stands};
 use hive_analyse::optimizer::tracked::Tracked;
 use hive_analyse::optimizer::unused::Carried;
@@ -386,6 +387,8 @@ fn a_word_is_gone_since_it_left_the_last_file_that_held_it() {
     repo.write("AGENTS.md", "- Call `load_all()`.\n");
     repo.commit("Four");
     repo.git(&["merge", "-q", "--no-edit", "side"]);
+    // A file by the name of the last commit does not stand between the words and their history.
+    repo.name_a_file_head();
     let tracked = Tracked::new(&repo.as_hive()).expect("a repository");
     assert_eq!(
         tracked.word("load_all"),
@@ -396,6 +399,46 @@ fn a_word_is_gone_since_it_left_the_last_file_that_held_it() {
     );
     assert_eq!(tracked.word("other"), Stands::Here);
     assert_eq!(tracked.word("never_was"), Stands::Unknown);
+}
+
+/// What a merge brought in is no change of its own, so it is held against the side that it was made on.
+/// The words of a message are no parent.
+#[test]
+fn the_parent_of_a_commit_is_its_first() {
+    let repo = Repo::new("parents");
+    repo.write("a.txt", "a\n");
+    let first = repo.commit("parent 3f9a0c1d5e7b2a4860c1d3e5f7092b4d6f8a0c1e");
+    repo.git(&["switch", "-q", "-c", "side"]);
+    repo.write("b.txt", "b\n");
+    repo.commit("Two");
+    repo.git(&["switch", "-q", "main"]);
+    repo.write("c.txt", "c\n");
+    let main = repo.commit("Three");
+    repo.git(&["merge", "-q", "-m", "Both\n\nparent of all", "side"]);
+    let merge = repo.git(&["rev-parse", "HEAD"]);
+    let mut objects = Objects::open(&repo.as_hive()).expect("a reader");
+    let parent = objects.parent(merge.trim()).expect("a commit");
+    assert_eq!(parent, Some(main));
+    assert_eq!(objects.parent(&first).expect("a commit"), None);
+}
+
+/// Git says something beside each answer, as it does where it warns of a setting.
+#[test]
+fn a_reader_goes_on_whatever_git_says_of_an_error() {
+    let repo = Repo::new("says");
+    repo.write("a.txt", "a\n");
+    let first = repo.commit("One");
+    repo.git(&["gc", "-q"]);
+    let git = repo.as_hive().with("GIT_TRACE_PACK_ACCESS", "2");
+    let said = git.run(&["cat-file", "commit", &*first], b"");
+    assert!(
+        !said.expect("git runs").stderr.is_empty(),
+        "it says something"
+    );
+    let mut objects = Objects::open(&git).expect("a reader");
+    for _ in 0..8 {
+        assert_eq!(objects.parent(&first).expect("a commit"), None);
+    }
 }
 
 /// A chain of renames is followed to its end, and only where it is told for sure.
@@ -424,6 +467,13 @@ fn a_file_is_followed_over_all_of_its_renames() {
         of(&tracked, "twin/one.rs"),
         (first.clone(), None),
         "of two alike"
+    );
+    repo.git(&["rm", "-q", "--cached", "c.rs"]);
+    let tracked = Tracked::new(&repo.as_hive()).expect("a repository");
+    assert_eq!(
+        of(&tracked, "a.rs"),
+        (first.clone(), None),
+        "it is no more in the index"
     );
     std::fs::remove_file(repo.root().join("c.rs")).expect("the file goes");
     repo.commit("Five");
@@ -462,6 +512,210 @@ fn a_chain_goes_on_where_another_file_took_a_name_of_it() {
             renamed,
         };
         assert_eq!(tracked.path("", path), gone);
+    }
+}
+
+/// Two files had the name in between, one after the other, and the first of them is the one.
+#[test]
+fn a_chain_follows_the_file_that_had_the_name_first() {
+    let repo = Repo::new("chain-twice");
+    repo.write("a.rs", "one\ntwo\n");
+    repo.commit("One");
+    repo.git(&["mv", "a.rs", "b.rs"]);
+    repo.commit("Two");
+    repo.git(&["mv", "b.rs", "c.rs"]);
+    repo.commit("Three");
+    repo.write("b.rs", "three\nfour\n");
+    repo.commit("Four");
+    repo.git(&["mv", "b.rs", "d.rs"]);
+    repo.commit("Five");
+    let tracked = Tracked::new(&repo.as_hive()).expect("a repository");
+    let Stands::Gone { renamed, .. } = tracked.path("", "a.rs") else {
+        panic!("it is gone");
+    };
+    assert_eq!(renamed.map(|one| one.to).as_deref(), Some("c.rs"));
+}
+
+/// Git shows a file that was put over another one as a change of it. One that changed a little is the
+/// same still.
+#[test]
+fn a_chain_ends_where_another_file_was_put_in_the_place() {
+    let repo = Repo::new("chain-over");
+    for (path, text) in [
+        ("a.rs", "one\ntwo\nthree\n"),
+        ("x.rs", "four\nfive\nsix\n"),
+        ("v2.rs", "seven\neight\nnine\n"),
+    ] {
+        repo.write(path, text);
+    }
+    repo.commit("One");
+    repo.git(&["mv", "a.rs", "b.rs"]);
+    repo.git(&["mv", "x.rs", "y.rs"]);
+    repo.commit("Two");
+    repo.git(&["mv", "-f", "v2.rs", "b.rs"]);
+    repo.write("y.rs", "four\nfive\nsix\nten\n");
+    repo.commit("Three");
+    let tracked = Tracked::new(&repo.as_hive()).expect("a repository");
+    for (path, to) in [("a.rs", None), ("x.rs", Some("y.rs"))] {
+        let Stands::Gone { renamed, .. } = tracked.path("", path) else {
+            panic!("{path} is gone");
+        };
+        assert_eq!(renamed.map(|one| one.to).as_deref(), to, "{path}");
+    }
+}
+
+/// Git leaves out a merge that took a side as it was, so what came under the name on another branch is all
+/// that is seen of it. In the first repository the file went on to `c.rs` on the other side.
+#[test]
+fn a_file_that_came_on_another_branch_is_not_the_renamed_one() {
+    let of = |repo: &Repo| {
+        let tracked = Tracked::new(&repo.as_hive()).expect("a repository");
+        match tracked.path("", "a.rs") {
+            Stands::Gone { renamed, .. } => renamed.map(|one| one.to),
+            other => panic!("{other:?}"),
+        }
+    };
+    let begun = |word: &str| {
+        let repo = Repo::new(word);
+        repo.write("a.rs", "one\ntwo\nthree\n");
+        repo.commit("One");
+        repo.git(&["branch", "side"]);
+        repo
+    };
+    let renames = |repo: &Repo, from: &str, to: &str| {
+        repo.git(&["mv", from, to]);
+        repo.commit("Another name");
+    };
+    let repo = begun("came-on-main");
+    repo.write("b.rs", "four\nfive\nsix\n");
+    repo.commit("Another file");
+    repo.git(&["switch", "-q", "side"]);
+    renames(&repo, "a.rs", "b.rs");
+    renames(&repo, "b.rs", "c.rs");
+    repo.git(&["switch", "-q", "main"]);
+    repo.git(&["merge", "-q", "-m", "Both", "side"]);
+    assert_eq!(of(&repo), None);
+    // The merge takes the file of the side, or one that is the renamed one with a line more.
+    for (word, came, to) in [
+        ("came-on-side", "four\nfive\nsix\n", None),
+        ("came-alike", "one\ntwo\nthree\nfour\n", Some("b.rs")),
+    ] {
+        let repo = begun(word);
+        renames(&repo, "a.rs", "b.rs");
+        repo.git(&["switch", "-q", "side"]);
+        repo.write("b.rs", came);
+        repo.commit("Another file");
+        repo.git(&["switch", "-q", "main"]);
+        repo.git(&["merge", "-q", "--no-commit", "-s", "ours", "side"]);
+        repo.write("b.rs", came);
+        repo.commit("Both");
+        assert_eq!(of(&repo).as_deref(), to, "{word}");
+    }
+}
+
+/// Two sides of a history changed the file, each another part of it, so what one of them found is not what
+/// the other left. Each is held against what it found itself.
+#[test]
+fn a_change_is_held_against_what_it_found_and_not_against_the_last_one() {
+    let repo = Repo::new("two-sides");
+    let text = |first: &str, last: &str| -> String {
+        let line = |n: usize| match n {
+            0..4 => format!("{first} {n}\n"),
+            4..6 => format!("both {n}\n"),
+            _ => format!("{last} {n}\n"),
+        };
+        (0..10).map(line).collect()
+    };
+    repo.write("a.rs", &text("same", "same"));
+    repo.commit("One");
+    repo.git(&["mv", "a.rs", "b.rs"]);
+    repo.commit("Two");
+    repo.git(&["branch", "side"]);
+    repo.write("b.rs", &text("main", "same"));
+    repo.commit("The first lines");
+    repo.git(&["switch", "-q", "side"]);
+    repo.write("b.rs", &text("same", "side"));
+    repo.commit("The last lines");
+    repo.git(&["switch", "-q", "main"]);
+    repo.git(&["merge", "-q", "-m", "Both", "side"]);
+    let tracked = Tracked::new(&repo.as_hive()).expect("a repository");
+    let Stands::Gone { renamed, .. } = tracked.path("", "a.rs") else {
+        panic!("it is gone");
+    };
+    assert_eq!(renamed.map(|one| one.to).as_deref(), Some("b.rs"));
+}
+
+/// A reader gives so many bytes and no more, and who asks is told that something was left out.
+#[test]
+fn a_reader_that_is_used_up_cuts_the_look_short() {
+    let repo = Repo::new("used-up");
+    // About ten thousand bytes, of which each commit changes one line.
+    let text = |changed: usize| -> String {
+        let line = |n: usize| {
+            if n < changed {
+                format!("now {n:05}\n")
+            } else {
+                format!("was {n:05}\n")
+            }
+        };
+        (0..1000).map(line).collect()
+    };
+    repo.write("a.rs", &text(0));
+    repo.commit("One");
+    repo.git(&["mv", "a.rs", "b.rs"]);
+    repo.commit("Two");
+    for n in 1..=20 {
+        repo.write("b.rs", &text(n));
+        repo.commit("A line");
+    }
+    let look = |bytes: u64| {
+        let git = repo.as_hive().reads_at_most(bytes);
+        let tracked = Tracked::new(&git).expect("a repository");
+        let to = match tracked.path("", "a.rs") {
+            Stands::Gone { renamed, .. } => renamed.map(|one| one.to),
+            _ => None,
+        };
+        (to, tracked.was_cut_short())
+    };
+    // The 21 versions are read once each.
+    assert_eq!(look(300_000), (Some("b.rs".to_owned()), false));
+    assert_eq!(look(100_000), (None, true));
+    let git = repo.as_hive().reads_at_most(5_000);
+    let tracked = Tracked::new(&git).expect("a repository");
+    assert!(!tracked.was_cut_short());
+    assert_eq!(tracked.word("never_there"), Stands::Unknown);
+    assert!(tracked.was_cut_short(), "the words are not read");
+    let git = repo.as_hive().reads_at_most(100_000);
+    let tracked = Tracked::new(&git).expect("a repository");
+    assert_eq!(tracked.word("never_there"), Stands::Unknown);
+    assert!(tracked.was_cut_short(), "their history is not read");
+    let tracked = Tracked::new(&repo.as_hive()).expect("a repository");
+    assert_eq!(tracked.word("never_there"), Stands::Unknown);
+    assert!(!tracked.was_cut_short(), "nothing was left out");
+}
+
+/// The ends of lines are those of git where every line ends in CR LF and git holds no CR. All else stays
+/// as it is, and one with ends of both sorts is told apart.
+#[test]
+fn a_file_has_the_ends_that_git_holds_or_stays_as_it_is() {
+    let repo = Repo::new("ends");
+    repo.write("plain.md", "a\nb\n");
+    repo.write("returns.md", "a\r\nb\r\n");
+    repo.commit("One");
+    let tracked = Tracked::new(&repo.as_hive()).expect("a repository");
+    for (path, stands, held, both) in [
+        ("plain.md", "a\r\nb\r\n", "a\nb\n", false),
+        ("plain.md", "a\nb\n", "a\nb\n", false),
+        ("plain.md", "a\r\nb\n", "a\r\nb\n", true),
+        ("plain.md", "a\rb\r\n", "a\rb\r\n", false),
+        ("plain.md", "a\rb\n", "a\rb\n", false),
+        ("returns.md", "a\r\nb\r\n", "a\r\nb\r\n", false),
+        ("returns.md", "a\r\nb\n", "a\r\nb\n", false),
+    ] {
+        let now = tracked.as_held(path, stands.as_bytes().to_vec());
+        assert_eq!(now, held.as_bytes(), "{path} {stands:?}");
+        let is = tracked.has_both_ends(path, stands.as_bytes());
+        assert_eq!(is, both, "{path} {stands:?}");
     }
 }
 

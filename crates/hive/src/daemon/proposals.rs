@@ -15,7 +15,7 @@
 //! this gives. Where the sanitizer is closed, no file is read. Nothing is written, and no program is
 //! started but git, which runs nothing that a repository names (`hive_analyse::optimizer::git`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use hive_analyse::optimizer::git::Git;
@@ -53,6 +53,8 @@ pub struct Looked {
     layers: Vec<Layer>,
     /// The repositories, each by its project and its name.
     repositories: BTreeMap<(ProjectId, Option<String>), Tracked>,
+    /// The layers with ends of lines of both sorts, by their places.
+    both_ends: BTreeSet<usize>,
     /// What could not be read, each with why.
     pub not: Vec<String>,
 }
@@ -94,6 +96,11 @@ impl Looked {
                 .collect(),
             ..Opening::default()
         }
+    }
+
+    /// Whether some lines of a layer end in CR LF and others in LF, so that no change of it is offered.
+    pub fn has_both_ends(&self, layer: usize) -> bool {
+        self.both_ends.contains(&layer)
     }
 
     /// Whether git was asked too much or was too slow, so that more may be stale than is found.
@@ -139,7 +146,7 @@ fn own(around: &Around<'_>, harness: &Path, read: &mut Looked) {
     let file = harness.join(OWN);
     // Whatever stands there is the person's, so a link of theirs is followed.
     match std::fs::metadata(&file) {
-        Ok(of) if of.is_file() => layer(around, Owner::Person, OWN, &file, of.len(), read),
+        Ok(of) if of.is_file() => layer(around, Owner::Person, OWN, &file, of.len(), None, read),
         Ok(_) => read.not.push(format!("your own {OWN}: it is no file.")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => read.not.push(format!("your own {OWN}: {error}.")),
@@ -189,7 +196,9 @@ fn repository(around: &Around<'_>, checkout: &Path, project: ProjectId, read: &m
             && of.is_file()
         {
             let before = read.layers.len();
-            layer(around, Owner::Project(project), path, &at, of.len(), read);
+            let of_project = Owner::Project(project);
+            let git = Some(&tracked);
+            layer(around, of_project, path, &at, of.len(), git, read);
             for layer in &mut read.layers[before..] {
                 layer.repository = Some(name.clone());
             }
@@ -198,20 +207,38 @@ fn repository(around: &Around<'_>, checkout: &Path, project: ProjectId, read: &m
     read.repositories.insert((project, Some(name)), tracked);
 }
 
-/// Reads one file as a layer, through the sanitizer.
-fn layer(around: &Around<'_>, owner: Owner, path: &str, file: &Path, long: u64, read: &mut Looked) {
+/// Reads one file as a layer, through the sanitizer, with the ends of its lines as git holds them.
+fn layer(
+    around: &Around<'_>,
+    owner: Owner,
+    path: &str,
+    file: &Path,
+    long: u64,
+    git: Option<&Tracked>,
+    read: &mut Looked,
+) {
     let too_long = !usize::try_from(long).is_ok_and(|long| long <= LONGEST);
     let came = if too_long {
         Err(NotRead::TooLong)
     } else {
         match std::fs::read(file) {
-            Ok(bytes) => Layer::read(
-                owner,
-                LayerSort::Instructions,
-                path,
-                bytes,
-                around.sanitizer,
-            ),
+            Ok(bytes) => {
+                if git.is_some_and(|git| git.has_both_ends(path, &bytes)) {
+                    // Its place, where it is read.
+                    read.both_ends.insert(read.layers.len());
+                }
+                let bytes = match git {
+                    Some(git) => git.as_held(path, bytes),
+                    None => bytes,
+                };
+                Layer::read(
+                    owner,
+                    LayerSort::Instructions,
+                    path,
+                    bytes,
+                    around.sanitizer,
+                )
+            }
             Err(error) => {
                 read.not.push(format!("{}: {error}.", printable(path)));
                 return;
@@ -221,6 +248,7 @@ fn layer(around: &Around<'_>, owner: Owner, path: &str, file: &Path, long: u64, 
     match came {
         Ok(layer) => read.layers.push(layer),
         Err(why) => {
+            read.both_ends.remove(&read.layers.len());
             let why = match why {
                 NotRead::TooLong => format!("it is longer than {LONGEST} bytes"),
                 NotRead::NoText => "it is no text in UTF-8".to_owned(),

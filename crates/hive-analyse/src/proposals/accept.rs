@@ -49,6 +49,7 @@ use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use hive_core::id::ExternalId;
 use hive_store::contract::Sanitizer;
 
 use super::diff::{self, Diff};
@@ -125,6 +126,8 @@ pub enum Refusal {
     NoAuthor,
     /// The diff is of a file in a repository, or of one in none, and was given to the other.
     NoRepository,
+    /// The file lies in another repository than this one, by the first commits of the two.
+    OtherRepository,
     /// The file could not be read.
     NotRead(ErrorKind),
     /// The file could not be written.
@@ -184,6 +187,9 @@ impl fmt::Display for Refusal {
             ),
             Self::Signs => f.write_str("this repository signs its commits, and Hive does not sign"),
             Self::NoRepository => f.write_str("the diff is not of a file of this repository"),
+            Self::OtherRepository => {
+                f.write_str("the change was shown for a file of another repository")
+            }
             Self::NotRead(kind) => write!(f, "the file could not be read: {kind}"),
             Self::NotWritten(kind) => write!(f, "the file could not be written: {kind}"),
             Self::NotTheDiff => f.write_str("the commit would not be the change that was shown"),
@@ -273,9 +279,14 @@ pub fn offer(git: &Git, diff: &Diff, sanitizer: &dyn Sanitizer) -> Result<Offere
 
 /// Makes the commit of a diff that was offered, which a person accepted, with a message. Accepted a
 /// second time, it gives the commit that was made.
+///
+/// `repository` is the one that the proposal names, by its first commit. Two repositories can hold the
+/// same bytes at the same path, so in another one nothing is committed. Where the proposal names none, or
+/// this checkout cannot say which it is, the branch, the mode and the object of the file decide alone.
 pub fn accept(
     git: &Git,
     offered: &Offered,
+    repository: Option<&ExternalId>,
     message: &str,
     sanitizer: &dyn Sanitizer,
 ) -> Result<Accepted, Refusal> {
@@ -284,6 +295,13 @@ pub fn accept(
     let path = &*diff.path;
     asks_nothing(git)?;
     let held = held(git, path)?;
+    // Asked of the commit that the new one stands on. Another repository does not hold it, so nothing is
+    // committed there where the folder is exchanged for it later.
+    if let Some(named) = repository
+        && (git.first_commit_of(&held.head)?).is_some_and(|this| this != *named)
+    {
+        return Err(Refusal::OtherRepository);
+    }
     if held.branch != objects.branch {
         return Err(Refusal::OtherBranch {
             shown: objects.branch.clone(),

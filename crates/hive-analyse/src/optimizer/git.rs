@@ -29,6 +29,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::Builder;
 use std::time::Duration;
 
+use hive_core::id::ExternalId;
+
+use super::objects::MOST;
+
 /// The longest that one run takes, and one answer of a run that gives several.
 const RUN: Duration = Duration::from_secs(10);
 
@@ -53,6 +57,8 @@ const COMMANDS: &[&str] = &[
 
 /// The settings that hold over those of the repository.
 const SETTINGS: &[&str] = &[
+    // Git warns of the file of grafts that VARIABLES name.
+    "advice.graftFileDeprecated=false",
     "core.fsmonitor=false",
     "core.quotePath=false",
     // Hive writes its messages so, whatever the repository says of those of others.
@@ -75,6 +81,8 @@ fn no_hooks() -> std::io::Result<OsString> {
 
 /// The variables that hold for every run.
 const VARIABLES: &[(&str, &str)] = &[
+    // A file in the folder of git gives commits other parents, and so another first commit.
+    ("GIT_GRAFT_FILE", "/dev/null"),
     ("GIT_NO_LAZY_FETCH", "1"),
     ("GIT_NO_REPLACE_OBJECTS", "1"),
     ("GIT_OPTIONAL_LOCKS", "0"),
@@ -131,6 +139,8 @@ pub struct Git {
     pass: Arc<Pass>,
     /// Whether something did not end in its time.
     late: Arc<AtomicBool>,
+    /// The most bytes that one reader of objects gives.
+    pub(super) reads: u64,
 }
 
 impl Git {
@@ -141,6 +151,7 @@ impl Git {
             variables: Vec::new(),
             pass: Arc::default(),
             late: Arc::default(),
+            reads: MOST,
         }
     }
 
@@ -191,13 +202,25 @@ impl Git {
         self
     }
 
+    /// The same where one reader of objects gives so many bytes at the most.
+    #[must_use]
+    pub fn reads_at_most(mut self, bytes: u64) -> Self {
+        self.reads = bytes;
+        self
+    }
+
     /// The folder.
     pub fn folder(&self) -> &Path {
         &self.folder
     }
 
-    /// Starts a command of [`COMMANDS`], with a pipe to each of its three ends.
-    pub(super) fn start<A: AsRef<OsStr>>(&self, args: &[A]) -> Result<Child, GitError> {
+    /// Starts a command of [`COMMANDS`], with a pipe to its input and its output and `errors` for what it
+    /// says of an error.
+    pub(super) fn start<A: AsRef<OsStr>>(
+        &self,
+        args: &[A],
+        errors: Stdio,
+    ) -> Result<Child, GitError> {
         let name = args.first().map(AsRef::as_ref).unwrap_or_default();
         if !COMMANDS.iter().any(|known| name == *known) {
             return Err(GitError::Failed {
@@ -210,7 +233,8 @@ impl Git {
         }
         let failed = |error: std::io::Error| GitError::NotStarted(error.kind());
         let around = std::env::vars_os().map(|(name, _)| name);
-        self.command(args, around)?.spawn().map_err(failed)
+        let mut command = self.command(args, around)?;
+        command.stderr(errors).spawn().map_err(failed)
     }
 
     /// The command, where the environment holds the variables `around`. Those of git are not handed on:
@@ -260,7 +284,7 @@ impl Git {
 
     /// Runs a command of git, given `input`, and gives how it ended with what it printed.
     pub fn run<A: AsRef<OsStr>>(&self, args: &[A], input: &[u8]) -> Result<Output, GitError> {
-        let mut child = self.start(args)?;
+        let mut child = self.start(args, Stdio::piped())?;
         let command = args.first().map(AsRef::as_ref).unwrap_or_default();
         let command = command.to_string_lossy();
         let printed = (|| {
@@ -307,6 +331,34 @@ impl Git {
     pub fn line<A: AsRef<OsStr>>(&self, args: &[A]) -> Result<String, GitError> {
         let text = String::from_utf8_lossy(&self.bytes(args, b"")?).into_owned();
         Ok(text.trim_end_matches(['\r', '\n']).to_owned())
+    }
+
+    /// The first commit of the repository, by its full id: the one at which the first parents of the commit
+    /// that is checked out end. Every clone and every worktree gives the same one, and a history that was
+    /// merged in does not change it. `None` where there is no commit yet, and in a shallow clone, whose
+    /// oldest commit only looks like a first one. A history that does not read is an error.
+    pub fn first_commit(&self) -> Result<Option<ExternalId>, GitError> {
+        // The name alone, which is there also where its commit does not read.
+        let head = self.run(&["rev-parse", "-q", "--verify", "HEAD"], b"")?;
+        if !head.status.success() {
+            return Ok(None);
+        }
+        self.first_commit_of(String::from_utf8_lossy(&head.stdout).trim())
+    }
+
+    /// The first commit of the history of a commit, by the id of that.
+    pub fn first_commit_of(&self, commit: &str) -> Result<Option<ExternalId>, GitError> {
+        if self.line(&["rev-parse", "--is-shallow-repository"])? != "false" {
+            return Ok(None);
+        }
+        let args = [
+            "rev-list",
+            "--first-parent",
+            "--max-parents=0",
+            commit,
+            "--",
+        ];
+        Ok(ExternalId::try_from(self.line(&args)?).ok())
     }
 
     /// What a command prints with a zero byte between its parts. A part that is no UTF-8 is left out:

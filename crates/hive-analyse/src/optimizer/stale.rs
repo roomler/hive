@@ -28,6 +28,8 @@
 
 use std::collections::BTreeSet;
 
+use hive_core::id::ExternalId;
+
 use super::text::{Item, Sort};
 use super::{Evidence, Fault, Kind, Layer, Opening, Owner, Place};
 
@@ -79,6 +81,10 @@ pub trait Repository {
 
     /// Whether a word stands in a file that is no instruction file.
     fn word(&self, word: &str) -> Stands;
+
+    /// Its first commit, by which it is told from the other repositories of its project, `None` where
+    /// nobody can say ([`super::git::Git::first_commit`]).
+    fn first_commit(&self) -> Option<ExternalId>;
 }
 
 /// What an instruction file names.
@@ -382,6 +388,9 @@ mod tests {
         }
         fn word(&self, word: &str) -> Stands {
             self.stands(word)
+        }
+        fn first_commit(&self) -> Option<ExternalId> {
+            None
         }
     }
 
