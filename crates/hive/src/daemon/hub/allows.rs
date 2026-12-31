@@ -11,9 +11,10 @@ use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Clock as _, SeededEntropy, SimulatedClock};
 use hive_core::event::needs::Answered;
+use hive_core::event::secret::FileAllowed;
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
 use hive_core::handle::PatternName;
-use hive_core::id::{RANDOM_BYTES, SessionId};
+use hive_core::id::{PersonId, ProjectId, RANDOM_BYTES, SessionId};
 use hive_core::needs::NeedsYouId;
 use hive_core::time::Timestamp;
 use hive_registry::kinds::sanitizer::{AllowedText, InForce, SanitizerDefinition};
@@ -1098,6 +1099,49 @@ fn a_yes_ends_where_its_entry_went_while_no_daemon_ran() {
             }
             assert_eq!(away.asked().len(), 2, "it is asked about anew");
         }
+    }
+}
+
+/// The log records the yes to a file by a kind of its own, and the daemon reads it at its start as it reads that to a text:
+/// by the id of the event, which is made of the entry. The end of it counts as well.
+///
+/// No entry for a file reaches the daemon yet, so the event has the id of one for a text here, which none that the daemon
+/// writes has: the ids of the two are made with another word at their beginning.
+#[test]
+fn the_log_holds_a_yes_by_the_kind_of_a_file_too() {
+    let home = Home::new("allows-kinds").expect("a home");
+    let one = entry(&home);
+    let with = file(std::slice::from_ref(&one));
+    let at = Timestamp::from_unix_millis(T0).expect("a time");
+    let case = Case::over(&home, true, Vec::new(), 0);
+    let node = case.hubbed.hub.installation.node;
+    let given = Event::new(EventFields {
+        id: first(&one).0,
+        at,
+        node,
+        source: Source::Hive,
+        run: None,
+        agent: None,
+        session: None,
+        turn: None,
+        actor: Some(Actor::Person {
+            person: PersonId::new(at, [8; RANDOM_BYTES]),
+        }),
+        data: Data::SecretFileAllowed(FileAllowed {
+            project: ProjectId::new(at, [9; RANDOM_BYTES]),
+            answered: item_of(&one),
+        }),
+    });
+    let given = serde_json::to_string(&given.expect("an event")).expect("JSON");
+    let ended = consent::ended(first(&one), at, node).expect("an event");
+    let ended = serde_json::to_string(&ended).expect("JSON");
+    for (texts, holds) in [
+        (vec![], true),
+        (vec![given.clone()], false),
+        (vec![given, ended], true),
+    ] {
+        let mut next = Case::started(&home, true, (texts.clone(), 10), Some(with.clone()));
+        assert_eq!(next.holds(), holds, "{} events", texts.len());
     }
 }
 

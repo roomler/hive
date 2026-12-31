@@ -1,5 +1,5 @@
-//! The question to the person about each text that `sanitizer.toml` allows, and what the daemon does with the answer
-//! (`crate::sanitizer::consent`).
+//! The question to the person about each text and each file that `sanitizer.toml` allows, and what the daemon does with
+//! the answer (`crate::sanitizer::consent`).
 //!
 //! An entry that waits for the yes of the person has one item, of the kind `question`, at the installation: no session
 //! asks it. Its id is made of the entry, so whatever writes the item again, it is one. It recommends nothing, so no
@@ -16,7 +16,8 @@
 //!
 //! The log is what holds. Whoever looks reads the answer out of the inbox: once an answer is kept, at each tick and
 //! after each start of the daemon ([`given`]). So a yes counts as soon as the log holds it. The event
-//! `secret.allowed` records it at the next tick, once, under an id that is made of the entry too.
+//! `secret.allowed` records it at the next tick, or `secret.file_allowed` that to a file, once, under an id that is made
+//! of the entry too.
 //!
 //! The items need the setting steer, as every item does. While it is off nobody is asked, and an entry that nobody said
 //! yes to waits. A yes of before counts on.
@@ -33,7 +34,7 @@ use hive_store::contract::{Blobs, Projection, Reads, Stored};
 
 use super::{Around, Unwritten, Words, event};
 use crate::sanitizer::HomeSanitizer;
-use crate::sanitizer::consent::{self, Asking, End, Found, OPTIONS, Yes};
+use crate::sanitizer::consent::{self, Asking, End, Found, Yes};
 
 /// The most questions about entries that wait for the person at a time.
 pub const ASKED_MOST: usize = 4;
@@ -48,7 +49,11 @@ const DAY: i64 = 24 * 60 * 60 * 1_000;
 pub type Allowance = (Asking, Given);
 
 /// The kinds that [`Allowances`] reads.
-const KINDS: &[&str] = &["secret.allowed", "secret.allowance_ended"];
+const KINDS: &[&str] = &[
+    "secret.allowed",
+    "secret.file_allowed",
+    "secret.allowance_ended",
+];
 
 /// The yeses that the log holds, each by the bytes of the id of its event: those that the person gave, and the ends of
 /// those that are spent, also where this build cannot read all of an end ([`consent::end_of`]). The daemon gives them to
@@ -76,7 +81,7 @@ impl Allowances {
             self.ended.insert(id, end);
         }
         if let ReadEvent::Read(event) = &stored.event
-            && let Data::SecretAllowed(_) = &event.data
+            && let Data::SecretAllowed(_) | Data::SecretFileAllowed(_) = &event.data
         {
             self.given.insert(id, Yes(event.id));
         }
@@ -89,7 +94,7 @@ impl Projection for Allowances {
     }
 
     fn version(&self) -> u32 {
-        1
+        2
     }
 
     fn reads(&self) -> Reads {
@@ -176,7 +181,7 @@ impl Look {
     ) -> Self {
         let (mut unasked, _) = sorted(waits, inbox);
         let hidden = (unasked.extract_if(.., |one| !shows(one)))
-            .map(|asking| asking.entry.line)
+            .map(|one| one.line())
             .collect();
         if unasked.is_empty() {
             return Self {
@@ -213,16 +218,15 @@ pub fn is_about_one(item: &Entry) -> bool {
         && matches!(item.raised.kind, NeedsYouKind::Question {})
 }
 
-/// Whether the person would read every word of the item that `asking` makes as it is: the note and the name of the pattern pass
-/// `guard` whole, and the words of Hive pass it without what the file adds (`OwnWords`). Nobody is asked by words of
+/// Whether the person would read every word of the item that `asking` makes as it is: what whoever wrote the entry wrote of
+/// it passes `guard` whole, and the words of Hive pass it without what the file adds (`OwnWords`). Nobody is asked by words of
 /// which a part is masked, so nobody is while the sanitizer is closed.
 pub fn is_shown(asking: &Asking, guard: &HomeSanitizer) -> bool {
-    let (entry, own) = (&asking.entry, guard.own_words());
+    let own = guard.own_words();
     let question = consent::question(asking);
-    let words = OPTIONS.iter().flat_map(|(text, then)| [*text, *then]);
-    [entry.note.as_str(), entry.pattern.as_str()]
-        .iter()
-        .all(|words| Words::of(guard, words).shows(words))
+    let options = asking.options();
+    let words = options.iter().flat_map(|(text, then)| [*text, *then]);
+    (asking.from_the_file().iter()).all(|words| Words::of(guard, words).shows(words))
         && (words.chain([question.as_str()])).all(|words| Words::of(&own, words).shows(words))
 }
 
@@ -240,8 +244,8 @@ pub fn asks(
     let own = guard.own_words();
     let question = Words::of(&own, &consent::question(asking));
     let question = question.body(blobs, around.entropy)?;
-    let mut options = Vec::with_capacity(OPTIONS.len());
-    for (text, then) in OPTIONS {
+    let mut options = Vec::new();
+    for (text, then) in asking.options() {
         let mut body = |text| Words::of(&own, text).body(blobs, around.entropy);
         options.push(NeedsYouOption {
             text: body(text)?,
@@ -269,7 +273,7 @@ pub fn asks(
 /// Where the event cannot be made.
 pub fn records(asking: &Asking, given: &Given, around: &Around<'_>) -> Result<Event, Unwritten> {
     let by = (given.answer.by.clone().into(), given.answer.at);
-    consent::given((&asking.entry, asking.yes), by, around.node).map_err(Unwritten::Event)
+    asking.given(by, around.node).map_err(Unwritten::Event)
 }
 
 /// The event that says that `yes` is spent.
