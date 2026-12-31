@@ -173,6 +173,12 @@ mod tests {
             shared(&three, &projects),
             [(0, 2, to(2)), (1, 2, to(2)), (2, 2, to(2))]
         );
+        // One that says it twice has two faults, and stands once among the others.
+        let twice = [of(3, &FACT.repeat(2)), of(4, FACT), of(5, FACT)];
+        assert_eq!(
+            shared(&twice, &projects),
+            [(0, 2, to(2)), (0, 2, to(2)), (1, 2, to(2)), (2, 2, to(2))]
+        );
         assert_eq!(
             shared(&three[..2], &projects),
             [],

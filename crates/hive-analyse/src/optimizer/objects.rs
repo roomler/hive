@@ -10,12 +10,12 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Error, ErrorKind, Read as _, Result, Write as _};
-use std::process::{Child, ChildStdin, ChildStdout};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use super::git::{Git, GitError, beside};
 
-/// The most bytes that one reader gives: 1 GiB.
+/// The most bytes that one reader gives, but where a test names fewer: 1 GiB.
 pub const MOST: u64 = 1 << 30;
 
 /// What an object costs of [`MOST`] beside its bytes, for the question and its answer.
@@ -71,10 +71,10 @@ pub struct Objects {
 impl Objects {
     /// Starts the process in the repository of `git`.
     pub fn open(git: &Git) -> std::result::Result<Self, GitError> {
-        let mut child = git.start(&["cat-file", "--batch"])?;
+        // Nobody reads what it says of an error. A pipe that is full would stop it, and one that is closed
+        // would end it.
+        let mut child = git.start(&["cat-file", "--batch"], Stdio::null())?;
         let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
-        // Nobody reads what it says of an error, and a full pipe would stop it.
-        drop(child.stderr.take());
         let (asks, asked) = channel::<(String, u64)>();
         let (says, said) = channel();
         // From here on it is ended with this one, whatever fails.
@@ -83,7 +83,7 @@ impl Objects {
             child,
             asks,
             says: said,
-            left: MOST,
+            left: git.reads,
         };
         let (Some(mut stdin), Some(stdout)) = (stdin, stdout) else {
             return Err(GitError::NotStarted(ErrorKind::BrokenPipe));
@@ -98,6 +98,11 @@ impl Objects {
             }
         })?;
         Ok(objects)
+    }
+
+    /// Whether it gives nothing more, since it gave all that it may or was stopped in an answer.
+    pub fn is_used_up(&self) -> bool {
+        self.left < EACH
     }
 
     /// The object of a name, the id of one or `<id>^{tree}`. After an answer that was not read to its
@@ -127,6 +132,21 @@ impl Objects {
             return Err(ErrorKind::InvalidData.into());
         }
         Ok(object.bytes)
+    }
+
+    /// The first parent of a commit, by its id, `None` where it has none.
+    pub fn parent(&mut self, commit: &str) -> Result<Option<String>> {
+        let object = self.object(commit)?;
+        if object.sort != "commit" {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        // What the person wrote stands behind an empty line.
+        let mut head = object.bytes.split(|byte| *byte == b'\n');
+        let line = head
+            .by_ref()
+            .take_while(|line| !line.is_empty())
+            .find_map(|line| line.strip_prefix(b"parent "));
+        Ok(line.map(|id| String::from_utf8_lossy(id).into_owned()))
     }
 
     /// What a tree holds, by name.

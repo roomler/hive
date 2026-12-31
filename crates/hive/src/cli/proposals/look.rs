@@ -161,7 +161,13 @@ fn told(read: &Looked) -> String {
             printable(&words)
         ));
         if planned.iter().any(|one| one.faults.contains(&at)) {
-            said.push_str("   Hive can propose a change for it.\n");
+            let both_ends = fault.place.as_ref();
+            let both_ends = both_ends.is_some_and(|place| read.has_both_ends(place.layer));
+            said.push_str(if both_ends {
+                "   Hive proposes no change for it while some lines of the file end in CR LF and others in LF.\n"
+            } else {
+                "   Hive can propose a change for it.\n"
+            });
         }
     }
     said.push('\n');

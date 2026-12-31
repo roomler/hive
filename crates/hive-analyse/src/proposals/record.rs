@@ -45,7 +45,8 @@ pub struct Proposed<'a> {
     pub saving: Option<Money>,
     /// The accepted proposal that it takes back.
     pub reverts: Option<ProposalId>,
-    /// The repository in which the file lies, by its first commit, and `None` where nobody can say.
+    /// The repository in which the file lies, by its first commit, and `None` where nobody can say
+    /// ([`crate::optimizer::git::Git::first_commit`]).
     pub repository: Option<ExternalId>,
 }
 

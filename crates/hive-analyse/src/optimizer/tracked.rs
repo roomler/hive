@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use hive_core::id::ExternalId;
+
 use super::git::{Git, GitError};
 use super::objects::{Change, Entry, Objects};
 use super::stale::{Renamed, Repository, Runner, Stands};
@@ -55,6 +57,8 @@ pub struct Tracked {
     words: Mutex<Option<Words>>,
     /// How often the history was asked.
     asked: AtomicUsize,
+    /// Its first commit.
+    first: Option<ExternalId>,
 }
 
 impl Tracked {
@@ -74,6 +78,7 @@ impl Tracked {
             })
             .collect();
         let objects = Mutex::new(Objects::open(&git)?);
+        let first = git.first_commit()?;
         let mut folders = BTreeSet::new();
         for file in files.keys() {
             let mut path = file.as_str();
@@ -91,6 +96,7 @@ impl Tracked {
             objects,
             words: Mutex::default(),
             asked: AtomicUsize::new(0),
+            first,
         })
     }
 
@@ -101,27 +107,49 @@ impl Tracked {
         plain.map(|(path, _)| path.as_str())
     }
 
+    /// The bytes of a file of the working copy with the ends of lines that git holds. A checkout can have
+    /// a CR before each LF where git holds none, and a proposal is made of the file as git holds it.
+    pub fn as_held(&self, path: &str, bytes: Vec<u8>) -> Vec<u8> {
+        let returns = |bytes: &[u8]| bytes.iter().filter(|byte| **byte == b'\r').count();
+        let ends = bytes.iter().filter(|byte| **byte == b'\n').count();
+        let both = bytes.windows(2).filter(|two| two == b"\r\n").count();
+        let is_so = ends > 0 && both == ends && returns(&bytes) == ends;
+        if !is_so || self.blob(path).is_none_or(|held| held.contains('\r')) {
+            return bytes;
+        }
+        bytes.into_iter().filter(|byte| *byte != b'\r').collect()
+    }
+
+    /// Whether some lines of a file of the working copy end in CR LF and others in LF, where git holds no
+    /// CR. Git would not write it so, and no change of it is offered.
+    pub fn has_both_ends(&self, path: &str, bytes: &[u8]) -> bool {
+        let ends = bytes.iter().filter(|byte| **byte == b'\n').count();
+        let both = bytes.windows(2).filter(|two| two == b"\r\n").count();
+        let is_so = both > 0 && both < ends;
+        is_so && self.blob(path).is_some_and(|held| !held.contains('\r'))
+    }
+
     /// Whether both are checkouts of one repository: they share the folder of git, as worktrees do, or
-    /// their first commit, as clones do. That is the one at the end of the first parents, so a history
-    /// that was merged in makes no other repository the same. A shallow clone does not hold it, and
-    /// counts as another repository.
+    /// their first commit, as clones do ([`Git::first_commit`]). A shallow clone does not hold it, and counts
+    /// as another repository.
     pub fn is_same(&self, other: &Self) -> bool {
         let common = |one: &Self| {
             let folder = one.git.line(&["rev-parse", "--git-common-dir"]).ok()?;
             std::fs::canonicalize(one.git.folder().join(folder)).ok()
         };
-        let first = |one: &Self| {
-            let args = ["rev-list", "--first-parent", "--max-parents=0", "HEAD"];
-            one.git.line(&args).ok().filter(|commit| !commit.is_empty())
-        };
         let is_one = common(self).is_some_and(|folder| common(other) == Some(folder));
-        is_one || first(self).is_some_and(|commit| first(other) == Some(commit))
+        is_one || self.first.is_some() && self.first == other.first
     }
 
-    /// Whether questions were left without an answer since there were too many or git was too slow, so
-    /// that something may be stale that nobody was told of.
+    /// Whether questions were left without an answer since there were too many, git was too slow or a
+    /// reader gave all that it may, so that something may be stale that nobody was told of.
     pub fn was_cut_short(&self) -> bool {
-        self.git.was_late() || self.asked.load(Ordering::Relaxed) > ASKS
+        self.git.was_late()
+            || self.asked.load(Ordering::Relaxed) > ASKS
+            || lock(&self.objects).is_used_up()
+            || lock(&self.words)
+                .as_ref()
+                .is_some_and(|words| words.is_cut_short)
     }
 
     /// Whether the index holds a file or a folder of a path, or of a longer one that ends with it.
@@ -188,11 +216,9 @@ impl Tracked {
 
     /// What a commit changed against its first parent, `None` where it has none.
     fn changes(&self, commit: &str) -> Option<Vec<Change>> {
-        // Asked with a path, git names a parent further back in which the path changed.
-        let with_parents = ["rev-list", "-1", "--parents", commit, "--"];
-        let commits = self.git.line(&with_parents).ok()?;
-        let parent = commits.split(' ').nth(1)?;
-        lock(&self.objects).changes(Some(parent), commit).ok()
+        let mut objects = lock(&self.objects);
+        let parent = objects.parent(commit).ok()??;
+        objects.changes(Some(&parent), commit).ok()
     }
 
     /// The commit that took a path away, with the whole path that stood there and what the commit
@@ -217,22 +243,51 @@ impl Tracked {
     }
 
     /// The path that a file has now which a commit took away, by one unbroken chain of renames. It ends
-    /// at a path only where no commit since took that one away: another file may stand there now.
+    /// at a path only where no commit since took that one away, and none put another file in its place:
+    /// one that is less than half like it. A file that came there is one of another branch, since git
+    /// leaves out a merge that took a side as it was, so it is held against the one that was renamed.
     fn follow(&self, path: &str, commit: &str, changes: Vec<Change>) -> Option<String> {
         let (mut path, mut commit, mut changes) = (path.to_owned(), commit.to_owned(), changes);
+        // What one commit left is what the next one found, so it is read once.
+        let mut last = None;
         'renames: for _ in 0..BACK {
             path = self.renamed(&path, &changes)?;
+            let left = changes.iter().find(|one| one.path == path)?;
+            let left = left.is.as_ref()?.object.clone();
             for since in self.since(&commit, &path)? {
                 let changed = self.changes(&since)?;
-                let is_it = |one: &Change| one.path == path && one.is.is_none();
-                if changed.iter().any(is_it) {
-                    (commit, changes) = (since, changed);
-                    continue 'renames;
+                let Some(it) = changed.iter().find(|one| one.path == path) else {
+                    continue;
+                };
+                match (&it.was, &it.is) {
+                    (_, None) => {
+                        (commit, changes) = (since, changed);
+                        continue 'renames;
+                    }
+                    (was, Some(is)) => {
+                        let was = was.as_ref().map_or(&left, |was| &was.object);
+                        if *was != is.object && !self.is_alike(was, &is.object, &mut last)? {
+                            return None;
+                        }
+                    }
                 }
             }
             return self.files.contains_key(&path).then_some(path);
         }
         None
+    }
+
+    /// Whether one version of a file is at least half like another, with the one that was read last.
+    fn is_alike(&self, was: &str, is: &str, last: &mut Option<(String, Vec<u8>)>) -> Option<bool> {
+        let mut objects = lock(&self.objects);
+        let was = match last.take() {
+            Some((object, bytes)) if object == was => bytes,
+            _ => objects.file(was).ok()?,
+        };
+        let is_now = objects.file(is).ok()?;
+        let is_alike = alike(&was, &is_now) >= ALIKE;
+        *last = Some((is.to_owned(), is_now));
+        Some(is_alike)
     }
 
     /// The commits since another one that changed a file, the oldest first, or `None` for more than
@@ -323,6 +378,8 @@ struct Words {
     commits: Vec<String>,
     /// The commit that took each word away.
     gone: BTreeMap<String, String>,
+    /// Whether the reader gave all that it may before the words were read.
+    is_cut_short: bool,
 }
 
 impl Words {
@@ -332,6 +389,7 @@ impl Words {
             here: BTreeSet::new(),
             commits: Vec::new(),
             gone: BTreeMap::new(),
+            is_cut_short: false,
         };
         let files = files.iter().filter(|(path, _)| !instructs(path));
         let objects: BTreeSet<&str> = files
@@ -342,9 +400,13 @@ impl Words {
         let read = (|| {
             let mut from = Objects::open(git).ok()?;
             for object in objects {
-                words.here.extend(read(&from.file(object).ok()?));
+                let Ok(file) = from.file(object) else {
+                    words.is_cut_short = from.is_used_up();
+                    return None;
+                };
+                words.here.extend(read(&file));
             }
-            let commits = git.line(&["rev-list", "--reverse", "--parents", "HEAD"]);
+            let commits = git.line(&["rev-list", "--reverse", "--parents", "HEAD", "--"]);
             words.commits = commits.ok()?.lines().map(str::to_owned).collect();
             Some(from)
         })();
@@ -364,7 +426,8 @@ impl Words {
                 };
             }
             if self.back().is_none() {
-                self.objects = None;
+                let read = self.objects.take();
+                self.is_cut_short |= read.is_some_and(|read| read.is_used_up());
                 return Stands::Unknown;
             }
         }
@@ -489,6 +552,10 @@ fn alike(one: &[u8], other: &[u8]) -> usize {
 }
 
 impl Repository for Tracked {
+    fn first_commit(&self) -> Option<ExternalId> {
+        self.first.clone()
+    }
+
     fn path(&self, folder: &str, path: &str) -> Stands {
         if self.stands(path) {
             return Stands::Here;

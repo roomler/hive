@@ -59,6 +59,13 @@ impl Repo {
         self.home.folder().join(name)
     }
 
+    /// Puts a file into the root by the name of the last commit, so that git asks which of the two is
+    /// meant. Where the disk knows no capital letters, a folder `head` is enough.
+    pub fn name_a_file_head(&self) {
+        let path = if cfg!(windows) { "head/a.txt" } else { "HEAD" };
+        self.write(path, "A note\n");
+    }
+
     /// Git as Hive runs it, with the settings of the test in place of those of the machine.
     pub fn as_hive(&self) -> Git {
         Git::new(self.root())

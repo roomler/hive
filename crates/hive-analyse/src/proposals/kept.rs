@@ -16,6 +16,13 @@
 //! an acceptance that was stopped behind its commit goes on when the person accepts it again. So does
 //! one of which nobody can say how its file stands, marked as that.
 //!
+//! **Which repository it is.** A project can span several, each with an instruction file at its root, so a
+//! change is known, and a proposal stands to its file, in the repository that the proposal names. It names
+//! none where nobody could say, as in a shallow clone. What was rejected then holds in each repository of
+//! the project, and in a checkout that cannot say which repository it is, whatever was rejected in the
+//! project holds: nothing comes back since somebody could not tell. How the file of such a proposal stands
+//! is told by the one repository that holds it, and where more than one does, nobody can say.
+//!
 //! The findings are kept beside them, each by its rule and its words, since a proposal names those that
 //! it mends by their ids alone. The diagnosis is an agent and no rule, so what it made names none.
 
@@ -28,7 +35,7 @@ use hive_core::event::{Data, EventId, ReadEvent};
 use hive_core::finding::{
     FindingId, ProposalDecision, ProposalId, ProposalVerdict, ProposedChange,
 };
-use hive_core::id::ProjectId;
+use hive_core::id::{ExternalId, ProjectId};
 use hive_core::name::RuleName;
 use hive_core::time::Timestamp;
 use hive_store::contract::{Projection, Reads, Stored};
@@ -63,15 +70,26 @@ pub struct Now {
     pub branch: Option<String>,
 }
 
-/// Nobody can say how a file stands: git was too slow, or the checkout is on another node.
+/// Nobody can say how a file stands, as where git was too slow.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Unsaid;
 
-/// How a file of a project stands at a path, `None` where there is none.
-pub type Stand<'a> = &'a dyn Fn(Option<ProjectId>, &str) -> Result<Option<Now>, Unsaid>;
+/// A checkout that is at hand, or the folder of the person's own file, and how a file stands there.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Checkout {
+    /// The repository, by its first commit, and `None` where nobody can say
+    /// ([`crate::optimizer::git::Git::first_commit`]).
+    pub repository: Option<ExternalId>,
+    /// The file, `None` where there is none.
+    pub file: Result<Option<Now>, Unsaid>,
+}
+
+/// How a file of a project stands at a path, in every checkout of the project that is at hand, whichever
+/// repository it is of. It is empty where none is, as where they are on another node.
+pub type Stand<'a> = &'a dyn Fn(Option<ProjectId>, &str) -> Vec<Checkout>;
 
 /// How a proposal that a person is shown stands.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum State {
     /// It is decided.
     Decided,
@@ -81,15 +99,53 @@ pub enum State {
     /// commit, and goes on when the person accepts it again. Where somebody made the same change by
     /// hand, accepting it says that the file has changed.
     Begun,
-    /// It waits, and nobody can say whether it can be accepted: its diff or its file does not read.
+    /// It waits, and nobody can say whether it can be accepted: its diff or its file does not read, no
+    /// checkout of its repository is at hand, or more than one repository may be the one.
     Unknown,
 }
 
-/// How a diff that waits stands to its file, `None` where it is known not to fit.
-fn state(project: Option<ProjectId>, diff: &Diff, now: Stand<'_>) -> Option<State> {
-    let Ok(now) = now(project, &diff.path) else {
+/// How a proposal that waits stands to its file, `None` where it is known not to fit. `all` is every
+/// checkout of its project that is at hand.
+fn state(named: Option<&ExternalId>, diff: &Diff, all: &[Checkout]) -> Option<State> {
+    let (its, others): (Vec<_>, Vec<_>) = all
+        .iter()
+        .partition(|one| named.is_some() && one.repository.as_ref() == named);
+    // Of several checkouts of its repository, one in which it can be accepted is enough.
+    let in_its = its.iter().filter_map(|one| in_one(diff, one)).min();
+    if in_its.is_some() {
+        return in_its;
+    }
+    let maybe = others.into_iter().filter(|one| may_be(named, one));
+    let maybe = maybe.filter_map(|one| Some((one.repository.as_ref(), in_one(diff, one)?)));
+    let (unsaid, fits): (Vec<_>, Vec<_>) = maybe.partition(|(_, state)| *state == State::Unknown);
+    let Some((first, _)) = fits.first() else {
+        let nobody = all.is_empty() || named.is_some() && its.is_empty();
+        return (nobody || !unsaid.is_empty()).then_some(State::Unknown);
+    };
+    // Two that cannot say which they are may be two repositories.
+    let is_one = fits.len() == 1 || first.is_some() && fits.iter().all(|(of, _)| of == first);
+    if is_one {
+        fits.iter().map(|(_, state)| *state).min()
+    } else {
+        Some(State::Unknown)
+    }
+}
+
+/// Whether a checkout may be of the repository that a proposal names: it is, or one of the two does not
+/// say which it is.
+fn may_be(named: Option<&ExternalId>, one: &Checkout) -> bool {
+    match (named, &one.repository) {
+        (Some(named), Some(repository)) => named == repository,
+        _ => true,
+    }
+}
+
+/// How a diff that waits stands to its file in one checkout, `None` where it does not fit.
+fn in_one(diff: &Diff, checkout: &Checkout) -> Option<State> {
+    let Ok(now) = &checkout.file else {
         return Some(State::Unknown);
     };
+    let now = now.as_ref();
     let now = now.filter(|now| diff.branch() == now.branch.as_deref())?;
     if diff.version() == Some(&*now.version) {
         return Some(State::Open);
@@ -101,14 +157,27 @@ fn state(project: Option<ProjectId>, diff: &Diff, now: Stand<'_>) -> Option<Stat
 /// A change of a file: the project of the file, `None` for the person's own, its path, and the lines.
 type Change = (Option<ProjectId>, String, Swap);
 
-/// The changes that are not proposed again, since the person rejected them or since they wait for them.
+/// The changes that are not proposed again, since the person rejected them or since they wait for them,
+/// each with the repositories in which it is known. `None` among them is one that nobody could name.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub struct Known(BTreeSet<Change>);
+pub struct Known(BTreeMap<Change, BTreeSet<Option<ExternalId>>>);
 
 impl Known {
-    /// Whether every change of a diff for a file of a project is known.
-    pub fn has(&self, project: Option<ProjectId>, diff: &Diff) -> bool {
-        changes(project, diff).is_subset(&self.0)
+    /// Whether every change of a diff for a file of a project is known in a repository. Where that is
+    /// `None`, nobody can say which it is, and what is known in any of the project is known.
+    pub fn has(
+        &self,
+        project: Option<ProjectId>,
+        repository: Option<&ExternalId>,
+        diff: &Diff,
+    ) -> bool {
+        let is_here = |of: &BTreeSet<Option<ExternalId>>| {
+            let mut of = of.iter();
+            repository.is_none() || of.any(|of| of.is_none() || of.as_ref() == repository)
+        };
+        let changes = changes(project, diff);
+        let mut known = changes.iter().map(|change| self.0.get(change));
+        known.all(|of| of.is_some_and(is_here))
     }
 }
 
@@ -200,9 +269,9 @@ impl Proposals {
     /// and taken back may come again.
     ///
     /// `read` gives a body of the store as text, and one that it cannot give is no proposal that could be
-    /// compared. `now` says how its file stands.
+    /// compared. `now` says how its file stands in the checkouts of its project.
     pub fn known(&self, read: &dyn Fn(&BodyRef) -> Option<String>, now: Stand<'_>) -> Known {
-        let mut known = BTreeSet::new();
+        let mut known: BTreeMap<Change, BTreeSet<Option<ExternalId>>> = BTreeMap::new();
         for one in self.all() {
             let project = one.proposed.project;
             let verdict = one.decision.map(|decision| decision.verdict);
@@ -212,8 +281,16 @@ impl Proposals {
             let Some(diff) = read(&one.proposed.diff).and_then(|text| Diff::parse(&text)) else {
                 continue;
             };
-            if verdict.is_some() || state(project, &diff, now) == Some(State::Open) {
-                known.extend(changes(project, &diff));
+            let named = &one.proposed.repository;
+            // One that waits is known wherever it may be accepted, also where nobody can say in which
+            // of two repositories: it would else come again with each pass.
+            let is_open = |checkout: &Checkout| {
+                may_be(named.as_ref(), checkout) && in_one(&diff, checkout) == Some(State::Open)
+            };
+            if verdict.is_some() || now(project, &diff.path).iter().any(is_open) {
+                for change in changes(project, &diff) {
+                    known.entry(change).or_default().insert(named.clone());
+                }
             }
         }
         Known(known)
@@ -233,7 +310,10 @@ impl Proposals {
             }
             let text = read(&kept.proposed.diff);
             match text.and_then(|text| Diff::parse(&text)) {
-                Some(diff) => state(kept.proposed.project, &diff, now),
+                Some(diff) => {
+                    let all = now(kept.proposed.project, &diff.path);
+                    state(kept.proposed.repository.as_ref(), &diff, &all)
+                }
                 None => Some(State::Unknown),
             }
         };

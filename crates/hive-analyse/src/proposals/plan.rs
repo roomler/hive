@@ -14,8 +14,11 @@
 //!   folder of the instruction file. One that is only the end of it may have meant another file. The
 //!   new one is written in the same way, so a link still leads to the file from where it stands. The item
 //!   has to be plainly an instruction, with this one path in it: one short sentence that
-//!   begins with a word such as *read* or *see*. Anything else may tell of the rename, or of an old state
-//!   in which the old path is right, in words that no list holds, so it is told and left to the person.
+//!   begins with a word such as *read* or *see*, right behind which the path stands, and behind the path
+//!   stands nothing, *first*, what the file is for, or what somebody does before or when it is due, as
+//!   *before you change* or *when adding*. Anything else may
+//!   tell of the rename, or of an old state in which the old path is right, in words that no list holds,
+//!   so it is told and left to the person.
 //! - **An item** has to stand right below its twin in the same list, with blank lines between the two at
 //!   the most. One that stands between them may be the label of what follows, or a step after which the
 //!   first is due again, and no code can tell. Behind the copy the list goes on or ends, so that nothing
@@ -46,9 +49,47 @@ const POINTS: &[&str] = &[
 
 /// The words by which such an instruction may be about another state of the file.
 const OF_ANOTHER_TIME: &[&str] = &[
-    "branch", "former", "history", "old", "release", "since", "tag", "until", "version", "was",
+    "branch",
+    "branches",
+    "commit",
+    "commits",
+    "former",
+    "histories",
+    "history",
+    "legacy",
+    "moved",
+    "old",
+    "rather",
+    "release",
+    "releases",
+    "repo",
+    "repos",
+    "repositories",
+    "repository",
+    "since",
+    "stood",
+    "tag",
+    "tags",
+    "until",
+    "version",
+    "versions",
+    "was",
     "were",
 ];
+
+/// What may stand between the first word of such an instruction and its path.
+const TOWARDS: &[&str] = &["at", "file", "in", "into", "the", "through", "to"];
+
+/// The words that do not stand behind the path, where the sentence goes on: they may say where or when
+/// the old path is right. Three of them end as a word for something that one does, and are none.
+const NOT_BEHIND: &[&str] = &[
+    "archive", "archives", "before", "being", "evening", "fork", "forks", "in", "main", "morning",
+    "on", "previous", "project", "projects", "shim", "split", "spring",
+];
+
+/// The first words of an instruction that is about the file itself and not about what stands in it, so
+/// that what it is for may be a reason to have the old path as well.
+const HAS_IT: &[&str] = &["add", "keep"];
 
 /// A draft with the faults behind it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -82,9 +123,14 @@ pub fn plan_without(opening: &Opening<'_>, faults: &[Fault], known: &Known) -> V
             Owner::Project(project) => Some(project),
             Owner::Person | Owner::Node(_) => None,
         };
+        // The person's own file is one, so no other repository can have it.
+        let repository = project.and_then(|project| {
+            let of = (project, layer.repository.clone());
+            opening.repositories.get(&of)?.first_commit()
+        });
         let is_known = |edit: &Edit| {
             let alone = Draft::new(layer, std::slice::from_ref(edit));
-            alone.is_ok_and(|draft| known.has(project, draft.diff()))
+            alone.is_ok_and(|draft| known.has(project, repository.as_ref(), draft.diff()))
         };
         let mut taken: Vec<Edit> = Vec::new();
         let mut behind: Vec<usize> = Vec::new();
@@ -157,12 +203,16 @@ fn item_at(text: &Text, line: usize) -> Option<&Item> {
 /// Whether an item is plainly an instruction that points at one file, so that it means the same with
 /// the new path. It begins with one of [`POINTS`], names the path once in code and once as the target of a
 /// link at the most, by itself or with a line of the file, and is words and nothing else beside that: with
-/// no other sign in it, it is one sentence with no other path, no aside and no list.
+/// no other sign in it, it is one sentence with no other path, no aside and no list. The path stands right
+/// behind the first word, and behind it nothing or what [`goes_on`] takes. No number is beside it, which may
+/// be a commit, a version or a year.
 fn only_points(words: &str, path: &str) -> bool {
     let is_the_path = |said: &str| {
         let behind = said.trim_start_matches("./").strip_prefix(path);
         behind.is_some_and(|behind| behind.is_empty() || behind.starts_with([':', '#']))
     };
+    // The same words with a zero sign for each place of the path, without the words of a link.
+    let mut around = String::new();
     let (mut prose, mut in_code, mut linked) = (String::new(), 0, 0);
     for (at, part) in words.split('`').enumerate() {
         if at % 2 == 1 {
@@ -171,6 +221,7 @@ fn only_points(words: &str, path: &str) -> bool {
             }
             in_code += 1;
             prose.push(' ');
+            around.push('\0');
             continue;
         }
         let mut rest = part;
@@ -183,9 +234,16 @@ fn only_points(words: &str, path: &str) -> bool {
             }
             linked += 1;
             prose.push_str(before);
+            around.push_str(before);
+            let Some(open) = around.rfind('[') else {
+                return false;
+            };
+            around.truncate(open);
+            around.push('\0');
             rest = behind;
         }
         prose.push_str(rest);
+        around.push_str(rest);
     }
     // A sign of code that opens nothing leaves an even number of parts.
     let is_open = words.split('`').count().is_multiple_of(2);
@@ -195,12 +253,47 @@ fn only_points(words: &str, path: &str) -> bool {
     let prose = prose.trim().trim_end_matches(['.', '!']);
     let is_plain =
         |sign: char| sign.is_alphanumeric() || matches!(sign, ' ' | '\'' | '-' | '*' | '_' | '[');
-    let first = prose.split(' ').next().unwrap_or_default();
-    let first = first.trim_matches(['*', '_', '[']).to_ascii_lowercase();
-    prose.chars().all(is_plain)
+    let around = around
+        .trim()
+        .trim_end_matches(['.', '!'])
+        .to_ascii_lowercase();
+    let around = around.split('\0').map(|words| {
+        let words = words.split_whitespace();
+        let words = words.map(|word| word.trim_matches(['*', '_']));
+        words.filter(|word| !word.is_empty()).collect()
+    });
+    let around: Vec<Vec<&str>> = around.collect();
+    let [head, between @ .., behind] = around.as_slice() else {
+        return false;
+    };
+    let points = head.split_first().is_some_and(|(first, towards)| {
+        POINTS.contains(first) && towards.iter().all(|word| TOWARDS.contains(word))
+    });
+    let is_one = between.iter().all(|words| matches!(words[..], [] | ["or"]));
+    let behind = behind.strip_prefix(&["first"]).unwrap_or(behind);
+    let has_it = head.first().is_some_and(|first| HAS_IT.contains(first));
+    points
+        && is_one
+        && (behind.is_empty() || !has_it && goes_on(behind))
+        && prose.chars().all(is_plain)
         && !prose.contains(" - ")
-        && POINTS.contains(&&*first)
+        && !prose.contains(char::is_numeric)
         && !has_one(prose, OF_ANOTHER_TIME)
+}
+
+/// Whether a sentence may go on so behind the path: with what the file is for, or with what somebody does
+/// when it is due. Anything else may say where or when the old path is right, in words that no list holds.
+fn goes_on(behind: &[&str]) -> bool {
+    let (begins, rest) = match behind {
+        ["for", rest @ ..] => (true, rest),
+        ["before" | "when", does, rest @ ..] if *does == "you" => (true, rest),
+        ["before" | "when", rest @ ..] => {
+            let does = rest.first();
+            (does.is_some_and(|does| does.ends_with("ing")), rest)
+        }
+        _ => (false, behind),
+    };
+    begins && !rest.iter().any(|word| NOT_BEHIND.contains(word))
 }
 
 /// Whether an item is the copy of an earlier one in the same list, so that no word is lost and none
@@ -336,6 +429,7 @@ fn from_folder(folder: &str, to: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use hive_core::id::ExternalId;
     use hive_core::spine::Project;
 
     use super::*;
@@ -347,6 +441,9 @@ mod tests {
     struct Lost(&'static str, &'static str);
 
     impl Repository for Lost {
+        fn first_commit(&self) -> Option<ExternalId> {
+            None
+        }
         fn path(&self, folder: &str, path: &str) -> Stands {
             let gone = |renamed| Stands::Gone {
                 commit: "3f9a0c1".into(),
@@ -452,6 +549,60 @@ mod tests {
             "The cart went from `src/moved.rs` to the shop.",
             "The branch `v1` keeps the cart in `src/moved.rs`.",
             "Tag v1.2 has the cart in `src/moved.rs`.",
+            "Read `src/moved.rs` and `src/moved.rs:12`.",
+            "Read [it](src/moved.rs) or `src/moved.rs",
+            "Look at `src/moved.rs` in the commit 3f9a0c1.",
+            "Look at `src/moved.rs` in the last commit.",
+            "Look in v1 for `src/moved.rs`.",
+            "Look at `src/moved.rs` as it stood in spring.",
+            "Look at `src/moved.rs` before May 2025.",
+            "Look at the cart of the shop in `src/moved.rs`.",
+            "Look at `src/moved.rs` for the legacy cart.",
+            "Keep a shim at `src/moved.rs` for the shop.",
+            "Use the cart crate rather than `src/moved.rs`.",
+            "Use `src/moved.rs` rather than the cart crate.",
+            "See the moved `src/moved.rs`.",
+            "See `src/moved.rs` for what moved.",
+            "See `src/moved.rs` in the shop repository.",
+            "See `src/moved.rs` in the shop repo.",
+            "See `src/moved.rs` in the shop project.",
+            "See `src/moved.rs` in the upstream fork.",
+            "See `src/moved.rs` for the shop repo.",
+            "Look at `src/moved.rs` in earlier commits.",
+            "Look at `src/moved.rs` for earlier commits.",
+            "Look at `src/moved.rs` for both branches.",
+            "Look at `src/moved.rs` for earlier versions.",
+            "Look at `src/moved.rs` for past releases.",
+            "Look at `src/moved.rs` for both tags.",
+            "Look at `src/moved.rs` for all histories.",
+            "Look at `src/moved.rs` for other repos.",
+            "Look at `src/moved.rs` for other repositories.",
+            "Look at `src/moved.rs` in the archive.",
+            "Look at `src/moved.rs` before the rename.",
+            "Look at `src/moved.rs` when the shop opens.",
+            "Look at `src/moved.rs` as of last spring.",
+            "Look at `src/moved.rs` on main.",
+            "Look at `src/moved.rs` first on main.",
+            "Look at `src/moved.rs` in the fork or [it](src/moved.rs).",
+            "Look at `src/moved.rs` and [it](src/moved.rs) on main.",
+            "Keep `src/moved.rs` as a shim for the shop.",
+            "Add `src/moved.rs` again when the shop opens.",
+            "Update `src/moved.rs` to its new path in the docs.",
+            "Delete `src/moved.rs`.",
+            "See `src/moved.rs` for the layout before the rename.",
+            "See `src/moved.rs` for the totals on main.",
+            "See `src/moved.rs` for the shop project.",
+            "See `src/moved.rs` for the archive.",
+            "See `src/moved.rs` for the previous totals.",
+            "Read `src/moved.rs` when you are on main.",
+            "Read `src/moved.rs` when you work in the fork.",
+            "Read `src/moved.rs` before you check out the split.",
+            "Read `src/moved.rs` before changing the main cart.",
+            "Read `src/moved.rs` before spring.",
+            "Read `src/moved.rs` when the shop opens.",
+            "Keep `src/moved.rs` for compatibility.",
+            "Add `src/moved.rs` for the shim.",
+            "Add `src/moved.rs` when you open the shop.",
         ] {
             assert_eq!(after(&format!("- {text}\n")), None, "{text}");
         }
@@ -460,6 +611,11 @@ mod tests {
             "**Read** `src/moved.rs` before you change the door's rules",
             "See [the cart](src/moved.rs#totals).",
             "Look at [`src/moved.rs`](src/moved.rs) first!",
+            "Read `src/moved.rs` first for the totals.",
+            "Read `src/moved.rs` before changing the rules.",
+            "Follow `src/moved.rs` when adding a door.",
+            "Keep `src/moved.rs`.",
+            "Follow `src/moved.rs` **when you** add a door.",
         ] {
             let now = Some(format!("- {}\n", text.replace("moved", "new")));
             assert_eq!(after(&format!("- {text}\n")), now, "{text}");
@@ -527,10 +683,10 @@ mod tests {
             Some(format!("- One\n  - Two\n    {RULE}\n# B\n"))
         );
         // It goes, and is not written anew as well.
-        let moved = "- Read the file `src/moved.rs` ahead of each push.\n";
+        let moved = "- Read the file `src/moved.rs` before you push it.\n";
         assert_eq!(
             after(&format!("{moved}\n{moved}- One.\n")).as_deref(),
-            Some("- Read the file `src/new.rs` ahead of each push.\n\n- One.\n")
+            Some("- Read the file `src/new.rs` before you push it.\n\n- One.\n")
         );
     }
 
@@ -615,8 +771,8 @@ mod tests {
 
     #[test]
     fn one_proposal_has_a_few_changes_and_the_rest_waits() {
-        let line = |n: usize| format!("- Read `src/moved.rs` for {n}.\n- Keep {n}.\n");
-        let text: String = (0..8).map(line).collect();
+        let line = |sign: char| format!("- Read `src/moved.rs` for {sign}.\n- Keep {sign}.\n");
+        let text: String = ('a'..='h').map(line).collect();
         let first = after(&text).expect("a proposal");
         assert_eq!(first.matches("moved").count(), 8 - CHANGES_MOST);
         let second = after(&first).expect("a proposal");
