@@ -5720,6 +5720,10 @@ impl Attacher {
         );
         let reach = Reach::new(holding.kept.reach.clone());
         let mut attached = reattached(&self.shared, &self.control, &reach, &sink);
+        // The attach may have waited a minute for a keeper. What a keeper left is no more this part's once it shut.
+        if !self.open.load(Ordering::SeqCst) {
+            return Some(AGAIN_LONGEST);
+        }
         let mut over = Over {
             ends: true,
             gone: false,
