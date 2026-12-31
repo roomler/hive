@@ -11,6 +11,7 @@
 //! by itself.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use hive_store::contract::Sanitizer;
@@ -18,6 +19,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::accept::{Offered, Refusal, replace};
 use super::diff::{Diff, Hashes, is_plain};
+use super::kept::{Now, Unsaid};
 use super::rails::passed_through;
 
 /// Completes the diff of a draft with the hashes of the file before and after it. `folder` is the
@@ -35,11 +37,32 @@ pub fn offer(folder: &Path, diff: &Diff, sanitizer: &dyn Sanitizer) -> Result<Of
     }))
 }
 
-/// Writes the file of a diff that was offered, which a person accepted.
+/// Writes the file of a diff that was offered, which a person accepted. Where the file is already the one that
+/// the diff makes, as where the process was killed behind the write, there is nothing left to write.
 pub fn accept(folder: &Path, offered: &Offered, sanitizer: &dyn Sanitizer) -> Result<(), Refusal> {
+    match changed(folder, offered, sanitizer)? {
+        Some((file, was, is)) => replace(&file, was.as_bytes(), is.as_bytes()),
+        None => Ok(()),
+    }
+}
+
+/// Whether [`accept`] would write the file as it stands, by what would refuse it.
+pub fn look(folder: &Path, offered: &Offered, sanitizer: &dyn Sanitizer) -> Result<(), Refusal> {
+    changed(folder, offered, sanitizer).map(drop)
+}
+
+/// The file with its text before and after a diff that was offered, and `None` where the diff was written.
+fn changed(
+    folder: &Path,
+    offered: &Offered,
+    sanitizer: &dyn Sanitizer,
+) -> Result<Option<(PathBuf, String, String)>, Refusal> {
     let diff = offered.diff();
     let hashes = diff.hashes.as_ref().ok_or(Refusal::NoRepository)?;
     let (file, text) = held(folder, &diff.path)?;
+    if hash(&text) == hashes.is {
+        return Ok(None);
+    }
     if hash(&text) != hashes.was {
         return Err(Refusal::ChangedSince);
     }
@@ -47,7 +70,24 @@ pub fn accept(folder: &Path, offered: &Offered, sanitizer: &dyn Sanitizer) -> Re
     if hash(&after) != hashes.is {
         return Err(Refusal::NotTheDiff);
     }
-    replace(&file, text.as_bytes(), after.as_bytes())
+    Ok(Some((file, text, after)))
+}
+
+/// How a file stands in its folder, by which it is told whether a proposal that waits fits it still. `None`
+/// where no plain file of text is there.
+///
+/// # Errors
+///
+/// Where the file did not read.
+pub fn now(folder: &Path, path: &str) -> Result<Option<Now>, Unsaid> {
+    match held(folder, path) {
+        Ok((_, text)) => Ok(Some(Now {
+            version: hash(&text),
+            branch: None,
+        })),
+        Err(Refusal::NotRead(kind)) if kind != ErrorKind::NotFound => Err(Unsaid),
+        Err(_) => Ok(None),
+    }
 }
 
 /// The file with its text. A link is not followed: what it points to may be anybody's, and to

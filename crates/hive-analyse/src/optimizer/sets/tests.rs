@@ -1,6 +1,9 @@
 use hive_core::clock::Draw;
 use hive_core::event::{KindName, ReportKey, Source};
-use hive_store::contract::{MemoryStore, Store as _, StoreId, Writer as _, rebuild};
+use hive_store::contract::{
+    Counts, Difference, KindOrFamily, MemoryStore, Page, Position, ReadError, Reader, Scope,
+    Store as _, StoreError, StoreId, Writer as _, rebuild,
+};
 use serde_json::{Value, json};
 
 use super::*;
@@ -984,4 +987,205 @@ fn what_was_folded_before_a_new_start_is_not_counted_twice() {
     let mut twice = once.clone();
     rebuild(&mut twice, &log.store().reader()).expect("the store in memory reads");
     assert_eq!(twice, once);
+}
+
+/// A reader that writes down which kinds were asked for and how many of their events it gave.
+struct Watched<R> {
+    reader: R,
+    gave: std::cell::RefCell<Vec<(String, usize)>>,
+}
+
+impl<R: Reader> Reader for Watched<R> {
+    fn store(&self) -> StoreId {
+        self.reader.store()
+    }
+
+    fn read(
+        &self,
+        scope: &Scope,
+        after: Option<&Position>,
+        limit: core::num::NonZeroUsize,
+    ) -> Result<Page, ReadError> {
+        self.reader.read(scope, after, limit)
+    }
+
+    fn of_kinds(
+        &self,
+        kinds: &[KindOrFamily],
+        after: Option<&Position>,
+        limit: core::num::NonZeroUsize,
+    ) -> Result<Page, ReadError> {
+        let page = self.reader.of_kinds(kinds, after, limit)?;
+        let gave = (format!("{kinds:?}"), page.entries.len());
+        self.gave.borrow_mut().push(gave);
+        Ok(page)
+    }
+
+    fn get(&self, id: uuid::Uuid) -> Result<Option<Stored>, StoreError> {
+        self.reader.get(id)
+    }
+
+    fn counts(&self) -> Result<Counts, StoreError> {
+        self.reader.counts()
+    }
+
+    fn difference(&self, id: uuid::Uuid) -> Result<Option<Difference>, StoreError> {
+        self.reader.difference(id)
+    }
+
+    fn run_named(
+        &self,
+        project: ProjectId,
+        name: &hive_core::name::RunName,
+    ) -> Result<Option<RunId>, StoreError> {
+        self.reader.run_named(project, name)
+    }
+}
+
+/// A log of three runs of a role, whose sessions started in the minutes 1, 10 and 20. The agents of the first
+/// have a session each in the minute 20 as well.
+fn of_three_runs() -> Log {
+    let mut log = Log::default();
+    for (run, at) in [(1, 1), (2, 10), (3, 20)] {
+        log.run_of(run);
+        for n in 0..SESSIONS_AT_LEAST as usize {
+            let n = run * 100 + n;
+            log.agent(n, role("reviewer"), None);
+            log.session(n, n, at, Some(full()));
+            log.asked(n, n);
+            log.called((n, n), "Bash", None);
+        }
+    }
+    log.run = 1;
+    for n in 100..100 + SESSIONS_AT_LEAST as usize {
+        log.session(n + 1_000, n, 20, Some(full()));
+        log.asked(n, n + 1_000);
+    }
+    log.called((100, 100), "mcp__tracker__find", None);
+    log
+}
+
+/// A store with the events in the order of the log, or the other way round.
+fn stored(log: &Log, is_turned: bool) -> MemoryStore {
+    let mut store = MemoryStore::new(StoreId::new(Draw::given(minute(0), [7; 10])));
+    let mut texts = log.texts.clone();
+    if is_turned {
+        texts.reverse();
+    }
+    store.append(texts).expect("the store in memory appends");
+    store
+}
+
+/// The count of a store, by the shorter read, and what each read gave.
+fn counted(store: &MemoryStore, since: usize) -> (Sets, Vec<(String, usize)>) {
+    let watched = Watched {
+        reader: store.reader(),
+        gave: std::cell::RefCell::default(),
+    };
+    let sets = Sets::counted(&watched, minute(since), &mut || true);
+    let sets = sets.expect("the store in memory reads");
+    (sets.expect("it was not told to end"), watched.gave.take())
+}
+
+/// A use of an agent in an earlier session of it counts for the later one, so what a role is told is the same as
+/// where every event was read, in whatever order they came.
+#[test]
+fn a_count_by_the_shorter_read_tells_what_the_whole_log_tells() {
+    let log = of_three_runs();
+    for is_turned in [false, true] {
+        let store = stored(&log, is_turned);
+        for since in [0, 5, 15, 20, 30] {
+            let mut whole = Sets::since(minute(since));
+            rebuild(&mut whole, &store.reader()).expect("the store in memory reads");
+            let (sets, _) = counted(&store, since);
+            assert_eq!(sets.of_roles(), whole.of_roles(), "{since} {is_turned}");
+            assert_eq!(sets.carried(), whole.carried(), "{since} {is_turned}");
+        }
+    }
+}
+
+#[test]
+fn the_uses_before_the_first_run_that_counts_are_not_read_and_none_where_no_session_counts() {
+    let mut log = of_three_runs();
+    let of_a_run = SESSIONS_AT_LEAST as usize * 2;
+    // Without the later sessions of the first run.
+    log.texts
+        .truncate(log.texts.len() - 1 - SESSIONS_AT_LEAST as usize * 3);
+    let store = stored(&log, false);
+    let uses = |since: usize| -> Option<usize> {
+        let (_, gave) = counted(&store, since);
+        let gave = gave
+            .iter()
+            .filter(|(kinds, _)| kinds.contains("tool.called"));
+        gave.map(|(_, events)| *events)
+            .reduce(|one, other| one + other)
+    };
+    // The two uses of the last session before stand behind its start, from which on they are read.
+    assert_eq!(uses(0), Some(of_a_run * 3));
+    assert_eq!(uses(5), Some(of_a_run * 2 + 2));
+    assert_eq!(uses(15), Some(of_a_run + 2));
+    assert_eq!(uses(30), None, "nobody asks what no counted session used");
+}
+
+/// The start of a run may come again with another text, and then stands behind the uses of its run.
+#[test]
+fn a_run_whose_start_came_again_is_read_from_its_first_event() {
+    let mut log = of_three_runs();
+    let start = log.texts.remove(0);
+    log.texts.push(start);
+    let store = stored(&log, false);
+    let mut whole = Sets::since(minute(15));
+    rebuild(&mut whole, &store.reader()).expect("the store in memory reads");
+    let (sets, _) = counted(&store, 15);
+    assert_eq!(sets.of_roles(), whole.of_roles());
+    assert!(!unused(&sets.of_roles()).contains(&server("tracker")));
+}
+
+/// A worker uses the set of the session that hosts it, also where its own events are of an earlier run.
+#[test]
+fn the_uses_of_a_worker_are_read_from_the_beginning_of_its_own_run() {
+    let mut log = Log::default();
+    log.run_of(1);
+    log.agent(900, role("helper"), Some(101));
+    log.called((900, 101), "mcp__tracker__find", None);
+    // The start of another stands between that use and the run of the session.
+    log.agent(901, None, None);
+    log.run_of(2);
+    enough(&mut log, 101, role("reviewer"), &full());
+    let store = stored(&log, false);
+    let mut whole = Sets::since(minute(0));
+    rebuild(&mut whole, &store.reader()).expect("the store in memory reads");
+    let (sets, _) = counted(&store, 0);
+    assert_eq!(sets.of_roles(), whole.of_roles());
+    let unused = unused(&sets.of_roles());
+    assert!(unused.contains(&server("shop-press")), "{unused:?}");
+    assert!(!unused.contains(&server("tracker")), "{unused:?}");
+}
+
+#[test]
+fn a_count_that_nobody_waits_for_ends_with_nothing_between_any_two_pages() {
+    let store = stored(&of_three_runs(), false);
+    let mut asked = 0_usize;
+    let all = Sets::counted(&store.reader(), minute(5), &mut || {
+        asked += 1;
+        true
+    });
+    assert!(all.expect("the store in memory reads").is_some());
+    assert!(asked > 3, "{asked}");
+    for most in 0..asked {
+        let mut left = most;
+        let none = Sets::counted(&store.reader(), minute(5), &mut || {
+            let goes_on = left > 0;
+            left = left.saturating_sub(1);
+            goes_on
+        });
+        assert_eq!(none.expect("the store in memory reads"), None, "{most}");
+    }
+}
+
+#[test]
+fn the_two_reads_are_of_every_kind_that_is_counted() {
+    let two = window::STARTS.iter().chain(&window::USES);
+    let two: BTreeSet<&str> = two.copied().collect();
+    assert_eq!(two, KINDS.iter().copied().collect());
 }

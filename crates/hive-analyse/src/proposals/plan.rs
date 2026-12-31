@@ -94,6 +94,8 @@ const HAS_IT: &[&str] = &["add", "keep"];
 /// A draft with the faults behind it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Planned {
+    /// The layer that it changes, by its place among those of the opening block.
+    pub layer: usize,
     /// The change.
     pub draft: Draft,
     /// The faults that it mends, by their places in the list that was given.
@@ -154,6 +156,7 @@ pub fn plan_without(opening: &Opening<'_>, faults: &[Fault], known: &Known) -> V
         if let Some(draft) = best {
             behind.sort_unstable();
             planned.push(Planned {
+                layer: at,
                 draft,
                 faults: behind,
             });

@@ -133,7 +133,7 @@ fn state(named: Option<&ExternalId>, diff: &Diff, all: &[Checkout]) -> Option<St
 
 /// Whether a checkout may be of the repository that a proposal names: it is, or one of the two does not
 /// say which it is.
-fn may_be(named: Option<&ExternalId>, one: &Checkout) -> bool {
+pub fn may_be(named: Option<&ExternalId>, one: &Checkout) -> bool {
     match (named, &one.repository) {
         (Some(named), Some(repository)) => named == repository,
         _ => true,
@@ -141,7 +141,7 @@ fn may_be(named: Option<&ExternalId>, one: &Checkout) -> bool {
 }
 
 /// How a diff that waits stands to its file in one checkout, `None` where it does not fit.
-fn in_one(diff: &Diff, checkout: &Checkout) -> Option<State> {
+pub fn in_one(diff: &Diff, checkout: &Checkout) -> Option<State> {
     let Ok(now) = &checkout.file else {
         return Some(State::Unknown);
     };

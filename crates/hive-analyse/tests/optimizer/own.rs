@@ -20,8 +20,15 @@ fn offer(folder: &Path, diff: &Diff) -> Result<Offered, Refusal> {
     own::offer(folder, diff, &Clean)
 }
 
+/// Accepts it, where the look before it said the same and wrote nothing.
 fn accept(folder: &Path, diff: &Offered) -> Result<(), Refusal> {
-    own::accept(folder, diff, &Clean)
+    let whole = || fs::read(folder.join("AGENTS.md")).ok();
+    let before = (names(folder), whole());
+    let looked = own::look(folder, diff, &Clean);
+    assert_eq!((names(folder), whole()), before, "the look wrote something");
+    let accepted = own::accept(folder, diff, &Clean);
+    assert_eq!(looked, accepted, "the look says something else");
+    accepted
 }
 
 /// A folder of the person with the file, and the diff that takes `Two` away as it was offered.
@@ -61,11 +68,9 @@ fn the_file_gets_the_shown_diff_and_the_way_back_gives_it_again() {
     accept(home.folder(), &shown).expect("it is written");
     assert_eq!(text(home.folder()), TEXT.replace("Two\n", ""));
     assert_eq!(names(home.folder()), before);
-    assert_eq!(
-        accept(home.folder(), &shown),
-        Err(Refusal::ChangedSince),
-        "twice"
-    );
+    // As where the daemon was killed behind the write: there is nothing left to do, and nothing is written.
+    assert_eq!(accept(home.folder(), &shown), Ok(()), "twice");
+    assert_eq!(text(home.folder()), TEXT.replace("Two\n", ""));
     let mut other = shown.diff().reversed();
     if let Some(hashes) = &mut other.hashes {
         hashes.is = "0".repeat(64);

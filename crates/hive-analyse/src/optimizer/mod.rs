@@ -30,6 +30,7 @@
 pub mod ask;
 pub mod breaker;
 pub mod git;
+pub mod loads;
 pub mod measure;
 pub mod objects;
 pub mod owner;
