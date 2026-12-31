@@ -38,9 +38,10 @@
 //! | a session's context | the prompt of its last request, or the context after a later compaction where the compaction says it; the window of that request's model as the world states it; its share rounded down |
 //! | a request | `model_request.completed` alone; priced at its own time by the prices of the world, and counted unpriced where they cannot price it; it counts where its session has started, under its own agent where that agent has started and under the agent of its session otherwise |
 //! | a cold start | a request that writes to the cache of its session when that cache is cold or was never written |
-//! | model time | the duration that the first `model_request.reported` about the request says, or the time since the event of its session before it |
+//! | model time | the duration that the first `model_request.reported` about the request says, or the time since the latest event of its agent in its session before it. The start and the end of a worker are events of the worker in the session that they name, and an end that the import of a transcript wrote, at the result that the parent waited for, is one of its parent too. The end of a worker ends its time: where that is the latest event of the worker before the request, the request takes the time since the latest event of the session after that end, whatever its agent, and nothing where there is none |
 //! | the end of a call | the `tool.finished` of its session with the harness's id of the call, or where no id pairs them, the first open call of the same tool |
-//! | tool time | the duration that the first `tool.reported` about its end says, or the time from the call to its end; a call that has not ended counts to the end of its session or to the time of the answer |
+//! | tool time | the duration that the first `tool.reported` about its end says, or the time from the call to its end; a call that was refused never ran and takes none; a call that has not ended counts to the end of its session or to the time of the answer |
+//! | whether the tool time is known | not where no call of the agent that ran has a time, and either the log holds the end of a call that ran and not the call, or its session holds a report of a call and not the end that it is about, or the first thing in a session that says who saw the agent at work is what the import of a transcript wrote: a request of the agent, the start or the end of it as a worker, or the end of a worker of it. The import writes no call. A hook and telemetry see calls, and what Hive, the status line and the stream of a launch write says nothing of them |
 //! | a failure of a tool | a call that ended `failed` |
 //! | an agent's time | from its start, as the contract counts it: the start of its first session, or for an agent hosted in its parent's session that has no session of its own the time of the first `agent.started` of it in the log; none for an agent of its own session before its first session; to its end, as the contract counts it, or to the time of the answer; waiting is what is left of the total, and none where the parts pass it |
 //! | an agent's end | its last `agent.finished`, or for an agent hosted in its parent's session the end of the session that hosts it where that comes first, as the contract counts it: the parent's session that the agent started in is the last of the parent's sessions to start no later than the first `agent.started` of the agent in the log |
@@ -158,8 +159,21 @@ struct SessionFacts {
     compactions: u64,
     /// The context after the last compaction, with the place of the compaction in the log.
     compacted: Option<(u32, Option<Count>)>,
-    /// The time of the last event of the session, for the time of a request.
-    last_event: Option<Timestamp>,
+    /// The times of the events of the session, by the agent of each, with the starts and the ends of
+    /// the workers that a harness reported in it, for the time of a request.
+    moments: BTreeMap<Option<AgentId>, BTreeSet<Timestamp>>,
+    /// The ends of the workers that a harness reported in it, each with whether the import of a
+    /// transcript wrote it.
+    worker_ends: BTreeSet<(AgentId, Timestamp, bool)>,
+    /// Who saw each agent at work: the times at which the import of a transcript read work of it
+    /// (`true`), and those of the events of a source that sees calls.
+    saw: BTreeMap<Option<AgentId>, BTreeSet<(Timestamp, bool)>>,
+    /// The agent of each end of a call that ran whose call the log had not given.
+    without_a_call: Vec<Option<AgentId>>,
+    /// The ends of its calls, by their events.
+    call_ends: BTreeSet<EventId>,
+    /// The reports of its calls, each by its agent and the end that it is about.
+    call_reports: Vec<(Option<AgentId>, EventId)>,
 }
 
 /// The requests of one time and what the rules of Hive said of them. The state after them is made anew from the one
@@ -238,8 +252,6 @@ struct Request {
     /// How many placements its session had been given when the request was taken
     /// (`SessionFacts::placed`): it ran with the last of them that is the session's own.
     placed: usize,
-    /// The time of the event of its session before it.
-    previous: Option<Timestamp>,
 }
 
 /// A tool call, with its end once the end is taken.
@@ -485,10 +497,39 @@ impl Standing {
             *seen = (*seen).max(event.at);
         }
         self.apply(&event, position).map_err(refuse)?;
-        if let Some(session) = event.session {
-            self.sessions.entry(session).or_default().last_event = Some(event.at);
-        }
+        self.happened(&event);
         Ok(())
+    }
+
+    /// Takes the time of an event in its session, and what it says of who saw its agent at work. The
+    /// start and the end of a worker name their session in their data alone.
+    fn happened(&mut self, event: &Event) {
+        let worker = match &event.data {
+            Data::AgentStarted(data) => data.worker.as_ref(),
+            Data::AgentFinished(data) => data.worker.as_ref(),
+            _ => None,
+        };
+        let Some(session) = (event.session).or(worker.map(|worker| worker.session)) else {
+            return;
+        };
+        let facts = self.sessions.entry(session).or_default();
+        (facts.moments.entry(event.agent).or_default()).insert(event.at);
+        let imported = event.source == Source::TranscriptImport;
+        let at_work = matches!(
+            event.data,
+            Data::ModelRequestCompleted(_) | Data::AgentStarted(_) | Data::AgentFinished(_)
+        );
+        let sees_no_call = imported
+            || matches!(
+                event.source,
+                Source::Hive | Source::StatusLine | Source::LaunchStream
+            );
+        if !sees_no_call || (imported && at_work) {
+            (facts.saw.entry(event.agent).or_default()).insert((event.at, imported));
+        }
+        if let (Data::AgentFinished(_), Some(worker)) = (&event.data, event.agent) {
+            facts.worker_ends.insert((worker, event.at, imported));
+        }
     }
 
     /// The account as the accounts list it, or why the world has no such account.
@@ -884,7 +925,6 @@ impl Standing {
             Data::ModelRequestCompleted(data) => {
                 let session = event.session.ok_or_else(|| missing("session"))?;
                 let facts = self.sessions.get(&session);
-                let previous = facts.and_then(|facts| facts.last_event);
                 let placed = facts.map_or(0, |facts| facts.placed.len());
                 self.requests.push(Request {
                     id: event.id,
@@ -896,7 +936,6 @@ impl Standing {
                     tokens: data.tokens.clone(),
                     billing: data.billing.clone(),
                     placed,
-                    previous,
                 });
             }
             Data::ModelRequestReported(data) => {
@@ -927,6 +966,8 @@ impl Standing {
                 if data.harness_id.is_some() {
                     self.call_over(event, data.harness_id.as_ref(), None);
                 }
+                let facts = self.sessions.entry(session).or_default();
+                facts.call_ends.insert(event.id);
                 let open = |call: &&Call| call.session == session && call.end.is_none();
                 let by_id = data.harness_id.as_ref().and_then(|id| {
                     self.calls
@@ -942,9 +983,15 @@ impl Standing {
                 };
                 if let Some(call) = by_id.or_else(by_tool) {
                     self.calls[call].end = Some((event.id, at, data.outcome));
+                } else if data.outcome != ToolOutcome::Refused {
+                    let facts = self.sessions.entry(session).or_default();
+                    facts.without_a_call.push(event.agent);
                 }
             }
             Data::ToolReported(data) => {
+                let session = event.session.ok_or_else(|| missing("session"))?;
+                let facts = self.sessions.entry(session).or_default();
+                facts.call_reports.push((event.agent, data.about));
                 let tool::ReportOn::Finished {
                     duration: Some(duration),
                     ..
@@ -1284,15 +1331,70 @@ impl<'a> Reading<'a> {
             .get(&request.id)
             .copied()
             .unwrap_or_else(|| {
-                request
-                    .previous
-                    .map_or(Duration::ZERO, |previous| between(previous, request.at))
+                self.asked_since(request)
+                    .map_or(Duration::ZERO, |since| between(since, request.at))
+            })
+    }
+
+    /// Since when a request that no source timed ran: the latest event of its agent in its session
+    /// before it, or where that is the end of the agent, the latest event of the session after it.
+    fn asked_since(&self, request: &Request) -> Option<Timestamp> {
+        let facts = self.standing.sessions.get(&request.session)?;
+        let latest = |times: &BTreeSet<Timestamp>| times.range(..request.at).next_back().copied();
+        let returned = Self::returned(self.standing, facts)
+            .filter(|(parent, at)| Some(*parent) == request.agent && *at < request.at)
+            .map(|(_, at)| at)
+            .max();
+        let own = facts.moments.get(&request.agent).and_then(latest);
+        let last = own.max(returned)?;
+        let ended = (facts.worker_ends.iter())
+            .any(|(worker, at, _)| Some(*worker) == request.agent && *at == last);
+        if !ended {
+            return Some(last);
+        }
+        let of_any = facts.moments.values().filter_map(latest).max();
+        of_any.filter(|woken| *woken > last)
+    }
+
+    /// The ends of workers that the import wrote in a session, each at the result that the parent of the
+    /// worker waited for, by that parent.
+    fn returned<'b>(
+        standing: &'b Standing,
+        facts: &'b SessionFacts,
+    ) -> impl Iterator<Item = (AgentId, Timestamp)> + 'b {
+        (facts.worker_ends.iter())
+            .filter(|(_, _, imported)| *imported)
+            .filter_map(|(worker, at, _)| Some((standing.agents.get(worker)?.parent?, *at)))
+    }
+
+    /// Whether the time inside the tool calls of an agent is known, by the row of the module doc.
+    fn knows_the_tools(&self, agent: AgentId) -> bool {
+        let standing = self.standing;
+        let refused = |call: &Call| matches!(call.end, Some((_, _, ToolOutcome::Refused)));
+        let timed = (standing.calls.iter())
+            .any(|call| !refused(call) && self.call_counts_under(call) == Some(agent));
+        timed
+            || !(self.sessions.iter()).any(|(id, session)| {
+                let facts = &standing.sessions[id];
+                let mine = |of: Option<AgentId>| self.counts_under(of, session) == agent;
+                let saw = (facts.saw.iter())
+                    .filter(|(of, _)| mine(**of))
+                    .filter_map(|(_, saw)| saw.first().copied());
+                let returned = Self::returned(standing, facts)
+                    .filter(|(parent, _)| mine(Some(*parent)))
+                    .map(|(_, at)| (at, true));
+                let first = saw.chain(returned).min();
+                facts.without_a_call.iter().any(|of| mine(*of))
+                    || (facts.call_reports.iter())
+                        .any(|(of, end)| mine(*of) && !facts.call_ends.contains(end))
+                    || first.is_some_and(|(_, imported)| imported)
             })
     }
 
     /// The time inside a tool call.
     fn tool_time(&self, call: &Call) -> Duration {
         match call.end {
+            Some((_, _, ToolOutcome::Refused)) => Duration::ZERO,
             Some((end, at, _)) => self
                 .standing
                 .call_durations
@@ -1597,6 +1699,7 @@ impl<'a> Reading<'a> {
                     total: Duration::ZERO,
                     model: Duration::ZERO,
                     tools: Duration::ZERO,
+                    tools_unknown: false,
                     waiting: Duration::ZERO,
                 },
                 Some(started_at) => {
@@ -1614,6 +1717,7 @@ impl<'a> Reading<'a> {
                         total,
                         model,
                         tools,
+                        tools_unknown: !self.knows_the_tools(*id),
                         waiting: less(total, plus(model, tools)),
                     }
                 }
@@ -2877,6 +2981,7 @@ mod tests {
                 total: minutes(58),
                 model: ninety,
                 tools: ninety,
+                tools_unknown: false,
                 waiting: minutes(55),
             }
         );
@@ -4255,5 +4360,368 @@ mod tests {
             (None, None),
             "not where its id comes from a later session of its root"
         );
+    }
+
+    /// A log of one session, made event by event: a run of the world of the seed log, an agent and its
+    /// session, begun by Hive at second 0. What Hive writes says nothing of who saw the agent at work.
+    struct Made {
+        texts: Vec<String>,
+        run: hive_core::id::RunId,
+        coordinator: AgentId,
+        session: SessionId,
+        n: u8,
+    }
+
+    impl Made {
+        fn at(second: u64) -> Timestamp {
+            Timestamp::from_unix_millis(1_893_484_800_000 + i64::try_from(second * 1000).unwrap())
+                .expect("a time of the test")
+        }
+
+        fn random(&mut self) -> [u8; hive_core::id::RANDOM_BYTES] {
+            self.n += 1;
+            let mut random = [0; hive_core::id::RANDOM_BYTES];
+            random[1] = 0x1e;
+            random[3] = self.n;
+            random
+        }
+
+        fn new(world: &Stated) -> Self {
+            let ids = [
+                [1; hive_core::id::RANDOM_BYTES],
+                [2; hive_core::id::RANDOM_BYTES],
+            ];
+            let mut log = Self {
+                texts: Vec::new(),
+                run: hive_core::id::RunId::new(Self::at(0), ids[0]),
+                coordinator: AgentId::new(Self::at(0), ids[0]),
+                session: SessionId::new(Self::at(0), ids[1]),
+                n: 0,
+            };
+            let person = hive_core::id::PersonId::new(Self::at(0), ids[0]);
+            let run = hive_core::event::run::Started {
+                project: world.projects[0].id,
+                name: "made".parse().expect("a name"),
+                trigger: hive_core::spine::Trigger::Person,
+                parent: None,
+                step: None,
+                r#loop: None,
+                shape: None,
+                ticket: None,
+                owner: person,
+            };
+            log.push((0, Source::Hive), None, false, run);
+            log.starts((0, Source::Hive), log.coordinator, "coordinator", None);
+            let session = session::Started {
+                harness: "claude-code".parse().expect("a name"),
+                workspace: hive_core::id::WorkspaceId::new(Self::at(0), ids[0]),
+                harness_id: None,
+            };
+            log.push((0, Source::Hive), Some(log.coordinator), true, session);
+            log
+        }
+
+        fn push(
+            &mut self,
+            (second, source): (u64, Source),
+            agent: Option<AgentId>,
+            in_session: bool,
+            data: impl Into<Data>,
+        ) -> EventId {
+            let at = Self::at(second);
+            let random = self.random();
+            let data: Data = data.into();
+            let name = data.name().to_owned();
+            let in_turn = name.starts_with("tool.") || name.starts_with("turn.");
+            let actor = (name == "run.started").then(|| hive_core::actor::Actor::Person {
+                person: hive_core::id::PersonId::new(Self::at(0), [1; hive_core::id::RANDOM_BYTES]),
+            });
+            let mut fields = EventFields {
+                id: EventId::new(at, random),
+                at,
+                node: hive_core::id::NodeId::new(Self::at(0), [1; hive_core::id::RANDOM_BYTES]),
+                source: source.clone(),
+                run: Some(self.run),
+                agent,
+                session: in_session.then_some(self.session),
+                turn: in_turn.then(|| {
+                    hive_core::id::TurnId::new(Self::at(0), [1; hive_core::id::RANDOM_BYTES])
+                }),
+                actor,
+                data,
+            };
+            if let Some(about) = fields.data.about() {
+                let kind = KindName::try_from(name).expect("a kind");
+                fields.id = EventId::reported(&ReportKey {
+                    about,
+                    kind,
+                    source,
+                });
+            } else if let Some(key) = fields.key() {
+                fields.id = EventId::derived(&key);
+            }
+            let id = fields.id;
+            let event = Event::new(fields).unwrap_or_else(|why| panic!("an event: {why}"));
+            self.texts
+                .push(serde_json::to_string(&event).expect("an event is written as JSON"));
+            id
+        }
+
+        fn starts(
+            &mut self,
+            by: (u64, Source),
+            agent: AgentId,
+            name: &str,
+            worker: Option<hive_core::event::agent::Worker>,
+        ) {
+            let data = hive_core::event::agent::Started {
+                parent: worker.is_some().then_some(self.coordinator),
+                step: None,
+                template: None,
+                name: name.parse().expect("a name"),
+                role: None,
+                hosting: if worker.is_some() {
+                    Hosting::InSession
+                } else {
+                    Hosting::OwnSession
+                },
+                brief: None,
+                worker,
+            };
+            self.push(by, Some(agent), false, data);
+        }
+
+        fn worker(&self, name: &str) -> (AgentId, hive_core::event::agent::Worker) {
+            let worker = hive_core::event::agent::Worker {
+                session: self.session,
+                harness_id: ExternalId::from_reported(name).expect("an id"),
+            };
+            (AgentId::worker(self.session, &worker.harness_id), worker)
+        }
+
+        fn worker_starts(&mut self, by: (u64, Source), name: &str) -> AgentId {
+            let (agent, worker) = self.worker(name);
+            self.starts(by, agent, name, Some(worker));
+            agent
+        }
+
+        fn worker_ends(&mut self, by: (u64, Source), name: &str) {
+            let (agent, worker) = self.worker(name);
+            let data = hive_core::event::agent::Finished::of(AgentOutcome::Done, Some(worker));
+            self.push(by, Some(agent), false, data);
+        }
+
+        /// The request that the import of a transcript wrote, as it writes every one of a session that
+        /// Hive did not launch, whether hooks watched it or not.
+        fn request(&mut self, second: u64, agent: AgentId) {
+            let data = model_request::Completed {
+                harness_id: None,
+                model: DialSetting::from_reported("model-a").expect("a model"),
+                tokens: TokenCounts::ZERO,
+                billing: Billing::NONE,
+            };
+            self.push((second, Source::TranscriptImport), Some(agent), true, data);
+        }
+
+        fn prompt(&mut self, second: u64) {
+            self.prompt_by((second, Source::Hook));
+        }
+
+        fn prompt_by(&mut self, by: (u64, Source)) {
+            let data = hive_core::event::turn::Started { harness_id: None };
+            self.push(by, Some(self.coordinator), true, data);
+        }
+
+        fn call(&mut self, second: u64, agent: AgentId) {
+            let data = tool::Called {
+                harness_id: None,
+                tool: ExternalId::from_reported("Read").expect("a tool"),
+                class: None,
+            };
+            self.push((second, Source::Hook), Some(agent), true, data);
+        }
+
+        /// The report by telemetry of a call whose end is `about`, or of one that failed, of which it
+        /// writes no end.
+        fn reported(&mut self, second: u64, agent: AgentId, about: Option<EventId>, took: u64) {
+            let random = self.random();
+            let data = tool::Reported {
+                about: about.unwrap_or_else(|| EventId::new(Self::at(second), random)),
+                on: tool::ReportOn::Finished {
+                    result_size: None,
+                    duration: Some(Duration::from_millis(took * 1000).expect("a duration")),
+                },
+            };
+            self.push((second, Source::Telemetry), Some(agent), true, data);
+        }
+
+        fn end(&mut self, second: u64, agent: AgentId, outcome: ToolOutcome) -> EventId {
+            let data = tool::Finished {
+                harness_id: None,
+                tool: ExternalId::from_reported("Read").expect("a tool"),
+                outcome,
+            };
+            self.push((second, Source::Telemetry), Some(agent), true, data)
+        }
+
+        /// Each agent at second 200, by its name: the seconds of its model and of its tools, and whether
+        /// those are not known. The projection of time gives the same of the same texts.
+        fn times(&self, world: &Stated) -> Vec<(String, u64, u64, bool)> {
+            use hive_store::contract::{MemoryStore, Store as _, StoreId, Writer as _, rebuild};
+            use hive_store::projections::cost::spine::Spine;
+
+            let at = Self::at(200);
+            let views = standing_of(world, &self.texts).views(at);
+            let id = hive_core::clock::Draw::given(at, [7; hive_core::id::RANDOM_BYTES]);
+            let mut store = MemoryStore::new(StoreId::new(id));
+            store
+                .append(self.texts.clone())
+                .expect("the texts are kept");
+            let mut time = hive_store::projections::time::Time::default();
+            let mut tree = hive_store::projections::tree::Tree::default();
+            rebuild(&mut time, &store.reader()).expect("the store reads");
+            rebuild(&mut tree, &store.reader()).expect("the store reads");
+            let spine = Spine::of(&tree);
+            (views.agents.iter())
+                .map(|view| {
+                    let name = view.agent.name.as_str().to_owned();
+                    let split = time.agent(&spine, view.agent.id, at).expect("a time");
+                    assert_eq!(
+                        view.time,
+                        AgentTime {
+                            total: split.total,
+                            model: split.model,
+                            tools: split.tools,
+                            tools_unknown: split.tools_unknown,
+                            waiting: split.waiting,
+                        },
+                        "the kit reads the time of {name} as the projection does"
+                    );
+                    let seconds = |time: Duration| time.as_millis() / 1000;
+                    let AgentTime {
+                        model,
+                        tools,
+                        tools_unknown,
+                        ..
+                    } = view.time;
+                    (name, seconds(model), seconds(tools), tools_unknown)
+                })
+                .collect()
+        }
+    }
+
+    fn said(rows: &[(&str, u64, u64, bool)]) -> Vec<(String, u64, u64, bool)> {
+        (rows.iter())
+            .map(|(name, model, tools, unknown)| ((*name).to_owned(), *model, *tools, *unknown))
+            .collect()
+    }
+
+    #[test]
+    fn a_request_that_no_source_timed_takes_the_time_since_the_latest_event_of_its_own_agent() {
+        let world = seed_world();
+        let mut log = Made::new(&world);
+        let coordinator = log.coordinator;
+        log.prompt(1);
+        let one = log.worker_starts((10, Source::Hook), "one");
+        let two = log.worker_starts((12, Source::Hook), "two");
+        log.request(30, one);
+        log.request(31, two);
+        log.request(40, coordinator);
+        // A stop that a hook saw is no event of the parent. The worker is taken up again after the
+        // request of its parent, and its pause is none of its model.
+        log.worker_ends((45, Source::Hook), "one");
+        log.request(90, coordinator);
+        log.request(100, one);
+        assert_eq!(
+            log.times(&world),
+            said(&[
+                ("coordinator", 39 + 50, 0, false),
+                ("one", 20 + 10, 0, false),
+                ("two", 19, 0, false),
+            ]),
+            "Reading::asked_since in crates/hive-testkit/src/golden/standing.rs"
+        );
+    }
+
+    #[test]
+    fn the_time_of_the_tools_of_a_session_that_was_only_imported_is_not_known() {
+        let world = seed_world();
+        let mut log = Made::new(&world);
+        let coordinator = log.coordinator;
+        log.request(5, coordinator);
+        let one = log.worker_starts((10, Source::TranscriptImport), "one");
+        log.request(30, one);
+        // The end stands at the result that the parent waited for.
+        log.worker_ends((45, Source::TranscriptImport), "one");
+        log.request(50, coordinator);
+        assert_eq!(
+            log.times(&world),
+            said(&[("coordinator", 5 + 5, 0, true), ("one", 20, 0, true)])
+        );
+        // It goes on under the hooks: a call that was refused has no time, and the next one has.
+        log.prompt(60);
+        log.call(70, coordinator);
+        log.end(75, coordinator, ToolOutcome::Refused);
+        let first = |log: &Made| log.times(&world).swap_remove(0);
+        assert_eq!(first(&log), ("coordinator".to_owned(), 10, 0, true));
+        log.call(80, coordinator);
+        log.end(84, coordinator, ToolOutcome::Ok);
+        assert_eq!(first(&log), ("coordinator".to_owned(), 10, 4, false));
+    }
+
+    #[test]
+    fn an_end_without_its_call_is_a_call_whose_time_is_not_known() {
+        let world = seed_world();
+        for (outcome, unknown) in [
+            (ToolOutcome::Ok, true),
+            (ToolOutcome::Failed, true),
+            (ToolOutcome::Interrupted, true),
+            (ToolOutcome::Refused, false),
+        ] {
+            let mut log = Made::new(&world);
+            let coordinator = log.coordinator;
+            log.prompt(1);
+            let one = log.worker_starts((2, Source::Hook), "one");
+            log.end(9, one, outcome);
+            assert_eq!(
+                log.times(&world),
+                said(&[("coordinator", 0, 0, false), ("one", 0, 0, unknown)]),
+                "{outcome:?}"
+            );
+            log.call(20, one);
+            log.end(23, one, ToolOutcome::Ok);
+            log.request(30, coordinator);
+            assert_eq!(
+                log.times(&world),
+                said(&[("coordinator", 29, 0, false), ("one", 0, 3, false)]),
+                "{outcome:?}, and a call with its time"
+            );
+        }
+    }
+
+    #[test]
+    fn a_report_without_the_end_of_its_call_is_a_call_whose_time_is_not_known() {
+        let world = seed_world();
+        let mut log = Made::new(&world);
+        log.prompt(1);
+        let one = log.worker_starts((2, Source::Hook), "one");
+        log.reported(9, one, None, 3);
+        assert_eq!(
+            log.times(&world),
+            said(&[("coordinator", 0, 0, false), ("one", 0, 0, true)])
+        );
+        // Where the log holds the end, the end says it: a call that was refused never ran.
+        let mut log = Made::new(&world);
+        let coordinator = log.coordinator;
+        log.prompt(1);
+        let end = log.end(9, coordinator, ToolOutcome::Refused);
+        log.reported(9, coordinator, Some(end), 3);
+        assert_eq!(log.times(&world), said(&[("coordinator", 0, 0, false)]));
+        // The stream of a launch leaves the calls to the hooks, and says nothing of who saw them.
+        let mut log = Made::new(&world);
+        let coordinator = log.coordinator;
+        log.prompt_by((1, Source::LaunchStream));
+        log.request(5, coordinator);
+        assert_eq!(log.times(&world), said(&[("coordinator", 4, 0, true)]));
     }
 }

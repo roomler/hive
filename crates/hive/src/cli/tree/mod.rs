@@ -531,6 +531,7 @@ mod tests {
                 total: Duration::ZERO,
                 model: Duration::ZERO,
                 tools: Duration::ZERO,
+                tools_unknown: false,
                 waiting: Duration::ZERO,
             },
             cost: CostSum::default(),
@@ -983,6 +984,25 @@ mod tests {
         assert_eq!(code, Code::Done);
         let value: serde_json::Value = serde_json::from_str(&output).expect("one line of JSON");
         assert_eq!(value["item"]["run"]["run"]["name"], "session-coordina");
+    }
+
+    /// The tree shows the total of an agent alone, so `--json` is where the command line says that the
+    /// time of its tools is not known.
+    #[test]
+    fn json_says_of_which_agent_the_time_of_the_tools_is_not_known() {
+        let mut tree = three_levels();
+        tree.agents[0].time.tools_unknown = true;
+        let one = json!({"cursor": "store.1", "at": fake::AT, "item": tree});
+        let daemon = daemon().with(&format!("/v1/runs/{}/tree", id::<RunId>(1)), one);
+        let (code, output, _) = ran(&daemon, &["tree", "--json"]);
+        assert_eq!(code, Code::Done);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("one line of JSON");
+        assert_eq!(value["item"]["agents"][0]["time"]["tools_unknown"], true);
+        assert_eq!(
+            value["item"]["agents"][1]["time"].get("tools_unknown"),
+            None,
+            "it is left out where the time is known"
+        );
     }
 
     #[test]

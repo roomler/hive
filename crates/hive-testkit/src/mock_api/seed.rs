@@ -1516,6 +1516,7 @@ fn agent_time(total: u64, model: u64, tools: u64) -> AgentTime {
         total: minutes(total),
         model: minutes(model),
         tools: minutes(tools),
+        tools_unknown: false,
         waiting: minutes(total - model - tools),
     }
 }

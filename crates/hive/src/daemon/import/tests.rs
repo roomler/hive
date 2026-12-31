@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use hive_api::contract::door::Token;
 use hive_core::clock::{Clock, SimulatedClock};
 use hive_core::id::{ProjectId, RunId};
 use hive_core::name::RunName;
@@ -22,8 +23,8 @@ use uuid::Uuid;
 
 use super::*;
 use crate::daemon::diagnostics::Diagnostics;
-use crate::daemon::hub::testing::{Noted, hub_with};
-use crate::daemon::hub::{Checkouts, Hub, NotWritten};
+use crate::daemon::hub::testing::{Noted, PORT as SERVED, hub_with};
+use crate::daemon::hub::{Checkouts, Hub, NotWritten, Request};
 use crate::daemon::keep::{InMemory, QUEUE_OF_JOBS};
 use crate::daemon::launched::conversation;
 use crate::daemon::launched::part::SESSIONS;
@@ -411,6 +412,71 @@ fn a_transcript_imports_through_the_writer_with_its_progress() {
         again.stored("import.progressed").is_err(),
         "the reader of the part goes once the log is read"
     );
+}
+
+/// A run that was only imported says of each of its agents that the time of its tools is not known,
+/// from the lines of a transcript to the answer of the API: the import writes no call, though the
+/// transcript holds calls. Once a hook saw one of them, the time is known.
+#[test]
+fn a_run_that_was_only_imported_says_that_the_time_of_its_tools_is_not_known() {
+    let recorded = recorded();
+    let (home, _) = listed("import-part-time", &recorded);
+    // The clock of the daemon stands days after the last line of the transcript.
+    let (hub, writer) = hub_at(&Arc::new(SimulatedClock::new(minute(0))));
+    let mut kept = keeper(&hub, &writer);
+    let mut importer =
+        Importer::claude_code(home.folder(), &mut kept).expect("the importer starts");
+    assert!(tick(&mut importer, &mut kept).parts > 0, "it is read");
+    let host = format!("127.0.0.1:{SERVED}");
+    let bearer = format!("Bearer {}", Token::from_bytes([7; 32]).as_str());
+    let get = |path: &str| -> Value {
+        let answer = lock(&hub).handle(&Request {
+            method: "GET",
+            path,
+            query: "",
+            headers: &[("Host", host.as_str()), ("Authorization", bearer.as_str())],
+            body: b"",
+        });
+        assert_eq!(answer.status, 200, "GET {path}");
+        serde_json::from_slice(&answer.body).expect("an answer is JSON")
+    };
+    let times = || -> Vec<Value> {
+        let runs = get("/v1/runs");
+        let run = runs["items"][0]["run"]["id"].as_str().expect("a run");
+        let tree = get(&format!("/v1/runs/{run}/tree"));
+        let agents = tree["item"]["agents"].as_array().expect("agents");
+        agents.iter().map(|agent| agent["time"].clone()).collect()
+    };
+    let imported = times();
+    assert!(!imported.is_empty(), "the run has an agent");
+    for time in &imported {
+        let part = |name: &str| time[name].as_u64().expect("a span");
+        assert_eq!(time["tools_unknown"], true, "{time}");
+        assert_eq!(part("tools"), 0, "{time}");
+        assert_eq!(part("model") + part("waiting"), part("total"), "{time}");
+    }
+    assert_ne!(imported[0]["model"], 0, "its requests took their time");
+
+    let seen = |name: &str| {
+        let input = json!({
+            "hook_event_name": name, "session_id": session_of(&recorded), "cwd": "/work/shop",
+            "prompt_id": "9c0f1f0e-54b5-4c1c-8f7e-0c1a52d7be11", "tool_name": "Read",
+            "tool_use_id": "toolu_seen", "tool_input": {}, "tool_response": {},
+        });
+        writer
+            .hand(Handing {
+                harness: "claude-code".to_owned(),
+                source: Source::Hook,
+                bytes: serde_json::to_vec(&input).expect("a hook"),
+                file: None,
+                resume: None,
+                adding: Box::new(|_| Ok(Vec::new())),
+            })
+            .expect("the hook is taken");
+    };
+    seen("PreToolUse");
+    seen("PostToolUse");
+    assert_eq!(times()[0].get("tools_unknown"), None, "one call has a time");
 }
 
 /// The writer of a hub that counts the asks for a pass of the writer of shadow mode.

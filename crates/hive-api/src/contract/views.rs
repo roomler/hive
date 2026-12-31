@@ -470,9 +470,19 @@ pub struct AgentTime {
     pub total: Duration,
     /// The time its requests took.
     pub model: Duration,
-    /// The time inside its tool calls.
+    /// The time inside its tool calls, and nothing where `tools_unknown` says that it is not known.
     pub tools: Duration,
-    /// The rest: it stood still for a worker, for the person or for a limit.
+    /// Whether the time inside its tool calls is not known. It is `true` where the agent was at work and
+    /// the log holds no time of any call of it: in a session that was only imported, since the import
+    /// of a transcript writes no call, and where the log holds the ends of its calls and not the
+    /// calls, or reports of its calls and not their ends. Where some of its calls have a time, `tools`
+    /// is the time of those, and counts as known.
+    /// An answer leaves out a member that is `false`.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub tools_unknown: bool,
+    /// The rest: it stood still for a worker, for the person or for a limit. Where `tools_unknown` is
+    /// `true`, the time of its tools is in `model` or in the rest, and nothing tells how much of it is
+    /// in either, so a client shows the rest as neither tools nor waiting.
     pub waiting: Duration,
 }
 
@@ -877,6 +887,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An answer of a server of before the field, or one that leaves it out, says that the tool time is
+    /// known, and an answer names the field only where it is not.
+    #[test]
+    fn a_tool_time_is_known_where_the_answer_does_not_say_otherwise() {
+        let known = r#"{"total":60000,"model":20000,"tools":10000,"waiting":30000}"#;
+        let time: AgentTime = serde_json::from_str(known).expect("a time of an earlier revision");
+        assert!(
+            !time.tools_unknown,
+            "a time without the field is known: AgentTime in crates/hive-api/src/contract/views.rs"
+        );
+        assert_eq!(serde_json::to_string(&time).expect("a time"), known);
+        let unknown =
+            r#"{"total":60000,"model":20000,"tools":0,"tools_unknown":true,"waiting":40000}"#;
+        let time: AgentTime = serde_json::from_str(unknown).expect("a time");
+        assert!(
+            time.tools_unknown,
+            "the field is read: AgentTime in crates/hive-api/src/contract/views.rs"
+        );
+        assert_eq!(serde_json::to_string(&time).expect("a time"), unknown);
     }
 
     #[test]

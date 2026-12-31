@@ -1048,7 +1048,11 @@
           },
           "tools": {
             "$ref": "#/components/schemas/Duration",
-            "description": "The time inside its tool calls."
+            "description": "The time inside its tool calls, and nothing where `tools_unknown` says that it is not known."
+          },
+          "tools_unknown": {
+            "description": "Whether the time inside its tool calls is not known. It is `true` where the agent was at work and\nthe log holds no time of any call of it: in a session that was only imported, since the import\nof a transcript writes no call, and where the log holds the ends of its calls and not the\ncalls, or reports of its calls and not their ends. Where some of its calls have a time, `tools`\nis the time of those, and counts as known.\nAn answer leaves out a member that is `false`.",
+            "type": "boolean"
           },
           "total": {
             "$ref": "#/components/schemas/Duration",
@@ -1056,7 +1060,7 @@
           },
           "waiting": {
             "$ref": "#/components/schemas/Duration",
-            "description": "The rest: it stood still for a worker, for the person or for a limit."
+            "description": "The rest: it stood still for a worker, for the person or for a limit. Where `tools_unknown` is\n`true`, the time of its tools is in `model` or in the rest, and nothing tells how much of it is\nin either, so a client shows the rest as neither tools nor waiting."
           }
         },
         "required": [
@@ -13908,7 +13912,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.51.0"
+    "version": "1.52.0"
   },
   "openapi": "3.1.1",
   "paths": {
