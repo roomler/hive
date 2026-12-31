@@ -35,7 +35,7 @@ const of = (panel: PanelName): CockpitPart[] => props.parts.filter((part) => par
       <template v-for="part in of('runs')" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'foot'" /></template>
     </template>
     <div v-else class="panels">
-      <NeedsYou :rows="page.needs" :more="page.more.needs" :unread="page.inboxUnread" :sanitizer="page.sanitizer" :parts="of('needs')" />
+      <NeedsYou :rows="page.needs" :more="page.more.needs" :unread="page.inboxUnread" :sanitizer="page.sanitizer" :lost="page.lost" :parts="of('needs')" />
       <Runs :runs="page.runs" :live="page.live" :quiet="page.quiet" :more="page.more" :parts="of('runs')" @open="(run) => emit('open', run)" />
       <Limits :accounts="page.limits" :parts="of('limits')" />
       <Spend :spend="page.spend" :parts="of('spend')" />

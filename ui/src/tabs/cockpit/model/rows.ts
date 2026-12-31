@@ -326,6 +326,15 @@ export function secretsToRotate(handles: string[], given: number): string | null
 /** What it says of a state that this page does not show, as one of a later revision, which is not taken for an open
  * sanitizer. */
 export const SANITIZER_OTHER = "The daemon says something of the sanitizer that this page does not show: a newer hive shows it.";
+/** What Needs you says of the events of the log that are not known, as where a disk lost what they said: how many they are,
+ * what may be among them, the command that names them, and what holds until each is known. It is `null` where there is none.
+ * It promises no question, since Hive asks about a worker only where the router holds workers. The terminal cockpit
+ * says the same. */
+export function eventsLost(count: number): string | null {
+  if (count === 0) return null;
+  const [events, them] = count === 1 ? ["1 log event", "it"] : [`${count} log events`, "them"];
+  return `${events} not known, maybe your stop or a limit: hive db check names ${them}. Meanwhile Hive starts nothing on its own, and a launch needs your yes.`;
+}
 /** What the foot of Runs says where the API cut the list of live runs. */
 export const MORE_LIVE = "More runs are live than are shown here.";
 /** What the foot of Runs says where the API cut the list of the runs that ended since the start
@@ -366,6 +375,8 @@ export interface CockpitPage {
   /** What the sanitizer cannot do now, a line for each thing, above the rows of Needs you. It is empty while the
    * sanitizer does all that it is for. */
   sanitizer: string[];
+  /** What is said below that of the events of the log that are not known, or `null` where each is known. */
+  lost: string | null;
   runs: RunBlock[];
   /** How many runs are live and not quiet, of those that the page shows. */
   live: number;

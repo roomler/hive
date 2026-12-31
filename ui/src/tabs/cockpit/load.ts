@@ -6,7 +6,7 @@
 //
 // | # | Route | For |
 // |---|---|---|
-// | 1 | `installation.get`, unnarrowed | Needs you: what the sanitizer cannot do now; Runs: whether the lists take `empty` |
+// | 1 | `installation.get`, unnarrowed | Needs you: what the sanitizer cannot do now, and how many events of the log are not known; Runs: whether the lists take `empty` |
 // | 2 | `nodes.list` | the head: the home node and the nodes online |
 // | 3 | `projects.list`, unnarrowed | the paths of the projects that Spend names |
 // | 4 | `sessions.list?needs_you=true` | Needs you |
@@ -27,7 +27,8 @@
 // narrowing, and adds what the chosen projects spent on it today (`narrowed_today`), which Limits
 // marks beside the whole. The zone and what the installation serves are the shell's, which asked it
 // when the door opened. A load asks it again for its sanitizer, which closes and opens while the tab is
-// shown, and for the revision of its API, since a daemon of another build may have taken its place.
+// shown, for how many events of the log are not known, and for the revision of its API, since a daemon
+// of another build may have taken its place.
 //
 // Today is the day of the `at` of the first list in the zone of the installation, so the days of
 // Spend are the server's and never the browser's. The runs that ended today are asked since the
@@ -109,6 +110,8 @@ export interface Loaded {
   nodes: NodeViewPage;
   /** What the sanitizer cannot do now, or `null` while it does all that it is for. */
   sanitizer: SanitizerState | null;
+  /** How many events of the log are not known that may have been a stop or a limit, and 0 where there is none. */
+  unknownEvents: number;
   needs: SessionViewPage;
   inbox: Inbox;
   live: RunViewPage;
@@ -228,7 +231,7 @@ export async function load(api: Api, asking: Asking, mark: Mark, before: Loaded 
   /** The answers of this load that it holds, in the order in which they came. */
   const fresh: Held[] = [];
 
-  let lists: Pick<Loaded, "sanitizer" | "nodes" | "projects" | "needs" | "inbox" | "live" | "ended" | "narrowed" | "today" | "weekStart">;
+  let lists: Pick<Loaded, "sanitizer" | "unknownEvents" | "nodes" | "projects" | "needs" | "inbox" | "live" | "ended" | "narrowed" | "today" | "weekStart">;
   if (kept !== null && !mark.lists) {
     lists = kept;
   } else {
@@ -241,6 +244,7 @@ export async function load(api: Api, asking: Asking, mark: Mark, before: Loaded 
     const endedFrom = endedSince(today, asking.zone);
     lists = {
       sanitizer: installation.sanitizer ?? null,
+      unknownEvents: installation.unknown_events ?? 0,
       nodes,
       projects,
       needs: took(await api.get("sessions.list", { query: { project, needs_you: true } })),
@@ -299,6 +303,7 @@ export async function load(api: Api, asking: Asking, mark: Mark, before: Loaded 
   if (oldest === undefined) throw new Error("a load holds the lists");
   return {
     sanitizer: lists.sanitizer,
+    unknownEvents: lists.unknownEvents,
     nodes: lists.nodes,
     projects: lists.projects,
     needs: lists.needs,

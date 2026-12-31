@@ -9,7 +9,8 @@ the parts, in which the person answers. Where the API cut a list, the
 count says `+` and the foot says that there are more. Where the read of the inbox failed, the panel
 says so and never that nothing needs the person. While the sanitizer is closed, a line above the rows
 says for how long, what the person does, and why, and one below it names the secrets that the person has to
-rotate. They are no live region, since the minutes of the first change. An item that waits no more says what became of it, is
+rotate. They are no live region, since the minutes of the first change. Below them a line says how many events of the log
+are not known, for as long as any is. An item that waits no more says what became of it, is
 no alarm and is left out of the count. An answered item whose session may wait still says how far its answer
 came, and is an alarm only where that asks something of the person again. A part beside a row is given the
 session, the `id`, and the item with its state and how far its answer came, `went`, each where the row has one, with the agent, the run and the node by which the person
@@ -19,15 +20,16 @@ import type { CockpitPart } from "../parts.ts";
 import { ELSEWHERE, INBOX_UNREAD, MORE_ITEMS, MORE_NEEDS, type NeedRow, NO_QUESTION, NO_TEXT, NO_THEN } from "../model/rows.ts";
 import Words from "./Words.vue";
 
-defineProps<{ rows: NeedRow[]; more: boolean; unread: boolean; sanitizer: string[]; parts: CockpitPart[] }>();
+defineProps<{ rows: NeedRow[]; more: boolean; unread: boolean; sanitizer: string[]; lost: string | null; parts: CockpitPart[] }>();
 </script>
 
 <template>
   <section aria-labelledby="needs-title" class="panel needs">
     <h2 id="needs-title">Needs you ({{ rows.filter((row) => row.waits).length }}{{ more ? "+" : "" }})</h2>
     <p v-for="(said, at) in sanitizer" :key="at" class="alarm sanitizer">{{ said }}</p>
+    <p v-if="lost !== null" class="alarm lost">{{ lost }}</p>
     <p v-if="unread" class="alarm" role="status">{{ INBOX_UNREAD }}</p>
-    <p v-if="rows.length === 0 && !unread" class="empty">Nothing {{ sanitizer.length > 0 ? "else needs" : "needs" }} you.</p>
+    <p v-if="rows.length === 0 && !unread" class="empty">Nothing {{ sanitizer.length > 0 || lost !== null ? "else needs" : "needs" }} you.</p>
     <ol v-else-if="rows.length > 0">
       <li v-for="row in rows" :key="row.id" :data-id="row.id" :value="row.item === null ? undefined : (row.number ?? undefined)" :class="row.number === null ? 'unnumbered' : undefined">
         <span class="who">{{ row.agent }}</span> <template v-if="row.run !== ''"><span class="name">{{ row.run }}</span>{{ " " }}</template><span :class="row.waits ? 'alarm' : undefined">{{ row.what }} {{ row.since }}</span>
