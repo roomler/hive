@@ -65,6 +65,9 @@ fn a_path_that_can_be_allowed_is_one_file() {
         "/srv/a shop (2)/tls/test_server-1.key",
         "/srv/Лавка/tests/ca@1+2=3.pem",
         "/srv/Łódź/Ελλάδα/店/ショップ/가게/.env.test",
+        // Letters that have a form in two signs as well, and stand as one here.
+        "/srv/Мой/Ќ/ќ/Ё/Việt/Åland/.env.test",
+        "/srv/Bakı şəhəri/Ɓ/ɛ/.env.test",
         // Two rules name it, and both can be lifted.
         "/srv/shop/.env.key",
     ] {
@@ -110,44 +113,77 @@ fn a_path_that_can_be_allowed_is_one_file() {
         ("/srv/a^b/.env.test", NotAllowed::Sign),
         ("/srv/a:b/.env.test", NotAllowed::Sign),
         // One that turns the writing, one that has no width, a blank of another kind and a letter that shows as nothing.
-        ("/srv/a\u{202e}b/.env.test", NotAllowed::Sign),
-        ("/srv/a\u{200b}b/.env.test", NotAllowed::Sign),
-        ("/srv/a\u{a0}b/.env.test", NotAllowed::Sign),
-        ("/srv/a\u{3164}b/.env.test", NotAllowed::Sign),
-        ("/srv/a\u{ffa0}b/.env.test", NotAllowed::Sign),
+        ("/srv/a\u{202e}b/.env.test", NotAllowed::Letter('\u{202e}')),
+        ("/srv/a\u{200b}b/.env.test", NotAllowed::Letter('\u{200b}')),
+        ("/srv/a\u{a0}b/.env.test", NotAllowed::Letter('\u{a0}')),
+        ("/srv/a\u{3164}b/.env.test", NotAllowed::Letter('\u{3164}')),
+        ("/srv/a\u{ffa0}b/.env.test", NotAllowed::Letter('\u{ffa0}')),
         // Letters and digits that are written from right to left, with which the folders are shown in another order.
-        ("/srv/\u{5d0}/\u{5d1}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{627}/1/.env.test", NotAllowed::Sign),
-        ("/srv/\u{661}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{750}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{7ca}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{800}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{8a0}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{fe8d}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{fb1d}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{10900}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{1e900}/.env.test", NotAllowed::Sign),
+        (
+            "/srv/\u{5d0}/\u{5d1}/.env.test",
+            NotAllowed::Letter('\u{5d0}'),
+        ),
+        ("/srv/\u{627}/1/.env.test", NotAllowed::Letter('\u{627}')),
+        ("/srv/\u{661}/.env.test", NotAllowed::Letter('\u{661}')),
+        ("/srv/\u{750}/.env.test", NotAllowed::Letter('\u{750}')),
+        ("/srv/\u{7ca}/.env.test", NotAllowed::Letter('\u{7ca}')),
+        ("/srv/\u{800}/.env.test", NotAllowed::Letter('\u{800}')),
+        ("/srv/\u{8a0}/.env.test", NotAllowed::Letter('\u{8a0}')),
+        ("/srv/\u{fe8d}/.env.test", NotAllowed::Letter('\u{fe8d}')),
+        ("/srv/\u{fb1d}/.env.test", NotAllowed::Letter('\u{fb1d}')),
+        ("/srv/\u{10900}/.env.test", NotAllowed::Letter('\u{10900}')),
+        ("/srv/\u{1e900}/.env.test", NotAllowed::Letter('\u{1e900}')),
         // A letter that a form of Unicode writes as another one, or two of them as one: the sign of Kelvin, a long s, a
         // wide A, a letter of Han that another one stands for, a letter with its accent apart, and the parts of a syllable.
-        ("/srv/\u{212a}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{212b}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{2126}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{17f}hop/.env.test", NotAllowed::Sign),
-        ("/srv/\u{132}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{1c4}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{1f1}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{b5}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{3d0}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{587}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{1e9b}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{ff21}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{f900}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{2f800}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{1d400}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{30ab}\u{3099}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{30ff}/.env.test", NotAllowed::Sign),
-        ("/srv/e\u{301}/.env.test", NotAllowed::Sign),
-        ("/srv/\u{1100}\u{1161}/.env.test", NotAllowed::Sign),
+        ("/srv/\u{212a}/.env.test", NotAllowed::Letter('\u{212a}')),
+        ("/srv/\u{212b}/.env.test", NotAllowed::Letter('\u{212b}')),
+        ("/srv/\u{2126}/.env.test", NotAllowed::Letter('\u{2126}')),
+        ("/srv/\u{17f}hop/.env.test", NotAllowed::Letter('\u{17f}')),
+        ("/srv/\u{132}/.env.test", NotAllowed::Letter('\u{132}')),
+        ("/srv/\u{1c4}/.env.test", NotAllowed::Letter('\u{1c4}')),
+        ("/srv/\u{1f1}/.env.test", NotAllowed::Letter('\u{1f1}')),
+        ("/srv/\u{b5}/.env.test", NotAllowed::Letter('\u{b5}')),
+        ("/srv/\u{3d0}/.env.test", NotAllowed::Letter('\u{3d0}')),
+        ("/srv/\u{587}/.env.test", NotAllowed::Letter('\u{587}')),
+        ("/srv/\u{1e9b}/.env.test", NotAllowed::Letter('\u{1e9b}')),
+        ("/srv/\u{ff21}/.env.test", NotAllowed::Letter('\u{ff21}')),
+        ("/srv/\u{f900}/.env.test", NotAllowed::Letter('\u{f900}')),
+        ("/srv/\u{2f800}/.env.test", NotAllowed::Letter('\u{2f800}')),
+        ("/srv/\u{1d400}/.env.test", NotAllowed::Letter('\u{1d400}')),
+        (
+            "/srv/\u{30ab}\u{3099}/.env.test",
+            NotAllowed::Letter('\u{3099}'),
+        ),
+        ("/srv/\u{30ff}/.env.test", NotAllowed::Letter('\u{30ff}')),
+        ("/srv/e\u{301}/.env.test", NotAllowed::Letter('\u{301}')),
+        (
+            "/srv/\u{438}\u{306}/.env.test",
+            NotAllowed::Letter('\u{306}'),
+        ),
+        (
+            "/srv/\u{43a}\u{301}/.env.test",
+            NotAllowed::Letter('\u{301}'),
+        ),
+        ("/srv/\u{e01}/.env.test", NotAllowed::Letter('\u{e01}')),
+        ("/srv/\u{905}/.env.test", NotAllowed::Letter('\u{905}')),
+        // Right behind a part of the letters, or within one: a sign and marks, and letters that a form of Unicode changes.
+        ("/srv/\u{140}/.env.test", NotAllowed::Letter('\u{140}')),
+        ("/srv/\u{149}/.env.test", NotAllowed::Letter('\u{149}')),
+        ("/srv/\u{2b0}/.env.test", NotAllowed::Letter('\u{2b0}')),
+        ("/srv/\u{482}/.env.test", NotAllowed::Letter('\u{482}')),
+        ("/srv/\u{483}/.env.test", NotAllowed::Letter('\u{483}')),
+        ("/srv/\u{10fc}/.env.test", NotAllowed::Letter('\u{10fc}')),
+        ("/srv/\u{2c7c}/.env.test", NotAllowed::Letter('\u{2c7c}')),
+        ("/srv/\u{309f}/.env.test", NotAllowed::Letter('\u{309f}')),
+        // A letter that has no form in one sign.
+        (
+            "/srv/\u{1eb9}\u{301}/.env.test",
+            NotAllowed::Letter('\u{301}'),
+        ),
+        (
+            "/srv/\u{1100}\u{1161}/.env.test",
+            NotAllowed::Letter('\u{1100}'),
+        ),
         ("C:\\work/shop\\.env.test", NotAllowed::Sign),
         ("C:\\work\\.env.test:other", NotAllowed::Sign),
         ("C:\\work\\.env.test::$DATA", NotAllowed::Sign),
@@ -169,6 +205,13 @@ fn a_path_that_can_be_allowed_is_one_file() {
     ] {
         assert_eq!(text.parse::<AllowedPath>(), Err(why), "{text}");
     }
+    // The words name the letter by its number, and never as it stands, since nobody could tell it.
+    let said = "/srv/\u{202e}b/.env.test"
+        .parse::<AllowedPath>()
+        .expect_err("a letter");
+    let said = said.to_string();
+    assert!(said.starts_with("it holds the letter U+202E. "), "{said}");
+    assert!(said.is_ascii(), "{said}");
     let long = format!("/{}/.env.test", "a".repeat(ALLOWED_MOST));
     assert_eq!(long.parse::<AllowedPath>(), Err(NotAllowed::Length));
 }
@@ -241,7 +284,23 @@ fn a_file_can_be_allowed_where_a_project_lies_and_nowhere_else() {
         ("/var/lib/shop/.env", system("var")),
         ("/var/folders/.env", system("var")),
         ("/private/var/db/shop/.env", system("var")),
+        ("/private/var/folders/a1/b2/T/.env", system("var")),
+        ("/var/folders/a1/b2/C/shop/.env", system("var")),
+        ("/var/home/ada/.env", NotAllowed::Home),
+        ("/var/homes/ada/shop/.env", system("var")),
         ("/root/shop/.env", system("root")),
+        ("/bin/shop/.env", system("bin")),
+        ("/boot/shop/.env", system("boot")),
+        ("/lib/shop/.env", system("lib")),
+        ("/lib64/shop/.env", system("lib64")),
+        ("/sbin/shop/.env", system("sbin")),
+        ("/snap/shop/current/.env", system("snap")),
+        ("/sys/shop/.env", system("sys")),
+        ("/System/shop/.env", system("System")),
+        (
+            "/Applications/XAMPP/xamppfiles/etc/ssl.key/server.key",
+            system("Applications"),
+        ),
         ("/usr/local/shop/.env", system("usr")),
         ("/opt/shop/.env", system("opt")),
         ("/proc/self/cwd/.env.test", system("proc")),
@@ -252,6 +311,20 @@ fn a_file_can_be_allowed_where_a_project_lies_and_nowhere_else() {
         ("/Users/ada/Library/shop/.env", system("Library")),
         ("C:\\ProgramData\\shop\\.env", system("ProgramData")),
         ("C:\\Program Files\\shop\\.env", system("Program Files")),
+        (
+            "C:\\Program Files (x86)\\shop\\.env",
+            system("Program Files (x86)"),
+        ),
+        ("C:\\Certbot\\live\\shop\\privkey.pem", system("Certbot")),
+        (
+            "C:\\xampp\\apache\\conf\\ssl.key\\server.key",
+            system("xampp"),
+        ),
+        ("C:\\xampp\\htdocs\\.env", system("xampp")),
+        (
+            "C:\\Users\\ada\\OpenVPN\\config\\work\\client.key",
+            system("OpenVPN"),
+        ),
         ("D:\\Windows\\shop\\a.key", system("Windows")),
         (
             "C:\\Users\\ada\\AppData\\Roaming\\gcloud\\a.key",
@@ -288,7 +361,13 @@ fn a_file_can_be_allowed_where_a_project_lies_and_nowhere_else() {
         "/Users/ada/shop/Library/.env.test",
         "/srv/shop/etc/.env.test",
         "/srv/shop/var/lib/.env.test",
+        // On a system that leads `/home` there.
+        "/var/home/ada/shop/.env.test",
         "/mnt/shop/.env.test",
+        // No drive has a name of more than one letter.
+        "/mnt/shop/etc/app/.env.test",
+        "C:\\xampp\\htdocs\\shop\\.env",
+        "C:\\Users\\ada\\shop\\openvpn\\.env.test",
         "/mnt/c/work/shop/.env.test",
         "/srv/shop/.worktrees/a/.env.test",
         "/srv/shop/.claude/worktrees/a/app/.env.test",
@@ -377,6 +456,11 @@ fn a_file_is_read_by_its_own_path_and_by_no_other() {
 fn a_call_that_names_another_file_beside_it_is_refused() {
     let denied = Denied::new([], []);
     for (input, passes) in [
+        // A member that stands behind the one with the file is looked at as well.
+        (
+            json!({"path": UNIX, "second_file": "/srv/shop/.env.test"}),
+            false,
+        ),
         (
             json!({"pattern": "PORT", "path": UNIX, "other_file": "/srv/shop/.env.test", "output_mode": "content"}),
             false,
@@ -406,6 +490,9 @@ fn a_call_that_names_another_file_beside_it_is_refused() {
         let said = judged(&denied, &[UNIX], &call("Grep", ToolClass::Read, &input));
         assert_eq!(said == Judged::Passes, passes, "{input}: {said:?}");
     }
+    let two = json!({ "file_path": UNIX, "other_file": "/srv/shop/.env" });
+    let said = judged(&denied, &[UNIX], &call("Read", ToolClass::Read, &two));
+    assert!(is_refused(&said), "{said:?}");
 }
 
 /// Two tools are given the file, each by the member that holds its path. No other tool that reads is, whatever its class,

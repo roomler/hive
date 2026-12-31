@@ -195,22 +195,25 @@ pub struct AllowEntry {
 }
 
 /// An `[[allow_file]]` as it is written.
+//
+// Each key has to stand in it. An entry that lacks one is read all the same, so that its problem can say what to write and
+// it takes no other entry away.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AllowFileEntry {
     /// The whole path of the file, as the system spells it.
-    #[schemars(length(min = 1, max = 1024))]
-    pub path: String,
+    #[schemars(with = "String", length(min = 1, max = 1024))]
+    pub path: Option<String>,
     /// The project whose sessions may read it, by its id.
     #[schemars(with = "ProjectId")]
-    pub project: String,
+    pub project: Option<String>,
     /// When the person allowed it, as `2026-12-24T22:40:00.000Z`. The command writes it. An entry that has none is
     /// read, so that its problem can say so.
     #[schemars(with = "Timestamp")]
     pub at: Option<String>,
     /// What it is, for whoever reads the file.
-    #[schemars(length(min = 1, max = 256))]
-    pub note: String,
+    #[schemars(with = "String", length(min = 1, max = 256))]
+    pub note: Option<String>,
 }
 
 /// A text of which the person said that it is no secret.
@@ -414,20 +417,34 @@ impl Reading<'_> {
     fn files(&mut self, entries: &[AllowFileEntry]) {
         for (_, at, entry) in self.each("allow_file", entries) {
             let before = self.said;
-            let path = entry.path.parse::<AllowedPath>();
-            if let Err(why) = &path {
-                self.says(&Places::key(&at, "path"), Code::WrongValue, why);
+            let whole = "it has no `path`, the whole path of the file";
+            let path = self.has(&at, entry.path.as_deref(), whole);
+            let path = path.and_then(|path| match path.parse::<AllowedPath>() {
+                Ok(path) => Some(path),
+                Err(why) => {
+                    self.says(&Places::key(&at, "path"), Code::WrongValue, why);
+                    None
+                }
+            });
+            let whose = "it has no `project`, the project whose sessions may read the file: the `id` that stands in `.hive/project.toml` of the project";
+            let project = self.has(&at, entry.project.as_deref(), whose);
+            let project = project.and_then(|project| {
+                let id = project.parse::<ProjectId>().ok();
+                if id.is_none() {
+                    let why = "it is no id of a project: write the `id` that stands in `.hive/project.toml` of the project. A name can go to another project";
+                    self.says(&Places::key(&at, "project"), Code::WrongValue, why);
+                }
+                id
+            });
+            let unnamed = "it has no `note`, the words that say what the file is";
+            let note = self.has(&at, entry.note.as_deref(), unnamed);
+            if let Some(note) = note {
+                self.note(&at, note, "file");
             }
-            let project = entry.project.parse::<ProjectId>();
-            if project.is_err() {
-                let why = "it is no id of a project, as the file of the project has it: a name can go to another project";
-                self.says(&Places::key(&at, "project"), Code::WrongValue, why);
-            }
-            self.note(&at, &entry.note, "file");
             let untimed = "it has no `at`, the time at which it was allowed, so it allows nothing";
             let said = self.time(&at, entry.at.as_deref(), untimed);
-            let (Ok(path), Ok(project), Some(said), true) =
-                (path, project, said, before == self.said)
+            let (Some(path), Some(project), Some(note), Some(said), true) =
+                (path, project, note, said, before == self.said)
             else {
                 continue;
             };
@@ -438,12 +455,20 @@ impl Reading<'_> {
                     path,
                     project,
                     at: said,
-                    note: entry.note.clone(),
+                    note: note.to_owned(),
                     line: self.file.problem(&at, Code::WrongValue, "").line,
                 };
                 self.made.files.push(one);
             }
         }
+    }
+
+    /// `value`, or `None` where the entry `at` has none, which `why` says then.
+    fn has<'v>(&mut self, at: &str, value: Option<&'v str>, why: &str) -> Option<&'v str> {
+        if value.is_none() {
+            self.says(at, Code::MissingKey, why);
+        }
+        value
     }
 
     /// Says where the `note` of the entry `at` is none, which allows a `what`.

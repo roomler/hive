@@ -16,10 +16,11 @@
 //! - **Four rules can be lifted and no other** ([`LIFTED`]): those on the files that a project holds itself. A path that
 //!   the person denies themselves goes before.
 //! - **It lies where a project lies.** Programs keep what opens them under the same four names, in folders of their own:
-//!   `.gnupg/private-keys-v1.d/AB12.key`, `.hive/sanitizer.key`, `/etc/ssl/private/shop.key`. Nobody has a whole list of
-//!   these. So no file can be allowed below a folder that begins with a point, but for the worktrees that harnesses make
-//!   there, below one in which a system and its programs keep their settings ([`OF_A_SYSTEM`]), or in the home folder of
-//!   a person itself.
+//!   `.gnupg/private-keys-v1.d/AB12.key`, `.hive/sanitizer.key`, `/etc/ssl/private/shop.key`. So no file can be allowed
+//!   below a folder that begins with a point, but for the worktrees that harnesses make there, below one in which a
+//!   system and its programs are known to keep their settings ([`OF_A_SYSTEM`]), or in the home folder of a person itself.
+//!   Nobody has a whole list of these. What is not on it still takes the yes of the person, and lies in the checkout of
+//!   the session that reads it.
 
 use core::fmt;
 use core::ops::RangeInclusive;
@@ -38,10 +39,12 @@ pub const GIVEN: [(&str, &str); 2] = [("Read", "file_path"), ("Grep", "path")];
 
 /// The folders at the root of a system, or of a drive, in which it and its programs keep their settings, in small
 /// letters. What lies below `/dev`, `/net` and `/proc` is said by a device, by another machine or by the process that
-/// asks.
-const OF_A_SYSTEM: [&str; 22] = [
+/// asks. Some programs make a folder of their own there, for keys and what else they need.
+const OF_A_SYSTEM: [&str; 25] = [
+    "applications",
     "bin",
     "boot",
+    "certbot",
     "dev",
     "etc",
     "lib",
@@ -62,6 +65,7 @@ const OF_A_SYSTEM: [&str; 22] = [
     "usr",
     "var",
     "windows",
+    "xampp",
 ];
 
 /// The most bytes of the path of a file that is allowed.
@@ -71,28 +75,33 @@ pub const ALLOWED_MOST: usize = 1024;
 /// as anything but itself.
 const SIGNS: [char; 9] = [' ', '-', '_', '.', '@', '+', '=', '(', ')'];
 
-/// The letters beyond a to z that a name can hold, by the parts of Unicode in which they stand: Latin, Greek, Cyrillic,
-/// Armenian, Georgian, the scripts of Japan and Korea, and Han.
+/// The letters beyond a to z that a name can hold, by the parts of Unicode in which they stand: Latin with its marks,
+/// Greek, Cyrillic, Armenian, Georgian, the scripts of Japan and Korea, and Han.
 ///
 /// Of each of them holds what the person who reads the path relies on. It is shown, and it is written from left to right,
 /// so the folders are shown in the order in which they lie in each other. And no form of Unicode writes it as another
-/// letter, nor two of them as one: NFC and NFKC leave each text of them as it is. Else two paths could look the same, and
-/// a program that brings a path into one of these forms would open the other one. What stands in no part here is not
-/// known to be so.
-const LETTERS: [RangeInclusive<char>; 24] = [
+/// letter, nor two of them as one: NFC and NFKC leave each text of them as it is. Else a program that brings a path into
+/// one of these forms would open another file than the one that was allowed. What stands in no part here is not known to
+/// be so.
+///
+/// Letters of two scripts can look alike all the same, as the `a` of Latin and that of Cyrillic do. So whoever asks the
+/// person names those beyond a to z.
+const LETTERS: [RangeInclusive<char>; 27] = [
     '\u{c0}'..='\u{131}',
     '\u{134}'..='\u{13e}',
     '\u{141}'..='\u{148}',
     '\u{14a}'..='\u{17e}',
     '\u{180}'..='\u{1c3}',
     '\u{1cd}'..='\u{1f0}',
-    '\u{1f4}'..='\u{24f}',
+    '\u{1f4}'..='\u{2af}',
     '\u{386}'..='\u{3cf}',
     '\u{400}'..='\u{52f}',
     '\u{531}'..='\u{586}',
     '\u{10d0}'..='\u{10fa}',
     '\u{1e00}'..='\u{1e99}',
     '\u{1e9c}'..='\u{1eff}',
+    '\u{2c60}'..='\u{2c7b}',
+    '\u{2c7e}'..='\u{2c7f}',
     '\u{3005}'..='\u{3007}',
     '\u{3041}'..='\u{3096}',
     '\u{309d}'..='\u{309e}',
@@ -103,6 +112,7 @@ const LETTERS: [RangeInclusive<char>; 24] = [
     '\u{ac00}'..='\u{d7a3}',
     '\u{20000}'..='\u{2a6df}',
     '\u{2a700}'..='\u{2ebe0}',
+    '\u{2ceb0}'..='\u{2ee5d}',
     '\u{30000}'..='\u{323af}',
 ];
 
@@ -124,8 +134,10 @@ pub enum NotAllowed {
     Length,
     /// It does not begin at the root, or on Windows at a drive.
     Whole,
-    /// It holds a sign that can stand for something else, or a letter that is not among [`LETTERS`].
+    /// It holds a sign that can stand for something else.
     Sign,
+    /// It holds this letter, or this sign beyond a to z, which is not among [`LETTERS`].
+    Letter(char),
     /// It holds an empty name, `.` or `..`, or one that ends with a point or a blank or holds two blanks in a row.
     Name,
     /// This rule keeps it, and it is none of those that can be lifted.
@@ -145,13 +157,20 @@ impl fmt::Display for NotAllowed {
         match self {
             Self::Length => write!(f, "a path is {ALLOWED_MOST} bytes long at the most"),
             Self::Whole => f.write_str(
-                "it is the whole path of one file, from the root on, or on Windows from its drive on, as `C:\\`",
+                "it is the whole path of one file, from the root on, or on Windows from its drive on, with a big letter and with \
+                 backslashes, as in `C:\\work\\shop\\.env.test`",
             ),
             Self::Sign => f.write_str(
                 "it names one file, by letters, digits, blanks and `-_.@+=()` alone, since another sign can stand for \
-                 several files or for another one. A letter that nobody sees is none of them, nor is one that Unicode \
-                 writes in two ways, or one of a script that Hive does not know to be shown as it is read, as those that \
-                 are written from right to left",
+                 several files or for another one",
+            ),
+            // By its number, since it is one that may not be shown as it is read.
+            Self::Letter(letter) => write!(
+                f,
+                "it holds the letter U+{:04X}. Who is asked reads the path, so its letters beyond a to z are those of scripts \
+                 of which Hive knows that each is shown and is written in one way alone: Latin with its marks, Greek, Cyrillic, Armenian, Georgian, those of Japan and Korea, and Han. A letter whose mark stands \
+                 behind it as a sign of its own is none of these",
+                u32::from(*letter)
             ),
             Self::Name => f.write_str(
                 "it holds no empty name, no `.` and no `..`, and no name that ends with a point or a blank or holds two blanks \
@@ -198,8 +217,12 @@ impl FromStr for AllowedPath {
         let parts = if text.starts_with('/') { '/' } else { '\\' };
         let names: Vec<&str> = below.split(parts).collect();
         for name in &names {
-            if !name.chars().all(is_of_a_name) {
-                return Err(NotAllowed::Sign);
+            if let Some(sign) = name.chars().find(|sign| !is_of_a_name(*sign)) {
+                return Err(if sign.is_ascii() {
+                    NotAllowed::Sign
+                } else {
+                    NotAllowed::Letter(sign)
+                });
             }
             // A page shows two blanks as one.
             if name.is_empty() || name.ends_with(['.', ' ']) || name.contains("  ") {
@@ -285,13 +308,17 @@ fn lies_beside_projects(names: &[&str]) -> Option<NotAllowed> {
     let at_the_root = match folders {
         ["mnt", drive, behind @ ..] if drive.len() == 1 => behind,
         ["private", behind @ ..] => behind,
+        // Where the system itself is one image that nobody writes, Linux leads `/home` there.
+        ["var", behind @ ..] if behind.first() == Some(&"home") => behind,
         _ => folders,
     };
     let of_a_system = match at_the_root {
         ["home" | "users", _] => return Some(NotAllowed::Home),
-        // The folders for what is there for a while, in which checkouts are made too.
-        ["var", "folders", _, ..] | ["users", _, "appdata", "local", "temp", _, ..] => None,
-        ["users", _, library @ "library", ..] => Some(library),
+        // A folder in one for what is there for a while, in which checkouts are made too, and one of the pages of a server.
+        ["var", "folders", _, _, "t", _, ..]
+        | ["users", _, "appdata", "local", "temp", _, ..]
+        | ["xampp", "htdocs", _, ..] => None,
+        ["users", _, folder @ ("library" | "openvpn"), ..] => Some(folder),
         [first, ..] if OF_A_SYSTEM.contains(first) => Some(first),
         _ => folders.iter().find(|folder| **folder == "appdata"),
     };
