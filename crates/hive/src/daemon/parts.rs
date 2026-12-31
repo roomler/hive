@@ -112,6 +112,13 @@ pub trait Part: Send {
         let _ = guard;
     }
 
+    /// Is told before its start what the definition files say (`defined.rs`), whatever the setting steer says, to
+    /// read which checkouts there are and whose they are. A part that starts a session by them asks for
+    /// [`Part::may_launch_by`]. A part that asks nothing of them leaves it.
+    fn reads_files(&mut self, files: &OfFiles) {
+        let _ = files;
+    }
+
     /// Is told before its start what the definition files say (`defined.rs`), where the setting steer of the
     /// installation is on: with it off the daemon starts no session, and no part is told. A part that starts
     /// none leaves it. `guard` is the sanitizer of the home, by which it searches what it sends.

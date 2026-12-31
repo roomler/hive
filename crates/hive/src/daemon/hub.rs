@@ -7994,7 +7994,8 @@ where
     /// that answer them (the module doc, The scheduler). It looks at nothing where the hub has no
     /// scheduler, or where its projections do not follow the log. A scheduler that stopped is
     /// opened again first, over the book that the projections read from the log and with
-    /// `jobs.toml` read again, and where that file does not read the daemon says why.
+    /// `jobs.toml` read again, and where that file does not read the daemon says why. It says as well
+    /// what became of a start by hand that started nothing.
     pub fn look_on_the_clock(&mut self) -> Looking {
         let Some(scheduling) = &self.scheduling else {
             return Looking {
@@ -8033,12 +8034,16 @@ where
             let Some(book) = followers.get::<Book>() else {
                 return looking;
             };
-            scheduler.look(
+            let looked = scheduler.look(
                 book,
                 &followers,
                 now,
                 (self.clock.as_ref(), self.entropy.as_ref()),
-            )
+            );
+            for line in scheduler.news() {
+                self.diagnostics.say(format!("hive daemon: {line}"));
+            }
+            looked
         };
         match looked {
             Ok(looked) => {

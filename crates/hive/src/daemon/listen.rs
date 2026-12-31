@@ -1569,10 +1569,11 @@ pub fn serve_within(
     };
     door_of_the_hooks.while_stands(Arc::clone(&stands));
     let files = to_launch_by(&hub, watching.as_ref());
+    let read = watching.as_ref().map(Watching::files);
     let started = started_parts(
         &home,
         &stands,
-        files.as_ref(),
+        (read.as_ref(), files.as_ref()),
         &diagnostics,
         port,
         &hub,
@@ -4148,13 +4149,13 @@ fn drained_line(home: &Path, drained: Result<&Drained, &io::Error>) -> Option<St
 /// Starts the parts of the daemon (`parts.rs`) in the order of their list, each told to ask
 /// `stands` whether the home is still the daemon's, and given the writer of the store through
 /// `hub`, the clock of the hub, the port on which the daemon serves and the log as `hub` lends it,
-/// and the grace of the stop, with what the definition files say, `files`, where a part may start sessions by
-/// them. A part that does not start stops those that started before it, in the
+/// and the grace of the stop, with what the definition files say, for a part that reads them and once more where
+/// a part may start sessions by them. A part that does not start stops those that started before it, in the
 /// reverse order, and its error ends the start.
 fn started_parts(
     home: &Path,
     stands: &Stands,
-    files: Option<&OfFiles>,
+    (read, files): (Option<&OfFiles>, Option<&OfFiles>),
     diagnostics: &Diagnostics,
     port: u16,
     hub: &Arc<Mutex<Hub<SqliteStore>>>,
@@ -4179,6 +4180,9 @@ fn started_parts(
         part.home_stands(stands);
         if let Some(guard) = &guard {
             part.masks_by(guard);
+        }
+        if let Some(read) = read {
+            part.reads_files(read);
         }
         if let Some(files) = files {
             part.may_launch_by(files, guard.as_ref());
@@ -10867,7 +10871,7 @@ mod tests {
         let mut parts = started_parts(
             home.folder(),
             &stands,
-            None,
+            (None, None),
             &diagnostics,
             9,
             &started.hub,
@@ -10911,7 +10915,7 @@ mod tests {
         let mut parts = started_parts(
             home.folder(),
             &stands,
-            None,
+            (None, None),
             &diagnostics,
             9,
             &started.hub,
