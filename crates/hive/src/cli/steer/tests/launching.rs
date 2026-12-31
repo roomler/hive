@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 
 use super::super::brought::{LINES, SET_UP_FIRST};
 use super::super::launch::{
-    self, ANOTHER_BUILD, Here, MAY_STAND, NOT_ASKED, NOT_LAUNCHED, NOT_LOOKED, NOT_READ, NOT_SAID,
-    NOT_STARTED, TEXT_MOST,
+    self, ANOTHER_BUILD, Here, MAY_STAND, NOT_ASKED, NOT_ASKED_OF_BOTH, NOT_ASKED_OF_EVENTS,
+    NOT_LAUNCHED, NOT_LOOKED, NOT_READ, NOT_SAID, NOT_STARTED, TEXT_MOST,
 };
 use super::super::session::Daemon;
 use super::{EVENT, Ran, SESSION, Stub, Then, fake, nothing, problem};
@@ -1027,6 +1027,62 @@ fn neither_yes_as_a_word_nor_a_pipe_says_yes_to_a_list() {
         let (ran, sent) = goes(&mut at, is_terminal, words);
         assert_eq!((ran.code, sent), (Code::Done, 1), "{}", ran.errors);
         assert!(!ran.errors.contains("./left.sh"), "{}", ran.errors);
+    }
+}
+
+/// While events of the log are not known, the question says how many, and the yes goes with the launch as their
+/// number, each time anew. Neither `--yes` nor a pipe gives it. Where a list needs a yes too, the refusal says that the
+/// one to the events is asked for at each launch all the same.
+#[test]
+fn events_that_are_not_known_need_the_yes_of_the_person_to_each_launch() {
+    let mut at = At::new("steer-launch-unknown");
+    let shop = at.folder("shop");
+    let words = ["--brief", "Go on.", "--yes"];
+    let goes = |at: &mut At, is_terminal, words: &[&str], input: &[u8], unknown| {
+        at.is_terminal = is_terminal;
+        let stub = Stub { unknown, ..takes() };
+        let ran = at.launch(&stub, &shop, words, input);
+        let sent = (!stub.commands.borrow().is_empty()).then(|| body(&stub).1);
+        (ran, sent)
+    };
+    let says = "What 2 events of Hive's log said is lost, and a stop or a limit of yours may be among them (`hive db check` names them).";
+    for (is_terminal, words) in [
+        (true, &words[..]),
+        (false, &words[..]),
+        (false, &words[..2]),
+    ] {
+        let (ran, sent) = goes(&mut at, is_terminal, words, b"yes\n", Some(2));
+        assert_eq!((ran.code, sent), (Code::Failed, None), "{}", ran.errors);
+        assert!(ran.errors.starts_with(says), "{}", ran.errors);
+        assert!(!ran.errors.contains("Type yes"), "{}", ran.errors);
+        let ends = format!("hive steer launch: {NOT_ASKED_OF_EVENTS}\n");
+        assert!(ran.errors.ends_with(&ends), "{}", ran.errors);
+    }
+    for _ in 0..2 {
+        let (ran, sent) = goes(&mut at, true, &words[..2], b"yes\n", Some(2));
+        assert_eq!(ran.code, Code::Done, "{}", ran.errors);
+        assert!(ran.errors.contains(says), "{}", ran.errors);
+        assert_eq!(sent.expect("it is sent")["unknown_events"], 2);
+    }
+    let (ran, sent) = goes(&mut at, true, &words[..2], b"no\n", Some(2));
+    assert_eq!((ran.code, sent), (Code::Failed, None), "{}", ran.errors);
+    assert!(
+        ran.errors.ends_with(&format!("{NOT_SAID}\n")),
+        "{}",
+        ran.errors
+    );
+    let (ran, sent) = goes(&mut at, true, &words[..2], b"yes\n", None);
+    assert!(!ran.errors.contains("is lost"), "{}", ran.errors);
+    let sent = sent.expect("it is sent");
+    assert_eq!(sent.get("unknown_events"), None, "{sent}");
+    at.write(SETTINGS, &with_hook("./left.sh", &[]));
+    for (unknown, ends) in [(Some(2), NOT_ASKED_OF_BOTH), (None, NOT_ASKED)] {
+        let (ran, sent) = goes(&mut at, true, &words, b"yes\n", unknown);
+        assert_eq!((ran.code, sent), (Code::Failed, None), "{}", ran.errors);
+        assert!(ran.errors.contains("\"./left.sh\""), "{}", ran.errors);
+        assert_eq!(ran.errors.contains(says), unknown.is_some());
+        let ends = format!("hive steer launch: {ends}\n");
+        assert!(ran.errors.ends_with(&ends), "{}", ran.errors);
     }
 }
 

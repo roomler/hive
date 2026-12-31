@@ -20,16 +20,19 @@
 //!    answers, says the list whole and starts nothing. Where the default profile was not set up, its settings
 //!    or those of the folder let no launch start, or something that is brought there does not read, the daemon
 //!    starts nothing. Then the command says what to mend and asks nothing, whether steer is on or off.
+//!    While the log of the daemon holds events that are not known (`daemon/placing/lost.rs`), the question says how
+//!    many, and the yes counts for them too, for this launch alone. `--yes` gives no answer to that either.
 //!    `--yes` does not go round the daemon's own question whose the launch is either (`daemon/inbox/sender.rs`): one that comes from a process of a session is refused,
 //!    whatever its words.
 //! 5. The folder is resolved once more, and one that leads to another place than the one that was shown, or that
 //!    is gone, launches nothing ([`moved`]). A question may wait for hours, and the id that goes to the daemon is
 //!    made of the text of the folder alone: a link that took its name meanwhile would lead the launch elsewhere.
 //!    What happens between this look and that of the daemon nobody sees here.
-//! 6. The launch goes to the daemon as `sessions.launch`, with the ids of the project and of the workspace
-//!    and with the tier where the person named one. The daemon may not know the folder, and no text comes out of
-//!    an id. So the text is left in the home right before, and goes once the answer is there
-//!    (`daemon/launching/named.rs`). The yes to what the folder brings is kept in the home before,
+//! 6. The launch goes to the daemon as `sessions.launch`, with the ids of the project and of the workspace,
+//!    with the tier where the person named one, and with the number of the events that are not known where the
+//!    person said yes to that. Where it is another by now, the daemon refuses the launch. The daemon may not know
+//!    the folder, and no text comes out of an id. So the text is left in the home right before, and goes once the
+//!    answer is there (`daemon/launching/named.rs`). The yes to what the folder brings is kept in the home before,
 //!    since the daemon goes by it, and is taken back where the daemon did not take the launch. The daemon places
 //!    it, holds it to the budgets and searches the brief for secrets, and a refusal of any of them ends the
 //!    command with 1 and its words. Where it finds no yes although this command holds one, the two may be of
@@ -86,6 +89,7 @@ use crate::daemon::launched::spawn::{POLICY, policy_under};
 use crate::daemon::launching::named as left;
 use crate::daemon::sources::{SystemClock, SystemEntropy, pause};
 use crate::doctor::machine::{Machine as _, Real};
+use crate::enforce::launch::lost;
 
 /// The words of the tiers, as the files write them.
 pub const TIERS: &[&str] = &["deep", "standard", "fast", "bulk", "max"];
@@ -119,8 +123,14 @@ pub const NOT_SAID: &str = "Nothing was launched, and no yes is kept: no line sa
 /// What the command says where the list of what is brought needs a yes and nobody was asked for it.
 pub const NOT_ASKED: &str = "Nothing was launched: what is listed here needs your yes, and neither --yes nor a pipe gives it. Launch once at a terminal without --yes, and type it there. Hive asks again only once something of the list changes.";
 
+/// The same where only the events that are not known need the yes.
+pub const NOT_ASKED_OF_EVENTS: &str = "Nothing was launched: each launch needs your yes to that, and neither --yes nor a pipe gives it. Launch at a terminal without --yes, and type it there.";
+
 /// What the command says where nobody knows what a session would take up.
 pub const NOT_READ: &str = "Nothing was launched: nobody knows what the session would take up, since something here does not read. Mend it or take it away, and launch again.";
+
+/// The same where both need it.
+pub const NOT_ASKED_OF_BOTH: &str = "Nothing was launched: what is listed here needs your yes, and so does each launch while events of the log are lost. Neither --yes nor a pipe gives either. Launch at a terminal without --yes, and type it there. Hive asks about the list again only once something of it changes, and about the events at each launch.";
 
 /// What the command says where the profile or the settings let no session start, behind the lines that say why.
 pub const NOT_STARTED: &str = "Nothing was launched: Hive starts no session here as long as that stands. Mend it, and launch again.";
@@ -221,13 +231,21 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
     let brought = Brought::of(&at.files, &at.snapshot, folder, here);
     let list = |most| brought.refusals() + &brought.list(most).unwrap_or_default();
     let yes = call.parsed.flag("--yes");
+    let unknown = look.installation.typed.unknown_events;
+    let is_asked = !yes && here.is_terminal;
     let ends = match brought.starts_nowhere() {
         Some(Nowhere::Unread) => Some(NOT_READ),
         Some(Nowhere::Refused) => Some(NOT_STARTED),
-        None => (brought.needs_a_yes() && (yes || !here.is_terminal)).then_some(NOT_ASKED),
+        None if is_asked => None,
+        None if !brought.needs_a_yes() => unknown.map(|_| NOT_ASKED_OF_EVENTS),
+        None if unknown.is_some() => Some(NOT_ASKED_OF_BOTH),
+        None => Some(NOT_ASKED),
     };
     if yes || ends.is_some() {
         let _ = write!(call.errors, "{}", list(usize::MAX));
+        if let Some(events) = unknown {
+            let _ = writeln!(call.errors, "{}", lost(events.into()));
+        }
     }
     if let Some(words) = ends {
         return said(call, words, Code::Failed);
@@ -243,10 +261,17 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
             Ok(beside) => beside,
             Err(fault) => return call.fault(&fault),
         };
-        let list = list(LINES) + &unshown;
-        let question = question(&at, tier, &brief, &beside, &list, here);
+        let mut last = list(LINES) + &unshown;
+        if let Some(events) = unknown {
+            let _ = writeln!(
+                last,
+                "{} Your yes counts for this launch alone.",
+                lost(events.into())
+            );
+        }
+        let question = question(&at, tier, &brief, &beside, &last, here);
         if !confirmed(call, &question) {
-            let words = if brought.needs_a_yes() {
+            let words = if brought.needs_a_yes() || unknown.is_some() {
                 NOT_SAID
             } else {
                 NOT_LAUNCHED
@@ -287,6 +312,7 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
     let body = LaunchBody {
         workspace: Some(at.place.workspace),
         tier,
+        unknown_events: unknown,
         ..LaunchBody::new(at.place.project, brief)
     };
     let body = serde_json::to_vec(&body).unwrap_or_default();
