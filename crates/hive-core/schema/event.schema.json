@@ -3094,6 +3094,40 @@
         "version",
         "data"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/secret.file_allowed"
+        },
+        "kind": {
+          "const": "secret.file_allowed"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "actor"
+      ]
     }
   ],
   "required": [
@@ -11324,11 +11358,11 @@
       ]
     },
     "secret.allowance_ended": {
-      "description": "`secret.allowance_ended`: the entry of a file to which the person said yes stands in that file no\nmore, so their yes is spent (`docs/concepts/sanitizer.md`, the rules).\n\nIt ends what an event `secret.allowed` began, and names that event. It is written once for each\nyes, and nothing takes it back: an entry that comes back is asked about anew, and the yes to that\nquestion is an event `secret.allowed` of its own. It says neither why the entry went nor who took\nit out, since a file that changed does not say it, so it names no actor. It holds neither the text\nnor a print of it, and nothing else of the entry.\n\nA reader that cannot read one in full, as one of a later version, takes the yes for spent all the\nsame: to pass over it would let a text by that nobody allows any more. Serialised as\n`{\"allowed\":\"01890a5d-ac96-774b-bcce-b302099a8057\"}`.",
+      "description": "`secret.allowance_ended`: the entry of a file to which the person said yes stands in that file no\nmore, so their yes is spent (`docs/concepts/sanitizer.md`, the rules).\n\nIt ends what an event `secret.allowed` or `secret.file_allowed` began, and names that event. It is\nwritten once for each yes, and nothing takes it back: an entry that comes back is asked about anew,\nand the yes to that question is an event of its own. It says neither why the entry went nor who took\nit out, since a file that changed does not say it, so it names no actor. It holds neither the text\nnor a print of it, and nothing else of the entry.\n\nA reader that cannot read one in full, as one of a later version, takes the yes for spent all the\nsame: to pass over it would let a text or a file by that nobody allows any more. Serialised as\n`{\"allowed\":\"01890a5d-ac96-774b-bcce-b302099a8057\"}`.",
       "type": "object",
       "properties": {
         "allowed": {
-          "description": "The event `secret.allowed` that recorded the yes.",
+          "description": "The event that recorded the yes, `secret.allowed` or `secret.file_allowed`.",
           "$ref": "#/$defs/EventId"
         }
       },
@@ -11463,6 +11497,25 @@
       "required": [
         "secret",
         "tool"
+      ]
+    },
+    "secret.file_allowed": {
+      "description": "`secret.file_allowed`: the person said that the sessions of one project may read one file that a\nrule of the sanitizer keeps from every session (`docs/concepts/sanitizer.md`, the rules).\n\nIt is for a file that has the name of one with secrets and holds none, such as the settings of the\ntests of a project. The allowance itself is an entry in the file of the installation, and that entry\nis what counts. The event says who decided it and when, for which project, and which question was\nanswered. It does not hold the path: the question of that item names it, and so does the entry. The\nactor is a person. Serialised as\n`{\"project\":\"01890a5d-ac96-774b-bcce-b302099a8057\",\"answered\":\"01890a5d-ac96-774b-bcce-b302099a8058\"}`.",
+      "type": "object",
+      "properties": {
+        "answered": {
+          "description": "The needs-you item whose yes it was. The item's answer is the decision and stands; this names\nit.",
+          "$ref": "#/$defs/NeedsYouId"
+        },
+        "project": {
+          "description": "The project whose sessions may read the file.",
+          "$ref": "#/$defs/ProjectId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "project",
+        "answered"
       ]
     },
     "secret.passed": {

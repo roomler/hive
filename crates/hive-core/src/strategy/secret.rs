@@ -136,6 +136,8 @@ pub(super) fn secret_kinds() -> Vec<Generator> {
     let searched = (id(EventId::new), any_count())
         .prop_map(|(passed, found)| secret::Searched { passed, found });
     let allowance_ended = id(EventId::new).prop_map(|allowed| secret::AllowanceEnded { allowed });
+    let file_allowed = (id(ProjectId::new), id(NeedsYouId::new))
+        .prop_map(|(project, answered)| secret::FileAllowed { project, answered });
     vec![
         kind(used),
         kind(denied),
@@ -149,6 +151,7 @@ pub(super) fn secret_kinds() -> Vec<Generator> {
         kind(allowed),
         kind(searched),
         kind(allowance_ended),
+        kind(file_allowed),
     ]
 }
 

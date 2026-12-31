@@ -1,6 +1,6 @@
 //! The secret family: a secret was used, a secret's value was caught at a door, exposed, or passed a
 //! door that did not check it, what had passed so was searched, the person allowed what a pattern
-//! finds, and that ended
+//! finds or a file that a rule keeps from a session, and that ended
 //! (`docs/concepts/vault.md`, `docs/concepts/sanitizer.md`).
 //!
 //! An event names a secret by its handle, or by the name of the pattern that found a value no
@@ -457,22 +457,57 @@ impl Kind for Allowed {
     }
 }
 
+/// `secret.file_allowed`: the person said that the sessions of one project may read one file that a
+/// rule of the sanitizer keeps from every session (`docs/concepts/sanitizer.md`, the rules).
+///
+/// It is for a file that has the name of one with secrets and holds none, such as the settings of the
+/// tests of a project. The allowance itself is an entry in the file of the installation, and that entry
+/// is what counts. The event says who decided it and when, for which project, and which question was
+/// answered. It does not hold the path: the question of that item names it, and so does the entry. The
+/// actor is a person. Serialised as
+/// `{"project":"01890a5d-ac96-774b-bcce-b302099a8057","answered":"01890a5d-ac96-774b-bcce-b302099a8058"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileAllowed {
+    /// The project whose sessions may read the file.
+    pub project: ProjectId,
+    /// The needs-you item whose yes it was. The item's answer is the decision and stands; this names
+    /// it.
+    pub answered: NeedsYouId,
+}
+
+impl Kind for FileAllowed {
+    const NAME: &'static str = "secret.file_allowed";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Installation);
+    const WHO: Who = Who::Needed;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    /// The actor is a person.
+    fn check(&self, event: &EventFields) -> Result<(), EventError> {
+        match event.actor {
+            Some(Actor::Person { .. }) => Ok(()),
+            _ => Err(EventError::Actor),
+        }
+    }
+}
+
 /// `secret.allowance_ended`: the entry of a file to which the person said yes stands in that file no
 /// more, so their yes is spent (`docs/concepts/sanitizer.md`, the rules).
 ///
-/// It ends what an event `secret.allowed` began, and names that event. It is written once for each
-/// yes, and nothing takes it back: an entry that comes back is asked about anew, and the yes to that
-/// question is an event `secret.allowed` of its own. It says neither why the entry went nor who took
+/// It ends what an event `secret.allowed` or `secret.file_allowed` began, and names that event. It is
+/// written once for each yes, and nothing takes it back: an entry that comes back is asked about anew,
+/// and the yes to that question is an event of its own. It says neither why the entry went nor who took
 /// it out, since a file that changed does not say it, so it names no actor. It holds neither the text
 /// nor a print of it, and nothing else of the entry.
 ///
 /// A reader that cannot read one in full, as one of a later version, takes the yes for spent all the
-/// same: to pass over it would let a text by that nobody allows any more. Serialised as
+/// same: to pass over it would let a text or a file by that nobody allows any more. Serialised as
 /// `{"allowed":"01890a5d-ac96-774b-bcce-b302099a8057"}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AllowanceEnded {
-    /// The event `secret.allowed` that recorded the yes.
+    /// The event that recorded the yes, `secret.allowed` or `secret.file_allowed`.
     pub allowed: EventId,
 }
 
@@ -685,6 +720,7 @@ mod tests {
 
     const HANDLE: &str = r#"{"kind":"handle","handle":"vault:client/reports-db"}"#;
     const PATTERN: &str = r#"{"kind":"pattern","pattern":"aws-access-key","project":null}"#;
+    const ITEM: &str = "019af463-8f9b-7007-8203-040506070809";
 
     #[test]
     fn a_change_to_the_vault_keeps_the_limits_of_its_scope() {
@@ -1035,6 +1071,37 @@ mod tests {
         assert!(read(&allowed(&handle, PERSON)).is_err());
         let told = data.replace("}", r#","text":"an invented one"}"#);
         assert!(read(&allowed(&told, PERSON)).is_err());
+    }
+
+    #[test]
+    fn a_person_alone_allows_a_file_and_the_event_holds_no_path() {
+        let allowed = |data: &str, actor: &str, depth: Depth| {
+            text(EVENT, "secret.file_allowed", data, actor, depth)
+        };
+        let data = format!(r#"{{"project":"{OTHER}","answered":"{ITEM}"}}"#);
+        round_trip(&allowed(&data, PERSON, Depth::Installation));
+        // An agent, and so a session, says no such thing, and neither does nobody.
+        let agent = format!(r#"{{"kind":"agent","agent":"{AGENT}"}}"#);
+        assert_eq!(
+            read(&allowed(&data, &agent, Depth::Installation)).unwrap_err(),
+            EventError::Actor
+        );
+        assert_eq!(
+            read(&allowed(&data, "null", Depth::Installation)).unwrap_err(),
+            EventError::NoActor
+        );
+        assert!(read(&allowed(&data, PERSON, Depth::Session)).is_err());
+        // It is of one project and of one question, and names no path.
+        for wrong in [
+            data.replace(&format!(r#""{OTHER}""#), "null"),
+            data.replace(&format!(r#""{ITEM}""#), "null"),
+            format!(r#"{{"project":"{OTHER}"}}"#),
+            format!(r#"{{"answered":"{ITEM}"}}"#),
+            data.replace('}', r#","path":"/srv/shop/.env.test"}"#),
+        ] {
+            let said = read(&allowed(&wrong, PERSON, Depth::Installation));
+            assert!(said.is_err(), "{wrong}");
+        }
     }
 
     #[test]
