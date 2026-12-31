@@ -39,7 +39,7 @@ Where a harness reports this breakdown itself, the adapter uses it. Otherwise Hi
 | **stale reference**: a path, command or function that the repository held and holds no more | checked against the index and the history of the repository | no |
 | **duplicate**: the same rule in two instruction files that one session loads, or twice in one | text comparison | no |
 | **cache breaker**: a date, a counter or an id in an early layer, behind words that say that it moves | pattern | no |
-| **unused**: a skill never loaded, an MCP server whose tools were never called, a memory entry that never applied | events, of which a loaded skill and what a session was given are [not kinds yet](event.md#what-no-kind-holds-yet) | no |
+| **unused**: a skill never loaded, an MCP server whose tools were never called, a memory entry that never applied | events: what each session [was given](#the-largest-lever-is-not-the-file), what it called and what it loaded. No event says that an entry of memory applied | no |
 | **wrong owner**: the same fact in the memory of five projects, or a fact about a machine in a project's memory | comparison along the [project tree](project.md#the-project-tree) | no |
 | **contradiction** between two layers | both are read together | yes |
 | **procedure in the wrong place**: steps for one kind of task, loaded for every task | read and classify | yes |
@@ -88,6 +88,21 @@ Shortening an instruction file is the riskiest edit in a project. A line that lo
 ## The largest lever is not the file
 
 The base prompt and the built-in tools cannot be edited. Which MCP servers, skills and tools a role is given can. A reviewer that never publishes does not need the publishing connector's tool definitions in every request. Sets per [role](agent.md) usually save more than any rewording, and they carry no risk of deleting a rule.
+
+Hive counts for each role of a project what its sessions were given and none of them used, over at least 20 sessions that were given it: the servers with the number of their tools, the skills and the tools, each with the requests that carried it. It tells them and proposes nothing. A session that Hive launched says what it was given. One that the person started by hand does not, and counts for nothing here, and neither does one that made no request. A server that did not connect brought no tool, so the sessions in which it did not are not counted for it. The harness may also say what a session was given before its servers are there. Such a session counts for none of them, and what it used of them later counts all the same.
+
+Each doubt counts as a use, since a person takes a server away on the word of this count:
+
+- A worker inside the session of another uses what that one was given.
+- A server is used where one of its tools was called or one of its skills was loaded. Its name is compared by the letters and digits alone, as the harness writes it in another way in the names of its tools. A server whose name has none is told never.
+- A call or a load that names nothing which a session of the project was given counts as a use of all that it may have been: of every tool, of every server or of every skill. So does a call for a skill that no load follows, and one that reads the resources of servers without saying of which.
+- An event of a call or a load that this version of Hive cannot read counts as a use of everything.
+
+Three things it does not see. Look at them before you take a thing away:
+
+- what was used in a session that you resumed by hand under a new id, which the log holds as a session of its own
+- a prompt of a server that you named yourself, which no event holds
+- a session that began before the time over which it counts, or that does not say what it was given
 
 The evidence is on every card of the execution graph: what an agent was given, and what it used. A server whose tools were never called shows there with the price of carrying it. See [Run](run.md#inside-a-card).
 

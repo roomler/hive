@@ -35,6 +35,7 @@ pub mod objects;
 pub mod owner;
 pub mod pins;
 pub mod repeat;
+pub mod sets;
 pub mod stale;
 pub mod text;
 pub mod tracked;
