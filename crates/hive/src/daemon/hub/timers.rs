@@ -19,7 +19,7 @@ use hive_testkit::runner::home::Home;
 
 use super::testing::hub_with;
 use super::{Hub, Kept, LEAST_WAIT, NotWritten, lock};
-use crate::scheduler::{self, NotJoined};
+use crate::scheduler::{self, NotJoined, started};
 use hive_store::contract::MemoryStore;
 
 /// A hub of a home whose `limits` job asks every minute, on a clock that the test moves, and the
@@ -222,4 +222,19 @@ fn a_scheduler_stopped_over_a_due_timer_waits_a_whole_round() {
             .is_some_and(|scheduling| lock(&scheduling.scheduler).stopped())
     );
     assert_eq!(hub.schedule_wait(), LOOK_EVERY);
+}
+
+#[test]
+fn a_start_by_hand_of_a_job_that_is_off_is_told_once() {
+    let home = Home::new("hub-timers-news").unwrap_or_else(|error| panic!("{error}"));
+    let (mut hub, _clock, queue) = scheduled(&home);
+    let name = "proposals".parse().expect("a name");
+    started::leave(home.folder(), &name).expect("the mark stands");
+    let mut said = String::new();
+    for _ in 0..4 {
+        tick(&mut hub, as_given);
+        said.push_str(&queue.taken());
+    }
+    let told = said.matches("the job proposals was not started by hand");
+    assert_eq!(told.count(), 1, "{said}");
 }
