@@ -936,13 +936,43 @@ pub fn who_is_silent(silents: &Silents) -> String {
     each.collect()
 }
 
-/// What a refusal says before its words of the `sessions` in the way that Hive launched and holds no more (`hub/over.rs`): one
-/// does not go by itself as the others do, the person cannot say of it that it is over, and what ends it all the same. Nothing where
-/// there is none.
-pub fn who_was_launched(sessions: &[SessionId]) -> String {
-    let each = sessions.iter().map(|session| {
+/// A session in the way that Hive launched and of which it knows nothing that runs (`hub/over.rs`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LetGo {
+    /// The session.
+    pub session: SessionId,
+    /// Whether it goes by itself.
+    pub goes: Goes,
+}
+
+/// Whether such a session goes by itself, as the others do (`hub/let_go.rs`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Goes {
+    /// It does: its home shows that Hive let it go.
+    ByItself,
+    /// Not before the next start of the daemon, which ends it: its files say that nothing of it runs, and the part of the
+    /// launches holds it in its memory until then.
+    AtTheNextStart,
+    /// It does not: its home does not show that nothing of it runs.
+    Never,
+}
+
+/// What a refusal says before its words of the `sessions` in the way that Hive launched and of which it knows nothing that runs: the person
+/// cannot say of one that it is over, whether it goes by itself, and what ends it all the same. Nothing where there is none. Whether the log
+/// shows of one that it went on after an end is not asked for the words, which say what follows then.
+pub fn who_was_launched(sessions: &[LetGo]) -> String {
+    let each = sessions.iter().map(|LetGo { session, goes }| {
+        let holds = match goes {
+            Goes::AtTheNextStart => "still holds it in its memory",
+            Goes::ByItself | Goes::Never => "holds it no more",
+        };
+        let goes = match goes {
+            Goes::ByItself => "It goes by itself, whatever is said of others below, a day after its last event at the earliest, and after a start of the daemon not within its first hour. It does not where the log says that it ended and went on, or may have. To end it then, or sooner, end it where it is open, or",
+            Goes::AtTheNextStart => "It does not go by itself while the daemon runs, whatever is said of others below. The next start of the daemon ends it: hive daemon restart. Where it is open nowhere, you can also",
+            Goes::Never => "It does not go by itself, whatever is said of others below, since Hive cannot tell from its home that nothing of it runs. Where it is open nowhere,",
+        };
         format!(
-            "The session {session} is in the way. Hive launched it and holds it no more: it does not go by itself, whatever is said of others below, and nobody can say of it that it is over. Where it is open nowhere, take it up once more and end it, so that its harness says the end. "
+            "The session {session} is in the way. Hive launched it and {holds}, and nobody can say of it that it is over. {goes} take it up once more and end it, so that its harness says the end. "
         )
     });
     each.collect()

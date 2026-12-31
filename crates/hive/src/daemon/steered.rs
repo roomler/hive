@@ -446,8 +446,10 @@ impl ByTheLog {
     /// - each that it holds, whatever the log says: the record of a stop is the end of a session in the log, and
     ///   what runs of it is ended after that;
     /// - each that never ended by the log. The daemon holds a launch only once it looked at the program and the
-    ///   profile, and it lets go of no session that has no end: where it holds one of these no more, its folder was
-    ///   taken away, and it may run all the same;
+    ///   profile, and it lets go of a session that has no end in two cases alone: where somebody took it up by hand while
+    ///   it held it still, and the log holds its resume then, and where the launch was cut before the keeper of the
+    ///   session started, so that no harness of it ever ran. So where it holds one of these no more, one of the two was so, or
+    ///   the log lost its end, or its folder was taken away, and it may run all the same;
     /// - each that ended and goes on again, where the daemon does not say what it holds. Where it does, and does
     ///   not hold this one, somebody took it up by hand, and nothing that is said through Hive reaches it, with
     ///   steer on either.

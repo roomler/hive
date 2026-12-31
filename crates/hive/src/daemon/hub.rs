@@ -557,6 +557,8 @@ pub struct Hub<S: Store> {
     /// What the hub keeps of the sessions that nothing sees (`unseen.rs`), which the tick of the
     /// ends reads after the quiet ones.
     unseen: Unseen,
+    /// Those of them that Hive launched (`hub/let_go.rs`), which that tick asks about beside the lock.
+    launched: let_go::DueLaunched,
     /// How far the search of what passed unchecked came, or `None` while none runs (`hub/search.rs`).
     pass: Option<Pass>,
     /// The records of the live processes of each harness that the last look of its importer read
@@ -2771,6 +2773,7 @@ where
             watch: Arc::new(Mutex::new(watch)),
             quiet: Quiet::default(),
             unseen: Unseen::default(),
+            launched: let_go::DueLaunched::default(),
             pass: None,
             records: BTreeMap::new(),
             records_skipped: BTreeSet::new(),
@@ -8076,7 +8079,8 @@ where
     /// budget of the job lets it ([`Spent`]), and the next ticks the rest (`quiet.rs`, The end). After the quiet sessions,
     /// within the same budget, it ends each session that nothing sees once its last event and the
     /// last take of it lie a day before the clock, or an hour after the start for the sessions of the log, after the
-    /// first whole look of each importer that runs ([`judged`], `unseen.rs`). It forgets each quiet session whose end the tree holds, and
+    /// first whole look of each importer that runs ([`judged`], `unseen.rs`). Such a one that Hive launched it ends not
+    /// here: it keeps it for what the tick asks next, beside the lock ([`Hub::asks_of_the_launched`]). It forgets each quiet session whose end the tree holds, and
     /// keeps one whose start it does not hold yet. It gives the job, with each session to end, the
     /// last time that the session showed life as the tree of the projections holds it
     /// (`Tree::lost_at`). The job of the writer reads the tree as the writer sees it and the watch
@@ -8088,7 +8092,7 @@ where
     /// otherwise it is the wait for the job, which the caller hands back to [`Hub::lost_quiet`].
     pub fn lose_quiet(&mut self) -> Option<Waiting> {
         let now = self.clock.now();
-        let (lose, ended) = {
+        let (lose, ended, launched) = {
             let followers = self
                 .followers
                 .lock()
@@ -8106,6 +8110,7 @@ where
             let watch = lock(&self.watch);
             let mut lose = Vec::new();
             let mut ended = Vec::new();
+            let mut launched = Vec::new();
             for Due {
                 harness,
                 session: id,
@@ -8142,6 +8147,7 @@ where
                     match judged(tree, (unended, read), quiet, &watch, session, now) {
                         Fate::LetGo => self.unseen.let_go(session),
                         Fate::Held => {}
+                        Fate::Launched(at) => launched.push((session, at)),
                         Fate::Ends(at) => {
                             if !ending.contains(&session) {
                                 lose.push((session, at));
@@ -8150,11 +8156,18 @@ where
                     }
                 }
             }
-            (lose, ended)
+            (lose, ended, launched)
         };
         for (harness, id) in ended {
             self.quiet.forget(&harness, &id);
         }
+        self.launched.found = launched;
+        self.lose(lose)
+    }
+
+    /// Hands the writer the job that ends each session of `lose` as lost at its last sign of life, which stands beside it
+    /// ([`Hub::lose_quiet`]). `None` where there is none, or where the keeper takes no job now.
+    fn lose(&mut self, lose: Vec<(SessionId, Timestamp)>) -> Option<Waiting> {
         if lose.is_empty() {
             return None;
         }
@@ -9403,10 +9416,10 @@ fn settled(followers: &Followers) {
 
 /// What the tick makes of a session that came due among those that nothing sees (`unseen.rs`):
 /// it lets it go where it ended, where an event of it came after the change up to which the tick
-/// read (`read`), where the tree holds no session of it or an end of it, or where Hive launched it;
+/// read (`read`), or where the tree holds no session of it or an end of it;
 /// it holds it where a harness may still wait in it by the watch, where its last event lies within the day before `now`, or
 /// where a look of the importer read on in its transcripts within the day; and otherwise it ends
-/// it at its last event.
+/// it at its last event, or has the launches and the log asked first where Hive launched it.
 fn judged(
     tree: &Tree,
     (unended, read): (&Unended, Option<NonZeroU64>),
@@ -9418,7 +9431,7 @@ fn judged(
     let taken_since = unended
         .last(session)
         .is_none_or(|last| read.is_none_or(|read| last > read));
-    if taken_since || done(tree, session) || tree.launched(session) {
+    if taken_since || done(tree, session) {
         return Fate::LetGo;
     }
     let last = tree.lost_at(session);
@@ -9437,7 +9450,13 @@ fn judged(
             quiet.moved_since(harness.as_str(), id.as_str(), since)
         });
     match last {
-        Some(at) if !watch.may_wait(session) && held_past(last, now) && !moved => Fate::Ends(at),
+        Some(at) if !watch.may_wait(session) && held_past(last, now) && !moved => {
+            if tree.launched(session) {
+                Fate::Launched(at)
+            } else {
+                Fate::Ends(at)
+            }
+        }
         _ => Fate::Held,
     }
 }
@@ -10498,6 +10517,7 @@ pub(crate) mod testing {
 
 mod fold;
 mod follow;
+mod let_go;
 pub mod over;
 pub mod search;
 mod spawned;

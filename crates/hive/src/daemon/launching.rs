@@ -396,6 +396,17 @@ fn gone(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
+/// Hive's id of the session whose folder has the name `name`, the harness's id of it.
+fn session_named(name: &str) -> Option<SessionId> {
+    let id = ExternalId::from_reported(name).ok()?;
+    Some(SessionId::derived(&harness(), None, &id))
+}
+
+/// Hive's id of the session whose folder is `folder`.
+fn session_in(folder: &Path) -> Option<SessionId> {
+    session_named(folder.file_name()?.to_str()?)
+}
+
 /// Whether nothing runs any more of the session in `folder`, whose keeper held it: as it ends, the keeper takes away
 /// the record of the tree once no process of the tree runs, and then its own reach. The file for the errors of the
 /// harness stands behind the reach and before the harness starts, so where it is missing the keeper did not come to
@@ -456,19 +467,9 @@ impl Launches for OfThisHome {
     /// ([`is_over`]): where that does not say so, something may. Where the folder of the sessions did not list, or the
     /// part does not run, nobody knows which run.
     fn held(&self) -> Option<BTreeSet<SessionId>> {
-        let place = self.place.upgrade().filter(|_| self.listed)?;
-        let mut held: BTreeSet<SessionId> = {
-            let place = place.lock().unwrap_or_else(PoisonError::into_inner);
-            place.held.as_ref()?.launched.held().into_iter().collect()
-        };
-        let session = |name: &str| {
-            let id = ExternalId::from_reported(name).ok()?;
-            Some(SessionId::derived(&harness(), None, &id))
-        };
-        held.extend(self.unread.iter().filter_map(|name| session(name)));
+        let mut held = self.holds()?;
         for folder in folders_in(&self.sessions).unwrap_or_default() {
-            if let Some(session) =
-                (folder.file_name().and_then(|name| name.to_str())).and_then(session)
+            if let Some(session) = session_in(&folder)
                 && held.contains(&session)
                 && is_over(&folder)
             {
@@ -476,6 +477,14 @@ impl Launches for OfThisHome {
             }
         }
         Some(held)
+    }
+
+    fn holds(&self) -> Option<BTreeSet<SessionId>> {
+        let place = self.place.upgrade().filter(|_| self.listed)?;
+        let place = place.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = place.held.as_ref()?.launched.held().into_iter();
+        let unread = self.unread.iter().filter_map(|name| session_named(name));
+        Some(held.chain(unread).collect())
     }
 
     fn beginning(&self) -> BTreeMap<SessionId, Begins> {
@@ -489,6 +498,22 @@ impl Launches for OfThisHome {
 
     fn are_kept(&self) -> bool {
         !gone(&self.sessions)
+    }
+
+    /// The part takes the record away last, so a folder that holds it is that of a session that it did not let go. The
+    /// folder itself is asked for at the end: in one that is away, as behind a link to a drive that went, nothing is
+    /// found either.
+    fn nothing_kept_of(&self, sessions: &BTreeSet<SessionId>) -> BTreeSet<SessionId> {
+        let keeps_nothing = |folder: &Path| {
+            let is_gone = |name: &&str| gone(&folder.join(name));
+            [REACH, TREE, KEPT].iter().all(is_gone) && folder.is_dir()
+        };
+        let folders = folders_in(&self.sessions).unwrap_or_default();
+        (folders.iter())
+            .filter_map(|folder| Some((session_in(folder)?, folder)))
+            .filter(|(session, folder)| sessions.contains(session) && keeps_nothing(folder))
+            .map(|(session, _)| session)
+            .collect()
     }
 }
 
@@ -878,6 +903,62 @@ mod tests {
             assert_eq!(launches.version(HARNESS, SESSION), None, "{when}");
             assert!(!launches.any(), "{when}");
         }
+    }
+
+    /// The home keeps nothing of a session that Hive let go: its folder is there, with neither the record of its launch, nor a
+    /// reach, nor the record of a tree. A folder that is away says nothing of it, and neither does one that no longer lists.
+    #[test]
+    fn a_home_keeps_nothing_of_a_session_whose_folder_is_there_and_holds_no_record_of_it() {
+        const LOOK: &str = "look at nothing_kept_of in launching.rs";
+        let session = SessionId::derived(
+            &harness(),
+            None,
+            &ExternalId::from_reported(SESSION).expect("an id"),
+        );
+        let home = Home::new("launching-keeps-nothing").expect("a folder");
+        let mut of_home = OfThisHome::kept_in(home.folder());
+        // As the part tells it once it runs.
+        of_home.sessions = home.folder().join(SESSIONS);
+        let of = |session| of_home.nothing_kept_of(&BTreeSet::from([session]));
+        let nothing = || of(session) == BTreeSet::from([session]);
+        assert!(!nothing(), "no folder of the sessions: {LOOK}");
+        let folder = kept(&home, SESSION, "2.1.4");
+        for name in [KEPT, REACH, TREE] {
+            std::fs::write(folder.join(name), "{").expect("a file of the session");
+            assert!(!nothing(), "{name} is there: {LOOK}");
+            std::fs::remove_file(folder.join(name)).expect("it goes");
+        }
+        std::fs::write(folder.join(ERRORS), "").expect("what stays in the folder");
+        assert!(nothing(), "Hive let it go: {LOOK}");
+        let another = SessionId::new(Timestamp::MIN, [3; RANDOM_BYTES]);
+        assert_eq!(of(another), BTreeSet::new(), "no folder of it: {LOOK}");
+        let (sessions, aside) = (home.folder().join(SESSIONS), home.folder().join("aside"));
+        std::fs::rename(&sessions, &aside).expect("the folder of the sessions goes");
+        assert!(!nothing(), "the folder of the sessions is away: {LOOK}");
+        a_file_in_its_place(&home);
+        assert!(!nothing(), "it does not list: {LOOK}");
+    }
+
+    /// The folder of a session is a link, as to another drive. Where that is away nothing is found behind it, and that says
+    /// nothing of the session.
+    #[test]
+    fn a_home_says_nothing_of_a_session_whose_folder_is_a_link_to_one_that_is_away() {
+        const LOOK: &str = "look at nothing_kept_of in launching.rs";
+        let id = ExternalId::from_reported(SESSION).expect("an id");
+        let sessions = BTreeSet::from([SessionId::derived(&harness(), None, &id)]);
+        let home = Home::new("launching-link-away").expect("a folder");
+        let mut of_home = OfThisHome::kept_in(home.folder());
+        of_home.sessions = home.folder().join(SESSIONS);
+        std::fs::create_dir(&of_home.sessions).expect("the folder of the sessions");
+        let (there, away) = (home.folder().join("drive"), home.folder().join("away"));
+        std::fs::create_dir(&there).expect("the folder on the other drive");
+        crate::daemon::placing::world::links(&there, &of_home.sessions.join(SESSION));
+        let nothing = || of_home.nothing_kept_of(&sessions);
+        assert_eq!(nothing(), sessions, "the drive is there: {LOOK}");
+        std::fs::rename(&there, &away).expect("the drive goes");
+        let listed = folders_in(&of_home.sessions).expect("the folder lists");
+        assert_eq!(listed.len(), 1, "the premise: the link is there");
+        assert_eq!(nothing(), BTreeSet::new(), "the drive is away: {LOOK}");
     }
 
     /// Where the folder of the sessions does not list, the part stays off and says so, and the rules are asked of
@@ -1454,6 +1535,8 @@ mod tests {
         for (folder, stays) in [(&folder, vec![unread]), (&other, vec![])] {
             std::fs::remove_file(folder.join(TREE)).expect("no tree runs");
             assert_eq!(launches.held(), Some(stays.into_iter().collect()));
+            // Its memory holds both until its next start, whatever the files say.
+            assert_eq!(launches.holds(), Some(BTreeSet::from([unread, ended])));
         }
         // A keeper that is gone took nothing away, and neither did one that did not start the harness yet.
         std::fs::write(folder.join(REACH), "{}").expect("the reach of a keeper");
@@ -1468,6 +1551,7 @@ mod tests {
         std::fs::rename(&aside, &sessions).expect("it is brought back");
         part.stop();
         assert_eq!(launches.held(), None, "the part stopped");
+        assert_eq!(launches.holds(), None, "the part stopped");
         assert!(launches.beginning().is_empty(), "nobody says it");
     }
 

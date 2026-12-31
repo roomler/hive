@@ -46,11 +46,13 @@ impl Processes for UnderAKeeper {
     }
 }
 
-/// The sessions that the part of the launches holds, as the test says them, or `None` where it does not say, and those whose
-/// launch is under way.
+/// The sessions that the part of the launches holds, as the test says them, or `None` where it does not say, those whose
+/// launch is under way, whether the home keeps nothing of any other, and those that the part holds in its memory alone.
 pub(super) struct Holds(
     Mutex<Option<BTreeSet<SessionId>>>,
     Mutex<BTreeMap<SessionId, Begins>>,
+    AtomicBool,
+    Mutex<BTreeSet<SessionId>>,
 );
 
 impl Launches for Holds {
@@ -62,8 +64,18 @@ impl Launches for Holds {
         self.0.lock().expect("the launches of the test").clone()
     }
 
+    fn holds(&self) -> Option<BTreeSet<SessionId>> {
+        let in_memory = self.3.lock().expect("the launches of the test").clone();
+        Some(self.held()?.into_iter().chain(in_memory).collect())
+    }
+
     fn beginning(&self) -> BTreeMap<SessionId, Begins> {
         self.1.lock().expect("the launches of the test").clone()
+    }
+
+    fn nothing_kept_of(&self, sessions: &BTreeSet<SessionId>) -> BTreeSet<SessionId> {
+        let keeps_nothing = self.2.load(Ordering::SeqCst);
+        sessions.iter().copied().filter(|_| keeps_nothing).collect()
     }
 }
 
@@ -72,7 +84,12 @@ pub(super) fn over(home: &Home) -> (Hubbed, Arc<Holds>) {
     let (mut hubbed, _) = hubbed(true, None);
     hubbed.hub.home = Some(home.folder().to_path_buf());
     hubbed.hub.watch_with(Arc::new(UnderAKeeper));
-    let holds = Arc::new(Holds(Mutex::new(None), Mutex::default()));
+    let holds = Arc::new(Holds(
+        Mutex::new(None),
+        Mutex::default(),
+        AtomicBool::new(false),
+        Mutex::default(),
+    ));
     hubbed
         .hub
         .launched_by(Arc::clone(&holds) as Arc<dyn Launches>);
@@ -89,9 +106,11 @@ pub(super) fn held(home: &Home, holds: &Holds, session: SessionId) -> [u32; 2] {
 }
 
 /// A session that Hive launched, that its part holds no more and of which the log holds no end, as where the log lost that:
-/// it is in the way as any other. Nobody can say of it that it is over, so the refusal says what ends it, and names no command
-/// that does not take it. It says that first, since the words on every session do not hold for this one. Of one that the part holds
-/// or just starts, or whose process is known, and while the part does not say what it holds, nothing of that is said.
+/// it is in the way as any other. Nobody can say of it that it is over, so the refusal says when it goes by itself, or that it
+/// does not where its home does not show that nothing of it runs, and what ends it. Of one that the part holds in its memory
+/// alone it says that, and that the next start of the daemon ends it. It names no command that does not take it. It
+/// says that first, since the words on every session do not hold for this one. Of one that the part holds or just starts, or whose
+/// process is known, and while the part does not say what it holds, nothing of that is said.
 #[test]
 fn a_launched_session_that_is_let_go_is_said_with_what_ends_it() {
     let home = Home::new("launched-let-go").expect("a home");
@@ -106,29 +125,38 @@ fn a_launched_session_that_is_let_go_is_said_with_what_ends_it() {
         words
     };
     let over = format!("with hive steer over {session}.");
-    let ends = format!(
-        "The session {session} is in the way. Hive launched it and holds it no more: it does not go by itself, whatever is said of others below, and nobody can say of it that it is over. Where it is open nowhere, take it up once more and end it, so that its harness says the end. The daemon does not know which process runs the session {session}, "
+    let says = |goes: &str| {
+        format!(
+            "\"message\":\"The session {session} is in the way. Hive launched it and holds it no more, and nobody can say of it that it is over. {goes} take it up once more and end it, so that its harness says the end. The daemon does not know which process runs the session {session}, "
+        )
+    };
+    let waits = says(
+        "It goes by itself, whatever is said of others below, a day after its last event at the earliest, and after a start of the daemon not within its first hour. It does not where the log says that it ended and went on, or may have. To end it then, or sooner, end it where it is open, or",
+    );
+    let stays = says(
+        "It does not go by itself, whatever is said of others below, since Hive cannot tell from its home that nothing of it runs. Where it is open nowhere,",
     );
     let before = words(&hubbed);
     assert!(
-        before.contains(&over) && !before.contains(&ends),
+        before.contains(&over) && !before.contains("Hive launched it"),
         "one of the person: {before}"
     );
     let launch = super::launch_of(&started, hubbed.hub.clock.now());
     hubbed.hub.grow(vec![launch]).expect("the log grows");
-    for (holds_now, is_said) in [
-        (None, false),
-        (Some(BTreeSet::from([session])), false),
-        (Some(BTreeSet::new()), true),
+    for (holds_now, keeps_nothing, is_said) in [
+        (None, true, None),
+        (Some(BTreeSet::from([session])), true, None),
+        (Some(BTreeSet::new()), true, Some(&waits)),
+        (Some(BTreeSet::new()), false, Some(&stays)),
     ] {
         *holds.0.lock().expect("the launches of the test") = holds_now;
+        holds.2.store(keeps_nothing, Ordering::SeqCst);
         let after = words(&hubbed);
-        assert_eq!(
-            after.contains(&format!("\"message\":\"{ends}")),
-            is_said,
-            "{after}"
-        );
-        assert_eq!(after.contains("Hive launched it"), is_said, "{after}");
+        for one in [&waits, &stays] {
+            assert_eq!(after.contains(one), is_said == Some(one), "{after}");
+        }
+        let is_named = after.contains("Hive launched it");
+        assert_eq!(is_named, is_said.is_some(), "{after}");
         assert!(!after.contains(&over), "{after}");
     }
     let begins = |now: &[SessionId]| {
@@ -142,14 +170,24 @@ fn a_launched_session_that_is_let_go_is_said_with_what_ends_it() {
         "it just starts: {after}"
     );
     begins(&[]);
-    assert_eq!(hubbed.hub.launched_and_let_go(&[session]), [session]);
+    // Its files say that it is over, and the part holds it until its next start.
+    *holds.3.lock().expect("the launches of the test") = BTreeSet::from([session]);
+    holds.2.store(true, Ordering::SeqCst);
+    let after = words(&hubbed);
+    let restart = format!(
+        "\"message\":\"The session {session} is in the way. Hive launched it and still holds it in its memory, and nobody can say of it that it is over. It does not go by itself while the daemon runs, whatever is said of others below. The next start of the daemon ends it: hive daemon restart. Where it is open nowhere, you can also take it up once more and end it, so that its harness says the end. The daemon does not know which process runs the session {session}, "
+    );
+    assert!(after.contains(&restart), "{after}");
+    assert!(!after.contains(&over), "{after}");
+    holds.3.lock().expect("the launches of the test").clear();
+    let let_go = |hubbed: &Hubbed| {
+        let let_go = hubbed.hub.launched_and_let_go(&[session]).into_iter();
+        let_go.map(|one| one.session).collect::<Vec<_>>()
+    };
+    assert_eq!(let_go(&hubbed), [session]);
     let call = r#","tool_name":"Read","tool_use_id":"toolu_02","tool_input":{}"#;
     post_by(&mut hubbed, 40, 5, "PreToolUse", call, Some("41"));
-    assert_eq!(
-        hubbed.hub.launched_and_let_go(&[session]),
-        [],
-        "its process is known"
-    );
+    assert_eq!(let_go(&hubbed), [], "its process is known");
 }
 
 /// The requests that the hub asks about with the token of `api.json`, by the method and the path of each.
