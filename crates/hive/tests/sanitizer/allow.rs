@@ -1,6 +1,6 @@
-//! `hive sanitize --allow` as a command that a session runs, over the program and the processes of the system.
+//! `hive sanitize --allow` and `--allow-file` as a command that a session runs, over the program and the processes of the system.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use hive::daemon::command::START_IN_SESSION;
@@ -52,11 +52,16 @@ fn nothing_is_allowed_by_a_command_of_a_session() {
     std::fs::write(&notes, format!("a {planted}\n")).expect("a file");
     let harness = Harness::start(other.folder());
     let names = format!("it belongs to the process {},", harness.0.id());
-    let is_refused = |let_through: &str| {
+    let settings = home.folder().join(".env.test");
+    std::fs::write(&settings, "PORT=1\n").expect("a file");
+    let of_a_text = (&notes, &["--allow", "1:3", "--note", "a test"][..]);
+    let words = ["--allow-file", "--project", "shop", "--note", "a test"];
+    let of_a_file = (&settings, &words[..]);
+    let is_refused = |(file, words): (&PathBuf, &[&str]), let_through: &str| {
         let ran = Command::new(hive())
             .arg("sanitize")
-            .arg(&notes)
-            .args(["--allow", "1:3", "--note", "a test"])
+            .arg(file)
+            .args(words)
             .env(HOME_VAR, home.folder())
             .env("CLAUDE_PID", harness.0.id().to_string())
             .env(START_IN_SESSION, let_through)
@@ -69,7 +74,37 @@ fn nothing_is_allowed_by_a_command_of_a_session() {
         words.contains(&names)
     };
     // The system may name the program that started the harness until it runs its own.
-    assert!((0..100).any(|_| is_refused("")), "{names}");
-    assert!(is_refused("1"), "{names}");
+    assert!((0..100).any(|_| is_refused(of_a_text, "")), "{names}");
+    for what in [of_a_text, of_a_file] {
+        assert!(is_refused(what, "") && is_refused(what, "1"), "{names}");
+    }
     assert!(!home.folder().join("sanitizer.toml").exists());
+}
+
+/// The words that allow a file go together. Without the project and the note nothing is allowed, and the file is not searched
+/// and printed in the place of that, as the command does without any of these words.
+#[test]
+fn the_words_that_allow_a_file_go_together() {
+    let home = Home::new("allow-words").expect("a home");
+    let settings = home.folder().join(".env.test");
+    std::fs::write(&settings, "PORT=1\n").expect("a file");
+    for words in [
+        &["--allow-file"][..],
+        &["--allow-file", "--project", "shop"],
+        &["--allow-file", "--note", "a test"],
+    ] {
+        let ran = Command::new(hive())
+            .arg("sanitize")
+            .arg(&settings)
+            .args(words)
+            .env(HOME_VAR, home.folder())
+            .stdin(Stdio::null())
+            .output()
+            .expect("the command runs");
+        let said = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(ran.status.code(), Some(1), "{words:?}: {said}");
+        assert!(ran.stdout.is_empty(), "{words:?}");
+        let why = "--allow-file goes with --project and --note";
+        assert!(said.contains(why), "{words:?}: {said}");
+    }
 }

@@ -37,17 +37,22 @@ use hive_core::clock::{Clock, Entropy};
 use hive_core::handle::PatternName;
 use hive_registry::file::Memory;
 use hive_registry::kinds::sanitizer::{FILE, InForce, NOTE};
+use hive_rules::sanitizer::denied::AllowedPath;
 use hive_rules::sanitizer::{Finder as _, Masked, mask};
 use hive_tui::actions::rules::Line;
 use hive_vault::deliver::SHORTEST;
 use hive_vault::folder::Files as _;
 
+use super::allow_file::Project;
+use super::yes::Yeses;
 use crate::cli::answer::show::{Fit, Rows};
 use crate::cli::answer::terminal::Terminal;
+use crate::cli::out::text::printable;
 use crate::cli::steer::rules::ask::{Asking, LEAST, Not};
 use crate::cli::steer::rules::{digits_of, laid_out};
 use crate::cli::words::Call;
 use crate::sanitizer::allowed::AllowKey;
+use crate::sanitizer::place::Given;
 use crate::sanitizer::{HomeSanitizer, Known, Values, file_of};
 use crate::vault::files::HomeFiles;
 
@@ -82,7 +87,32 @@ pub(super) struct Here<'a> {
     pub clock: &'a dyn Clock,
     /// What the digits and the key are drawn from.
     pub entropy: &'a dyn Entropy,
+    /// The project of the home that a word names, or why there is none.
+    pub projects: &'a dyn Fn(&str) -> Result<Project, String>,
+    /// Whether a session of a project could be given a file where it lies.
+    pub place: &'a dyn Fn(&AllowedPath, &Project) -> Given,
+    /// What the daemon says of the yeses to the entries that stand, or `None` where none said it.
+    pub yeses: Option<&'a Yeses>,
+    /// The home that the person has where nothing names another.
+    pub default_home: Option<&'a Path>,
 }
+
+impl Here<'_> {
+    /// What names `home` before the question where it is not the default one, and nothing where it is.
+    fn names(&self, home: &Path) -> Vec<Line> {
+        if self.default_home == Some(home) {
+            return Vec::new();
+        }
+        vec![
+            Line::Says("This goes to the Hive of another home than your default one:".to_owned()),
+            Line::Says(printable(&home.to_string_lossy()).into_owned()),
+            Line::Gap,
+        ]
+    }
+}
+
+/// When the question about an entry comes to the inbox.
+pub(super) const COMES: &str = "The question comes within about a minute where the setting steer is on, and `hive inbox` shows it. Where others wait before it, it comes later, and the log of the daemon says so.";
 
 /// Allows what `asked` names, once the person said so at the terminal, and gives the words for what came of it.
 pub(super) fn allow(
@@ -100,47 +130,26 @@ pub(super) fn allow(
         )
     })?;
     let found = found(asked, at, sanitizer, &values)?;
-    let note = asked.note.trim();
-    if note.is_empty() || note.len() > NOTE || note.chars().any(char::is_control) {
-        return Err(format!(
-            "give a note with --note that says what the text is, in one line of {NOTE} bytes at the most"
-        ));
-    }
+    let note = noted(asked.note, &values)?;
     let holds_it = |(_, at): &(PatternName, Range<usize>)| {
         let part = asked.part(at);
         note.as_bytes().windows(part.len()).any(|one| one == part)
     };
-    let is_clean = matches!(mask(note.as_bytes(), &*values), Masked::Clean);
-    if !is_clean || found.iter().any(holds_it) {
-        return Err(
-            "the note holds the text itself, or a secret, and it stands in the file as it is"
-                .to_owned(),
-        );
+    if found.iter().any(holds_it) {
+        return Err(IN_THE_NOTE.to_owned());
     }
-    let file = call.home.join(FILE);
-    let before = read(&file)?;
+    let before = read(&call.home.join(FILE))?;
     asks(call, here, &question(asked, &found))?;
-    let no_key = |why: io::Error| {
-        format!(
-            "nothing was allowed, since the key by which Hive knows such a text cannot be read or made: {why}"
-        )
-    };
-    let had_a_key = AllowKey::of(call.home).map_err(no_key)?.is_some();
-    let key = AllowKey::made(call.home, here.entropy).map_err(no_key)?;
-    let mut text = before.clone();
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
+    let (key, had_a_key) = with_the_key(call.home, here)?;
     let (time, note) = (here.clock.now(), serde_json::Value::from(note));
-    for (pattern, at) in &found {
+    let entries = found.iter().map(|(pattern, at)| {
         let print = key.print(pattern, asked.part(at));
         // A text in JSON is one of TOML, where it holds no sign of control.
-        let entry = format!(
+        format!(
             "[[allow]]\npattern = \"{pattern}\"\nprint = \"{print}\"\nat = \"{time}\"\nnote = {note}\n"
-        );
-        text.push_str(if text.is_empty() { "" } else { "\n" });
-        text.push_str(&entry);
-    }
+        )
+    });
+    let text = with(&before, &entries.collect::<Vec<_>>());
     // The file is read with the entries before it is written, and the text is searched by it.
     let force = of_text(&text)?;
     let stood = of_text(&before)?.adds.allowed.len();
@@ -163,13 +172,7 @@ pub(super) fn allow(
             asked.name
         ));
     }
-    if read(&file)? != before {
-        return Err(format!(
-            "nothing was allowed: {FILE} changed while you were asked. Run the command again"
-        ));
-    }
-    let place = fs::canonicalize(&file).unwrap_or(file);
-    (HomeFiles.write(&place, text.as_bytes())).map_err(|error| format!("{FILE}: {error}"))?;
+    put(call.home, &before, &text)?;
     let (stands, goes) = if found.len() == 1 {
         ("Its entry stands", "it goes")
     } else {
@@ -178,9 +181,9 @@ pub(super) fn allow(
     let mut said = format!(
         "Allowed. {stands} at the end of {FILE} in the home, and the text is looked for again once {goes} from there."
     );
-    said.push_str(
-        " In its sessions and in what it stores Hive holds the text until you say yes to the question about it in the inbox. The question comes within about a minute where the setting steer is on, and `hive inbox` shows it. Where others wait before it, it comes later, and the log of the daemon says so.",
-    );
+    said.push_str(&format!(
+        " In its sessions and in what it stores Hive holds the text until you say yes to the question about it in the inbox. {COMES}"
+    ));
     // It is said here alone: whoever reads another code in the inbox reads of an entry that they did not make.
     said.push_str(&match codes.as_slice() {
         [code] => format!(
@@ -191,17 +194,85 @@ pub(super) fn allow(
             codes.join(" and ")
         ),
     });
-    if stood > 0 && !had_a_key {
-        said.push_str(&format!(
-            " The key of the home was not there, so a new one was drawn. The {stood} that the file allowed before were known by the old one, and none of them passes any more: take their entries out, and allow the texts again where you still need them."
+    said.push_str(&anew(had_a_key, &before)?);
+    Ok(said)
+}
+
+/// What is said where the home had no key, so that one was drawn: what the file allowed `before` was known by the old one.
+/// It is empty where there was one, and where nothing was allowed.
+pub(super) fn anew(had_a_key: bool, before: &str) -> Result<String, String> {
+    let adds = of_text(before)?.adds;
+    let stood = adds.allowed.len() + adds.files.len();
+    Ok(if had_a_key || stood == 0 {
+        String::new()
+    } else {
+        format!(
+            " The key of the home was not there, so a new one was drawn. The {stood} that the file allowed before were known by the old one, and none of them passes any more: take their entries out, and allow the texts and files again where you still need them."
+        )
+    })
+}
+
+/// Why a note does not hold.
+const IN_THE_NOTE: &str =
+    "the note holds the text itself, or a secret, and it stands in the file as it is";
+
+/// The words of `note`, which stand in the file as they are, so no secret is among them.
+pub(super) fn noted<'a>(note: &'a str, values: &Values) -> Result<&'a str, String> {
+    let note = note.trim();
+    if note.is_empty() || note.len() > NOTE || note.chars().any(char::is_control) {
+        return Err(format!(
+            "give a note with --note that says what it is, in one line of {NOTE} bytes at the most"
         ));
     }
-    Ok(said)
+    match mask(note.as_bytes(), values) {
+        Masked::Clean => Ok(note),
+        _ => Err(IN_THE_NOTE.to_owned()),
+    }
+}
+
+/// What is said where the home has no key and none can be made.
+fn no_key(why: io::Error) -> String {
+    format!(
+        "nothing was allowed, since the key by which Hive knows what you allow cannot be read or made: {why}"
+    )
+}
+
+/// The key of `home`, which is drawn where it has none, and whether it had one.
+pub(super) fn with_the_key(home: &Path, here: &Here<'_>) -> Result<(AllowKey, bool), String> {
+    let had_a_key = AllowKey::of(home).map_err(no_key)?.is_some();
+    let key = AllowKey::made(home, here.entropy).map_err(no_key)?;
+    Ok((key, had_a_key))
+}
+
+/// The text `before` of the file, with `entries` at its end.
+pub(super) fn with(before: &str, entries: &[String]) -> String {
+    let mut text = before.to_owned();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for entry in entries {
+        text.push_str(if text.is_empty() { "" } else { "\n" });
+        text.push_str(entry);
+    }
+    text
+}
+
+/// Writes `text` into the file of `home`, where that holds `before` still.
+pub(super) fn put(home: &Path, before: &str, text: &str) -> Result<(), String> {
+    let file = home.join(FILE);
+    if read(&file)? != before {
+        return Err(format!(
+            "nothing was allowed: {FILE} changed while you were asked. Run the command again"
+        ));
+    }
+    let place = fs::canonicalize(&file).unwrap_or(file);
+    (HomeFiles.write(&place, text.as_bytes()))
+        .map_err(|error| format!("nothing was allowed: {FILE} cannot be written: {error}"))
 }
 
 /// What `sanitizer` looks for, where all of it is known: a value of the vault must be known as one before
 /// anything is allowed.
-fn now(sanitizer: &HomeSanitizer) -> Result<Arc<Values>, String> {
+pub(super) fn now(sanitizer: &HomeSanitizer) -> Result<Arc<Values>, String> {
     match sanitizer.known() {
         Known::Now(values) => Ok(values),
         Known::Before { why, .. } => Err(format!(
@@ -212,16 +283,18 @@ fn now(sanitizer: &HomeSanitizer) -> Result<Arc<Values>, String> {
 }
 
 /// The text of `file`, which is empty where there is none.
-fn read(file: &Path) -> Result<String, String> {
+pub(super) fn read(file: &Path) -> Result<String, String> {
     match fs::read_to_string(file) {
         Ok(text) => Ok(text),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(format!("{FILE}: {error}")),
+        Err(error) => Err(format!(
+            "nothing was allowed: {FILE} cannot be read: {error}"
+        )),
     }
 }
 
 /// What the file of the home adds where its text is `text`, or that it does not read.
-fn of_text(text: &str) -> Result<InForce, String> {
+pub(super) fn of_text(text: &str) -> Result<InForce, String> {
     let home = Path::new("home");
     let memory = Memory::new();
     memory.write(&home.join(FILE), text.as_bytes());
@@ -318,15 +391,19 @@ fn question(asked: &Asked<'_>, found: &[(PatternName, Range<usize>)]) -> Vec<Lin
     lines
 }
 
-/// Shows `lines` and asks for the digits that are drawn for them.
-fn asks(call: &mut Call<'_, '_>, here: &Here<'_>, lines: &[Line]) -> Result<(), String> {
+/// Shows `lines` and asks for the digits that are drawn for them. Where the home has a key that does not read, no digits help, so
+/// nobody is asked for them.
+pub(super) fn asks(call: &mut Call<'_, '_>, here: &Here<'_>, lines: &[Line]) -> Result<(), String> {
+    AllowKey::of(call.home).map_err(no_key)?;
     let size = here.terminal.size();
     let size = size.filter(|size| size.columns >= LEAST.columns && size.rows >= LEAST.rows);
     let size = size.ok_or("nothing was allowed: this terminal does not say how large it is, or is too small for the question. Run the command in a larger one")?;
     let drawn = here.entropy.draw().map_err(|_| {
         "nothing was allowed: the system gives no random digits for the question".to_owned()
     })?;
-    let text = laid_out(lines, Fit::of(Rows::All, Some(size.columns)));
+    let mut all = here.names(call.home);
+    all.extend_from_slice(lines);
+    let text = laid_out(&all, Fit::of(Rows::All, Some(size.columns)));
     let mut asking = Asking {
         errors: &mut *call.errors,
         input: &mut *call.input,
@@ -373,4 +450,4 @@ fn place_of(text: &str, at: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

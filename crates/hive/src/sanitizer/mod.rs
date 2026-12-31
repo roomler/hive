@@ -94,6 +94,7 @@ pub mod guards;
 pub mod keeping;
 pub mod noticed;
 pub mod own;
+pub(crate) mod place;
 mod searched;
 pub mod stands;
 #[cfg(test)]
@@ -1052,10 +1053,11 @@ impl HomeSanitizer {
             .collect())
     }
 
-    /// The same for `hive sanitize`, in which what the person allowed passes by the key of the home. The key is read
-    /// each time, so that nothing passes any more by one that is gone.
+    /// The same for `hive sanitize` and `hive doctor`, in which what the person allowed passes by the key of the home. The key
+    /// is read each time, so that nothing passes any more by one that is gone. A session is given an allowed file by it too.
     pub fn adds_and_allows(&self, file: InForce) {
-        let key = (!file.adds.allowed.is_empty()).then(|| self.key());
+        let allows = !file.adds.allowed.is_empty() || !file.adds.files.is_empty();
+        let key = allows.then(|| self.key());
         let entries = Entries::Each;
         self.holds(file, Lifts { entries, key });
     }

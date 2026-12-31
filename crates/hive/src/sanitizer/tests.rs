@@ -13,7 +13,9 @@ use hive_core::handle::{Handle, PatternName};
 use hive_core::id::{NodeId, PersonId, ProjectId};
 use hive_core::strategy::examples;
 use hive_core::time::{Duration, Timestamp};
-use hive_registry::kinds::sanitizer::{AllowedText, FILE, InForce, SanitizerDefinition};
+use hive_registry::kinds::sanitizer::{
+    AllowedFile, AllowedText, FILE, InForce, SanitizerDefinition,
+};
 use hive_rules::sanitizer::{MaskedEvent, event};
 use hive_store::contract::{Checked, NoSanitizer, NotPassed, Passed, Sanitizer};
 use hive_testkit::runner::home::Home;
@@ -1327,8 +1329,9 @@ fn what_the_person_allowed_passes_by_the_key_of_the_home_alone() {
             other(&|one| one.pattern = format!("two-{time}").parse().expect("a name")),
         ]
     };
-    let given = |yes: Yes| (yes, Timestamp::MAX);
-    assert!(!sanitizer.person_said(others(".", 2).iter().map(|one| given(first(one)))));
+    let asked = |one: &AllowedText| Asking::of(one, &key, &Spent::default());
+    let says = |asking: &Asking| sanitizer.said_to([(asking, Timestamp::MAX)]);
+    assert!(!others(".", 2).iter().any(|one| says(&asked(one))));
     assert!(finds());
     // Nor does one that was given before its entry came into the file.
     let mut comes = file.clone();
@@ -1336,7 +1339,7 @@ fn what_the_person_allowed_passes_by_the_key_of_the_home_alone() {
     sanitizer.adds(comes);
     assert_eq!(sanitizer.waits().len(), 5);
     sanitizer.adds(file.clone());
-    assert!(sanitizer.person_said([given(first(&entry))]));
+    assert!(says(&asked(&entry)));
     assert!(!finds() && without(&sanitizer).is_none());
     // It holds wherever the entry stands, and for no other that comes in its place.
     let mut moved = file.clone();
@@ -1354,12 +1357,12 @@ fn what_the_person_allowed_passes_by_the_key_of_the_home_alone() {
     // younger than the entry in the file.
     sanitizer.adds(file.clone());
     assert!(finds() && sanitizer.unwritten().contains(&first(&entry)));
-    assert!(!sanitizer.person_said([given(first(&entry))]) && finds());
+    assert!(!says(&asked(&entry)) && finds());
     let [asking] = sanitizer.asks().expect("the key").try_into().expect("one");
     assert!(asking.is_back && asking.yes != first(&entry), "{asking:?}");
-    assert!(!sanitizer.person_said([(asking.yes, Timestamp::MIN)]) && finds());
+    assert!(!sanitizer.said_to([(&asking, Timestamp::MIN)]) && finds());
     let [asking] = sanitizer.asks().expect("the key").try_into().expect("one");
-    assert!(sanitizer.person_said([given(asking.yes)]) && !finds());
+    assert!(says(&asking) && !finds());
     // Without the key no yes helps, and the log says why.
     let stands = std::fs::read(home.folder().join(KEY)).expect("the key");
     std::fs::remove_file(home.folder().join(KEY)).expect("the key goes");
@@ -1377,9 +1380,21 @@ fn what_the_person_allowed_passes_by_the_key_of_the_home_alone() {
     sanitizer.adds_and_allows(file.clone());
     assert!(sanitizer.lifts_nothing().is_some());
     assert!(matches!(sanitizer.sent_in(None, &text), SentIn::Found(_)));
+    // Nor is a file given without it.
+    let files = files::of(&[AllowedFile {
+        path: "/srv/shop/.env.test".parse().expect("a path"),
+        project: ProjectId::new(at(7), [1; 10]),
+        at: at(1),
+        note: "a test".to_owned(),
+        line: 3,
+    }]);
+    sanitizer.adds_and_allows(files);
+    let why = sanitizer.lifts_nothing().expect("no key");
+    assert!(why.contains("it is not there"), "{why}");
     // Without the line it is found as before.
     file.adds.allowed.clear();
     sanitizer.adds_and_allows(file);
+    assert_eq!(sanitizer.lifts_nothing(), None);
     assert!(matches!(sanitizer.sent_in(None, &text), SentIn::Found(_)));
     assert_eq!(without(&sanitizer), None);
 }

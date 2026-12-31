@@ -441,7 +441,7 @@ impl Reading<'_> {
             if let Some(note) = note {
                 self.note(&at, note, "file");
             }
-            let untimed = "it has no `at`, the time at which it was allowed, so it allows nothing";
+            let untimed = "it has no `at`, the time at which it was allowed, so it allows nothing: `hive sanitize <file> --allow-file --project <project> --note <words>` allows a file and writes the time";
             let said = self.time(&at, entry.at.as_deref(), untimed);
             let (Some(path), Some(project), Some(note), Some(said), true) =
                 (path, project, note, said, before == self.said)

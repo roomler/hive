@@ -2,10 +2,9 @@
 //! (`crate::sanitizer::consent`). The daemon knows them, so the command asks the daemon of the home. It works without
 //! one all the same, and then says that nobody can tell.
 //!
-//! The log has each yes, whether the inbox is served or not, but for one that was given within the last minute, which
-//! the next tick of the daemon records. So the command reads the log, and asks the inbox for the item of an entry that
-//! it does not find there, whose answer it reads as the daemon does ([`Asking::says`]). The inbox is served while the
-//! setting steer is on, and nobody can say yes while it is off.
+//! The log has each yes that a tick of the daemon recorded. A yes is held against the words that the person read, so the
+//! command asks the inbox for the item of each entry, and reads its answer as the daemon does ([`Asking::says`]). The inbox
+//! is served while the setting steer is on, and nobody can say yes while it is off. Then the log alone says what holds.
 //!
 //! A daemon that refuses to say it is not one that did not answer. A yes is the person's to read, so the daemon may
 //! refuse it to whoever runs the command, and the command then says so, in the words of the daemon. No yes is taken
@@ -19,15 +18,17 @@ use std::time::Duration;
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::inbox::InboxItemView;
 use hive_api::contract::live::{EventItem, EventPage};
-use hive_api::contract::views::One;
+use hive_api::contract::views::{One, ProjectPage};
 use hive_core::event::{Data, ReadEvent};
+use hive_core::id::ProjectId;
 use hive_core::needs::NeedsYouId;
-use hive_registry::kinds::sanitizer::{AllowedText, FILE};
+use hive_registry::kinds::sanitizer::FILE;
 
 use crate::cli::client::{Answered, Client};
 use crate::cli::out::text::printable;
+use crate::daemon::hub::UNFILED;
 use crate::sanitizer::allowed::AllowKey;
-use crate::sanitizer::consent::{self, Asking, Found, Spent, Yes};
+use crate::sanitizer::consent::{self, Asking, Entry, Found, Says, Spent, Yes};
 use crate::sanitizer::{at_lines, without_a_yes};
 
 /// How long the command waits for one answer.
@@ -36,8 +37,15 @@ const WAIT: Duration = Duration::from_secs(5);
 /// The events that say it, as many of them on a page as the API gives.
 const PAGE: &str = "/v1/events?kind=secret.allowed,secret.allowance_ended&limit=1000";
 
-/// The most pages that are read. A file allows 256 texts at the most, so what lies behind them is of entries that
-/// went long ago, but for a person who allows without end.
+/// The same where the file of the home allows a file, by a kind that an earlier daemon does not know.
+const PAGE_OF_FILES: &str =
+    "/v1/events?kind=secret.allowed,secret.file_allowed,secret.allowance_ended&limit=1000";
+
+/// The projects of the home.
+const PROJECTS: &str = "/v1/projects";
+
+/// The most pages that are read. A file allows 256 texts and 64 files at the most, so what lies behind them is of
+/// entries that went long ago, but for a person who allows without end.
 const PAGES: usize = 16;
 
 /// What the daemon says of the yeses of the person.
@@ -49,15 +57,73 @@ pub struct Yeses {
     spent: Spent,
     /// Those that nobody asked the person for yet.
     unasked: BTreeSet<Yes>,
+    /// Those that wait for the answer of the person.
+    waits: BTreeSet<Yes>,
+    /// Those whose question was answered without a yes of the person.
+    denied: BTreeSet<Yes>,
     /// Whether the inbox is not served, since the setting steer is off, so that nobody can be asked.
     is_off: bool,
+    /// The project that the home keeps for the sessions that are in none, where an entry allows a file and the daemon said
+    /// it. No file can be allowed for it (`cli::sanitize`), and an entry that somebody wrote by hand can name it.
+    unfiled: Option<ProjectId>,
     /// The problem of the daemon where it refused to say it. Then nothing else is known, and no entry has a yes here.
     refused: Option<Problem>,
 }
 
+/// What became of the question about an entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Became {
+    /// The person said yes, and it holds.
+    Yes,
+    /// Their question was answered without a yes of the person.
+    No,
+    /// They were asked, and did not answer yet.
+    Waits,
+    /// Nobody asked them yet.
+    Unasked,
+    /// Nobody can ask them, since the setting steer is off.
+    Off,
+    /// The entry is for the project of the sessions that are in none, so no yes opens it.
+    ForNone,
+    /// The daemon says it to the person alone, in a terminal of their own.
+    Refused,
+    /// The key of the home does not read, so nothing opens by it, and nobody is asked. `hive sanitize` says it of an entry by
+    /// its sanitizer, and [`Yeses::of`] gives it for none.
+    Keyless,
+    /// Nobody can say it.
+    Unsaid,
+}
+
 impl Yeses {
+    /// What became of the question about `entry`.
+    pub fn of(&self, entry: &Entry) -> Became {
+        let yes = self.to(entry);
+        if self.is_for_none(entry) {
+            Became::ForNone
+        } else if (self.refused.as_ref()).is_some_and(|why| why.error == ErrorCode::OriginRefused) {
+            Became::Refused
+        } else if self.given.contains(&yes) {
+            Became::Yes
+        } else if self.denied.contains(&yes) {
+            Became::No
+        } else if self.waits.contains(&yes) {
+            Became::Waits
+        } else if self.unasked.contains(&yes) {
+            Became::Unasked
+        } else if self.is_off {
+            Became::Off
+        } else {
+            Became::Unsaid
+        }
+    }
+
+    /// Whether `entry` allows a file for the project of the sessions that are in none.
+    fn is_for_none(&self, entry: &Entry) -> bool {
+        matches!(entry, Entry::File(file) if Some(file.project) == self.unfiled)
+    }
+
     /// The yes that `entry` needs now.
-    fn to(&self, entry: &AllowedText) -> Yes {
+    fn to(&self, entry: &Entry) -> Yes {
         Yes::now(entry, &self.spent)
     }
 
@@ -70,14 +136,14 @@ impl Yeses {
     }
 
     /// Whether the person said yes to `entry`, and it holds.
-    fn holds(&self, entry: &AllowedText) -> bool {
+    fn holds(&self, entry: &Entry) -> bool {
         self.given.contains(&self.to(entry))
     }
 }
 
 /// What the daemon of `home` says of the yeses to `entries`, or `None` where none said it. It does not wait for a
 /// daemon that starts.
-pub fn given(home: &Path, entries: &[AllowedText]) -> Option<Yeses> {
+pub fn given<T: Clone + Into<Entry>>(home: &Path, entries: &[T]) -> Option<Yeses> {
     if entries.is_empty() {
         return None;
     }
@@ -85,21 +151,49 @@ pub fn given(home: &Path, entries: &[AllowedText]) -> Option<Yeses> {
 }
 
 /// The same, asked of the daemon that `client` found.
-pub fn given_by(client: &Client, home: &Path, entries: &[AllowedText]) -> Option<Yeses> {
+pub fn given_by<T: Clone + Into<Entry>>(
+    client: &Client,
+    home: &Path,
+    entries: &[T],
+) -> Option<Yeses> {
     let key = AllowKey::of(home).ok().flatten();
-    said_to(entries, key.as_ref(), |target| {
-        client.ask("GET", target, b"", WAIT)
-    })
+    let entries = all(entries);
+    let mut asks = |target: &str| client.ask("GET", target, b"", WAIT);
+    let mut yeses = said_to(&entries, key.as_ref(), &mut asks)?;
+    if yeses.refused.is_none() && entries.iter().any(Entry::is_of_a_file) {
+        yeses.unfiled = unfiled(&mut asks);
+    }
+    Some(yeses)
+}
+
+/// The project of the sessions that are in none, or `None` where the daemon does not say it.
+fn unfiled(asks: &mut impl FnMut(&str) -> io::Result<Answered>) -> Option<ProjectId> {
+    let answered = asks(PROJECTS)
+        .ok()
+        .filter(|answered| answered.status == 200)?;
+    let page: ProjectPage = serde_json::from_slice(&answered.body).ok()?;
+    let one = page.items.iter().find(|view| view.path == UNFILED)?;
+    Some(one.project.id)
+}
+
+/// `of`, each as an entry.
+fn all<T: Clone + Into<Entry>>(of: &[T]) -> Vec<Entry> {
+    of.iter().cloned().map(Into::into).collect()
 }
 
 /// The same, where `asks` gives the answer to a read. Without the key of the home nobody is asked about an entry
 /// (`HomeSanitizer::asks`), so the inbox is not read.
 fn said_to(
-    entries: &[AllowedText],
+    entries: &[Entry],
     key: Option<&AllowKey>,
     mut asks: impl FnMut(&str) -> io::Result<Answered>,
 ) -> Option<Yeses> {
-    let mut yeses = match in_the_log(&mut asks) {
+    let page = if entries.iter().any(Entry::is_of_a_file) {
+        PAGE_OF_FILES
+    } else {
+        PAGE
+    };
+    let mut yeses = match in_the_log(page, &mut asks) {
         Ok(yeses) => yeses,
         Err(unread) => return unread.said(),
     };
@@ -107,10 +201,8 @@ fn said_to(
         return Some(yeses);
     };
     for entry in entries {
-        if yeses.holds(entry) {
-            continue;
-        }
         let mut asking = Asking::of(entry.clone(), key, &yeses.spent);
+        let mut is_denied = false;
         let found = asking.found(|asking, item| {
             let answered = asks(&of_the_inbox(item)).map_err(|_| Unread::Unsaid)?;
             match answered.status {
@@ -123,14 +215,25 @@ fn said_to(
                 serde_json::from_slice(&answered.body).map_err(|_| Unread::Unsaid)?;
             let answer = one.item.answer.as_ref();
             let answer = answer.map(|given| (&given.by, given.choice));
-            Ok(Some((asking.says(&one.item.question, answer), ())))
+            let says = asking.says(&one.item.question, answer);
+            is_denied |= says == Says::No;
+            Ok(Some((says, ())))
         });
         match found {
             Ok(Found::Yes(())) => {
                 yeses.given.insert(asking.yes);
             }
-            Ok(Found::NoYes) => {}
+            Ok(Found::NoYes) => {
+                yeses.given.remove(&asking.yes);
+                let of = if is_denied {
+                    &mut yeses.denied
+                } else {
+                    &mut yeses.waits
+                };
+                of.insert(asking.yes);
+            }
             Ok(Found::Nothing) => {
+                yeses.given.remove(&asking.yes);
                 yeses.unasked.insert(asking.yes);
             }
             Err(Unread::NotServed) => {
@@ -175,9 +278,12 @@ fn of_the_inbox(item: NeedsYouId) -> String {
 
 /// Each yes that the log has, and each of which it says that it is spent, also where neither the daemon nor this build
 /// reads all of the event that says it ([`Spent`]).
-fn in_the_log(asks: &mut impl FnMut(&str) -> io::Result<Answered>) -> Result<Yeses, Unread> {
+fn in_the_log(
+    page_of: &str,
+    asks: &mut impl FnMut(&str) -> io::Result<Answered>,
+) -> Result<Yeses, Unread> {
     let mut yeses = Yeses::default();
-    let mut target = PAGE.to_owned();
+    let mut target = page_of.to_owned();
     for _ in 0..PAGES {
         let answered = asks(&target).map_err(|_| Unread::Unsaid)?;
         if answered.status != 200 {
@@ -190,7 +296,7 @@ fn in_the_log(asks: &mut impl FnMut(&str) -> io::Result<Answered>) -> Result<Yes
                     let Ok(event) = event.read() else { continue };
                     yeses.spent.extend(consent::end_of(&event));
                     if let ReadEvent::Read(event) = event
-                        && let Data::SecretAllowed(_) = event.data
+                        && let Data::SecretAllowed(_) | Data::SecretFileAllowed(_) = event.data
                     {
                         yeses.given.insert(Yes(event.id));
                     }
@@ -202,16 +308,34 @@ fn in_the_log(asks: &mut impl FnMut(&str) -> io::Result<Answered>) -> Result<Yes
             }
         }
         let Some(next) = page.next else { break };
-        target = format!("{PAGE}&after={}", next.as_str());
+        target = format!("{page_of}&after={}", next.as_str());
     }
     Ok(yeses)
 }
 
 /// What the person is told of the entries `allowed`, where the daemon knows of `yeses`: at which lines one stands that
-/// has none, or that nobody can say it, or that the daemon refused to. `None` where each has one, and where the file
-/// allows nothing.
-pub fn said(allowed: &[AllowedText], yeses: Option<&Yeses>) -> Option<String> {
-    let lines_of_all = || at_lines(allowed.iter().map(|one| one.line));
+/// has none, or that nobody can say it, or that the daemon refused to, and at which lines a file is allowed for the
+/// sessions that are in no project. `None` where there is nothing to say, and where the file allows nothing.
+pub fn said<T: Clone + Into<Entry>>(allowed: &[T], yeses: Option<&Yeses>) -> Option<String> {
+    let allowed = all(allowed);
+    let of_none = |one: &&Entry| yeses.is_some_and(|yeses| yeses.is_for_none(one));
+    let mut lines = allowed.iter().filter(of_none).map(Entry::line).peekable();
+    let for_none = lines.peek().is_some().then(|| {
+        let lines = at_lines(lines);
+        format!(
+            "what `{FILE}` allows {lines} is for `{UNFILED}`, which has the sessions that are in no project: take it \
+             out, and allow the file for a project"
+        )
+    });
+    let said = [said_of_the_yeses(&allowed, yeses), for_none];
+    let said: Vec<String> = said.into_iter().flatten().collect();
+    (!said.is_empty()).then(|| said.join(". "))
+}
+
+/// The same of the yeses alone.
+fn said_of_the_yeses(allowed: &[Entry], yeses: Option<&Yeses>) -> Option<String> {
+    let lines_of_all = || at_lines(allowed.iter().map(Entry::line));
+    let without = without_it(allowed);
     match yeses {
         _ if allowed.is_empty() => None,
         Some(Yeses {
@@ -226,8 +350,7 @@ pub fn said(allowed: &[AllowedText], yeses: Option<&Yeses>) -> Option<String> {
             };
             Some(format!(
                 "the daemon of the home refused to say whether what `{FILE}` allows {lines} has the yes of the person \
-                 in the inbox{whose}. Without it Hive holds the text in its sessions and in what it stores. The daemon \
-                 says: {}",
+                 in the inbox{whose}. {without}. The daemon says: {}",
                 printable(&problem.message)
             ))
         }
@@ -241,7 +364,7 @@ pub fn said(allowed: &[AllowedText], yeses: Option<&Yeses>) -> Option<String> {
             let unasked = allowed
                 .iter()
                 .filter(|one| yeses.unasked.contains(&yeses.to(one)));
-            let mut lines = unasked.map(|one| one.line).peekable();
+            let mut lines = unasked.map(Entry::line).peekable();
             if lines.peek().is_none() {
                 return Some(line);
             }
@@ -255,8 +378,20 @@ pub fn said(allowed: &[AllowedText], yeses: Option<&Yeses>) -> Option<String> {
             let lines = lines_of_all();
             Some(format!(
                 "nobody can say now whether what `{FILE}` allows {lines} has the yes of the person in the inbox, since \
-                 no daemon of the home answered. Without it Hive holds the text in its sessions and in what it stores"
+                 no daemon of the home answered. {without}"
             ))
+        }
+    }
+}
+
+/// What Hive does with what `entries` allow for as long as it has no yes.
+fn without_it(entries: &[Entry]) -> &'static str {
+    let is_of_a_file = |is: bool| entries.iter().any(|one| one.is_of_a_file() == is);
+    match (is_of_a_file(false), is_of_a_file(true)) {
+        (_, false) => "Without it Hive holds the text in its sessions and in what it stores",
+        (false, true) => "Without it no session is given the file",
+        (true, true) => {
+            "Without it Hive holds the text in its sessions and in what it stores, and gives no session the file"
         }
     }
 }
@@ -267,9 +402,10 @@ mod tests {
     use hive_core::body::BodyRef;
     use hive_core::decider::Decider;
     use hive_core::event::EventId;
-    use hive_core::id::{NodeId, PersonId, RANDOM_BYTES};
+    use hive_core::id::{NodeId, PersonId, ProjectId, RANDOM_BYTES};
     use hive_core::needs::NeedsYouKind;
     use hive_core::time::Timestamp;
+    use hive_registry::kinds::sanitizer::{AllowedFile, AllowedText};
     use hive_rules::sanitizer::patterns::TextPrint;
     use sha2::{Digest as _, Sha256};
 
@@ -334,8 +470,8 @@ mod tests {
                     .contains(lines.unwrap_or_default())
             );
         }
-        assert_eq!(said(&[], None), None);
-        assert_eq!(said(&[], Some(&with(&[&one]))), None);
+        assert_eq!(said::<Entry>(&[], None), None);
+        assert_eq!(said::<Entry>(&[], Some(&with(&[&one]))), None);
     }
 
     /// A person, and a rule that takes what it is offered.
@@ -418,9 +554,12 @@ mod tests {
     }
 
     /// What is read of `entries` where a daemon gives `answers`, one after the other, and what it was asked.
-    fn read(entries: &[AllowedText], answers: &[(u16, String)]) -> (Option<Yeses>, Vec<String>) {
+    fn read<T: Clone + Into<Entry>>(
+        entries: &[T],
+        answers: &[(u16, String)],
+    ) -> (Option<Yeses>, Vec<String>) {
         let mut asked = Vec::new();
-        let read = said_to(entries, Some(&key()), |target| {
+        let read = said_to(&all(entries), Some(&key()), |target| {
             let answer = answers.get(asked.len()).cloned();
             asked.push(target.to_owned());
             let (status, body) = answer.ok_or(io::ErrorKind::NotFound)?;
@@ -432,40 +571,51 @@ mod tests {
         (read, asked)
     }
 
-    /// The log is read page by page, and the inbox is asked for the entries that it does not have, where it is served.
-    /// The yes of a person alone is one.
+    /// The log is read page by page, and the inbox is asked for the item of each entry, where it is served. The yes of a
+    /// person alone is one, and one that the log has is none where its item says something else, or is not there.
     #[test]
     fn the_log_and_the_inbox_say_which_entries_have_a_yes() {
-        let all: Vec<AllowedText> = (1..=7).map(|n| entry(i64::from(n), n)).collect();
+        let all: Vec<AllowedText> = (1..=10).map(|n| entry(i64::from(n), n)).collect();
         let (person, rule) = deciders();
-        let gone = entry(9, 9);
+        let gone = entry(19, 19);
         let pages = [
             page(&[&all[0], &gone], r#""store.7""#),
-            page(&[&all[1]], "null"),
+            page(&[&all[1], &all[7], &all[8], &all[9]], "null"),
         ];
+        let other = "Did you allow it?";
         let items = [
+            item(&all[0], Some((person.clone(), 0))),
+            (404, String::new()),
+            item(&all[1], Some((person.clone(), 0))),
+            (404, String::new()),
             item(&all[2], Some((person.clone(), 0))),
             (404, String::new()),
-            item(&all[3], Some((person, 1))),
+            item(&all[3], Some((person.clone(), 1))),
             item(&all[4], Some((rule, 0))),
             item(&all[5], None),
             (404, String::new()),
             (404, String::new()),
+            (404, String::new()),
+            asked(&all[8], other, Some((person.clone(), 0))),
+            (404, String::new()),
+            item(&all[9], Some((person, 1))),
         ];
         let (yeses, asked) = read(&all, &[&pages[..], &items].concat());
         let known = [&all[0], &gone, &all[1], &all[2]];
         let known_now = Yeses {
-            unasked: BTreeSet::from([first(&all[6])]),
+            unasked: all[6..9].iter().map(first).collect(),
+            waits: BTreeSet::from([first(&all[5])]),
+            denied: [&all[3], &all[4], &all[9]].map(first).into(),
             ..yeses_to(&known, &[])
         };
         assert_eq!(yeses, Some(known_now.clone()));
         let words = said(&all, Some(&known_now)).expect("some have no yes");
         assert!(
-            words.contains("not asked yet about what stands at line 7:"),
+            words.contains("not asked yet about what stands at lines 7, 8, 9:"),
             "{words}"
         );
         let mut targets = vec![PAGE.to_owned(), format!("{PAGE}&after=store.7")];
-        for (one, reads) in all[2..].iter().zip([2, 1, 1, 2, 1]) {
+        for (one, reads) in all.iter().zip([2, 2, 2, 1, 1, 2, 1, 1, 2, 1]) {
             targets.extend(first(one).items().take(reads).map(of_the_inbox));
         }
         assert_eq!(asked, targets);
@@ -473,7 +623,7 @@ mod tests {
         let (yeses, asked) = read(&all, &[&pages[..], &[(501, String::new())]].concat());
         let known_now = Yeses {
             is_off: true,
-            ..yeses_to(&known[..3], &[])
+            ..yeses_to(&[&all[0], &gone, &all[1], &all[7], &all[8], &all[9]], &[])
         };
         assert_eq!(yeses, Some(known_now.clone()));
         let words = said(&all, Some(&known_now)).expect("some have no yes");
@@ -513,7 +663,7 @@ mod tests {
             let answers = [(status, logged), (404, String::new())];
             let (yeses, asked) = read(std::slice::from_ref(&one), &answers);
             let yeses = yeses.expect("the daemon said it");
-            assert!(!yeses.holds(&one), "{end}");
+            assert!(!yeses.holds(&Entry::from(&one)), "{end}");
             let next = Yes::now(&one, &spent);
             let known = Yeses {
                 unasked: BTreeSet::from([next]),
@@ -523,6 +673,36 @@ mod tests {
             assert_eq!(asked[1..], [of_the_inbox(next.item())]);
             assert!(said(std::slice::from_ref(&one), Some(&yeses)).is_some());
         }
+    }
+
+    /// What became of the question about an entry is told apart: a yes, a no, one that waits, one that nobody asked yet, and
+    /// what nobody can say.
+    #[test]
+    fn what_became_of_a_question_is_told() {
+        let one = entry(1, 5);
+        let person = deciders().0;
+        let gone = || (404, String::new());
+        let became = |answers: &[(u16, String)]| {
+            let answers = [&[page(&[], "null")][..], answers].concat();
+            let (yeses, _) = read(std::slice::from_ref(&one), &answers);
+            yeses.map(|yeses| yeses.of(&Entry::from(&one)))
+        };
+        let answered = |choice| item(&one, Some((person.clone(), choice)));
+        for (answers, is) in [
+            (vec![answered(0), gone()], Became::Yes),
+            (vec![answered(1), gone()], Became::No),
+            (vec![item(&one, None), gone()], Became::Waits),
+            (vec![gone()], Became::Unasked),
+            (vec![(501, String::new())], Became::Off),
+        ] {
+            assert_eq!(became(&answers), Some(is));
+        }
+        assert_eq!(Yeses::default().of(&Entry::from(&one)), Became::Unsaid);
+        let refused = |why| Yeses::refused(Problem::new(why, "It is refused."));
+        let of_a_session = refused(ErrorCode::OriginRefused);
+        assert_eq!(of_a_session.of(&Entry::from(&one)), Became::Refused);
+        let of_another = refused(ErrorCode::Busy);
+        assert_eq!(of_another.of(&Entry::from(&one)), Became::Unsaid);
     }
 
     /// A yes to other words than those of the entry is none, as it is none for a door. The command then reads the next item
@@ -546,7 +726,8 @@ mod tests {
         ] {
             let answers = [&[page(&[], "null")][..], &answers].concat();
             let (yeses, asked) = read(std::slice::from_ref(&one), &answers);
-            assert_eq!(yeses.expect("the daemon said it").holds(&one), holds);
+            let yeses = yeses.expect("the daemon said it");
+            assert_eq!(yeses.holds(&Entry::from(&one)), holds);
             assert_eq!(asked[1..], items[..reads]);
         }
     }
@@ -575,7 +756,10 @@ mod tests {
                 let (yeses, asked) = read(&all, &answers);
                 assert_eq!(asked.len(), answers.len());
                 let yeses = yeses.expect("the daemon answered");
-                assert!(!all.iter().any(|one| yeses.holds(one)), "{yeses:?}");
+                assert!(
+                    !all.iter().any(|one| yeses.holds(&Entry::from(one))),
+                    "{yeses:?}"
+                );
                 let words = said(&all, Some(&yeses)).expect("no entry has a yes");
                 assert!(
                     words.starts_with(
@@ -590,7 +774,7 @@ mod tests {
                 );
                 let ends = format!("The daemon says: {}", printable(WHY));
                 assert!(words.ends_with(&ends), "{words}");
-                assert_eq!(said(&[], Some(&yeses)), None);
+                assert_eq!(said::<Entry>(&[], Some(&yeses)), None);
             }
         }
     }
@@ -598,17 +782,161 @@ mod tests {
     /// Without the key of the home nobody is asked, and the log alone says what holds.
     #[test]
     fn without_the_key_the_log_alone_is_read() {
-        let all = [entry(1, 1), entry(2, 2)];
+        let both = [entry(1, 1), entry(2, 2)];
         let mut reads = 0;
-        let yeses = said_to(&all, None, |_| {
+        let yeses = said_to(&all(&both), None, |_| {
             reads += 1;
-            let (status, body) = page(&[&all[0]], "null");
+            let (status, body) = page(&[&both[0]], "null");
             Ok(Answered {
                 status,
                 body: body.into_bytes(),
             })
         });
-        assert_eq!((yeses, reads), (Some(yeses_to(&[&all[0]], &[])), 1));
+        assert_eq!((yeses, reads), (Some(yeses_to(&[&both[0]], &[])), 1));
+    }
+
+    /// A yes to a file is an event of a kind of its own, which is asked for where the home allows a file, since an
+    /// earlier daemon does not know it. The command names the line of a file without a yes, and what that means.
+    #[test]
+    fn a_file_without_a_yes_is_said_with_its_line() {
+        let file = |n: i64, line: u32| AllowedFile {
+            path: "/srv/shop/.env.test".parse().expect("a path"),
+            project: ProjectId::new(entry(1, 1).at, [6; RANDOM_BYTES]),
+            at: entry(n, line).at,
+            note: "a test".to_owned(),
+            line,
+        };
+        let (with, without) = (Entry::from(file(1, 5)), Entry::from(file(2, 10)));
+        let both = [with.clone(), without.clone()];
+        let (by, node) = (deciders().0, NodeId::new(with.at(), [7; RANDOM_BYTES]));
+        let asking = Asking::of(with.clone(), &key(), &Spent::default());
+        let given = asking.given((by.into(), with.at()), node);
+        let given = serde_json::value::to_raw_value(&given.expect("an event")).expect("its text");
+        let given = EventItem::of("store.5".parse().expect("a cursor"), given, false);
+        let given = serde_json::to_string(&given.expect("an item").0).expect("it is JSON");
+        let (status, empty) = page(&[], "null");
+        let logged = empty.replacen("[]", &format!("[{given}]"), 1);
+        let none = || (404, String::new());
+        let words = consent::question(&asking);
+        let item = asked(&entry(1, 5), &words, Some((deciders().0, 0)));
+        // The log alone says it while the inbox is not served.
+        let not_served = [(status, logged.clone()), (501, String::new())];
+        let yeses = read(&both, &not_served).0.expect("the daemon said it");
+        assert!(yeses.holds(&with) && !yeses.holds(&without), "{yeses:?}");
+        let (yeses, reads) = read(&both, &[(status, logged), item, none(), none()]);
+        assert_eq!(reads[0], PAGE_OF_FILES);
+        let yeses = yeses.expect("the daemon said it");
+        assert!(yeses.holds(&with) && !yeses.holds(&without), "{yeses:?}");
+        // An entry for the sessions of no project is told as one, whatever became of its question.
+        let of = |unfiled| {
+            let yeses = Yeses {
+                unfiled,
+                ..yeses.clone()
+            };
+            [&with, &without].map(|one| yeses.of(one))
+        };
+        let project = file(1, 5).project;
+        assert_eq!(of(Some(project)), [Became::ForNone; 2]);
+        let another = ProjectId::new(with.at(), [8; RANDOM_BYTES]);
+        assert_eq!(of(Some(another)), [Became::Yes, Became::Unasked]);
+        let words = said(&both, Some(&yeses)).expect("one has no yes");
+        let named = "the file that `sanitizer.toml` allows at line 10 has no yes";
+        assert!(words.starts_with(named), "{words}");
+        assert!(
+            words.contains("not asked yet about what stands at line 10:"),
+            "{words}"
+        );
+        // Beside a text, and where no daemon says it.
+        let text = Entry::from(entry(1, 20));
+        for (entries, ends) in [
+            (
+                vec![with.clone()],
+                "Without it no session is given the file",
+            ),
+            (
+                vec![text.clone()],
+                "Without it Hive holds the text in its sessions and in what it stores",
+            ),
+            (
+                vec![with, text],
+                "what it stores, and gives no session the file",
+            ),
+        ] {
+            let words = said(&entries, None).expect("nobody can say it");
+            assert!(words.ends_with(ends), "{words}");
+        }
+    }
+
+    /// An entry for the project of the sessions that are in none is named, with a yes and without one. Where the daemon does
+    /// not say which project that is, nothing is said of it.
+    #[test]
+    fn a_file_for_the_sessions_of_no_project_is_named() {
+        let of = |sign: u8| ProjectId::new(entry(1, 1).at, [sign; RANDOM_BYTES]);
+        let file = |line: u32, project: ProjectId| {
+            Entry::from(AllowedFile {
+                path: "/srv/shop/.env.test".parse().expect("a path"),
+                project,
+                at: entry(i64::from(line), line).at,
+                note: "a test".to_owned(),
+                line,
+            })
+        };
+        let view = |id: ProjectId, path: &str| {
+            let name = path.rsplit('/').next().expect("a name");
+            let project =
+                serde_json::json!({"id": id, "name": name, "parent": null, "sealed": false});
+            serde_json::json!({"project": project, "path": path})
+        };
+        // A project below another one can have the name.
+        let tree = [
+            view(of(1), "shop"),
+            view(of(2), "clients/unfiled"),
+            view(of(3), UNFILED),
+        ];
+        let page = serde_json::json!({
+            "cursor": "store.7", "at": entry(1, 1).at, "narrowed": null, "items": tree, "next": null,
+        });
+        let page = page.to_string();
+        let asked_of = |status: u16, body: &str| {
+            let mut asked = Vec::new();
+            let found = unfiled(&mut |target| {
+                asked.push(target.to_owned());
+                let body = body.as_bytes().to_vec();
+                Ok(Answered { status, body })
+            });
+            assert_eq!(asked, [PROJECTS]);
+            found
+        };
+        assert_eq!(asked_of(200, &page), Some(of(3)));
+        assert_eq!((asked_of(503, &page), asked_of(200, "{}")), (None, None));
+        assert_eq!(unfiled(&mut |_| Err(io::ErrorKind::NotFound.into())), None);
+
+        let all = [file(4, of(1)), file(9, of(3)), file(14, of(2))];
+        let mut yeses = Yeses {
+            given: all
+                .iter()
+                .map(|one| Yes::now(one, &Spent::default()))
+                .collect(),
+            ..Yeses::default()
+        };
+        assert_eq!(said(&all, Some(&yeses)), None);
+        yeses.unfiled = Some(of(3));
+        let words = said(&all, Some(&yeses)).expect("one is for no project");
+        assert!(
+            words.starts_with("what `sanitizer.toml` allows at line 9 is for `unfiled`"),
+            "{words}"
+        );
+        assert_eq!(said(&all[..1], Some(&yeses)), None);
+        yeses.given.clear();
+        let words = said(&all, Some(&yeses)).expect("none has a yes");
+        assert!(
+            words.contains("allows at lines 4, 9, 14 has no yes"),
+            "{words}"
+        );
+        assert!(
+            words.contains(". what `sanitizer.toml` allows at line 9 is for"),
+            "{words}"
+        );
     }
 
     /// Where the daemon does not say all of it, nobody can tell.
@@ -623,7 +951,9 @@ mod tests {
             vec![page(&[&all[0]], r#""store.7""#)],
             vec![whole.clone()],
             vec![whole.clone(), none.clone(), (503, String::new())],
-            vec![whole, none, (200, "{}".to_owned())],
+            vec![whole, none.clone(), (200, "{}".to_owned())],
+            // The log has a yes, and nobody says what was asked.
+            vec![page(&[&all[0]], "null")],
         ] {
             let (yeses, asked) = read(&all, &answers);
             assert_eq!(yeses, None, "{answers:?}");

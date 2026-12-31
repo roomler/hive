@@ -374,7 +374,7 @@ impl Denied {
 
     /// Whether the person can allow the file at the path `text`: each rule that names it can be lifted, no path that they
     /// added does, and it lies in no home of Hive, also in one that is known by its place alone.
-    fn can_be_allowed(&self, text: &str) -> bool {
+    pub fn can_be_allowed(&self, text: &str) -> bool {
         written(text).all(|path| {
             let mut shipped = self.shipped.iter().filter(|rule| rule.names(&path));
             shipped.all(can_be_lifted)
