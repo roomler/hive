@@ -12,12 +12,14 @@
 //! would mask takes no place, since nobody is asked about it ([`is_shown`]).
 //!
 //! A yes to an item that asked in other words, as one of another version of Hive, opens nothing. So the entry is asked
-//! about again, by the next one of its items ([`Asking::found`]), which counts among both numbers. A no stands.
+//! about again, by the next one of its items ([`Asking::found`]), which counts among both numbers, and tells the person
+//! where they said yes to the same entry before ([`told`]). A no stands.
 //!
 //! The log is what holds. Whoever looks reads the answer out of the inbox: once an answer is kept, at each tick and
 //! after each start of the daemon ([`given`]). So a yes counts as soon as the log holds it. The event
 //! `secret.allowed` records it at the next tick, or `secret.file_allowed` that to a file, once, under an id that is made
-//! of the entry too.
+//! of the entry too. That event alone opens nothing: a yes is held against the words that the person read, and not against
+//! the id alone. An event without an item, and one whose item asked in other words, has the person asked.
 //!
 //! The items need the setting steer, as every item does. While it is off nobody is asked, and an entry that nobody said
 //! yes to waits. A yes of before counts on.
@@ -68,6 +70,11 @@ impl Allowances {
     /// Those that the person gave.
     pub fn given(&self) -> impl Iterator<Item = Yes> {
         self.given.values().copied()
+    }
+
+    /// Whether `yes` is among them.
+    pub fn has(&self, yes: Yes) -> bool {
+        self.given.contains_key(yes.0.as_bytes())
     }
 
     /// The ends of those that are spent.
@@ -125,7 +132,7 @@ fn sorted(waits: Vec<Asking>, inbox: &Inbox) -> (Vec<Asking>, Vec<Allowance>) {
     let (mut unasked, mut given) = (Vec::new(), Vec::new());
     let mut seen = BTreeSet::new();
     for mut asking in waits {
-        if !seen.insert(asking.yes) {
+        if !seen.insert(asking.to()) {
             continue;
         }
         let Ok(found) = asking.found(|asking, item| {
@@ -142,6 +149,22 @@ fn sorted(waits: Vec<Asking>, inbox: &Inbox) -> (Vec<Asking>, Vec<Allowance>) {
         }
     }
     (unasked, given)
+}
+
+/// `asking`, which its item is to ask, where the person is told whether they said yes to the same entry before. So they did
+/// where an item before that one opened with the code of the entry, by `inbox` and the words in `blobs`, and has a yes of
+/// theirs. Where the words cannot be read any more, they are asked as about any other entry.
+pub fn told(asking: Asking, inbox: &Inbox, blobs: &dyn Blobs) -> Asking {
+    let before = asking.yes.items().take_while(|item| *item != asking.item);
+    let is_known = before.filter_map(|item| inbox.entry(item)).any(|asked| {
+        let is_yes = (asked.answer())
+            .is_some_and(|given| consent::is_yes(&given.answer.by, given.answer.choice));
+        is_yes
+            && blobs
+                .get(&asked.raised.question)
+                .is_ok_and(|words| asking.opens(&words))
+    });
+    Asking { is_known, ..asking }
 }
 
 /// Those of `waits` to which the person said yes, by `inbox`.
@@ -223,7 +246,11 @@ pub fn is_about_one(item: &Entry) -> bool {
 /// which a part is masked, so nobody is while the sanitizer is closed.
 pub fn is_shown(asking: &Asking, guard: &HomeSanitizer) -> bool {
     let own = guard.own_words();
-    let question = consent::question(asking);
+    // With each sentence that Hive can put into it ([`told`]).
+    let question = consent::question(&Asking {
+        is_known: true,
+        ..asking.clone()
+    });
     let options = asking.options();
     let words = options.iter().flat_map(|(text, then)| [*text, *then]);
     (asking.from_the_file().iter()).all(|words| Words::of(guard, words).shows(words))

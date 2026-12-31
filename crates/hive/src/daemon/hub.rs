@@ -2286,8 +2286,9 @@ fn asks_about_the_allowed<S: Store>(
     for recorded in given.chain(ends) {
         events.push(recorded.map_err(unwritten)?);
     }
-    for entry in look.unasked.iter().filter(|_| switched.is_some()) {
-        events.push(allowed::asks(entry, guard, writer, &words).map_err(unwritten)?);
+    for entry in look.unasked.into_iter().filter(|_| switched.is_some()) {
+        let entry = allowed::told(entry, &viewed.inbox, writer);
+        events.push(allowed::asks(&entry, guard, writer, &words).map_err(unwritten)?);
     }
     if !events.is_empty() {
         ingest
@@ -2793,13 +2794,14 @@ where
         hub
     }
 
-    /// Tells the sanitizer which yeses the log holds and which are spent, and what the person said since, so that a text
-    /// which they allowed passes from the first hook on and not from the first tick.
+    /// Tells the sanitizer which yeses the log holds and which are spent, and what the person said to the words of the
+    /// entries, by which alone a yes holds. So a text which they allowed passes from the first hook on and not from the
+    /// first tick.
     fn tell_the_guard(&mut self) {
         if let Some(guard) = &self.guard {
             let followers = self.projections();
             let log = one_of::<allowed::Allowances>(&followers);
-            guard.log_has(log.given(), log.spent());
+            guard.log_names(log.given(), log.spent());
         }
         self.take_the_yeses();
     }
@@ -8302,7 +8304,7 @@ where
     }
 
     /// Has each entry of `sanitizer.toml` hold from here on to which the person said yes in the inbox, as the log says
-    /// it (`inbox/allowed.rs`), and keeps the yes for the next tick, which records it ([`Hub::fall_due`]). An answer
+    /// it (`inbox/allowed.rs`), and keeps a yes that is new for the next tick, which records it ([`Hub::fall_due`]). An answer
     /// that was kept comes here before it is told to whoever gave it, so what they do next is judged by it.
     fn take_the_yeses(&mut self) {
         let Some(guard) = self.guard.clone() else {
@@ -8312,19 +8314,26 @@ where
         if waits.is_empty() {
             return;
         }
-        let given = allowed::given(waits, one_of::<Inbox>(&self.projections()));
+        let (given, new) = {
+            let followers = self.projections();
+            let given = allowed::given(waits, one_of::<Inbox>(&followers));
+            let log = one_of::<allowed::Allowances>(&followers);
+            let new = given.iter().filter(|(asking, _)| !log.has(asking.yes));
+            let new: Vec<allowed::Allowance> = new.cloned().collect();
+            (given, new)
+        };
         if given.is_empty() {
             return;
         }
-        if guard.person_said(
-            given
-                .iter()
-                .map(|(asking, given)| (asking.yes, given.answer.at)),
-        ) && let Some(line) = guard.lifts_nothing()
+        let said = given
+            .iter()
+            .map(|(asking, given)| (asking, given.answer.at));
+        if guard.said_to(said)
+            && let Some(line) = guard.lifts_nothing()
         {
             self.diagnostics.say(format!("hive daemon: {line}"));
         }
-        self.yeses.extend(given);
+        self.yeses.extend(new);
     }
 
     /// The answer to a request whose job on the writer of the store is kept, or why it was not:
