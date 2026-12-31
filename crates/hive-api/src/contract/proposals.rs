@@ -42,6 +42,11 @@
 //! then be of that session, so nothing is decided, and the reads go on, since else one such session would keep
 //! the person from all of them.
 //!
+//! **What came after an accepted change is told beside it.** The sessions that started with the new text are
+//! compared with those that started with the old one ([`AfterChange`]). A rise is a reason to look and no
+//! proof: something else may have changed in the same days, and two changes that were accepted in the same
+//! days cannot be told apart.
+//!
 //! **The three reads are the person's as well.** A diff shows lines of a file that the person keeps, and
 //! one for their own file names no project. A server refuses with `403 origin_refused` a request of
 //! which it can tell that a process of a session sent it, whatever its credential, as it does for a
@@ -94,6 +99,13 @@ pub struct ProposalView {
     pub diff: BodyRef,
     /// What the person decided, or `null` while it waits.
     pub decision: Option<DecisionView>,
+    /// What rose in the sessions that started with the text after it, each measure once. It is empty only where
+    /// each measure was judged and none rose. It is `null` where none is known to have risen and nobody can say
+    /// it of each: the proposal was not accepted, no session is known to have started with the new text yet, a
+    /// measure has too few draws on a side, or the server has not read its log since its start. The answer tells
+    /// the first by `decision` and none of the others apart.
+    #[serde(default)]
+    pub rose: Option<Vec<AfterMeasure>>,
 }
 
 /// Who made a proposal or a finding. Serialised as its name.
@@ -169,6 +181,72 @@ pub struct ProposalWhole {
     /// Why it cannot be accepted as things stand at the `at` of the answer, or `null` where nothing
     /// stands in the way and where it is decided. It is looked at again when the person accepts.
     pub blocked: Option<Blocked>,
+    /// What became of the sessions after it was accepted, or `null` where it was not, where no session is
+    /// known to have started with the new text, and while the server has not read its log since its start.
+    #[serde(default)]
+    pub after: Option<AfterChange>,
+}
+
+/// What became of the sessions that started with the text after an accepted change, beside those that started
+/// with the text before it.
+///
+/// After the acceptance each session says itself which text its checkout held, so one in an old checkout counts
+/// with the old text however late it ran. The sessions of the 30 days before the acceptance count with the old
+/// text too, where they ran in the project and the repository whose sessions had the file since, or in the project
+/// alone for the person's own file, which lies in no repository. A session that had neither text, or of which
+/// nobody can say it, counts nowhere, and so does a run of which not every session counts on the one side.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct AfterChange {
+    /// How many sessions started with the old text.
+    pub before: Count,
+    /// How many sessions started with the new text.
+    pub after: Count,
+    /// How many sessions of the project in the 30 days before the acceptance count on no side, since the log does
+    /// not say in which repository they ran. It is 0 for the person's own file.
+    pub unknown: Count,
+    /// The measures of which both sides have a part.
+    pub measures: Vec<MeasureView>,
+}
+
+/// One measure on both sides of a change.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct MeasureView {
+    /// What is measured.
+    pub measure: AfterMeasure,
+    /// Its share with the old text.
+    pub before: ShareView,
+    /// Its share with the new text.
+    pub after: ShareView,
+    /// Whether it rose: the share is higher by a quarter at least, and the difference is more than twice its
+    /// standard error. `null` where a side has fewer than 20 draws, so that nobody can say.
+    pub rose: Option<bool>,
+}
+
+/// What is measured of the sessions before and after a change. Serialised as its name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterMeasure {
+    /// The calls of tools that failed, of those that ran. A session is one draw.
+    FailedCalls,
+    /// The runs that ended failed or given up, of those that ended so or met their goal. A run is one draw.
+    FailedRuns,
+    /// The runs in which a rule placed a retry at a higher tier, of those that the router placed itself, at the
+    /// level `enforce`. A run is one draw.
+    EscalatedRuns,
+    /// A measure that this build does not know, from a later revision.
+    #[serde(other)]
+    Other,
+}
+
+/// A share, as the numbers of which it is made.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ShareView {
+    /// The sessions or runs that have a part of it.
+    pub draws: Count,
+    /// The calls or runs that count.
+    pub hits: Count,
+    /// The calls or runs of which they are.
+    pub of: Count,
 }
 
 /// A finding behind a proposal.
@@ -433,7 +511,8 @@ mod tests {
                 "decision": {
                     "by": ID, "at": "2026-12-06T11:00:00.000Z", "verdict": "accepted",
                     "commit": "3f9a0c1", "workspace": null
-                }
+                },
+                "rose": ["failed_calls"]
             },
             "diff": words("--- a/AGENTS.md\n"),
             "effect": null,
@@ -449,7 +528,20 @@ mod tests {
                 "kind": "commit", "workspace": ID, "repository": "/srv/work/shop",
                 "branch": "main", "files": ["AGENTS.md"]
             },
-            "blocked": { "reason": "hook", "why": "The hook pre-commit judges the commits." }
+            "blocked": { "reason": "hook", "why": "The hook pre-commit judges the commits." },
+            "after": {
+                "before": 41, "after": 32, "unknown": 3,
+                "measures": [
+                    {
+                        "measure": "failed_calls", "before": { "draws": 38, "hits": 12, "of": 600 },
+                        "after": { "draws": 30, "hits": 31, "of": 480 }, "rose": true
+                    },
+                    {
+                        "measure": "escalated_runs", "before": { "draws": 20, "hits": 1, "of": 20 },
+                        "after": { "draws": 19, "hits": 1, "of": 19 }, "rose": null
+                    }
+                ]
+            }
         })
     }
 
@@ -460,6 +552,19 @@ mod tests {
         value["proposal"]["later"] = json!(1);
         let read: ProposalWhole = serde_json::from_value(value).expect("a proposal");
         assert_eq!(serde_json::to_value(&read).expect("it is written"), whole());
+    }
+
+    /// An answer of a daemon of an earlier revision says nothing of the sessions after a change.
+    #[test]
+    fn an_answer_without_what_came_after_a_change_is_read() {
+        let mut value = whole();
+        value["proposal"]
+            .as_object_mut()
+            .expect("an object")
+            .remove("rose");
+        value.as_object_mut().expect("an object").remove("after");
+        let read: ProposalWhole = serde_json::from_value(value).expect("a proposal");
+        assert_eq!((read.proposal.rose, read.after), (None, None));
     }
 
     #[test]
@@ -486,9 +591,14 @@ mod tests {
         value["accepting"] = json!({ "kind": "request", "number": 7 });
         value["blocked"]["reason"] = json!("frozen");
         value["proposal"]["maker"] = json!("person");
+        value["proposal"]["rose"] = json!(["compactions"]);
+        value["after"]["measures"][0]["measure"] = json!("compactions");
         let read: ProposalWhole = serde_json::from_value(value).expect("a proposal");
         assert_eq!(read.accepting, Some(Accepting::Other));
         assert_eq!(read.proposal.maker, Maker::Other);
+        assert_eq!(read.proposal.rose, Some(vec![AfterMeasure::Other]));
+        let measures = read.after.expect("what came after").measures;
+        assert_eq!(measures[0].measure, AfterMeasure::Other);
         assert_eq!(read.blocked.map(|one| one.reason), Some(BlockedBy::Other));
     }
 

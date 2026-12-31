@@ -799,6 +799,62 @@
         ],
         "type": "object"
       },
+      "AfterChange": {
+        "description": "What became of the sessions that started with the text after an accepted change, beside those that started\nwith the text before it.\n\nAfter the acceptance each session says itself which text its checkout held, so one in an old checkout counts\nwith the old text however late it ran. The sessions of the 30 days before the acceptance count with the old\ntext too, where they ran in the project and the repository whose sessions had the file since, or in the project\nalone for the person's own file, which lies in no repository. A session that had neither text, or of which\nnobody can say it, counts nowhere, and so does a run of which not every session counts on the one side.",
+        "properties": {
+          "after": {
+            "$ref": "#/components/schemas/Count",
+            "description": "How many sessions started with the new text."
+          },
+          "before": {
+            "$ref": "#/components/schemas/Count",
+            "description": "How many sessions started with the old text."
+          },
+          "measures": {
+            "description": "The measures of which both sides have a part.",
+            "items": {
+              "$ref": "#/components/schemas/MeasureView"
+            },
+            "type": "array"
+          },
+          "unknown": {
+            "$ref": "#/components/schemas/Count",
+            "description": "How many sessions of the project in the 30 days before the acceptance count on no side, since the log does\nnot say in which repository they ran. It is 0 for the person's own file."
+          }
+        },
+        "required": [
+          "before",
+          "after",
+          "unknown",
+          "measures"
+        ],
+        "type": "object"
+      },
+      "AfterMeasure": {
+        "description": "What is measured of the sessions before and after a change. Serialised as its name.",
+        "oneOf": [
+          {
+            "const": "failed_calls",
+            "description": "The calls of tools that failed, of those that ran. A session is one draw.",
+            "type": "string"
+          },
+          {
+            "const": "failed_runs",
+            "description": "The runs that ended failed or given up, of those that ended so or met their goal. A run is one draw.",
+            "type": "string"
+          },
+          {
+            "const": "escalated_runs",
+            "description": "The runs in which a rule placed a retry at a higher tier, of those that the router placed itself, at the\nlevel `enforce`. A run is one draw.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "A measure that this build does not know, from a later revision.",
+            "type": "string"
+          }
+        ]
+      },
       "Agent": {
         "additionalProperties": false,
         "description": "A durable worker identity with a role, a brief and at most one parent. It lives through\none or more sessions.\n\nAn agent is started by another agent, its parent, by a step of the run's workflow, by a\ntemplate, or by the run itself, and it names at most one of a parent, a step and a\ntemplate. The agent that the run itself started is the run's coordinator. An agent that\nanother agent started is a worker. An agent is not its own parent, and an in-session worker\nhas one, so the agent of a template has a session of its own.\n\nThe agent of a template sits in the run that its template acts on, and a use that acts on\nno single run, such as a diagnosis over many runs or a pass of the optimizer, sits in a run\nof its own that names no shape. A session of such an agent that goes on takes back the\nagent's end and never its run's. The brief and the tasks are kept with the run's plan and\ntasks, not here. Serialised as its fields,\n`{\"id\":\"<id>\",\"run\":\"<id>\",\"parent\":\"<id>\",\"step\":null,\"template\":null,\"name\":\"developer-2\",\"role\":{\"kind\":\"role\",\"role\":\"developer\"},\"hosting\":\"own_session\",\"end\":null}`,\nwith `\"parent\":null` for the coordinator and for an agent that a step or a template\nstarted.",
@@ -6437,6 +6493,36 @@
         "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
         "type": "string"
       },
+      "MeasureView": {
+        "description": "One measure on both sides of a change.",
+        "properties": {
+          "after": {
+            "$ref": "#/components/schemas/ShareView",
+            "description": "Its share with the new text."
+          },
+          "before": {
+            "$ref": "#/components/schemas/ShareView",
+            "description": "Its share with the old text."
+          },
+          "measure": {
+            "$ref": "#/components/schemas/AfterMeasure",
+            "description": "What is measured."
+          },
+          "rose": {
+            "description": "Whether it rose: the share is higher by a quarter at least, and the difference is more than twice its\nstandard error. `null` where a side has fewer than 20 draws, so that nobody can say.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "measure",
+          "before",
+          "after"
+        ],
+        "type": "object"
+      },
       "MessageType": {
         "description": "The types of a message between agents. A worker sends `started`, `milestone`, `question`,\n`blocked` and `done` to its coordinator, and a coordinator sends `answer`, `nudge`, `pause`,\n`resume`, `stop` and `rotate` to a worker. Serialised as those words.",
         "oneOf": [
@@ -8164,6 +8250,17 @@
             ],
             "description": "The accepted proposal that it takes back, or `null`."
           },
+          "rose": {
+            "default": null,
+            "description": "What rose in the sessions that started with the text after it, each measure once. It is empty only where\neach measure was judged and none rose. It is `null` where none is known to have risen and nobody can say\nit of each: the proposal was not accepted, no session is known to have started with the new text yet, a\nmeasure has too few draws on a side, or the server has not read its log since its start. The answer tells\nthe first by `decision` and none of the others apart.",
+            "items": {
+              "$ref": "#/components/schemas/AfterMeasure"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "rule": {
             "anyOf": [
               {
@@ -8208,6 +8305,18 @@
               }
             ],
             "description": "What accepting it does, or `null` where it is decided, where the diff was removed, does not read or is\ntoo long to be shown whole, and where no checkout of its repository is known on this node. Of one that\nwaits `blocked` says then which of these it is."
+          },
+          "after": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AfterChange"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "What became of the sessions after it was accepted, or `null` where it was not, where no session is\nknown to have started with the new text, and while the server has not read its log since its start."
           },
           "blocked": {
             "anyOf": [
@@ -11067,6 +11176,29 @@
         "minimum": 0,
         "type": "integer"
       },
+      "ShareView": {
+        "description": "A share, as the numbers of which it is made.",
+        "properties": {
+          "draws": {
+            "$ref": "#/components/schemas/Count",
+            "description": "The sessions or runs that have a part of it."
+          },
+          "hits": {
+            "$ref": "#/components/schemas/Count",
+            "description": "The calls or runs that count."
+          },
+          "of": {
+            "$ref": "#/components/schemas/Count",
+            "description": "The calls or runs of which they are."
+          }
+        },
+        "required": [
+          "draws",
+          "hits",
+          "of"
+        ],
+        "type": "object"
+      },
       "Shown": {
         "description": "One text of a conversation, as words to read: at most [`TEXT_MOST`] bytes of it.\n\nIts `Debug` says how long it is and never what it says, so that no log and no failure of a test\nshows the words of a conversation by accident.",
         "properties": {
@@ -13776,7 +13908,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.49.0"
+    "version": "1.50.0"
   },
   "openapi": "3.1.1",
   "paths": {
