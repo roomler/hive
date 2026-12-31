@@ -41,6 +41,14 @@
 //!   points, with the same harness id, else one of the same tool where either has no harness id.
 //!   A call that has not ended runs until the end of its session or the time of the reading,
 //!   whichever is earlier, and is added at the reading;
+//! - **whether the tool time is known**: it is where a call of the agent took a time, or where a
+//!   source that sees calls watched the agent ([`Eye`]), no end stands without its call, and no report
+//!   of a call without its end. The import of a transcript writes no call, so an agent whose record of
+//!   a session begins with what the import wrote was at work there while nobody saw its calls. An end
+//!   that no call was paired with is a call whose time does not count, and so is a report about an end
+//!   that the session does not hold: telemetry alone writes the end of a call that went well and no
+//!   call, and of one that failed the report alone. Where the agent has any of them and no call that
+//!   took a time, its tool time is nothing for want of a record ([`Time::agent`]);
 //! - **what an agent used**: the calls of each tool, by its class, the failures among them and
 //!   their time, for `agents.uses` (K10 of the API).
 //!
@@ -64,7 +72,8 @@
 //! live in the track of the session that their data names, with which they fold. Every kind of
 //! report names a session, since each sits at the depth of a session or of a turn, so a report is kept with the
 //! session of its envelope, which is the session of the event that it is about. Beside the tracks
-//! it keeps, by agent, the sessions whose requests and calls name that agent in their envelopes,
+//! it keeps, by agent, the sessions whose requests and calls name that agent in their envelopes and
+//! those in which a harness reported it as a worker,
 //! made from the tracks and going with them, so that the time of one agent and what it used read
 //! the sessions in which its events may count and no other.
 
@@ -113,6 +122,8 @@ pub struct Call {
 /// The end of a tool call, as the projection keeps it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct End {
+    /// The agent of its envelope.
+    pub agent: Option<AgentId>,
     /// The harness's id of the call.
     pub harness_id: Option<ExternalId>,
     /// The tool.
@@ -121,14 +132,52 @@ pub struct End {
     pub outcome: ToolOutcome,
 }
 
-/// The time of one envelope agent of a session, summed. An agent whose requests and ended calls
-/// took no time has no entry.
+/// The time of one envelope agent of a session, summed. An agent whose requests took no time, and
+/// of which no call ended but refused ones, has no entry.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Spent {
     /// The model time of its requests, in milliseconds.
     pub model: u128,
     /// The time of its calls that ended, in milliseconds.
     pub tools: u128,
+    /// Its calls that ended and took a time, which may be nothing: every one but those that were
+    /// refused, which never ran.
+    pub timed: u64,
+    /// The ends under it that no call was paired with, but those of a refusal: calls that ran and
+    /// whose time does not count.
+    pub unpaired: u64,
+}
+
+/// What an event says of whether the calls of its agent were seen when it was written.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Eye {
+    /// A source wrote it that sees the calls of tools: a hook, telemetry, or a source that this build
+    /// has no name for.
+    Watched,
+    /// The import of a transcript wrote it, and it says that the agent was at work: a request, or the
+    /// start or the end of a worker. The import writes no call.
+    Imported,
+    /// It says neither: what Hive, the status line or the import wrote beside the work of the agent, and
+    /// what the stream of a launch wrote, which leaves the calls and their ends to the hooks and gives
+    /// the refusals alone.
+    Silent,
+}
+
+impl Eye {
+    /// What an event says.
+    fn of(event: &Event) -> Self {
+        match (&event.source, &event.data) {
+            (
+                Source::TranscriptImport,
+                Data::ModelRequestCompleted(_) | Data::AgentStarted(_) | Data::AgentFinished(_),
+            ) => Self::Imported,
+            (
+                Source::TranscriptImport | Source::LaunchStream | Source::StatusLine | Source::Hive,
+                _,
+            ) => Self::Silent,
+            _ => Self::Watched,
+        }
+    }
 }
 
 /// What one envelope agent of a session used of one tool of one class. A tool that it never
@@ -146,20 +195,24 @@ pub struct Used {
 /// The key of what an agent used: the agent of the envelope, the tool, its class.
 pub type UseKey = (Option<AgentId>, ExternalId, Option<ToolClass>);
 
-/// Points of a session, each under an agent.
+/// Points of a session, each under an agent, with what its event says of the calls of that agent.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub struct Points(BTreeMap<Option<AgentId>, BTreeSet<Point>>);
+pub struct Points(BTreeMap<Option<AgentId>, BTreeMap<Point, Eye>>);
 
 impl Points {
     /// The latest of them, whatever its agent.
     pub fn last(&self) -> Option<&Point> {
-        self.0.values().filter_map(BTreeSet::last).max()
+        (self.0.values())
+            .filter_map(|points| points.last_key_value())
+            .map(|(point, _)| point)
+            .max()
     }
 
     /// Those of a range, in their order, whatever their agents.
     pub fn range(&self, range: impl RangeBounds<Point> + Clone) -> impl Iterator<Item = &Point> {
         let mut points: Vec<&Point> = (self.0.values())
             .flat_map(|points| points.range(range.clone()))
+            .map(|(point, _)| point)
             .collect();
         points.sort_unstable();
         points.into_iter()
@@ -171,8 +224,19 @@ impl Points {
     }
 
     /// Takes a point of an agent.
-    fn insert(&mut self, agent: Option<AgentId>, point: Point) {
-        self.0.entry(agent).or_default().insert(point);
+    fn insert(&mut self, agent: Option<AgentId>, point: Point, eye: Eye) {
+        self.0.entry(agent).or_default().insert(point, eye);
+    }
+
+    /// The first time at which an event of an agent says whether its calls were seen, and what it
+    /// says. Where two of that time say it, the one that saw them stands.
+    fn first_eye(&self, agent: Option<AgentId>) -> Option<(Timestamp, Eye)> {
+        let mut eyes = (self.0.get(&agent)?.iter())
+            .filter(|(_, eye)| **eye != Eye::Silent)
+            .map(|(point, eye)| (point.0, *eye))
+            .peekable();
+        let first = eyes.peek()?.0;
+        eyes.take_while(|(time, _)| *time == first).min()
     }
 
     /// Lets a point of an agent go.
@@ -189,7 +253,7 @@ impl Points {
     /// The agent of a point: `near` where the point is one of its, else whichever has it.
     fn agent_of(&self, point: Point, near: Option<AgentId>) -> Option<Option<AgentId>> {
         let has = |agent: &Option<AgentId>| {
-            (self.0.get(agent)).is_some_and(|points| points.contains(&point))
+            (self.0.get(agent)).is_some_and(|points| points.contains_key(&point))
         };
         (has(&near).then_some(near)).or_else(|| self.0.keys().copied().find(has))
     }
@@ -198,7 +262,7 @@ impl Points {
     fn latest_before(&self, time: Timestamp) -> Option<Timestamp> {
         (self.0.values())
             .filter_map(|points| points.range(..first_at(time)).next_back())
-            .map(|point| point.0)
+            .map(|(point, _)| point.0)
             .max()
     }
 
@@ -208,7 +272,7 @@ impl Points {
         points
             .range(..first_at(time))
             .next_back()
-            .map(|point| point.0)
+            .map(|(point, _)| point.0)
     }
 
     /// The points of an agent at the next time after a time at which it has one.
@@ -218,6 +282,7 @@ impl Points {
         };
         let mut after = points
             .range((Bound::Excluded(last_at(time)), Bound::Unbounded))
+            .map(|(point, _)| point)
             .peekable();
         let next = after.peek().map(|point| point.0);
         after
@@ -232,20 +297,21 @@ impl Points {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 struct Worker {
     /// Its starts, with the parent that each names.
-    starts: BTreeMap<Point, Option<AgentId>>,
-    /// Its ends, with whether each stands at the result of the call that started the worker.
-    ends: BTreeMap<Point, bool>,
+    starts: BTreeMap<Point, (Option<AgentId>, Eye)>,
+    /// Its ends. One that the import wrote stands at the result of the call that started the worker.
+    ends: BTreeMap<Point, Eye>,
 }
 
 impl Worker {
     /// The moments that its starts and its ends give, each with its agent: all of them to the
     /// worker, and an end at the result of its call to the parent of its first start as well.
-    fn moments(&self, worker: AgentId) -> Vec<(AgentId, Point)> {
-        let parent = self.starts.values().next().copied().flatten();
-        let own = self.starts.keys().chain(self.ends.keys());
-        let returned = (self.ends.iter()).filter_map(|(end, returned)| returned.then_some(*end));
-        own.map(|point| (worker, *point))
-            .chain(returned.filter_map(|end| Some((parent?, end))))
+    fn moments(&self, worker: AgentId) -> Vec<(AgentId, Point, Eye)> {
+        let parent = self.starts.values().next().and_then(|(parent, _)| *parent);
+        let starts = self.starts.iter().map(|(start, (_, eye))| (*start, *eye));
+        let ends = self.ends.iter().map(|(end, eye)| (*end, *eye));
+        let returned = ends.clone().filter(|(_, eye)| *eye == Eye::Imported);
+        (starts.chain(ends).map(|(point, eye)| (worker, point, eye)))
+            .chain(returned.filter_map(|(end, eye)| Some((parent?, end, eye))))
             .collect()
     }
 }
@@ -299,6 +365,9 @@ pub struct Track {
     /// The family and the id of the event that each report of a duration in the session is about,
     /// by the id of the report.
     abouts: BTreeMap<Uuid, (Family, Uuid)>,
+    /// The end that each report of a call in the session is about, whether it says a duration or not,
+    /// by the agent of its envelope and the id of the report ([`Track::reports_alone`]).
+    reports: BTreeMap<Option<AgentId>, BTreeMap<Uuid, Uuid>>,
 }
 
 /// The reports of the duration of the events of one family: by the id of the event that each is
@@ -310,10 +379,10 @@ type Durations = BTreeMap<Uuid, BTreeMap<Precedence, Duration>>;
 pub struct Time {
     /// Each session that a read event names.
     sessions: BTreeMap<SessionId, Track>,
-    /// The sessions whose requests and calls name each agent in their envelopes, with how many of
-    /// them do: with the sessions whose record names the agent, the sessions in which its time may
-    /// count ([`Time::counting`]), so that the time of one agent reads no other session. It is
-    /// made from the tracks alone, and goes with them.
+    /// The sessions whose requests and calls name each agent in their envelopes, and those in which a
+    /// harness reported it as a worker, with how many events do: with the sessions whose record names
+    /// the agent, the sessions in which its time may count ([`Time::counting`]), so that the time of
+    /// one agent reads no other session. It is made from the tracks alone, and goes with them.
     named: BTreeMap<AgentId, BTreeMap<SessionId, u64>>,
     /// The duration of each request that a source reported, by the id of the request's event.
     request_durations: Durations,
@@ -500,28 +569,29 @@ impl Track {
 
     /// Changes the starts and the ends of a worker of the session, drops it where it has none left,
     /// and works out again the requests that what they give to it and to its parent may change.
-    fn change_worker(
+    fn change_worker<T>(
         &mut self,
         id: AgentId,
         durations: &Durations,
-        change: impl FnOnce(&mut Worker),
-    ) {
+        change: impl FnOnce(&mut Worker) -> T,
+    ) -> T {
         let worker = self.workers.entry(id).or_default();
         let before = worker.moments(id);
-        change(worker);
+        let changed = change(worker);
         let after = worker.moments(id);
         if *worker == Worker::default() {
             self.workers.remove(&id);
         }
-        for (agent, point) in &before {
+        for (agent, point, _) in &before {
             self.moments.remove(Some(*agent), *point);
         }
-        for (agent, point) in &after {
-            self.moments.insert(Some(*agent), *point);
+        for (agent, point, eye) in &after {
+            self.moments.insert(Some(*agent), *point, *eye);
         }
-        for (agent, point) in before.into_iter().chain(after) {
+        for (agent, point, _) in before.into_iter().chain(after) {
             self.retime_after(Some(agent), point.0, durations);
         }
+        changed
     }
 
     /// Changes the sums of an envelope agent, and drops them where they come to nothing.
@@ -562,8 +632,10 @@ impl Track {
     }
 
     /// Adds what a pair gives, or takes it away: the time of the call to its agent and to its tool,
-    /// and a failure where the end says the call failed.
+    /// and a failure where the end says the call failed. The end is one without a call no longer, or
+    /// one again.
     fn count_pair(&mut self, end: Point, call: Point, durations: &Durations, add: bool) {
+        self.count_unpaired(end, !add);
         let outcome = self.ends.get(&end).map(|end| end.outcome);
         let time = Self::call_time(end, call, outcome, durations);
         let failed = outcome == Some(ToolOutcome::Failed);
@@ -575,21 +647,42 @@ impl Track {
             (call.agent, call.tool.clone(), call.class.clone()),
         );
         let failures = u64::from(failed);
+        let timed = u64::from(outcome != Some(ToolOutcome::Refused));
         if add {
-            self.spend(agent, |spent| spent.tools += time);
+            self.spend(agent, |spent| {
+                spent.tools += time;
+                spent.timed += timed;
+            });
             self.use_tool(key, |used| {
                 used.time += time;
                 used.failures += failures;
             });
         } else {
             self.spend(agent, |spent| {
-                spent.tools = spent.tools.saturating_sub(time)
+                spent.tools = spent.tools.saturating_sub(time);
+                spent.timed = spent.timed.saturating_sub(timed);
             });
             self.use_tool(key, |used| {
                 used.time = used.time.saturating_sub(time);
                 used.failures = used.failures.saturating_sub(failures);
             });
         }
+    }
+
+    /// Counts an end of the session among those that no call was paired with, or takes it from them. The
+    /// end of a call that was refused is none: the call never ran, so its time is known to be nothing.
+    fn count_unpaired(&mut self, end: Point, add: bool) {
+        let Some(end) = (self.ends.get(&end)).filter(|end| end.outcome != ToolOutcome::Refused)
+        else {
+            return;
+        };
+        self.spend(end.agent, |spent| {
+            spent.unpaired = if add {
+                spent.unpaired + 1
+            } else {
+                spent.unpaired.saturating_sub(1)
+            };
+        });
     }
 
     /// Takes back the pairs that a call or an end at `point` with this harness id may change as it comes
@@ -684,11 +777,14 @@ impl Track {
             Some(id) => *self.ended.entry(hashed(id)).or_default() += 1,
             None => self.unnamed += 1,
         }
+        self.count_unpaired(point, false);
         self.ends.insert(point, end);
+        self.count_unpaired(point, true);
     }
 
     /// Lets an end of a call of the session go.
     fn remove_end(&mut self, point: Point) {
+        self.count_unpaired(point, false);
         let Some(end) = self.ends.remove(&point) else {
             return;
         };
@@ -766,6 +862,47 @@ impl Track {
             })
     }
 
+    /// Whether the record of an agent in the session begins with work whose calls nobody saw, by the
+    /// envelope agents that count under it: the first of their events, or of the starts and the ends
+    /// of workers that count as theirs, that says it of its time ([`Eye`]).
+    ///
+    /// The first one decides. In a session that Hive watched, the start of the agent or the prompt that
+    /// a hook wrote stands before the first request that the import read for it. In one that was
+    /// imported and then gone on with, the requests of the import stand first.
+    fn unseen(&self, counts: impl Fn(Option<AgentId>) -> bool) -> bool {
+        let first = |points: &Points| {
+            (points.0.keys().copied())
+                .filter(|agent| counts(*agent))
+                .filter_map(|agent| points.first_eye(agent))
+                .min()
+        };
+        (first(&self.events).into_iter())
+            .chain(first(&self.moments))
+            .min()
+            .is_some_and(|(_, eye)| eye == Eye::Imported)
+    }
+
+    /// Whether a report in the session is about the end of a call that the session does not hold, by the
+    /// envelope agents that count under an agent: a call that ran, of which the log has no end. So
+    /// telemetry writes a call that failed.
+    fn reports_alone(&self, counts: impl Fn(Option<AgentId>) -> bool) -> bool {
+        let holds =
+            |end: &Uuid| (self.homes.get(end)).is_some_and(|point| self.ends.contains_key(point));
+        (self.reports.iter())
+            .filter(|(agent, _)| counts(**agent))
+            .any(|(_, ends)| ends.values().any(|end| !holds(end)))
+    }
+
+    /// Lets a report of an agent go, where the event of the id is one.
+    fn remove_report(&mut self, agent: Option<AgentId>, id: Uuid) {
+        if let Some(reports) = self.reports.get_mut(&agent) {
+            reports.remove(&id);
+            if reports.is_empty() {
+                self.reports.remove(&agent);
+            }
+        }
+    }
+
     /// The calls that no end took, by their point.
     fn open_calls(&self) -> impl Iterator<Item = (&Point, &Call)> {
         self.open
@@ -782,10 +919,10 @@ impl Time {
 
     /// The sessions in which an event may count under an agent, each once and by id, with what the
     /// projection keeps of each: those whose requests or calls name the agent in their envelopes,
-    /// and those whose record names it (`Spine::sessions_named`), where an event whose envelope
-    /// names no agent whose run started counts. An event of any other session counts under
-    /// another agent (`Spine::counts_under`), so the time of an agent and what it used read these
-    /// and no other.
+    /// those in which a harness reported it as a worker, and those whose record names it
+    /// (`Spine::sessions_named`), where an event whose envelope names no agent whose run started
+    /// counts. An event of any other session counts under another agent (`Spine::counts_under`),
+    /// so the time of an agent and what it used read these and no other.
     fn counting<'a>(
         &'a self,
         spine: &Spine<'_>,
@@ -809,7 +946,7 @@ impl Time {
         let point = (event.at, id);
         let track = self.sessions.entry(session).or_default();
         track.homes.insert(id, point);
-        track.events.insert(event.agent, point);
+        track.events.insert(event.agent, point, Eye::of(event));
         match &event.data {
             Data::ModelRequestCompleted(_) => {
                 let request = Request {
@@ -845,12 +982,17 @@ impl Time {
                 let id = data.harness_id.as_ref();
                 let again = track.unpair(point, id, true, &self.call_durations);
                 let end = End {
+                    agent: event.agent,
                     harness_id: data.harness_id.clone(),
                     tool: data.tool.clone(),
                     outcome: data.outcome,
                 };
                 track.insert_end(point, end);
                 track.pair(again, &self.call_durations);
+            }
+            Data::ToolReported(data) => {
+                let about = Uuid::from_bytes(*data.about.as_bytes());
+                (track.reports.entry(event.agent).or_default()).insert(id, about);
             }
             _ => {}
         }
@@ -865,15 +1007,17 @@ impl Time {
         let point = (event.at, id);
         let track = self.sessions.entry(session).or_default();
         track.homes.insert(id, point);
-        track.change_worker(agent, &self.request_durations, |worker| match &event.data {
-            Data::AgentStarted(started) => {
-                worker.starts.insert(point, started.parent);
-            }
-            _ => {
-                let returned = event.source == Source::TranscriptImport;
-                worker.ends.insert(point, returned);
-            }
-        });
+        let eye = Eye::of(event);
+        let before =
+            track.change_worker(agent, &self.request_durations, |worker| match &event.data {
+                Data::AgentStarted(started) => {
+                    (worker.starts.insert(point, (started.parent, eye))).map(|_| ())
+                }
+                _ => worker.ends.insert(point, eye).map(|_| ()),
+            });
+        if before.is_none() {
+            name(&mut self.named, Some(agent), session);
+        }
     }
 
     /// Takes a report of a duration in its session: the duration that it says, by its precedence
@@ -1010,12 +1154,14 @@ impl Time {
         }
         if let Some(agent) = track.events.agent_of(point, by) {
             track.events.remove(agent, point);
+            track.remove_report(agent, id);
             track.retime_after(agent, at, &self.request_durations);
         } else if let Some(worker) = track.worker_of(point, by) {
             track.change_worker(worker, &self.request_durations, |worker| {
                 worker.starts.remove(&point);
                 worker.ends.remove(&point);
             });
+            unname(&mut self.named, Some(worker), session);
         }
         if track.events.is_empty() && track.workers.is_empty() {
             self.sessions.remove(&session);
@@ -1032,7 +1178,12 @@ impl Time {
             .collect();
         for (session, track) in &gone {
             let agents = track.requests.values().map(|request| request.agent);
-            for agent in agents.chain(track.calls.values().map(|call| call.agent)) {
+            let workers = (track.workers.iter()).flat_map(|(agent, worker)| {
+                let events = worker.starts.len() + worker.ends.len();
+                core::iter::repeat_n(Some(*agent), events)
+            });
+            let calls = track.calls.values().map(|call| call.agent);
+            for agent in agents.chain(calls).chain(workers) {
                 unname(&mut self.named, agent, *session);
             }
         }
@@ -1121,7 +1272,7 @@ impl Projection for Time {
     }
 
     fn version(&self) -> u32 {
-        3
+        4
     }
 
     fn reads(&self) -> Reads {
@@ -1438,7 +1589,12 @@ mod tests {
 
         /// The start of a worker that a harness reported in the session of a place under an id, by
         /// a source, with the agent of the place as its parent. It gives the place of the worker.
-        fn worker(&mut self, (second, source): (u64, Source), of: Place, id: &str) -> Place {
+        pub(super) fn worker(
+            &mut self,
+            (second, source): (u64, Source),
+            of: Place,
+            id: &str,
+        ) -> Place {
             let worker = agent::Worker {
                 session: of.session,
                 harness_id: external(id),
@@ -1459,7 +1615,12 @@ mod tests {
         }
 
         /// The end of the worker of a place that a harness reported under an id, by a source.
-        fn worker_ended(&mut self, (second, source): (u64, Source), of: Place, id: &str) {
+        pub(super) fn worker_ended(
+            &mut self,
+            (second, source): (u64, Source),
+            of: Place,
+            id: &str,
+        ) {
             let worker = agent::Worker {
                 session: of.session,
                 harness_id: external(id),
@@ -1501,6 +1662,15 @@ mod tests {
         }
 
         pub(super) fn request(&mut self, second: u64, place: Place) -> Point {
+            self.request_by((second, Source::Hook), place)
+        }
+
+        /// A request that a source wrote.
+        pub(super) fn request_by(
+            &mut self,
+            (second, source): (u64, Source),
+            place: Place,
+        ) -> Point {
             let data = model_request::Completed {
                 harness_id: None,
                 model: DialSetting::from_reported("model-a").expect("a model"),
@@ -1508,7 +1678,7 @@ mod tests {
                 billing: Billing::NONE,
             };
             let tree = (place.run, Some(place.agent), Some(place.session));
-            self.push(second, tree, Source::Hook, data.into())
+            self.push(second, tree, source, data.into())
         }
 
         /// A report by a source that the request at a point took a number of seconds.
@@ -1579,6 +1749,19 @@ mod tests {
                 on: tool::ReportOn::Finished {
                     result_size: None,
                     duration: Some(seconds(took)),
+                },
+            };
+            let tree = (place.run, Some(place.agent), Some(place.session));
+            self.push(second, tree, Source::Telemetry, data.into())
+        }
+
+        /// A report by telemetry of the size of the result alone, of the call of the end at a point.
+        pub(super) fn call_gave(&mut self, second: u64, place: Place, about: Point) -> Point {
+            let data = tool::Reported {
+                about: event_id(about),
+                on: tool::ReportOn::Finished {
+                    result_size: Some(hive_core::cost::Count::new(40).expect("a size")),
+                    duration: None,
                 },
             };
             let tree = (place.run, Some(place.agent), Some(place.session));
@@ -2265,6 +2448,17 @@ mod tests {
         log.request(11, second);
         log.worker_ended((12, Source::Hook), second, "second");
         log.request(20, one);
+        // Work that the import read, a call that took a time and one that was refused, ends whose calls
+        // are not there, and a report whose end goes before it.
+        log.request_by((21, Source::TranscriptImport), one);
+        log.called(22, one, (Some("a"), "Read"), Some(ToolClass::Read));
+        log.call_ended(23, one, (Some("a"), "Read"), ToolOutcome::Ok);
+        log.called(24, one, (Some("b"), "Bash"), Some(ToolClass::Execute));
+        log.call_ended(25, one, (Some("b"), "Bash"), ToolOutcome::Refused);
+        log.call_ended(26, second, (Some("c"), "Read"), ToolOutcome::Ok);
+        log.call_ended(27, first, (None, "Bash"), ToolOutcome::Failed);
+        let end = log.call_ended(28, one, (Some("d"), "Read"), ToolOutcome::Failed);
+        log.call_took(29, one, end, 2);
         let (mut time, _) = rebuilt(&log.texts);
         while !log.texts.is_empty() {
             let text = log.texts.remove(0);
@@ -2279,6 +2473,17 @@ mod tests {
             );
         }
         assert_eq!(time, Time::default());
+    }
+
+    /// The rows of version 3 hold nothing of whether the time of the tools is known, so a store that
+    /// holds them has them written again.
+    #[test]
+    fn the_version_is_the_one_whose_rows_say_whether_the_tool_time_is_known() {
+        assert_eq!(
+            Time::default().version(),
+            4,
+            "a change of what the projection keeps or gives raises its version, and the number here with it: Projection::version in crates/hive-store/src/projections/time/mod.rs"
+        );
     }
 
     #[test]
@@ -2441,6 +2646,7 @@ mod tests {
                         track.insert_end(
                             point,
                             End {
+                                agent: None,
                                 harness_id,
                                 tool,
                                 outcome,
