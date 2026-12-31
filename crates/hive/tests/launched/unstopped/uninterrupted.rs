@@ -30,6 +30,7 @@ fn interrupts(case: &Case, part: &Launched) {
 fn cut(case: &Case, count: usize) {
     let interrupt = ("sessions.interrupt", case.session, serde_json::json!({}));
     left_kept(&case.daemon, case.starts(), &vec![interrupt; count]);
+    case.nothing_runs_on();
     assert_eq!(kept(case), count);
 }
 
