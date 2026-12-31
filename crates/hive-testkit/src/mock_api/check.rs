@@ -100,12 +100,14 @@
 //! `Options::budgets`): the seed log holds no conversation, and a command that sets a budget would
 //! write. Nor does the mock take the two commands of `account-order` unless it was started with them
 //! (`Options::account_order`), since they would write as well. The mock leaves `project-moves`,
-//! `templates`, `kept-tasks`, `messages` and `unknown-events` out: its log holds no project that moved and no
-//! task, it reads no file that declares a template, its log lies in memory and loses nothing, and the commands
-//! on a task and of a message would write. So the check asks their door, their paths and their refusals on a
-//! server that names them, and the tests of each server hold their answers. It asks those of
-//! `account-order` with the credential of a page that it opens: a server may refuse them to a terminal
-//! while it does not know the process of a live session, whatever else is wrong with the request.
+//! `templates`, `kept-tasks`, `messages`, `unknown-events` and `proposals` out: its log holds no project that
+//! moved, no task and no proposal, it reads no file that declares a template, its log lies in memory and
+//! loses nothing, and the commands on a task and of a message would write. So the check asks their door,
+//! their paths and their refusals on a server that names them, and the tests of each server hold their
+//! answers. It asks those of
+//! `account-order` and of the decision on a proposal with the credential of a page that it opens: a server may
+//! refuse them to a terminal while it does not know the process of a live session, whatever else is wrong with
+//! the request.
 //!
 //! A server that keeps the order of the accounts says in `accounts.list` how the order uses each and which
 //! decision chose it last. The example says neither, as the mock does not from the start. The check takes
@@ -299,6 +301,7 @@ use hive_api::contract::live::{
 };
 use hive_api::contract::project_moves::{MoveAccepted, MovePage};
 use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
+use hive_api::contract::proposals::{ProposalPage, ProposalWhole};
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::{RouterSessionPage, RouterSessionView};
 use hive_api::contract::routes::{Method, ROUTES, Route};
@@ -328,7 +331,7 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 12_557;
+pub const RUN_CONNECTIONS_MOST: u64 = 12_648;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
@@ -3062,7 +3065,8 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         | "kept-tasks.tick"
         | "kept-tasks.untick"
         | "messages.send"
-        | "unknown-events.accept" => through::<Accepted>(&body),
+        | "unknown-events.accept"
+        | "proposals.decide" => through::<Accepted>(&body),
         "unknown-events.list" => through::<One<UnknownEvents>>(&body),
         "inbox.list" => through::<InboxPage>(&body),
         "inbox.get" => through::<One<InboxItemView>>(&body),
@@ -3076,6 +3080,8 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "project-moves.list" => through::<MovePage>(&body),
         "project-moves.confirm" => through::<MoveAccepted>(&body),
         "templates.list" => through::<One<DeclaredTemplates>>(&body),
+        "proposals.list" => through::<ProposalPage>(&body),
+        "proposals.get" => through::<One<ProposalWhole>>(&body),
         "transcripts.live" => {
             let frames = body
                 .as_array()
@@ -3571,6 +3577,22 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
                 Some(serde_json::json!({ "shown": format!("sha256:{}", "0".repeat(64)) })),
             ),
         ),
+        // The proposals, which the mock does not serve: its log holds none.
+        ("proposals.list", get("/v1/proposals".to_owned())),
+        (
+            "proposals.get",
+            get(format!("/v1/proposals/{}", run("ep-7"))),
+        ),
+        (
+            "proposals.decide",
+            post(
+                &format!("/v1/proposals/{}/decide", run("ep-7")),
+                Some(serde_json::json!({
+                    "verdict": "accepted",
+                    "diff": format!("sha256:{}", "0".repeat(64)),
+                })),
+            ),
+        ),
         ("codes.make", post("/v1/codes", None)),
         (
             "open.redeem",
@@ -3953,7 +3975,8 @@ mod tests {
                 "account-order",
                 "kept-tasks",
                 "messages",
-                "unknown-events"
+                "unknown-events",
+                "proposals"
             ]),
             "the check says which resources it left out, by their names, so that the test of a server holds them to those that it is not built for yet (Asked::unserved)"
         );
@@ -3982,7 +4005,8 @@ mod tests {
                 "account-order",
                 "kept-tasks",
                 "messages",
-                "unknown-events"
+                "unknown-events",
+                "proposals"
             ])
         );
         for (route, param) in [
@@ -4029,6 +4053,7 @@ mod tests {
                 "kept-tasks",
                 "messages",
                 "project-moves",
+                "proposals",
                 "secrets",
                 "templates",
                 "unknown-events"
@@ -4743,13 +4768,14 @@ mod tests {
                         | Resource::AccountOrder
                         | Resource::KeptTasks
                         | Resource::UnknownEvents
+                        | Resource::Proposals
                 )
             })
             .map(|route| route.id)
             .collect();
         assert_eq!(
             left, left_out,
-            "the examples that the mock answers 501 not_built are those of secrets, transcripts, budgets, titles, project-moves, templates, account-order, kept-tasks and unknown-events, which it leaves out: the command of messages is refused before that, as steer is off"
+            "the examples that the mock answers 501 not_built are those of secrets, transcripts, budgets, titles, project-moves, templates, account-order, kept-tasks, unknown-events and proposals, which it leaves out: the command of messages is refused before that, as steer is off"
         );
     }
 

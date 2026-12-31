@@ -514,6 +514,13 @@ const STATE: Param = Param {
     default: Default::None,
     about: "Only the sessions in one of these states.",
 };
+const DECIDED: Param = Param {
+    name: "decided",
+    value: schema::<bool>,
+    list: false,
+    default: Default::None,
+    about: "Only the proposals that the person decided, with true, or that wait, with false. One that waits and is known to be past accepting is in no list.",
+};
 const NEEDS_YOU: Param = Param {
     name: "needs_you",
     value: schema::<bool>,
@@ -718,6 +725,18 @@ pub struct InboxQuery {
     pub project: Option<ProjectSet>,
     /// The items of one run.
     pub run: Option<RunId>,
+    /// The page.
+    pub paging: Paging,
+}
+
+/// `GET /v1/proposals`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProposalsQuery {
+    /// The projects. A proposal for the person's own file is of none, so a list that names one leaves
+    /// it out.
+    pub project: Option<ProjectSet>,
+    /// Whether the person decided it.
+    pub decided: Option<bool>,
     /// The page.
     pub paging: Paging,
 }
@@ -1243,6 +1262,20 @@ impl FromPairs for InboxQuery {
         Ok(Self {
             project: read.projects(&PROJECT)?,
             run: read.one(&RUN, "id of a run")?,
+            paging: read.paging()?,
+        })
+    }
+}
+
+impl FromPairs for ProposalsQuery {
+    const PARAMS: &'static [Param] = &[PROJECT, DECIDED, LIMIT, NEXT];
+
+    fn from_pairs(pairs: &Pairs<'_>) -> Result<Self, BadParameter> {
+        check_names(pairs, Self::PARAMS)?;
+        let read = Read(pairs);
+        Ok(Self {
+            project: read.projects(&PROJECT)?,
+            decided: read.flag(&DECIDED)?,
             paging: read.paging()?,
         })
     }
@@ -1979,6 +2012,21 @@ mod tests {
                     .parameter,
                 name,
                 "the findings take projects, a run and a page, and refuse any other name"
+            );
+        }
+        let query: ProposalsQuery = read(&format!("project={P1}&decided=false&limit=4"))
+            .expect("the query of the test reads");
+        assert!(query.project.is_some(), "the proposals take a project");
+        assert_eq!((query.decided, query.paging.limit), (Some(false), 4));
+        let query: ProposalsQuery = read("").expect("the query of the test reads");
+        assert_eq!(query.decided, None, "without the flag both are listed");
+        for name in ["run", "verdict"] {
+            assert_eq!(
+                read::<ProposalsQuery>(&format!("{name}=x"))
+                    .expect_err("the query of the test is refused")
+                    .parameter,
+                name,
+                "the proposals take projects, a flag and a page, and refuse any other name"
             );
         }
         let query: TasksQuery = read(&format!(

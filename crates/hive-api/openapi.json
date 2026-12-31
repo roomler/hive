@@ -98,6 +98,84 @@
         ],
         "type": "object"
       },
+      "Accepting": {
+        "description": "What accepting a proposal does. Serialised with its `kind`.",
+        "oneOf": [
+          {
+            "description": "It makes one commit.",
+            "properties": {
+              "branch": {
+                "description": "The branch on which it is made, by its name, as `main`.",
+                "type": "string"
+              },
+              "files": {
+                "description": "The files that it changes, by their paths below the root of the repository.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "const": "commit",
+                "type": "string"
+              },
+              "repository": {
+                "description": "The folder of the working copy.",
+                "type": "string"
+              },
+              "workspace": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WorkspaceId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The workspace in whose repository, or `null` where it is not known."
+              }
+            },
+            "required": [
+              "kind",
+              "repository",
+              "branch",
+              "files"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It writes a file that lies in no repository.",
+            "properties": {
+              "file": {
+                "description": "The file.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "file",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "file"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Something that this build does not know, from a later revision. A client accepts nothing then.",
+            "properties": {
+              "kind": {
+                "const": "other",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Account": {
         "additionalProperties": false,
         "description": "An account in the person's list: the identity that pays.\n\nIts tags are listed once each, in the order of the alphabet. It holds no login, as the\nmodule says. It is what Hive records about an account, and the type of the accounts file\nholds it beside the person's settings for it. It is not a projection of events: what the\nevents leave about an account is its latest limit reading per window, kept beside it.\nSerialised as its fields,\n`{\"id\":\"<id>\",\"name\":\"personal-max\",\"provider\":\"anthropic\",\"kind\":\"subscription\",\"fingerprint\":\"3f9a0c12b7e4d561\",\"tags\":[\"personal\"]}`.",
@@ -1211,6 +1289,114 @@
           {
             "const": "file",
             "description": "A file of the node, encrypted in the format of age.",
+            "type": "string"
+          }
+        ]
+      },
+      "Blocked": {
+        "description": "Why a proposal cannot be accepted now.",
+        "properties": {
+          "reason": {
+            "$ref": "#/components/schemas/BlockedBy",
+            "description": "The reason."
+          },
+          "why": {
+            "description": "The reason in words, with the branch, the hook or the attribute that it is about.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "why"
+        ],
+        "type": "object"
+      },
+      "BlockedBy": {
+        "description": "What stands in the way of accepting a proposal. Serialised as its name.",
+        "oneOf": [
+          {
+            "const": "changed_since",
+            "description": "The file has changed since the diff was shown.",
+            "type": "string"
+          },
+          {
+            "const": "edited",
+            "description": "The working copy holds a change of the file that is not committed.",
+            "type": "string"
+          },
+          {
+            "const": "staged",
+            "description": "The index holds a change of the file that is not committed.",
+            "type": "string"
+          },
+          {
+            "const": "other_branch",
+            "description": "Another branch is checked out than the one of the diff, or none.",
+            "type": "string"
+          },
+          {
+            "const": "unfinished",
+            "description": "A command of git is not finished, as a merge.",
+            "type": "string"
+          },
+          {
+            "const": "hook",
+            "description": "A hook of the repository judges its commits, and Hive runs no hook.",
+            "type": "string"
+          },
+          {
+            "const": "signs",
+            "description": "The repository signs its commits, and Hive does not sign.",
+            "type": "string"
+          },
+          {
+            "const": "no_author",
+            "description": "Git knows no name for the author of the commit.",
+            "type": "string"
+          },
+          {
+            "const": "filtered",
+            "description": "A filter changes the file on its way into git.",
+            "type": "string"
+          },
+          {
+            "const": "no_file",
+            "description": "The file is not there, is a link or no text, or its repository does not hold it.",
+            "type": "string"
+          },
+          {
+            "const": "no_checkout",
+            "description": "No checkout of its repository is known on this node. The file may be as it was: the person clones the\nrepository here, or opens a session in the checkout that they have.",
+            "type": "string"
+          },
+          {
+            "const": "flagged",
+            "description": "Git is told not to look at the file: the flag skip-worktree or assume-unchanged of its entry.",
+            "type": "string"
+          },
+          {
+            "const": "rail",
+            "description": "The change touches what the person pinned since, or another guard rail refuses it now.",
+            "type": "string"
+          },
+          {
+            "const": "busy",
+            "description": "Another command of git holds the index of the repository. It mostly ends by itself, so the person\ntries again.",
+            "type": "string"
+          },
+          {
+            "const": "not_shown",
+            "description": "The diff was removed after its time, or is too long to be shown whole.",
+            "type": "string"
+          },
+          {
+            "const": "unread",
+            "description": "The diff does not read, the repository or the file cannot be read or written, or nobody can say in\nwhich of two repositories the change is meant.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "A reason that this build does not know, from a later revision.",
             "type": "string"
           }
         ]
@@ -2835,6 +3021,25 @@
         "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$",
         "type": "string"
       },
+      "DecideRequest": {
+        "additionalProperties": false,
+        "description": "The body of `POST /v1/proposals/{proposal}/decide`.",
+        "properties": {
+          "diff": {
+            "$ref": "#/components/schemas/BodyRef",
+            "description": "The reference of the diff that the person was shown, [`ProposalView::diff`]."
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/Decides",
+            "description": "What the person decides."
+          }
+        },
+        "required": [
+          "verdict",
+          "diff"
+        ],
+        "type": "object"
+      },
       "Decided": {
         "additionalProperties": false,
         "description": "`placement.decided`: the router chose a placement for a session, with its reason\n(`docs/concepts/router.md`).\n\nThe envelope's session is the session the placement is for. Hive makes the session's id when it\ndecides, so the decision comes before the session's start. A decision is always a choice, so\nthe event carries the chosen placement as it is, with no kind beside it.\n\nWhat the router decided and what the session runs with, which the sources of the session\nreport in `session.reported`, may differ. In shadow mode the session is one that Hive observes\nand the decision is what the router would have chosen, and at the level advise the person or\nthe coordinator may apply it or not: that difference is the point of both levels. So the record\nof the session holds the chosen placement only where the level is `enforce`, and otherwise\nwhat the session's start and its reports observed.\n\nThe router decides and names no actor. A dial that a person set says so in its source, and who\nasked for the launch or the rotation is the actor of `session.launched`. Only Hive writes the\nkind, which has no key and a made id.\n\nThe second version adds what the choice was held to beside the router: the budgets, and the lists\nand the seals of the projects. A decision is written in the lowest version that holds it. One that\nwas held to nothing beside the router, as each of shadow mode, is written in the first, byte for\nbyte as before the second version, and one with its limits in the second. The reader reads both,\nthe first as a decision of which nobody said what held it, which is not \"nothing was left out\", and\nrefuses a text of the second version that the first holds. Serialised as\n`{\"placement\":{\"harness\":\"claude-code\",\"node\":\"<id>\",\"workspace\":\"<id>\",\"tier\":\"deep\",\"model\":\"...\",\"effort\":\"high\",\"account\":null,\"reason\":{...}},\"level\":\"enforce\"}`,\nand in the second version with `\"limits\":{...}` at its end.",
@@ -2962,6 +3167,66 @@
             "type": "object"
           }
         ]
+      },
+      "Decides": {
+        "description": "What a person decides on a proposal. Serialised as its name. The log knows a third verdict, a\nproposal that was edited and then accepted, which no route takes.",
+        "oneOf": [
+          {
+            "const": "accepted",
+            "description": "The change is made as it was shown.",
+            "type": "string"
+          },
+          {
+            "const": "rejected",
+            "description": "Nothing is changed, and the same change is not proposed again.",
+            "type": "string"
+          }
+        ]
+      },
+      "DecisionView": {
+        "description": "The decision of a person on a proposal.",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When."
+          },
+          "by": {
+            "$ref": "#/components/schemas/PersonId",
+            "description": "The person."
+          },
+          "commit": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExternalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The commit that made the change, or `null` for a proposal that was rejected and for a file that\nlies in no repository."
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/ProposalVerdict",
+            "description": "What they decided."
+          },
+          "workspace": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkspaceId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The workspace in whose repository the commit lies, or `null` where it is not known."
+          }
+        },
+        "required": [
+          "by",
+          "at",
+          "verdict"
+        ],
+        "type": "object"
       },
       "DeclaredProject": {
         "description": "A project of the declared rules, against the confirmation in force: each entry of\n[`DeclaredRules::projects`].",
@@ -4296,6 +4561,14 @@
           "from"
         ],
         "type": "object"
+      },
+      "FindingId": {
+        "description": "The id of a finding.",
+        "format": "uuid",
+        "maxLength": 36,
+        "minLength": 36,
+        "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
       },
       "FindingView": {
         "description": "A finding of a detector about a run, as a reader is shown it. The list holds every such finding\nthat the server knows, one item each, newest first: by `at`, then by the id of the event, both\ndescending, as `placements.list` orders its items.",
@@ -5947,6 +6220,31 @@
         "minLength": 71,
         "pattern": "^sha256:[0-9a-f]{64}$",
         "type": "string"
+      },
+      "Maker": {
+        "description": "Who made a proposal or a finding. Serialised as its name.",
+        "oneOf": [
+          {
+            "const": "rule",
+            "description": "A detector, which is a rule: the field `rule` beside names it.",
+            "type": "string"
+          },
+          {
+            "const": "diagnosis",
+            "description": "The diagnosis of the analyser, which is an agent and no rule.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "Not known: a proposal names a finding whose event the log of this node does not hold.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "A maker that this build does not know, from a later revision.",
+            "type": "string"
+          }
+        ]
       },
       "Measure": {
         "description": "The value of a measure, with its unit: money, a span of time, tokens, a count, or a share in\nparts per million. A leaf type. Serialised with its kind:\n`{\"kind\":\"money\",\"money\":70420000}` (micro-dollars), `{\"kind\":\"duration\",\"duration\":5460000}`\n(milliseconds), `{\"kind\":\"tokens\",\"tokens\":81303}`, `{\"kind\":\"count\",\"count\":664}` or\n`{\"kind\":\"share\",\"share\":308000}` (parts per million, at most the whole).",
@@ -7606,6 +7904,304 @@
         ],
         "type": "object"
       },
+      "ProposalFinding": {
+        "description": "A finding behind a proposal.",
+        "properties": {
+          "finding": {
+            "$ref": "#/components/schemas/FindingId",
+            "description": "The finding."
+          },
+          "maker": {
+            "$ref": "#/components/schemas/Maker",
+            "description": "Who found it."
+          },
+          "rule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleName"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The rule that found it, or `null` where `maker` is no rule."
+          },
+          "statement": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Words"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What it says, up to 65,536 bytes, or `null` where the words were removed after their time."
+          }
+        },
+        "required": [
+          "finding",
+          "maker"
+        ],
+        "type": "object"
+      },
+      "ProposalId": {
+        "description": "The id of a proposal.",
+        "format": "uuid",
+        "maxLength": 36,
+        "minLength": 36,
+        "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
+      },
+      "ProposalPage": {
+        "description": "A page of proposals. Serialised as every page of a list is, with the number of those left out beside it.",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the server made the page."
+          },
+          "cursor": {
+            "$ref": "#/components/schemas/Cursor",
+            "description": "The cursor of the last event that the page reflects."
+          },
+          "items": {
+            "description": "The proposals, in the order of the list.",
+            "items": {
+              "$ref": "#/components/schemas/ProposalView"
+            },
+            "type": "array"
+          },
+          "left_out": {
+            "$ref": "#/components/schemas/Count",
+            "description": "How many proposals the page passed over because they wait and are known to be past accepting\n([`ProposalView`]): those that the rest of the request keeps, from the place where the page starts to\nthe place where the next one does, or to the end of the list on the last page. So the pages of a walk\nadd up to all that the list leaves out."
+          },
+          "narrowed": {
+            "description": "The projects that the page covers, every subtree expanded, or `null` where the request named\nnone and the page covers them all.",
+            "items": {
+              "$ref": "#/components/schemas/ProjectId"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "next": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PageToken"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the next page starts, or `null` on the last page."
+          }
+        },
+        "required": [
+          "cursor",
+          "at",
+          "items",
+          "left_out"
+        ],
+        "type": "object"
+      },
+      "ProposalVerdict": {
+        "description": "What a person decided on a proposal. A leaf type. Serialised as `\"accepted\"`, `\"edited\"`\n(accepted after an edit) or `\"rejected\"`.",
+        "oneOf": [
+          {
+            "const": "accepted",
+            "description": "Accepted as it is.",
+            "type": "string"
+          },
+          {
+            "const": "edited",
+            "description": "Edited, and accepted as edited.",
+            "type": "string"
+          },
+          {
+            "const": "rejected",
+            "description": "Rejected. The findings stay on record.",
+            "type": "string"
+          }
+        ]
+      },
+      "ProposalView": {
+        "description": "A proposal as a list shows it. The list holds those that wait first: by the saving, the greatest\nfirst and one without a saving last, then by the time and the id, the older first. Behind them\nstand those that are decided, the latest decision first.\n\nOne that waits and is known to be past accepting is not listed, as where its file is another one by now in\neach checkout that the server can look into. It is still read by its id, says there what stands in the way,\nand can still be rejected.",
+        "properties": {
+          "decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DecisionView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the person decided, or `null` while it waits."
+          },
+          "diff": {
+            "$ref": "#/components/schemas/BodyRef",
+            "description": "The reference of its diff, which `proposals.decide` takes."
+          },
+          "file": {
+            "description": "The path of the file that it changes, below the root of its repository or, where it lies in\nnone, below the folder of its owner. `null` where the diff was removed after its time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "made_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When it was made."
+          },
+          "maker": {
+            "$ref": "#/components/schemas/Maker",
+            "description": "Who made it."
+          },
+          "project": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The project in which it is listed, or `null` for one for the person's own file."
+          },
+          "proposal": {
+            "$ref": "#/components/schemas/ProposalId",
+            "description": "The proposal."
+          },
+          "reverts": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProposalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The accepted proposal that it takes back, or `null`."
+          },
+          "rule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleName"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The rule that made it, or `null` where `maker` is no rule."
+          },
+          "saving_per_day": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Money"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The saving that it expects a day, an estimate, or `null` where it names none."
+          }
+        },
+        "required": [
+          "proposal",
+          "made_at",
+          "maker",
+          "diff"
+        ],
+        "type": "object"
+      },
+      "ProposalWhole": {
+        "description": "One proposal as a person judges it: `GET /v1/proposals/{proposal}`.",
+        "properties": {
+          "accepting": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Accepting"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What accepting it does, or `null` where it is decided, where the diff was removed, does not read or is\ntoo long to be shown whole, and where no checkout of its repository is known on this node. Of one that\nwaits `blocked` says then which of these it is."
+          },
+          "blocked": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Blocked"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why it cannot be accepted as things stand at the `at` of the answer, or `null` where nothing\nstands in the way and where it is decided. It is looked at again when the person accepts."
+          },
+          "diff": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Words"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The diff in the form of git, up to 65,536 bytes, or `null` where it was removed after its time.\nOne that is cut can be rejected and not accepted: nobody was shown the whole of it."
+          },
+          "effect": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Words"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The effect that is expected and the number that will show it, up to 65,536 bytes, or `null` where it\nwas removed after its time."
+          },
+          "findings": {
+            "description": "The findings behind it, in the order of their ids: every one that it names, at least one. Their number\nhas no bound.",
+            "items": {
+              "$ref": "#/components/schemas/ProposalFinding"
+            },
+            "type": "array"
+          },
+          "proposal": {
+            "$ref": "#/components/schemas/ProposalView",
+            "description": "What the list shows of it."
+          }
+        },
+        "required": [
+          "proposal",
+          "findings"
+        ],
+        "type": "object"
+      },
+      "ProposalWholeOne": {
+        "description": "One thing. Serialised as `{\"cursor\":\"...\",\"at\":\"...\",\"item\":{...}}`.",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the server made the answer."
+          },
+          "cursor": {
+            "$ref": "#/components/schemas/Cursor",
+            "description": "The cursor of the last event that the answer reflects."
+          },
+          "item": {
+            "$ref": "#/components/schemas/ProposalWhole",
+            "description": "The thing."
+          }
+        },
+        "required": [
+          "cursor",
+          "at",
+          "item"
+        ],
+        "type": "object"
+      },
       "ProviderName": {
         "description": "The name of a model provider, such as `anthropic`.",
         "maxLength": 64,
@@ -7820,7 +8416,7 @@
           },
           {
             "const": "proposals",
-            "description": "Reserved: proposals of the analyser and the optimizer (phase 2).",
+            "description": "The proposals of the analyser and the optimizer, with the person's decision (phase 2): built, and\nserved by a server that makes proposals.",
             "type": "string"
           },
           {
@@ -12769,7 +13365,7 @@
         ]
       },
       "Words": {
-        "description": "One text of an item, as words to read: at most [`WORDS_MOST`] bytes of it, and at most\n[`WHOLE_MOST`] where `inbox.words` gives it.",
+        "description": "One text of an item, as words to read: at most [`WORDS_MOST`] bytes of it, and at most\n[`WHOLE_MOST`] where `inbox.words` or a proposal gives it.",
         "properties": {
           "cut": {
             "description": "Whether the text goes on past what is given here.",
@@ -12914,7 +13510,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.47.0"
+    "version": "1.48.0"
   },
   "openapi": "3.1.1",
   "paths": {
@@ -23920,6 +24516,953 @@
         "x-hive-credential": "any"
       }
     },
+    "/v1/proposals": {
+      "get": {
+        "operationId": "proposals.list",
+        "parameters": [
+          {
+            "description": "The projects by id, each standing for its subtree as the tree stands when the server answers, and for a read of events as it stands at each event; an id that names no project when the server answers is refused. A list is one parameter, its values separated by commas, each once.",
+            "explode": false,
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "items": {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only the proposals that the person decided, with true, or that wait, with false. One that waits and is known to be past accepting is in no list.",
+            "explode": false,
+            "in": "query",
+            "name": "decided",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
+            "description": "The most items of the page, written as a plain whole number.",
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Where the page starts: the next of the page before, handed back unread; without it the page is the first. A page asked with it is narrowed only by the parameters given again with it, the same as those of the first page.",
+            "explode": false,
+            "in": "query",
+            "name": "next",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/PageToken"
+            },
+            "style": "form"
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalPage"
+                }
+              }
+            },
+            "description": "The proposals to change a file that the person keeps: those that wait, by the saving that each expects, then those that are decided. One that waits and is known to be past accepting is left out and counted in left_out: it is still read by its id and can still be rejected. It is the person's to read: a request that a process of a session sends is refused, 403 origin_refused.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: busy. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "busy"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "The proposals to change a file that the person keeps: those that wait, by the saving that each expects, then those that are decided. One that waits and is known to be past accepting is left out and counted in left_out: it is still read by its id and can still be rejected. It is the person's to read: a request that a process of a session sends is refused, 403 origin_refused.",
+        "tags": [
+          "proposals"
+        ],
+        "x-hive-credential": "any"
+      }
+    },
+    "/v1/proposals/{proposal}": {
+      "get": {
+        "operationId": "proposals.get",
+        "parameters": [
+          {
+            "description": "the id of a proposal",
+            "example": "019af463-8f9b-7005-8203-040506070809",
+            "in": "path",
+            "name": "proposal",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposalWholeOne"
+                }
+              }
+            },
+            "description": "One proposal as a person judges it: its diff, the findings behind it in words, the effect that is expected, what accepting it would do, and why it could not be accepted as things stand. It is the person's to read, as the list is.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: busy. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "busy"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "One proposal as a person judges it: its diff, the findings behind it in words, the effect that is expected, what accepting it would do, and why it could not be accepted as things stand. It is the person's to read, as the list is.",
+        "tags": [
+          "proposals"
+        ],
+        "x-hive-credential": "any"
+      }
+    },
+    "/v1/proposals/{proposal}/decide": {
+      "post": {
+        "operationId": "proposals.decide",
+        "parameters": [
+          {
+            "description": "the id of a proposal",
+            "example": "019af463-8f9b-7005-8203-040506070809",
+            "in": "path",
+            "name": "proposal",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The id of the command: a UUID of version 7 that the client makes once for the command and sends again with the same command. The same id again gives the same answer, and the same id with another body is 409 command_conflict.",
+            "in": "header",
+            "name": "Hive-Command",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecideRequest"
+              }
+            }
+          },
+          "description": "One JSON object of at most 16384 bytes, read strictly.",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            },
+            "description": "Accepts or rejects a proposal, by the reference of the diff that the person was shown. Accepting makes one commit that holds that diff and nothing else, or writes the file where it lies in no repository. Where that cannot be done it is 422 command_refused with the reason and nothing has changed; a proposal that is decided already, another diff, and a decision while another one on the same proposal is under way are 409 command_conflict. It is the person's alone, as an answer is: a command that a process of a session sends is refused, 422 command_refused.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_conflict. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_refused"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: busy. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "busy"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Accepts or rejects a proposal, by the reference of the diff that the person was shown. Accepting makes one commit that holds that diff and nothing else, or writes the file where it lies in no repository. Where that cannot be done it is 422 command_refused with the reason and nothing has changed; a proposal that is decided already, another diff, and a decision while another one on the same proposal is under way are 409 command_conflict. It is the person's alone, as an answer is: a command that a process of a session sends is refused, 422 command_refused.",
+        "tags": [
+          "proposals"
+        ],
+        "x-hive-credential": "any"
+      }
+    },
     "/v1/router/sessions": {
       "get": {
         "operationId": "router.sessions",
@@ -32043,6 +33586,9 @@
       "name": "inbox"
     },
     {
+      "name": "proposals"
+    },
+    {
       "name": "secrets"
     },
     {
@@ -32083,11 +33629,6 @@
       "name": "schedules",
       "path": "/v1/schedules",
       "phase": 3
-    },
-    {
-      "name": "proposals",
-      "path": "/v1/proposals",
-      "phase": 2
     },
     {
       "name": "search",

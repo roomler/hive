@@ -350,6 +350,8 @@ fn values_of(hub: &mut Hub<SqliteStore>) -> BTreeMap<&'static str, Vec<String>> 
         ("task", items_of(hub, "/v1/tasks?limit=1000", &["task"])),
         // Only commands name one, and their empty body is refused before the line is looked for.
         ("line", Vec::new()),
+        // No log of these tests holds one.
+        ("proposal", Vec::new()),
         ("name", names),
         ("kind", kinds),
         ("ended_since", ends),
@@ -357,6 +359,7 @@ fn values_of(hub: &mut Hub<SqliteStore>) -> BTreeMap<&'static str, Vec<String>> 
         ("to", days),
         ("after", cursors),
         ("ended", yes_no.clone()),
+        ("decided", yes_no.clone()),
         ("needs_you", yes_no.clone()),
         ("empty", yes_no.clone()),
         ("installation", yes_no),

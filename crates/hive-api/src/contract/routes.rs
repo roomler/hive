@@ -56,9 +56,10 @@ use super::launch::{LaunchBody, PromptBody};
 use super::live::{EventItem, EventPage, FRAMES, FrameKind};
 use super::messages::SendMessage;
 use super::project_moves::{ConfirmMove, MoveAccepted, MovePage};
+use super::proposals::{DecideRequest, ProposalPage, ProposalWhole};
 use super::query::{
     AgentsQuery, BadParameter, CostQuery, EventsQuery, FindingsQuery, FromPairs, InboxQuery,
-    LiveQuery, MarkedQuery, NoQuery, Pairs, Param, PlacementsQuery, ProjectsQuery,
+    LiveQuery, MarkedQuery, NoQuery, Pairs, Param, PlacementsQuery, ProjectsQuery, ProposalsQuery,
     RouterSessionsQuery, RunsQuery, SessionsQuery, TasksQuery, TitlesQuery, TranscriptLiveQuery,
     TranscriptQuery,
 };
@@ -279,6 +280,12 @@ const SESSION: PathParam = PathParam {
 const ITEM: PathParam = PathParam {
     name: "item",
     what: "the id of a needs-you item",
+    example: "019af463-8f9b-7005-8203-040506070809",
+};
+
+const PROPOSAL: PathParam = PathParam {
+    name: "proposal",
+    what: "the id of a proposal",
     example: "019af463-8f9b-7005-8203-040506070809",
 };
 
@@ -1105,6 +1112,45 @@ pub const ROUTES: &[Route] = &[
         summary: "Says that the person looked at the events and the indexes of the list and knows of them, by the hash that they were shown, so that Hive asks about these no more and makes such an index anew. Where the list is another one by now, as after a further row was damaged, it is 409 command_conflict and nothing is recorded: a client shows what is new and asks again. It is the person's alone, and a client asks for it at a terminal: it takes no credential of a page, and a command that a process of a session sends is refused, 422 command_refused, as is one while a session runs of which the server knows no process. It turns nothing on.",
     },
     Route {
+        id: "proposals.list",
+        method: Method::Get,
+        path: "/v1/proposals",
+        resource: Resource::Proposals,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<ProposalsQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<ProposalPage>),
+        errors: LIST,
+        summary: "The proposals to change a file that the person keeps: those that wait, by the saving that each expects, then those that are decided. One that waits and is known to be past accepting is left out and counted in left_out: it is still read by its id and can still be rejected. It is the person's to read: a request that a process of a session sends is refused, 403 origin_refused.",
+    },
+    Route {
+        id: "proposals.get",
+        method: Method::Get,
+        path: "/v1/proposals/{proposal}",
+        resource: Resource::Proposals,
+        takes: Takes::Credential,
+        path_params: &[PROPOSAL],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<One<ProposalWhole>>),
+        errors: ONE,
+        summary: "One proposal as a person judges it: its diff, the findings behind it in words, the effect that is expected, what accepting it would do, and why it could not be accepted as things stand. It is the person's to read, as the list is.",
+    },
+    Route {
+        id: "proposals.decide",
+        method: Method::Post,
+        path: "/v1/proposals/{proposal}/decide",
+        resource: Resource::Proposals,
+        takes: Takes::Credential,
+        path_params: &[PROPOSAL],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<DecideRequest>),
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Accepts or rejects a proposal, by the reference of the diff that the person was shown. Accepting makes one commit that holds that diff and nothing else, or writes the file where it lies in no repository. Where that cannot be done it is 422 command_refused with the reason and nothing has changed; a proposal that is decided already, another diff, and a decision while another one on the same proposal is under way are 409 command_conflict. It is the person's alone, as an answer is: a command that a process of a session sends is refused, 422 command_refused.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -1344,6 +1390,13 @@ mod tests {
         ("messages.send", "POST", "/v1/messages"),
         ("unknown-events.list", "GET", "/v1/unknown-events"),
         ("unknown-events.accept", "POST", "/v1/unknown-events/accept"),
+        ("proposals.list", "GET", "/v1/proposals"),
+        ("proposals.get", "GET", "/v1/proposals/{proposal}"),
+        (
+            "proposals.decide",
+            "POST",
+            "/v1/proposals/{proposal}/decide",
+        ),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];
@@ -1375,6 +1428,7 @@ mod tests {
         "kept-tasks.untick",
         "messages.send",
         "unknown-events.accept",
+        "proposals.decide",
         "codes.make",
         "open.redeem",
     ];

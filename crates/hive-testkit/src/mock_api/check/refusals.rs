@@ -32,9 +32,17 @@ pub const UNPROVOKABLE: &[(ErrorCode, &str)] = &[(
     "a fault of the server, which no request provokes from a server without faults",
 )];
 
-/// The id of the command of each case of an id that names nothing on a command, which no command
-/// is answered by, since a server answers the case `404` before it runs anything.
-const WITH_ID_COMMAND: &str = "019af463-8f9b-7c01-8abc-0123456789ab";
+/// The id of the command of each case of a budget that is refused, which no command is answered by, since a
+/// server answers those cases before it runs anything.
+const REFUSED_COMMAND: &str = "019af463-8f9b-7c01-8abc-0123456789ab";
+
+/// The id of the command of the case of an id that names nothing on the command `route`, another one for each
+/// route: a server may keep the answer of a command that it refused, and the same id with another path is then
+/// `409 command_conflict`.
+fn command_on(route: &str) -> String {
+    let at = ROUTES.iter().take_while(|known| known.id != route).count();
+    format!("019af463-8f9b-7c02-8abc-{at:012x}")
+}
 
 /// A body that the request of the command `route` reads, which a case sends where it asks what
 /// comes after the body.
@@ -59,6 +67,9 @@ fn fitting(route: &str) -> String {
             r#"{"seen":"019af463-8f9b-7abc-8abc-0123456789ab","evidence":{"kind":"agent","commit":null}}"#
         }
         "kept-tasks.untick" => r#"{"tick":"019af463-8f9b-7abc-8abc-0123456789ab"}"#,
+        "proposals.decide" => {
+            r#"{"verdict":"rejected","diff":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#
+        }
         "secrets.rotated" => r#"{"guard":"guarded"}"#,
         "secrets.scope" => {
             r#"{"scope":{"projects":{"kind":"every"},"roles":{"kind":"every"},"nodes":{"kind":"every"}}}"#
@@ -358,7 +369,7 @@ pub(super) fn cases(routes: &[Route], ahead: Option<&str>) -> Vec<Refusal> {
         // A server reads the body before it looks the id up (the module doc of routes.rs, steps
         // 4 and 5), and a command its header, so the case of a command sends a body that reads.
         if route.answer.is_command() {
-            case.more.push((COMMAND, WITH_ID_COMMAND.to_owned()));
+            case.more.push((COMMAND, command_on(route.id)));
             case.body = fitting(route.id).into_bytes();
         }
         cases.push(case);
@@ -684,12 +695,20 @@ pub(super) fn off(routes: &[Route]) -> Vec<Refusal> {
     cases
 }
 
+/// Whether the refusals of a route are asked with the credential of a page (the module doc of check.rs).
+fn of_a_page(route: &str) -> bool {
+    route.starts_with("account-order.") || route == "proposals.decide"
+}
+
 impl Check {
     /// Every refusal that a client can provoke, on every route of its class, beside those of the
     /// door and of the cursors, which their own parts ask.
     pub(super) fn refusals(&mut self, whole: &Whole) {
         let ahead = ahead_of(&whole.newest);
-        if self.serves("account-order.set") {
+        if ROUTES
+            .iter()
+            .any(|route| of_a_page(route.id) && self.serves(route.id))
+        {
             self.page = self.open_page();
         }
         for case in cases(ROUTES, ahead.as_deref()) {
@@ -738,8 +757,7 @@ impl Check {
             Expect::Refused { code, parameter } => {
                 self.asked.insert(code.name());
                 let mut headers = self.passing();
-                // The commands on the order are a page's (the module doc of check.rs).
-                if let (Some(page), true) = (&self.page, case.on.starts_with("account-order.")) {
+                if let (Some(page), true) = (&self.page, of_a_page(case.on)) {
                     headers.retain(|(name, _)| *name != "Authorization");
                     headers.push(("Authorization", format!("Bearer {}", page.as_str())));
                 }
@@ -1017,7 +1035,7 @@ impl Check {
                 Expect::refused(code),
             )
             .with_body(body.to_string().into_bytes());
-            case.more.push((COMMAND, WITH_ID_COMMAND.to_owned()));
+            case.more.push((COMMAND, REFUSED_COMMAND.to_owned()));
             self.refuse(&case, whole);
         }
     }
@@ -1223,6 +1241,7 @@ fn ahead_of(newest: &str) -> Option<String> {
 mod tests {
     use std::collections::BTreeMap;
 
+    use hive_api::contract::command::command_id;
     use hive_api::contract::routes::route;
 
     use super::*;
@@ -1302,6 +1321,28 @@ mod tests {
                 .all(|case| case.target.contains(UNKNOWN_ID)),
             "every other route with an id is asked an id that names nothing"
         );
+    }
+
+    /// A server may keep the 404 of a command under its id, and the id with another path is then a conflict.
+    #[test]
+    fn each_command_with_an_id_that_names_nothing_has_an_id_of_its_own() {
+        let table = cases(ROUTES, None);
+        let of_a_command = |case: &&Refusal| {
+            case.class == Class::WithId
+                && ROUTES
+                    .iter()
+                    .any(|route| route.id == case.on && route.answer.is_command())
+        };
+        let ids: Vec<&str> = (table.iter().filter(of_a_command))
+            .map(|case| {
+                let named = case.more.iter().find(|(name, _)| *name == COMMAND);
+                named.map_or("", |(_, id)| id.as_str())
+            })
+            .collect();
+        assert!(!ids.is_empty(), "a command takes an id in its path");
+        assert!(ids.iter().all(|id| command_id(id).is_some()), "{ids:?}");
+        let each: BTreeSet<&str> = ids.iter().copied().chain([REFUSED_COMMAND]).collect();
+        assert_eq!(each.len(), ids.len() + 1, "{ids:?}");
     }
 
     #[test]

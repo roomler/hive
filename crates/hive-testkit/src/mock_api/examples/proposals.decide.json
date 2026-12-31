@@ -1,0 +1,21 @@
+{
+  "route": "proposals.decide",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/proposals/01a24a94-de80-7006-8001-000000000000/decide",
+    "body": {
+      "diff": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "verdict": "accepted"
+    }
+  },
+  "answer": {
+    "status": 501,
+    "body": {
+      "cursor": null,
+      "error": "not_built",
+      "message": "This server does not serve the resource proposals yet: GET /v1/installation names those that it serves.",
+      "parameter": null
+    }
+  }
+}
