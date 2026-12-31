@@ -333,7 +333,7 @@ use super::ruled::{
     self, Answers, AskedBefore, ByTheShim, Launches, LaunchesNow, NotReached, Ruled, Since, Unasked,
 };
 use super::served::{
-    self, Aside, Begins, Command, Decided, Deciding, Flight, Found, Handing, Ledger, Members, On,
+    self, Aside, Command, Decided, Deciding, Earlier, Flight, Found, Handing, Ledger, Members, On,
     PartJob, Reading, Reply, Sent, Serving, Under, Underway, Viewing, Work, Working,
 };
 use super::skips;
@@ -2552,8 +2552,9 @@ pub enum Served {
     /// A command with work before it, which the socket runs with no lock held, and then hands its job to
     /// [`Hub::command_of`] (`served.rs`, Work before a command).
     Working(Box<Works>),
-    /// The same command as one whose work runs: the socket asks the hub again once this watch ended.
-    Behind(tokio::sync::watch::Receiver<()>),
+    /// The same command as one whose work runs: the socket asks the hub again once this watch ended, for
+    /// which the request waits in this room ([`Room::behind`]).
+    Behind(tokio::sync::watch::Receiver<()>, Room),
     /// The answer to `POST /daemon/stop`, after which the daemon stops.
     Stop(Answer),
     /// The answer to a hook or to a body of telemetry, once its job on the writer of the store is
@@ -3442,7 +3443,7 @@ where
                 answer
             }
             // This call holds the hub, so the first of the two cannot end before it.
-            Served::Behind(_) => server::refuse(ErrorCode::Busy),
+            Served::Behind(..) => server::refuse(ErrorCode::Busy),
         }
     }
 
@@ -4258,6 +4259,12 @@ where
         self.growth.waits()
     }
 
+    /// The commands whose work runs or waits, for which the stop of the daemon waits (`listen.rs`, The
+    /// stop).
+    pub(crate) fn underway(&self) -> Underway {
+        self.underway.clone()
+    }
+
     /// The end of every live stream after the frame under way, which the stop of the daemon takes
     /// at the start of the serving and sends without the lock of the hub (`listen.rs`, The stop).
     pub fn ending(&self) -> Ending {
@@ -4942,7 +4949,8 @@ where
     }
 
     /// Hands the job of `command` to the writer of the store ([`Hub::command_of`]) with what was read ahead
-    /// for the request, which `origin` has, or answers at once a command without its id.
+    /// for the request, which `origin` has. A command without its id is answered at once, and one whose id is
+    /// that of a command under way by that one ([`Hub::behind`]).
     fn command(
         &mut self,
         request: &Request<'_>,
@@ -4951,9 +4959,22 @@ where
         origin: Origin<'_>,
         by_steer: bool,
     ) -> Served {
-        match commanding(request, route, by_steer) {
-            Ok(named) => self.command_of(named, command, origin.laid().cloned()),
-            Err(refused) => Served::Whole(refused),
+        let named = match commanding(request, route, by_steer) {
+            Ok(named) => named,
+            Err(refused) => return Served::Whole(refused),
+        };
+        match self.underway.knows(named.id, named.sent) {
+            Some(earlier) => self.behind(earlier, route, command.conflict),
+            None => self.command_of(named, command, origin.laid().cloned()),
+        }
+    }
+
+    /// What a command is served whose id is under way (`served.rs`, Work before a command): the wait for the
+    /// first where it is the same command, or else `conflict`.
+    fn behind(&self, earlier: Earlier, route: &'static str, conflict: Answer) -> Served {
+        match earlier {
+            Earlier::Same(first) => Served::Behind(first, self.works.of(route)),
+            Earlier::Other => Served::Whole(conflict),
         }
     }
 
@@ -4972,9 +4993,8 @@ where
         };
         // It is taken off those under way once the ledger holds what it decided, so it is asked first.
         let under = match self.underway.begin(named.id, named.sent) {
-            Begins::New(under) => under,
-            Begins::Same(first) => return Served::Behind(first),
-            Begins::Conflict => return Served::Whole(conflict),
+            Ok(under) => under,
+            Err(earlier) => return self.behind(earlier, route, conflict),
         };
         let found = lock(&self.commands).find(named.id, named.sent, self.clock.now());
         if found != Found::New {
@@ -5788,26 +5808,29 @@ where
         if let Some(line) = line.filter(|_| not.is_none()) {
             self.diagnostics.say(line);
         }
-        not.map(|not| {
-            let refusal = match not {
-                NotThePersons::StartUnheld(command, _) => {
-                    sender::start_unheld(command, &unheld, self.learns())
-                }
-                // The person sees to all of them at once, and is not sent back for the next one.
-                NotThePersons::SteerUnheld(_) => sender::steer_unheld(&unheld, self.learns()),
-                NotThePersons::ConfirmsUnheld(Confirms::Losses, _) => {
-                    sender::losses_unheld(&unheld, self.learns())
-                }
-                // No session asked it, and each of them may have written the entry.
-                NotThePersons::AskerUnheld(_) if self.is_about_any_session(&persons) => {
-                    sender::allowed_unheld(&unheld, self.learns())
-                }
-                NotThePersons::HeldUnheld(_) => sender::budget_unheld(&unheld, self.learns()),
-                NotThePersons::DecisionUnheld(_) => sender::decision_unheld(&unheld, self.learns()),
-                not => not.refuses(),
-            };
-            server::problem(&self.says_who_waits(refusal, &unheld), &[])
-        })
+        not.map(|not| server::problem(&self.refusal_of(not, &persons, &unheld), &[]))
+    }
+
+    /// The words of the refusal `not` of `persons`, while the watch knows no process of `unheld`: the person sees
+    /// to all of them at once, and is not sent back for the next one.
+    fn refusal_of(&self, not: NotThePersons, persons: &Persons, unheld: &[SessionId]) -> Problem {
+        let refusal = match not {
+            NotThePersons::StartUnheld(command, _) => {
+                sender::start_unheld(command, unheld, self.learns())
+            }
+            NotThePersons::SteerUnheld(_) => sender::steer_unheld(unheld, self.learns()),
+            NotThePersons::ConfirmsUnheld(Confirms::Losses, _) => {
+                sender::losses_unheld(unheld, self.learns())
+            }
+            // No session asked it, and each of them may have written the entry.
+            NotThePersons::AskerUnheld(_) if self.is_about_any_session(persons) => {
+                sender::allowed_unheld(unheld, self.learns())
+            }
+            NotThePersons::HeldUnheld(_) => sender::budget_unheld(unheld, self.learns()),
+            NotThePersons::DecisionUnheld(_) => sender::decision_unheld(unheld, self.learns()),
+            not => not.refuses(),
+        };
+        self.says_who_waits(refusal, unheld)
     }
 
     /// How a session of which the watch knows no process comes to be known now: soon and by itself while the

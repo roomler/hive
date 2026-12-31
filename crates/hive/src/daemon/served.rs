@@ -65,13 +65,15 @@
 //!
 //! - **The id is judged first.** One that the ledger knows is answered from it, and no work runs. The
 //!   same command sent while the work of the first runs waits for the first and is then judged anew, so
-//!   it gets the answer of the first, or runs where the first left none. Another path or body under that
-//!   id is the conflict.
+//!   it gets the answer of the first, or runs where the first left none. It waits in a place of the room
+//!   of the work and as long as work does for its time, and is `503 busy` past either, in words of its
+//!   own: what the first does may stand yet, where any other `busy` says that nothing was done. Another path
+//!   or body under that id is the conflict, also of a command with no work before it.
 //! - **The work runs in a room of its own**, one at a time, with no lock held and apart from the reads of
 //!   files, so no hook, no read and no other command waits for it. A request whose time does not come
 //!   soon is `503 busy`, as one with work beside the lock is.
 //! - **It is a task of its own.** A client that goes ends its request and not the work, so what the work
-//!   did outside is recorded all the same.
+//!   did outside is recorded all the same. The stop of the daemon waits for it within its grace.
 //! - **It is judged again before its job is handed over**: the credential, the setting on which the route
 //!   hangs, and whose the connection is. The command of a process that counts as a session's by now is
 //!   refused and writes nothing. A connection of which the system says nothing any more keeps what it
@@ -88,8 +90,8 @@
 //!   first.
 //! - The work ends by itself within a bound, as nothing ends a thread from outside. Until then its place
 //!   and its id are held. The daemon says work that does not come back.
-//! - What the work did outside may stand with no event, as after a kill of the daemon in between, so a
-//!   later command finds it done and records it. The ledger that judges the id is that of the memory: the
+//! - What the work did outside may stand with no event, as after a kill of the daemon in between or
+//!   where it outlasts the grace of a stop, so a later command finds it done and records it. The ledger that judges the id is that of the memory: the
 //!   file of the home (`once.rs`) holds no command with work before it.
 //!
 //! # A read of bodies
@@ -170,7 +172,7 @@
 //! before each part of a body of telemetry. Neither gives way to the other, as neither is counted.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hive_adapter::{Cx, Observed, Resume};
@@ -636,14 +638,12 @@ type First = (Sent, watch::Receiver<()>);
 #[derive(Clone, Default)]
 pub(crate) struct Underway(Arc<Mutex<HashMap<AnyUuid, First>>>);
 
-/// What is known of a command among those under way.
-pub(crate) enum Begins {
-    /// Nothing: it is under way until this is dropped.
-    New(Under),
-    /// The same command is: its watch ends with it.
+/// What is under way by the id of a command.
+pub(crate) enum Earlier {
+    /// The same command: its watch ends with it.
     Same(watch::Receiver<()>),
-    /// Its id is, with another path or body.
-    Conflict,
+    /// One with another path or body.
+    Other,
 }
 
 /// The place of one command among those under way, given back at its drop.
@@ -655,29 +655,58 @@ pub(crate) struct Under {
 }
 
 impl Underway {
-    /// Begins the command `id`, which sent `sent`.
-    pub(crate) fn begin(&self, id: AnyUuid, sent: Sent) -> Begins {
-        let mut under_way = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        match under_way.get(&id) {
-            Some((first, ends)) if *first == sent => Begins::Same(ends.clone()),
-            Some(_) => Begins::Conflict,
-            None => {
-                let (ends, ended) = watch::channel(());
-                under_way.insert(id, (sent, ended));
-                Begins::New(Under {
-                    of: self.clone(),
-                    id,
-                    _ends: ends,
-                })
+    fn held(&self) -> MutexGuard<'_, HashMap<AnyUuid, First>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What is under way by `id`, for a command that sent `sent`.
+    pub(crate) fn knows(&self, id: AnyUuid, sent: Sent) -> Option<Earlier> {
+        earlier_by(&self.held(), id, sent)
+    }
+
+    /// Begins the command `id`, which sent `sent`: it is under way until this is dropped.
+    pub(crate) fn begin(&self, id: AnyUuid, sent: Sent) -> Result<Under, Earlier> {
+        let mut under_way = self.held();
+        if let Some(earlier) = earlier_by(&under_way, id, sent) {
+            return Err(earlier);
+        }
+        let (ends, ended) = watch::channel(());
+        under_way.insert(id, (sent, ended));
+        Ok(Under {
+            of: self.clone(),
+            id,
+            _ends: ends,
+        })
+    }
+
+    /// Waits until no command is under way, within `grace`.
+    pub(crate) async fn empty(&self, grace: &mut Deadline) {
+        let any = || self.held().values().next().map(|(_, ends)| ends.clone());
+        let ended = async {
+            while let Some(mut one) = any() {
+                while one.changed().await.is_ok() {}
             }
+        };
+        tokio::select! {
+            biased;
+            () = ended => (),
+            () = grace => (),
         }
     }
 }
 
+/// What of `under_way` stands by `id`, for a command that sent `sent`.
+fn earlier_by(under_way: &HashMap<AnyUuid, First>, id: AnyUuid, sent: Sent) -> Option<Earlier> {
+    let (first, ends) = under_way.get(&id)?;
+    Some(match *first == sent {
+        true => Earlier::Same(ends.clone()),
+        false => Earlier::Other,
+    })
+}
+
 impl Drop for Under {
     fn drop(&mut self) {
-        let mut under_way = self.of.0.lock().unwrap_or_else(PoisonError::into_inner);
-        under_way.remove(&self.id);
+        self.of.held().remove(&self.id);
     }
 }
 

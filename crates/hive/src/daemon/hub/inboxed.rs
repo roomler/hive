@@ -2393,6 +2393,51 @@ fn a_confirmation_is_refused_while_the_process_of_any_live_session_is_not_known(
     }
 }
 
+/// The refusal of a decision names every session whose process is not known, so that the person sees to all of them
+/// at once, and the web UI, which takes the decision meanwhile.
+#[test]
+fn the_refusal_of_a_decision_names_every_session_that_is_not_known_and_the_way_that_is_open() {
+    use crate::daemon::holder::Whose;
+    use crate::daemon::inbox::sender::{Commanded, Confirms, Persons, not_the_persons};
+    use hive_core::finding::ProposalId;
+
+    let (mut hubbed, _) = hubbed(false, None);
+    let harness = Arc::new(Harness(AtomicBool::new(false)));
+    hubbed.hub.watch_with(harness as Arc<dyn Processes>);
+    let start = r#","source":"startup""#;
+    post_of("s1", &mut hubbed, 0, 1, "SessionStart", start, Some("41"));
+    post_of("s2", &mut hubbed, 30, 4, "SessionStart", start, None);
+    post_of("s3", &mut hubbed, 35, 6, "SessionStart", start, None);
+    let started = of_kind(&hubbed, "session.started");
+    let of = |n: usize| started[n]["session"].as_str().expect("a session");
+
+    let proposal = ProposalId::new(Timestamp::MIN, [5; RANDOM_BYTES]);
+    let decides = Persons::Command(Commanded::Decide(proposal));
+    let unheld = hubbed.hub.unheld(decides).expect("it is about sessions");
+    let first = unheld.first().copied();
+    let not = not_the_persons(Whose::NoSession, decides, first, None).expect("it is refused");
+    let words = hubbed.hub.refusal_of(not, &decides, &unheld).message;
+    for named in [
+        of(1),
+        of(2),
+        "Only the person decides a proposal",
+        "which process runs 2 sessions, ",
+        "in the web UI, which hive open opens",
+        "use it once, and then send it again",
+    ] {
+        assert!(words.contains(named), "{named}: {words}");
+    }
+    assert!(!words.contains(of(0)), "its process is known: {words}");
+
+    // So does the refusal of a yes to what the log lost.
+    let confirms = Persons::Confirms(Confirms::Losses);
+    let not = not_the_persons(Whose::NoSession, confirms, first, None).expect("it is refused");
+    let words = hubbed.hub.refusal_of(not, &confirms, &unheld).message;
+    for named in [of(1), of(2), "Only the person accepts what is lost"] {
+        assert!(words.contains(named), "{named}: {words}");
+    }
+}
+
 /// The processes of a system that started as long ago as the case says, whose harnesses all run.
 struct StartedAgo(std::sync::Mutex<Option<std::time::Duration>>);
 

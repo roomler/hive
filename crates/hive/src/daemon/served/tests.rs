@@ -6,9 +6,11 @@
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 
 use hive_adapter::{Adapter as _, Input};
 use hive_api::contract::command::Accepted;
+use hive_api::contract::cursor::AnyUuid;
 use hive_api::contract::resource::Resource;
 use hive_api::server::{Answer, Asking};
 use hive_core::actor::Actor;
@@ -30,7 +32,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     Command, Decided, Flight, Found, Ledger, Members, OverStore, Own, Reading, Reply, Sent,
-    Serving, Through, Write, Writing, step,
+    Serving, Through, Underway, Write, Writing, step,
 };
 use crate::daemon::hub::testing::{Cutting, DROPPED, Hubbed, NOT_COMMITTED, Noted, hub_with};
 use crate::daemon::hub::{Hub, Request, Served};
@@ -870,6 +872,34 @@ fn a_stop_that_begins_between_the_looks_of_a_part_that_gives_way_ends_its_wait()
         "the part looked at the stop again once the stop woke it, and found it before its bound"
     );
     drop(aloft);
+}
+
+/// Whoever waits for what is under way waits for every command of it, whichever of them ends first.
+#[test]
+fn the_wait_for_what_is_under_way_ends_with_the_last_of_it() {
+    let under_way = Underway::default();
+    let ids = [ID, "019af463-8f9b-7002-8203-040506070809"];
+    let ids = ids.map(|id| id.parse::<AnyUuid>().expect("an id"));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime of the test");
+    runtime.block_on(async {
+        for last in [0, 1] {
+            let begun = |id| under_way.begin(id, Sent::of(ROUTE, b"")).ok().expect("new");
+            let mut both = ids.map(|id| Some(begun(id)));
+            let mut grace = Deadline::after(WAIT);
+            let mut waits = std::pin::pin!(under_way.empty(&mut grace));
+            let mut is_over = async || {
+                std::future::poll_fn(|with| Poll::Ready(waits.as_mut().poll(with).is_ready())).await
+            };
+            assert!(!is_over().await, "both are under way");
+            both[1 - last] = None;
+            assert!(!is_over().await, "one of them still is");
+            both[last] = None;
+            assert!(is_over().await);
+        }
+    });
 }
 
 /// What a job writes over the store of a test stands there, and the job sees it.

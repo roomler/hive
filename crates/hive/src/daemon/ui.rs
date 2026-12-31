@@ -356,7 +356,7 @@ mod tests {
             HubServed::List(_) => panic!("a list of the events was served"),
             HubServed::Aside(..) => panic!("work beside the lock of the hub was served"),
             HubServed::Reading(..) => panic!("a read of bodies was served"),
-            HubServed::Working(_) | HubServed::Behind(_) => {
+            HubServed::Working(_) | HubServed::Behind(..) => {
                 panic!("a command with work before it was served")
             }
             HubServed::Stop(_) => panic!("the stop was served"),

@@ -536,6 +536,24 @@ impl Room {
         self.works.take()
     }
 
+    /// Whether `first` ended before `within` passed, for a request that holds a place of those with work
+    /// as it waits (`served.rs`, Work before a command). Not where every place is held.
+    pub(crate) async fn behind(
+        &self,
+        mut first: watch::Receiver<()>,
+        within: &mut Deadline,
+    ) -> bool {
+        let Some(_place) = self.work_place() else {
+            return false;
+        };
+        let ended = async { while first.changed().await.is_ok() {} };
+        tokio::select! {
+            biased;
+            () = ended => true,
+            () = within => false,
+        }
+    }
+
     /// The turn of one step of a read, which the read gives back between two steps, so that the reads
     /// take turns. `None` where it does not come within [`WORK_WAITS`].
     pub async fn turn(&self) -> Option<Place> {

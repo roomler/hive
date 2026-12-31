@@ -285,7 +285,9 @@
 //! runs once the lock is free, two calls at once at the most ([`Served::Aside`], `live.rs`, Beside
 //! the lock). Those that wait for them are bounded in their number and in their time, so that they
 //! leave the hooks their connections. A command may have work before its job, as a run of git, which is a
-//! task of its own in a room of its own ([`Served::Working`], `served.rs`, Work before a command).
+//! task of its own in a room of its own ([`Served::Working`], `served.rs`, Work before a command). That room
+//! bounds those that wait in the same way, those that wait for the same command among them
+//! ([`Served::Behind`]).
 //!
 //! On the tick of the ends, a minute ([`CLOSE_EVERY`]) on the timer of the daemon after the tick
 //! before it, or sooner after a tick that folded (below), the hub closes the runs that the ingest
@@ -469,7 +471,8 @@
 //! daemon read no byte, is not served, as where a connection is closed to make room. The daemon
 //! answers the requests under way, and ends with the code 0 once they are answered or once its
 //! grace has passed ([`Bounds::grace`]), whichever comes first: a connection that is still under
-//! way then is closed unanswered. The waits of the handings ahead of the hooks that end a turn, which poll the timers
+//! way then is closed unanswered. Within the same grace it waits for each command whose work runs though its
+//! client went, so that what the work did is recorded (`served.rs`, Work before a command). The waits of the handings ahead of the hooks that end a turn, which poll the timers
 //! of the runtime of the serving from threads outside it, end before that runtime shuts down
 //! (`Stopping`), and the handings and the drain leave the rest of the spool to the next start.
 //! The drain is told to end then, and waited for within what is left of the grace alone. It
@@ -1741,6 +1744,7 @@ pub fn serve_within(
     let of_the_scans = Arc::clone(&stands);
     let doors = (hub.lock().unwrap_or_else(PoisonError::into_inner)).doors();
     let took_all = (hub.lock().unwrap_or_else(PoisonError::into_inner)).spool_taken();
+    let underway = (hub.lock().unwrap_or_else(PoisonError::into_inner)).underway();
     let drain = Arc::new(Drain {
         home: home.clone(),
         hub: Arc::clone(&hub),
@@ -1833,10 +1837,12 @@ pub fn serve_within(
             ));
             // A hook of the key that came whole has no spool: those that wait for the hub are waited
             // for, within what is left of the grace, though their clients went. A serving that no
-            // connection held ended as the stop began, and gives no grace: it begins here then.
+            // connection held ended as the stop began, and gives no grace: it begins here then. So are the
+            // commands whose work runs (`served.rs`, Work before a command).
             let grace = runtime.block_on(async move {
                 let mut grace = grace.unwrap_or_else(|| Deadline::after(bounds.grace));
                 waiting.empty(&mut grace).await;
+                underway.empty(&mut grace).await;
                 Some(grace)
             });
             // A connection still under way after the grace is dropped, not waited for. The drain
@@ -2628,7 +2634,7 @@ impl Drain {
             | Served::List(_)
             | Served::Aside(..)
             | Served::Working(_)
-            | Served::Behind(_)
+            | Served::Behind(..)
             | Served::Reading(..)
             | Served::Telemetry(_) => Err(io::Error::other(
                 "the hub answered a hook with neither a job nor an answer",
@@ -2683,7 +2689,7 @@ impl Drain {
                 | Served::List(_)
                 | Served::Aside(..)
                 | Served::Working(_)
-                | Served::Behind(_)
+                | Served::Behind(..)
                 | Served::Reading(..)
                 | Served::Telemetry(_) => server::refuse(ErrorCode::Internal),
             },
@@ -3160,7 +3166,7 @@ impl Ahead {
                 | Served::List(_)
                 | Served::Aside(..)
                 | Served::Working(_)
-                | Served::Behind(_)
+                | Served::Behind(..)
                 | Served::Reading(..)
                 | Served::Telemetry(_) => Became::Answered(server::refuse(ErrorCode::Internal)),
             });
@@ -5174,8 +5180,8 @@ enum Again {
     /// The hooks handed ahead of it hold the room of the queue: they, its budget, and the refusal
     /// that it is answered with where that runs out.
     Room(Box<(Option<Ahead>, Option<Deadline>, Answer)>),
-    /// The same command is under way, until this watch ends.
-    Same(watch::Receiver<()>),
+    /// The same command is under way, until this watch ends, for which the request waits in this room.
+    Same(watch::Receiver<()>, live::Room),
 }
 
 /// Whose the node of the daemon of `home` is, by the word of the registry where the start loaded one: the picture and the ingest
@@ -5323,6 +5329,8 @@ where
         accepted,
     };
     let mut ready = Ready::default();
+    // How long the request waits for commands that are the same as its own, however many it finds.
+    let mut behind = None;
     loop {
         // Before each call, since files can come while the rows for the next one are read.
         rules_compared_before(&hub, &posted.owned).await;
@@ -5354,7 +5362,7 @@ where
                 Served::Working(works) => Ok(Handed::Answering(
                     spawning.spawn(worked(after, posted, *works)),
                 )),
-                Served::Behind(first) => Err(Again::Same(first)),
+                Served::Behind(first, room) => Err(Again::Same(first, room)),
                 // A body of telemetry is taken in its parts by a task of its own, as the job of a
                 // hook is waited for.
                 Served::Telemetry(telemetering) => {
@@ -5391,7 +5399,12 @@ where
                 }
             }
             // Its sender is dropped with the first command, once that was answered.
-            Some(Err(Again::Same(mut first))) => while first.changed().await.is_ok() {},
+            Some(Err(Again::Same(first, room))) => {
+                let within = behind.get_or_insert_with(|| Deadline::after(live::WORK_WAITS));
+                if !room.behind(first, within).await {
+                    return Some(Handed::Served(Box::new(Served::Whole(still_under_way()))));
+                }
+            }
             Some(Err(Again::Room(held))) => {
                 let (handing, budget, answer) = *held;
                 // It waits for room within its budget, and is answered `503` once that ran out,
@@ -6013,7 +6026,7 @@ where
             }
             // The call on the hub turns every job that it hands over into the task that waits for
             // it, so none comes back here.
-            Served::Waits(_) | Served::Telemetry(_) | Served::Working(_) | Served::Behind(_) => {
+            Served::Waits(_) | Served::Telemetry(_) | Served::Working(_) | Served::Behind(..) => {
                 response(server::refuse(ErrorCode::Internal), true)
             }
         },
@@ -6026,9 +6039,16 @@ where
     answered
 }
 
-/// The answer to a request whose work found no place, or whose time did not come soon.
+/// The answer to a request whose work found no place, or whose time did not come soon. Nothing of it was done.
 fn too_much() -> Answer {
     let says = "The daemon takes no more work of this kind now. Ask again in a moment.";
+    server::problem(&Problem::new(ErrorCode::Busy, says), &[])
+}
+
+/// The answer to a command that found no place behind the same command, or waited its time for it. It says
+/// nothing of what the first does, which may stand once its work ends.
+fn still_under_way() -> Answer {
+    let says = "The same command is still under way, and what it does may stand yet. Send it again with the same id for its answer.";
     server::problem(&Problem::new(ErrorCode::Busy, says), &[])
 }
 
