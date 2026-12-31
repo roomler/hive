@@ -209,8 +209,20 @@ impl Git {
             return Err(GitError::NoRoot);
         }
         let failed = |error: std::io::Error| GitError::NotStarted(error.kind());
+        let around = std::env::vars_os().map(|(name, _)| name);
+        self.command(args, around)?.spawn().map_err(failed)
+    }
+
+    /// The command, where the environment holds the variables `around`. Those of git are not handed on:
+    /// they would name another repository than that of the folder, as in a daemon that a hook started.
+    fn command<A: AsRef<OsStr>>(
+        &self,
+        args: &[A],
+        around: impl Iterator<Item = OsString>,
+    ) -> Result<Command, GitError> {
+        let failed = |error: std::io::Error| GitError::NotStarted(error.kind());
         let mut command = Command::new("git");
-        for (name, _) in std::env::vars_os() {
+        for name in around {
             if name.to_string_lossy().to_uppercase().starts_with("GIT_") {
                 command.env_remove(name);
             }
@@ -243,7 +255,7 @@ impl Git {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        command.spawn().map_err(failed)
+        Ok(command)
     }
 
     /// Runs a command of git, given `input`, and gives how it ended with what it printed.
@@ -348,6 +360,34 @@ mod tests {
         assert!(git.was_late());
         let git = git.within(RUN).expect("a pass");
         assert_eq!((git.wait("ls-files", &get), git.was_late()), (Ok(1), false));
+    }
+
+    #[test]
+    fn no_variable_of_git_is_handed_on_and_those_of_hive_are_set() {
+        let folder = std::env::temp_dir();
+        let git = Git::new(&folder).with("GIT_CONFIG_NOSYSTEM", "1");
+        let around = ["GIT_DIR", "Git_Index_File", "GIT_CONFIG_NOSYSTEM", "PATH"];
+        let command = git.command(&["ls-files"], around.map(OsString::from).into_iter());
+        let command = command.expect("a command");
+        let set = |name: &str| {
+            let mut all = command.get_envs();
+            let found = all.find(|(known, _)| known.eq_ignore_ascii_case(name));
+            found.map(|(_, value)| value.map(OsStr::to_owned))
+        };
+        let holds = |value: &str| Some(Some(OsString::from(value)));
+        for name in ["GIT_DIR", "GIT_INDEX_FILE"] {
+            assert_eq!(set(name), Some(None), "{name} goes");
+        }
+        assert_eq!(set("PATH"), None, "it stays");
+        for (name, value) in [
+            ("GIT_NO_LAZY_FETCH", "1"),
+            ("GIT_NO_REPLACE_OBJECTS", "1"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ] {
+            assert_eq!(set(name), holds(value), "{name}");
+        }
+        assert_eq!(set("GIT_WORK_TREE"), Some(Some(folder.into_os_string())));
     }
 
     #[test]

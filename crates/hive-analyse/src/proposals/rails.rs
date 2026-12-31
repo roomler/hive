@@ -365,6 +365,33 @@ mod tests {
         }
     }
 
+    proptest! {
+        #![proptest_config(config())]
+
+        /// The same for a start and an end, each on a line of its own, and what stands between them.
+        #[test]
+        fn what_stands_between_a_start_and_an_end_is_in_no_proposal(
+            lines in file(),
+            place in any::<proptest::sample::Index>(),
+            long in 0usize..6,
+            start in 0usize..12,
+            goes in 0usize..6,
+            comes in "(|new\n|\n|# new\n)",
+        ) {
+            let first = place.index(lines.len());
+            let end = (first + long).min(lines.len());
+            let mut pinned = vec!["<!-- hive:pin start -->\n".to_owned()];
+            pinned.extend_from_slice(&lines[first..end]);
+            pinned.push("<!-- hive:pin end -->\n".to_owned());
+            let all = [&lines[..first], &pinned[..], &lines[end..]].concat();
+            let start = start.min(all.len());
+            let edit = (start, (start + goes).min(all.len()), comes.as_str());
+            if let Ok(after) = change(&all.concat(), &[edit]) {
+                prop_assert!(after.contains(&pinned.concat()), "{}\n---\n{}", all.concat(), after);
+            }
+        }
+    }
+
     /// The property above says something: the same requests are proposals where nothing is pinned.
     #[test]
     fn without_a_pin_the_same_change_is_a_proposal() {

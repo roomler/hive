@@ -66,6 +66,13 @@ fn the_file_gets_the_shown_diff_and_the_way_back_gives_it_again() {
         Err(Refusal::ChangedSince),
         "twice"
     );
+    let mut other = shown.diff().reversed();
+    if let Some(hashes) = &mut other.hashes {
+        hashes.is = "0".repeat(64);
+    }
+    let other = Offered::read(&other.to_string()).expect("a diff");
+    assert_eq!(accept(home.folder(), &other), Err(Refusal::NotTheDiff));
+    assert_eq!(names(home.folder()), before);
     let back = shown.diff().reversed().to_string();
     let back = Offered::read(&back).expect("the way back is read");
     accept(home.folder(), &back).expect("the way back");

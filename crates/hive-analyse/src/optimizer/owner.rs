@@ -49,32 +49,37 @@ fn shared(opening: &Opening<'_>) -> Vec<Fault> {
     }
     let mut found = Vec::new();
     for same in places.into_values() {
+        let mut by_project: BTreeMap<ProjectId, Vec<Place>> = BTreeMap::new();
+        for (project, place) in same {
+            by_project.entry(project).or_default().push(place);
+        }
         // What a project says that stands above another is the repeated rule of the other.
-        let is_below = |low: ProjectId, high: ProjectId| {
-            low != high && opening.within_seal(low).contains(&high)
+        let is_top = |low: &ProjectId| {
+            let above = opening.within_seal(*low);
+            !above
+                .iter()
+                .any(|high| high != low && by_project.contains_key(high))
         };
-        let tops: Vec<&(ProjectId, Place)> = same
-            .iter()
-            .filter(|(low, _)| !same.iter().any(|(high, _)| is_below(*low, *high)))
-            .collect();
-        let mut projects: Vec<ProjectId> = tops.iter().map(|(project, _)| *project).collect();
-        projects.sort_unstable();
-        projects.dedup();
-        if projects.len() < PROJECTS_AT_LEAST {
+        let tops: Vec<ProjectId> = by_project.keys().copied().filter(is_top).collect();
+        if tops.len() < PROJECTS_AT_LEAST {
             continue;
         }
-        let to = above_all(opening, &projects);
-        for (at, (project, place)) in tops.iter().enumerate() {
-            let others = tops.iter().enumerate().filter(|(other, _)| *other != at);
-            found.push(Fault {
-                kind: Kind::WrongOwner,
-                owner: Owner::Project(*project),
-                place: Some(place.clone()),
-                evidence: Evidence::Shared {
-                    others: others.map(|(_, (_, place))| place.clone()).collect(),
-                    to,
-                },
-            });
+        let to = above_all(opening, &tops);
+        for project in &tops {
+            // One place of each other project, however often it says it.
+            let others = tops.iter().filter(|other| *other != project);
+            let others: Vec<Place> = others.map(|other| by_project[other][0].clone()).collect();
+            for place in &by_project[project] {
+                found.push(Fault {
+                    kind: Kind::WrongOwner,
+                    owner: Owner::Project(*project),
+                    place: Some(place.clone()),
+                    evidence: Evidence::Shared {
+                        others: others.clone(),
+                        to,
+                    },
+                });
+            }
         }
     }
     found

@@ -413,6 +413,12 @@ mod tests {
             [(5..6, false)]
         );
         assert_eq!(items("Title\n=====\n\nText.\n"), [(3..4, false)]);
+        // A block of code belongs to its item to the end, and words behind a fence do not close it.
+        assert_eq!(
+            items("- a\n  ```sh\nrun\n  ```\n- b\n"),
+            [(0..1, true), (4..5, false)]
+        );
+        assert_eq!(items("```\n``` x\n- no item\n```\n- b\n"), [(4..5, false)]);
         let text = Text::new("1. **Run**  the\n   tests. <!-- why -->\n".to_owned());
         assert_eq!(text.words(&text.items()[0]), "**Run** the tests.");
     }
@@ -423,6 +429,8 @@ mod tests {
         assert!(text.pinned(0..1) && text.pinned(1..3) && !text.pinned(2..5));
         assert!(text.items()[0].pinned && !text.items()[1].pinned);
         assert_eq!(text.doubt(), None);
+        let start = "- a\n  <!-- hive:pin start -->\n  b\n  <!-- hive:pin end -->\n";
+        assert!(Text::new(start.to_owned()).items()[0].pinned);
         let text = Text::new("a\n<!-- hive:pinned -->\nb\n".to_owned());
         assert!(text.pinned(0..1) && text.pinned(2..3) && text.doubt().is_some());
         let text = Text::through("- KEY <!-- hive:pin -->\n- b\n", "- [..]\n- b\n".to_owned());
