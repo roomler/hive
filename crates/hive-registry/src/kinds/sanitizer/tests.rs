@@ -240,7 +240,11 @@ fn a_file_is_allowed_with_its_project_its_time_and_a_note() {
     assert_eq!(read.allowed, []);
     let windows = entry("C:\\work\\shop\\.env.test", id, time, "a");
     assert_eq!(said(&windows), []);
-    let undated = whole.replace(&format!("at = '{time}'\n"), "");
+    let without = |line: String| whole.replace(&format!("{line}\n"), "");
+    let undated = without(format!("at = '{time}'"));
+    let nowhere = without(format!("path = '{path}'"));
+    let anywhere = without(format!("project = '{id}'"));
+    let unsaid = without("note = 'of the tests'".to_owned());
     let long = "a".repeat(NOTE + 1);
     for (text, line, code) in [
         (entry(".env.test", id, time, "a"), 2, Code::WrongValue),
@@ -302,6 +306,9 @@ fn a_file_is_allowed_with_its_project_its_time_and_a_note() {
         (entry(path, id, time, " "), 5, Code::WrongValue),
         (entry(path, id, time, &long), 5, Code::WrongValue),
         (undated, 1, Code::MissingKey),
+        (nowhere, 1, Code::MissingKey),
+        (anywhere.clone(), 1, Code::MissingKey),
+        (unsaid, 1, Code::MissingKey),
     ] {
         assert_eq!(said(&text), [(line, code)], "{text}");
         assert_eq!(added(&text).adds.files, [], "{text}");
@@ -313,14 +320,19 @@ fn a_file_is_allowed_with_its_project_its_time_and_a_note() {
         };
         assert_eq!(added(&format!("{text}{whole}")).adds.files, [stands]);
     }
-    // An entry without a project, or with a key that says more, is of a file that nobody reads.
-    let anywhere = whole.replace(&format!("project = '{id}'\n"), "");
-    let more = format!("{whole}folder = true\n");
-    for text in [anywhere, more] {
-        let force = added(&text);
-        assert_eq!(force.adds.files, [], "{text}");
-        assert!(force.unread.is_some(), "{text}");
+    // Who has no project, or a name in its place, reads where its id stands.
+    for text in [anywhere, entry(path, "shop", time, "a")] {
+        let problems = added(&text).adds.problems;
+        let why = &problems[0].message;
+        assert!(
+            why.contains("`id` that stands in `.hive/project.toml`"),
+            "{why}"
+        );
     }
+    // An entry with a key that says more is of a file that nobody reads.
+    let more = added(&format!("{whole}folder = true\n"));
+    assert_eq!(more.adds.files, []);
+    assert!(more.unread.is_some());
     let many = added(&whole.repeat(FILES + 1)).adds;
     assert_eq!((many.files.len(), many.problems.len()), (FILES, 1));
 }

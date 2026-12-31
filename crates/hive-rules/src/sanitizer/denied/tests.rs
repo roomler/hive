@@ -1443,6 +1443,13 @@ fn what_the_person_adds_is_denied_beside_what_ships() {
         let refused = denied.call("Bash", &ToolClass::Execute, &input);
         assert_eq!(why(refused), secret, "{text}");
     }
+    // A quoted word at the place of a command is a value for PowerShell, which runs nothing then.
+    let vault = Some(Refused::Denied("vault".into()));
+    for (text, refused) in [("& 'vault' read x", vault), ("'vault'", None)] {
+        let input = raw(&json!({"command": text}));
+        let judged = denied.call("PowerShell", &ToolClass::Execute, &input);
+        assert_eq!(why(judged), refused, "{text}");
+    }
     // A script by itself, and not where a shell is given it.
     for (text, is_refused) in [
         ("scripts/dump.sh --all", true),
