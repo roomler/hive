@@ -19,7 +19,7 @@ use crate::cli::words::Parsed;
 use crate::sanitizer::tests::{HANDLE, VALUE, guarding};
 
 /// The random bytes of a test, and the digits that they give.
-struct Drawn;
+pub(crate) struct Drawn;
 
 impl Entropy for Drawn {
     fn draw(&self) -> Result<[u8; RANDOM_BYTES], NoEntropy> {
@@ -27,15 +27,15 @@ impl Entropy for Drawn {
     }
 }
 
-const DIGITS: &str = "4827\n";
+pub(crate) const DIGITS: &str = "4827\n";
 
 /// The terminal of the person of a test.
-struct Desk {
-    is_there: bool,
-    drops: bool,
-    size: Option<Size>,
+pub(crate) struct Desk {
+    pub(crate) is_there: bool,
+    pub(crate) drops: bool,
+    pub(crate) size: Option<Size>,
     /// What happens while the person is asked.
-    meanwhile: Cell<Option<Box<dyn FnOnce()>>>,
+    pub(crate) meanwhile: Cell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl Default for Desk {
@@ -77,7 +77,7 @@ impl Terminal for Desk {
 
 /// A token of a form that ships with Hive. It is put together here, so that no search of this repository
 /// takes it for one.
-fn token() -> String {
+pub(crate) fn token() -> String {
     format!("ghp_{}", "aB3dE6".repeat(6))
 }
 
@@ -88,7 +88,7 @@ fn signed() -> String {
 }
 
 /// The time at which the person of the tests allows a text.
-fn said_at() -> Timestamp {
+pub(crate) fn said_at() -> Timestamp {
     "2026-12-24T22:40:00.000Z".parse().expect("a time")
 }
 
@@ -100,7 +100,7 @@ fn home(text: &str) -> Home {
 }
 
 /// The sanitizer of the tests with what `home` adds, as the command makes it.
-fn of(home: &Home) -> HomeSanitizer {
+pub(crate) fn of(home: &Home) -> HomeSanitizer {
     let (sanitizer, told, _) = guarding();
     told.stands_in(home.folder());
     sanitizer.adds_and_allows(file_of(home.folder(), &Disk));
@@ -155,14 +155,52 @@ fn allows(
             harness,
             clock: &SimulatedClock::new(said_at()),
             entropy: &Drawn,
+            projects: &no_project,
+            place: &|_, _| panic!("no text lies anywhere"),
+            yeses: None,
+            default_home: Some(home.folder()),
         };
         allowed(call, sanitizer, &here)
     })
 }
 
+/// No text is of a project.
+fn no_project(word: &str) -> Result<Project, String> {
+    panic!("the project {word} is asked for");
+}
+
 /// The words of a command, in one line each, as the width of a terminal does not break them.
-fn unbroken(words: &str) -> String {
+pub(crate) fn unbroken(words: &str) -> String {
     words.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The question names the home where it is another one than the default one of the person, and where they have none.
+#[test]
+fn another_home_than_the_default_one_is_named() {
+    let words = [("--allow", "1:3"), ("--note", "a test")];
+    for (is_the_default, is_named) in [(true, false), (false, true)] {
+        let home = home(&format!("a {}\n", token()));
+        let (code, said) = runs(&home, &words, DIGITS, |call| {
+            let here = Here {
+                terminal: &Desk::default(),
+                harness: None,
+                clock: &SimulatedClock::new(said_at()),
+                entropy: &Drawn,
+                projects: &no_project,
+                place: &|_, _| panic!("no text lies anywhere"),
+                yeses: None,
+                default_home: is_the_default.then_some(home.folder()),
+            };
+            allowed(call, &of(&home), &here)
+        });
+        assert_eq!(code, Code::Done, "{said}");
+        let one_word = |text: &str| text.replace(char::is_whitespace, "");
+        let said = one_word(&said);
+        assert_eq!(said.contains("yourdefaultone"), is_named, "{said}");
+        let folder = home.folder().to_str().expect("a text");
+        let named = one_word(&format!("another home than your default one: {folder}"));
+        assert_eq!(said.contains(&named), is_named, "{said}");
+    }
 }
 
 /// A text is allowed in a file, where the person can look at it, and not on the standard input.
@@ -176,6 +214,10 @@ fn nothing_is_allowed_of_the_standard_input() {
             harness: None,
             clock: &SimulatedClock::new(said_at()),
             entropy: &Drawn,
+            projects: &no_project,
+            place: &|_, _| panic!("no text lies anywhere"),
+            yeses: None,
+            default_home: Some(home.folder()),
         };
         allowed(call, &of(&home), &here)
     });

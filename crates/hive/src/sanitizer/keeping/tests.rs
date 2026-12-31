@@ -9,7 +9,6 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::sanitizer::consent::{Spent, Yes};
 use crate::sanitizer::tests::{HANDLE, Told, VALUE, guarding};
 
 /// A token of a form that ships with Hive, put together here so that no search takes it for one.
@@ -203,8 +202,8 @@ fn a_keeper_lets_a_text_of_the_file_pass_from_the_yes_of_the_person_until_its_en
     let runs = handed(&sanitizer);
     assert_ne!(line(&runs, &text), text);
     let stood = sanitizer.stands();
-    let yes = Yes::now(&file.adds.allowed[0], &Spent::default());
-    assert!(sanitizer.person_said([(yes, Timestamp::MAX)]));
+    let [asking] = sanitizer.asks().expect("the key").try_into().expect("one");
+    assert!(sanitizer.said_to([(&asking, Timestamp::MAX)]));
     assert_ne!(sanitizer.stands(), stood, "it is handed on at once");
     let runs = and(&runs, &handed(&sanitizer));
     assert_eq!(line(&runs, &text), text);

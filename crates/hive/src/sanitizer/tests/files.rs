@@ -14,7 +14,7 @@ use hive_rules::sanitizer::denied::{Judged, Refused};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::sanitizer::consent::{Asking, Entry, OF_A_FILE, named, opening_of_a_file, question};
+use crate::sanitizer::consent::{Asking, Entry, OPTIONS, YES, named, opening_of_a_file, question};
 use crate::sanitizer::stands::Runs;
 
 /// A home of Hive with its key, a checkout of a project with a file of its tests, and the sanitizer of the home.
@@ -118,7 +118,7 @@ impl Shop {
     fn says_yes(&self) -> Asking {
         let mut asks = self.sanitizer.asks().expect("the key");
         let asking = asks.remove(0);
-        self.sanitizer.person_said([(asking.yes, Timestamp::MAX)]);
+        self.sanitizer.said_to([(&asking, Timestamp::MAX)]);
         asking
     }
 }
@@ -233,7 +233,8 @@ fn a_yes_belongs_to_one_path_of_one_project() {
         assert_ne!(first(other), first(&one), "{other:?}");
         assert_ne!(code(other), code(&one), "{other:?}");
         shop.has(std::slice::from_ref(&one));
-        shop.sanitizer.person_said([(first(other), Timestamp::MAX)]);
+        let other = Asking::of(other, &key, &Spent::default());
+        shop.sanitizer.said_to([(&other, Timestamp::MAX)]);
         assert!(!shop.reads(), "{other:?}");
     }
     // A yes that was given holds after an update of Hive, and none to a text is one to a file.
@@ -263,7 +264,8 @@ fn a_yes_belongs_to_one_path_of_one_project() {
     assert!(shop.sanitizer.unwritten().contains(&first(&one)));
     shop.has(std::slice::from_ref(&one));
     assert!(!shop.reads());
-    shop.sanitizer.person_said([(first(&one), Timestamp::MAX)]);
+    let ended = Asking::of(&one, &key, &Spent::default());
+    shop.sanitizer.said_to([(&ended, Timestamp::MAX)]);
     assert!(!shop.reads(), "the yes that ended is given again");
     let asking = shop.says_yes();
     assert!(asking.is_back && shop.reads(), "{asking:?}");
@@ -345,7 +347,41 @@ fn the_question_about_a_file_names_the_file_and_the_project() {
         asking.code, shop.entry.project
     );
     assert_eq!(asked, whole);
-    assert_eq!(asking.options(), OF_A_FILE);
+    // The answers are a part of what they read, and the yes goes by its place.
+    let yes_and_no = [
+        (
+            "I allowed it",
+            "The sessions of this project read this one file from now on, by its whole path alone, as long as its entry stands in `sanitizer.toml`.",
+        ),
+        (
+            "It was not me",
+            "The file is refused as before. Take its entry out of `sanitizer.toml`, and look at who can have written it.",
+        ),
+    ];
+    assert_eq!((asking.options(), YES), (yes_and_no, 0));
+    let of_a_text = [
+        (
+            "I allowed it",
+            "The text passes at every door of Hive from now on, in each project, as long as its entry stands in the file.",
+        ),
+        (
+            "It was not me",
+            "The text is held as before. Take its entry out of the file, and look at who can have written it.",
+        ),
+    ];
+    assert_eq!(OPTIONS, of_a_text);
+    // Where they said yes to it before in other words, one sentence more says so, and the rest is the same.
+    let known = question(&Asking {
+        is_known: true,
+        ..asking.clone()
+    });
+    let told = " You said yes to this same entry before. Another version of Hive asked you then, in other words, so this one \
+                asks once more.";
+    assert_eq!(known.replacen(told, "", 1), whole);
+    assert!(
+        known.starts_with(&format!("{}{told}", opening_of_a_file(asking.code))),
+        "{known}"
+    );
     // What whoever wrote the entry wrote goes past the guard of the question, and the path is of it.
     assert_eq!(asking.from_the_file(), [shop.entry.note.as_str(), path]);
     // The note reads as one text, whatever it holds.
