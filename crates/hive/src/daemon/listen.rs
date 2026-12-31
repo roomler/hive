@@ -322,8 +322,10 @@
 //! (`Hub::lose_quiet`, `quiet.rs`). Within the same budget, after them, it ends `lost` each session
 //! that nothing sees, that no hook or record holds by a live process, whose transcripts no look
 //! read on in for a day, and whose last event and the last take of it lie a day or more before the
-//! clock, or for the sessions of the log the first take of the spool an hour, unless Hive launched it, once each importer
-//! that runs had a whole look (`unseen.rs`); any
+//! clock, or for the sessions of the log the first take of the spool an hour, once each importer
+//! that runs had a whole look (`unseen.rs`). Behind them, in a job of its own, it ends one that Hive launched, only
+//! where it let it go and the log lost its end: the home and the log are asked about that with no lock of the hub held
+//! (`hub/let_go.rs`). Any
 //! other stays as it is until an end of it comes. Each end `lost` is at the last sign of life of
 //! its session. The hub also forgets the takes of hooks that cannot come again and the inputs of
 //! the ends of turns of the sessions that ended (`Hub::forget_takes`, `taken.rs` and `ends.rs`, How
@@ -3776,6 +3778,7 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
     if let Some(Some(waiting)) = on_the_hub(hub, Hub::lose_quiet).await {
         once_kept(hub, waiting, Hub::lost_quiet).await;
     }
+    lose_let_go_apart(hub).await;
     settle_rules(hub).await;
     rules_answer(hub).await;
     // The groups that ended past the hold fold a step at a time, each step one turn at the
@@ -3896,6 +3899,24 @@ where
 {
     if let Some(forgetting) = on_the_hub_alone(hub, Hub::forget_takes).await {
         let _ = tokio::task::spawn_blocking(move || forgetting.run()).await;
+    }
+}
+
+/// The step of the tick of the ends for the launched sessions that nothing sees (`hub/let_go.rs`): the home and the log are
+/// asked about them with no lock of the hub held, and the hub takes the answer, which ends one of them at most.
+async fn lose_let_go_apart<S>(hub: &Arc<Mutex<Hub<S>>>)
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let Some(Some(asks)) = on_the_hub_alone(hub, Hub::asks_of_the_launched).await else {
+        return;
+    };
+    let Ok(Some(said)) = tokio::task::spawn_blocking(move || asks.run()).await else {
+        return;
+    };
+    if let Some(Some(waiting)) = on_the_hub(hub, move |hub| hub.lose_let_go(said)).await {
+        once_kept(hub, waiting, Hub::lost_quiet).await;
     }
 }
 
@@ -6998,6 +7019,7 @@ mod tests {
     mod confirmed;
     #[cfg(unix)]
     mod keyed;
+    mod let_go;
     mod new_checkout;
     mod once;
     mod reads;

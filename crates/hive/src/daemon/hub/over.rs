@@ -75,12 +75,12 @@ use hive_store::contract::{Reader, Store, StoreError};
 use hive_store::projections::tree::Tree;
 use serde::{Deserialize, Serialize};
 
+use super::let_go::let_go;
 use super::{
     Appends, Arc, Hub, Origin, PoisonError, Served, Took, UNASKED, Viewing, end_of, inboxed, lock,
     not_written, tree_of,
 };
-use crate::daemon::inbox::sender::{self, Learns};
-use crate::daemon::ruled::Launches;
+use crate::daemon::inbox::sender::{self, Goes, Learns, LetGo};
 use crate::daemon::watch::Watched;
 
 /// The body of `POST /daemon/over`, by which the person says that this session is over.
@@ -331,22 +331,40 @@ where
         }
     }
 
-    /// Those of `sessions` that Hive launched and holds no more, of which it knows no process. The person may not say it of
-    /// one, and no tick ends it: its end stood in the log and was lost there, or the home lost what it kept of it. There is
-    /// none while nobody says what Hive holds, as before the part of the launches runs.
-    pub(super) fn launched_and_let_go(&self, sessions: &[SessionId]) -> Vec<SessionId> {
-        let launches = self.launches.now();
-        let of = |launches: &Arc<dyn Launches>| Some((launches.held()?, launches.beginning()));
-        let Some((held, beginning)) = launches.as_ref().and_then(of) else {
+    /// Those of `sessions` that Hive launched and of which nothing runs that it holds, by their files, and no process that it knows. The person may not say it of
+    /// one. Its end stood in the log and was lost there, and then the tick of the ends ends it (`let_go.rs`), or the home
+    /// lost what it kept of it. Or it ended by itself since the daemon started: the part holds such a one in its memory until the
+    /// next start, which ends it. There is none while nobody says what Hive holds, as before the part of the launches runs.
+    pub(super) fn launched_and_let_go(&self, sessions: &[SessionId]) -> Vec<LetGo> {
+        let Some(launches) = self.launches.now() else {
+            return Vec::new();
+        };
+        let beginning = launches.beginning();
+        let Some(held) = launches.held() else {
             return Vec::new();
         };
         let is_held = |one: &SessionId| beginning.contains_key(one) || held.contains(one);
-        let followers = self.projections();
-        let (tree, watch) = (tree_of(&followers), lock(&self.watch));
-        (sessions.iter().copied())
-            .filter(|one| judged(tree, &watch, *one) == Err(NotOver::Launched))
-            .filter(|one| watch.may_run(*one).is_none() && !is_held(one))
-            .collect()
+        let unheld: Vec<SessionId> = {
+            let followers = self.projections();
+            let (tree, watch) = (tree_of(&followers), lock(&self.watch));
+            (sessions.iter().copied())
+                .filter(|one| judged(tree, &watch, *one) == Err(NotOver::Launched))
+                .filter(|one| watch.may_run(*one).is_none() && !is_held(one))
+                .collect()
+        };
+        let let_go = let_go(&*launches, unheld.iter().copied());
+        let in_memory = launches.holds().unwrap_or_default();
+        let shown = |session| LetGo {
+            session,
+            goes: if let_go.contains(&session) {
+                Goes::ByItself
+            } else if in_memory.contains(&session) {
+                Goes::AtTheNextStart
+            } else {
+                Goes::Never
+            },
+        };
+        unheld.into_iter().map(shown).collect()
     }
 
     /// The sessions that the person may say it of.

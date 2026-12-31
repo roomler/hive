@@ -6,7 +6,8 @@
 //! tick of the ends, after the quiet sessions and within the same budget of time of the writer
 //! (`quiet.rs`, The end), the hub ends `lost` each session that came due here and that:
 //!
-//! - the tree holds, started or only met, with no end, and Hive did not launch;
+//! - the tree holds, started or only met, with no end, and Hive did not launch, or did and holds no more
+//!   (A session that Hive launched, below);
 //! - the watch of the harnesses does not hold, and no harness that it knows may still wait in
 //!   (`Watched::may_wait`): no hook and no record of this node names a live process of it, by the id
 //!   and the time at which the system made the process (`watch.rs`);
@@ -52,6 +53,47 @@
 //! index up to that change are due. A tick reads only the sessions that came due since the last
 //! tick, and those that it found due before and that something held then ([`Unseen::due`]). A
 //! session that an event takes up again leaves them, and comes due again a day after that event.
+//!
+//! # A session that Hive launched
+//!
+//! The part that holds the launched sessions lets go of none before an end of it stands in the log
+//! (`launched/part.rs`), but in two cases. Of one that somebody took up by hand while the part held it still it writes no
+//! end, and the resume stands in the log. Of one that was cut before its keeper started it writes none either: no harness of
+//! it ever ran, so it is over whatever the log says. So where the part holds a session no more and the log holds neither an
+//! end nor a resume of it, nothing of it ever ran, or the end was written and is
+//! lost: the log lost it, or is a copy from before it. Nothing else would end such a session, nobody can say of it that it
+//! is over (`hub/over.rs`), and while it counts as one that runs the person can accept no lost event, since the word could
+//! come from there (`inbox/sender.rs`). So the tick ends it as any other, after the same waits and one of these at most in a tick, exactly where
+//! (`hub/let_go.rs`):
+//!
+//! - the part says what it holds, and neither holds it in its memory, whatever the files of the home say, nor is launching it. While the part does not run nobody knows it,
+//!   and nothing is ended;
+//! - its folder is there and keeps nothing of it (`Launches::nothing_kept_of`), and so is the folder of the sessions.
+//!   What is away, as with the drive that it lay on, says nothing;
+//! - the log does not show that it went on after an end.
+//!
+//! **The last one** keeps a session that the person took up again by hand, in a terminal of theirs: the part holds nothing
+//! of such a one either, and it runs. The log shows it by an end of the session that does not stand any more, whatever it
+//! said, one of this tick among them, and by a resume, also where the end before it is lost. So a session that this tick
+//! ended and that then goes on is not ended by it again. The events of the session are read for it, once, beside the lock of the hub:
+//! what they say holds until its next event, and one that comes during the read makes them void. The tree does not say it, since it gives an end only while that stands.
+//!
+//! Of a lost end the row mostly still says its kind, its session and its time. An event by which the session went on at a
+//! later time takes such an end back as any other, and the session is not ended. One of an earlier time does not, wherever
+//! the log holds it: the importer reads the transcripts of launched sessions as well, and its lines come late. Where the
+//! time is lost too, the place in the log decides, and any event behind the end that Hive did not write keeps the session.
+//!
+//! Where a lost row says no kind, the event may have been the end, or what came after it. So it counts as an end that is
+//! lost, by its time or by its place as above. A lost row without a time counts behind any lost end that stands before it
+//! in the log, also behind one whose time is known, unless its kind says that it was no resume and its source that Hive
+//! wrote it. In doubt the session stays, and the person takes it up once more and ends it.
+//!
+//! Where nothing at all is left of the end, and the person took the session up in a harness that has no hooks of Hive,
+//! nothing in the log says so. Then the doubt is that of a session which Hive did not launch: a day without a word, no
+//! process that Hive knows, and a transcript that did not move.
+//!
+//! The end is `lost` and never `stopped`: a later start of the part takes a stop for a word of the person by which it
+//! looks for the harness.
 //!
 //! # The first looks
 //!
@@ -317,8 +359,8 @@ pub struct Unseen {
 /// What a tick makes of a session that came due (the module doc).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fate {
-    /// It ended, Hive launched it, the tree holds no session of it, or an event took it up again
-    /// since it came due: it leaves the sessions due, and comes due again after its next event.
+    /// It ended, the tree holds no session of it, an event took it up again since it came due, or
+    /// Hive launched it and it went on after an end: it leaves the sessions due, and comes due again after its next event.
     LetGo,
     /// Something holds it now: the watch, a transcript that moved within the day, or a last event
     /// within the day. A later tick reads it again.
@@ -326,6 +368,9 @@ pub enum Fate {
     /// It ends `lost`, at its last sign of life as the tree of the projections holds it, which the
     /// job of the end holds the tree of the writer to.
     Ends(Timestamp),
+    /// It would end so, and Hive launched it: that is for the launches and the log to say (the module doc, A session that
+    /// Hive launched).
+    Launched(Timestamp),
 }
 
 impl Unseen {

@@ -897,6 +897,12 @@ pub trait Launches: Send + Sync {
         None
     }
 
+    /// Those that the daemon holds, with each that ended by itself and that it did not let go yet: it does so at its next
+    /// start. It is answered from memory, whatever the files of the home say, and is `None` where [`Launches::held`] is.
+    fn holds(&self) -> Option<BTreeSet<SessionId>> {
+        self.held()
+    }
+
     /// The sessions of this home whose launch is under way, each with how far it is: until its keeper wrote which
     /// process its harness is, or the log holds that it did not begin (`Launched::beginning`). None where that is not
     /// known.
@@ -908,6 +914,15 @@ pub trait Launches: Send + Sync {
     /// one is away that was there, [`Launches::held`] lacks what stood in it.
     fn are_kept(&self) -> bool {
         true
+    }
+
+    /// Those of `sessions` whose folder is there and keeps nothing of them any more: not the record, no reach of a keeper
+    /// and no record of a tree. The part takes these away as it lets go of a session that ended, and it leaves the
+    /// folder. So nobody knows it of a session whose folder is away, or where nobody looks. The folder in which the home
+    /// keeps them is listed once for all of `sessions`.
+    fn nothing_kept_of(&self, sessions: &BTreeSet<SessionId>) -> BTreeSet<SessionId> {
+        let _ = sessions;
+        BTreeSet::new()
     }
 }
 
