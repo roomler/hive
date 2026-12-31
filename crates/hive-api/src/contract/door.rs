@@ -1169,6 +1169,7 @@ mod tests {
     use crate::contract::routes::ROUTES;
     use crate::contract::secrets::{RotatedBody, ScopeBody, StoreBody, UseBody};
     use crate::contract::templates::ConfirmTemplatesRequest;
+    use crate::contract::unknown_events::AcceptUnknownRequest;
 
     const PORT: u16 = 47123;
     const DEV: &str = "http://localhost:5173";
@@ -1588,9 +1589,10 @@ mod tests {
                 "secrets.scope",
                 "secrets.remove",
                 "secrets.use",
+                "unknown-events.accept",
                 "codes.make"
             ],
-            "the routes that take the token of api.json only are not the commands of the vault and codes.make"
+            "the routes that take the token of api.json only are not the commands of the vault, the yes to lost events and codes.make"
         );
     }
 
@@ -1945,7 +1947,7 @@ mod tests {
         let code = code.as_str();
         type Held = fn(&str, &str, &str);
         let line = r#"{"text":"x","by":{"kind":"agent"}}"#;
-        let rows: [(&str, Held, String, String); 20] = [
+        let rows: [(&str, Held, String, String); 21] = [
             (
                 "sessions.launch",
                 an_object_alone::<LaunchBody>,
@@ -2001,6 +2003,12 @@ mod tests {
                 an_object_alone::<ConfirmTemplatesRequest>,
                 format!(r#"{{"templates":"{rules}","seen":null}}"#),
                 format!(r#"["{rules}",null]"#),
+            ),
+            (
+                "unknown-events.accept",
+                an_object_alone::<AcceptUnknownRequest>,
+                format!(r#"{{"shown":"{rules}"}}"#),
+                format!(r#"["{rules}"]"#),
             ),
             (
                 "account-order.set",

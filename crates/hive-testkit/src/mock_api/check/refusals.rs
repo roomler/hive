@@ -47,6 +47,7 @@ fn fitting(route: &str) -> String {
             r#"{"project":"019af463-8f9b-7abc-8abc-0123456789ab","shown":"sha256:0000000000000000000000000000000000000000000000000000000000000000","said":"gone"}"#
         }
         "templates.confirm" => OTHER_TEMPLATES,
+        "unknown-events.accept" => OTHER_LIST,
         "account-order.set" => {
             r#"{"order":["019af463-8f9b-7abc-8abc-0123456789ab"],"seen":["019af463-8f9b-7abc-8abc-0123456789ab"]}"#
         }
@@ -70,6 +71,10 @@ fn fitting(route: &str) -> String {
 
 /// A confirmation of standing rules that no file declares.
 const OTHER_RULES: &str = r#"{"rules":"sha256:0000000000000000000000000000000000000000000000000000000000000000","seen":null}"#;
+
+/// A yes to a list of lost events that no server gives.
+const OTHER_LIST: &str =
+    r#"{"shown":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#;
 
 /// A confirmation of templates that no file declares.
 const OTHER_TEMPLATES: &str = r#"{"templates":"sha256:0000000000000000000000000000000000000000000000000000000000000000","seen":null}"#;

@@ -2046,6 +2046,7 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
         "secrets.use",
         // The person's as well.
         "templates.confirm",
+        "unknown-events.accept",
     ];
     let mut posts: Vec<_> = (ROUTES.iter())
         .filter(|route| route.method != Method::Get)
