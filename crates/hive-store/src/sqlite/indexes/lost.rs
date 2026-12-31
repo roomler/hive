@@ -8,7 +8,7 @@
 //!
 //! - **An event that is named.** The table holds no row of a change, and nothing says that the event left it: `moved` holds
 //!   each change at which an event stood that came again since, and a roll-up says from which change to which it removed some.
-//!   Where that note alone is lost, the row of the event says which change it left first ([`LEFT_FIRST`]).
+//!   Where that note alone is lost, the row of the event says which change it left first ([`Look::left`]).
 //!   `changes` names such a change. Such an event counts as a row that the table lost
 //!   (`NotRead::Lost`), and what the indexes still name of it stands in the text for it.
 //! - **An event that the store counts and that indexes alone name.** An index alone says of no event that it is lost. Where the
@@ -60,11 +60,6 @@ const REMOVED: &str = "SELECT coalesce((SELECT at FROM latest WHERE least <= ?1 
 
 /// Whether `changes` names a change.
 const IS_A_CHANGE: &str = "SELECT EXISTS (SELECT 1 FROM changes WHERE change = ?1)";
-
-/// The changes of the lost events that left the log by a person's word ([`leave`]). Any other event of `moved` stands in the
-/// table since, or a roll-up removed it. The ids of the table are taken as an expression (`+id`): of a bare column SQLite asks
-/// the index of the ids, which may name one that the table lost, although `NOT INDEXED` stands there.
-const LET_GO: &str = "SELECT change FROM moved WHERE typeof(change) = 'integer' AND id NOT IN (SELECT +id FROM events NOT INDEXED) AND id NOT IN (SELECT id FROM removed)";
 
 /// An index that does not agree with the log, where nothing says which event is lost, or whether one is.
 ///
@@ -257,16 +252,15 @@ pub(super) fn leave(
 /// The place that an id left, where `changes` names it and `moved` does not.
 const LEAVES: &str = "INSERT OR IGNORE INTO moved (id, change, run, session) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM changes WHERE change = ?2) AND NOT EXISTS (SELECT 1 FROM moved WHERE change = ?2)";
 
-/// The changes that events left as they came again. A row of which a disk took the head holds none, and says nothing.
-const LEFT: &str = "SELECT change FROM moved WHERE typeof(change) = 'integer'";
+/// The changes that events left, each with the id. A row of which a disk took the head holds none, and says nothing.
+const LEFT: &str = "SELECT change, id FROM moved WHERE typeof(change) = 'integer'";
 
-/// The rows of the events that came again, each with its id and the change that it says its event left first. They are asked of
-/// the table, as a page of `events_again` from before that write names none of them.
-const LEFT_FIRST: &str = "SELECT e.change, e.first, e.id FROM events e NOT INDEXED WHERE typeof(e.first) = 'integer' AND typeof(e.id) = 'blob' AND e.first < e.change";
+/// The rows of the events, each with the change that it says its event left first, and with its id. They are asked of the table,
+/// as a page of an index from before the last write may name an id that the table lost, and none that came again.
+const ROWS: &str = "SELECT change, first, id FROM events NOT INDEXED";
 
-/// Whether `moved` holds a note of an event from before a change. Of a note without a change SQLite says that it is one, so its
-/// type is asked for as well.
-const HAS_A_NOTE: &str = "SELECT EXISTS (SELECT 1 FROM moved WHERE id = ?1 AND change < ?2 AND typeof(change) = 'integer')";
+/// Whether no roll-up removed an id.
+const NOT_REMOVED: &str = "SELECT coalesce(?1 NOT IN (SELECT id FROM removed), 0)";
 
 /// The last change of the store.
 const LAST: &str = "SELECT last FROM store WHERE one = 1";
@@ -288,15 +282,22 @@ struct Named {
     others: bool,
 }
 
+/// The changes that events left.
+struct Left {
+    /// Those that say nothing of a loss, as the event came again.
+    earlier: BTreeSet<i64>,
+    /// Those of the lost events that left the log by a person's word ([`leave`]), or that came again and of which the newer row
+    /// is lost. Any other event of `moved` stands in the table since, or a roll-up removed it.
+    let_go: BTreeSet<i64>,
+}
+
 /// A look for the lost events.
 struct Look<'a> {
     connection: &'a Connection,
     /// The changes of the rows that do not read, which count already.
     unread: &'a BTreeSet<u64>,
-    /// The changes at which events stood that came again since, once they are asked for.
-    earlier: Option<BTreeSet<i64>>,
-    /// Those of the lost events that a person let go, once they are asked for.
-    let_go: Option<BTreeSet<i64>>,
+    /// The changes that events left, once they are asked for.
+    left: Option<Left>,
     /// The changes found so far at which a search finds no row.
     found: BTreeSet<i64>,
     removed: Statement<'a>,
@@ -307,8 +308,7 @@ impl<'a> Look<'a> {
         Ok(Self {
             connection,
             unread,
-            earlier: None,
-            let_go: None,
+            left: None,
             found: BTreeSet::new(),
             removed: connection.prepare(REMOVED)?,
         })
@@ -316,14 +316,7 @@ impl<'a> Look<'a> {
 
     /// Whether something says that the event of a change left it.
     fn is_explained(&mut self, change: i64) -> rusqlite::Result<bool> {
-        let earlier = match &self.earlier {
-            Some(earlier) => earlier,
-            None => {
-                let earlier = self.left()?;
-                self.earlier.insert(earlier)
-            }
-        };
-        if earlier.contains(&change) {
+        if self.left()?.earlier.contains(&change) {
             return Ok(true);
         }
         self.removed.query_row([change], |row| row.get(0))
@@ -331,51 +324,77 @@ impl<'a> Look<'a> {
 
     /// The changes that events left as they came again: those that `moved` holds, and where it holds no note of an event, the one
     /// that its row says. No check holds that number of a row. So it says nothing beside a note of its event, and an event that is
-    /// missing counts by the number of the store whatever a row says. A row that does not read says none, and neither does one
-    /// behind a page that SQLite refuses.
-    fn left(&self) -> rusqlite::Result<BTreeSet<i64>> {
+    /// missing counts by the number of the store whatever a row says. A row that does not read says none.
+    ///
+    /// One walk over the rows answers for all changes. The notes are kept for it, which a store has of the events that came again
+    /// or were lost, and nothing is kept or written for each event. Where SQLite refuses a page of the table, the rows
+    /// before it say what they say, and nobody knows of which notes no row holds the event.
+    fn left(&mut self) -> rusqlite::Result<&Left> {
+        let left = match self.left.take() {
+            Some(left) => left,
+            None => self.asks_who_left()?,
+        };
+        Ok(self.left.insert(left))
+    }
+
+    fn asks_who_left(&self) -> rusqlite::Result<Left> {
+        let (mut earlier, mut let_go) = (BTreeSet::new(), BTreeSet::new());
+        // The changes that each id left, and whether a row holds it.
+        let mut notes = BTreeMap::<Vec<u8>, (Vec<i64>, bool)>::new();
         let mut moved = self.connection.prepare(LEFT)?;
-        let moved = moved.query_map([], |row| row.get(0))?;
-        let mut left = moved.collect::<rusqlite::Result<BTreeSet<_>>>()?;
-        let mut has_a_note = self.connection.prepare(HAS_A_NOTE)?;
-        let mut rows = self.connection.prepare(LEFT_FIRST)?;
+        let mut moved = moved.query([])?;
+        while let Some(note) = moved.next()? {
+            let change = note.get(0)?;
+            earlier.insert(change);
+            if let ValueRef::Blob(id) = note.get_ref(1)? {
+                notes.entry(id.to_vec()).or_default().0.push(change);
+            }
+        }
+        let mut rows = self.connection.prepare(ROWS)?;
         let mut rows = rows.query([])?;
         loop {
             let row = match rows.next() {
-                Err(error) if seek::refused(&error) => return Ok(left),
+                Err(error) if seek::refused(&error) => return Ok(Left { earlier, let_go }),
                 row => row?,
             };
             let Some(row) = row else {
-                return Ok(left);
+                break;
             };
-            let (change, id): (i64, Vec<u8>) = (row.get(0)?, row.get(2)?);
-            if self.is_unread(change) {
+            #[cfg(test)]
+            seek::steps::walked();
+            let ValueRef::Blob(id) = row.get_ref(2)? else {
                 continue;
-            }
-            let noted = has_a_note.query_row(params![id, change], |row| row.get(0));
-            // A note that SQLite refuses says no change.
-            let noted = match noted {
-                Err(error) if seek::refused(&error) => false,
-                noted => noted?,
             };
-            if !noted {
-                left.insert(row.get(1)?);
+            let change = row.get(0)?;
+            let has_a_note = notes.get_mut(id).is_some_and(|(changes, has_a_row)| {
+                *has_a_row = true;
+                changes.iter().any(|left| *left < change)
+            });
+            if let ValueRef::Integer(first) = row.get_ref(1)?
+                && first < change
+                && !has_a_note
+                && !self.is_unread(change)
+            {
+                earlier.insert(first);
             }
         }
+        let mut not_removed = self.connection.prepare(NOT_REMOVED)?;
+        for (id, (changes, _)) in notes.iter().filter(|(_, (_, has_a_row))| !has_a_row) {
+            let is_let_go = match not_removed.query_row([id], |row| row.get(0)) {
+                Err(error) if seek::refused(&error) => false,
+                is_let_go => is_let_go?,
+            };
+            if is_let_go {
+                let_go.extend(changes);
+            }
+        }
+        Ok(Left { earlier, let_go })
     }
 
-    /// Whether a person said that the lost event of a change may go. Where SQLite refuses a page of the table, nobody knows.
+    /// Whether a person said that the lost event of a change may go, or its newer row is lost. Where SQLite refuses a page that
+    /// says it, nobody knows.
     fn is_let_go(&mut self, change: i64) -> rusqlite::Result<bool> {
-        if self.let_go.is_none() {
-            let mut let_go = self.connection.prepare(LET_GO)?;
-            let let_go = let_go.query_map([], |row| row.get(0));
-            let let_go = let_go.and_then(Iterator::collect::<rusqlite::Result<_>>);
-            self.let_go = Some(match let_go {
-                Err(error) if seek::refused(&error) => BTreeSet::new(),
-                let_go => let_go?,
-            });
-        }
-        Ok((self.let_go.as_ref()).is_some_and(|let_go| let_go.contains(&change)))
+        Ok(self.left()?.let_go.contains(&change))
     }
 
     fn is_unread(&self, change: i64) -> bool {

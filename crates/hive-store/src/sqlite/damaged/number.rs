@@ -356,8 +356,50 @@ const HEAD: Range<usize> = 0..5;
 /// The type of the change alone.
 const CHANGE_OF_THE_HEAD: Range<usize> = 2..3;
 
+/// Two events came again. The note of the first states a byte more than it has: SQLite reads it with the rest of the table, and
+/// refuses it where it is asked for by its key. The note of the second is gone, so its newer row alone says which change that
+/// left, and the look has to come as far as that row. The index alone names the change 40, which is the lost one.
+#[test]
+fn a_note_that_is_refused_by_its_key_does_not_end_the_look() {
+    let (home, texts) = of_events();
+    let mut store = opened(&home).expect("the store opens");
+    for change in [50, 30] {
+        let made = store.append(again(&texts[change - 1]).to_vec());
+        made.expect("it is taken");
+    }
+    store.close().expect("the store closes");
+    let gone = "DELETE FROM moved WHERE change = 30; UPDATE store SET held = 64;";
+    let sql = format!("{} {gone}", goes(&[40]));
+    changes_but(&home, &sql, &[Index::Kinds]);
+    changes_the_row_of_moved(&home, |page, row| page[row - 1] += 1);
+    let connection = Connection::open(file_of(&home)).expect("the file opens");
+    let read = |sql: &str| connection.query_row(sql, [], |row| row.get::<_, i64>(0));
+    let whole = read("SELECT sum(change) FROM moved");
+    assert_eq!(whole.expect("the table reads"), 50);
+    let by_key = "SELECT count(*) FROM moved WHERE id = (SELECT id FROM events WHERE first = 50 AND change > 64)";
+    let refused = read(by_key).expect_err("the key does not");
+    assert!(seek::refused(&refused), "{refused}");
+    connection.close().expect("it closes");
+    for _ in 0..2 {
+        let (store, named, missing, disagree) = start(&home);
+        assert_eq!((named, missing), (vec![40], 0));
+        assert!(disagree.is_empty(), "{disagree:?}");
+        store.close().expect("the store closes");
+    }
+}
+
 /// The head of the only row of `moved` holds zeros in some places.
 fn has_zeros_in_moved(home: &Home, zeros: Range<usize>) {
+    changes_the_row_of_moved(home, |page, row| page[row..][zeros].fill(0));
+    let connection = Connection::open(file_of(home)).expect("the file opens");
+    let none = "SELECT count(*) FROM moved WHERE typeof(change) = 'null'";
+    let none = connection.query_row(none, [], |row| row.get::<_, i64>(0));
+    assert_eq!(none.expect("it reads"), 1, "the row has no change");
+    connection.close().expect("it closes");
+}
+
+/// Changes the page of `moved`, which holds one row, and is told where that begins.
+fn changes_the_row_of_moved(home: &Home, change: impl FnOnce(&mut [u8], usize)) {
     let page = page_named(home, "moved");
     let mut bytes = std::fs::read(file_of(home)).expect("the file reads");
     let page = &mut bytes[page];
@@ -373,13 +415,8 @@ fn has_zeros_in_moved(home: &Home, zeros: Range<usize>) {
         (5, 44),
         "an id of 16 bytes comes first"
     );
-    page[row..][zeros].fill(0);
+    change(page, row);
     std::fs::write(file_of(home), &bytes).expect("the file is written");
-    let connection = Connection::open(file_of(home)).expect("the file opens");
-    let none = "SELECT count(*) FROM moved WHERE typeof(change) = 'null'";
-    let none = connection.query_row(none, [], |row| row.get::<_, i64>(0));
-    assert_eq!(none.expect("it reads"), 1, "the row has no change");
-    connection.close().expect("it closes");
 }
 
 /// An event came again, and of that write only what `moved` says of the change that it left reached the disk, with the row that
@@ -501,6 +538,7 @@ fn a_store_that_misses_nothing_is_not_asked_for_its_changes() {
         let sums = sums.expect("they read").expect("nothing stops it");
         let missing = 64 - events.len() as u64;
         steps::taken();
+        steps::rows_walked();
         let told = indexes::told(&store.connection, &held, &sums, &BTreeSet::new(), missing);
         let named = told
             .expect("it reads")
@@ -509,14 +547,88 @@ fn a_store_that_misses_nothing_is_not_asked_for_its_changes() {
             .map(NonZeroU64::get);
         let named: Vec<u64> = named.collect();
         store.close().expect("the store closes");
-        (named, steps::taken() > 0)
+        (named, steps::taken() > 0, steps::rows_walked())
     };
-    assert_eq!(asked(&home), (vec![], false));
+    assert_eq!(asked(&home), (vec![], false, 0));
     let (store, named, missing, disagree) = start(&home);
     assert_eq!((named, missing, disagree), (vec![], 0, vec![]));
     store.close().expect("the store closes");
     changes_but(&home, "DELETE FROM events WHERE change = 40;", &[]);
-    assert_eq!(asked(&home), (vec![40], true));
+    assert_eq!(asked(&home), (vec![40], true, 63));
+}
+
+/// The page of an index is again as it was before an event came again, and names the change that it left. SQLite refuses the
+/// newer row by its head. So nobody knows whether a row holds that event, and the index is said to differ. It is the same where a
+/// person let an event go, SQLite refuses the page of what the roll-ups removed, and the store counts an event that is missing.
+#[test]
+fn what_was_let_go_is_not_known_behind_what_sqlite_refuses() {
+    let (home, texts) = of_events();
+    let before = std::fs::read(file_of(&home)).expect("the file reads");
+    let mut store = opened(&home).expect("the store opens");
+    let made = store.append(again(&texts[9]).to_vec());
+    made.expect("it is taken");
+    let made = store.append(texts[64..].to_vec());
+    made.expect("the text is taken");
+    store.close().expect("the store closes");
+    comes_back(&home, &before, Index::Kinds);
+    let mut bytes = std::fs::read(file_of(&home)).expect("the file reads");
+    // The change 65, and the head of its row: its length, the change as nothing, since it is the key, and an id of 16 bytes.
+    let mut parts = bytes.windows(4);
+    let row = parts.position(|part| part[0] == 65 && part[2..] == [0, 44]);
+    let head = row.expect("the head of the newer row") + 1;
+    bytes[head..head + 2].copy_from_slice(&[0xFF, 0x7F]);
+    std::fs::write(file_of(&home), &bytes).expect("the file is written");
+    let (store, named, missing, disagree) = start(&home);
+    assert_eq!((named, missing), (vec![65], 0), "the row that is refused");
+    let differ: Vec<Index> = disagree.into_iter().map(Disagrees::index).collect();
+    assert_eq!(differ, [Index::Kinds], "a row that is refused");
+    store.close().expect("the store closes");
+
+    let (home, texts) = of_events();
+    let id = id_at(&texts, 40).simple();
+    let note = format!("INSERT INTO moved (id, change) VALUES (x'{id}', 40);");
+    changes_but(&home, &format!("{note} {}", goes(&[40])), &[Index::Kinds]);
+    let page = page_named(&home, "removed");
+    let mut bytes = std::fs::read(file_of(&home)).expect("the file reads");
+    bytes[page][..8].fill(0);
+    std::fs::write(file_of(&home), &bytes).expect("the file is written");
+    let (store, named, missing, disagree) = start(&home);
+    assert_eq!((named, missing), (vec![], 1), "the number of the store");
+    let differ: Vec<Index> = disagree.into_iter().map(Disagrees::index).collect();
+    assert_eq!(differ, [Index::Kinds], "a page that is refused");
+    store.close().expect("the store closes");
+}
+
+/// Four events came again and a person let one go. Two indexes name that change and the one of a lost event, and `changes` names
+/// each of the six. One walk over the rows answers for all of them.
+#[test]
+fn the_rows_are_passed_once_for_all_changes_that_have_none() {
+    let (home, texts) = of_events();
+    let mut store = opened(&home).expect("the store opens");
+    for change in [5, 20, 30, 50] {
+        let made = store.append(again(&texts[change]).to_vec());
+        made.expect("it is taken");
+    }
+    store.close().expect("the store closes");
+    let id = id_at(&texts, 10).simple();
+    let sql = format!(
+        "INSERT INTO moved (id, change) VALUES (x'{id}', 10); DELETE FROM events WHERE change IN (10, 40);
+         UPDATE store SET held = 63;"
+    );
+    changes_but(&home, &sql, &[Index::Kinds, Index::Ids]);
+    let store = opened(&home).expect("the store opens");
+    let mut held = indexes::Held::default();
+    let events = whole(&store);
+    events.iter().for_each(|event| held.take(event));
+    let sums = indexes::sums(&store.connection, held.unread(), &AtomicBool::new(false));
+    let sums = sums.expect("they read").expect("nothing stops it");
+    steps::rows_walked();
+    let told = indexes::told(&store.connection, &held, &sums, &BTreeSet::new(), 1);
+    let named = told.expect("it reads").named;
+    let named: Vec<u64> = named.into_iter().map(NonZeroU64::get).collect();
+    assert_eq!((named, events.len()), (vec![40], 62));
+    assert_eq!(steps::rows_walked(), 62, "each row once");
+    store.close().expect("the store closes");
 }
 
 /// A person let an event go, and a disk took the change from the note of that. An index that names a change without a row asks
@@ -603,6 +715,12 @@ fn a_row_whose_first_change_is_another_explains_no_lost_event() {
         let sql = format!("{gone} UPDATE events SET first = 40 WHERE change = {newer};");
         changes_but(&home, &sql, &[]);
         names_the_change_40(&home, &format!("one with a note, {held} held"));
+
+        // The store has a note of the event, but from a later write than the row that is there. The row says what that left.
+        let (home, _) = of_one_that_came_again();
+        let sql = format!("{gone} UPDATE moved SET change = 66;");
+        changes_but(&home, &sql, &[]);
+        names_the_change_40(&home, &format!("a later note, {held} held"));
     }
 
     // The note is lost, and the row that would say it does not read.
