@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::budget::budget_kinds;
 use super::import::import_kinds;
+use super::log::log_kinds;
 use super::needs::needs_kinds;
 use super::plan::plan_kinds;
 use super::rule::rule_kinds;
@@ -820,6 +821,7 @@ pub fn generators() -> Vec<Generator> {
     kinds.extend(timer_kinds());
     kinds.extend(budget_kinds());
     kinds.extend(steer_kinds());
+    kinds.extend(log_kinds());
     kinds
 }
 
@@ -833,8 +835,9 @@ pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.en
 /// `hive`. This is no check on a source when an event is made, since a source is an open name: the
 /// record of a workspace, the progress of an import, the events of a timer, the record of the
 /// definitions of a run, the confirmation and the lapse of standing rules, the confirmation of the
-/// templates, and the turn of the setting steer alone hold their source in their own checks.
-pub const ONLY_HIVE: [&str; 57] = [
+/// templates, the turn of the setting steer, and the yes to lost events alone hold their source in
+/// their own checks.
+pub const ONLY_HIVE: [&str; 58] = [
     "session.launched",
     "placement.decided",
     "schedule.fired",
@@ -892,6 +895,7 @@ pub const ONLY_HIVE: [&str; 57] = [
     "secret.searched",
     "secret.allowance_ended",
     "secret.file_allowed",
+    "log.loss_accepted",
 ];
 
 /// The named sources of a harness: every named source but Hive.

@@ -1251,6 +1251,21 @@ const LISTS: &[List] = &[
         of: "ExitStatus",
         values: values::<crate::task::ExitStatus>,
     },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of log, column Carries",
+        form: Form::Text(
+            "each by its name, one of `ids`, `kinds`, `runs` or `sessions`, and by what was",
+        ),
+        words: &[
+            ("`ids`", "ids"),
+            ("`kinds`", "kinds"),
+            ("`runs`", "runs"),
+            ("`sessions`", "sessions"),
+        ],
+        of: "LogIndex",
+        values: values::<crate::event::log::LogIndex>,
+    },
 ];
 
 /// The rungs of the ladder of a template, as the pages name them.

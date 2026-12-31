@@ -422,3 +422,4 @@ secret.searched /passed EventId
 secret.allowance_ended /allowed EventId
 secret.file_allowed /answered NeedsYouId
 secret.file_allowed /project ProjectId
+log.loss_accepted /rows/#/id EventId

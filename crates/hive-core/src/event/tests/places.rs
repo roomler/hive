@@ -69,6 +69,10 @@ pub(in crate::event) const LEFT_OUT: &[(&str, &str)] = &[
         "HomeMark",
         "a digest of an event, a machine and the place of a home, by which a daemon tells its own home from a copy, which names nothing",
     ),
+    (
+        "LossMark",
+        "a digest of a store and of what is left of a damaged row, by which a daemon knows the row again, which names nothing",
+    ),
 ];
 
 use What::{Definition, Join, Label};

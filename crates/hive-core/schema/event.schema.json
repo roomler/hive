@@ -3128,6 +3128,40 @@
         "data",
         "actor"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/log.loss_accepted"
+        },
+        "kind": {
+          "const": "log.loss_accepted"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "actor"
+      ]
     }
   ],
   "required": [
@@ -6399,6 +6433,31 @@
         }
       ]
     },
+    "LogIndex": {
+      "description": "An index of the store, by which it finds the events of the log. An index holds an entry of each event, so\nwhere the log lost a row whole, one of them may still name its event.",
+      "oneOf": [
+        {
+          "description": "That of the ids of the events.",
+          "type": "string",
+          "const": "ids"
+        },
+        {
+          "description": "That of their kinds.",
+          "type": "string",
+          "const": "kinds"
+        },
+        {
+          "description": "That of their runs.",
+          "type": "string",
+          "const": "runs"
+        },
+        {
+          "description": "That of their sessions.",
+          "type": "string",
+          "const": "sessions"
+        }
+      ]
+    },
     "LoopId": {
       "description": "The id of one going of a loop: the iterations of its body from the first until its\ncondition holds or a stop rule ends it (`docs/concepts/loop.md`). Hive makes it when the\nloop begins, and each iteration and each body that the loop starts names it, so that two\ngoings of one loop, which share the loop's name, are told apart.",
       "type": "string",
@@ -6406,6 +6465,43 @@
       "maxLength": 36,
       "minLength": 36,
       "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "LossMark": {
+      "description": "What was left of a damaged row of a log when the person looked at it, or how an index of the store\ndiffered from the log, as a digest that says nothing of it.\n\nThe store makes it from its own id, the change of the row and every byte that the row still holds\n([`LossMark::of`]). So a row that loses more later has another mark, and so has the row of the same\nchange in another store. A reader makes the mark of the row anew and holds it against this one.\n\nThe mark of an index is made of the id of the store, of the index and of how that differs from the log. So an\nindex that differs in another way has another one. No mark of an index is that of a row.\n\nIt is the SHA-256 as 64 lowercase hexadecimal digits after `sha256:`. It is no reference to a\nbody, since no body is behind it. Serialised as that text.",
+      "type": "string",
+      "maxLength": 71,
+      "minLength": 71,
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "LostRow": {
+      "description": "A row of the log whose event is lost, as the person was shown it. Serialised as\n`{\"change\":17,\"id\":\"<id>\",\"shown\":\"sha256:...\"}`.",
+      "type": "object",
+      "properties": {
+        "change": {
+          "description": "The change of the row, which is its place in the log.",
+          "$ref": "#/$defs/CountFrom1"
+        },
+        "id": {
+          "description": "The id of its event, or `None` where nothing says it any more.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "shown": {
+          "description": "What was left of the row then.",
+          "$ref": "#/$defs/LossMark"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "change",
+        "shown"
+      ]
     },
     "Measure": {
       "description": "The value of a measure, with its unit: money, a span of time, tokens, a count, or a share in\nparts per million. A leaf type. Serialised with its kind:\n`{\"kind\":\"money\",\"money\":70420000}` (micro-dollars), `{\"kind\":\"duration\",\"duration\":5460000}`\n(milliseconds), `{\"kind\":\"tokens\",\"tokens\":81303}`, `{\"kind\":\"count\",\"count\":664}` or\n`{\"kind\":\"share\",\"share\":308000}` (parts per million, at most the whole).",
@@ -9262,6 +9358,25 @@
         }
       ]
     },
+    "UnlikeIndex": {
+      "description": "An index of the store that did not agree with the log, where Hive could not tell by itself whether an\nevent is missing, as the person was shown it. Serialised as `{\"index\":\"kinds\",\"shown\":\"sha256:...\"}`.",
+      "type": "object",
+      "properties": {
+        "index": {
+          "description": "Which one.",
+          "$ref": "#/$defs/LogIndex"
+        },
+        "shown": {
+          "description": "How it differed from the log then.",
+          "$ref": "#/$defs/LossMark"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "index",
+        "shown"
+      ]
+    },
     "Unweighed": {
       "description": "A budget that nobody could weigh for a piece of work.\n\nSerialised as `\"account\"` or `\"runs\"`.",
       "oneOf": [
@@ -10322,6 +10437,35 @@
         "read",
         "lines",
         "skipped"
+      ]
+    },
+    "log.loss_accepted": {
+      "description": "`log.loss_accepted`: the person looked at events of the log whose content a disk lost, or at indexes of\nthe store that may be the last trace of one, and knows of them.\n\nA lost event may have been a stop or a limit of the person, so Hive starts nothing by itself while the\nlog holds one, and asks them. A damaged row stays in the log for ever. This is the word that ends the\nquestions for the rows that it names, and for no other. Hive does not make an index anew by itself while an\nevent may be missing that nothing else names. For the indexes that it names this is the word that lets\nHive do so.\n\nWho said it and when are the envelope's actor and time. The actor is a person: a rule, a schedule or an\nagent accepts no loss. Hive alone writes it, so its source is `hive`, and no hook, no stream and no\ntranscript may bring one. It sits at the installation and in no run, since no session takes part in it,\nand it has no key.\n\nHow a reader counts these events:\n\n- Each of them counts, beside those before it. It covers a row of the reader's own log that does not\n  read, where it names the change and the id of that row and the mark that the reader makes of it. It\n  covers an index of the reader's own store, where it names that and the mark that the reader makes.\n- A row or an index that is damaged further has another mark by then, so it is covered no more. One that\n  is damaged later is named by none.\n- One that a build cannot read in full covers nothing. Where its own row is damaged, it is a lost event\n  itself.\n- None is taken back. What was lost is not there again, and who wants a stop or a limit gives it\n  anew.\n\nThat it stands in the log is a guard and no wall, as for the turn of the setting steer\n([`super::steer::Switched`]).\n\nIt names one row or one index at least. Serialised as\n`{\"rows\":[{\"change\":17,\"id\":\"<id>\",\"shown\":\"sha256:...\"}]}`, and with\n`\"indexes\":[{\"index\":\"kinds\",\"shown\":\"sha256:...\"}]` at its end where it names one.",
+      "type": "object",
+      "properties": {
+        "indexes": {
+          "description": "The indexes, in the order `ids`, `kinds`, `runs` and `sessions`, each once. The list is left out, and\nis never empty, where the yes names none.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UnlikeIndex"
+          },
+          "maxItems": 4,
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "rows": {
+          "description": "The rows, in the order of the log, each once.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LostRow"
+          },
+          "maxItems": 1000,
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "rows"
       ]
     },
     "loop.iteration": {
