@@ -1893,7 +1893,8 @@ impl Whole {
 /// written. The next daemon starts over it. The budget of the project's file alone would let the next worker start and
 /// another session as well. The first call waits for a yes that nobody gives, and no worker of it runs. The person says
 /// yes to the second, and the third then runs without a question. The launch is refused all the while. Whatever is held
-/// reads why, and so does the log of the daemon.
+/// reads why, and so does the log of the daemon. Then the person says that they know of what is lost, and another
+/// session starts, and so does its worker, with no question.
 #[test]
 fn past_a_cap_that_the_log_lost_no_worker_starts_without_a_yes_of_the_person() {
     let zeros = |word: &mut [u8]| word.fill(0);
@@ -1990,7 +1991,29 @@ fn past_a_cap_that_the_log_lost_no_worker_starts_without_a_yes_of_the_person() {
         assert!(ran("call-3"), "{name}: {}", whole.stands());
         let words = whole.refused("One more.");
         assert!(words.contains(lost), "{name}: {words}");
+
+        // The word of the person that they know of it ends all of that, over a start too.
+        let list = whole.asked("/v1/unknown-events").expect("what is lost");
+        assert_eq!(list["item"]["held"], 1, "{name}: {list}");
+        let yes = json!({ "shown": list["item"]["shown"] }).to_string();
+        let id = "019af463-8f9b-7000-8000-000000000002";
+        let (status, said) = whole.sends(id, "/v1/unknown-events/accept", &yes);
+        assert_eq!(status, 202, "{name}: {said}");
         whole.ends(&session);
+        whole.stops();
+        whole.starts();
+        let said = whole.said();
+        assert!(said.contains("the person accepted that"), "{name}: {said}");
+        let other = whole.launch("One more.", then_a_worker());
+        whole.finishes(&other, 1);
+        whole.within("the session waits", || whole.state(&other) == "idle");
+        whole.has_it(&other, "Have it reviewed.", 2);
+        assert!(
+            whole.streams(&other, &["the worker of call-1 ran"]),
+            "{name}: {}",
+            whole.stands()
+        );
+        whole.ends(&other);
     }
 }
 
