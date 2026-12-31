@@ -22,6 +22,11 @@ const THE_PERSONS: &[(&str, &str)] = &[
     ("inbox.get", "the words of an item"),
     ("inbox.list", "the words of the items"),
     ("inbox.words", "the words of an item whole"),
+    ("proposals.get", "a proposal with its diff"),
+    (
+        "proposals.list",
+        "the proposals and the files that they change",
+    ),
     ("titles.list", "the titles of the sessions"),
     ("transcripts.get", "the conversation of a session"),
     ("transcripts.live", "the conversation of a session"),

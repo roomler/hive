@@ -1166,6 +1166,7 @@ mod tests {
     use crate::contract::launch::{LaunchBody, PromptBody};
     use crate::contract::messages::SendMessage;
     use crate::contract::project_moves::ConfirmMove;
+    use crate::contract::proposals::DecideRequest;
     use crate::contract::routes::ROUTES;
     use crate::contract::secrets::{RotatedBody, ScopeBody, StoreBody, UseBody};
     use crate::contract::templates::ConfirmTemplatesRequest;
@@ -1947,7 +1948,7 @@ mod tests {
         let code = code.as_str();
         type Held = fn(&str, &str, &str);
         let line = r#"{"text":"x","by":{"kind":"agent"}}"#;
-        let rows: [(&str, Held, String, String); 21] = [
+        let rows: [(&str, Held, String, String); 22] = [
             (
                 "sessions.launch",
                 an_object_alone::<LaunchBody>,
@@ -2051,6 +2052,12 @@ mod tests {
                 an_object_alone::<SendMessage>,
                 format!(r#"{{"to":"{ID}","message":"nudge","text":"x"}}"#),
                 format!(r#"["{ID}","nudge","x"]"#),
+            ),
+            (
+                "proposals.decide",
+                an_object_alone::<DecideRequest>,
+                format!(r#"{{"verdict":"accepted","diff":"{rules}"}}"#),
+                format!(r#"["accepted","{rules}"]"#),
             ),
             // The empty list reads as an answer that says nothing, and `[0]` as the first option.
             (

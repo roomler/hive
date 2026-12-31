@@ -54,6 +54,7 @@ pub mod live;
 pub mod messages;
 pub mod project_moves;
 pub mod proof;
+pub mod proposals;
 pub mod query;
 pub mod resource;
 pub mod router;
@@ -73,7 +74,7 @@ pub const MAJOR: u32 = 1;
 
 /// The revision within the major version. It is raised by every change that adds to the contract,
 /// in the same change, and it is the `info.version` of the document as `1.<revision>.0`.
-pub const REVISION: u32 = 47;
+pub const REVISION: u32 = 48;
 
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";

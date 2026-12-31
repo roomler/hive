@@ -11,14 +11,13 @@
     "body": {
       "api": {
         "major": 1,
-        "revision": 47
+        "revision": 48
       },
       "build": "$build",
       "node": "01a1b016-1680-7002-8001-000000000000",
       "person": "01a1b016-1680-7001-8001-000000000000",
       "reserved": [
         "schedules",
-        "proposals",
         "search"
       ],
       "serves": [

@@ -331,7 +331,7 @@ pub const WORDS_MOST: usize = 2_048;
 pub const WHOLE_MOST: usize = 65_536;
 
 /// One text of an item, as words to read: at most [`WORDS_MOST`] bytes of it, and at most
-/// [`WHOLE_MOST`] where `inbox.words` gives it.
+/// [`WHOLE_MOST`] where `inbox.words` or a proposal gives it.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Words {
     /// The text, sanitised. A client draws it as text and acts on no markup and no control

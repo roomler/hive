@@ -63,7 +63,8 @@ pub enum Resource {
     Inbox,
     /// Reserved: schedules (phase 3).
     Schedules,
-    /// Reserved: proposals of the analyser and the optimizer (phase 2).
+    /// The proposals of the analyser and the optimizer, with the person's decision (phase 2): built, and
+    /// served by a server that makes proposals.
     Proposals,
     /// The handles of the vault, never a value (phase 2): built, and served behind the switch of
     /// phase 2.
@@ -202,8 +203,8 @@ impl Resource {
 
     /// Whether this build holds the routes of the resource: every resource of phase 1, and those of
     /// later phases that are built, `inbox`, `secrets`, `transcripts`, `budgets`,
-    /// `titles`, `project-moves`, `account-order`, `kept-tasks`, `messages` and
-    /// `unknown-events` of phase 2, and `templates` of phase 3.
+    /// `titles`, `project-moves`, `account-order`, `kept-tasks`, `messages`,
+    /// `unknown-events` and `proposals` of phase 2, and `templates` of phase 3.
     pub fn built(self) -> bool {
         self.phase() == Some(1)
             || matches!(
@@ -219,6 +220,7 @@ impl Resource {
                     | Self::KeptTasks
                     | Self::Messages
                     | Self::UnknownEvents
+                    | Self::Proposals
             )
     }
 
@@ -332,7 +334,7 @@ mod tests {
             .filter(|r| r.reserved())
             .map(|r| r.name())
             .collect();
-        assert_eq!(reserved, ["schedules", "proposals", "search"]);
+        assert_eq!(reserved, ["schedules", "search"]);
         let later_and_built: Vec<&str> = Resource::ALL
             .iter()
             .filter(|r| r.built() && r.phase().is_some_and(|phase| phase > 1))
@@ -342,6 +344,7 @@ mod tests {
             later_and_built,
             [
                 "inbox",
+                "proposals",
                 "secrets",
                 "transcripts",
                 "budgets",

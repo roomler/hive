@@ -68,10 +68,17 @@ pub const SEED_CANNOT_SHOW: &[(&str, &str, &str)] = &[
     ("transcripts.live", "agent", NO_CONVERSATION),
     ("transcripts.live", "after", NO_CONVERSATION),
     ("titles.list", "session", NO_CONVERSATION),
+    ("proposals.list", "project", NO_PROPOSAL),
+    ("proposals.list", "decided", NO_PROPOSAL),
+    ("proposals.list", "limit", NO_PROPOSAL),
+    ("proposals.list", "next", NO_PROPOSAL),
 ];
 
 /// Why the seed log shows none of what the parameters of a conversation give.
 const NO_CONVERSATION: &str = "the text of a conversation enters no event, so no log holds one: the refusals ask each value that does not read, and the tests of each server hold what it gives";
+
+/// Why the seed log shows none of what the parameters of the proposals leave.
+const NO_PROPOSAL: &str = "the seed log holds no proposal: the refusals ask each value that does not read, and the tests of each server hold what it gives";
 
 /// The routes that the narrowing asks, with their paths.
 const LISTS: &[(&str, &str)] = &[
@@ -120,9 +127,9 @@ pub(super) enum Rule {
     /// A walk of the check asks it, and the narrowing does not: it pages a list, or starts a read
     /// of events after a cursor.
     Walked,
-    /// It reads a conversation, and the seed log holds none: the check asks its refusals, and the
-    /// tests of each server hold what it gives.
-    Conversation,
+    /// It reads a conversation or leaves some of the proposals, and the seed log holds none of either:
+    /// the check asks its refusals, and the tests of each server hold what it gives.
+    NotInSeed,
 }
 
 /// The one table of what each parameter of each route leaves, by route and parameter. Every
@@ -197,12 +204,16 @@ pub(super) const NARROWS: &[(&str, &str, Rule)] = &[
     ("cost.get", "by", Rule::Cost),
     ("cost.get", "from", Rule::Cost),
     ("cost.get", "to", Rule::Cost),
-    ("transcripts.get", "agent", Rule::Conversation),
-    ("transcripts.get", "before", Rule::Conversation),
-    ("transcripts.get", "limit", Rule::Conversation),
-    ("transcripts.live", "agent", Rule::Conversation),
-    ("transcripts.live", "after", Rule::Conversation),
-    ("titles.list", "session", Rule::Conversation),
+    ("transcripts.get", "agent", Rule::NotInSeed),
+    ("transcripts.get", "before", Rule::NotInSeed),
+    ("transcripts.get", "limit", Rule::NotInSeed),
+    ("transcripts.live", "agent", Rule::NotInSeed),
+    ("transcripts.live", "after", Rule::NotInSeed),
+    ("titles.list", "session", Rule::NotInSeed),
+    ("proposals.list", "project", Rule::NotInSeed),
+    ("proposals.list", "decided", Rule::NotInSeed),
+    ("proposals.list", "limit", Rule::NotInSeed),
+    ("proposals.list", "next", Rule::NotInSeed),
 ];
 
 /// The rule of a parameter of a route in [`NARROWS`], or `None` where the table has none.
@@ -261,7 +272,7 @@ fn kept(asked: &Asked, row: &Row<'_>) -> bool {
                 })
             }),
             Some(
-                Rule::Installation | Rule::Marks | Rule::Cost | Rule::Walked | Rule::Conversation,
+                Rule::Installation | Rule::Marks | Rule::Cost | Rule::Walked | Rule::NotInSeed,
             )
             | None => true,
         })
