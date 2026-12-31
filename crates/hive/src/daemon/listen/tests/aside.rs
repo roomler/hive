@@ -1,4 +1,5 @@
-//! Work of a served resource beside the lock of the hub (`live.rs`, Beside the lock), and whose a
+//! Work of a served resource beside the lock of the hub (`live.rs`, Beside the lock), the work before a
+//! command (`served.rs`, Work before a command), and whose a
 //! request for what only the person reads is (`inbox/sender.rs`, A conversation), over the socket.
 //! The daemon serves no resource that does either, so a [`Stand`] of the tests answers the routes of
 //! the findings in place of the server of phase 1.
@@ -25,9 +26,9 @@ use crate::daemon::inbox::sender::{Learns, Unsure};
 use crate::daemon::live::{Place, WORKS_MOST};
 use crate::daemon::parts::Serve;
 use crate::daemon::paths;
-use crate::daemon::served::{Aside, Command, Decided, Frames, Next, Reply, Serving};
+use crate::daemon::served::{Aside, Command, Decided, Frames, Job, Next, Reply, Serving, Working};
 use crate::daemon::sources::{Process, Seen, Shown, seen};
-use crate::daemon::watch::{HARNESS_PROCESS, Processes, Watched};
+use crate::daemon::watch::{HARNESS_PROCESS, OfTheSystem, Processes, Watched};
 use crate::transcript::serve::TranscriptServe;
 
 /// The route that the stand answers.
@@ -292,6 +293,25 @@ impl Daemon {
         streams
     }
 
+    /// The connection of a command with the headers `more` and this body, which the stand answered with
+    /// `reply`.
+    fn sends(&self, more: &str, body: &str, reply: Reply) -> TcpStream {
+        lock(&self.replies).push_back(reply);
+        let mut stream = connected(self.port);
+        let written = stream.write_all(self.request("GET", ROUTE, more, body).as_bytes());
+        written.expect("the request is written");
+        let reached = comes(|| lock(&self.replies).is_empty());
+        assert!(reached, "a request does not reach the stand");
+        stream
+    }
+
+    /// Whether the log holds the event `n`.
+    fn holds(&self, n: u8) -> bool {
+        let (status, body) = self.ask("GET", "/v1/events", "", "");
+        assert_eq!(status, 200, "{body}");
+        body.contains(&event(n))
+    }
+
     /// The connection of a request whose work runs, and that work, which is held. Requests that are
     /// asked one behind the other may come to their work in another order, so a test that says which
     /// of them run asks for each of these once the one before it runs.
@@ -333,6 +353,210 @@ fn answered(stream: &TcpStream) -> (u16, String) {
     (answer.status, body)
 }
 
+/// The job of a command that writes the event `id`, which has to be new.
+fn appends(id: &str) -> Job {
+    let text = format!(
+        r#"{{"id":"{id}","at":"2026-12-06T09:00:00.000Z","node":"019af463-8f9b-7000-8203-040506070900","source":"hook","run":null,"agent":null,"session":null,"turn":null,"actor":null,"kind":"later.mark","version":1,"data":{{}}}}"#
+    );
+    let event: EventId = serde_json::from_value(serde_json::json!(id)).expect("an id");
+    Box::new(
+        move |writing| match writing.writer().append(vec![text])?.first() {
+            Some(Appended::New(at)) => Ok(Decided::Recorded { event, at: *at }),
+            other => Err(StoreError::new(format!("the text was not new: {other:?}"))),
+        },
+    )
+}
+
+/// The header of a command of the test, by a number.
+fn named_as(n: u8) -> String {
+    format!("Hive-Command: 019af463-8f9b-7001-8203-0405060709{n:02}\r\n")
+}
+
+/// The id of an event of the test, by a number.
+fn event(n: u8) -> String {
+    format!("019af463-8f9b-7000-8203-0405060710{n:02}")
+}
+
+/// A command with this work before it.
+fn working(work: impl FnOnce() -> Result<Job, Answer> + Send + 'static) -> Reply {
+    Reply::Working(Working::new(
+        work,
+        server::refuse(ErrorCode::CommandConflict),
+    ))
+}
+
+/// A command whose work is held, and then writes the event `n`.
+fn held_before(n: u8) -> (Reply, Held) {
+    let (begins, began) = mpsc::channel();
+    let (ends, ended) = mpsc::channel::<()>();
+    let work = move || {
+        let _ = begins.send(());
+        let _ = ended.recv();
+        Ok(appends(&event(n)))
+    };
+    (working(work), Held { began, ends })
+}
+
+/// A command whose work no request may run.
+fn never() -> Reply {
+    working(|| panic!("this work never runs"))
+}
+
+/// The same command waits for the first and gets its answer, and its id with another body is the conflict
+/// at once: one work ran, and one event stands.
+#[test]
+fn the_id_of_a_command_is_judged_before_its_work_runs() {
+    let daemon = Daemon::start(Bounds::DAEMON, false);
+    let (reply, work) = held_before(1);
+    let first = daemon.sends(&named_as(1), "one", reply);
+    work.runs("the work of the first");
+    let again = daemon.sends(&named_as(1), "one", never());
+    let other = daemon.sends(&named_as(1), "two", never());
+    assert_eq!(answered(&other).0, 409);
+    assert!(!came(&again), "it waits for the first");
+    // Once the first ended the stand is asked again, and the ledger answers.
+    lock(&daemon.replies).push_back(never());
+    work.ends();
+    let answer = answered(&first);
+    assert_eq!(answer.0, 202, "{}", answer.1);
+    assert_eq!(answered(&again), answer);
+    for (body, status) in [("one", 202), ("two", 409)] {
+        let late = daemon.sends(&named_as(1), body, never());
+        assert_eq!(answered(&late).0, status);
+    }
+    assert!(daemon.holds(1));
+    lock(&daemon.replies).push_back(never());
+    assert_eq!(daemon.ask("GET", ROUTE, "", "").0, 400, "without its id");
+    daemon.stops();
+}
+
+/// No hook, no read and no other command waits for the work, and a second piece of it waits for the
+/// first. One that panics gives its place and its id back.
+#[test]
+fn work_before_a_command_holds_nothing_but_the_next_of_its_kind() {
+    let daemon = Daemon::start(Bounds::DAEMON, false);
+    let (reply, work) = held_before(1);
+    let first = daemon.sends(&named_as(1), "", reply);
+    work.runs("the work of the first");
+    let (reply, second_work) = held_before(2);
+    let second = daemon.sends(&named_as(2), "", reply);
+    let json = "Content-Type: application/json\r\n";
+    let (status, body) = daemon.ask("POST", "/hooks/claude-code", json, &session_start("held"));
+    assert_eq!(status, 200, "a hook: {body}");
+    assert_eq!(daemon.ask("GET", "/v1/events", "", "").0, 200, "a read");
+    let command = Command::deciding(appends(&event(3)), server::refuse(ErrorCode::Internal));
+    let command = daemon.sends(&named_as(3), "", Reply::Command(command));
+    assert_eq!(answered(&command).0, 202, "a command");
+    let aside = daemon.asks(Reply::Aside(Aside::new(|| named("aside"))));
+    assert_eq!(answered(&aside).0, 200, "a read of files");
+    assert!(second_work.began.try_recv().is_err(), "one at a time");
+    assert!(!daemon.holds(1));
+    work.ends();
+    assert_eq!(answered(&first).0, 202);
+    second_work.runs("the work of the second");
+    second_work.ends();
+    assert_eq!(answered(&second).0, 202);
+    let fails = daemon.sends(&named_as(4), "", working(|| panic!("the test")));
+    assert_eq!(answered(&fails).0, 500);
+    let next = daemon.sends(&named_as(4), "", working(|| Ok(appends(&event(4)))));
+    assert_eq!(answered(&next).0, 202, "its id is free");
+    daemon.stops();
+}
+
+#[test]
+fn what_the_work_did_is_recorded_though_the_client_went() {
+    let daemon = Daemon::start(Bounds::DAEMON, false);
+    let (reply, work) = held_before(1);
+    let client = daemon.sends(&named_as(1), "", reply);
+    work.runs("the work");
+    drop(client);
+    work.ends();
+    assert!(comes(|| daemon.holds(1)), "its event is written");
+    daemon.stops();
+}
+
+/// What the work refused is the answer to its id from then on, and a job that the store did not keep
+/// leaves nothing under it.
+#[test]
+fn a_refusal_of_the_work_is_kept_and_a_write_that_failed_is_not() {
+    let daemon = Daemon::start(Bounds::DAEMON, false);
+    let refuses = || Err(refused_by_the_test());
+    let sends = |n, reply| answered(&daemon.sends(&named_as(n), "", reply)).0;
+    assert_eq!(sends(1, working(refuses)), 422);
+    assert_eq!(sends(1, never()), 422);
+    let fails = || -> Result<Job, Answer> { Ok(Box::new(|_| Err(StoreError::new("the test")))) };
+    assert_eq!(sends(2, working(fails)), 500);
+    assert_eq!(sends(2, working(|| Ok(appends(&event(2))))), 202);
+    daemon.stops();
+}
+
+fn refused_by_the_test() -> Answer {
+    server::refuse(ErrorCode::CommandRefused)
+}
+
+/// A stand whose setting may go off.
+struct Switched {
+    stand: Stand,
+    on: Arc<AtomicBool>,
+}
+
+impl Serve for Switched {
+    fn resources(&self) -> &'static [Resource] {
+        self.stand.resources()
+    }
+
+    fn stands(&self, _steer: bool) -> bool {
+        self.on.load(Ordering::SeqCst)
+    }
+
+    fn answer(&self, asking: Asking<'_>, serving: &Serving<'_>) -> Reply {
+        self.stand.answer(asking, serving)
+    }
+
+    fn the_persons(&self, route: &str) -> bool {
+        self.stand.the_persons(route)
+    }
+}
+
+/// The setting and the sender are judged again once the work ran, and a command that does not pass any
+/// more writes nothing and leaves nothing under its id.
+#[test]
+fn a_command_is_judged_again_once_its_work_ran() {
+    let (replies, on) = (Replies::default(), Arc::new(AtomicBool::new(true)));
+    let stand = Switched {
+        stand: Stand {
+            replies: Arc::clone(&replies),
+            the_persons: true,
+        },
+        on: Arc::clone(&on),
+    };
+    let daemon = Daemon::start_with(Bounds::DAEMON, Box::new(stand), replies);
+    let (reply, work) = held_before(1);
+    let asks = daemon.sends(&named_as(1), "", reply);
+    work.runs("the work of the first");
+    on.store(false, Ordering::SeqCst);
+    work.ends();
+    assert_eq!(answered(&asks).0, 422, "the setting went off");
+    on.store(true, Ordering::SeqCst);
+
+    let (reply, work) = held_before(2);
+    let asks = daemon.sends(&named_as(1), "", reply);
+    work.runs("the work of the second");
+    lock(&daemon.hub).watch_with(Arc::new(Mine(Shown::Open)));
+    let mine = std::process::id();
+    let named = format!("{HARNESS_PROCESS}: {mine}\r\nContent-Type: application/json\r\n");
+    let start = session_start("late");
+    let (status, body) = daemon.ask("POST", "/hooks/claude-code", &named, &start);
+    assert_eq!(status, 200, "{body}");
+    work.ends();
+    let (status, body) = answered(&asks);
+    assert_eq!(status, 403, "a session's by now: {body}");
+    // The log is read as the person reads it.
+    lock(&daemon.hub).watch_with(Arc::new(OfTheSystem));
+    assert!(!daemon.holds(1) && !daemon.holds(2));
+    daemon.stops();
+}
+
 /// While as much work runs as may run at once, a hook, a command and a read are answered: the work
 /// holds neither the lock of the hub nor the thread of the writer.
 #[test]
@@ -343,17 +567,7 @@ fn a_hook_a_command_and_a_read_are_answered_while_the_work_runs() {
     let (status, body) = daemon.ask("POST", "/hooks/claude-code", json, &session_start("beside"));
     assert_eq!(status, 200, "a hook: {body}");
     let id = "019af463-8f9b-7000-8203-040506070801";
-    let text = format!(
-        r#"{{"id":"{id}","at":"2026-12-06T09:00:00.000Z","node":"019af463-8f9b-7000-8203-040506070900","source":"hook","run":null,"agent":null,"session":null,"turn":null,"actor":null,"kind":"later.mark","version":1,"data":{{}}}}"#
-    );
-    let event: EventId = serde_json::from_value(serde_json::json!(id)).expect("an id");
-    let command = Command::new(
-        move |writing| match writing.writer().append(vec![text])?.first() {
-            Some(Appended::New(at)) => Ok(Decided::Recorded { event, at: *at }),
-            other => Err(StoreError::new(format!("the text was not new: {other:?}"))),
-        },
-        server::refuse(ErrorCode::Internal),
-    );
+    let command = Command::deciding(appends(id), server::refuse(ErrorCode::Internal));
     lock(&daemon.replies).push_back(Reply::Command(command));
     let sent = "Hive-Command: 019af463-8f9b-7001-8203-040506070809\r\n";
     let (status, body) = daemon.ask("GET", ROUTE, sent, "");

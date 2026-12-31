@@ -459,8 +459,10 @@ impl<F: Feed> Live<F> {
 /// Where the work beside the lock of the hub runs (the module doc, Beside the lock).
 #[derive(Clone, Debug)]
 pub struct Room {
-    /// A permit for each call that runs, of [`ASIDE_MOST`].
+    /// A permit for each call that runs, of [`ASIDE_MOST`], or of one ([`Room::one_at_a_time`]).
     calls: Arc<Semaphore>,
+    /// What the diagnostics say of a call that does not come back, by the id of its route.
+    not_back: fn(&str) -> String,
     /// The places of the requests whose work runs or waits, of [`WORKS_MOST`].
     works: Places,
     /// The one turn of the reads of bodies, each step of which holds it.
@@ -491,12 +493,24 @@ impl Room {
     pub fn new(ending: Ending, diagnostics: Diagnostics) -> Self {
         Self {
             calls: Arc::new(Semaphore::new(ASIDE_MOST)),
+            not_back,
             works: Places::of(WORKS_MOST),
             steps: Places::of(1),
             viewers: Places::of(VIEWERS_MOST),
             ending,
             diagnostics,
             route: "",
+        }
+    }
+
+    /// A room beside this one for the work before a command (`served.rs`, Work before a command), which
+    /// runs one piece at a time.
+    pub(crate) fn one_at_a_time(&self) -> Self {
+        Self {
+            calls: Arc::new(Semaphore::new(1)),
+            not_back: work_not_back,
+            works: Places::of(WORKS_MOST),
+            ..self.clone()
         }
     }
 
@@ -539,20 +553,36 @@ impl Room {
         (free(&self.works), free(&self.steps))
     }
 
-    /// What became of `work` of a request that holds `_place` already.
-    pub async fn run_in(&self, _place: Place, work: Aside) -> Ran {
+    /// What became of `work` of a request that holds `place` already.
+    pub async fn run_in(&self, place: Place, work: Aside) -> Ran {
+        match self.done_in(place, move || work.work()).await {
+            Ok(gave) => Ran::Gave(gave),
+            Err(not) => not,
+        }
+    }
+
+    /// What `work` gives, or why it gave nothing, which is no [`Ran::Gave`].
+    pub(crate) async fn done<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, Ran> {
+        let place = self.work_place().ok_or(Ran::Busy)?;
+        self.done_in(place, work).await
+    }
+
+    /// The same for a request that holds `_place` already.
+    async fn done_in<T: Send + 'static>(
+        &self,
+        _place: Place,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, Ran> {
         let permit = tokio::select! {
             biased;
             permit = Arc::clone(&self.calls).acquire_owned() => permit,
-            () = Deadline::after(WORK_WAITS) => return Ran::Busy,
+            () = Deadline::after(WORK_WAITS) => return Err(Ran::Busy),
         };
-        let Ok(permit) = permit else {
-            return Ran::Panicked;
-        };
-        match self.begin(permit, move || work.work()).await {
-            Some(gave) => Ran::Gave(gave),
-            None => Ran::Panicked,
-        }
+        let permit = permit.map_err(|_| Ran::Panicked)?;
+        self.begin(permit, work).await.ok_or(Ran::Panicked)
     }
 
     /// The stream of `frames` in a place of its own, or `None` where every place is held.
@@ -594,7 +624,7 @@ impl Room {
         permit: OwnedSemaphorePermit,
         call: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
-        let (diagnostics, route) = (self.diagnostics.clone(), self.route);
+        let (diagnostics, route, not_back) = (self.diagnostics.clone(), self.route, self.not_back);
         let waits = tokio::spawn(async move {
             let mut runs = tokio::task::spawn_blocking(move || {
                 // It goes back as the call ends, also where the call panics.
@@ -616,6 +646,14 @@ impl Room {
 fn not_back(route: &str) -> String {
     format!(
         "hive daemon: a read of files for {route} has not come back for {} seconds, as on a disk or a network folder that does not answer: {ASIDE_MOST} such reads run at once, and while none of them comes back the requests behind them are answered busy",
+        COMES_BACK.as_secs()
+    )
+}
+
+/// The same of the work before a command.
+fn work_not_back(route: &str) -> String {
+    format!(
+        "hive daemon: the work before a command of {route} has not come back for {} seconds: until it does, each other command that has work before it is answered busy",
         COMES_BACK.as_secs()
     )
 }
