@@ -6033,6 +6033,9 @@ where
             let mut silents = self.silent();
             (silents.sessions).retain(|one| sessions.contains(&one.session));
             refusal.message.push_str(&sender::who_is_silent(&silents));
+            // Before the words on every session, which do not hold for one of these.
+            let let_go = self.launched_and_let_go(sessions);
+            (refusal.message).insert_str(0, &sender::who_was_launched(&let_go));
         }
         let Some(waits) = self.waits() else {
             return refusal;

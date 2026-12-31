@@ -936,6 +936,18 @@ pub fn who_is_silent(silents: &Silents) -> String {
     each.collect()
 }
 
+/// What a refusal says before its words of the `sessions` in the way that Hive launched and holds no more (`hub/over.rs`): one
+/// does not go by itself as the others do, the person cannot say of it that it is over, and what ends it all the same. Nothing where
+/// there is none.
+pub fn who_was_launched(sessions: &[SessionId]) -> String {
+    let each = sessions.iter().map(|session| {
+        format!(
+            "The session {session} is in the way. Hive launched it and holds it no more: it does not go by itself, whatever is said of others below, and nobody can say of it that it is over. Where it is open nowhere, take it up once more and end it, so that its harness says the end. "
+        )
+    });
+    each.collect()
+}
+
 /// What a refusal says beside its words of the sessions in the way that wait for their folder (`waits.rs`): the folder of each, by
 /// which the person knows it, as the log names it, and the file of each of which nothing reads. Nothing where none waits. A folder is
 /// `None` where nobody can say now whether its name holds a value of the vault.
@@ -2290,6 +2302,8 @@ mod tests {
             (item(), "answer"),
             (Persons::Confirms(Confirms::Rules), "confirmation"),
             (Persons::Confirms(Confirms::Moves), "confirmation"),
+            // The door takes no page for it (`Takes::Installation`), and this stands behind the door.
+            (Persons::Confirms(Confirms::Losses), "confirmation"),
             (Persons::Prompt(session(2)), "prompt"),
             (
                 Persons::Command(Commanded::Interrupt(session(2))),

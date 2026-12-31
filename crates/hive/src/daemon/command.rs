@@ -87,12 +87,15 @@
 use std::cell::RefCell;
 use std::fs;
 use std::io::{self, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use hive_api::contract::error::ErrorCode;
+use hive_api::contract::unknown_events::UnknownEvents;
+use hive_api::contract::views::One;
 use serde_json::Value;
 
 use super::background::{Spawned, program, spawn_detached, started_below};
@@ -107,10 +110,12 @@ use super::listen::{self, Config, HomeHeld};
 use super::lock::HomeLock;
 use super::logs::{LOG_FILE, LOGS};
 use super::paths::{STEER, STOP};
+use super::placing::lost::{self, Waits};
 use super::sources::{SystemClock, SystemEntropy, pause};
 use super::starting::{self, Word};
 use super::steered::{self, Told};
 use crate::cli::client::{Client, NoPort, NotTheDaemon, Silent};
+use crate::enforce::launch;
 
 /// What `hive daemon` prints where it does not know its words.
 pub const USAGE: &str = "usage: hive daemon [--until-stdin-ends] [--detached] [--dev [<origin>]] [--home <home>] | hive daemon start | stop | restart | status | install | uninstall\n";
@@ -599,6 +604,27 @@ fn answering(home: &Path) -> Option<(Client, Value)> {
         Asked::Answered(answer) => Some(answer),
         Asked::No | Asked::Late => None,
     }
+}
+
+/// What of the log waits for the word of the person, as the daemon behind `client` says it, on a line of its own, or nothing where
+/// `installation`, its answer, counts nothing. Where the list of it does not come, the number is said as the installation
+/// gives it.
+fn waits(client: &Client, installation: &Value) -> String {
+    let counted = installation.get("unknown_events").and_then(Value::as_u64);
+    let Some(counted) = counted.and_then(NonZeroU64::new) else {
+        return String::new();
+    };
+    let list = client.ask("GET", "/v1/unknown-events", b"", ASK_WAIT).ok();
+    let list = list.filter(|answered| answered.status == 200);
+    let list = list.and_then(|list| serde_json::from_slice::<One<UnknownEvents>>(&list.body).ok());
+    let (told, apart) = match list.map(|list| Waits::of(&list.item)) {
+        // It was accepted between the two answers.
+        Some(None) => return String::new(),
+        Some(Some(waits)) => (waits.told(), waits.apart()),
+        None => (lost::Told::new(counted, 0), None),
+    };
+    let apart = apart.map(|apart| format!(" {apart}")).unwrap_or_default();
+    format!("hive daemon: {}{apart}\n", launch::lost(told.into()))
 }
 
 /// The line that names a daemon that answers: its port, its process and when it started, as its
@@ -1122,13 +1148,14 @@ fn start_with(
     output: &mut dyn Write,
     errors: &mut dyn Write,
 ) -> ExitCode {
-    if let Some((_, installation)) = answering(home) {
+    if let Some((client, installation)) = answering(home) {
         let _ = writeln!(
             output,
             "hive daemon: runs already in {}, {}",
             home.display(),
             named(home, &installation)
         );
+        let _ = output.write_all(waits(&client, &installation).as_bytes());
         return ExitCode::SUCCESS;
     }
     let held = || HomeLock::probe(home).unwrap_or(false);
@@ -1180,13 +1207,14 @@ fn start_with(
         }
     };
     match waited {
-        Waited::Answered((_, installation)) => {
+        Waited::Answered((client, installation)) => {
             let _ = writeln!(
                 output,
                 "hive daemon: started in {}, {}",
                 home.display(),
                 named(home, &installation)
             );
+            let _ = output.write_all(waits(&client, &installation).as_bytes());
             let broke_away = own.map_or(entry.is_none_or(|entry| entry.broke_away), |own| {
                 own.broke_away
             });
@@ -1558,6 +1586,7 @@ mod tests {
     use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
     use hive_core::time::Timestamp;
     use hive_testkit::runner::home::Home;
+    use serde_json::json;
 
     use super::super::home::write_api_file;
     use super::super::hook_key::{Ask, Keys};
@@ -2272,13 +2301,19 @@ mod tests {
     /// A daemon of the home that answers one stop after the other with `statuses`, and says once it took
     /// one.
     fn answers_stops(home: &Path, statuses: &'static [&'static str]) -> Arc<AtomicBool> {
+        let answers = statuses.iter().map(|status| (*status, String::new()));
+        answers_with(home, answers.collect())
+    }
+
+    /// The same, each answer with its body.
+    fn answers_with(home: &Path, answers: Vec<(&'static str, String)>) -> Arc<AtomicBool> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
         let file = api_file(&listener);
         write_api_file(home, &file).expect("api.json is written");
         let took = Arc::new(AtomicBool::new(false));
         let takes = Arc::clone(&took);
         thread::spawn(move || {
-            for status in statuses {
+            for (status, body) in answers {
                 let (mut stream, _) = listener.accept().expect("the stop is asked");
                 let mut nonce = None;
                 for line in BufReader::new(&stream).lines() {
@@ -2296,12 +2331,86 @@ mod tests {
                 let proof = file.proof.prove(&nonce.expect("a nonce"));
                 write!(
                     stream,
-                    "HTTP/1.1 {status}\r\n{PROOF}: {proof}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 {status}\r\n{PROOF}: {proof}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
                 )
                 .expect("the answer goes");
             }
         });
         took
+    }
+
+    /// `hive daemon start` says on the screen what of the log waits for the word of the person, also of a daemon that runs
+    /// already, in the words of the question about a launch. It says nothing of it where nothing waits, and the number alone
+    /// where the list does not come.
+    #[test]
+    fn a_start_says_what_of_the_log_waits_for_the_person() {
+        let counts = |held: u64| ("200 OK", json!({ "unknown_events": held }).to_string());
+        let list = |held: u64, hidden: u64, unlisted: u64| {
+            let rows: Vec<Value> = (0..held - unlisted)
+                .map(|row| json!({ "change": row + 1, "why": "its text is no JSON" }))
+                .collect();
+            let item = json!({
+                "held": held, "accepted": 0, "unlisted": unlisted, "hidden": hidden, "rows": rows,
+            });
+            let one = json!({ "cursor": "m1-0.1", "at": "2030-01-07T10:00:00.000Z", "item": item });
+            ("200 OK", one.to_string())
+        };
+        let lost = |events: u64, nameless: u64| {
+            let events = NonZeroU64::new(events).expect("a number");
+            launch::lost(lost::Told::new(events, 0).lacking(nameless).into())
+        };
+        let hides = " 1 of these is only hidden by a damaged index: nothing of it is lost, and Hive makes that index anew where it can, once the rest is accepted.";
+        for (case, answers, says) in [
+            ("nothing", vec![("200 OK", "{}".to_owned())], None),
+            ("one row", vec![counts(1), list(1, 0, 0)], Some(lost(1, 0))),
+            ("no row", vec![counts(1), list(1, 0, 1)], Some(lost(1, 1))),
+            (
+                "one is hidden",
+                vec![counts(3), list(3, 1, 1)],
+                Some(lost(3, 0) + hides),
+            ),
+            ("accepted since", vec![counts(1), list(0, 0, 0)], None),
+            (
+                "no list",
+                vec![counts(2), ("501 Not Implemented", "{}".to_owned())],
+                Some(lost(2, 0)),
+            ),
+        ] {
+            for runs in [true, false] {
+                let home = Home::new("start-lost").expect("a home of the test");
+                let (mut output, mut errors) = (Vec::new(), Vec::new());
+                if runs {
+                    answers_with(home.folder(), answers.clone());
+                }
+                let code = start_with(
+                    home.folder(),
+                    &mut |home| {
+                        assert!(!runs, "one runs already");
+                        answers_with(home, answers.clone());
+                        Some(ByEntry { broke_away: true })
+                    },
+                    &mut |_, _| panic!("the entry starts it"),
+                    &mut |_, _| Some(true),
+                    &mut || (),
+                    &mut output,
+                    &mut errors,
+                );
+                let said = String::from_utf8(output).expect("text");
+                assert_eq!(code, ExitCode::SUCCESS, "{case}: {errors:?}");
+                let mut lines = said.lines();
+                let first = lines.next().expect("a line");
+                let begins = if runs {
+                    "runs already in"
+                } else {
+                    "started in"
+                };
+                assert!(first.contains(begins), "{case}: {said}");
+                let says = says.as_ref().map(|says| format!("hive daemon: {says}"));
+                assert_eq!(lines.next(), says.as_deref(), "{case}");
+                assert_eq!(lines.next(), None, "{case}");
+            }
+        }
     }
 
     /// A stop that a daemon answered with `503` asks again though no word says any more that the daemon
