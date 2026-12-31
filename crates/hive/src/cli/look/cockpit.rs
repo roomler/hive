@@ -45,6 +45,10 @@ const ROTATE_NAMED: usize = 3;
 /// whether it does.
 const MEANWHILE: &str = "Meanwhile Hive starts nothing on its own, and a launch needs your yes.";
 
+/// What a list of what needs the person says where the daemon does not serve the inbox: an item may wait of which it knows
+/// nothing, so nobody can say that nothing else does.
+pub const NO_INBOX: &str = "The daemon gives no inbox now, as while steer is off, so an item may wait that is not shown here.";
+
 /// The id of the route of `GET <target>`, as `runs.tree` for `/v1/runs/<id>/tree?a=b`, or
 /// `the API` where no route of the contract has its path.
 pub fn route_of(target: &str) -> &'static str {
@@ -180,19 +184,21 @@ pub fn page(loaded: &Loaded) -> Page {
     Page::of(loaded, loaded.at, &Zone::or_utc(&loaded.installation.zone))
 }
 
-/// How many of the events that an installation counts as lost are none that is lost.
+/// How many of the events that an installation counts as lost are none that is lost, or are lost for good.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Apart {
     /// Those that a damaged index only hides.
     pub hidden: u64,
     /// The indexes among them, of which nothing says whether an event is lost with one.
     pub indexes: u64,
+    /// Those that nobody can accept, since the list does not name them ([`Told::nameless`]).
+    pub nameless: u64,
 }
 
 impl Apart {
     /// What is said of these events, of which the installation counts `events`.
     pub fn said(self, events: NonZeroU32) -> String {
-        let told = Told::new(events.into(), self.indexes);
+        let told = Told::new(events.into(), self.indexes).lacking(self.nameless);
         let hidden = only_hidden(told, self.hidden);
         let hidden = hidden
             .map(|hidden| format!(" {hidden}"))
@@ -201,17 +207,22 @@ impl Apart {
     }
 }
 
-/// How many of the events that the installation of `look` counts as lost are not, by the list of these events. The list is
-/// read only where some are counted. Where it does not answer, none is said to be apart, and the number stands as the
-/// installation gives it.
+/// How many of the events that the installation of `look` counts as lost are not, or cannot be accepted, by the list of these
+/// events. The list is read only where some are counted. Where it does not answer, none is said to be apart, and the number
+/// stands as the installation gives it.
 pub fn apart(look: &Look<'_>) -> Apart {
     if look.installation.typed.unknown_events.is_none() {
         return Apart::default();
     }
     look.get::<One<UnknownEvents>>("unknown-events.list", "/v1/unknown-events", &[])
-        .map_or(Apart::default(), |list| Apart {
-            hidden: list.typed.item.hidden.get(),
-            indexes: list.typed.item.indexes.len().try_into().unwrap_or(u64::MAX),
+        .map_or(Apart::default(), |list| {
+            let list = list.typed.item;
+            let hidden = list.hidden.get();
+            Apart {
+                hidden,
+                indexes: list.indexes.len().try_into().unwrap_or(u64::MAX),
+                nameless: list.unlisted.get().saturating_sub(hidden),
+            }
         })
 }
 

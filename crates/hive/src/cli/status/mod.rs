@@ -54,6 +54,7 @@
 
 use std::collections::BTreeMap;
 
+use hive_api::contract::resource::Resource;
 use hive_api::contract::views::{SessionThatWaits, SessionsThatWait};
 use hive_tui::draw::layout::{end_of, start_of};
 use hive_tui::load::{self, Loaded, Stale};
@@ -64,6 +65,7 @@ use super::code::Code;
 use super::look::cockpit::{self, Recorder, row_word};
 use super::out::text::{Align, Column, Table, WIDTH, cut, printable, width_of};
 use super::out::{Mark, Style, figure};
+use super::router::report::wrap;
 use super::words::{Call, Command, Kind, Run};
 
 /// The command.
@@ -120,13 +122,14 @@ fn render_counting(status: &Status, left_out: u64, apart: cockpit::Apart, style:
     let mut text = head(&page);
     let said = cockpit::above(&status.installation, apart, status.at, style);
     text.push_str(&said);
+    let serves = status.installation.serves.contains(&Resource::Inbox);
     if let Some(waits) = waits(status) {
         text.push_str(&labelled("waits", &waits, style));
         text.push_str(&more_wait(status, style));
     }
     text.push_str(&labelled(
         "needs you",
-        &needs_you(&page, !said.is_empty()),
+        &needs_you(&page, !said.is_empty(), serves),
         style,
     ));
     text.push_str(&labelled("runs", &runs(status, &page, left_out), style));
@@ -349,12 +352,16 @@ fn cut_folder(folder: &str, width: usize) -> String {
 }
 
 /// The items that need the person, numbered as in the cockpit. Where none does and something is `said` above
-/// them, nothing else does.
-fn needs_you(page: &Page, said: bool) -> Part {
+/// them, nothing else does, or no session where the daemon does not serve the inbox (`serves`), in the words of `hive inbox`.
+fn needs_you(page: &Page, said: bool, serves: bool) -> Part {
     if page.needs_you.is_empty() {
-        let none = if said { "nothing else" } else { "nothing" };
+        let none = match (said, serves) {
+            (false, _) => "nothing".to_owned(),
+            (true, true) => "nothing else".to_owned(),
+            (true, false) => wrap(&format!("no session. {}", cockpit::NO_INBOX), ROOM).join("\n"),
+        };
         return Part {
-            line: Some(none.to_owned()),
+            line: Some(none),
             table: None,
         };
     }
@@ -736,6 +743,36 @@ mod tests {
         assert!(said_of(json!({ "rotate": state(0, 0) })).is_empty());
     }
 
+    /// While steer is off the daemon gives no inbox, so below a lost event the status does not say that nothing else needs the
+    /// person. With nothing above it says what it said.
+    #[test]
+    fn status_does_not_say_that_nothing_else_waits_where_the_daemon_gives_no_inbox() {
+        let of = |serves: bool, lost: bool| {
+            let mut installation = fake::installation("UTC");
+            if !serves {
+                let all = installation["serves"].as_array_mut().expect("a list");
+                all.retain(|resource| resource != "inbox");
+            }
+            if lost {
+                installation["unknown_events"] = json!(1);
+            }
+            let daemon = daemon("UTC").with("/v1/installation", installation);
+            let (code, output, errors) = ran(&daemon, &["status"]);
+            assert_eq!((code, errors.as_str()), (Code::Done, ""));
+            let from = output.find(" needs you  ").expect("the items");
+            let to = output.find(" runs ").expect("the runs");
+            output[from..to].to_owned()
+        };
+        assert_eq!(of(true, true), " needs you  nothing else\n");
+        assert_eq!(
+            of(false, true),
+            " needs you  no session. The daemon gives no inbox now, as while steer is off, so\n            an item may wait that is not shown here.\n"
+        );
+        for serves in [true, false] {
+            assert_eq!(of(serves, false), " needs you  nothing\n");
+        }
+    }
+
     /// How many events of the log are lost stands above the items, below what is said of the sanitizer, in the words of
     /// the question about a launch, which name the commands that help. Nothing is said where each is known.
     #[test]
@@ -820,6 +857,28 @@ mod tests {
             let said = text(&with(Some(3), 2, index));
             let says = "All of these are only hidden by a damaged index";
             assert!(said.contains(says), "{command}: {said}");
+            assert!(!said.contains("cannot name"), "{command}: {said}");
+            // One that no list names and no index hides is said with the backup that ends it.
+            let mut list = json!({
+                "held": 3, "accepted": 0, "unlisted": 2, "hidden": 1, "rows": [], "indexes": [],
+            });
+            for (unlisted, says) in [
+                (
+                    2,
+                    "cannot name 1 of them, so nobody can accept that one, and Hive goes on asking until a backup from before the damage is back.",
+                ),
+                (1, "(`hive db check` names them)."),
+            ] {
+                list["unlisted"] = json!(unlisted);
+                let some = of(Some(3), 1).with(LIST, fake::one(list.clone()));
+                let said = text(&some);
+                assert!(said.contains(says), "{command}: {said}");
+                assert_eq!(
+                    said.contains("cannot name"),
+                    unlisted == 2,
+                    "{command}: {said}"
+                );
+            }
             let none = of(None, 0);
             assert!(!text(&none).contains("is lost"));
             assert!(!asked(&none), "{command}");
