@@ -27,6 +27,8 @@ class Daemon {
   /** Whether the worker ended. */
   ended = false;
   events: { kind: string; id: string; tool: string; agent?: string }[] = [];
+  /** The agents of which the time of their tools is not known. */
+  unknown: string[] = [];
   readonly asked: string[] = [];
   /** What an answer of the log waits for. */
   log: Promise<void> | null = null;
@@ -44,7 +46,8 @@ class Daemon {
     if (path === "/v1/titles") return said({ items: this.title === null ? [] : [{ session: query.get("session"), title: { text: this.title.text }, by: this.title.by }] });
     if (path === "/v1/sessions/s1") return said({ item: session });
     if (path === "/v1/runs/r1/tree") {
-      return said({ item: { run: { run: { id: "r1", name: "export" } }, sessions: [session], agents: [{ agent: { id: "a1", name: "lead" } }, { agent: { id: "a2", name: "counter", end: this.ended ? { at: AT } : null } }] } });
+      const time = (agent: string) => ({ total: 0, model: 0, tools: 0, waiting: 0, ...(this.unknown.includes(agent) ? { tools_unknown: true } : {}) });
+      return said({ item: { run: { run: { id: "r1", name: "export" } }, sessions: [session], agents: [{ agent: { id: "a1", name: "lead" }, time: time("a1") }, { agent: { id: "a2", name: "counter", end: this.ended ? { at: AT } : null }, time: time("a2") }] } });
     }
     const from = Number(query.get("after")?.split(".")[1] ?? 0);
     const page = this.events.slice(from, from + 2).map((one, n) => ({ state: "read", cursor: `log.${from + n + 1}`, event: { id: `${one.kind} ${one.id}`, at: AT, agent: one.agent ?? "a1", kind: one.kind, turn: "t", data: { harness_id: one.id, tool: one.tool } } }));
@@ -123,6 +126,34 @@ test("whose conversation it is, is known before the log was read, and what runs 
   session.stop();
   release();
   await settle();
+});
+
+test("no word says that no tool runs where nobody saw the calls of the agent", async () => {
+  const none = ["The agent works, and no tool runs", "The worker runs, and none of its tools does"];
+  const unseen = ["The agent works", "The worker runs"];
+  const end = { kind: "tool.finished", id: "1", tool: "Read" };
+  const call = { ...end, kind: "tool.called" };
+  for (const [who, unknown, events, words, named] of [
+    ["the import alone", true, [], unseen, []],
+    ["hooks", false, [call, end], none, []],
+    ["telemetry alone", true, [end], unseen, []],
+    ["a call that runs is named all the same", true, [call], ["A tool runs", "A tool runs"], ["Read"]],
+  ] as const) {
+    for (const [at, agent] of [null, "a2"].entries()) {
+      const daemon = new Daemon();
+      // Of the other of the two it is the other way round, and says nothing.
+      const [own, other] = agent === null ? ["a1", "a2"] : ["a2", "a1"];
+      daemon.unknown = [unknown ? own : other];
+      daemon.events = events.map((one) => ({ ...one, agent: own }));
+      const { session, go } = running(daemon, { session: "s1", agent });
+      await go(0);
+      const { worker, session: host, running: calls } = session.known.value!;
+      assert.ok(daemon.asked.some((one) => one.startsWith("events")), "the log was read");
+      const said = nowOf(host, worker, calls);
+      assert.deepEqual([said.words, said.tools.map((one) => one.tool)], [words[at], named], who);
+      session.stop();
+    }
+  }
 });
 
 test("a session whose turn is done is read from now on", async () => {

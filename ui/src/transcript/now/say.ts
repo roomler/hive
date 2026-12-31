@@ -46,7 +46,7 @@ export function stateOf(session: SessionView, worker: AgentView | null): { words
 }
 
 /** What runs in a session, or in an in-session worker of it. `worker` is the worker whose conversation it
- * is, or `null` for the agent's own. `running` is `null` where it is not known yet which tools run. */
+ * is, or `null` for the agent's own. `running` is `null` where it is not known which tools run, and then no word says that none does. */
 export function nowOf(session: SessionView, worker: AgentView | null, running: readonly Call[] | null): Now {
   const said = (words: string, since: string | null): Now => ({ words, since: since === null ? null : Date.parse(since), tools: [], more: 0 });
   if (worker?.agent.end != null) return said("The worker ended", worker.agent.end.at);

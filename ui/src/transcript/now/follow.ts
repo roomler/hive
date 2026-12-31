@@ -8,6 +8,10 @@
 // now on, since no call of it runs, and one that works is read from its start once. That may take a while,
 // and until then the page knows whose conversation it is and not which tools run.
 //
+// Nor does it know that where nobody saw the calls of the agent, as in a session that was only imported, or
+// where the log holds the ends of its calls alone, as telemetry writes them. The API says so of the time of its
+// tools (`tools_unknown`), and a log without a call that runs then does not say that none does.
+//
 // The log is asked for the session alone, or for a worker for the run alone, and the page picks the calls of
 // the agent itself: the daemon finds the events of a session or of a run by themselves, and for a list that is
 // narrowed by an agent or a kind as well it reads the whole log.
@@ -45,7 +49,8 @@ export interface Known {
   agent: AgentView | null;
   /** The in-session worker whose conversation it is, or `null`. */
   worker: AgentView | null;
-  /** The calls that run, or `null` until the log was read. */
+  /** The calls that run, or `null` where it is not known which do: until the log was read, and where nobody saw
+   * the calls of the agent. */
   running: Call[] | null;
   /** The `at` of the tree, and the reading of the clock of the page when it came. */
   at: string;
@@ -99,7 +104,9 @@ export function followSession(shell: Shell, whose: Whose): Session {
     if (session === undefined) throw new Error("the tree of the run does not hold the session");
     const named = (id: string): AgentView | null => tree.item.agents.find((view) => view.agent.id === id) ?? null;
     const worker = whose.agent === null ? null : named(whose.agent);
-    const knownWith = (running: Call[] | null): Known => ({ tree: tree.item, session, agent: named(session.session.agent), worker, running, at: tree.at, taken });
+    const agent = named(session.session.agent);
+    const unseen = (whose.agent === null ? agent : worker)?.time.tools_unknown === true;
+    const knownWith = (running: Call[] | null): Known => ({ tree: tree.item, session, agent, worker, running: unseen && running?.length === 0 ? null : running, at: tree.at, taken });
     const idle = !works(session, worker);
     if (after === undefined) after = idle ? tree.cursor : null;
     // What ran in a turn before says nothing of one that began since: no log was read between the two.
@@ -111,10 +118,10 @@ export function followSession(shell: Shell, whose: Whose): Session {
     if (!idle) {
       // The calls of a worker stand under the session that its harness names, which may be one of its own.
       const query = { ...(whose.agent === null ? { session: whose.session } : { run }), limit: EVENTS_MOST };
-      const agent = whose.agent ?? session.session.agent;
+      const caller = whose.agent ?? session.session.agent;
       for (;;) {
         const page: EventPage = await shell.api.get("events.list", { query: { ...query, ...(after === null ? {} : { after }) } }, signal);
-        calls.take(page.items, agent);
+        calls.take(page.items, caller);
         after = page.next ?? page.cursor;
         if (page.next == null) break;
       }

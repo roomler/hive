@@ -76,7 +76,8 @@ const LIVE = (): Response => new Response(JSON.stringify({ error: "busy", messag
 /** The run of the session, whose log never answers. */
 function run(project: string, name: string, placement: object, state = "running", lead = "lead", day = "2030-01-04") {
   const session = { session: { id: "s1", agent: "a1", generation: 2, started_at: `${day}T21:40:00.000Z`, end: null, placement }, run: "r1", state, since: `${day}T22:14:00.000Z` };
-  const tree = { run: { run: { id: "r1", name }, project_path: project }, sessions: [session], agents: [{ agent: { id: "a1", name: lead } }, { agent: { id: "a2", name: "counter", end: null }, started_at: "2030-01-04T22:02:00.000Z" }] };
+  const time = { total: 0, model: 0, tools: 0, waiting: 0 };
+  const tree = { run: { run: { id: "r1", name }, project_path: project }, sessions: [session], agents: [{ agent: { id: "a1", name: lead }, time }, { agent: { id: "a2", name: "counter", end: null }, started_at: "2030-01-04T22:02:00.000Z", time }] };
   return (path: string): object | null => (path === "/v1/sessions/s1" ? session : path === "/v1/runs/r1/tree" ? tree : null);
 }
 /** The text of the part of the page between two marks, without its tags. */
