@@ -6399,6 +6399,68 @@ mod tests {
         );
     }
 
+    /// An event of which the content is lost comes after the end of its session was settled: the tree takes the end back,
+    /// so the session stands among those with no end, as after a rebuild from the log, and ends `lost` a day later. One of
+    /// a later build takes nothing back and leaves it out.
+    #[test]
+    fn a_lost_event_after_the_end_of_a_session_brings_it_back_among_those_with_no_end() {
+        use hive_core::event::Source;
+
+        let told = Arc::new(Told::default());
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        assert_eq!(post(&mut hubbed, &hook("SessionStart", "a"), None), 200);
+        let (a, start) = started(&hubbed, 0);
+        clock.set(minute(5));
+        assert_eq!(post(&mut hubbed, &hook("SessionEnd", "a"), None), 200);
+        assert_eq!(unended_of(&hubbed), [], "it ended");
+        let whole = |at| of_the_session(&start, minute(at), Source::Hook, compacted());
+        let later = whole(6).replacen("session.compacted", "session.later_mark", 1);
+        assert_ne!(later, whole(6));
+        append(&mut hubbed, vec![later]);
+        assert_eq!(unended_of(&hubbed), [], "an event of a later build");
+        let of: serde_json::Value = serde_json::from_str(&whole(7)).expect("JSON");
+        let lost = format!(
+            r#"{{"row_damaged":{{"change":1,"why":"its text is no JSON"}},"id":{},"session":{}}}"#,
+            of["id"], of["session"]
+        );
+        append(&mut hubbed, vec![lost]);
+        assert_eq!(unended_of(&hubbed), [a], "it may have gone on");
+        clock.set(minute(DAY_MINUTES + 6));
+        tick_ends(&mut hubbed);
+        assert_eq!(unended_of(&hubbed), [], "a day passed with no event of it");
+    }
+
+    /// An event of a later build takes no end back, and it is one of its session all the same: a session of which nothing
+    /// came since but such an event, 12 hours after its start, ends `lost` a day after that event and not a day after the start.
+    #[test]
+    fn the_day_of_a_session_runs_from_an_event_of_a_later_build_as_well() {
+        use hive_core::event::Source;
+
+        let told = Arc::new(Told::default());
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        assert_eq!(post(&mut hubbed, &hook("SessionStart", "a"), None), 200);
+        let (a, start) = started(&hubbed, 0);
+        clock.set(minute(DAY_MINUTES / 2));
+        let whole = of_the_session(&start, minute(DAY_MINUTES / 2), Source::Hook, compacted());
+        append(
+            &mut hubbed,
+            vec![whole.replacen("session.compacted", "session.later_mark", 1)],
+        );
+        for at in [DAY_MINUTES + 1, DAY_MINUTES + 60, DAY_MINUTES * 3 / 2 - 2] {
+            clock.set(minute(at));
+            tick_ends(&mut hubbed);
+            assert_eq!(unended_of(&hubbed), [a], "{at} minutes after the start");
+        }
+        clock.set(minute(DAY_MINUTES * 3 / 2 + 2));
+        tick_ends(&mut hubbed);
+        assert_eq!(
+            (unended_of(&hubbed), ends(&hubbed)),
+            (vec![], vec!["lost".to_owned()])
+        );
+    }
+
     /// The sessions with no end are those that the tree holds with no end that stands, and no
     /// other, kept up as a rebuild from the log gives them: an end takes a session out; a line of
     /// its transcript read after the end that states a time before it takes nothing back, and

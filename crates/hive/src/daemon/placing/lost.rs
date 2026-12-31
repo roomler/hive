@@ -42,6 +42,57 @@ use hive_store::contract::Reader;
 use hive_store::sqlite::damaged::{DamagedRow, DamagedRows, NotRead};
 use uuid::Uuid;
 
+/// What waits for the word of the person, as the words that tell of it need it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Told {
+    /// How many wait in all.
+    all: NonZeroU64,
+    /// How many of these are no event, but an index of the store that does not agree with the log.
+    indexes: u64,
+}
+
+impl Told {
+    pub fn new(all: NonZeroU64, indexes: u64) -> Self {
+        Self { all, indexes }
+    }
+
+    /// How many are told as lost events, those among them that a damaged index only hides.
+    pub fn events(self) -> u64 {
+        self.all.get().saturating_sub(self.indexes)
+    }
+
+    /// How many are indexes.
+    pub fn indexes(self) -> u64 {
+        self.indexes.min(self.all.get())
+    }
+}
+
+impl From<Told> for NonZeroU64 {
+    fn from(told: Told) -> Self {
+        told.all
+    }
+}
+
+/// What is said of `hidden` of the events that are `told` as lost: a damaged index hides them, and nothing of them is. A
+/// start makes that index anew where nothing else waits. Where something does, Hive does it after the word of the person.
+pub fn only_hidden(told: Told, hidden: u64) -> Option<String> {
+    let is_all = told.indexes() == 0 && hidden >= told.events();
+    let (which, them) = match (told.events(), hidden) {
+        (_, 0) => return None,
+        (1, _) => ("It is".to_owned(), "it"),
+        (events, hidden) if hidden >= events => ("All of these are".to_owned(), "them"),
+        (_, 1) => ("1 of these is".to_owned(), "it"),
+        (_, hidden) => (format!("{hidden} of these are"), "them"),
+    };
+    let ends = match is_all {
+        true => "`hive daemon restart` makes that index anew where it can",
+        false => "Hive makes that index anew where it can, once the rest is accepted",
+    };
+    Some(format!(
+        "{which} only hidden by a damaged index: nothing of {them} is lost, and {ends}."
+    ))
+}
+
 /// Whether an event of the kind `kind` says what an agent does and nothing else: nobody is named who caused it, it stops
 /// and sets nothing, and no sum of what was spent is made of it. A kind belongs here only where that is so of each of
 /// its events: a message from one agent to another is none, since it may say that the other one is to stop.
