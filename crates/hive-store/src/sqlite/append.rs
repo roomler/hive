@@ -462,15 +462,28 @@ impl<'c> Came<'c> {
     /// Where the log lacks one of the two, nothing says so and there is no answer.
     pub fn is_it(&mut self, change: i64, text: &str) -> rusqlite::Result<Option<bool>> {
         // The key of a damaged row can be any number.
-        let before = match change.saturating_sub(1) {
-            0 => Some(self.store.as_uuid().as_bytes().to_vec()),
-            before => (self.check(before)?).map(|check| check.to_be_bytes().to_vec()),
-        };
-        let own = self.check(change)?;
-        Ok((before.zip(own)).map(|(before, own)| own == check_of(&before, text)))
+        let (made, own) = (self.makes(change, None, text)?, self.check(change)?);
+        Ok((made.zip(own)).map(|(made, own)| made == own))
     }
 
-    fn check(&mut self, change: i64) -> rusqlite::Result<Option<u32>> {
+    /// The check that a text makes of a change, over the check `before` it, or over the one that the log holds where none
+    /// is given.
+    pub fn makes(
+        &mut self,
+        change: i64,
+        before: Option<u32>,
+        text: &str,
+    ) -> rusqlite::Result<Option<u32>> {
+        let of = |check: u32| check_of(&check.to_be_bytes(), text);
+        Ok(match (before, change.saturating_sub(1)) {
+            (Some(before), _) => Some(of(before)),
+            (None, 0) => Some(check_of(self.store.as_uuid().as_bytes(), text)),
+            (None, before) => self.check(before)?.map(of),
+        })
+    }
+
+    /// The check of a change, where the log holds one.
+    pub fn check(&mut self, change: i64) -> rusqlite::Result<Option<u32>> {
         let checks = match &mut self.checks {
             Some(checks) => checks,
             none => none.insert(self.connection.prepare(read::CHECK)?),

@@ -521,21 +521,26 @@ fn a_machine_of_one_processor_runs_no_thread() {
     assert!(page.expect("it reads").more && !runs(&reader));
 }
 
+/// The index of the kinds loses the entry of a change.
+fn index_loses(store: &SqliteStore, change: u64) {
+    (store.connection)
+        .execute_batch(&format!(
+            "DROP INDEX events_of_kind;
+             CREATE INDEX events_of_kind ON events (kind) WHERE change <> {change};
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = 'CREATE INDEX events_of_kind ON events (kind)' WHERE name = 'events_of_kind';
+             PRAGMA writable_schema = OFF;"
+        ))
+        .expect("the index loses the entry");
+}
+
 /// The index of the kinds lost the entry of an event. The read of the whole log says so also where no thread walks through
 /// the indexes beside it: on a machine of one processor, where the system gives no thread, and where one page holds all.
 #[test]
 fn an_index_is_held_against_the_log_where_no_thread_walks_through_it() {
     let log = log("ahead-no-walk");
     let (last, _) = read::last(&log.store.connection).expect("it reads");
-    (log.store.connection)
-        .execute_batch(&format!(
-            "DROP INDEX events_of_kind;
-             CREATE INDEX events_of_kind ON events (kind) WHERE change <> {last};
-             PRAGMA writable_schema = ON;
-             UPDATE sqlite_schema SET sql = 'CREATE INDEX events_of_kind ON events (kind)' WHERE name = 'events_of_kind';
-             PRAGMA writable_schema = OFF;"
-        ))
-        .expect("the index loses the entry");
+    index_loses(&log.store, last);
     let no_thread = Means {
         starts: no_thread,
         ..MEANS
@@ -563,7 +568,8 @@ fn an_index_is_held_against_the_log_where_no_thread_walks_through_it() {
 }
 
 /// The store takes an event after the log was read and before the indexes are walked through. What the walk finds is not
-/// of the log that was read, and no index of a whole store is taken for a damaged one.
+/// of the log that was read, and no index of a whole store is taken for a damaged one. Of its own state it says what
+/// an index lacks, and there it looks at the rows themselves, so an event that the caller was not given is none.
 #[test]
 fn a_walk_over_the_indexes_of_a_later_state_says_nothing() {
     let mut log = log("ahead-walked");
@@ -598,8 +604,10 @@ fn a_walk_over_the_indexes_of_a_later_state_says_nothing() {
     let after = walked(&log.store);
     assert_eq!(after.last, last + 1);
     assert_eq!((compares(last, Some(after)), compares(last, None)), (0, 0));
-    // Of its own state the walk says what it finds: the log that was read lacks the event, which is of no session.
-    assert_eq!(compares(last + 1, Some(after)), 3);
+    assert_eq!(compares(last + 1, Some(after)), 0);
+    index_loses(&log.store, 5);
+    assert_eq!(compares(last, None), 0);
+    assert_eq!(compares(last + 1, None), 1);
 }
 
 /// An event that moves while the whole log is read is given twice, at its place before and at the one after. The

@@ -511,14 +511,7 @@ impl SqliteStore {
                 }
             }
         };
-        let damaged = DamagedRows::default();
-        if checked.is_some() {
-            damaged.is_after_a_crash();
-        }
         let (checked, differ) = checked.unzip();
-        for index in differ.into_iter().flatten() {
-            damaged.stops(index);
-        }
         let migrated = if new {
             let id = StoreId::new(made);
             immediate(&connection, &file, |connection| {
@@ -568,6 +561,13 @@ impl SqliteStore {
             Ok(reread)
         })?;
         let (id, _) = store_row(&connection, &file)?;
+        let damaged = DamagedRows::of(id);
+        if checked.is_some() {
+            damaged.is_after_a_crash();
+        }
+        for index in differ.into_iter().flatten() {
+            damaged.stops(index);
+        }
         let mut blobs = Files::new(home.join(crate::blobs::FOLDER), folder, pause, care.synced);
         if checked.is_some() {
             // The bodies that nobody synced before the stop are held to their hash, before the sweep,
@@ -713,43 +713,60 @@ impl SqliteStore {
         made
     }
 
-    /// Makes one index of the events anew after a person was shown what keeps it from that, and `accepted` it: the indexes
-    /// that do not agree with the log ([`DamagedRows::disagree`]), and the damaged rows and lost events
-    /// ([`DamagedRows::rows`]).
+    /// Makes each index of the events anew that is not that of the log, after a person was shown what keeps them from that,
+    /// and `accepted` it: the indexes that do not agree with the log ([`DamagedRows::disagree`]), and the damaged rows and
+    /// lost events ([`DamagedRows::rows`]).
     ///
-    /// It reads the whole log once more as it stands and looks for all of it anew. Where something counts that is not among
-    /// the `accepted`, as where an index was hurt further since, it writes nothing, and the error says why. So it does
-    /// wherever else [`SqliteStore::makes_indexes_anew`] would write nothing. Where SQLite refuses a page of the index, it
-    /// may refuse to free that page as well, and the index stays. The lost events that something named leave the log
+    /// It reads the whole log once more and looks for all of it anew, but where the last such read is of the log as it stands,
+    /// as at a start. Where something counts that is not among
+    /// the `accepted`, as where one more index differs since, it writes nothing, and the error says why. So it does
+    /// wherever else [`SqliteStore::makes_indexes_anew`] would write nothing. Where SQLite refuses a page of an index, it
+    /// may refuse to free that page as well, and then each of them stays. The lost events that something named leave the log
     /// with it, so that nothing counts them any more. A damaged row counts as before.
     ///
-    /// It takes the time of a read of the whole log, of the write of the index and of a read of the whole file, during which
-    /// nothing else is written. It is a job of its own: in a group that wrote before it, it fails.
-    pub fn makes_index_anew(
+    /// All of them are made in one transaction, as the file has to be whole after it, and it is not while one of them holds
+    /// another number of entries than the table has rows. So nobody can ask for one of them alone.
+    ///
+    /// It takes the time of a read of the whole log, of the write of these indexes and of a read of the whole file, during
+    /// which nothing else is written. It is a job of its own: in a group that wrote before it, it fails.
+    pub fn makes_accepted_anew(
         &mut self,
-        index: Index,
         accepted: &Accepted,
         holding: impl FnOnce(),
     ) -> Result<(), StoreError> {
-        let ahead = self.log_ahead();
-        let mut at = None;
-        loop {
-            let page = ahead.read(&Scope::All, at.as_ref(), AT_ONCE);
-            let page = page.map_err(StoreError::new)?;
-            if !page.more {
-                break;
+        if !self.damaged.read_to(read::last(&self.connection)?.0) {
+            let ahead = self.log_ahead();
+            let mut at = None;
+            loop {
+                let page = ahead.read(&Scope::All, at.as_ref(), AT_ONCE);
+                let page = page.map_err(StoreError::new)?;
+                if !page.more {
+                    break;
+                }
+                at = page.until;
             }
-            at = page.until;
         }
-        drop(ahead);
-        if self.damaged.stands(index) {
+        let differ: BTreeSet<Index> = self.damaged.indexes().into_iter().collect();
+        if differ.is_empty() {
             return Ok(());
         }
-        self.makes_anew(&BTreeSet::from([index]), accepted, holding)
+        self.makes_anew(&differ, accepted, holding)
+    }
+
+    /// The same under the name that took one index, for a test that still names one: whatever it names, each that differs is
+    /// made. It goes once that test calls [`SqliteStore::makes_accepted_anew`].
+    pub fn makes_index_anew(
+        &mut self,
+        _index: Index,
+        accepted: &Accepted,
+        holding: impl FnOnce(),
+    ) -> Result<(), StoreError> {
+        self.makes_accepted_anew(accepted, holding)
     }
 
     /// Makes indexes anew that a read of the whole log found to be others than it gives, where no sign of a lost event is
-    /// there but those that are `accepted`.
+    /// there but those that are `accepted`. Where the making fails, the damaged rows note that the indexes stay
+    /// ([`DamagedRows::left_the_indexes`]).
     fn makes_anew(
         &mut self,
         indexes: &BTreeSet<Index>,
@@ -757,16 +774,22 @@ impl SqliteStore {
         holding: impl FnOnce(),
     ) -> Result<(), StoreError> {
         let log = (self.damaged.may_be_made_anew(accepted)).map_err(StoreError::new)?;
-        self.unit(
+        if read::last(&self.connection)?.0 != log.last {
+            return Err(StoreError::new(
+                "the store took a change since the log was read",
+            ));
+        }
+        let made = self.unit(
             |error| error,
-            |connection, _| match read::last(connection)?.0 == log.last {
-                true => indexes::make(connection, indexes, &log, holding),
-                false => Err(StoreError::new(
-                    "the store took a change since the log was read",
-                )),
-            },
-        )?;
-        self.damaged.made_anew(indexes, &log);
+            |connection, _| indexes::make(connection, indexes, &log, holding),
+        );
+        match made {
+            Ok(made) => self.damaged.made_anew(&made, &log),
+            Err(error) => {
+                self.damaged.leaves_the_indexes();
+                return Err(error);
+            }
+        }
         Ok(())
     }
 

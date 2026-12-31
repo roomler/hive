@@ -15,16 +15,19 @@
 //! - **When.** The walk over the indexes runs on a thread of its own beside the read of the log ([`Beside`]), so
 //!   that a start waits for the longer of the two alone. The two are of one state of the store only where it took
 //!   no change since the read began: otherwise nothing is said.
+//! - **Whose the difference is.** It may be that of the row and not of the index, where the text of a row changed into
+//!   another event. So where an index differs, each row that reads is held against its columns and the check of its change
+//!   ([`apart`]), and one that fails counts as damaged itself and says nothing of its entries any more.
 //! - **What follows.** An index that differs is noted (`DamagedRows::differ`), with how many events it lacks at
 //!   the least, and SQLite's refusal of one of its pages is such a difference. A read by a kind, a run or a session
 //!   goes through the table from then on. The writer then makes such an index anew ([`make`]): in one transaction,
-//!   which holds what it made against the log once more, and then the whole file ([`holds`]), before it commits, so
+//!   which holds what it made against the log once more, and then the whole file ([`problems`]), before it commits, so
 //!   that nothing changes where one of them fails. A start does so only where the log lacks no event and no row of it
 //!   counts as damaged: an index may be the one place that still names a lost row, or that says what a changed one was.
 //!   Where the page of a row came back as it was before the row, and the row of the store with it, the log lacks no
 //!   event by its number, so each other sign of a lost event is looked for first ([`lost`]). Whatever counts so holds
 //!   the index back, at every start the same, until a person who was shown it says that the index may go
-//!   (`SqliteStore::makes_index_anew`).
+//!   (`SqliteStore::makes_accepted_anew`).
 //! - **Why the whole file.** SQLite clears the old index first and frees each page that it names, without asking
 //!   whose the page is. Where the number of a page changed in an index, that is a page of the table, of another
 //!   index or of nothing, and the new index is written over it: the log would not read any more after that,
@@ -44,6 +47,10 @@
 //!   than the table has rows. The store opens where that is all it finds ([`Index::of_problem`]), as it does after a
 //!   clean stop. The index counts as damaged from then on, over every start, until a person says that it may be made anew,
 //!   since the last writes may be lost with what it lacks ([`lost`]).
+//! - **Where one was tried and was not made,** each stays as it is ([`Lacks::stays`](super::damaged::Lacks::stays)). An index
+//!   with which an event may be missing waits for the word of the person before and after that. Of any other the read of the
+//!   whole log held the row of each event that it lacks against its columns and its check, so nothing waits for it. The
+//!   next start tries it again.
 //! - **An entry of a change that no row holds** reads as a row that the table lost. Where the read of the whole log
 //!   found each row, there is none, so it keeps no index from being made anew, and it no longer counts after that.
 //!
@@ -52,7 +59,7 @@
 
 use core::fmt;
 use core::num::NonZeroU64;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,7 +68,7 @@ use std::thread::{self, JoinHandle};
 use hive_core::event::{KindName, Stated};
 use hive_core::id::{RunId, SessionId};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension as _, Row};
+use rusqlite::{Connection, ErrorCode, OptionalExtension as _, Row};
 use uuid::Uuid;
 
 use super::append::Came;
@@ -70,7 +77,9 @@ use super::read::Of;
 use super::{Reads as _, SqliteReader, read, seek, signed};
 use crate::contract::{StoreError, StoreId, Stored};
 
+pub(super) mod apart;
 mod lost;
+mod unlike;
 
 pub use lost::{Accepted, Disagrees};
 pub(super) use lost::{Leaves, Told, told};
@@ -125,13 +134,11 @@ impl Index {
     /// The one of which a problem that SQLite's check names says that it has another number of entries than the table has
     /// rows, or no entry of a row, where the problem is that and nothing else.
     pub(super) fn of_problem(problem: &str) -> Option<Self> {
-        let of_a_row = || {
-            let (row, name) = problem
-                .strip_prefix("row ")?
-                .split_once(" missing from index ")?;
-            row.parse::<i64>().is_ok().then_some(name)
-        };
-        let name = (problem.strip_prefix("wrong # of entries in index ")).or_else(of_a_row)?;
+        Self::of_name(name_in(problem)?)
+    }
+
+    /// The one of a name in the schema.
+    fn of_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|index| index.name() == name)
     }
 
@@ -207,8 +214,13 @@ pub struct Sum {
 impl Sum {
     /// Takes in the entry of a change.
     fn take(&mut self, name: ValueRef<'_>, change: u64) {
+        self.adds(mixed(name, change));
+    }
+
+    /// Takes in an entry as [`mixed`] gives it.
+    fn adds(&mut self, mixed: u64) {
         self.entries += 1;
-        self.sum = self.sum.wrapping_add(mixed(name, change));
+        self.sum = self.sum.wrapping_add(mixed);
     }
 
     /// How many entries of these the `index` lacks at the least.
@@ -258,7 +270,7 @@ fn spread(state: u64) -> u64 {
 #[derive(Debug, Default)]
 pub(super) struct Held {
     sums: [Sum; 4],
-    /// The changes of the rows that do not read.
+    /// The changes of the rows that do not read, and of those that count as damaged all the same ([`apart`]).
     unread: BTreeSet<u64>,
 }
 
@@ -271,14 +283,28 @@ impl Held {
             self.unread.insert(change);
             return;
         }
+        self.adds(change, &event.stated);
+    }
+
+    /// Takes in the entries of the event of a change that states this.
+    fn adds(&mut self, change: u64, stated: &Stated) {
         for (index, sum) in Index::ALL.into_iter().zip(&mut self.sums) {
-            if let Some(name) = index.entry(&event.stated) {
+            if let Some(name) = index.entry(stated) {
                 sum.take(name, change);
             }
         }
     }
 
-    /// The changes of the rows that do not read.
+    /// Takes in the entries of an event as [`mixed`] gives them, in the order of [`Index::ALL`].
+    fn takes_entries(&mut self, entries: [Option<u64>; 4]) {
+        for (entry, sum) in entries.into_iter().zip(&mut self.sums) {
+            if let Some(entry) = entry {
+                sum.adds(entry);
+            }
+        }
+    }
+
+    /// The changes of the rows that do not read, or that are damaged all the same.
     pub fn unread(&self) -> &BTreeSet<u64> {
         &self.unread
     }
@@ -436,52 +462,117 @@ impl Drop for Beside {
     }
 }
 
+/// The name of the index of which a problem that SQLite's check names says that it has another number of entries than its
+/// table has rows, or no entry of a row, where the problem is that and nothing else.
+fn name_in(problem: &str) -> Option<&str> {
+    let of_a_row = || {
+        let (row, name) = problem
+            .strip_prefix("row ")?
+            .split_once(" missing from index ")?;
+        row.parse::<i64>().is_ok().then_some(name)
+    };
+    (problem.strip_prefix("wrong # of entries in index ")).or_else(of_a_row)
+}
+
+/// The error of a step of the making of `what`.
+fn not_made(what: &str, error: rusqlite::Error) -> StoreError {
+    if seek::refused(&error) {
+        return StoreError::new(format!(
+            "SQLite refuses a page that it needs to make {what} anew, so no start can: {error}. A backup from before is whole"
+        ));
+    }
+    match error.sqlite_error_code() {
+        Some(ErrorCode::ConstraintViolation) => StoreError::new(format!(
+            "{what} cannot be made anew, since its table holds a key twice: {error}"
+        )),
+        _ => StoreError::new(error),
+    }
+}
+
 /// Makes indexes anew inside the transaction of the caller, whose rows are those of the `log`, and
 /// holds them against it, and then the whole file, before which it calls `holding`. The lost events that they name leave the
 /// log for good with their entries ([`lost::leave`]). Where it fails, the caller takes all of it back.
+///
+/// An index may lack the entry of a row that does not read, of which the read of the log says nothing, and still be that of
+/// the log. SQLite counts that entry, so its check names the index. It is made anew with the others then, and so is an index
+/// of another table that the check names, as that of the texts that an event came with again: a last write of which a part is
+/// lost hurts them together. The whole file is held to the same once more after that. What was made of the four comes back.
 pub(super) fn make(
     connection: &Connection,
     indexes: &BTreeSet<Index>,
     log: &Log,
     holding: impl FnOnce(),
-) -> Result<(), StoreError> {
-    let failed = |index: Index| {
-        move |error: rusqlite::Error| match seek::refused(&error) {
-            true => StoreError::new(format!(
-                "SQLite refuses a page that it needs to make {index} anew, so no start can: {error}. A backup from before is whole"
-            )),
-            false => StoreError::new(error),
-        }
-    };
-    lost::leave(connection, &log.lost, log.counted).map_err(StoreError::new)?;
-    for index in indexes {
-        (connection.execute_batch(index.anew())).map_err(failed(*index))?;
-    }
+) -> Result<BTreeSet<Index>, StoreError> {
+    let the_log = |error| not_made("the indexes", error);
+    lost::leave(connection, &log.lost, log.counted).map_err(the_log)?;
     let never = AtomicBool::new(false);
-    for (index, held) in Index::ALL.into_iter().zip(log.held) {
-        if indexes.contains(&index) {
-            let made = sum_of(connection, index, &log.unread, &never);
-            if made.map_err(StoreError::new)? != Some(held) {
-                return Err(StoreError::new(format!(
-                    "{index} is not that of the log either once it is made anew: the text of a row and its columns say two things, and `hive db check` names the row whose text changed"
-                )));
+    let makes = |index: Index| {
+        let failed = |error| not_made(&index.to_string(), error);
+        (connection.execute_batch(index.anew())).map_err(failed)?;
+        let mut of = Index::ALL.into_iter().zip(log.held);
+        let held = of.find_map(|(of, held)| (of == index).then_some(held));
+        let made = sum_of(connection, index, &log.unread, &never);
+        if made.map_err(failed)? != held {
+            return Err(StoreError::new(format!(
+                "{index} is not that of the log either once it is made anew: the text of a row and its columns say two things, or the table gives a row at another change than the log, and `hive db check` names the row"
+            )));
+        }
+        Ok(())
+    };
+    indexes.iter().try_for_each(|index| makes(*index))?;
+    holding();
+    let mut made = indexes.clone();
+    let mut others = BTreeSet::new();
+    let whole = |problem: &str| {
+        StoreError::new(format!(
+            "the file of the store would not be whole with it, so nothing of it is written: {problem}"
+        ))
+    };
+    loop {
+        let problems = problems(connection)?;
+        if problems.is_empty() {
+            return Ok(made);
+        }
+        let mut names = BTreeMap::new();
+        for problem in &problems {
+            names.insert(name_in(problem).ok_or_else(|| whole(problem))?, problem);
+        }
+        // Each index is made once, so this ends.
+        for (name, problem) in names {
+            match Index::of_name(name) {
+                Some(index) if made.insert(index) => makes(index)?,
+                None if others.insert(name.to_owned()) => {
+                    let failed = |error| not_made(&format!("the index {name}"), error);
+                    let named = "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1";
+                    let is_there = connection.query_row(named, [name], |_| Ok(())).optional();
+                    is_there.map_err(failed)?.ok_or_else(|| whole(problem))?;
+                    let anew = format!("REINDEX \"{}\"", name.replace('"', "\"\""));
+                    connection.execute_batch(&anew).map_err(failed)?;
+                }
+                _ => return Err(whole(problem)),
             }
         }
     }
-    holding();
-    holds(connection)
 }
 
 /// Holds the file as the transaction would leave it to what SQLite asks of it (the module doc, Why the whole
-/// file): each page belongs to one tree or to the free ones, and none to two. It reads the whole file.
-fn holds(connection: &Connection) -> Result<(), StoreError> {
-    let found = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0));
-    match found.map_err(StoreError::new)? {
-        whole if whole == "ok" => Ok(()),
-        problem => Err(StoreError::new(format!(
-            "the file of the store would not be whole with it, so nothing of it is written: {problem}"
-        ))),
+/// file): each page belongs to one tree or to the free ones, and none to two. It reads the whole file, and gives the first
+/// things that it finds wrong, so that each index that it names is made anew before the file is read once more. Where it meets
+/// a page that does not read, what it found until then is enough.
+fn problems(connection: &Connection) -> Result<Vec<String>, StoreError> {
+    let failed = |error| not_made("the indexes", error);
+    let mut check = (connection.prepare("PRAGMA quick_check(100)")).map_err(failed)?;
+    let said = check.query_map([], |row| row.get::<_, String>(0));
+    let mut found = Vec::new();
+    for said in said.map_err(failed)? {
+        match said {
+            Ok(said) if said == "ok" => {}
+            Ok(said) => found.push(said),
+            Err(_) if !found.is_empty() => break,
+            Err(error) => return Err(failed(error)),
+        }
     }
+    Ok(found)
 }
 
 /// The change and the id of each row behind the first `?1` as they stand in the table, with the first change of its id and,

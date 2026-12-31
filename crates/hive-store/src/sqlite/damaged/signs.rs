@@ -231,9 +231,8 @@ fn lost(store: &SqliteStore) -> Vec<u64> {
 }
 
 /// The table lost an event that three indexes and `changes` still name, whether the store still counts it or its own row is
-/// as old as the page of the table. Each start says so, and makes no index anew. Once a person says that this event may go, an
-/// index is made anew, and nothing names the event any more, so that the next start makes the others anew by itself. The
-/// same event is a new one after that.
+/// as old as the page of the table. Each start says so, and makes no index anew. Once a person says that this event may go, each
+/// index that names it is made anew, and nothing names the event any more. The same event is a new one after that.
 #[test]
 fn a_lost_event_that_is_named_leaves_the_log_by_a_persons_word_alone() {
     for is_counted in [true, false] {
@@ -255,7 +254,7 @@ fn a_lost_event_that_is_named_leaves_the_log_by_a_persons_word_alone() {
             let why = store.makes_indexes_anew(|| {}).expect_err("it is named");
             assert!(why.to_string().contains("lost an event"), "{why}");
             for accepted in [Accepted::default(), accepts(41)] {
-                let made = store.makes_index_anew(Index::Kinds, &accepted, || {});
+                let made = store.makes_accepted_anew(&accepted, || {});
                 let why = made.expect_err("nobody said that it may go");
                 assert!(why.to_string().contains("lost an event"), "{why}");
             }
@@ -263,10 +262,10 @@ fn a_lost_event_that_is_named_leaves_the_log_by_a_persons_word_alone() {
             store.close().expect("the store closes");
         }
         let mut store = opened(&home).expect("the store opens");
-        let made = store.makes_index_anew(Index::Kinds, &accepts(40), || {});
+        let made = store.makes_accepted_anew(&accepts(40), || {});
         made.expect("the index is made anew");
         let of = |store: &SqliteStore| Index::ALL.map(|index| entries_at(store, index, 40));
-        assert_eq!(of(&store), [0, 0, 1, 1], "the others stay");
+        assert_eq!(of(&store), [0; 4], "each index that named it is made");
         store.close().expect("the store closes");
         let mut store = opened(&home).expect("the store opens");
         whole(&store);
@@ -277,7 +276,6 @@ fn a_lost_event_that_is_named_leaves_the_log_by_a_persons_word_alone() {
         store
             .makes_indexes_anew(|| {})
             .expect("nothing holds it back");
-        assert_eq!(of(&store), [0; 4]);
         for _ in 0..2 {
             assert_eq!(whole(&store).len(), 63, "{is_counted}");
             assert_eq!(store.damaged_rows().count(), 0, "{is_counted}");
@@ -456,9 +454,9 @@ fn an_entry_behind_the_last_change_is_a_sign_or_the_store_is_refused() {
             entries,
             sum: sum ^ 1,
         };
-        let made = store.makes_index_anew(index, &accepts(another), || {});
+        let made = store.makes_accepted_anew(&accepts(another), || {});
         made.expect_err("it is another one");
-        let made = store.makes_index_anew(index, &accepts(one), || {});
+        let made = store.makes_accepted_anew(&accepts(one), || {});
         made.expect("a person said so");
         whole(&store);
         assert_eq!(store.damaged_rows().count(), 0);
@@ -614,7 +612,7 @@ fn an_entry_that_the_row_of_its_change_does_not_say_waits_for_a_persons_word() {
             events: BTreeSet::new(),
             indexes: found,
         };
-        let made = store.makes_index_anew(Index::Kinds, &accepted, || {});
+        let made = store.makes_accepted_anew(&accepted, || {});
         made.expect("a person said so");
         assert_eq!(store.damaged_rows().count(), 0);
         store.close().expect("the store closes");
@@ -693,7 +691,7 @@ fn an_index_that_differs_after_a_stop_that_was_not_clean_waits_for_a_persons_wor
             events: BTreeSet::new(),
             indexes: stopped,
         };
-        let made = store.makes_index_anew(hurt, &accepted, || {});
+        let made = store.makes_accepted_anew(&accepted, || {});
         made.expect("a person said so");
         assert_eq!(store.damaged_rows().count(), 0);
         store.close().expect("the store closes");
@@ -854,7 +852,7 @@ fn an_index_with_a_page_that_sqlite_refuses_stays_as_it_is() {
             events: BTreeSet::new(),
             indexes: BTreeSet::from([unread]),
         };
-        let made = store.makes_index_anew(Index::Kinds, &accepted, || {});
+        let made = store.makes_accepted_anew(&accepted, || {});
         let why = made.expect_err("a page is refused").to_string();
         assert!(why.contains("SQLite refuses a page"), "{why}");
         let of = log.iter().map(|event| &event.stated);

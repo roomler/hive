@@ -127,7 +127,7 @@ impl Harm {
     }
 
     /// Damages the row of a change.
-    fn done(self, connection: &Connection, change: u64) {
+    pub(super) fn done(self, connection: &Connection, change: u64) {
         let text = match self {
             Self::Cut => "substr(text, 1, length(text) / 2)",
             Self::NoJson => "'nothing of an event'",
@@ -207,7 +207,7 @@ impl Hurt {
     }
 
     /// The store closed and opened again.
-    fn again(self) -> Self {
+    pub(super) fn again(self) -> Self {
         let Self { store, harms, home } = self;
         store.close().expect("the store closes");
         let store = opened(&home).unwrap_or_else(|error| panic!("the store opens: {error}"));
@@ -1167,9 +1167,12 @@ fn a_row_of_which_one_letter_changed_is_read_or_counts() {
         let (lost, count) = (lost.count(), hurt.store.damaged_rows());
         assert!(lost > 4_000 && events.len() - lost > 1_000, "{lost}");
         let lost = u64::try_from(lost).expect("a small count");
-        // A text that names another run or another session than the row still reads, and an index says so.
-        assert!(!count.indexes().is_empty());
-        assert_eq!(count.unknown(), lost + 1, "another build {other_build}");
+        let all = u64::try_from(texts.len()).expect("a small count");
+        // A text that names another run or another session than the row still reads, and an index says so. Then each row
+        // is held against its columns and its check, and so each counts whose text reads and is not the one that came.
+        assert_eq!(count.indexes(), []);
+        assert_eq!((count.count(), count.missed()), (all, 0));
+        assert_eq!(count.unknown(), all, "another build {other_build}");
         let counts = hurt.store.counts().expect("they read");
         assert_eq!(counts.unread, lost, "another build {other_build}");
         // The copy says the same of each, and the check names it.
@@ -1300,7 +1303,8 @@ pub(super) fn index_loses(connection: &Connection, changes: &[usize]) {
 /// The index of the kinds lost three events. The rows of two are whole, and that of the third lost its kind as well,
 /// which its text still says. A read by their kind misses them until a reader took the whole log. From then on it
 /// gives them, also from a place between them on, and so it does an event that comes after them. Whatever waits for
-/// lost events waits for these as well.
+/// lost events waits for the two that the index alone hides. It does not wait for the third, whose text is as it came:
+/// no index made anew would find it, and every read gives it.
 #[test]
 fn what_the_index_of_the_kinds_lost_is_read_by_its_kind_once_the_whole_log_was_read() {
     let mut texts = texts();
@@ -1362,7 +1366,12 @@ fn what_the_index_of_the_kinds_lost_is_read_by_its_kind_once_the_whole_log_was_r
     let ahead = store.log_ahead();
     read(|at| ahead.read(&Scope::All, at, limit(10)).expect("it reads"));
     drop(ahead);
-    assert_eq!(store.damaged_rows().unknown(), 3);
+    let rows = store.damaged_rows();
+    assert_eq!((rows.unknown(), rows.missed()), (2, 2));
+    let named = rows.rows().into_iter();
+    let named: Vec<_> = named.map(|row| (row.change.get(), row.why)).collect();
+    let third = u64::try_from(lost[1]).expect("a change");
+    assert_eq!(named, [(third, NotRead::ColumnChanged)]);
     assert_eq!(given(&store, 0), same);
     assert_eq!(given(&store, lost[0]), same[2..]);
     assert_eq!(given(&store, lost[1]), same[3..]);
@@ -1510,7 +1519,7 @@ fn a_row_that_was_damaged_since_still_counts_whether_or_not_the_index_is_made_an
             "{says}"
         );
         assert_eq!((count.indexes(), count.unknown()), (vec![Index::Kinds], 3));
-        let made = (hurt.store).makes_index_anew(Index::Kinds, &accepts(AT), || {});
+        let made = (hurt.store).makes_accepted_anew(&accepts(AT), || {});
         if page_is_lost {
             let why = made.expect_err("the file is not whole").to_string();
             assert!(why.contains("would not be whole with it"), "{why}");
@@ -1542,8 +1551,7 @@ pub(super) fn by_a_word(store: &mut SqliteStore) -> Result<(), StoreError> {
             .collect(),
         indexes: count.disagree().into_iter().collect(),
     };
-    let mut indexes = count.indexes().into_iter();
-    indexes.try_for_each(|index| store.makes_index_anew(index, &accepted, || {}))
+    store.makes_accepted_anew(&accepted, || {})
 }
 
 /// What each way to read says of the row of `of` and of the log around it.
@@ -1599,7 +1607,7 @@ fn an_index_beside_a_damaged_row_is_made_anew_by_a_persons_word_alone() {
                 (count.indexes(), count.unknown()),
                 (vec![Index::Kinds], unknown)
             );
-            let answer = (hurt.store).makes_index_anew(Index::Kinds, &accepts(AT), || {});
+            let answer = (hurt.store).makes_accepted_anew(&accepts(AT), || {});
             answer.unwrap_or_else(|error| panic!("{harm:?}: {error}"));
         }
         assert_eq!(count.indexes(), [], "{harm:?}");
@@ -1659,7 +1667,7 @@ fn an_index_that_names_another_kind_for_a_row_that_does_not_read_stays_until_a_p
     assert_eq!(named(&hurt.store), 2, "the entry stays");
     let mut accepted = accepts(AT);
     accepted.indexes = count.disagree().into_iter().collect();
-    let made = hurt.store.makes_index_anew(Index::Kinds, &accepted, || {});
+    let made = hurt.store.makes_accepted_anew(&accepted, || {});
     made.expect("a person said so");
     assert_eq!((count.indexes(), count.unknown()), (vec![], 1));
     assert_eq!(named(&hurt.store), 0);
@@ -1760,15 +1768,13 @@ fn a_store_whose_index_lacks_entries_opens_after_a_stop_that_was_not_clean() {
             "an end" => {
                 accepted.indexes.clone_from(&found);
                 let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    store.makes_index_anew(Index::Kinds, &accepted, || {
-                        panic!("the process ends here")
-                    })
+                    store.makes_accepted_anew(&accepted, || panic!("the process ends here"))
                 }));
                 made.expect_err("it ends in the middle");
                 drop(store);
             }
             _ => {
-                let made = store.makes_index_anew(Index::Kinds, &accepted, || {});
+                let made = store.makes_accepted_anew(&accepted, || {});
                 made.expect("a person said so");
                 assert_eq!((count.indexes(), count.unknown()), (vec![], 0));
                 // No close.
@@ -2065,14 +2071,6 @@ fn an_index_that_is_not_made_anew_stays_as_it_was() {
         hurt.append(texts.clone()).expect("the texts are taken");
         let connection = &hurt.store.connection;
         index_loses(connection, &lost);
-        if case == "a column" {
-            connection
-                .execute(
-                    "UPDATE events SET kind = 'other.kind' WHERE change = 30",
-                    [],
-                )
-                .expect("a column changes");
-        }
         let hurt = hurt.again();
         let vacuum = hurt.store.connection.execute_batch("VACUUM");
         vacuum.expect("no page is free");
@@ -2092,6 +2090,19 @@ fn an_index_that_is_not_made_anew_stays_as_it_was() {
                 .expect("the file grows no more"),
             "a change" => {
                 hurt.append(vec![new.clone()]).expect("the text is taken");
+            }
+            // Before the read of the whole log it would be a damaged row, and no difference of the index.
+            "a column" => {
+                let connection = &hurt.store.connection;
+                (connection.execute_batch(
+                    "DROP INDEX events_of_kind;
+                     UPDATE events SET kind = 'other.kind' WHERE change = 30;
+                     CREATE INDEX events_of_kind ON events (kind)",
+                ))
+                .expect("a column changes");
+                index_loses(connection, &lost);
+                (connection.execute_batch("PRAGMA writable_schema = RESET"))
+                    .expect("the schema is read again");
             }
             _ => {}
         }
