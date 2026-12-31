@@ -90,6 +90,7 @@ execute = ["kubectl get secret"]
             ],
             execute: vec!["kubectl get secret".parse().expect("a command")],
             allowed: vec![],
+            files: vec![],
             problems: vec![],
         }
     );
@@ -211,6 +212,117 @@ fn a_text_is_allowed_with_its_time_and_a_note() {
     }
     let many = added(&whole.repeat(ALLOWED + 1)).adds;
     assert_eq!((many.allowed.len(), many.problems.len()), (ALLOWED, 1));
+}
+
+/// A file is allowed by its whole path, the id of a project, a time and a note. Without one of them, and with a path of
+/// which no file can be allowed, it stays kept from a session.
+#[test]
+fn a_file_is_allowed_with_its_project_its_time_and_a_note() {
+    let entry = |path: &str, project: &str, at: &str, note: &str| {
+        format!(
+            "[[allow_file]]\npath = '{path}'\nproject = '{project}'\nat = '{at}'\nnote = '{note}'\n"
+        )
+    };
+    let id = "019af463-8f9b-7001-8203-040506070809";
+    let (path, time) = ("/srv/shop/.env.test", "2026-12-24T22:40:00.000Z");
+    let whole = entry(path, id, time, "of the tests");
+    assert_eq!(said(&whole), []);
+    let one = AllowedFile {
+        path: path.parse().expect("a path"),
+        project: id.parse().expect("an id"),
+        at: time.parse().expect("a time"),
+        note: "of the tests".to_owned(),
+        line: 1,
+    };
+    let read = added(&whole).adds;
+    assert_eq!(read.files, std::slice::from_ref(&one));
+    // It allows a file and no text.
+    assert_eq!(read.allowed, []);
+    let windows = entry("C:\\work\\shop\\.env.test", id, time, "a");
+    assert_eq!(said(&windows), []);
+    let undated = whole.replace(&format!("at = '{time}'\n"), "");
+    let long = "a".repeat(NOTE + 1);
+    for (text, line, code) in [
+        (entry(".env.test", id, time, "a"), 2, Code::WrongValue),
+        (
+            entry("/srv/shop/.env.*", id, time, "a"),
+            2,
+            Code::WrongValue,
+        ),
+        (
+            entry("/srv/shop/../.env", id, time, "a"),
+            2,
+            Code::WrongValue,
+        ),
+        (
+            entry("/srv/shop/README.md", id, time, "a"),
+            2,
+            Code::WrongValue,
+        ),
+        (
+            entry("/home/ada/.ssh/id_rsa", id, time, "a"),
+            2,
+            Code::WrongValue,
+        ),
+        (entry(path, "shop", time, "a"), 3, Code::WrongValue),
+        (entry(path, "", time, "a"), 3, Code::WrongValue),
+        (entry(path, "*", time, "a"), 3, Code::WrongValue),
+        // Nothing is taken off a text, and none is brought into another form.
+        (
+            entry(" /srv/shop/.env.test", id, time, "a"),
+            2,
+            Code::WrongValue,
+        ),
+        (
+            entry("/srv/shop/.env.test ", id, time, "a"),
+            2,
+            Code::WrongValue,
+        ),
+        (
+            entry("C:/work/shop/.env.test", id, time, "a"),
+            2,
+            Code::WrongValue,
+        ),
+        (
+            entry(path, &format!(" {id}"), time, "a"),
+            3,
+            Code::WrongValue,
+        ),
+        (
+            entry(path, &format!("{id} "), time, "a"),
+            3,
+            Code::WrongValue,
+        ),
+        (
+            entry(path, &id.to_uppercase(), time, "a"),
+            3,
+            Code::WrongValue,
+        ),
+        (entry(path, id, "today", "a"), 4, Code::WrongValue),
+        (entry(path, id, time, " "), 5, Code::WrongValue),
+        (entry(path, id, time, &long), 5, Code::WrongValue),
+        (undated, 1, Code::MissingKey),
+    ] {
+        assert_eq!(said(&text), [(line, code)], "{text}");
+        assert_eq!(added(&text).adds.files, [], "{text}");
+        // One that does not hold takes no other away.
+        let behind = u32::try_from(text.lines().count()).expect("a few lines") + 1;
+        let stands = AllowedFile {
+            line: behind,
+            ..one.clone()
+        };
+        assert_eq!(added(&format!("{text}{whole}")).adds.files, [stands]);
+    }
+    // An entry without a project, or with a key that says more, is of a file that nobody reads.
+    let anywhere = whole.replace(&format!("project = '{id}'\n"), "");
+    let more = format!("{whole}folder = true\n");
+    for text in [anywhere, more] {
+        let force = added(&text);
+        assert_eq!(force.adds.files, [], "{text}");
+        assert!(force.unread.is_some(), "{text}");
+    }
+    let many = added(&whole.repeat(FILES + 1)).adds;
+    assert_eq!((many.files.len(), many.problems.len()), (FILES, 1));
 }
 
 /// One bad entry takes none of the others away.
@@ -394,13 +506,14 @@ fn a_home_that_does_not_list_can_hold_the_file() {
 fn a_file_of_a_project_adds_nothing_and_is_said() {
     let id = "019af463-8f9b-7001-8203-040506070809";
     let project = format!("id = '{id}'\nname = 'acme'\n");
+    let of_it = format!(
+        "{}\n[[allow_file]]\npath = '/srv/acme/.env.test'\nproject = '{id}'\nat = '2026-12-24T22:40:00.000Z'\nnote = 'a'\n",
+        pattern("of-acme", "atk_[a-z]{32}")
+    );
     let snapshot = loaded(&[
         (FILE, &pattern("everywhere", "itk_[a-z]{32}")),
         ("projects/acme/project.toml", &project),
-        (
-            "projects/acme/sanitizer.toml",
-            &pattern("of-acme", "atk_[a-z]{32}"),
-        ),
+        ("projects/acme/sanitizer.toml", &of_it),
     ]);
     let said: Vec<_> = snapshot.problems().iter().collect();
     assert_eq!(said.len(), 1, "{said:?}");
@@ -410,5 +523,6 @@ fn a_file_of_a_project_adds_nothing_and_is_said() {
     let force = in_force(&snapshot);
     let names = force.adds.patterns.iter().map(|(name, _)| name.as_str());
     assert_eq!(names.collect::<Vec<_>>(), ["everywhere"]);
+    assert_eq!(force.adds.files, []);
     assert_eq!(force.unread, None);
 }
