@@ -6,6 +6,7 @@
 //! byte of the words of an item reaches the store.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -14,11 +15,13 @@ use hive_claude::adapter::ClaudeCode;
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, SeededEntropy, SimulatedClock};
+use hive_core::cost::Count;
+use hive_core::event::log::{LossAccepted, LossMark, LostRow};
 use hive_core::event::needs::Answered;
 use hive_core::event::permission::Requested;
 use hive_core::event::tool::ToolClass;
 use hive_core::event::{Data, Event, EventFields, EventId, EventKey, KindName, Source};
-use hive_core::id::{AgentId, ExternalId, ProjectId, RANDOM_BYTES, RunId, SessionId};
+use hive_core::id::{AgentId, ExternalId, PersonId, ProjectId, RANDOM_BYTES, RunId, SessionId};
 use hive_core::needs::{NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, RaisedItemFields};
 use hive_core::spine::{Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
@@ -38,6 +41,7 @@ use crate::daemon::inbox::held::Holds;
 use crate::daemon::inbox::refused::Settled;
 use crate::daemon::inbox::{InForce, Raised, WITHHELD, asked, given, reports};
 use crate::daemon::launched::part::Begins;
+use crate::daemon::placing::accepted::AcceptedLosses;
 use crate::daemon::placing::lost::Lost;
 use crate::daemon::ruled::{Launches, Since};
 use crate::daemon::served::Handing;
@@ -902,6 +906,183 @@ fn no_rule_takes_anything_while_an_event_of_the_log_is_lost() {
     assert_eq!(of_kind(&hubbed, "needs_you.answered").len(), 1);
 }
 
+/// The word of the person that they know of what the log lost, said at `at`, as the text of its event on the node of
+/// `hubbed`.
+fn accepted(hubbed: &Hubbed, at: Timestamp) -> String {
+    let row = LostRow {
+        change: Count::new(3).expect("a change"),
+        id: None,
+        shown: LossMark::of(b"what is left of it"),
+    };
+    let event = Event::new(EventFields {
+        id: EventId::new(at, [0x7A; RANDOM_BYTES]),
+        at,
+        node: hubbed.hub.installation.node,
+        source: Source::Hive,
+        run: None,
+        agent: None,
+        session: None,
+        turn: None,
+        actor: Some(Actor::Person {
+            person: PersonId::new(Timestamp::MIN, [0x7B; RANDOM_BYTES]),
+        }),
+        data: Data::LogLossAccepted(LossAccepted {
+            rows: vec![row],
+            indexes: None,
+        }),
+    })
+    .expect("an event");
+    serde_json::to_string(&event).expect("a text")
+}
+
+/// What the store gives in the place of the row that held an answer of the person.
+const A_LOST_ANSWER: &str = r#"{"row_damaged":{"change":3,"why":"its text is no JSON"},"id":"01b8dcb4-2238-7a58-92da-b52002710287","at":"2030-01-07T10:00:00.000Z","source":"hive","kind":"needs_you.answered","version":1}"#;
+
+/// The person answered an item against what is recommended, and the log lost that answer, so the item is open again. Once
+/// they accept what is lost, nothing holds the rules any more. The one that takes the recommendation would say the
+/// contrary of what they said, at the next tick. So whatever was raised before their word waits for them alone, no surface
+/// says that a rule will answer it, and it is so after a start as well, by the log. What is raised after the
+/// word is taken as ever.
+#[test]
+fn what_was_raised_before_the_person_accepted_a_loss_is_answered_by_them_alone() {
+    let rules = || in_force(vec![after_half_an_hour(Scope::Everywhere)], &[]);
+    let (mut hubbed, clock) = hubbed(true, None);
+    hubbed.hub.put_in_force(Arc::new(rules()));
+    let many = Arc::new(AtomicU64::new(1));
+    let lost = {
+        let many = Arc::clone(&many);
+        Lost::counted(move || many.load(Ordering::SeqCst))
+    };
+    let _ = (hubbed.hub).counts_lost(lost, &steered::Here::of(Path::new("no-such-home")));
+    hubbed.hub.steers();
+    let (before, first) = recommending(&hubbed, &clock, None, None);
+    let mut texts = launched(before);
+    texts.push(A_LOST_ANSWER.to_owned());
+    clock.advance(ms(8 * 60 * 60_000));
+    texts.push(accepted(&hubbed, clock.now()));
+    hubbed.hub.grow(texts.clone()).expect("the log grows");
+    many.store(0, Ordering::SeqCst);
+
+    // What the list of the items says of the rule that takes each.
+    let taken_by = |hubbed: &mut Hubbed| -> Vec<(Value, bool)> {
+        let token = hubbed.token.clone();
+        let answer = hubbed.ask("GET", "/v1/inbox", &token, &[], b"");
+        let list: Value = serde_json::from_slice(&answer.body).expect("JSON");
+        let items = list["items"].as_array().expect("a list").iter();
+        let of = |item: &Value| (item["item"].clone(), item["rule_takes"].is_object());
+        items.map(of).collect()
+    };
+    let id = |item: NeedsYouId| serde_json::to_value(item).expect("an id");
+    let holds = |hubbed: &mut Hubbed, clock: &SimulatedClock, when: &str| {
+        assert_eq!(taken_by(hubbed), [(id(first), false)], "{when}");
+        clock.advance(ms(8 * 60 * 60_000));
+        assert!(hubbed.hub.fall_due().is_none(), "{when}");
+        assert_eq!(stands(hubbed, first), State::Open, "{when}");
+    };
+    holds(&mut hubbed, &clock, "after the word");
+    let started = clock.now();
+    let (mut again, clock) = hubbed_later(ms(24 * 60 * 60_000), texts, rules());
+    assert!(clock.now() > started);
+    holds(&mut again, &clock, "after a start");
+
+    let (after, second) = recommending_as(NeedsYouKind::Question {}, &again, &clock, None, None, 7);
+    again.hub.grow(vec![after]).expect("the log grows");
+    assert_eq!(
+        taken_by(&mut again),
+        [(id(first), false), (id(second), true)]
+    );
+    clock.advance(ms(31 * 60_000));
+    ticks(&mut again);
+    assert_eq!(stands(&again, first), State::Open);
+    assert!(matches!(stands(&again, second), State::Taken(_)));
+}
+
+/// Whether an item was raised before the person accepted lost events is what the order of the log says, and no time says it:
+/// the clock of the machine may be set back or ahead between the two, and a hook dates a raise by its own. Of several words
+/// the last one in the log decides. A start holds nothing else of it.
+#[test]
+fn the_order_of_the_log_says_what_was_raised_before_the_word() {
+    let of = |minutes: i64| {
+        Timestamp::from_unix_millis(i64::try_from(T0).expect("a time") + minutes * 60_000)
+    };
+    // When the item was raised, how many of the words stand before that in the log, when the words were said, and whether a
+    // rule takes the item.
+    for (what, raised, first, words, taken) in [
+        ("an hour before", 60, 0, &[120][..], false),
+        ("in the same moment", 60, 0, &[60], false),
+        ("the clock was set back", 60, 0, &[50], false),
+        ("after it in the same moment", 60, 1, &[60], true),
+        ("after it, and dated back", 60, 1, &[120], true),
+        ("the clock was set back after it", 60, 1, &[70], true),
+        (
+            "before two words, the last with a clock behind",
+            120,
+            0,
+            &[180, 60],
+            false,
+        ),
+        (
+            "before two words, both with a clock behind",
+            120,
+            0,
+            &[60, 30],
+            false,
+        ),
+        ("between two words", 120, 1, &[60, 180], false),
+        ("between two, the clock set back", 120, 1, &[60, 30], false),
+        ("after two words", 120, 2, &[60, 180], true),
+    ] {
+        let rules = in_force(vec![after_half_an_hour(Scope::Everywhere)], &[]);
+        let (hubbed, clock) = hubbed(true, None);
+        clock.advance(ms(raised * 60_000));
+        let (raise, item) = recommending(&hubbed, &clock, None, None);
+        let words = (1..).zip(words).map(|(number, minutes)| {
+            let word = accepted(&hubbed, of(*minutes).expect("a time"));
+            let mut word: Value = serde_json::from_str(&word).expect("JSON");
+            word["data"]["rows"][0]["change"] = Value::from(number);
+            word.to_string()
+        });
+        let words: Vec<String> = words.collect();
+        let (before, after) = words.split_at(first);
+        let mut texts = launched(raise);
+        texts.extend_from_slice(after);
+        let at = texts.len() - 1 - after.len();
+        texts.splice(at..at, before.iter().cloned());
+        let (mut again, clock) = hubbed_later(ms(24 * 60 * 60_000), texts, rules);
+        clock.advance(ms(8 * 60 * 60_000));
+        if let Some(waiting) = again.hub.fall_due() {
+            again.hub.fell_due(waiting.kept_now());
+        }
+        let state = stands(&again, item);
+        assert_eq!(matches!(state, State::Taken(_)), taken, "{what}: {state:?}");
+        // One whose raise the log does not hold has no place in it that comes after the words.
+        let unraised = NeedsYouId::new(Timestamp::MIN, [0x77; RANDOM_BYTES]);
+        assert!(again.hub.accepted.is_the_persons_alone(unraised), "{what}");
+        let none = AcceptedLosses::default();
+        assert!(!none.is_the_persons_alone(unraised), "without a word");
+    }
+}
+
+/// The log holds an item as raised a second time after the word. The answer that the person gave to the first raise may be
+/// what it lost, so the first one counts, and no rule takes the item.
+#[test]
+fn an_item_that_is_raised_again_after_the_word_stays_the_persons() {
+    let (hubbed, clock) = hubbed(true, None);
+    let (raise, item) = recommending(&hubbed, &clock, None, None);
+    let mut again: Value = serde_json::from_str(&raise).expect("JSON");
+    let id = EventId::new(clock.now(), [0x7C; RANDOM_BYTES]);
+    again["id"] = serde_json::to_value(id).expect("an id");
+    let mut texts = launched(raise);
+    texts.push(A_LOST_ANSWER.to_owned());
+    texts.push(accepted(&hubbed, clock.now()));
+    texts.push(again.to_string());
+    let rules = in_force(vec![after_half_an_hour(Scope::Everywhere)], &[]);
+    let (mut later, clock) = hubbed_later(ms(24 * 60 * 60_000), texts, rules);
+    clock.advance(ms(8 * 60 * 60_000));
+    assert!(later.hub.fall_due().is_none());
+    assert_eq!(stands(&later, item), State::Open);
+}
+
 /// A rule goes by what was read for the tick, and the answer of a hook waits for its job, so the job of a hook leaves what a
 /// rule takes to the tick.
 #[test]
@@ -1667,6 +1848,7 @@ fn a_sender_that_does_not_read_is_refused_while_a_session_with_more_rights_runs(
             (prompts.as_str(), 422, &page),
             ("/v1/project-moves", 422, &token),
             ("/v1/project-moves", 422, &page),
+            ("/v1/unknown-events/accept", 422, &token),
             ("/v1/codes", 403, &token),
             ("/v1/open", 403, &token),
         ] {
@@ -2528,6 +2710,7 @@ fn every_question_of_whose_a_request_is_asks_the_records_of_the_keepers() {
         ("POST", "/v1/inbox/rules/confirm".to_owned()),
         ("POST", "/v1/sessions".to_owned()),
         ("POST", "/v1/budgets".to_owned()),
+        ("POST", "/v1/unknown-events/accept".to_owned()),
         ("POST", format!("/v1/sessions/{another}/interrupt")),
         ("POST", format!("/v1/sessions/{another}/stop")),
         ("POST", format!("/v1/sessions/{another}/prompt")),

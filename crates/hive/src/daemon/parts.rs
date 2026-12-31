@@ -204,6 +204,7 @@ pub fn serves() -> Vec<Box<dyn Serve>> {
         Box::new(super::inbox::serve::InboxServe),
         Box::new(super::placing::setting::BudgetsServe),
         Box::new(super::defined::moves::MovesServe),
+        Box::new(super::placing::accepted::UnknownEventsServe),
     ]
 }
 

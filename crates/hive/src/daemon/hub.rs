@@ -263,6 +263,7 @@ use hive_store::projections::tree::activity::{Activity, Online};
 use hive_store::projections::tree::decisions::Decisions;
 use hive_store::sqlite::Durability;
 use hive_store::sqlite::SqliteReader;
+use hive_store::sqlite::damaged::DamagedRows;
 use tokio::sync::{Notify, oneshot};
 
 use self::fold::line::{self, Done};
@@ -314,6 +315,7 @@ use super::opened::Used;
 use super::parts::{Serve, Stands};
 use super::paths::{Own, installation_only};
 use super::picture::{NotRead, Picture, Reported, Unread};
+use super::placing::accepted::{AcceptedLosses, Losses, MakesAnew};
 use super::placing::desk::{Desk, Went};
 use super::placing::files::{self, Grounds};
 use super::placing::item::Met;
@@ -649,6 +651,10 @@ pub struct Hub<S: Store> {
     /// The standing rules of the inbox in force, and since when they stand (`inbox.rs`, The standing
     /// rules).
     standing: items::Standing,
+    /// The lost events that the person accepted, by the log, and the damaged rows beside them, once the start
+    /// counts these (`placing/accepted.rs`).
+    accepted: AcceptedLosses,
+    losses: Losses,
     /// What the files declare of them, held against what the person confirmed
     /// (`inbox/confirmed.rs`), which gives those in force, and what came since that comparison.
     confirming: confirmed::Comparisons,
@@ -2653,7 +2659,8 @@ where
             &parts.entropy,
         );
         let priced = given.prices.unwrap_or_else(no_prices);
-        let followers = followed(&parts.installation.zone, Some(priced.clone()));
+        let accepted = AcceptedLosses::default();
+        let followers = followed(&parts.installation.zone, Some(priced.clone()), &accepted);
         let taken = Arc::new(Mutex::new(Taken::in_memory(parts.clock.now())));
         let watch = Watched::default().saying(&parts.diagnostics);
         let started = parts.clock.now();
@@ -2759,7 +2766,13 @@ where
             asks_within: ASK_MOST,
             #[cfg(test)]
             pauses: None,
-            standing: items::Standing::new(Arc::clone(confirming.in_force()), started),
+            standing: items::Standing::new(
+                Arc::clone(confirming.in_force()),
+                accepted.clone(),
+                started,
+            ),
+            losses: Losses::new(DamagedRows::default(), accepted.clone()),
+            accepted,
             confirming: confirmed::Comparisons::new(confirming),
             waits: None,
             stops: None,
@@ -2788,7 +2801,8 @@ where
         }
         hub.catch_up_under_the_lock();
         // Nobody saw an item while the log was read, so the rules stand from here on.
-        hub.standing = items::Standing::new(hub.standing.rules(), hub.clock.now());
+        let (rules, accepted) = (hub.standing.rules(), hub.accepted.clone());
+        hub.standing = items::Standing::new(rules, accepted, hub.clock.now());
         // The writer sees what the projections read, before the first job (the module doc).
         let seed = hub.fold.as_ref().map(|fold| fold.seed.clone());
         let seeded = Viewed::of(&hub.projections(), seed);
@@ -3419,7 +3433,7 @@ where
             .get::<Cost>()
             .is_some_and(|cost| *cost.prices() == prices);
         (!same).then(|| Rebuild {
-            followers: followed(&self.installation.zone, Some(prices)),
+            followers: followed(&self.installation.zone, Some(prices), &self.accepted),
             reader: Arc::clone(&self.apart),
         })
     }
@@ -3491,7 +3505,11 @@ where
             return None;
         }
         Some(Rebuild {
-            followers: followed(&self.installation.zone, Some(self.priced.clone())),
+            followers: followed(
+                &self.installation.zone,
+                Some(self.priced.clone()),
+                &self.accepted,
+            ),
             reader: Arc::clone(&self.apart),
         })
     }
@@ -3919,6 +3937,18 @@ where
             .ok()?;
         self.shadow_due = false;
         Some(waiting)
+    }
+
+    /// The lost events of the log, whose damaged rows `damaged` counts, beside those that the person accepted by the
+    /// log. The routes of the person's word read them from here on (`placing/accepted.rs`).
+    pub fn losses(&mut self, damaged: DamagedRows) -> Losses {
+        self.losses = Losses::new(damaged, self.accepted.clone());
+        self.losses.clone()
+    }
+
+    /// Has the word of the person begin the job that `starts` ([`MakesAnew`]).
+    pub fn makes_anew(&mut self, starts: MakesAnew) {
+        self.losses = self.losses.clone().making_anew(starts);
     }
 
     /// Has nothing go on by itself while `lost` says that events of the log are lost (`placing/lost.rs`): no standing
@@ -4725,6 +4755,7 @@ where
                             },
                         ),
                     },
+                    losses: &self.losses,
                 },
             );
             let asks = looking.map(RowsOfCall::missed).unwrap_or_default();
@@ -5625,6 +5656,9 @@ where
                 }
                 // The person sees to all of them at once, and is not sent back for the next one.
                 NotThePersons::SteerUnheld(_) => sender::steer_unheld(&unheld, self.learns()),
+                NotThePersons::ConfirmsUnheld(Confirms::Losses, _) => {
+                    sender::losses_unheld(&unheld, self.learns())
+                }
                 // No session asked it, and each of them may have written the entry.
                 NotThePersons::AskerUnheld(_) if self.is_about_any_session(&persons) => {
                     sender::allowed_unheld(&unheld, self.learns())
@@ -5745,12 +5779,16 @@ where
     /// one that may have sent it ([`Hub::may_have_sent_it`]), and so for the decision of a proposal, for a budget
     /// each of those whose work it holds or may hold ([`Hub::held_by`]), and for a confirmation every live one, since any of them may
     /// have written the files that it is about. So it is for a turn of the setting steer that turns it on,
-    /// which any of them may have sent. `None` where it is for the budget of a place
-    /// that nothing in the log or in the files names (`placing/setting.rs`).
+    /// which any of them may have sent. A yes to lost events is about none of them while nothing waits for one.
+    /// `None` where it is for the budget of a place that nothing in the log or in the files names (`placing/setting.rs`).
     fn about(&self, persons: Persons) -> Option<Vec<SessionId>> {
         if let Persons::Budget(place) = persons {
             // The route refuses a body that does not read, whoever sent it.
             return place.map_or(Some(Vec::new()), |place| self.held_by(place));
+        }
+        if persons == Persons::Confirms(Confirms::Losses) && self.losses.listed().held == 0 {
+            // Nothing waits for the word, so no list is there that it could name: the route refuses it, whoever sent it.
+            return Some(Vec::new());
         }
         if persons.judged_as_a_start() {
             return Some(self.may_have_sent_it());
@@ -5959,8 +5997,8 @@ where
     /// What of that which only the person does or reads `passed` asks for, or `None` for any other request.
     /// While the setting steer is off, an answer, a confirmation of the standing rules, a prompt and the
     /// other commands on a session do nothing, and nobody is asked about them. The way to a page, the
-    /// reads of [`Hub::is_the_persons`], the command that sets a budget and the decision of a proposal stand
-    /// without it, and so does the question. So does the turn of the setting itself, which is no command of the contract but a path of the
+    /// reads of [`Hub::is_the_persons`], the command that sets a budget, the decision of a proposal and the yes to lost
+    /// events stand without it, and so does the question. So does the turn of the setting itself, which is no command of the contract but a path of the
     /// daemon. The place of the budget stands in the `body` of the request, and nobody is told of it before that
     /// was read.
     ///
@@ -5995,6 +6033,7 @@ where
                     .map(|session| Persons::Command(Commanded::Stop(session))),
                 "inbox.rules.confirm" if steer => Some(Persons::Confirms(Confirms::Rules)),
                 "project-moves.confirm" if steer => Some(Persons::Confirms(Confirms::Moves)),
+                "unknown-events.accept" => Some(Persons::Confirms(Confirms::Losses)),
                 "budgets.set" => {
                     let body = body.and_then(|body| read_body::<BudgetBody>(body).ok());
                     Some(Persons::Budget(body.map(|body| body.place)))
@@ -8985,12 +9024,13 @@ fn no_prices() -> PriceTable {
 /// of a placement, cost, time, limits and tasks, the ledger of shadow mode (block B19), the
 /// findings that the analyser recorded (block B20), what stands open in each session and the ends
 /// of its turns, and those of the scheduler (`scheduler::follow`): the book of the timers and what
-/// its jobs read, the secrets that wait to be rotated (`to_rotate.rs`), and what passed unchecked and was
-/// not searched (`unsearched.rs`). Cost counts its days in the zone of the installation, or in UTC where
+/// its jobs read, the secrets that wait to be rotated (`to_rotate.rs`), what passed unchecked and was
+/// not searched (`unsearched.rs`), and the lost events that the person accepted, which every copy keeps in
+/// `accepted`. Cost counts its days in the zone of the installation, or in UTC where
 /// that is no zone it knows, and prices with `prices`, or with a table that prices nothing where there is
 /// none: every request stays unpriced. Those that the fold forgets by group are added as parted,
 /// and the others hold what they took (`fold.rs`).
-fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
+fn followed(zone: &str, prices: Option<PriceTable>, accepted: &AcceptedLosses) -> Followers {
     let zone = Zone::named(zone).unwrap_or_else(|_| Zone::utc());
     let prices = prices.unwrap_or_else(no_prices);
     let mut followers = Followers::new();
@@ -9011,6 +9051,7 @@ fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
         followers.add(Moved::default())?;
         followers.add(allowed::Allowances::default())?;
         followers.add(ToRotate::default())?;
+        followers.add(accepted.clone())?;
         followers.add(Unsearched::default())?;
         scheduler::follow(&mut followers)
     })();
@@ -9827,6 +9868,7 @@ pub(crate) mod testing {
     use super::{Hub, Outstanding, Parts, Request, Unended};
     use crate::daemon::diagnostics::Diagnostics;
     use crate::daemon::keep::{Busy, Keeper};
+    use crate::daemon::placing::accepted::AcceptedLosses;
 
     /// The port of the daemon of a test.
     pub(crate) const PORT: u16 = 4317;
@@ -10024,8 +10066,11 @@ pub(crate) mod testing {
         /// against their tree, as at a start.
         pub(crate) fn unended(&self) -> [Unended; 2] {
             let kept = super::one_of::<Unended>(&self.hub.projections()).clone();
-            let mut followers =
-                super::followed(&self.hub.installation.zone, Some(self.hub.priced.clone()));
+            let mut followers = super::followed(
+                &self.hub.installation.zone,
+                Some(self.hub.priced.clone()),
+                &AcceptedLosses::default(),
+            );
             followers
                 .rebuild(&self.hub.reader)
                 .expect("the store reads");

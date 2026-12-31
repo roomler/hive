@@ -170,6 +170,7 @@ use super::inbox::uninterrupted::NotInterrupted;
 use super::inbox::unstopped::{NotStopped, Still};
 use super::live::OwnReader;
 use super::parts::Serve;
+use super::placing::accepted::Losses;
 use super::placing::laid::{Looked, Looks};
 use super::placing::launch::{Became, ToPlace};
 use super::placing::runs::Runs;
@@ -213,6 +214,8 @@ pub struct Serving<'a> {
     pub inbox: Shown<'a>,
     /// What the command that sets a budget reads beside it (`placing/setting.rs`).
     pub budgets: setting::Shown<'a>,
+    /// The lost events of the log, and which of them the person accepted (`placing/accepted.rs`).
+    pub losses: &'a Losses,
 }
 
 /// What a served resource answers a request with.

@@ -281,6 +281,9 @@ pub enum Confirms {
     Rules,
     /// That a project moved or is gone (`defined/moves.rs`).
     Moves,
+    /// That the person knows of the events that the log lost (`placing/accepted.rs`). No file says it. But any live
+    /// session may have sent the yes, so it is asked for as a confirmation is.
+    Losses,
 }
 
 impl Confirms {
@@ -289,6 +292,7 @@ impl Confirms {
         match self {
             Self::Rules => "the standing rules",
             Self::Moves => "where a project stands",
+            Self::Losses => "what is lost of the log",
         }
     }
 
@@ -296,7 +300,7 @@ impl Confirms {
     fn or_the_page(self) -> &'static str {
         match self {
             Self::Rules => ", or in the web UI, which hive open opens there",
-            Self::Moves => "",
+            Self::Moves | Self::Losses => "",
         }
     }
 }
@@ -606,7 +610,9 @@ fn bare(asked: Persons) -> Problem {
             "confirmation",
             format!("Confirm the rules {terminal}, or in the web UI, {OPENS} there"),
         ),
-        Persons::Confirms(Confirms::Moves) => ("confirmation", format!("Confirm it {terminal}")),
+        Persons::Confirms(Confirms::Moves | Confirms::Losses) => {
+            ("confirmation", format!("Confirm it {terminal}"))
+        }
         Persons::Steer { .. } => ("turn of steer", format!("Send it {terminal}")),
         Persons::Prompt(_) => (
             "prompt",
@@ -741,7 +747,7 @@ impl NotThePersons {
                 ErrorCode::CommandRefused,
                 match of {
                     Confirms::Rules => "The system names no process that sent the confirmation, so it may be a session's: confirm the rules in the web UI, which hive open opens.",
-                    Confirms::Moves => "The system names no process that sent the confirmation, so it may be a session's: confirm it once no session runs.",
+                    Confirms::Moves | Confirms::Losses => "The system names no process that sent the confirmation, so it may be a session's: confirm it once no session runs.",
                 }
                 .to_owned(),
             ),
@@ -752,7 +758,7 @@ impl NotThePersons {
                     of.what(),
                     match of {
                         Confirms::Rules => "confirm them in the web UI, which hive open opens",
-                        Confirms::Moves => "use that session once or end it, and confirm it then",
+                        Confirms::Moves | Confirms::Losses => "use that session once or end it, and confirm it then",
                     }
                 ),
             ),
@@ -1008,6 +1014,18 @@ pub fn steer_unheld(sessions: &[SessionId], learns: Learns) -> Problem {
         ErrorCode::CommandRefused,
         format!(
             "Only the person turns steer on, and the daemon does not know which process runs {which}, so this may come from there. hive sessions shows {shown} by the last characters of its id. {helps} One that Hive knew and whose window was closed goes within about two minutes."
+        ),
+    )
+}
+
+/// The refusal of a yes to lost events while the watch knows no process of any of `sessions`, the live sessions that are
+/// in the way and come to be known as `learns` says.
+pub fn losses_unheld(sessions: &[SessionId], learns: Learns) -> Problem {
+    let (which, shown, helps) = unheld(sessions, learns, "accept them again");
+    Problem::new(
+        ErrorCode::CommandRefused,
+        format!(
+            "Only the person accepts what is lost of the log, and the daemon does not know which process runs {which}, so this may come from there. hive sessions shows {shown} by the last characters of its id. {helps}"
         ),
     )
 }

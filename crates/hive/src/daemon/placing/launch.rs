@@ -609,7 +609,7 @@ impl Kind {
     pub const fn says(self) -> &'static str {
         match self {
             Self::Lost => {
-                "Hive launched nothing, since what some events of its log said is lost. The command hive db check names them."
+                "Hive launched nothing, since what some events of its log said is lost. The command hive db accept, at a terminal of yours, shows what is lost and what ends this."
             }
             Self::Folder => {
                 "Hive launched nothing, since its project has no folder here to launch in, or more than one."

@@ -1981,8 +1981,8 @@ where
 }
 
 /// The requests that the socket asks about are those for what only the person does or reads, told by
-/// their route alone: the way to a page, the command that sets a budget, the decision of a proposal and what is
-/// the person's to read whatever the setting steer says, and an answer, a confirmation and the commands on a
+/// their route alone: the way to a page, the command that sets a budget, the decision of a proposal, the yes to
+/// lost events and what is the person's to read whatever the setting steer says, and an answer, a confirmation and the commands on a
 /// session where they do something. The reads are held by `reads.rs`, but the one that the stand says is
 /// the person's.
 #[test]
@@ -1994,6 +1994,7 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
         "findings.list",
         "open.redeem",
         "proposals.decide",
+        "unknown-events.accept",
     ];
     let steered = [
         "agents.rotate",
@@ -2068,7 +2069,6 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
         "secrets.use",
         // The person's as well.
         "templates.confirm",
-        "unknown-events.accept",
     ];
     let mut posts: Vec<_> = (ROUTES.iter())
         .filter(|route| route.method != Method::Get)
@@ -2082,6 +2082,7 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
             "codes.make",
             "open.redeem",
             "proposals.decide",
+            "unknown-events.accept",
         ])
         .copied()
         .filter(in_the_contract)

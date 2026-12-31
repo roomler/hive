@@ -56,7 +56,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::sync::MutexGuard;
 use std::sync::atomic::AtomicUsize;
 
@@ -95,7 +95,7 @@ use crate::daemon::placing::launch::{
 };
 use crate::daemon::placing::learning::{Learning, Unlearned};
 use crate::daemon::placing::line::Lines;
-use crate::daemon::placing::lost::allowed;
+use crate::daemon::placing::lost::{Waits, allowed};
 use crate::daemon::placing::runs::Runs;
 use crate::daemon::placing::step::{self, EndedBy, Stood, Unplaced, Untested};
 use crate::daemon::placing::types::Types;
@@ -313,8 +313,8 @@ pub(super) struct Spawned {
     unknown: Cell<Vec<RuleName>>,
     /// The events of this job that say that a budget was reached, each with what of it is an estimate.
     reached: RefCell<Vec<(Event, Option<item::Estimated>)>>,
-    /// The call about which this job asks the person since so many events of the log are lost, with its session.
-    asks: Cell<Option<(SessionId, ExternalId, NonZeroU64)>>,
+    /// The call about which this job asks the person since these events of the log are lost, with its session.
+    asks: Cell<Option<(SessionId, ExternalId, Waits)>>,
 }
 
 impl Spawned {
@@ -407,7 +407,7 @@ impl Spawned {
     pub(super) fn asks_the_person(&self, decided: &mut Decided, observed: &[Event]) {
         let desk = &self.placing.desk;
         let ask = &decided.ask;
-        let Some((session, events)) = ask.session.zip(desk.lost().events()) else {
+        let Some((session, waits)) = ask.session.zip(desk.lost().waits()) else {
             return;
         };
         // The harness asks for the permission of the call after that, and gets no second question.
@@ -415,7 +415,7 @@ impl Spawned {
             return;
         }
         let log = self.taken.log.as_ref();
-        let before = desk.asked_of(session, events);
+        let before = desk.asked_of(session, waits);
         if before.iter().any(|call| allowed(log, session, call)) {
             return;
         }
@@ -423,14 +423,12 @@ impl Spawned {
         let (Asked::Answered(answer) | Asked::Unreached { answer, .. }) = &mut decided.asked;
         // That nothing holds the worker is said to the coordinator, and the person has to know it as well.
         let unheld = answer.context.iter();
-        let unheld: Vec<String> = unheld
-            .filter(|words| step::names_nothing(words))
-            .cloned()
-            .collect();
-        let asked = lost::asks(answer, can, events, &unheld);
+        let unheld = unheld.filter(|words| step::names_nothing(words)).cloned();
+        let more: Vec<String> = waits.apart().into_iter().chain(unheld).collect();
+        let asked = lost::asks(answer, can, waits.told().into(), &more);
         if let Go::Held { .. } = &answer.go {
             let call = step::called(observed);
-            self.asks.set(call.map(|call| (session, call, events)));
+            self.asks.set(call.map(|call| (session, call, waits)));
         }
         if let (Some(asked), Go::Held { by, .. } | Go::Refused { by, .. }) = (asked, &answer.go) {
             let outcome = record::Outcome::Applied;
@@ -702,10 +700,14 @@ impl Spawned {
         let now = taken.clock.now();
         // Before anything else is asked: no place, no file and no level of the router changes it.
         let lost = self.placing.desk.lost();
-        if let Some(events) = lost.events()
+        if let Some(waits) = lost.waits()
             && asked.knows != lost.shown()
         {
-            return Ok(Became::refused_as(Kind::Lost, not_known(events)));
+            let mut no = not_known(waits.told().into());
+            if let Some(apart) = waits.apart() {
+                no.words = format!("{} {apart}", no.words);
+            }
+            return Ok(Became::refused_as(Kind::Lost, no));
         }
         let (folder, files) = match laid {
             Some(Laid::Read {
@@ -861,8 +863,8 @@ impl Spawned {
     ) -> Result<Vec<Event>, NotRecorded> {
         let answer = decided.map(|decided| decided.asked.answer());
         let holds = answer.is_some_and(|answer| matches!(answer.go, Go::Held { .. }));
-        if let Some((session, call, events)) = self.asks.take().filter(|_| holds) {
-            self.placing.desk.asked(session, call, events);
+        if let Some((session, call, waits)) = self.asks.take().filter(|_| holds) {
+            self.placing.desk.asked(session, call, waits);
         }
         let (laid, unknown) = (self.laid.take(), self.unknown.take());
         if !laid && unknown.is_empty() {
