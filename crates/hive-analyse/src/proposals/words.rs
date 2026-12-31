@@ -4,6 +4,7 @@
 //! is pinned whole since a mark in it could not be read safely, they say why.
 
 use hive_core::cost::Money;
+use hive_core::finding::ProposalId;
 
 use crate::detectors::facts::Gift;
 use crate::findings::Measure;
@@ -67,6 +68,16 @@ pub fn fault(opening: &Opening<'_>, fault: &Fault) -> String {
     let at = at.map_or_else(|| owner(opening, fault.owner), |at| place(opening, at));
     let at = capital(&at);
     format!("{at}: it {what}.{}", doubt.unwrap_or_default())
+}
+
+/// The message of the commit that accepting a proposal makes. It names the file and the proposal and says no
+/// more: a repository can be public, and what a finding says names projects of the person. By the proposal an
+/// acceptance that was stopped behind its commit knows it again.
+pub fn message(diff: &Diff, proposal: ProposalId) -> String {
+    format!(
+        "Mend {} as a person accepted it in Hive\n\nHive-Proposal: {proposal}\n",
+        diff.path
+    )
 }
 
 /// What is gone and what shows it.

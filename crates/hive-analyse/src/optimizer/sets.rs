@@ -6,7 +6,7 @@
 //! uses is told with what it costs. Nothing is proposed: which role needs what is not in the log.
 //!
 //! The memory of the daemon holds the runs of about a day, and a role is judged over more. So [`Sets`] is
-//! no projection that the daemon keeps: a pass makes one, folds the log into it and drops it.
+//! no projection that the daemon keeps: whoever asks makes one from the log ([`Sets::counted`]) and drops it.
 //!
 //! # A thing that was used is never told as unused
 //!
@@ -755,6 +755,8 @@ impl Projection for Sets {
         *self = Self::since(self.since);
     }
 }
+
+mod window;
 
 #[cfg(test)]
 mod tests;

@@ -37,6 +37,11 @@ fn accept(repo: &Repo, diff: &Offered) -> Result<Accepted, Refusal> {
     accept::accept(&repo.as_hive(), diff, None, MESSAGE, &Clean)
 }
 
+/// Whether it would be accepted, told without a write.
+fn look(repo: &Repo, diff: &Offered) -> Result<(), Refusal> {
+    accept::look(&repo.as_hive(), diff, None, MESSAGE, &Clean)
+}
+
 /// The objects that a diff names, and the diff.
 fn apart(offered: &Offered) -> (Diff, diff::Objects) {
     let diff = offered.diff().clone();
@@ -69,9 +74,15 @@ fn state(repo: &Repo) -> (String, String, String, Vec<u8>) {
     )
 }
 
-/// Holds that the diff is refused for a reason and that nothing changed.
+/// Holds that the diff is refused for a reason and that nothing changed. The look before it says the same, but
+/// for what only a write meets.
 fn refused(repo: &Repo, diff: &Offered, why: &Refusal) {
     let before = state(repo);
+    let looked = look(repo, diff);
+    if !matches!(why, Refusal::Busy | Refusal::NotWritten(_)) {
+        assert_eq!(looked.as_ref().err(), Some(why), "the look: {looked:?}");
+    }
+    assert_eq!(state(repo), before, "the look changed something");
     let answer = accept(repo, diff);
     assert_eq!(answer.as_ref().err(), Some(why), "{answer:?}");
     assert!(!why.to_string().is_empty());
@@ -83,6 +94,9 @@ fn refused(repo: &Repo, diff: &Offered, why: &Refusal) {
 /// Accepts the diff and holds the commit to it, by git's own reading of the diff.
 fn accepted(repo: &Repo, diff: &Offered) -> String {
     let parent = repo.git(&["rev-parse", "HEAD"]);
+    let before = state(repo);
+    assert_eq!(look(repo, diff), Ok(()));
+    assert_eq!(state(repo), before, "the look changed something");
     let made = accept(repo, diff).unwrap_or_else(|why| panic!("{why}"));
     assert!(made.whole);
     assert!(
@@ -600,6 +614,7 @@ fn a_killed_acceptance_is_finished_by_the_next() {
         if steps > 2 {
             commit_beside(&repo, &new_file);
         }
+        assert_eq!(look(&repo, &diff), Ok(()), "{steps}");
         let made = accept(&repo, &diff).unwrap_or_else(|why| panic!("{steps}: {why}"));
         assert!(made.whole, "{steps}");
         assert_eq!(repo.git(&["rev-parse", "HEAD"]).trim(), made.commit);

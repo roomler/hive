@@ -53,6 +53,7 @@ use hive_core::id::ExternalId;
 use hive_store::contract::Sanitizer;
 
 use super::diff::{self, Diff};
+use super::kept::{Now, Unsaid};
 use super::rails::{Refused, passed_through};
 use crate::optimizer::git::{Git, GitError};
 use crate::optimizer::objects::{Change, Entry, Objects};
@@ -277,6 +278,31 @@ pub fn offer(git: &Git, diff: &Diff, sanitizer: &dyn Sanitizer) -> Result<Offere
     }))
 }
 
+/// Whether [`accept`] would make the commit as things stand, by all that can be told without a write: it gives
+/// what would refuse it. Between the two somebody can still change the file, the branch or the index, so
+/// [`accept`] asks all of it again.
+pub fn look(
+    git: &Git,
+    offered: &Offered,
+    repository: Option<&ExternalId>,
+    message: &str,
+    sanitizer: &dyn Sanitizer,
+) -> Result<(), Refusal> {
+    let (diff, objects) = (offered.diff(), offered.objects()?);
+    let held = fits(git, offered, repository)?;
+    if held.object == objects.is && objects.is != objects.was {
+        return made_of(git, offered, message, &held).map(drop);
+    }
+    let after = passed_through(&held.text, diff, sanitizer).map_err(refused)?;
+    let is = git.bytes(&["hash-object", "--stdin"], after.as_bytes())?;
+    if text_of(&is) != objects.is {
+        return Err(Refusal::NotTheDiff);
+    }
+    is_as_held(git, &diff.path, &held)?;
+    // An acceptance that was stopped behind the write left the file as it is to be.
+    copy(git, &diff.path, &held.text, Some(&after)).map(drop)
+}
+
 /// Makes the commit of a diff that was offered, which a person accepted, with a message. Accepted a
 /// second time, it gives the commit that was made.
 ///
@@ -293,29 +319,9 @@ pub fn accept(
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let (diff, objects) = (offered.diff(), offered.objects()?);
     let path = &*diff.path;
-    asks_nothing(git)?;
-    let held = held(git, path)?;
-    // Asked of the commit that the new one stands on. Another repository does not hold it, so nothing is
-    // committed there where the folder is exchanged for it later.
-    if let Some(named) = repository
-        && (git.first_commit_of(&held.head)?).is_some_and(|this| this != *named)
-    {
-        return Err(Refusal::OtherRepository);
-    }
-    if held.branch != objects.branch {
-        return Err(Refusal::OtherBranch {
-            shown: objects.branch.clone(),
-            now: held.branch,
-        });
-    }
-    if held.mode != objects.mode {
-        return Err(Refusal::ChangedSince);
-    }
+    let held = fits(git, offered, repository)?;
     if held.object == objects.is && objects.is != objects.was {
         return finish(git, offered, message, held);
-    }
-    if held.object != objects.was {
-        return Err(Refusal::ChangedSince);
     }
     let after = passed_through(&held.text, diff, sanitizer).map_err(refused)?;
     let made = git.bytes(&["hash-object", "-w", "--stdin"], after.as_bytes())?;
@@ -371,6 +377,31 @@ pub fn accept(
     })
 }
 
+/// What the last commit holds of the file, where a diff that was offered fits it or made it, on its branch, in
+/// its repository, and where the repository asks nothing of a commit that Hive does not do.
+fn fits(git: &Git, offered: &Offered, repository: Option<&ExternalId>) -> Result<Held, Refusal> {
+    let objects = offered.objects()?;
+    asks_nothing(git)?;
+    let held = held(git, &offered.diff().path)?;
+    // Asked of the commit that the new one stands on. Another repository does not hold it, so nothing is
+    // committed there where the folder is exchanged for it later.
+    if let Some(named) = repository
+        && (git.first_commit_of(&held.head)?).is_some_and(|this| this != *named)
+    {
+        return Err(Refusal::OtherRepository);
+    }
+    if held.branch != objects.branch {
+        return Err(Refusal::OtherBranch {
+            shown: objects.branch.clone(),
+            now: held.branch,
+        });
+    }
+    if held.mode != objects.mode || (held.object != objects.was && held.object != objects.is) {
+        return Err(Refusal::ChangedSince);
+    }
+    Ok(held)
+}
+
 /// Why a change is refused that does not pass the rails. One that does not fit the file is of another
 /// version of it.
 fn refused(why: Refused) -> Refusal {
@@ -380,12 +411,12 @@ fn refused(why: Refused) -> Refusal {
     }
 }
 
-/// Goes on where an acceptance was stopped after the branch had moved: the last commit that changed the
-/// file is the one of this diff, by what it changed and by its message.
-fn finish(git: &Git, offered: &Offered, message: &str, held: Held) -> Result<Accepted, Refusal> {
-    let (path, objects) = (&*offered.diff().path, offered.objects()?);
+/// The commit that an acceptance of this diff made before it was stopped: the last one that changed the file,
+/// by what it changed and by its message.
+fn made_of(git: &Git, offered: &Offered, message: &str, held: &Held) -> Result<String, Refusal> {
+    let path = &*offered.diff().path;
     let literal = format!(":(top,literal){path}");
-    let commit = git.line(&["rev-list", "-1", "HEAD", "--", &literal])?;
+    let commit = git.line(&["rev-list", "-1", &held.head, "--", &literal])?;
     let parents = git.line(&["rev-list", "-1", "--parents", &commit, "--"])?;
     let parent = parents.split(' ').nth(1).ok_or(Refusal::ChangedSince)?;
     let said = text_of(&git.bytes(&["cat-file", "commit", &commit], b"")?);
@@ -393,6 +424,13 @@ fn finish(git: &Git, offered: &Offered, message: &str, held: Held) -> Result<Acc
     if said.trim_end() != message.trim_end() || !is_the_diff(git, parent, &commit, offered) {
         return Err(Refusal::ChangedSince);
     }
+    Ok(commit)
+}
+
+/// Goes on where an acceptance was stopped after the branch had moved ([`made_of`]).
+fn finish(git: &Git, offered: &Offered, message: &str, held: Held) -> Result<Accepted, Refusal> {
+    let (path, objects) = (&*offered.diff().path, offered.objects()?);
+    let commit = made_of(git, offered, message, &held)?;
     // Its own lock is made again, byte for byte, and becomes the index. Where there is none, the index
     // was written already, or the person took the lock away.
     let index = match entry_of(git, path)? {
@@ -572,6 +610,41 @@ impl Drop for Index {
     }
 }
 
+/// How a file stands in the last commit of a checkout, by which it is told whether a proposal that waits
+/// fits it still. `None` where that commit holds no such file, and where no branch is checked out. What only
+/// stands in the way for a while, as a merge that is not finished, is asked for when it is accepted.
+///
+/// # Errors
+///
+/// Where git gave no answer.
+pub fn now(git: &Git, path: &str) -> Result<Option<Now>, Unsaid> {
+    let read = || -> Result<Option<Now>, GitError> {
+        let Some(branch) = answer(git, &["symbolic-ref", "-q", "HEAD"])? else {
+            return Ok(None);
+        };
+        let Some(head) = answer(git, &["rev-parse", "-q", "--verify", "HEAD^{commit}"])? else {
+            return Ok(None);
+        };
+        let entry = entry_at(git, &head, path)?;
+        Ok(entry.map(|(_, object)| Now {
+            version: object,
+            branch: Some(branch),
+        }))
+    };
+    read().map_err(|_| Unsaid)
+}
+
+/// The mode and the object of a file in a commit, `None` where that holds nothing at its path.
+fn entry_at(git: &Git, commit: &str, path: &str) -> Result<Option<(String, String)>, GitError> {
+    let listed = git.parts(&["ls-tree", "-z", "--full-tree", commit, "--", path])?;
+    Ok(listed.iter().find_map(|one| {
+        let (entry, name) = one.split_once('\t')?;
+        let mut parts = entry.split(' ');
+        let (mode, _, object) = (parts.next()?, parts.next()?, parts.next()?);
+        (name == path).then(|| (mode.to_owned(), object.to_owned()))
+    }))
+}
+
 /// What the last commit holds of the file, where nothing stands in the way of another one.
 fn held(git: &Git, path: &str) -> Result<Held, Refusal> {
     let branch = answer(git, &["symbolic-ref", "-q", "HEAD"])?.ok_or(Refusal::NoBranch)?;
@@ -603,23 +676,17 @@ fn held(git: &Git, path: &str) -> Result<Held, Refusal> {
         }
     }
 
-    let listed = git.parts(&["ls-tree", "-z", "--full-tree", &head, "--", path])?;
-    let entry = listed.iter().find_map(|one| {
-        let (entry, name) = one.split_once('\t')?;
-        (name == path).then(|| entry.split(' ').collect::<Vec<_>>())
-    });
-    let Some([mode, _, object]) = entry.as_deref() else {
-        return Err(Refusal::NotTracked);
-    };
-    if !matches!(*mode, "100644" | "100755") {
+    let entry = entry_at(git, &head, path)?;
+    let (mode, object) = entry.ok_or(Refusal::NotTracked)?;
+    if !matches!(&*mode, "100644" | "100755") {
         return Err(Refusal::NoPlainFile);
     }
-    let text = git.bytes(&["cat-file", "blob", object], b"")?;
+    let text = git.bytes(&["cat-file", "blob", &object], b"")?;
     Ok(Held {
         branch,
         head,
-        mode: (*mode).to_owned(),
-        object: (*object).to_owned(),
+        mode,
+        object,
         text: String::from_utf8(text).map_err(|_| Refusal::NoText)?,
     })
 }
