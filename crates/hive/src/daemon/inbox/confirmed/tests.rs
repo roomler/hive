@@ -8,6 +8,7 @@ use hive_store::contract::NoSanitizer;
 
 use super::*;
 use crate::daemon::inbox::{Behind, Standing};
+use crate::daemon::placing::accepted::AcceptedLosses;
 
 /// A rule that says yes, one that takes a recommendation and one that asks.
 const RULES: &str = r#"
@@ -161,7 +162,11 @@ fn what_the_person_was_shown_is_in_force_with_its_confirmation_and_nothing_has_t
 /// Whether the rule `tests` stands behind a yes that it gave after `given`, the confirmation of the log.
 fn behind(confirming: &Confirming, given: &Confirmation) -> Behind {
     let at = Timestamp::from_unix_millis(60_000).expect("a time");
-    let standing = Standing::new(Arc::clone(confirming.in_force()), at);
+    let standing = Standing::new(
+        Arc::clone(confirming.in_force()),
+        AcceptedLosses::default(),
+        at,
+    );
     let rule: RuleName = "tests".parse().expect("a name");
     standing.behind((&rule, None), at, Some(given))
 }

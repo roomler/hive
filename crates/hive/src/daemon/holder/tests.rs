@@ -2416,11 +2416,12 @@ mod system {
     }
 
     /// One of each kind of what only the person does or reads.
-    fn the_persons() -> [Persons; 8] {
+    fn the_persons() -> [Persons; 9] {
         let item = hive_core::needs::NeedsYouId::new(Timestamp::MIN, [7; RANDOM_BYTES]);
         [
             Persons::Item(item),
             Persons::Confirms(Confirms::Rules),
+            Persons::Confirms(Confirms::Losses),
             Persons::Prompt(session(2)),
             Persons::Command(Commanded::Launch),
             Persons::Command(Commanded::Stop(session(2))),

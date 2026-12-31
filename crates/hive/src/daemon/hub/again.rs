@@ -31,6 +31,7 @@ use super::{
     Activity, Cost, Decisions, Inbox, Limits, Outstanding, Recorded, ShadowLedger, Tasks, Time,
     Tree, Unended, Zone, follow_five, followed, no_prices, settled,
 };
+use crate::daemon::placing::accepted::AcceptedLosses;
 use crate::daemon::placing::budgets::Told;
 use crate::daemon::placing::kept::Moved;
 
@@ -199,7 +200,7 @@ fn store() -> MemoryStore {
 
 /// The projections of the daemon.
 fn projections() -> Followers {
-    followed("UTC", None)
+    followed("UTC", None, &AcceptedLosses::default())
 }
 
 /// Those of them that take an event that comes again in place or by its group in every form of the

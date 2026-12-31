@@ -2346,6 +2346,13 @@ fn while_an_event_of_the_log_is_lost_a_launch_without_a_yes_to_that_is_refused()
         assert_eq!(hive.launched(), [], "{level:?}: {RULES}");
         assert_eq!(hive.held(), 0, "{level:?}: {RULES}");
         assert_eq!(hive.played.events().len(), before, "{level:?}: {RULES}");
+        // What a damaged index only hides is said apart.
+        assert!(!text.contains("only hidden"), "{level:?}: {text}");
+        hive.played.desk.counts_lost(Lost::hiding(4, 2, 0));
+        let (status, text) = hive.launches(None);
+        assert_eq!(status, 422, "{level:?}: {text}");
+        let says = "2 of these are only hidden by a damaged index: nothing of them is lost";
+        assert!(text.contains(says), "{level:?}: {text}");
     }
 }
 

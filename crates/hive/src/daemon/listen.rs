@@ -526,6 +526,7 @@ use hive_api::server::{self, Answer, InstallationFacts};
 use hive_claude::adapter::{ClaudeCode, HARNESS};
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy, draw};
+use hive_core::event::log::LossAccepted;
 use hive_core::id::SessionId;
 use hive_core::time::Timestamp;
 use hive_orch::timers::drive::{Answer as JobAnswer, Outside};
@@ -571,6 +572,7 @@ use super::memory::GivesBack;
 use super::parts::{self, Part, Stands, With};
 use super::paths::Own;
 use super::picture::{self, EndsWith, Person, Picture, Reported};
+use super::placing::accepted::{Losses, MakesAnew};
 use super::placing::desk::Desk;
 use super::placing::laid::{self, Call, Laid, SoFar};
 use super::placing::lost::{self, Lost};
@@ -1108,10 +1110,15 @@ fn start_from(
             said.say(line);
         }
     }
-    // The whole log was read, so each of its rows that does not is counted (`placing/lost.rs`).
-    let lost = Lost::of(damaged.clone());
+    // The whole log was read, so each of its rows that does not is counted (`placing/lost.rs`), and what the person
+    // accepted of these holds no index back.
+    let losses = hub.losses(damaged);
+    if let Some(store) = hub.own_store() {
+        makes_accepted_anew(store, &losses, None, step, |line| said.say(line));
+    }
+    let lost = Lost::of(losses.clone());
     let off = hub.counts_lost(lost, &steered::Here::of(&config.home));
-    for line in lost::said(&damaged).into_iter().chain(off) {
+    for line in lost::said(&losses).into_iter().chain(off) {
         said.say(line);
     }
     begun.starting().says(Step::Readies);
@@ -1147,7 +1154,15 @@ fn start_from(
     }
     // The writer thread of the store takes the store from the hub, which writes through it from
     // here on (`keep.rs`).
-    closing.running = Some(hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS))?);
+    let mut writer = None;
+    closing.running = Some(hub.hand_over(|store| {
+        let (log, running) = Log::start(store, QUEUE_OF_JOBS)?;
+        writer = Some(log.clone());
+        Ok((log, running))
+    })?);
+    if let Some(writer) = writer {
+        hub.makes_anew(making_anew(writer, losses, said.clone()));
+    }
     // The writer of shadow mode decides once over the whole log, before the first hook (the module
     // doc of `router.rs`).
     if let Some(waiting) = hub.decide_shadow() {
@@ -1235,8 +1250,8 @@ fn rules_kept(
 /// whole file, each a step of the start of its own that `step` takes, so the start does it before anybody finds the
 /// daemon: beside the serving, each hook would wait for that write. Where it is not made, as while anything else of the log
 /// counts as damaged, where nobody can say whether an event is lost with it, on a full disk or where the file would not be
-/// whole with the new index, the store stays as it is, each read goes by the log itself, the start goes on, and nothing starts
-/// on its own (`placing/lost.rs`).
+/// whole with the new index, the store stays as it is, each read goes by the log itself, and the start goes on. What nothing
+/// waits for any more keeps no index from it, which [`makes_accepted_anew`] sees to.
 ///
 /// It says whether there was such an index, as what was read by it before is to be read once more then, made anew or
 /// not: from the read of the whole log on, a read by a kind goes by the table.
@@ -1264,10 +1279,73 @@ fn makes_indexes_anew(
     say(match made {
         Ok(()) => format!("hive daemon: made anew: {names}. No event of the log is lost with it"),
         Err(error) => format!(
-            "hive daemon: not made anew: {names}. The store stays as it was, and each event that the log holds is served. Each start looks at it again, and until it is made anew nothing starts on its own: {error}"
+            "hive daemon: not made anew: {names}. The store stays as it was, and each event that the log holds is served. Each start looks at it again: {error}"
         ),
     });
     true
+}
+
+/// Makes each index anew that still is not the one of the log, all of them at once, where nothing holds them back but what the
+/// person accepted, by the log and by a `word` that it holds since a moment (`placing/accepted.rs`). It is the same at a
+/// start and once the person said that word, and each says before and after what it does. Where something still waits for the
+/// person, it begins nothing, and says of an index that they accepted what that one waits for. Where it fails, the indexes
+/// hold nothing up all the same, as the reads go through the table, and each start tries it again. What this start tried
+/// already it does not try twice.
+fn makes_accepted_anew(
+    store: &mut SqliteStore,
+    losses: &Losses,
+    word: Option<&LossAccepted>,
+    step: impl Fn(Step),
+    mut say: impl FnMut(String),
+) {
+    if word.is_none() && store.damaged_rows().left_the_indexes() {
+        return;
+    }
+    let Some(accepted) = losses.lets_go(word) else {
+        if let Some(waits) = losses.waits_for_more(word) {
+            say(waits);
+        }
+        return;
+    };
+    let indexes = store.damaged_rows().indexes();
+    if indexes.is_empty() {
+        return;
+    }
+    let names: Vec<String> = indexes.iter().map(ToString::to_string).collect();
+    let names = names.join(" and ");
+    step(Step::MakesAnew);
+    say(format!(
+        "hive daemon: nothing waits for the word of the person that {names} may still name. The daemon makes that anew from the log. It takes up nothing meanwhile, which can take minutes where the store is large"
+    ));
+    let made = store.makes_accepted_anew(&accepted, || step(Step::HoldsWhole));
+    say(match made {
+        Ok(()) => format!("hive daemon: made anew: {names}"),
+        // The making read the log once more, and it may have found what was not there before.
+        Err(error) => losses.waits_for_more(word).unwrap_or_else(|| {
+            format!(
+                "hive daemon: not made anew: {names}. Nothing waits for that, and every event that the log holds is served without it. Each start tries it again, which helps where the reason is gone by then, as on a disk that was full: {error}"
+            )
+        }),
+    });
+}
+
+/// The job that a word of the person begins ([`makes_accepted_anew`]). It runs alone on the writer, behind the group that
+/// writes the word, and does nothing where that group was not kept.
+fn making_anew(writer: Log, losses: Losses, diagnostics: Diagnostics) -> MakesAnew {
+    MakesAnew::new(move |event, word| {
+        let (losses, said) = (losses.clone(), diagnostics.clone());
+        let queued = writer.try_alone(move |store| {
+            let is_kept = store.get(uuid::Uuid::from_bytes(*event.as_bytes()));
+            if matches!(is_kept, Ok(Some(_))) {
+                makes_accepted_anew(store, &losses, Some(&word), |_| {}, |line| said.say(line));
+            }
+        });
+        if let Err(why) = queued {
+            diagnostics.say(format!(
+                "hive daemon: no index is made anew after the word of the person, since {why}. The next start does it"
+            ));
+        }
+    })
 }
 
 /// Asks the hub of a start for folds of the log into its projections while they fail, [`FOLDS`]
@@ -6732,6 +6810,7 @@ mod tests {
     use hive_api::server::stream::{Next, Stream};
     use hive_core::body::BodyRef;
     use hive_core::clock::{SeededEntropy, SimulatedClock};
+    use hive_core::event::log::UnlikeIndex;
     use hive_core::id::{NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId, SessionId};
     use hive_core::name::RunName;
     use hive_core::needs::NeedsYouId;
@@ -15142,6 +15221,156 @@ mod tests {
         }
     }
 
+    /// A disk lost the text `lost` in the store of a home, and the index of the kinds the entry of `text`, which stands at `change`.
+    fn damages(home: &TestHome, lost: &str, (text, change): (&str, u8)) {
+        let file = home.folder().join(hive_store::sqlite::FILE);
+        let mut bytes = fs::read(&file).expect("the file reads");
+        let lost = lost.as_bytes();
+        let at = bytes.windows(lost.len()).position(|part| part == lost);
+        bytes[at.expect("the text is there")..][..lost.len()].fill(0);
+        let kind = serde_json::from_str::<serde_json::Value>(text).expect("JSON");
+        let kind = kind["kind"].as_str().expect("a kind").as_bytes();
+        fs::write(&file, &bytes).expect("the file is written");
+        reindexed::loses(home, &[kind, &[change]].concat());
+    }
+
+    /// Two indexes hold an entry that the log does not have. The person accepted one of them: nothing is made anew, and what is
+    /// said names the other and the command that takes the word for it. With that word both are made at once.
+    #[test]
+    fn a_word_for_one_of_two_indexes_says_which_waits_and_begins_nothing() {
+        let home = TestHome::new("index-of-two").expect("a home of the test");
+        let open = || {
+            let made = draw(&SimulatedClock::new(Timestamp::MIN), &SeededEntropy::new(9));
+            let (made, roots) = (made.expect("a draw"), Roots::of_this_process());
+            let opened = SqliteStore::open(home.folder(), made, &roots, crate::cli::db::pause());
+            opened.expect("the store opens").store
+        };
+        let mut texts = Sample::Ep7.read().expect("the sample reads").texts;
+        texts.truncate(64);
+        let mut store = open();
+        store.append(texts.clone()).expect("the texts are taken");
+        store.close().expect("the store closes");
+        let text = serde_json::from_str::<serde_json::Value>(&texts[40]).expect("JSON");
+        let id: uuid::Uuid = serde_json::from_value(text["id"].clone()).expect("an id");
+        let kind = text["kind"].as_str().expect("a kind");
+        let file = home.folder().join(hive_store::sqlite::FILE);
+        let mut bytes = fs::read(&file).expect("the file reads");
+        for entry in [
+            [kind.as_bytes(), &[41]].concat(),
+            [&id.as_bytes()[..], &[41]].concat(),
+        ] {
+            let mut pages = bytes.chunks_mut(4_096).filter(|page| page[0] == 10);
+            let at = pages.find_map(|page| {
+                let at = page.windows(entry.len()).position(|part| part == entry)?;
+                Some(&mut page[at])
+            });
+            *at.expect("an index holds the entry") ^= 1;
+        }
+        fs::write(&file, &bytes).expect("the file is written");
+        let mut store = open();
+        let ahead = store.log_ahead();
+        let read = ahead.read(&Scope::All, None, NonZeroUsize::new(100).expect("a page"));
+        assert_eq!(read.expect("the log reads").entries.len(), 64);
+        drop(ahead);
+        let rows = store.damaged_rows();
+        let accepted = super::super::placing::accepted::AcceptedLosses::default();
+        let losses = Losses::new(rows.clone(), accepted);
+        let unlike: Vec<_> = rows.unlike().into_iter().map(|(_, named)| named).collect();
+        assert_eq!(unlike.len(), 2, "{unlike:?}");
+        let mut makes = |indexes: &[UnlikeIndex]| {
+            let word = LossAccepted {
+                rows: Vec::new(),
+                indexes: Some(indexes.to_vec()),
+            };
+            let (steps, mut said) = (std::cell::Cell::new(0), Vec::new());
+            let step = |_| steps.set(steps.get() + 1);
+            makes_accepted_anew(&mut store, &losses, Some(&word), step, |line| {
+                said.push(line)
+            });
+            (steps.get(), said.join("\n"))
+        };
+        let (kinds, ids) = ("the index of the kinds", "the index of the ids");
+        for (one, accepted, waits) in [(0, ids, kinds), (1, kinds, ids)] {
+            let (steps, said) = makes(&unlike[one..=one]);
+            assert_eq!(steps, 0, "{said}");
+            assert_eq!(
+                said,
+                format!(
+                    "hive daemon: not made anew: {accepted}, which the person accepted. Hive makes all of them anew at once or none, and their word is still to come for {waits}. hive db accept takes it, and Hive makes them anew together then"
+                )
+            );
+            assert_eq!(rows.indexes().len(), 2);
+        }
+        let (steps, said) = makes(&unlike);
+        assert_eq!(steps, 2, "it is made, and the file is held");
+        assert!(
+            said.ends_with(&format!("hive daemon: made anew: {kinds} and {ids}")),
+            "{said}"
+        );
+        assert_eq!(rows.count(), 0);
+        store.close().expect("the store closes");
+    }
+
+    /// The job of a word makes an index anew once the log holds the event of that word, and nothing where the group that
+    /// was to write it was not kept. What came of it stands in the log of the daemon.
+    #[test]
+    fn a_word_that_the_log_does_not_hold_lets_no_index_go() {
+        let home = TestHome::new("index-word").expect("a home of the test");
+        let open = || {
+            let made = draw(&SimulatedClock::new(Timestamp::MIN), &SeededEntropy::new(9));
+            let (made, roots) = (made.expect("a draw"), Roots::of_this_process());
+            let opened = SqliteStore::open(home.folder(), made, &roots, crate::cli::db::pause());
+            opened.expect("the store opens").store
+        };
+        let mut texts = Sample::Ep7.read().expect("the sample reads").texts;
+        texts.truncate(64);
+        let of_the_work = |text: &&String| text.contains("\"kind\":\"tool.called\"");
+        let lost = texts.iter().find(of_the_work).expect("a call of a tool");
+        let mut store = open();
+        store.append(texts.clone()).expect("the texts are taken");
+        store.close().expect("the store closes");
+        damages(&home, lost, (&texts[40], 41));
+        let store = open();
+        let ahead = store.log_ahead();
+        let read = ahead.read(&Scope::All, None, NonZeroUsize::new(100).expect("a page"));
+        assert_eq!(read.expect("the log reads").entries.len(), 64);
+        drop(ahead);
+        let rows = store.damaged_rows();
+        let accepted = super::super::placing::accepted::AcceptedLosses::default();
+        let losses = Losses::new(rows.clone(), accepted);
+        let (diagnostics, queue) = Diagnostics::new();
+        let (log, running) = Log::start(store, QUEUE_OF_JOBS).expect("the writer starts");
+        let makes_anew = making_anew(log.clone(), losses, diagnostics);
+        let id = |text: &str| -> hive_core::event::EventId {
+            let text = serde_json::from_str::<serde_json::Value>(text).expect("JSON");
+            serde_json::from_value(text["id"].clone()).expect("an id")
+        };
+        let nowhere =
+            id(&serde_json::json!({ "id": "01b8fbe5-0000-7000-8000-000000000001" }).to_string());
+        for (id, is_kept) in [(nowhere, false), (id(&texts[0]), true)] {
+            let word = LossAccepted {
+                rows: Vec::new(),
+                indexes: None,
+            };
+            makes_anew.begins(id, word);
+            // The next job stands behind it.
+            let (tell, told) = std::sync::mpsc::channel();
+            log.run(
+                |_| Ok(()),
+                move |ended| tell.send(ended).expect("it is told"),
+            )
+            .expect("the queue takes it");
+            told.recv().expect("it ends").expect("it is done");
+            let said = queue.taken();
+            assert_eq!(rows.indexes().is_empty(), is_kept, "{said}");
+            let made = said.contains("hive daemon: made anew: the index of the kinds");
+            assert_eq!((made, said.is_empty()), (is_kept, !is_kept), "{said}");
+        }
+        drop((log, makes_anew));
+        let store = running.stop().expect("the writer stops");
+        store.close().expect("the store closes");
+    }
+
     /// A start over an index that is damaged goes on where it is not made anew, and says why and what counts then: here
     /// a row of the log does not read, so the index may be all that names its event.
     #[test]
@@ -15163,21 +15392,7 @@ mod tests {
         texts.truncate(64);
         store.append(texts.clone()).expect("the texts are taken");
         store.close().expect("the store closes");
-        let file = home.folder().join(hive_store::sqlite::FILE);
-        let mut bytes = fs::read(&file).expect("the file reads");
-        let text = texts[20].as_bytes();
-        let at =
-            (bytes.windows(text.len()).position(|part| part == text)).expect("the text is there");
-        bytes[at..at + text.len()].fill(0);
-        let kind = serde_json::from_str::<serde_json::Value>(&texts[40]).expect("JSON");
-        let kind = kind["kind"].as_str().expect("a kind").as_bytes();
-        for page in bytes.chunks_mut(4_096).filter(|page| page[0] == 10) {
-            let first = page.windows(kind.len()).position(|part| part == kind);
-            if let Some(first) = first {
-                page[first] = 0xFF;
-            }
-        }
-        fs::write(&file, &bytes).expect("the file is written");
+        damages(&home, &texts[20], (&texts[40], 41));
         let (diagnostics, queue) = Diagnostics::new();
         let started = started_saying(&home, diagnostics);
         let said = queue.taken();
@@ -15198,7 +15413,7 @@ mod tests {
             "{said}"
         );
         assert!(
-            said.contains("an index of the log does not agree with it"),
+            said.contains("a damaged index hides 1 event from a read, and nothing of that is lost"),
             "{said}"
         );
         stop(started).expect("the daemon stops");

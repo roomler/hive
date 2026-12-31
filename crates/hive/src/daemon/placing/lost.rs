@@ -10,7 +10,8 @@
 //! - a launch is refused that does not carry the person's yes to the number of them, as the installation gives it
 //!   ([`Lost::shown`], `crate::enforce::launch::not_known`). A yes to another number is none, and neither is one that
 //!   an agent sends;
-//! - no standing rule takes a recommendation (`crate::daemon::inbox`);
+//! - no standing rule takes a recommendation (`crate::daemon::inbox`). An item that was raised by then waits for the
+//!   person alone from there on, also once they accepted what is lost: their answer to it may be what the log lost;
 //! - the setting steer is read once more when the start has read the whole log
 //!   (`crate::daemon::steered`), since a row of which nothing says the kind is known from then on.
 //!
@@ -18,14 +19,17 @@
 //! those, and none is a stop, a limit or money, so nothing waits for one of them ([`is_of_the_work`]). Every other
 //! counts: one of another kind, also of one that this build does not know, one whose kind nothing says any more, and
 //! one that the list of the store does not name. So a kind that comes to Hive counts until somebody writes it into
-//! that function. A row that lost its check alone reads as its event, so nothing is lost with it. The start and
-//! `hive db check` tell of every damaged row.
+//! that function. A row of which only the check or a column is damaged reads as its event, so nothing is lost with it.
+//! And one that the person accepted, who looked at what is left of it, counts no more (`super::accepted`). The start
+//! and `hive db check` tell of every damaged row.
 //!
 //! The number is that of the store: the start reads the whole log before anything is served, and a row that is
-//! damaged later is counted as soon as a read meets it.
+//! damaged later is counted as soon as a read meets it. It is made anew where one more is damaged or accepted.
 //!
 //! **One yes holds for a session**, and for the number that the person was shown: where one more is lost, the session
-//! is asked again. The daemon keeps about which calls it asked ([`Questions`]) and takes the yes from the log: the
+//! is asked again. It holds no longer than until the person accepts lost events ([`Waits`]): the number falls by these, and
+//! another event that is lost after that is none that the yes was about. The daemon keeps about which calls it asked
+//! ([`Questions`]) and takes the yes from the log: the
 //! harness asked for the permission of such a call, and the call was allowed. An answer that never came to the harness
 //! let its call go on unasked, and that is no yes. The calls are in memory alone, so each session is asked anew after a
 //! restart of the daemon.
@@ -39,15 +43,16 @@ use hive_core::event::permission::{self, PermissionVerdict};
 use hive_core::event::{Data, EventId, EventKey, KindName, ReadEvent, skill, tool, turn};
 use hive_core::id::{ExternalId, SessionId};
 use hive_store::contract::Reader;
-use hive_store::sqlite::damaged::{DamagedRow, DamagedRows, NotRead};
 use uuid::Uuid;
+
+use super::accepted::{Listed, Losses};
 
 /// What waits for the word of the person, as the words that tell of it need it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Told {
     /// How many wait in all.
     all: NonZeroU64,
-    /// How many of these are no event, but an index of the store that does not agree with the log.
+    /// How many of these are no event, but an index of the store that does not agree with the log ([`Listed::indexes`]).
     indexes: u64,
 }
 
@@ -70,6 +75,32 @@ impl Told {
 impl From<Told> for NonZeroU64 {
     fn from(told: Told) -> Self {
         told.all
+    }
+}
+
+/// The lost events that wait for the word of the person, as they stand at one moment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Waits {
+    /// How many they are.
+    pub events: NonZeroU64,
+    /// How many of these a damaged index only hides ([`Listed::hidden`]).
+    hidden: u64,
+    /// How many of these are indexes ([`Told`]).
+    indexes: u64,
+    /// How many the person had accepted by then, which only grows. What they said while it was less was said of others.
+    accepted: u64,
+}
+
+impl Waits {
+    /// What is said after the words on [`Waits::events`] of those that are not lost, where there are some
+    /// ([`only_hidden`]).
+    pub fn apart(&self) -> Option<String> {
+        only_hidden(self.told(), self.hidden)
+    }
+
+    /// What waits, for the words that tell of it.
+    pub fn told(&self) -> Told {
+        Told::new(self.events, self.indexes)
     }
 }
 
@@ -96,7 +127,7 @@ pub fn only_hidden(told: Told, hidden: u64) -> Option<String> {
 /// Whether an event of the kind `kind` says what an agent does and nothing else: nobody is named who caused it, it stops
 /// and sets nothing, and no sum of what was spent is made of it. A kind belongs here only where that is so of each of
 /// its events: a message from one agent to another is none, since it may say that the other one is to stop.
-fn is_of_the_work(kind: &KindName) -> bool {
+pub(super) fn is_of_the_work(kind: &KindName) -> bool {
     [
         KindName::of::<tool::Called>(),
         KindName::of::<tool::Finished>(),
@@ -110,48 +141,82 @@ fn is_of_the_work(kind: &KindName) -> bool {
 /// How many events of the log are lost that may have been a stop, a limit or money (the module doc). Every clone says the
 /// same number.
 #[derive(Clone)]
-pub struct Lost(Arc<dyn Fn() -> u64 + Send + Sync>);
+pub struct Lost(Arc<dyn Fn() -> Option<Waits> + Send + Sync>);
 
 impl Lost {
-    /// Those of a store, by the count that its readers keep.
-    pub fn of(rows: DamagedRows) -> Self {
-        let counts = rows.clone();
+    /// Those of a store that nobody accepted, by the count that its readers keep and by the log.
+    pub fn of(losses: Losses) -> Self {
+        let counts = losses.clone();
         Self::made_anew(
-            move || (counts.count(), counts.unknown()),
-            move || {
-                // The list first, so that a row that comes between the two counts.
-                let named = rows.rows();
-                that_count(rows.unknown(), &named)
+            move || counts.counted(),
+            move |[_, _, _, accepted, _]| {
+                let listed = losses.listed();
+                Some(Waits {
+                    events: NonZeroU64::new(listed.held)?,
+                    hidden: listed.hidden(),
+                    indexes: listed.indexes().len().try_into().unwrap_or(u64::MAX),
+                    accepted,
+                })
             },
         )
     }
 
-    /// The number that `make` gives, made anew where `counted` says another than the last time: the list of the rows is
-    /// looked through once for each count.
+    /// What `make` gives, made anew where `counted` says others than the last time: the list of the rows is
+    /// looked through once for each of them.
     fn made_anew(
-        counted: impl Fn() -> (u64, u64) + Send + Sync + 'static,
-        make: impl Fn() -> u64 + Send + Sync + 'static,
+        counted: impl Fn() -> [u64; 5] + Send + Sync + 'static,
+        make: impl Fn([u64; 5]) -> Option<Waits> + Send + Sync + 'static,
     ) -> Self {
-        let known = Mutex::new(((0, 0), 0));
+        let known = Mutex::new(([0; 5], None));
         Self(Arc::new(move || {
             let counted = counted();
             let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
             if known.0 != counted {
-                *known = (counted, make());
+                *known = (counted, make(counted));
             }
             known.1
         }))
     }
 
-    /// As many as `count` says each time.
+    /// As many as `count` says each time, of which a damaged index hides none. Where it says none after some, the person
+    /// accepted these.
     #[cfg(test)]
     pub fn counted(count: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
-        Self(Arc::new(count))
+        let before = Mutex::new((0_u64, 0_u64));
+        Self(Arc::new(move || {
+            let events = count();
+            let mut before = before.lock().unwrap_or_else(PoisonError::into_inner);
+            let accepted = if events == 0 { before.0 } else { 0 };
+            *before = (events, before.1 + accepted);
+            Some(Waits {
+                events: NonZeroU64::new(events)?,
+                hidden: 0,
+                indexes: 0,
+                accepted: before.1,
+            })
+        }))
+    }
+
+    /// `events` of them, of which a damaged index hides `hidden`, and of which so many are `indexes`.
+    #[cfg(test)]
+    pub fn hiding(events: u64, hidden: u64, indexes: u64) -> Self {
+        let waits = NonZeroU64::new(events).map(|events| Waits {
+            events,
+            hidden,
+            indexes,
+            accepted: 0,
+        });
+        Self(Arc::new(move || waits))
+    }
+
+    /// Those that wait now, or `None` where nothing is lost that anything would wait for.
+    pub fn waits(&self) -> Option<Waits> {
+        (self.0)()
     }
 
     /// How many there are now, or `None` where nothing is lost that anything would wait for.
     pub fn events(&self) -> Option<NonZeroU64> {
-        NonZeroU64::new((self.0)())
+        self.waits().map(|waits| waits.events)
     }
 
     /// The same as the API carries it, to the person and back with their yes.
@@ -164,7 +229,7 @@ impl Lost {
 impl Default for Lost {
     /// None, as of a log in memory.
     fn default() -> Self {
-        Self(Arc::new(|| 0))
+        Self(Arc::new(|| None))
     }
 }
 
@@ -172,19 +237,6 @@ impl fmt::Debug for Lost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Lost").field(&self.events()).finish()
     }
-}
-
-/// How many of `unknown` lost events count. Those are left out that `named`, the list of the store, names with a kind of
-/// [`is_of_the_work`], and never one that it does not name.
-fn that_count(unknown: u64, named: &[DamagedRow]) -> u64 {
-    let out = named.iter().filter(|row| is_out(row)).count();
-    let out = u64::try_from(out).unwrap_or(u64::MAX);
-    unknown.saturating_sub(out)
-}
-
-/// Whether the event of `row` is lost and does not count. One that lost its check alone is not lost.
-fn is_out(row: &DamagedRow) -> bool {
-    row.why != NotRead::NoCheck && row.stated.kind.as_ref().is_some_and(is_of_the_work)
 }
 
 /// Whether the harness asked about the call `call` of `session` and the call was allowed then, by `log`. An event that is
@@ -211,14 +263,14 @@ pub fn allowed(log: &dyn Reader, session: SessionId, call: &ExternalId) -> bool 
 /// The most calls of one session that are kept. A session that was asked so often without a yes is asked on.
 const MOST_ASKED: usize = 32;
 
-/// The calls about which the person was asked since events of the log are lost, each with how many were lost then.
+/// The calls about which the person was asked since events of the log are lost, each with what waited for them then.
 #[derive(Default, Debug)]
-pub struct Questions(BTreeMap<SessionId, VecDeque<(ExternalId, NonZeroU64)>>);
+pub struct Questions(BTreeMap<SessionId, VecDeque<(ExternalId, Waits)>>);
 
 impl Questions {
-    /// The person is asked about the call `call` of `session` while `events` events are lost. Where a hook of the call
+    /// The person is asked about the call `call` of `session` while `waits` stands. Where a hook of the call
     /// comes again after one more was lost, the first number stays: nobody knows which of the two they read.
-    pub fn asked(&mut self, session: SessionId, call: ExternalId, events: NonZeroU64) {
+    pub fn asked(&mut self, session: SessionId, call: ExternalId, waits: Waits) {
         let asked = self.0.entry(session).or_default();
         if asked.iter().any(|(of, _)| *of == call) {
             return;
@@ -226,7 +278,7 @@ impl Questions {
         if asked.len() >= MOST_ASKED {
             asked.pop_front();
         }
-        asked.push_back((call, events));
+        asked.push_back((call, waits));
     }
 
     /// The person was not asked about the call `call` of `session` after all.
@@ -236,10 +288,12 @@ impl Questions {
         }
     }
 
-    /// The calls of `session` about which the person was asked while at least `events` were lost, the last first.
-    pub fn of(&self, session: SessionId, events: NonZeroU64) -> Vec<ExternalId> {
+    /// The calls of `session` about which the person was asked while at least as many events were lost as `waits` says,
+    /// and since they accepted the last one, the last call first.
+    pub fn of(&self, session: SessionId, waits: Waits) -> Vec<ExternalId> {
         let asked = self.0.get(&session).into_iter().flatten().rev();
-        let of_these = asked.filter(|(_, lost)| *lost >= events);
+        let of_these = asked
+            .filter(|(_, then)| then.accepted == waits.accepted && then.events >= waits.events);
         of_these.map(|(call, _)| call.clone()).collect()
     }
 
@@ -251,16 +305,19 @@ impl Questions {
 
 /// What a start says of the damaged rows of its store in the log of the daemon, once: nothing where there is
 /// none.
-pub fn said(rows: &DamagedRows) -> Option<String> {
-    let named = rows.rows();
-    line_of(rows.count(), rows.unknown(), rows.by_an_index(), &named)
+pub fn said(losses: &Losses) -> Option<String> {
+    line_of(losses.known(), &losses.listed())
 }
 
-/// The same of `all` damaged rows, of which `unknown` lost their event and the list of the store names `named`. Of the unknown
-/// ones `by_an_index` count for an index of the log alone, and no event is known to be lost with those.
-fn line_of(all: u64, unknown: u64, by_an_index: u64, named: &[DamagedRow]) -> Option<String> {
-    let lost = unknown.saturating_sub(by_an_index);
-    let counts = that_count(lost, named);
+/// What helps for the events that a damaged index hides, which count only while something else waits.
+const HIDDEN: &str = "hive daemon restart makes the index anew that hides some, once nothing else waits, and each of these events is served meanwhile";
+
+/// The same of the lost events that are `listed`, beside `known` damaged rows that are read as the events that came.
+fn line_of(known: u64, listed: &Listed) -> Option<String> {
+    let indexes = listed.indexes();
+    let hidden = listed.hidden();
+    let apart = hidden.saturating_add(indexes.len().try_into().unwrap_or(u64::MAX));
+    let counts = listed.held.saturating_sub(apart);
     let of = |many: u64| match many {
         1 => "1 event".to_owned(),
         many => format!("{many} events"),
@@ -271,41 +328,74 @@ fn line_of(all: u64, unknown: u64, by_an_index: u64, named: &[DamagedRow]) -> Op
             of(counts)
         )
     });
-    let disagrees = (by_an_index > 0).then(|| {
-        "an index of the log does not agree with it: no event is known to be missing with that, Hive cannot rule it out, and each event that the log holds is served".to_owned()
+    let hides = (hidden > 0).then(|| {
+        format!(
+            "a damaged index hides {} from a read, and nothing of that is lost",
+            of(hidden)
+        )
     });
-    let asks = (counts > 0 || by_an_index > 0).then(|| {
+    let asks = (listed.held > 0).then(|| {
         "so where the router holds workers Hive asks before a session starts one, once for a session, and it launches nothing without a yes to that and lets no standing rule answer".to_owned()
     });
-    let of_the_work = lost.saturating_sub(counts);
-    let of_the_work = (of_the_work > 0).then(|| {
+    let accepted = (listed.accepted > 0).then(|| {
+        format!(
+            "what {} of the log said is lost, and the person accepted that, so nothing waits for it",
+            of(listed.accepted)
+        )
+    });
+    let of_the_work = (listed.of_the_work > 0).then(|| {
         format!(
             "what {} of the log said of the work of an agent is lost, for which nothing waits",
-            of(of_the_work)
+            of(listed.of_the_work)
         )
     });
-    let without_check = all.saturating_sub(unknown);
-    let checks = (without_check > 0).then(|| {
+    let unlike = (!indexes.is_empty()).then(|| {
+        let do_not = if indexes.len() == 1 { "does not" } else { "do not" };
         format!(
-            "the log holds no check of {}, which read all the same",
-            of(without_check)
+            "{} {do_not} agree with the log: no event is known to be missing with that, Hive cannot rule it out, and each event that the log holds is served",
+            indexes.join(" and ")
         )
     });
-    let said = [gone, disagrees, asks, of_the_work, checks];
-    let said: Vec<String> = said.into_iter().flatten().collect();
-    (!said.is_empty())
-        .then(|| format!("hive daemon: {}. hive db check names them", said.join("; ")))
+    let checks = (known > 0).then(|| {
+        format!(
+            "the check or a column of {} of the log is damaged, and nothing of that is lost",
+            of(known)
+        )
+    });
+    let said: Vec<String> = [gone, unlike, hides, asks, accepted, of_the_work, checks]
+        .into_iter()
+        .flatten()
+        .collect();
+    let unlisted = listed.unlisted().saturating_sub(hidden);
+    let mut ways = "hive db check names them".to_owned();
+    if counts > unlisted || !indexes.is_empty() {
+        ways.push_str(", and hive db accept takes the word of the person that they know of those that something waits for");
+    }
+    if unlisted > 0 {
+        ways.push_str(&format!(
+            ". Nobody can accept {} of these, since no list names them: a backup is the way back",
+            of(unlisted)
+        ));
+    }
+    if hidden > 0 {
+        ways.push_str(&format!(". {HIDDEN}"));
+    }
+    (!said.is_empty()).then(|| format!("hive daemon: {}. {ways}", said.join("; ")))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
     use hive_core::event::Stated;
+    use hive_core::event::log::{LossMark, UnlikeIndex};
     use hive_core::time::Timestamp;
     use hive_store::contract::Writer as _;
+    use hive_store::sqlite::damaged::{DamagedRow, Lacks, NotRead, Unknown};
+    use hive_store::sqlite::indexes::{Disagrees, Index};
     use hive_store::sqlite::local::Roots;
     use hive_store::sqlite::moving::Pause;
     use hive_store::sqlite::{FILE, SqliteStore};
@@ -314,6 +404,7 @@ mod tests {
     use serde_json::value::RawValue;
     use serde_json::{Value, json};
 
+    use super::super::accepted::{AcceptedLosses, Found, Named, lets_go, waits_for_more};
     use super::super::world::session_id;
     use super::*;
 
@@ -325,10 +416,20 @@ mod tests {
         ExternalId::from_reported(name).expect("an id")
     }
 
+    /// `events` that wait, once the person accepted `accepted` others.
+    fn waits(events: u64, accepted: u64) -> Waits {
+        Waits {
+            events: number(events),
+            hidden: 0,
+            indexes: 0,
+            accepted,
+        }
+    }
+
     #[test]
     fn a_log_in_memory_lost_nothing_and_a_count_is_asked_each_time() {
         assert_eq!(Lost::default().events(), None);
-        assert_eq!(Lost::of(DamagedRows::default()).events(), None);
+        assert_eq!(Lost::of(Losses::default()).events(), None);
         let count = Arc::new(AtomicU64::new(0));
         let lost = {
             let count = Arc::clone(&count);
@@ -339,9 +440,9 @@ mod tests {
         count.store(3, Ordering::SeqCst);
         assert_eq!(beside.events().map(NonZeroU64::get), Some(3));
         assert_eq!(beside.shown().map(NonZeroU32::get), Some(3));
-        count.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+        count.store(u64::MAX, Ordering::SeqCst);
         assert_eq!(beside.shown(), Some(NonZeroU32::MAX));
-        assert_eq!(said(&DamagedRows::default()), None);
+        assert_eq!(said(&Losses::default()), None);
     }
 
     #[test]
@@ -349,16 +450,61 @@ mod tests {
         let (rows, made) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let lost = {
             let (rows, made) = (Arc::clone(&rows), Arc::clone(&made));
-            Lost::made_anew(
-                move || (rows.load(Ordering::SeqCst), 0),
-                move || made.fetch_add(1, Ordering::SeqCst) + 1,
-            )
+            let of = move |_| Some(waits(made.fetch_add(1, Ordering::SeqCst) + 1, 0));
+            Lost::made_anew(move || [rows.load(Ordering::SeqCst), 0, 0, 0, 0], of)
         };
         for (damaged, number) in [(0, None), (2, Some(1)), (2, Some(1)), (3, Some(2))] {
             rows.store(damaged, Ordering::SeqCst);
             assert_eq!(lost.events().map(NonZeroU64::get), number, "{damaged}");
         }
         assert_eq!(made.load(Ordering::SeqCst), 2);
+    }
+
+    /// An index that stays as it is after its making failed counts for nothing, where the row of each event that it lacks was
+    /// held whole. One that nobody looked at so counts on. A row of the work of an agent counts and is listed where the making
+    /// takes away what says its kind, and lets no index go until the person accepted it.
+    #[test]
+    fn what_stays_counts_for_nothing_and_what_goes_with_the_making_counts() {
+        let found = |are_whole, stays| Found {
+            unknown: Unknown {
+                lacks: BTreeMap::from([(
+                    Index::Kinds,
+                    Lacks {
+                        events: 3,
+                        are_whole,
+                        stays,
+                    },
+                )]),
+                ..Unknown::default()
+            },
+            ..Found::default()
+        };
+        for (are_whole, stays, held) in [
+            (true, false, 3),
+            (true, true, 0),
+            (false, false, 3),
+            (false, true, 3),
+        ] {
+            let listed = Listed::of(found(are_whole, stays), &Named::new());
+            assert_eq!(listed.held, held, "{are_whole}, {stays}");
+        }
+        let work = row(7, Some("tool.called"));
+        let mut found = found(true, false);
+        found.unknown.rows = 1;
+        found.lost = vec![work.clone()];
+        let nobody = Named::new();
+        let listed = Listed::of(found.clone(), &nobody);
+        assert_eq!((listed.held, listed.of_the_work), (3, 1));
+        assert!(lets_go(found.clone(), &nobody).is_some());
+        found.kinds_that_go = BTreeSet::from([number(7)]);
+        let listed = Listed::of(found.clone(), &nobody);
+        assert_eq!((listed.held, listed.of_the_work), (4, 0));
+        assert_eq!(listed.named().count(), 1);
+        assert_eq!(lets_go(found.clone(), &nobody), None);
+        let named = Named::from([work.1]);
+        let listed = Listed::of(found.clone(), &named);
+        assert_eq!((listed.held, listed.accepted), (3, 1));
+        assert!(lets_go(found, &named).is_some());
     }
 
     /// The names of the keys at any depth of `value`.
@@ -424,63 +570,396 @@ mod tests {
         }
     }
 
-    fn row(change: u64, why: NotRead, kind: Option<&str>) -> DamagedRow {
-        let id = "01b8dcb4-2238-7a58-92da-b52002710287";
+    /// A lost row of the change `change`, with the mark of what is left of it.
+    fn row(change: u64, kind: Option<&str>) -> (DamagedRow, LossMark) {
+        row_of("01b8dcb4-2238-7a58-92da-b52002710287", change, kind)
+    }
+
+    /// [`row`], of the event `id`.
+    fn row_of(id: &str, change: u64, kind: Option<&str>) -> (DamagedRow, LossMark) {
         let text = json!({ "id": id, "kind": kind }).to_string();
         let text = RawValue::from_string(text).expect("a text");
-        DamagedRow {
+        let row = DamagedRow {
             change: number(change),
-            why,
+            why: NotRead::NoJson,
             stated: Stated::of(&text).expect("an envelope"),
-        }
+        };
+        (row, LossMark::of(&change.to_be_bytes()))
+    }
+
+    /// What `unknown` lost events come to, of which the store lists `lost` and the person `accepted` some.
+    fn listed(unknown: u64, lost: Vec<(DamagedRow, LossMark)>, accepted: &Named) -> Listed {
+        let found = Found {
+            unknown: Unknown {
+                rows: unknown,
+                ..Unknown::default()
+            },
+            lost,
+            unlike: Vec::new(),
+            kinds_that_go: BTreeSet::new(),
+        };
+        Listed::of(found, accepted)
+    }
+
+    /// The yes to `rows`, as the log names them.
+    fn yes(rows: &[(DamagedRow, LossMark)]) -> Named {
+        let listed = listed(1_000, rows.to_vec(), &Named::new());
+        listed.named().map(|row| row.shown.clone()).collect()
     }
 
     /// The start says every damaged row in the part where it belongs, and what waits for the person is told of the first
     /// part alone.
     #[test]
-    fn a_row_counts_unless_its_kind_is_one_of_the_work_and_one_that_reads_is_no_lost_event() {
-        let work = row(1, NotRead::NoJson, Some("tool.called"));
-        let word = row(2, NotRead::ReadBefore, Some("budget.set"));
-        let of_a_later_build = row(3, NotRead::NoJson, Some("budget.halved"));
-        let of_no_kind = row(4, NotRead::Lost, None);
-        let reads = row(5, NotRead::NoCheck, Some("budget.set"));
-        let reads_too = row(6, NotRead::NoCheck, Some("tool.called"));
-        for (named, unknown, counts) in [
-            (vec![work.clone()], 1, 0),
-            (vec![word.clone()], 1, 1),
-            (vec![of_a_later_build], 1, 1),
-            (vec![of_no_kind], 1, 1),
-            (vec![reads.clone()], 0, 0),
-            (vec![reads_too.clone(), word.clone()], 1, 1),
+    fn a_row_counts_unless_its_kind_is_one_of_the_work_or_the_person_accepted_it() {
+        let work = row(1, Some("tool.called"));
+        let word = row(2, Some("budget.set"));
+        let of_a_later_build = row(3, Some("budget.halved"));
+        let of_no_kind = row(4, None);
+        let less = (word.0.clone(), LossMark::of(b"less of it"));
+        let of_no_id = row_of(
+            "01b8dcb4-2238-7a58-92da-b52002710288",
+            2,
+            Some("budget.set"),
+        );
+        assert_eq!(of_no_id.1, word.1);
+        let nobody = BTreeSet::new();
+        for (lost, unknown, accepted, held) in [
+            (vec![work.clone()], 1, &nobody, 0),
+            (vec![word.clone()], 1, &nobody, 1),
+            (vec![of_a_later_build.clone()], 1, &nobody, 1),
+            (vec![of_no_kind.clone()], 1, &nobody, 1),
             // The list of the store ends before the count does.
-            (vec![work.clone()], 3, 2),
+            (vec![work.clone()], 3, &nobody, 2),
+            (vec![word.clone()], 1, &yes(std::slice::from_ref(&word)), 0),
+            // An index said the id of a row that lost its own, and it says it no more.
+            (vec![of_no_id], 1, &yes(std::slice::from_ref(&word)), 0),
+            (
+                vec![of_no_kind.clone()],
+                1,
+                &yes(std::slice::from_ref(&of_no_kind)),
+                0,
+            ),
+            // One that lost more since the yes.
+            (vec![less], 1, &yes(std::slice::from_ref(&word)), 1),
+            // Two of which one was accepted, and one beyond the list.
+            (
+                vec![word.clone(), of_no_kind.clone()],
+                3,
+                &yes(std::slice::from_ref(&word)),
+                2,
+            ),
         ] {
-            assert_eq!(that_count(unknown, &named), counts, "{named:?}");
+            assert_eq!(
+                listed(unknown, lost.clone(), accepted).held,
+                held,
+                "{lost:?}"
+            );
         }
 
-        let named = [work.clone(), word, reads, reads_too];
-        let line = line_of(4, 2, 0, &named).expect("a line");
-        assert!(!line.contains("does not agree"), "{line}");
+        let lost = vec![work.clone(), word.clone(), of_no_kind];
+        let line = line_of(2, &listed(3, lost, &yes(std::slice::from_ref(&word)))).expect("a line");
         for says in [
             "hive daemon: what 1 event of the log said is lost, and a stop or a limit of the person may be among them; so where the router holds workers Hive asks",
+            "; what 1 event of the log said is lost, and the person accepted that, so nothing waits for it; ",
             "; what 1 event of the log said of the work of an agent is lost, for which nothing waits; ",
-            "the log holds no check of 2 events, which read all the same. hive db check names them",
+            "the check or a column of 2 events of the log is damaged, and nothing of that is lost. hive db check names them, and hive db accept takes",
         ] {
             assert!(line.contains(says), "{says}: {line}");
         }
-        let line = line_of(1, 1, 0, &[work]).expect("a line");
+        assert!(!line.contains("Nobody can accept"), "{line}");
+        // What tells of it beside the list says the indexes apart, and no start mends one of them.
+        let told = |waits: Lost| waits.waits().map(|waits| (waits.told(), waits.apart()));
+        let (all, apart) = told(Lost::hiding(3, 2, 1)).expect("some wait");
+        assert_eq!((all.events(), all.indexes()), (2, 1));
+        let apart = apart.expect("some are hidden");
         assert!(
-            !line.contains("a stop or a limit") && !line.contains("Hive asks"),
+            apart.starts_with("All of these are only hidden "),
+            "{apart}"
+        );
+        assert!(apart.ends_with(" once the rest is accepted."), "{apart}");
+        let line = line_of(0, &listed(3, vec![word.clone()], &nobody)).expect("a line");
+        assert!(
+            line.contains(
+                "Nobody can accept 2 events of these, since no list names them: a backup is"
+            ),
             "{line}"
         );
-        // An index counts for more events than are known to be lost, and nothing says that one of those is.
-        let line = line_of(5, 3, 3, &[]).expect("a line");
-        let says = "hive daemon: an index of the log does not agree with it: no event is known to be missing with that, Hive cannot rule it out, and each event that the log holds is served; so where the router holds workers Hive asks";
+        for (rows, missed, begins, says) in [
+            (
+                vec![word.clone()],
+                1,
+                "hive daemon: what 2 events of the log said is lost, ",
+                "; a damaged index hides 1 event from a read, and nothing of that is lost; so where",
+            ),
+            (
+                Vec::new(),
+                2,
+                "hive daemon: a damaged index hides 2 events from a read, and nothing of that is lost; so where",
+                "hive db check names them. hive daemon restart makes the index anew",
+            ),
+        ] {
+            // One of two that nothing names is missing, or both are hidden.
+            let unknown = Unknown {
+                rows: rows.len() as u64,
+                missing: 2 - missed,
+                lacks: BTreeMap::from([(Index::Kinds, lacks(missed, true))]),
+            };
+            let found = Found {
+                unknown,
+                lost: rows,
+                unlike: Vec::new(),
+                kinds_that_go: BTreeSet::new(),
+            };
+            let listed = Listed::of(found, &Named::new());
+            let view = listed.view();
+            assert_eq!((view.unlisted.get(), view.hidden.get()), (2, missed));
+            let line = line_of(0, &listed).expect("a line");
+            assert!(line.starts_with(begins) && line.contains(says), "{line}");
+            let gone = "Nobody can accept 1 event of these, since no list names them: a backup is the way back. ";
+            assert_eq!(line.contains(gone), missed == 1, "{line}");
+            let ends = "once nothing else waits, and each of these events is served meanwhile";
+            assert!(line.ends_with(ends), "{line}");
+        }
+        let line = line_of(0, &listed(1, vec![word.clone()], &yes(&[word]))).expect("a line");
         assert!(
-            line.starts_with(says) && !line.contains("is lost"),
+            !line.contains("a stop or a limit") && !line.contains("hive db accept"),
             "{line}"
         );
-        assert_eq!(line_of(0, 0, 0, &[]), None);
+        let line = line_of(0, &listed(1, vec![work], &nobody)).expect("a line");
+        assert!(
+            !line.contains("a stop or a limit") && !line.contains("hive db accept"),
+            "{line}"
+        );
+        assert_eq!(line_of(0, &listed(0, Vec::new(), &nobody)), None);
+    }
+
+    fn lacks(events: u64, are_whole: bool) -> Lacks {
+        Lacks {
+            events,
+            are_whole,
+            stays: false,
+        }
+    }
+
+    /// An index that does not agree with the log counts as one until the person accepts it, whatever it lacks beside that,
+    /// and as none from then on. What another one lacks counts as before. The hash of the list says each index, and the
+    /// start calls none a lost event.
+    #[test]
+    fn an_index_that_does_not_agree_waits_as_one_until_it_is_accepted() {
+        let unlike = |index: Index, entries: i64| {
+            let differs = Disagrees::More {
+                index,
+                entries,
+                sum: 7,
+            };
+            let named = UnlikeIndex {
+                index: index.named(),
+                shown: LossMark::of(
+                    &[index.named().as_str().as_bytes(), &entries.to_le_bytes()].concat(),
+                ),
+            };
+            (differs, named)
+        };
+        let (kinds, runs) = (unlike(Index::Kinds, 1), unlike(Index::Runs, 2));
+        let found = |unlike: Vec<_>, others: u64| Found {
+            unknown: Unknown {
+                lacks: BTreeMap::from([
+                    (Index::Kinds, lacks(3, true)),
+                    (Index::Runs, lacks(1, false)),
+                    (Index::Sessions, lacks(others, true)),
+                ]),
+                ..Unknown::default()
+            },
+            unlike,
+            ..Found::default()
+        };
+        let named = |indexes: &[&(Disagrees, UnlikeIndex)]| -> Named {
+            let named = indexes.iter();
+            named.map(|(_, named)| named.shown.clone()).collect()
+        };
+        let both = || vec![kinds.clone(), runs.clone()];
+        let changed = unlike(Index::Kinds, 2);
+        let mut hashes = BTreeSet::new();
+        for (what, unlike, others, accepted, held, hidden, names) in [
+            ("both", both(), 0, named(&[]), 2, 0, 2),
+            ("one is accepted", both(), 0, named(&[&kinds]), 1, 0, 1),
+            (
+                "another lacks some",
+                both(),
+                2,
+                named(&[&kinds, &runs]),
+                2,
+                2,
+                0,
+            ),
+            (
+                "both are accepted",
+                both(),
+                0,
+                named(&[&kinds, &runs]),
+                0,
+                0,
+                0,
+            ),
+            (
+                "one differs in another way",
+                vec![changed, runs.clone()],
+                0,
+                named(&[&kinds]),
+                2,
+                0,
+                2,
+            ),
+        ] {
+            let found = found(unlike, others);
+            let listed = Listed::of(found.clone(), &accepted);
+            let view = listed.view();
+            let of = (view.held.get(), view.hidden.get(), view.unlisted.get());
+            assert_eq!(of, (held, hidden, hidden), "{what}");
+            assert_eq!(view.indexes.len(), names, "{what}");
+            // The job of the writer makes none anew while one waits.
+            let let_go = lets_go(found.clone(), &accepted);
+            assert_eq!(let_go.is_some(), names == 0, "{what}");
+            let let_go = let_go.map_or(0, |accepted| accepted.indexes.len());
+            assert_eq!(let_go, if names == 0 { 2 } else { 0 }, "{what}");
+            // The one that is accepted says which it waits for.
+            let says = waits_for_more(found.clone(), &accepted);
+            assert_eq!(says.is_some(), what == "one is accepted", "{what}");
+            if let Some(says) = says {
+                assert!(
+                    says.contains(
+                        "not made anew: the index of the kinds, which the person accepted. "
+                    ),
+                    "{says}"
+                );
+                assert!(says.ends_with("their word is still to come for the index of the runs. hive db accept takes it, and Hive makes them anew together then"), "{says}");
+            }
+            assert_eq!(view.shown.is_some(), names > 0, "{what}");
+            assert!(
+                names == 0 || hashes.insert(view.shown),
+                "{what}: its own hash"
+            );
+            let line = line_of(0, &listed).unwrap_or_default();
+            assert_eq!(
+                line.contains("agree with the log"),
+                names > 0,
+                "{what}: {line}"
+            );
+            assert_eq!(
+                line.contains("a damaged index hides 2 events"),
+                hidden > 0,
+                "{what}: {line}"
+            );
+        }
+    }
+
+    /// An index that the person accepted is not made anew while a row or an event waits. It says which, and names the command
+    /// where that can help, and a backup where it cannot.
+    #[test]
+    fn an_accepted_index_says_what_it_waits_for() {
+        let shown = LossMark::of(b"kinds");
+        let differs = Disagrees::Unread {
+            index: Index::Kinds,
+        };
+        let found = |rows: &[u64], more: u64, missing: u64| Found {
+            unknown: Unknown {
+                rows: u64::try_from(rows.len()).expect("a number") + more,
+                missing,
+                ..Unknown::default()
+            },
+            lost: rows.iter().map(|at| row(*at, Some("budget.set"))).collect(),
+            unlike: vec![(
+                differs,
+                UnlikeIndex {
+                    index: Index::Kinds.named(),
+                    shown: shown.clone(),
+                },
+            )],
+            kinds_that_go: BTreeSet::new(),
+        };
+        let named = Named::from([shown.clone()]);
+        let accept = "hive db accept takes it";
+        for (found, says) in [
+            (
+                found(&[2], 0, 0),
+                Some(["still to come for 1 lost event. ", accept]),
+            ),
+            (
+                found(&[2, 3], 0, 0),
+                Some(["still to come for 2 lost events. ", accept]),
+            ),
+            (
+                found(&[], 1, 0),
+                Some([
+                    "The log lacks an event that no list names",
+                    "a backup is the way back",
+                ]),
+            ),
+            (
+                found(&[2], 0, 1),
+                Some([
+                    "The log lacks an event that no list names",
+                    "a backup is the way back",
+                ]),
+            ),
+            (found(&[], 0, 0), None),
+        ] {
+            assert_eq!(waits_for_more(found.clone(), &Named::new()), None);
+            let line = waits_for_more(found, &named);
+            assert_eq!(line.is_some(), says.is_some(), "{line:?}");
+            for (line, says) in line.iter().zip(says) {
+                assert!(says.iter().all(|says| line.contains(says)), "{line}");
+                assert_eq!(line.contains("backup"), !line.contains(accept), "{line}");
+            }
+        }
+    }
+
+    /// The job of the writer may pass over what the person accepted and over the work of an agent, and over nothing else.
+    #[test]
+    fn what_the_person_accepted_and_what_nothing_waits_for_holds_no_index_back() {
+        let (work, word, other) = (
+            row(1, Some("tool.called")),
+            row(2, Some("budget.set")),
+            row(3, Some("steer.switched")),
+        );
+        let named = yes(std::slice::from_ref(&word));
+        let nobody = Named::new();
+        let found = |rows: &[&(DamagedRow, LossMark)], missing| Found {
+            unknown: Unknown {
+                rows: rows.len().try_into().expect("a number"),
+                missing,
+                ..Unknown::default()
+            },
+            lost: rows
+                .iter()
+                .map(|(row, mark)| (row.clone(), mark.clone()))
+                .collect(),
+            ..Found::default()
+        };
+        let events = |found: Found, named: &Named| {
+            lets_go(found, named).map(|accepted| accepted.events.into_iter().collect::<Vec<_>>())
+        };
+        let both = found(&[&work, &word], 0);
+        assert_eq!(
+            events(both.clone(), &named),
+            Some(vec![number(1), number(2)])
+        );
+        assert_eq!(events(found(&[&work], 0), &nobody), Some(vec![number(1)]));
+        // Something else waits: another row, one of which only the number is known, and one that no row says.
+        assert_eq!(events(both.clone(), &nobody), None);
+        assert_eq!(events(found(&[&work, &word, &other], 0), &named), None);
+        let more = Unknown {
+            rows: 3,
+            ..Unknown::default()
+        };
+        let more = Found {
+            unknown: more,
+            ..both
+        };
+        assert_eq!(events(more, &named), None);
+        assert_eq!(events(found(&[&work, &word], 1), &named), None);
+        // Nothing held an index back.
+        assert_eq!(events(found(&[], 0), &named), None);
     }
 
     /// A store counts a damaged row once a read meets it, so the number grows while the daemon runs. The texts are
@@ -527,7 +1006,7 @@ mod tests {
         std::fs::write(&file, &bytes).expect("the file of the store is written");
 
         let store = store();
-        let lost = Lost::of(store.damaged_rows());
+        let lost = Lost::of(Losses::new(store.damaged_rows(), AcceptedLosses::default()));
         assert_eq!(lost.events(), None, "nothing was read yet");
         for (text, number) in damaged.iter().zip([None, Some(1), Some(2)]) {
             let id: Uuid = serde_json::from_value(field(text, "id")).expect("an id");
@@ -541,24 +1020,29 @@ mod tests {
     fn a_session_keeps_the_calls_that_were_asked_about_with_the_number_of_then() {
         let (one, other) = (session_id(1), session_id(2));
         let mut questions = Questions::default();
-        questions.asked(one, call("a"), number(1));
-        questions.asked(one, call("b"), number(2));
-        questions.asked(other, call("c"), number(2));
-        assert_eq!(questions.of(one, number(1)), [call("b"), call("a")]);
-        assert_eq!(questions.of(one, number(2)), [call("b")]);
-        assert_eq!(questions.of(one, number(3)), []);
+        questions.asked(one, call("a"), waits(1, 0));
+        questions.asked(one, call("b"), waits(2, 0));
+        questions.asked(other, call("c"), waits(2, 0));
+        assert_eq!(questions.of(one, waits(1, 0)), [call("b"), call("a")]);
+        assert_eq!(questions.of(one, waits(2, 0)), [call("b")]);
+        assert_eq!(questions.of(one, waits(3, 0)), []);
         // A hook that comes again after one more was lost gives the call no greater number.
-        questions.asked(one, call("a"), number(2));
-        assert_eq!(questions.of(one, number(2)), [call("b")]);
+        questions.asked(one, call("a"), waits(2, 0));
+        assert_eq!(questions.of(one, waits(2, 0)), [call("b")]);
         questions.not_asked(one, &call("b"));
         questions.not_asked(session_id(3), &call("b"));
-        assert_eq!(questions.of(one, number(1)), [call("a")]);
+        assert_eq!(questions.of(one, waits(1, 0)), [call("a")]);
+        // What they said before they accepted lost events is said of nothing that is lost after that.
+        assert_eq!(questions.of(one, waits(1, 1)), []);
+        questions.asked(one, call("e"), waits(1, 1));
+        assert_eq!(questions.of(one, waits(1, 1)), [call("e")]);
+        assert_eq!(questions.of(one, waits(1, 2)), []);
         questions.keep(|session| session == other);
-        assert_eq!(questions.of(one, number(1)), []);
+        assert_eq!(questions.of(one, waits(1, 0)), []);
         for n in 0..=MOST_ASKED {
-            questions.asked(other, call(&format!("d{n}")), number(2));
+            questions.asked(other, call(&format!("d{n}")), waits(2, 0));
         }
-        let kept = questions.of(other, number(1));
+        let kept = questions.of(other, waits(1, 0));
         assert_eq!(kept.len(), MOST_ASKED);
         assert_eq!(kept.first(), Some(&call(&format!("d{MOST_ASKED}"))));
         assert!(!kept.contains(&call("c")), "the oldest goes first");

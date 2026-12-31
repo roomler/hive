@@ -6,7 +6,8 @@ use hive_core::event::session::Launched;
 use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source, session};
 use hive_core::id::{AgentId, ExternalId};
 use hive_core::name::HarnessName;
-use hive_store::sqlite::indexes::{Accepted, Index};
+use hive_store::contract::Appended;
+use hive_store::sqlite::indexes::Accepted;
 
 use super::*;
 use crate::daemon::launched::part::{KEPT, SESSIONS};
@@ -389,7 +390,7 @@ fn a_start_writes_no_index_over_a_page_of_the_table() {
             "a part of the store is damaged: the index of the kinds. ",
             "not made anew: the index of the kinds. The store stays as it was, and each event that the log holds is served. ",
             "SQLite refuses a page of the index of the kinds, so nobody can say what stood there. No event is known to be missing",
-            "an index of the log does not agree with it",
+            "hive daemon: the index of the kinds does not agree with the log: no event is known to be missing with that",
         ] {
             assert!(said.contains(says), "the start {start}, {says}: {said}");
         }
@@ -407,7 +408,7 @@ fn a_start_writes_no_index_over_a_page_of_the_table() {
         events: std::collections::BTreeSet::new(),
         indexes: count.disagree().into_iter().collect(),
     };
-    let made = store.makes_index_anew(Index::Kinds, &accepted, || {});
+    let made = store.makes_accepted_anew(&accepted, || {});
     let why = made.expect_err("a page of the table is no page of the index");
     let says = "the file of the store would not be whole with it";
     assert!(why.to_string().contains(says), "{why}");
@@ -416,6 +417,46 @@ fn a_start_writes_no_index_over_a_page_of_the_table() {
         .read(&Scope::All, None, NonZeroUsize::new(2_000).expect("a page"));
     assert_eq!(read.expect("the log reads").entries.len(), 1_000);
     store.close().expect("the store closes");
+}
+
+/// The log holds an event twice, so no index of the ids can be made, and that index lost another id as well. Each start tries it,
+/// says why it stays, and knows the lost id: the event that comes again is none that is new.
+#[test]
+fn a_start_that_makes_no_index_knows_each_id() {
+    let home = TestHome::new("reindexed-ids").expect("a home of the test");
+    let mut store = store_of(&home);
+    let mut texts = Sample::Ep7.read().expect("the sample reads").texts;
+    texts.truncate(64);
+    store.append(texts.clone()).expect("the texts are taken");
+    store.close().expect("the store closes");
+    let id = |at: usize| -> uuid::Uuid {
+        let text: serde_json::Value = serde_json::from_str(&texts[at]).expect("JSON");
+        serde_json::from_value(text["id"].clone()).expect("an id")
+    };
+    loses(&home, id(9).as_bytes());
+    let mut store = store_of(&home);
+    let made = store.append(vec![texts[9].clone()]).expect("it is taken");
+    assert!(matches!(made[..], [Appended::New(_)]), "{made:?}");
+    store.close().expect("the store closes");
+    loses(&home, id(20).as_bytes());
+    for start in 0..2 {
+        let mut store = store_of(&home);
+        let ahead = store.log_ahead();
+        let read = ahead.read(&Scope::All, None, NonZeroUsize::new(100).expect("a page"));
+        assert_eq!(read.expect("the log reads").entries.len(), 65);
+        drop(ahead);
+        let mut said = Vec::new();
+        assert!(makes_indexes_anew(
+            &mut store,
+            |_| {},
+            |line| said.push(line)
+        ));
+        let last = said.last().expect("a line");
+        assert!(last.contains("1 of the events twice"), "{start}: {said:?}");
+        let made = store.append(vec![texts[20].clone()]).expect("it is judged");
+        assert!(!matches!(made[..], [Appended::New(_)]), "{start}: {made:?}");
+        store.close().expect("the store closes");
+    }
 }
 
 /// The index of the kinds lost an entry, after a clean stop. It is made anew, and a command that waits is told each step.
@@ -575,7 +616,10 @@ fn a_damaged_index_of_the_ids_takes_nothing_from_any_view() {
             let is_refused = case == "zeros";
             for (says, is_said) in [
                 ("not made anew: the index of the ids", is_refused),
-                ("an index of the log does not agree with it", is_refused),
+                (
+                    "the index of the ids does not agree with the log: ",
+                    is_refused,
+                ),
                 (
                     ": made anew: the index of the ids. No event of the log is lost with it",
                     start == 0 && !is_refused && case != "whole",

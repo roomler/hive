@@ -8,6 +8,7 @@ use hive_core::event::permission::{Decided, Requested};
 use hive_core::event::{EventKey, KindName};
 
 use super::*;
+use crate::daemon::placing::lost::Told;
 use crate::enforce::lost::question;
 
 /// The hook before the call `call` of a reviewer, in a session that asks the person.
@@ -19,7 +20,7 @@ fn asking(call: &str) -> Value {
 
 /// What the person reads where `events` events are lost.
 fn question_of(events: u64) -> String {
-    question(NonZeroU64::new(events).expect("a number"))
+    question(Told::new(NonZeroU64::new(events).expect("a number"), 0).into())
 }
 
 /// A session at `level` whose log lost as many events as the number says that is given beside it.
@@ -290,6 +291,65 @@ fn one_yes_of_the_person_holds_for_the_session_until_more_is_lost() {
     assert!(asks(&mut played, "toolu_62"), "{RULES}");
     played.person_says("toolu_62", true);
     assert!(!asks(&mut played, "toolu_63"), "{RULES}");
+}
+
+/// The session has a yes to one lost event. The person accepts that event for good, and another one is lost after
+/// that. The number is the same again, and the event is one that the yes was not about.
+#[test]
+fn a_yes_to_one_event_is_none_to_another_that_is_lost_once_the_first_was_accepted() {
+    let (mut played, events) = losing("hub-lost-other", Level::Enforce, Vec::new());
+    let asks = |played: &mut Played, call: &str| played.told(asking(call)).0 == "ask";
+    assert!(asks(&mut played, "toolu_1"));
+    played.person_says("toolu_1", true);
+    assert!(!asks(&mut played, "toolu_2"), "{RULES}");
+    events.store(0, Ordering::SeqCst);
+    assert!(
+        !asks(&mut played, "toolu_3"),
+        "they accepted what was lost: {RULES}"
+    );
+    events.store(1, Ordering::SeqCst);
+    assert!(asks(&mut played, "toolu_4"), "another one: {RULES}");
+    played.person_says("toolu_4", true);
+    assert!(!asks(&mut played, "toolu_5"), "{RULES}");
+}
+
+/// What a damaged index only hides counts among those that are told as lost, and the question says of it that nothing
+/// is.
+#[test]
+fn the_question_says_apart_what_a_damaged_index_only_hides() {
+    for (events, hidden, says) in [
+        (3, 0, None),
+        (
+            3,
+            1,
+            Some("1 of these is only hidden by a damaged index: nothing of it is lost"),
+        ),
+        (
+            3,
+            3,
+            Some("All of these are only hidden by a damaged index: nothing of them is lost"),
+        ),
+        (
+            1,
+            1,
+            Some("It is only hidden by a damaged index: nothing of it is lost"),
+        ),
+    ] {
+        let (mut played, _) = losing("hub-lost-hidden", Level::Enforce, Vec::new());
+        played.desk.counts_lost(Lost::hiding(events, hidden, 0));
+        let (does, reason, told) = played.told(asking("toolu_1"));
+        assert_eq!(does, "ask", "{told}");
+        let after = reason.strip_prefix(&question_of(events));
+        let after = after.unwrap_or_else(|| panic!("{reason}"));
+        match says {
+            None => assert_eq!(after, ""),
+            Some(says) => {
+                assert!(after.starts_with(&format!(" {says}")), "{reason}");
+                let restart = after.contains("`hive daemon restart` makes that index anew");
+                assert_eq!(restart, hidden == events, "{reason}");
+            }
+        }
+    }
 }
 
 /// The words of a rule of the person that asks them about a call pass the vault as those of a refusal do, and the

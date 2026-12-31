@@ -95,7 +95,6 @@
 //! that was called before has no decision here, and shadow mode decides it.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::num::NonZeroU64;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hive_core::event::placement::{Decided, Level};
@@ -107,7 +106,7 @@ use hive_rules::contract::{Ask, Rule, SaidBy, StartsOn};
 
 use super::item::Estimated;
 use super::launch::{self, Listed};
-use super::lost::{Lost, Questions};
+use super::lost::{Lost, Questions, Waits};
 use super::runs::Runs;
 use super::spent::{Holder, Holds};
 use super::worker::Facts;
@@ -371,9 +370,9 @@ impl Desk {
         self.state().lost.clone()
     }
 
-    /// The person is asked about the call `call` of `session`, since `events` events of the log are lost.
-    pub fn asked(&self, session: SessionId, call: ExternalId, events: NonZeroU64) {
-        self.state().questions.asked(session, call, events);
+    /// The person is asked about the call `call` of `session`, since events of the log are lost, as `waits` says.
+    pub fn asked(&self, session: SessionId, call: ExternalId, waits: Waits) {
+        self.state().questions.asked(session, call, waits);
     }
 
     /// The harness got no answer to the hook of the call `call` of `session`, so the person was not asked about it.
@@ -381,9 +380,10 @@ impl Desk {
         self.state().questions.not_asked(session, call);
     }
 
-    /// The calls of `session` about which the person was asked while at least `events` events were lost.
-    pub fn asked_of(&self, session: SessionId, events: NonZeroU64) -> Vec<ExternalId> {
-        self.state().questions.of(session, events)
+    /// The calls of `session` about which the person was asked and whose answer counts for what `waits` says
+    /// ([`Questions::of`]).
+    pub fn asked_of(&self, session: SessionId, waits: Waits) -> Vec<ExternalId> {
+        self.state().questions.of(session, waits)
     }
 
     /// Has what is held stand in the budgets of the runs that its work counts in by `runs`, before the next work is

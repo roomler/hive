@@ -63,6 +63,7 @@ use crate::daemon::harness::Role;
 use crate::daemon::keep::QUEUE_OF_JOBS;
 use crate::daemon::keep::testing::Holding;
 use crate::daemon::listen::{CLOSE_EVERY, tick_of_the_ends};
+use crate::daemon::placing::accepted::AcceptedLosses;
 use crate::daemon::served::Handing;
 use crate::daemon::sources::{Process, Seen, Shown};
 use crate::daemon::stamp::{STAMP, Stamp};
@@ -1175,7 +1176,11 @@ fn open_of(hub: &Hub<SqliteStore>) -> (Outstanding, Outstanding) {
 /// never folded holds it.
 fn unended_of(hub: &Hub<SqliteStore>) -> (Unended, Unended) {
     let kept = super::super::one_of::<Unended>(&hub.projections()).clone();
-    let mut followers = super::super::followed(&hub.installation.zone, Some(hub.priced.clone()));
+    let mut followers = super::super::followed(
+        &hub.installation.zone,
+        Some(hub.priced.clone()),
+        &AcceptedLosses::default(),
+    );
     followers.rebuild(&hub.reader).expect("the store reads");
     super::super::settled(&followers);
     (kept, super::super::one_of::<Unended>(&followers).clone())
@@ -4603,7 +4608,7 @@ fn a_refold_while_units_wait_folds_their_groups_again() {
     assert!(units > 0, "the budget left units");
     let mark = hub.fold.as_ref().expect("the hub folds").mark;
     // As after a fold of the log that failed.
-    *hub.projections() = super::super::followed("UTC", None);
+    *hub.projections() = super::super::followed("UTC", None, &AcceptedLosses::default());
     hub.unfolded = Some(StoreError::new("the test fails the fold"));
     let rebuild = hub.refold().expect("a hub whose fold failed refolds");
     hub.rebuilt(rebuild.run());
@@ -4637,7 +4642,7 @@ fn a_refold_after_a_fold_that_failed_folds_again() {
     let (bench, mut hub, running, at) = cache_folded("fold-refold");
     // As after a fold of the log that failed: the projections stand reset, and the hub keeps the
     // error until a fold passes.
-    *hub.projections() = super::super::followed("UTC", None);
+    *hub.projections() = super::super::followed("UTC", None, &AcceptedLosses::default());
     hub.unfolded = Some(StoreError::new("the test fails the fold"));
     let rebuild = hub.refold().expect("a hub whose fold failed refolds");
     hub.rebuilt(rebuild.run());
@@ -4717,7 +4722,7 @@ fn the_writer_s_view_holds_no_folded_group_once_the_hub_took_the_event_that_came
     let made = draw(&clock, &SeededEntropy::new(7)).expect("seeded entropy draws");
     let mut store = MemoryStore::new(StoreId::new(made));
     store.append(texts.clone()).expect("the store appends");
-    let mut followers = super::super::followed("UTC", None);
+    let mut followers = super::super::followed("UTC", None, &AcceptedLosses::default());
     (followers.catch_up(&store.reader())).expect("the projections catch up");
     let mark = super::mark_of(&followers, "UTC");
     let mut rows = MemoryFolds::default();
@@ -4806,7 +4811,7 @@ fn a_second_fold_of_the_start_keeps_the_screen_exact() {
     // As after a first fold of the start that failed: the projections stand reset, and the start
     // folds again while the hub still writes its store.
     bench.clock.set(at);
-    *hub.projections() = super::super::followed("UTC", None);
+    *hub.projections() = super::super::followed("UTC", None, &AcceptedLosses::default());
     hub.fold();
     let fold = hub.fold.as_ref().expect("the hub folds");
     let joined = Arc::clone(&fold.joined);

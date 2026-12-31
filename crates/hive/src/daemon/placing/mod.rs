@@ -12,6 +12,7 @@
 //!
 //! Nothing here decides: the router does, and `crate::enforce` says what becomes of each.
 
+pub mod accepted;
 pub mod budgets;
 pub mod came;
 pub mod desk;

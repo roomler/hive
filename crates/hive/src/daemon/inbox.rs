@@ -29,6 +29,12 @@
 //! confirmation on, and what was asked in the other folders goes on. What the daemon saw of a raise is
 //! kept in memory, so after a start this is all that holds for an item that a hook had dated back.
 //!
+//! **While what an event of the log said is lost, no rule takes anything** (`placing/lost.rs`), and what was raised by then
+//! waits for the person alone after that as well. Their own answer to an item may be the event that is lost: the item is
+//! open again by the log, and a rule that takes the recommendation would give the answer that they refused. So once they
+//! said that they know of the lost events, a rule answers only what is raised after that word
+//! ([`AcceptedLosses::is_the_persons_alone`]), by the order of the log, and so after each start too.
+//!
 //! **A job answers by the rules that stand as it runs** ([`Standing`]). It may wait behind others for
 //! the writer, and a rule that the hub took out meanwhile answers nothing in it.
 //!
@@ -155,6 +161,7 @@ use hive_store::projections::tree::Tree;
 use self::held::{Hold, Holds};
 use self::place::Folders;
 use super::picture::{Picture, Search};
+use super::placing::accepted::AcceptedLosses;
 use super::placing::lost::Lost;
 
 pub mod allowed;
@@ -341,6 +348,8 @@ pub struct Standing {
     picture: Arc<OnceLock<Picture>>,
     /// How many events of the log are lost, where somebody counts them.
     lost: Arc<OnceLock<Lost>>,
+    /// Those that the person accepted, and where in the log.
+    accepted: AcceptedLosses,
 }
 
 /// Whether a standing rule stands behind what it answered before ([`Standing::behind`]).
@@ -380,8 +389,8 @@ pub struct Raised {
 }
 
 impl Standing {
-    /// The rules `rules` of a daemon that starts at `now`.
-    pub fn new(rules: Arc<InForce>, now: Timestamp) -> Self {
+    /// The rules `rules` of a daemon that starts at `now`, of whose log the person accepted `accepted`.
+    pub fn new(rules: Arc<InForce>, accepted: AcceptedLosses, now: Timestamp) -> Self {
         let stands = Stands {
             rules,
             held: false,
@@ -393,6 +402,7 @@ impl Standing {
             raised: Arc::default(),
             picture: Arc::default(),
             lost: Arc::default(),
+            accepted,
         }
     }
 
@@ -713,15 +723,19 @@ impl Known<'_> {
     /// The first time at which the clock of the daemon lets a rule take `take`, whatever the time of the
     /// raise says, and for how long the person has it to see: once they had that time, and once the wait of
     /// the rule passed from when that clock saw the item raised, where it did. `None` where no rule with a
-    /// wait takes it.
+    /// wait takes it, and where the person alone answers it, since the log lost events and it was raised before they
+    /// accepted that.
     fn by_the_clock(&self, take: &Take) -> Option<(Timestamp, Duration)> {
         if (self.standing.lost()).is_some_and(|lost| lost.events().is_some()) {
             return None;
         }
+        if (self.standing.accepted).is_the_persons_alone(take.item) {
+            return None;
+        }
+        let raised = (self.standing.saw().get(&take.item)).map(|raised| raised.at);
         let wait = self.stands.rules.rules.wait(take)?;
         let first = Duration::from_millis(SEEN_FIRST).map_or(wait, |first| wait.min(first));
         let seen = self.stands.since.checked_add(first)?;
-        let raised = (self.standing.saw().get(&take.item)).map(|raised| raised.at);
         let at = match raised {
             Some(raised) => seen.max(raised.checked_add(wait)?),
             None => seen,
