@@ -2252,12 +2252,13 @@ fn starts_again(
 
 /// Whether a launch by a program that belongs to no session is refused now, and a prompt into the
 /// one session. A rotation and the return to a session start one as well, and are judged as a launch is, and so
-/// is a budget of the run of that session.
+/// are the decision of a proposal, which any session may have sent, and a budget of the run of that session.
 fn refused_to_nobody(hubbed: &Hubbed) -> (bool, bool) {
     use crate::daemon::holder::Whose;
     use crate::daemon::inbox::sender::{Commanded, Persons};
     use hive_api::contract::budgets::BudgetOf;
     use hive_api::contract::door::Asked;
+    use hive_core::finding::ProposalId;
     use hive_core::id::AgentId;
 
     let started = of_kind(hubbed, "session.started");
@@ -2278,6 +2279,7 @@ fn refused_to_nobody(hubbed: &Hubbed) -> (bool, bool) {
     let launch = refused("/v1/sessions");
     let one = session.parse().expect("an id");
     let agent = AgentId::new(Timestamp::MIN, [8; RANDOM_BYTES]);
+    let proposal = ProposalId::new(Timestamp::MIN, [5; RANDOM_BYTES]);
     let holds_up = |persons| {
         let unheld = hubbed.hub.unheld(persons);
         unheld.is_some_and(|unheld| !unheld.is_empty())
@@ -2286,6 +2288,7 @@ fn refused_to_nobody(hubbed: &Hubbed) -> (bool, bool) {
         Commanded::Launch,
         Commanded::Rotate(agent),
         Commanded::Continue(one),
+        Commanded::Decide(proposal),
     ] {
         assert_eq!(holds_up(Persons::Command(command)), launch, "{command:?}");
     }

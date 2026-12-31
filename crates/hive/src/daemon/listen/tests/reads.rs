@@ -5,7 +5,7 @@ use hive_api::contract::resource::Resource;
 use hive_api::contract::routes::{Method, ROUTES, Route};
 use hive_api::server::Asking;
 
-use super::aside::{child_that_connects, read, with_a_session};
+use super::aside::{child_that_connects, is_served, read, with_a_session};
 use super::*;
 use crate::daemon::holder::{Untold, Whose};
 use crate::daemon::hub::TOLD_TO_A_SESSION;
@@ -134,10 +134,8 @@ fn a_process_of_a_session_reads_nothing_that_was_said_in_a_session() {
                         answer(&hub, &proof, &Stop::default(), &None, ruling(), request).await;
                     let status = served.status().as_u16();
                     let case = format!("{}, {from}, steer {steer}, a session: {of_mine}", route.id);
-                    // With the setting off no daemon serves the inbox.
-                    let is_served = steer || route.resource != Resource::Inbox;
                     let is_a_sessions = of_mine && bearer == &token;
-                    let refused = is_the_persons(route) && is_served && is_a_sessions;
+                    let refused = is_the_persons(route) && is_served(route, steer) && is_a_sessions;
                     if refused != (status == 403) {
                         wrong.push(format!("{case}: {status}"));
                     }
@@ -175,7 +173,7 @@ fn what_was_said_in_a_session_is_read_by_a_terminal_and_not_by_what_ended() {
     let (hubbed, known) = with_a_session(true, 41, Shown::Open, Box::new(Keeps(None)));
     let host = format!("127.0.0.1:{PORT}");
     let headers = [("Host", host.as_str()), ("Authorization", &*hubbed.token)];
-    for route in reads().filter(|route| is_the_persons(route)) {
+    for route in reads().filter(|route| is_the_persons(route) && is_served(route, true)) {
         let path = route.example_path();
         let asked = read(&path, &headers);
         let of = |whose| hubbed.hub.not_the_persons(&asked, b"", whose);
