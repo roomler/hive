@@ -29,6 +29,8 @@ use crate::daemon::placing::lost::Told;
 pub struct Unknown {
     events: u64,
     indexes: u64,
+    /// How many of the events nobody can accept, since `hive db accept` cannot name them.
+    nameless: u64,
 }
 
 impl From<NonZeroU32> for Unknown {
@@ -37,6 +39,7 @@ impl From<NonZeroU32> for Unknown {
         Self {
             events: events.get().into(),
             indexes: 0,
+            nameless: 0,
         }
     }
 }
@@ -46,6 +49,7 @@ impl From<Told> for Unknown {
         Self {
             events: told.events(),
             indexes: told.indexes(),
+            nameless: told.nameless(),
         }
     }
 }
@@ -57,16 +61,41 @@ impl From<Told> for Unknown {
 ///
 /// An index that does not agree with the log is what a loss of power leaves, mostly with no event lost. So it is told as
 /// that and never as a lost event.
+///
+/// An event of which the number alone is left is named by no command, and no word and no start ends the waiting for it. So
+/// the words send nobody to a command for its name. They say that a backup from before the damage ends it, and which command
+/// says how that is taken back.
 pub(super) fn not_known(what: Unknown, of: &str) -> String {
+    let nameless = what.nameless.min(what.events);
+    let names = |them: &str| match nameless {
+        0 => format!(" (`hive db check` names {them})"),
+        _ => String::new(),
+    };
     let lost = match what.events {
         0 => None,
         1 => Some(format!(
-            "What one event of Hive's log said is lost, and it may have been a stop or a limit of {of} (`hive db check` names it)."
+            "What one event of Hive's log said is lost, and it may have been a stop or a limit of {of}{}.",
+            names("it")
         )),
         events => Some(format!(
-            "What {events} events of Hive's log said is lost, and a stop or a limit of {of} may be among them (`hive db check` names them)."
+            "What {events} events of Hive's log said is lost, and a stop or a limit of {of} may be among them{}.",
+            names("them")
         )),
     };
+    let gone = (nameless > 0).then(|| {
+        let which = match nameless {
+            all if all == what.events => String::new(),
+            some => format!("{some} of "),
+        };
+        let (named, accepted) = match (what.events, nameless) {
+            (1, _) => ("it", "it"),
+            (_, 1) => ("them", "that one"),
+            _ => ("them", "these"),
+        };
+        format!(
+            "`hive db accept` cannot name {which}{named}, so nobody can accept {accepted}, and Hive goes on asking until a backup from before the damage is back."
+        )
+    });
     let served =
         "Every event that the log holds is served, and nothing says whether one more is missing.";
     let indexes = match what.indexes {
@@ -79,10 +108,14 @@ pub(super) fn not_known(what: Unknown, of: &str) -> String {
         )),
     };
     let ends = match lost {
+        Some(_) if nameless == what.events && what.indexes == 0 => {
+            "says how the backup is taken back"
+        }
+        Some(_) if nameless > 0 => "shows the rest and says how the backup is taken back",
         Some(_) => "shows what is lost and what ends this",
         None => "shows more of it and ends this with a yes",
     };
-    let said: Vec<String> = lost.into_iter().chain(indexes).collect();
+    let said: Vec<String> = lost.into_iter().chain(gone).chain(indexes).collect();
     format!(
         "{} `hive db accept`, at a terminal of {of}, {ends}.",
         said.join(" ")
@@ -179,6 +212,54 @@ mod tests {
             both.contains("shows what is lost and what ends this"),
             "{both}"
         );
+    }
+
+    /// Of an event of which the number alone is left no sentence promises a name or that a yes or a start ends the waiting. The
+    /// words say that a backup does, whether it is the only one, one of several or stands beside an index.
+    #[test]
+    fn what_no_command_names_is_said_with_the_backup_that_ends_it() {
+        const SERVED: &str = "An index of Hive's store does not agree with the log, as after the power went. Every event that the log holds is served, and nothing says whether one more is missing.";
+        for (events, nameless, indexes, says) in [
+            (
+                1,
+                1,
+                0,
+                "What one event of Hive's log said is lost, and it may have been a stop or a limit of yours. `hive db accept` cannot name it, so nobody can accept it, and Hive goes on asking until a backup from before the damage is back. `hive db accept`, at a terminal of yours, says how the backup is taken back.".to_owned(),
+            ),
+            (
+                4,
+                4,
+                0,
+                "What 4 events of Hive's log said is lost, and a stop or a limit of yours may be among them. `hive db accept` cannot name them, so nobody can accept these, and Hive goes on asking until a backup from before the damage is back. `hive db accept`, at a terminal of yours, says how the backup is taken back.".to_owned(),
+            ),
+            (
+                4,
+                1,
+                0,
+                "What 4 events of Hive's log said is lost, and a stop or a limit of yours may be among them. `hive db accept` cannot name 1 of them, so nobody can accept that one, and Hive goes on asking until a backup from before the damage is back. `hive db accept`, at a terminal of yours, shows the rest and says how the backup is taken back.".to_owned(),
+            ),
+            (
+                4,
+                3,
+                0,
+                "What 4 events of Hive's log said is lost, and a stop or a limit of yours may be among them. `hive db accept` cannot name 3 of them, so nobody can accept these, and Hive goes on asking until a backup from before the damage is back. `hive db accept`, at a terminal of yours, shows the rest and says how the backup is taken back.".to_owned(),
+            ),
+            (
+                1,
+                1,
+                1,
+                format!("What one event of Hive's log said is lost, and it may have been a stop or a limit of yours. `hive db accept` cannot name it, so nobody can accept it, and Hive goes on asking until a backup from before the damage is back. {SERVED} `hive db accept`, at a terminal of yours, shows the rest and says how the backup is taken back."),
+            ),
+        ] {
+            let all = NonZeroU64::new(events + indexes).unwrap_or_else(|| panic!("a number"));
+            let told = Told::new(all, indexes).lacking(nameless);
+            assert_eq!(not_known(told.into(), "yours"), says);
+            let asked = question(told.into());
+            let begins = says.replace("yours", "the person");
+            let ends = " Until then no worker of this session starts before the person says yes to one. After that Hive does not ask about it again in this session, unless more is lost.";
+            assert_eq!(asked, format!("{begins}{ends}"));
+            assert!(!asked.contains("restart") && !asked.contains("hive db check"), "{asked}");
+        }
     }
 
     fn answer(go: Go) -> Answer {
