@@ -568,13 +568,42 @@ fn a_link_in_the_place_of_a_mark_or_of_the_folder_is_left_alone() {
 
 /// An idle firing would be the first, and the first true pass would come a week later.
 #[test]
-fn the_proposals_are_off_until_their_seam_joins() {
+fn the_proposals_are_off_in_a_build_that_did_not_join_their_seam() {
     let on = home("sched-joined", Some("[proposals]\non = true\n"));
     let node = NodeId::new(Timestamp::MIN, [1; RANDOM_BYTES]);
-    let scheduler = Scheduler::open(on.folder(), after(0), node);
-    let names = scheduler.jobs().names();
-    let is_on = names.iter().any(|name| name.as_str() == proposals::NAME);
-    assert_eq!(is_on, JOINED.contains(&proposals::NAME));
+    let is_on = |scheduler: &Scheduler| {
+        let names = scheduler.jobs().names();
+        names.iter().any(|name| name.as_str() == proposals::NAME)
+    };
+    assert!(is_on(&Scheduler::open(on.folder(), after(0), node)));
+    assert!(!is_on(&Scheduler::with(on.folder(), after(0), node, &[])));
+}
+
+/// The pass reads the instruction files of a person, so nobody has it who did not ask for it.
+#[test]
+fn a_home_that_did_not_switch_the_proposals_on_has_no_pass() {
+    let node = NodeId::new(Timestamp::MIN, [1; RANDOM_BYTES]);
+    for jobs in [
+        None,
+        Some(""),
+        Some("[proposals]\non = false\n"),
+        Some("[limits]\non = true\n"),
+    ] {
+        let mut daemon = Daemon::new("sched-not-asked", jobs.unwrap_or_default());
+        if jobs.is_none() {
+            std::fs::remove_file(daemon.home.folder().join(FILE)).expect("the file goes");
+        }
+        // As the daemon opens it, with every job that has joined.
+        daemon.scheduler = Scheduler::open(daemon.home.folder(), after(0), node);
+        daemon.mark(proposals::NAME);
+        let week = 7 * 24 * 60;
+        for minute in [0, 1, week, week + 1, 3 * week] {
+            daemon.look(minute);
+        }
+        let notes = daemon.seams.0.into_inner().expect("the notes");
+        let passes = notes.iter().filter(|note| *note == "propose").count();
+        assert_eq!(passes, 0, "{jobs:?}: {notes:?}");
+    }
 }
 
 #[test]

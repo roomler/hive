@@ -57,8 +57,8 @@ pub trait Seams: Send + Sync {
     fn analyse(&self) -> Answer;
     /// Rolls the steps of turns up into their summaries, through the keeper.
     fn roll_up(&self, turns: &[TurnId]) -> Answer;
-    /// Runs the pass of the optimizer and answers how many proposals it recorded. Its block (B37) has
-    /// not joined yet, so that is not built where nothing else is said.
+    /// Runs the pass of the optimizer and answers how many proposals it recorded. That is not
+    /// built where nothing else is said.
     fn propose(&self) -> Answer {
         Answer::NotBuilt
     }
@@ -92,9 +92,8 @@ impl Seams for NotJoined {
 }
 
 /// The jobs that a person can start by hand and whose seam the daemon fills. Whoever joins a seam of
-/// one adds it here. Until then `hive jobs run` starts none, and `proposals` is off in this build: its
-/// first firing waits for no interval, and an idle one would take the place of the first true pass.
-pub const JOINED: &[&str] = &[];
+/// one adds it here. Until then `hive jobs run` does not start it.
+pub const JOINED: &[&str] = &[proposals::NAME];
 
 /// Answers an ask through the seam of its work.
 pub fn answer(ask: &Ask, seams: &dyn Seams) -> Answer {
