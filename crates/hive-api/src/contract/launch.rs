@@ -94,6 +94,22 @@ pub struct LaunchBody {
     pub tier: Option<Tier>,
 }
 
+impl LaunchBody {
+    /// The launch of a session into `project` with `brief`, in a run of its own and in no role, that says nothing of
+    /// what a launch may name. A caller sets what it names and takes the rest from here, so that the body can take
+    /// another optional field.
+    pub fn new(project: ProjectId, brief: String) -> Self {
+        Self {
+            project,
+            run: None,
+            role: None,
+            brief,
+            workspace: None,
+            tier: None,
+        }
+    }
+}
+
 /// `POST /v1/sessions/{session}/prompt`: a follow-up prompt into a live session. The command that
 /// records it as `session.prompted`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
@@ -201,6 +217,10 @@ mod tests {
         });
         let launch: LaunchBody = serde_json::from_value(bare.clone()).expect("a launch reads");
         assert_eq!((launch.workspace, launch.tier), (None, None));
+        assert_eq!(
+            LaunchBody::new(launch.project, launch.brief.clone()),
+            launch
+        );
         assert_eq!(serde_json::to_value(&launch).expect("it writes"), bare);
         let mut named = bare.clone();
         named["workspace"] = serde_json::json!("019af463-8f9b-7002-8203-040506070809");
