@@ -301,7 +301,7 @@ use hive_api::contract::live::{
 };
 use hive_api::contract::project_moves::{MoveAccepted, MovePage};
 use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
-use hive_api::contract::proposals::{ProposalPage, ProposalWhole};
+use hive_api::contract::proposals::{ProposalPage, ProposalWhole, UnusedSets};
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::{RouterSessionPage, RouterSessionView};
 use hive_api::contract::routes::{Method, ROUTES, Route};
@@ -331,7 +331,7 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 12_648;
+pub const RUN_CONNECTIONS_MOST: u64 = 12_723;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
@@ -3081,6 +3081,7 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "project-moves.confirm" => through::<MoveAccepted>(&body),
         "templates.list" => through::<One<DeclaredTemplates>>(&body),
         "proposals.list" => through::<ProposalPage>(&body),
+        "proposals.sets" => through::<UnusedSets>(&body),
         "proposals.get" => through::<One<ProposalWhole>>(&body),
         "transcripts.live" => {
             let frames = body
@@ -3579,6 +3580,7 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         ),
         // The proposals, which the mock does not serve: its log holds none.
         ("proposals.list", get("/v1/proposals".to_owned())),
+        ("proposals.sets", get("/v1/proposals/sets".to_owned())),
         (
             "proposals.get",
             get(format!("/v1/proposals/{}", run("ep-7"))),

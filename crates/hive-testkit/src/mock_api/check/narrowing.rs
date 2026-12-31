@@ -72,6 +72,7 @@ pub const SEED_CANNOT_SHOW: &[(&str, &str, &str)] = &[
     ("proposals.list", "decided", NO_PROPOSAL),
     ("proposals.list", "limit", NO_PROPOSAL),
     ("proposals.list", "next", NO_PROPOSAL),
+    ("proposals.sets", "project", NO_PROPOSAL),
 ];
 
 /// Why the seed log shows none of what the parameters of a conversation give.
@@ -214,6 +215,7 @@ pub(super) const NARROWS: &[(&str, &str, Rule)] = &[
     ("proposals.list", "decided", Rule::NotInSeed),
     ("proposals.list", "limit", Rule::NotInSeed),
     ("proposals.list", "next", Rule::NotInSeed),
+    ("proposals.sets", "project", Rule::NotInSeed),
 ];
 
 /// The rule of a parameter of a route in [`NARROWS`], or `None` where the table has none.

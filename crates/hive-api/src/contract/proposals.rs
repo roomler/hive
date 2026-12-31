@@ -11,6 +11,13 @@
 //!   what accepting it would do now.
 //! - `POST /v1/proposals/{proposal}/decide`: `proposals.decide`, a command of
 //!   [`crate::contract::command`] by which the person accepts or rejects it.
+//! - `GET /v1/proposals/sets`: `proposals.sets`, what the sessions of each role were given and never used.
+//!
+//! **What a role never used is told and not proposed.** Which tools, servers and skills a role is given is
+//! the person's to set. It is counted from the log, which takes a while, so the server counts beside its
+//! answers: [`UnusedSets`] says when the count that it shows was made and whether a new one is being made, and
+//! no request waits for one. A thing that may have been used is not told as unused, and [`HeldBack`] says how
+//! many there are and why.
 //!
 //! **What is accepted is what was shown.** The command names the reference of the diff
 //! ([`ProposalView::diff`]). Accepting makes one commit that holds that diff and nothing else, or
@@ -35,12 +42,12 @@
 //! then be of that session, so nothing is decided, and the reads go on, since else one such session would keep
 //! the person from all of them.
 //!
-//! **The two reads are the person's as well.** A diff shows lines of a file that the person keeps, and
+//! **The three reads are the person's as well.** A diff shows lines of a file that the person keeps, and
 //! one for their own file names no project. A server refuses with `403 origin_refused` a request of
 //! which it can tell that a process of a session sent it, whatever its credential, as it does for a
 //! conversation ([`super::transcripts`], Who may read).
 //!
-//! The resource is of phase 2. A server that does not serve it answers the three routes
+//! The resource is of phase 2. A server that does not serve it answers the four routes
 //! `501 not_built`, and `GET /v1/installation` does not name it under `serves`.
 
 use schemars::JsonSchema;
@@ -51,6 +58,7 @@ use hive_core::cost::{Count, Money};
 use hive_core::finding::{FindingId, ProposalId, ProposalVerdict};
 use hive_core::id::{ExternalId, PersonId, ProjectId, WorkspaceId};
 use hive_core::name::RuleName;
+use hive_core::spine::AgentRole;
 use hive_core::time::Timestamp;
 
 use super::cursor::{Cursor, PageToken};
@@ -254,6 +262,137 @@ pub enum BlockedBy {
     Other,
 }
 
+/// The most roles that an answer of `GET /v1/proposals/sets` holds.
+pub const ROLES_MOST: usize = 200;
+
+/// The most things that it holds of one role.
+pub const THINGS_MOST: usize = 200;
+
+/// The most uses that it names of one role as those that held something back.
+pub const DOUBTS_MOST: usize = 20;
+
+/// What the sessions of each role were given and never used: `GET /v1/proposals/sets`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct UnusedSets {
+    /// The cursor of the last event that the server had taken when it made the answer. The count may be of an
+    /// earlier one.
+    pub cursor: Cursor,
+    /// When the server made the answer.
+    pub at: Timestamp,
+    /// The projects that the answer covers, every subtree expanded, or `null` where the request named
+    /// none and the answer covers them all.
+    pub narrowed: Option<Vec<ProjectId>>,
+    /// The count that the answer shows, or `null` where none was made since the server started: `roles` is
+    /// empty then, and that says nothing of what was used.
+    pub count: Option<SetsCount>,
+    /// Whether a new count is being made now. A request has one made where the last one is some minutes old or
+    /// there is none, and a later request gives it.
+    pub counting: bool,
+    /// The roles of which something is told, by their projects and their names, at most [`ROLES_MOST`].
+    pub roles: Vec<RoleSetView>,
+    /// How many more roles there are.
+    pub left_out: Count,
+}
+
+/// A count of what was used.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SetsCount {
+    /// When it was begun.
+    pub at: Timestamp,
+    /// The time from which on the sessions are counted, by their starts.
+    pub since: Timestamp,
+}
+
+/// What the sessions of a role in a project were given and none of them used.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RoleSetView {
+    /// The project.
+    pub project: ProjectId,
+    /// The role, or `null` for the sessions of the project that nothing gave one.
+    pub role: Option<AgentRole>,
+    /// How many sessions were counted: those that say what they were given and made a request.
+    pub sessions: Count,
+    /// What none of them used, the servers before the skills before the tools, at most [`THINGS_MOST`]. A tool
+    /// of a server that is here too is not here by itself.
+    pub unused: Vec<UnusedThing>,
+    /// How many more things there are.
+    pub left_out: Count,
+    /// What is not among them since it may have been used.
+    pub held: HeldBack,
+}
+
+/// One thing that the sessions of a role were given and never used.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct UnusedThing {
+    /// What it is.
+    pub sort: ThingSort,
+    /// Its name, as the harness gave it.
+    pub name: String,
+    /// The most tools that a session was given of it, where it is a server, and else 0.
+    pub tools: Count,
+    /// How many sessions of the role were given it and made a request.
+    pub sessions: Count,
+    /// How many requests those sessions made, each of which carried it.
+    pub requests: Count,
+    /// Whether a session of another role of the project used it, or may have.
+    pub elsewhere: bool,
+}
+
+/// What a session is given. Serialised as its name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ThingSort {
+    /// A tool of the harness, or one of a server.
+    Tool,
+    /// A server of tools.
+    Server,
+    /// A skill.
+    Skill,
+    /// Something that this build does not know, from a later revision.
+    #[serde(other)]
+    Other,
+}
+
+/// What no session of a role was seen to use and is not told, since a use that names none of what was given may
+/// have been one of it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct HeldBack {
+    /// How many things.
+    pub things: Count,
+    /// The uses that held them back, each once, at most [`DOUBTS_MOST`].
+    pub by: Vec<Doubt>,
+    /// How many more such uses there are.
+    pub left_out: Count,
+}
+
+/// A use of which nobody can say what it used.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Doubt {
+    /// What it was.
+    pub use_of: DoubtfulUse,
+    /// The name that it gave, or `null` where it gave none.
+    pub name: Option<String>,
+}
+
+/// What a use was of which nobody can say what it used. Serialised as its name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DoubtfulUse {
+    /// An event of a use that the server's build cannot read.
+    Unread,
+    /// A call for a skill that no load followed, as one that was refused.
+    SkillCall,
+    /// A call that reads what the servers hold, and names none of them.
+    Resources,
+    /// The load of a skill whose name no list gives.
+    Skill,
+    /// A call of a tool whose name no list gives, or whose server no list gives.
+    Tool,
+    /// A use that this build does not know, from a later revision.
+    #[serde(other)]
+    Other,
+}
+
 /// The body of `POST /v1/proposals/{proposal}/decide`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -351,6 +490,42 @@ mod tests {
         assert_eq!(read.accepting, Some(Accepting::Other));
         assert_eq!(read.proposal.maker, Maker::Other);
         assert_eq!(read.blocked.map(|one| one.reason), Some(BlockedBy::Other));
+    }
+
+    #[test]
+    fn what_a_role_never_used_is_written_as_it_was_read_and_a_later_word_reads_as_other() {
+        let whole = json!({
+            "cursor": "m1-0123456789abcdef.99", "at": "2026-12-06T12:00:00.000Z", "narrowed": [ID],
+            "count": { "at": "2026-12-06T11:58:00.000Z", "since": "2026-11-06T11:58:00.000Z" },
+            "counting": false,
+            "roles": [{
+                "project": ID, "role": { "kind": "role", "role": "reviewer" }, "sessions": 30,
+                "unused": [{
+                    "sort": "server", "name": "press", "tools": 12, "sessions": 24, "requests": 480,
+                    "elsewhere": true
+                }],
+                "left_out": 0,
+                "held": {
+                    "things": 3,
+                    "by": [
+                        { "use_of": "skill_call", "name": null },
+                        { "use_of": "tool", "name": "Paint" }
+                    ],
+                    "left_out": 0
+                }
+            }],
+            "left_out": 0
+        });
+        let mut later = whole.clone();
+        later["count"]["later"] = json!(1);
+        let read: UnusedSets = serde_json::from_value(later).expect("an answer");
+        assert_eq!(serde_json::to_value(&read).expect("it is written"), whole);
+        let mut later = whole;
+        later["roles"][0]["unused"][0]["sort"] = json!("prompt");
+        later["roles"][0]["held"]["by"][0]["use_of"] = json!("prompt");
+        let read: UnusedSets = serde_json::from_value(later).expect("an answer");
+        assert_eq!(read.roles[0].unused[0].sort, ThingSort::Other);
+        assert_eq!(read.roles[0].held.by[0].use_of, DoubtfulUse::Other);
     }
 
     #[test]

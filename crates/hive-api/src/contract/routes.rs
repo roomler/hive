@@ -56,7 +56,7 @@ use super::launch::{LaunchBody, PromptBody};
 use super::live::{EventItem, EventPage, FRAMES, FrameKind};
 use super::messages::SendMessage;
 use super::project_moves::{ConfirmMove, MoveAccepted, MovePage};
-use super::proposals::{DecideRequest, ProposalPage, ProposalWhole};
+use super::proposals::{DecideRequest, ProposalPage, ProposalWhole, UnusedSets};
 use super::query::{
     AgentsQuery, BadParameter, CostQuery, EventsQuery, FindingsQuery, FromPairs, InboxQuery,
     LiveQuery, MarkedQuery, NoQuery, Pairs, Param, PlacementsQuery, ProjectsQuery, ProposalsQuery,
@@ -1125,6 +1125,19 @@ pub const ROUTES: &[Route] = &[
         summary: "The proposals to change a file that the person keeps: those that wait, by the saving that each expects, then those that are decided. One that waits and is known to be past accepting is left out and counted in left_out: it is still read by its id and can still be rejected. It is the person's to read: a request that a process of a session sends is refused, 403 origin_refused.",
     },
     Route {
+        id: "proposals.sets",
+        method: Method::Get,
+        path: "/v1/proposals/sets",
+        resource: Resource::Proposals,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<ProjectsQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<UnusedSets>),
+        errors: LIST,
+        summary: "What the sessions of each role were given and never used, by a count of the log that the server makes beside its answers: the tools, the servers and the skills, with how many sessions were given each and how many requests carried it, and how much is not told since it may have been used. It says when the count was made, from when on it counts the sessions, and whether a new one is being made. It is the person's to read, as the list of the proposals is.",
+    },
+    Route {
         id: "proposals.get",
         method: Method::Get,
         path: "/v1/proposals/{proposal}",
@@ -1391,6 +1404,7 @@ mod tests {
         ("unknown-events.list", "GET", "/v1/unknown-events"),
         ("unknown-events.accept", "POST", "/v1/unknown-events/accept"),
         ("proposals.list", "GET", "/v1/proposals"),
+        ("proposals.sets", "GET", "/v1/proposals/sets"),
         ("proposals.get", "GET", "/v1/proposals/{proposal}"),
         (
             "proposals.decide",
