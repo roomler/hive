@@ -253,12 +253,12 @@ jobs:
           tool: cargo-nextest@0.9.152,cargo-llvm-cov@0.9.3
       # The store tests of the vault start a secret service of their own in their temporary
       # folder: a dbus-daemon and a gnome-keyring-daemon, with HOME and the XDG folders there. The
-      # images of Ubuntu carry no gnome-keyring.
+      # images of Ubuntu carry no gnome-keyring. The script gives each call of apt-get a limit and
+      # tries again. The limit of the step stands a little above the sum of its tries.
       - name: Install a secret service for the store tests of the vault
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends gnome-keyring dbus
+        timeout-minutes: 20
+        run: bash tools/ci/install-secret-service.sh
       - name: Keep what was built between runs
         id: kept
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
