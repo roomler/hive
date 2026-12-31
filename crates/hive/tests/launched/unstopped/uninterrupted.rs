@@ -46,11 +46,10 @@ fn is_told_by_the_next_start(case: &mut Case, of: &str) {
     assert_eq!(told(case), [(last(case), Became::Cut)], "{of}");
     assert!(harness_runs(case) && case.is_held(&part), "{of}");
     assert!(!answered_interrupt(&case.folder), "{of}: it is sent late");
-    let said = case.daemon.diagnosed();
-    assert!(
-        said.contains("it is not sent again, and the person is told"),
-        "{of}: the log says nothing of it: {said}"
-    );
+    case.daemon.within(&format!("{of}: the log says it"), || {
+        let said = case.daemon.diagnosed();
+        said.contains("it is not sent again, and the person is told")
+    });
 }
 
 /// An interrupt that no keeper took is told as not sent, and one that a keeper took and said nothing of as one that may
