@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::process::{Child, Command as Program, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
-use hive_api::contract::door::Asked;
+use hive_api::contract::door::{Asked, PAGES_MOST};
 use hive_api::contract::resource::Resource;
 use hive_api::contract::routes::{Method, ROUTES, Route};
 use hive_api::contract::transcripts::VIEWERS_MOST;
@@ -23,7 +23,7 @@ use crate::daemon::holder::{self, Below, Untold, Whose};
 use crate::daemon::hub::TOLD_TO_A_SESSION;
 use crate::daemon::hub::testing::{Hubbed, code, hub_with};
 use crate::daemon::inbox::sender::{Learns, Unsure};
-use crate::daemon::live::{Place, WORKS_MOST};
+use crate::daemon::live::{Place, WORK_WAITS, WORKS_MOST};
 use crate::daemon::parts::Serve;
 use crate::daemon::paths;
 use crate::daemon::served::{Aside, Command, Decided, Frames, Job, Next, Reply, Serving, Working};
@@ -296,9 +296,14 @@ impl Daemon {
     /// The connection of a command with the headers `more` and this body, which the stand answered with
     /// `reply`.
     fn sends(&self, more: &str, body: &str, reply: Reply) -> TcpStream {
+        self.sends_it(&self.request("GET", ROUTE, more, body), reply)
+    }
+
+    /// The connection of `request`, which the stand answered with `reply`.
+    fn sends_it(&self, request: &str, reply: Reply) -> TcpStream {
         lock(&self.replies).push_back(reply);
         let mut stream = connected(self.port);
-        let written = stream.write_all(self.request("GET", ROUTE, more, body).as_bytes());
+        let written = stream.write_all(request.as_bytes());
         written.expect("the request is written");
         let reached = comes(|| lock(&self.replies).is_empty());
         assert!(reached, "a request does not reach the stand");
@@ -430,6 +435,105 @@ fn the_id_of_a_command_is_judged_before_its_work_runs() {
     daemon.stops();
 }
 
+/// A command that has no work before it is judged by the id of one whose work runs as well: another body is
+/// the conflict at once, and the same waits. The first is answered as if nobody had come.
+#[test]
+fn the_id_of_a_command_whose_work_runs_is_no_other_command() {
+    let daemon = Daemon::start(Bounds::DAEMON, false);
+    let conflict = || server::refuse(ErrorCode::CommandConflict);
+    let plain = || Reply::Command(Command::deciding(appends(&event(9)), conflict()));
+    let (reply, work) = held_before(1);
+    let first = daemon.sends(&named_as(1), "one", reply);
+    work.runs("the work of the first");
+    let other = daemon.sends(&named_as(1), "two", plain());
+    assert_eq!(answered(&other).0, 409);
+    let again = daemon.sends(&named_as(1), "one", plain());
+    assert!(!came(&again), "it waits for the first");
+    lock(&daemon.replies).push_back(plain());
+    work.ends();
+    let answer = answered(&first);
+    assert_eq!(answer.0, 202, "{}", answer.1);
+    assert_eq!(answered(&again), answer);
+    assert!(daemon.holds(1) && !daemon.holds(9));
+    daemon.stops();
+}
+
+/// The credential is judged again as well: one that gave way while the work ran writes nothing.
+#[test]
+fn a_command_whose_credential_is_gone_once_its_work_ran_writes_nothing() {
+    let daemon = Daemon::start(Bounds::DAEMON, false);
+    let page = page_of(&daemon.hub, &daemon.file.token, daemon.port);
+    let own = format!("Bearer {}", daemon.file.token.as_str());
+    let sent = daemon.request("GET", ROUTE, &named_as(1), "");
+    let (reply, work) = held_before(1);
+    let asks = daemon.sends_it(&sent.replace(&own, &page), reply);
+    work.runs("the work");
+    for _ in 0..PAGES_MOST {
+        page_of(&daemon.hub, &daemon.file.token, daemon.port);
+    }
+    work.ends();
+    let (status, body) = answered(&asks);
+    assert_eq!(status, 401, "{body}");
+    assert!(!daemon.holds(1));
+    let late = daemon.sends(&named_as(1), "", working(|| Ok(appends(&event(2)))));
+    assert_eq!(answered(&late).0, 202, "nothing is left under its id");
+    daemon.stops();
+}
+
+/// The stop waits for the work of each command whose client went, also of one that waits for its turn, and
+/// each is recorded.
+#[test]
+fn the_stop_waits_for_the_work_whose_client_went() {
+    let bounds = Bounds {
+        grace: WAIT,
+        ..Bounds::DAEMON
+    };
+    let daemon = Daemon::start(bounds, false);
+    let (reply, work) = held_before(1);
+    let client = daemon.sends(&named_as(1), "", reply);
+    work.runs("the work");
+    let (reply, second) = held_before(2);
+    drop([client, daemon.sends(&named_as(2), "", reply)]);
+    let Daemon {
+        hub,
+        stop,
+        served,
+        home,
+        ..
+    } = daemon;
+    stop.send(()).expect("the serving waits for its stop");
+    // Long enough for a stop that waits for nothing to be through, else its writer would take the job yet.
+    assert!(served.recv_timeout(10 * SHORT).is_err(), "it waits");
+    work.ends();
+    second.runs("the second work");
+    assert!(served.recv_timeout(10 * SHORT).is_err(), "it waits on");
+    second.ends();
+    (served.recv_timeout(WAIT).expect("the stop ends")).expect("the daemon stops cleanly");
+    drop(hub);
+    let again = started(&home);
+    let (_, page) = super::asked(&again, "GET", "/v1/events?limit=1000", b"");
+    let page = String::from_utf8_lossy(&page).into_owned();
+    for n in [1, 2] {
+        assert!(page.contains(&event(n)), "{n}: {page}");
+    }
+    super::stop(again).expect("the daemon stops");
+}
+
+/// Work that does not end holds the stop for its grace and no longer.
+#[test]
+fn work_that_does_not_end_holds_the_stop_for_its_grace_alone() {
+    let bounds = Bounds {
+        grace: SHORT,
+        ..Bounds::DAEMON
+    };
+    let daemon = Daemon::start(bounds, false);
+    let (reply, work) = held_before(1);
+    drop(daemon.sends(&named_as(1), "", reply));
+    work.runs("the work");
+    daemon.stops();
+    work.ends();
+}
+
 /// No hook, no read and no other command waits for the work, and a second piece of it waits for the
 /// first. One that panics gives its place and its id back.
 #[test]
@@ -494,10 +598,11 @@ fn refused_by_the_test() -> Answer {
     server::refuse(ErrorCode::CommandRefused)
 }
 
-/// A stand whose setting may go off.
+/// A stand whose setting may go off, and whose route may ask who sent a request.
 struct Switched {
     stand: Stand,
     on: Arc<AtomicBool>,
+    asks_sender: bool,
 }
 
 impl Serve for Switched {
@@ -516,19 +621,32 @@ impl Serve for Switched {
     fn the_persons(&self, route: &str) -> bool {
         self.stand.the_persons(route)
     }
+
+    fn asks_sender(&self, _route: &str) -> bool {
+        self.asks_sender
+    }
 }
 
 /// The setting and the sender are judged again once the work ran, and a command that does not pass any
-/// more writes nothing and leaves nothing under its id.
+/// more writes nothing and leaves nothing under its id: of a route that is the person's, and of one that
+/// asks who sent it.
 #[test]
 fn a_command_is_judged_again_once_its_work_ran() {
+    judged_again(true, 403);
+    judged_again(false, 422);
+}
+
+/// The two looks at a command of the person's route, or of one that asks its sender, which is answered
+/// `status` once it came from a session.
+fn judged_again(the_persons: bool, status: u16) {
     let (replies, on) = (Replies::default(), Arc::new(AtomicBool::new(true)));
     let stand = Switched {
         stand: Stand {
             replies: Arc::clone(&replies),
-            the_persons: true,
+            the_persons,
         },
         on: Arc::clone(&on),
+        asks_sender: !the_persons,
     };
     let daemon = Daemon::start_with(Bounds::DAEMON, Box::new(stand), replies);
     let (reply, work) = held_before(1);
@@ -546,11 +664,11 @@ fn a_command_is_judged_again_once_its_work_ran() {
     let mine = std::process::id();
     let named = format!("{HARNESS_PROCESS}: {mine}\r\nContent-Type: application/json\r\n");
     let start = session_start("late");
-    let (status, body) = daemon.ask("POST", "/hooks/claude-code", &named, &start);
-    assert_eq!(status, 200, "{body}");
+    let (taken, body) = daemon.ask("POST", "/hooks/claude-code", &named, &start);
+    assert_eq!(taken, 200, "{body}");
     work.ends();
-    let (status, body) = answered(&asks);
-    assert_eq!(status, 403, "a session's by now: {body}");
+    let (gave, body) = answered(&asks);
+    assert_eq!(gave, status, "a session's by now: {body}");
     // The log is read as the person reads it.
     lock(&daemon.hub).watch_with(Arc::new(OfTheSystem));
     assert!(!daemon.holds(1) && !daemon.holds(2));
@@ -725,41 +843,43 @@ async fn moves_until(mut there: impl FnMut() -> bool) {
     panic!("nothing came in ten minutes of the clock");
 }
 
-/// Over the socket's own function, on a clock that the test moves: a request whose work waits its
-/// time for two that do not end is `503 busy`, and what does not come back is said by the id of its
-/// route and never by its path.
-#[test]
-fn a_request_behind_work_that_does_not_end_is_told_and_the_daemon_says_the_work() {
-    let (diagnostics, queue) = Diagnostics::new();
-    let mut hubbed = hub_with(7, move |mut parts, token| {
-        parts.diagnostics = diagnostics;
-        Hub::with(
-            parts,
-            Given {
-                token: Some(token),
-                ..Given::default()
-            },
-        )
-    });
-    let replies = Replies::default();
-    hubbed.hub.serving_in_place_of_the_server(Box::new(Stand {
-        replies: Arc::clone(&replies),
-        the_persons: false,
-    }));
-    let (token, hub) = (hubbed.token.clone(), Arc::new(Mutex::new(hubbed.hub)));
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .start_paused(true)
-        .build()
-        .expect("a runtime of the test");
-    runtime.block_on(async {
-        let asks = |reply: Reply| {
-            lock(&replies).push_back(reply);
+/// A hub whose stand is asked over the socket's own function, on a clock that the test moves.
+struct OnAClock {
+    replies: Replies,
+    /// What the daemon said.
+    queue: crate::daemon::diagnostics::Queue,
+    sends: Box<dyn Fn(u8, Reply) -> tokio::task::JoinHandle<Response>>,
+}
+
+impl OnAClock {
+    fn runs(test: impl AsyncFnOnce(&Self)) {
+        let (diagnostics, queue) = Diagnostics::new();
+        let mut hubbed = hub_with(7, move |mut parts, token| {
+            parts.diagnostics = diagnostics;
+            Hub::with(
+                parts,
+                Given {
+                    token: Some(token),
+                    ..Given::default()
+                },
+            )
+        });
+        let replies = Replies::default();
+        hubbed.hub.serving_in_place_of_the_server(Box::new(Stand {
+            replies: Arc::clone(&replies),
+            the_persons: false,
+        }));
+        let (token, hub) = (hubbed.token.clone(), Arc::new(Mutex::new(hubbed.hub)));
+        let sends = move |id: u8| {
             let request = axum::http::Request::builder()
                 .method("GET")
                 .uri(ROUTE)
                 .header("Host", format!("127.0.0.1:{PORT}"))
                 .header("Authorization", &token)
+                .header(
+                    "Hive-Command",
+                    named_as(id)["Hive-Command: ".len()..].trim_end(),
+                )
                 .body(Body::empty())
                 .expect("a request");
             let hub = Arc::clone(&hub);
@@ -768,43 +888,160 @@ fn a_request_behind_work_that_does_not_end_is_told_and_the_daemon_says_the_work(
                 answer(&hub, &proof, &Stop::default(), &None, ruling(), request).await
             })
         };
-        let mut works = Vec::new();
-        for name in ["one", "two"] {
-            let (reply, work) = held(name);
-            let asking = asks(reply);
-            // The clock stands still as long as a call runs on a thread that may block.
-            while work.began.try_recv().is_err() {
-                let _ = tokio::task::spawn_blocking(std::thread::yield_now).await;
+        let next = Arc::clone(&replies);
+        let on = Self {
+            replies,
+            queue,
+            sends: Box::new(move |id, reply| {
+                lock(&next).push_back(reply);
+                sends(id)
+            }),
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a runtime of the test")
+            .block_on(test(&on));
+    }
+
+    /// Sends the command `id`, or a read, which looks at no id, and hands the stand its reply.
+    fn asks(&self, id: u8, reply: Reply) -> tokio::task::JoinHandle<Response> {
+        (self.sends)(id, reply)
+    }
+
+    /// Waits until `there` holds and moves no clock, which stands still as long as a call runs on a thread that
+    /// may block.
+    async fn stands_until(&self, mut there: impl FnMut() -> bool) {
+        for _ in 0..100_000 {
+            if there() {
+                return;
             }
+            let _ = tokio::task::spawn_blocking(std::thread::yield_now).await;
+        }
+        panic!("it does not come while the clock stands");
+    }
+
+    /// Waits until the stand gave its every reply and whoever was given one waits for its time.
+    async fn all_wait(&self) {
+        self.stands_until(|| lock(&self.replies).is_empty()).await;
+        for _ in 0..200 {
+            let _ = tokio::task::spawn_blocking(std::thread::yield_now).await;
+        }
+    }
+}
+
+/// The status and the body of an answer.
+async fn told_in(answer: Response) -> (u16, Vec<u8>) {
+    let status = answer.status().as_u16();
+    let body = axum::body::to_bytes(answer.into_body(), usize::MAX);
+    (status, body.await.expect("the body").to_vec())
+}
+
+/// A request whose work waits its time for two that do not end is `503 busy`, as one is that waits for the same
+/// command. Those take the places of requests with work, and past [`WORKS_MOST`] each is told at once. Of the first
+/// nothing was done, as of another command whose work does not begin, and what the others sent may stand yet, so
+/// each is told in its own words. What does not come
+/// back is said by the id of its route and never by its path.
+#[test]
+fn a_request_behind_work_that_does_not_end_is_told_and_the_daemon_says_the_work() {
+    const PAST: usize = 8;
+    OnAClock::runs(async |on| {
+        let mut works = Vec::new();
+        for (reply, work) in [held("one"), held("two"), held_before(1)] {
+            let asking = on.asks(1, reply);
+            on.stands_until(|| work.began.try_recv().is_ok()).await;
             works.push((asking, work));
         }
-        let waits = asks(Reply::Aside(Aside::new(|| panic!("work of the test"))));
-        while !lock(&replies).is_empty() {
-            let _ = tokio::task::spawn_blocking(std::thread::yield_now).await;
+        let ended = |waits: &tokio::task::JoinHandle<Response>| waits.is_finished();
+        let aside = Reply::Aside(Aside::new(|| panic!("work of the test")));
+        // One by one, so that each takes the reply that is meant for it.
+        let aside = on.asks(1, aside);
+        on.all_wait().await;
+        let other = on.asks(2, never());
+        on.all_wait().await;
+        // The first of them holds a place as well, and so does the other command.
+        let behind = (0..WORKS_MOST - 2 + PAST).map(|_| on.asks(1, never()));
+        let behind: Vec<_> = behind.collect();
+        let told = || behind.iter().filter(|waits| ended(waits)).count();
+        on.stands_until(|| told() >= PAST).await;
+        on.all_wait().await;
+        assert_eq!(told(), PAST, "at once");
+        assert!(!ended(&aside) && !ended(&other), "they wait for their time");
+        moves_until(|| ended(&aside) && ended(&other) && behind.iter().all(ended)).await;
+        let nothing = "The daemon takes no more work of this kind now. Ask again in a moment.";
+        let may_stand = "The same command is still under way, and what it does may stand yet. Send it again with the same id for its answer.";
+        let behind = behind.into_iter().map(|waits| (waits, may_stand));
+        for (waits, says) in behind.chain([(aside, nothing), (other, nothing)]) {
+            let (status, body) = told_in(waits.await.expect("a request behind them")).await;
+            assert_eq!(status, 503);
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("a problem");
+            assert_eq!(body["error"], "busy");
+            assert_eq!(body["message"], says);
         }
-        for _ in 0..8 {
-            let _ = tokio::task::spawn_blocking(std::thread::yield_now).await;
-        }
-        assert!(!waits.is_finished(), "it waits for its time");
-        moves_until(|| waits.is_finished()).await;
-        let busy = waits.await.expect("the request behind them");
-        assert_eq!(busy.status().as_u16(), 503);
         let mut said = String::new();
         moves_until(|| {
-            said.push_str(&queue.taken());
-            said.matches("findings.list has not come back").count() == 2
+            said.push_str(&on.queue.taken());
+            said.matches("findings.list has not come back").count() == 3
         })
         .await;
+        let of_a_command = "the work before a command of findings.list has not come back";
+        assert_eq!(said.matches(of_a_command).count(), 1, "{said}");
         assert!(!said.contains(ROUTE), "no path is said: {said}");
-        for (asking, work) in works {
+        let mut first = None;
+        for ((asking, work), status) in works.into_iter().zip([200, 200, 202]) {
             work.ends();
-            let read = asking.await.expect("the work ends");
-            assert_eq!(
-                read.status().as_u16(),
-                200,
-                "work that began is not cut off"
-            );
+            let gave = told_in(asking.await.expect("the work ends")).await;
+            assert_eq!(gave.0, status, "work that began is not cut off");
+            first = Some(gave);
         }
+        // Whoever was told so sends it again, and gets what the first got.
+        let again = on.asks(1, never()).await.expect("an answer");
+        assert_eq!(Some(told_in(again).await), first);
+    });
+}
+
+/// Whoever waits for the same command has one time for it, also where the first of them ended without an answer
+/// and it waits for the next one.
+#[test]
+fn the_time_behind_the_same_command_is_one_over_all_that_it_waits_for() {
+    OnAClock::runs(async |on| {
+        let (begins, began) = mpsc::channel();
+        let (ends, ended) = mpsc::channel::<()>();
+        let first = on.asks(
+            1,
+            working(move || {
+                let _ = begins.send(());
+                let _ = ended.recv();
+                panic!("the test")
+            }),
+        );
+        on.stands_until(|| began.try_recv().is_ok()).await;
+        let behind = [never(), never()].map(|reply| on.asks(1, reply));
+        on.all_wait().await;
+        tokio::time::advance(WORK_WAITS - Duration::from_secs(4)).await;
+        // Both ask the stand again, and one of them is the first now.
+        let (reply, work) = held_before(1);
+        lock(&on.replies).extend([reply, never()]);
+        drop(ends);
+        assert_eq!(first.await.expect("an answer").status().as_u16(), 500);
+        on.stands_until(|| work.began.try_recv().is_ok()).await;
+        on.all_wait().await;
+        // Four seconds are left of its time, and the clock moves on by one between two looks.
+        let mut looks = 0;
+        moves_until(|| {
+            looks += 1;
+            behind.iter().any(|waits| waits.is_finished())
+        })
+        .await;
+        assert!(looks < 8, "it is told after {looks} looks");
+        work.ends();
+        let mut gave = Vec::new();
+        for waits in behind {
+            gave.push(waits.await.expect("an answer").status().as_u16());
+        }
+        gave.sort_unstable();
+        assert_eq!(gave, [202, 503]);
     });
 }
 
