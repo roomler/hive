@@ -35,10 +35,10 @@ fn rows(count: usize) -> u16 {
 pub fn draw(buffer: &mut Buffer, shown: &Shown<'_>, depth: Depth) -> Drawn {
     let (width, height) = (buffer.area.width, buffer.area.height);
     let mut pen = Pen::new(buffer, depth);
-    // What the installation says of the sanitizer takes rows of its own above the items, or above the
-    // words that nothing needs the person.
+    // What the installation says of itself takes rows of its own above the items, or above the words that
+    // nothing needs the person.
     let needs = shown.page.map_or(0, |page| {
-        page.needs_you.len().max(1) + of_sanitizer(page, width).len()
+        page.needs_you.len().max(1) + of_installation(page, width).len()
     });
     // LIMITS stands in the left half, within its borders and a blank on each side.
     let limits_room = (width / 2).saturating_sub(3);
@@ -449,18 +449,20 @@ fn nothing(unread: bool, said: bool) -> (&'static str, Ink) {
     }
 }
 
-/// What the installation says of the sanitizer, each text in one row, or in two where `width` does not hold
-/// it: the second holds the rest of the words, which its drawing cuts. The secrets to rotate stand behind it,
-/// and in one row where something stands before them, so that the panel has room for an item.
-fn of_sanitizer(page: &Page, width: u16) -> Vec<String> {
+/// What the installation says of itself: what its sanitizer cannot do, then the secrets to rotate, then the events of
+/// its log that are not known. Each text takes one row, or two where `width` does not hold it: the second holds the rest
+/// of the words, which its drawing cuts. The secrets and the events have one row where something stands before them,
+/// so that the panel has room for an item.
+fn of_installation(page: &Page, width: u16) -> Vec<String> {
     let room = width.saturating_sub(4);
     let mut rows: Vec<String> = Vec::new();
     for said in &page.sanitizer {
         rows.extend(in_rows(said, room, 2));
     }
-    if let Some(said) = (page.rotate.as_ref()).and_then(|secrets| rotate(secrets, room)) {
+    let secrets = (page.rotate.as_ref()).and_then(|secrets| rotate(secrets, room));
+    for said in secrets.iter().chain(&page.lost) {
         let most = if rows.is_empty() { 2 } else { 1 };
-        rows.extend(in_rows(&said, room, most));
+        rows.extend(in_rows(said, room, most));
     }
     rows
 }
@@ -508,7 +510,7 @@ fn rotate(secrets: &SecretsToRotate, room: u16) -> Option<String> {
     )
 }
 
-/// NEEDS YOU: what the installation says of the sanitizer, where it is anything, then the items in the
+/// NEEDS YOU: what the installation says of itself ([`of_installation`]), where it is anything, then the items in the
 /// order of the API, as many as the panel holds, the selected one among them.
 fn needs_panel(pen: &mut Pen<'_>, area: Area, page: &Page, view: &View) {
     let width = area.width;
@@ -525,7 +527,7 @@ fn needs_panel(pen: &mut Pen<'_>, area: Area, page: &Page, view: &View) {
         pen.sides(y, &[0, width - 1]);
     }
     let mut top = area.y + 1;
-    for said in of_sanitizer(page, width) {
+    for said in of_installation(page, width) {
         pen.text(2, top, width - 4, &said, Ink::Alarm);
         top += 1;
     }
@@ -1401,7 +1403,7 @@ fn overlay_lines(
                 .collect::<Vec<_>>();
             if lines.is_empty() {
                 // The list stands over the panel that says it, so it says that something else needs the person.
-                let above = page.is_some_and(|page| !of_sanitizer(page, width).is_empty());
+                let above = page.is_some_and(|page| !of_installation(page, width).is_empty());
                 let (said, ink) = nothing(unread, above);
                 lines.push(vec![(said.to_owned(), ink)]);
             }
