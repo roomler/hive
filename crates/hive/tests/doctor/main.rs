@@ -14,6 +14,7 @@ mod allowed;
 mod faults;
 mod first_day;
 mod leftover;
+mod lost;
 mod record;
 mod seeded;
 mod steer;

@@ -50,7 +50,8 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use hive_api::contract::views::Installation;
+use hive_api::contract::unknown_events::UnknownEvents;
+use hive_api::contract::views::{Installation, One};
 use hive_api::contract::{MAJOR, REVISION};
 use hive_claude::adapter::HARNESS;
 use hive_claude::setup::{HOME_WORD, HOOK_ARGS, TIMEOUT};
@@ -210,6 +211,15 @@ pub(super) fn installation(given: &Given<'_>) -> Option<Installation> {
     let answered = ask(given, Id::Daemon, "GET", "/v1/installation", b"").ok()?;
     let read = || serde_json::from_slice(&answered.body).ok();
     (answered.status == 200).then(read)?
+}
+
+/// The lost events of the log that wait for the word of the person and those that they accepted, as the daemon of the home
+/// says it, where it answers and this build reads it.
+pub(super) fn unknown_events(given: &Given<'_>) -> Option<UnknownEvents> {
+    let answered = ask(given, Id::Database, "GET", "/v1/unknown-events", b"").ok()?;
+    let read = || serde_json::from_slice::<One<UnknownEvents>>(&answered.body).ok();
+    let one = (answered.status == 200).then(read)??;
+    Some(one.item)
 }
 
 /// Whether the setting steer is on in the daemon of the home, or will be from its next start on. A daemon that does
