@@ -17,10 +17,10 @@ use std::path::Path;
 use hive_api::contract::proof::hmac_sha256;
 use hive_core::clock::Entropy;
 use hive_core::handle::PatternName;
-use hive_registry::kinds::sanitizer::AllowedText;
 use hive_rules::sanitizer::patterns::{Allows, TextPrint};
 use hive_vault::folder::Files as _;
 
+use super::consent::Entry;
 use crate::vault::files::HomeFiles;
 
 /// The file of the key, at the top of the home.
@@ -125,11 +125,17 @@ impl fmt::Display for Code {
 
 impl AllowKey {
     /// The code of `entry`, of each of its parts with its length before it. The line at which it stands is no part.
-    pub fn code(&self, entry: &AllowedText) -> Code {
-        let (print, at) = (entry.print.to_string(), entry.at.to_string());
-        // It begins with a zero, which no name of a pattern holds, so no print is made of the same bytes.
-        let mut message = b"\0code".to_vec();
-        for part in [entry.pattern.as_str(), &print, &at, &entry.note] {
+    pub fn code(&self, entry: impl Into<Entry>) -> Code {
+        let entry = entry.into();
+        // It begins with a zero, which no name of a pattern holds, so no print is made of the same bytes. The word behind
+        // it is another one for a file, so an entry for a text and one for a file never have one code.
+        let to = if entry.is_of_a_file() {
+            b"\0file"
+        } else {
+            b"\0code"
+        };
+        let mut message = to.to_vec();
+        for part in entry.parts() {
             message.extend_from_slice(&part.len().to_be_bytes());
             message.extend_from_slice(part.as_bytes());
         }

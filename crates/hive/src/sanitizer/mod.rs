@@ -71,8 +71,12 @@ use hive_core::id::ProjectId;
 use hive_core::time::Timestamp;
 use hive_registry::file::{Disk, Files, Root};
 use hive_registry::kind::Kinds;
-use hive_registry::kinds::sanitizer::{AllowedText, FILE, InForce, SanitizerKind, in_force};
+use hive_registry::kinds::sanitizer::{
+    AllowedFile, AllowedText, FILE, InForce, SanitizerKind, in_force,
+};
 use hive_registry::registry::load;
+use hive_rules::contract::Subject;
+use hive_rules::sanitizer::denied::{AllowedPath, Judged, Lifted};
 use hive_rules::sanitizer::patterns::Allows;
 use hive_rules::sanitizer::rules::seen_in;
 use hive_rules::sanitizer::{
@@ -91,14 +95,16 @@ pub mod keeping;
 pub mod noticed;
 pub mod own;
 mod searched;
+pub mod stands;
 #[cfg(test)]
 pub(crate) mod tests;
 
 use allowed::{AllowKey, Allowed};
-use consent::{Asking, End, Spent, Yes};
+use consent::{Asking, End, Entry, Spent, Yes};
 use keeping::Vaults;
 use own::{OfHive, Own};
 pub use searched::{Reading, Searched};
+use stands::{Runs, Stands};
 
 /// How long a sanitizer that is closed waits before it tries again without a change of the vault,
 /// in milliseconds.
@@ -300,15 +306,17 @@ struct Adds {
     lifts: Lifts,
     patterns: Arc<Patterns>,
     denied: Arc<Denied>,
+    /// The files that a session of their project may read.
+    files: Arc<[AllowedFile]>,
 }
 
-/// By which entries of the file a text passes.
+/// By which entries of the file a text passes, and a file.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Entries {
     /// By each: `hive sanitize` asks, for the person ([`HomeSanitizer::adds_and_allows`]).
     Each,
     /// By those to which the person said yes: a door of Hive asks ([`HomeSanitizer::adds`]).
-    Those(Vec<AllowedText>),
+    Those(Vec<Entry>),
 }
 
 /// What the person said yes to, and what of it is spent.
@@ -329,7 +337,7 @@ struct Yeses {
 
 impl Yeses {
     /// Whether the person said yes to `entry` and the yes holds.
-    fn holds(&self, entry: &AllowedText) -> bool {
+    fn holds(&self, entry: &Entry) -> bool {
         self.said.contains(&Yes::now(entry, &self.spent))
     }
 
@@ -339,8 +347,8 @@ impl Yeses {
         if file.unread.is_some() {
             return;
         }
-        let entries = || file.adds.allowed.iter();
-        let stand: BTreeSet<Yes> = entries().map(|one| Yes::now(one, &self.spent)).collect();
+        let entries = Entry::all(&file.adds);
+        let stand: BTreeSet<Yes> = entries.map(|one| Yes::now(one, &self.spent)).collect();
         for yes in self.said.extract_if(.., |yes| !stand.contains(yes)) {
             self.spent.takes(yes);
             self.unwritten.insert(yes);
@@ -380,8 +388,23 @@ impl Lifts {
     fn goes_by(&self, entry: &AllowedText) -> bool {
         match &self.entries {
             Entries::Each => true,
-            Entries::Those(those) => those.contains(entry),
+            Entries::Those(those) => those.contains(&entry.into()),
         }
+    }
+
+    /// The files of `file` that a session of their project may read: those to which the person said yes. There are none
+    /// where the key does not read, as no text passes then, and none where the file does not read, since nobody knows
+    /// then what of it the person took out.
+    fn files(&self, file: &InForce) -> Arc<[AllowedFile]> {
+        let (Entries::Those(those), Some(Ok(_)), None) = (&self.entries, &self.key, file.unread)
+        else {
+            return Arc::default();
+        };
+        let files = those.iter().filter_map(|entry| match entry {
+            Entry::File(file) => Some(file.clone()),
+            Entry::Text(_) => None,
+        });
+        files.collect()
     }
 
     /// The texts of `file` that pass, or `None` where none does.
@@ -410,6 +433,7 @@ impl Adds {
             changes: 0,
             patterns: Arc::new(Patterns::new(patterns).allowing(allowed)),
             denied: Arc::new(Denied::new(paths, commands).in_homes(&homes)),
+            files: lifts.files(&of),
             lifts,
             of,
         }
@@ -593,6 +617,8 @@ struct Of {
     homes: Vec<String>,
     /// The values of Hive itself in the home.
     own: Own,
+    /// Who says whether a file that the person allowed stands.
+    stands: Stands,
     /// Held only to read or to write what it holds, and taken after `making` where one holds both.
     held: Mutex<Option<Held>>,
     /// The values that the last look gave ([`Of::joined`]). Taken after `held`.
@@ -682,6 +708,7 @@ impl HomeSanitizer {
             )),
             homes,
             own,
+            stands: Stands::default(),
             yeses: Mutex::default(),
             empty: OfVault(Arc::new(Matcher::empty())),
             clock,
@@ -916,18 +943,18 @@ impl HomeSanitizer {
         self.holds_by(file, &held)
     }
 
-    /// The entries of the file that let no text pass at the doors yet, since the person did not say yes to them.
-    pub fn waits(&self) -> Vec<AllowedText> {
+    /// The entries of the file that let nothing pass at the doors yet, since the person did not say yes to them.
+    pub fn waits(&self) -> Vec<Entry> {
         let yeses = lock(&self.0.yeses);
         let added = lock(&self.0.added);
-        let entries = added.of.adds.allowed.iter();
-        entries.filter(|one| !yeses.holds(one)).cloned().collect()
+        let entries = Entry::all(&added.of.adds);
+        entries.filter(|one| !yeses.holds(one)).collect()
     }
 
     /// Takes `file` in for the doors, which go by those of its entries that are among `yeses`.
     fn holds_by(&self, file: InForce, yeses: &Yeses) -> bool {
-        let entries = file.adds.allowed.iter();
-        let those: Vec<AllowedText> = entries.filter(|one| yeses.holds(one)).cloned().collect();
+        let entries = Entry::all(&file.adds);
+        let those: Vec<Entry> = entries.filter(|one| yeses.holds(one)).collect();
         let key = (!those.is_empty()).then(|| self.key());
         let entries = Entries::Those(those);
         self.holds(file, Lifts { entries, key })
@@ -1037,15 +1064,15 @@ impl HomeSanitizer {
         of.chain(self.lifts_nothing()).collect()
     }
 
-    /// Why nothing passes of what the person allowed, where the file allows a text and its key does not read.
+    /// Why nothing passes of what the person allowed, where the file allows anything and its key does not read.
     pub fn lifts_nothing(&self) -> Option<String> {
         let added = lock(&self.0.added);
         let Some(Err(why)) = &added.lifts.key else {
             return None;
         };
         Some(format!(
-            "what is allowed in `{FILE}` is looked for all the same, since `{}` in the home of Hive, the key \
-             by which Hive knows these texts, cannot be read: {why}",
+            "what is allowed in `{FILE}` is looked for all the same, and no session is given a file for it, since `{}` \
+             in the home of Hive, the key by which Hive knows what the person allowed, cannot be read: {why}",
             allowed::KEY
         ))
     }
@@ -1063,6 +1090,34 @@ impl HomeSanitizer {
     /// What no call of a project may read and run: what ships with Hive, and what the file of the home adds.
     pub fn denied_in(&self, _: Option<ProjectId>) -> Arc<Denied> {
         Arc::clone(&lock(&self.0.added).denied)
+    }
+
+    /// What a call of a session shows, as the rule on files goes by it: that of a session of `project` that was started in
+    /// the place `runs`, each `None` where nobody can say it.
+    ///
+    /// The tools of the harness that read are given a file that the person allowed in that project, where it stands
+    /// ([`stands`]). The disk is asked last, once a call names such a file, so that as little time as can be lies between
+    /// the look and the read. A call that is refused by the rule of such a file asks it as well, since the refusal names
+    /// the way to the file only where that works.
+    pub fn judges(
+        &self,
+        (project, runs): (Option<ProjectId>, Option<&Runs>),
+        subject: &Subject,
+    ) -> Judged {
+        let files: Vec<AllowedPath> = {
+            let added = lock(&self.0.added);
+            let of_it = added
+                .files
+                .iter()
+                .filter(|file| Some(file.project) == project);
+            of_it.map(|file| file.path.clone()).collect()
+        };
+        let stands = |file: &AllowedPath| runs.is_some_and(|runs| self.0.stands.says(file, runs));
+        let lifted = Lifted {
+            files: &files,
+            stands: &stands,
+        };
+        self.denied_in(project).judges_beside(subject, lifted)
     }
 
     /// What stands in a text that Hive is about to send into a session of `project`: a prompt, a steer, a
@@ -1214,14 +1269,26 @@ pub fn left_out(file: &InForce) -> Option<String> {
 
 /// That Hive holds what these entries allow, with their lines, or `None` where there is none: the person did not say
 /// yes to them ([`consent`]). The log of the daemon says it, `hive sanitize` and the doctor.
-pub fn without_a_yes<'a>(entries: impl Iterator<Item = &'a AllowedText>) -> Option<String> {
-    let mut lines = entries.map(|one| one.line).peekable();
-    lines.peek()?;
-    let lines = at_lines(lines);
-    Some(format!(
-        "what `{FILE}` allows {lines} has no yes of the person in the inbox, so Hive holds it like any other secret, in \
-         its sessions and in what it stores"
-    ))
+pub fn without_a_yes<T: Into<Entry>>(entries: impl Iterator<Item = T>) -> Option<String> {
+    let (files, texts): (Vec<Entry>, Vec<Entry>) =
+        entries.map(Into::into).partition(Entry::is_of_a_file);
+    let lines = |of: &[Entry]| {
+        let lines = of.iter().map(Entry::line);
+        (!of.is_empty()).then(|| at_lines(lines))
+    };
+    let texts = lines(&texts).map(|lines| {
+        format!(
+            "what `{FILE}` allows {lines} has no yes of the person in the inbox, so Hive holds it like any other secret, \
+             in its sessions and in what it stores"
+        )
+    });
+    let files = lines(&files).map(|lines| {
+        format!(
+            "the file that `{FILE}` allows {lines} has no yes of the person in the inbox, so no session is given it"
+        )
+    });
+    let said: Vec<String> = texts.into_iter().chain(files).collect();
+    (!said.is_empty()).then(|| said.join("; "))
 }
 
 /// The words for these lines of the file, eight at the most.

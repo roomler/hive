@@ -23,7 +23,7 @@ use hive_vault::matcher::{Known, MatchKey, Matcher};
 use hive_vault::vault::Add;
 
 use super::allowed::{AllowKey, KEY};
-use super::consent::{Spent, Yes};
+use super::consent::{Entry, Spent, Yes};
 use super::own::Own;
 use super::{
     AGAIN_MS, Closed, FAULT, FILES, FOLDERS, Guarded, HomeSanitizer, LOST, MAKES, Mark, OVERTAKEN,
@@ -34,7 +34,9 @@ use crate::vault::files::HomeFiles;
 use crate::vault::tests::away::{LINKS, unlink};
 use crate::vault::{self, By, Gone, Place};
 
+mod at_the_hub;
 mod fields;
+mod files;
 
 pub(crate) const HANDLE: &str = "vault:acme/reports-db";
 /// The handle as it stands inside a path.
@@ -1231,7 +1233,7 @@ fn what_the_person_allowed_passes_by_the_key_of_the_home_alone() {
     );
     assert!(!sanitizer.adds(file.clone()), "it is the same");
     let entry = file.adds.allowed[0].clone();
-    assert_eq!(sanitizer.waits(), std::slice::from_ref(&entry));
+    assert_eq!(sanitizer.waits(), [Entry::from(&entry)]);
     // A yes belongs to the entry as it reads: one to another print, time, note or pattern opens nothing.
     let other = |change: &dyn Fn(&mut AllowedText)| {
         let mut other = entry.clone();
@@ -1267,7 +1269,7 @@ fn what_the_person_allowed_passes_by_the_key_of_the_home_alone() {
         changed.adds.allowed = vec![other.clone()];
         sanitizer.adds(changed);
         assert!(finds(), "{other:?}");
-        assert_eq!(sanitizer.waits(), [other]);
+        assert_eq!(sanitizer.waits(), [Entry::from(&other)]);
     }
     // It left the file, so its yes is spent, and the same one given again opens nothing. The next one does, where it is
     // younger than the entry in the file.
