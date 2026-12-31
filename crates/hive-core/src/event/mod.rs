@@ -427,6 +427,8 @@ kinds! {
     SessionInterrupted(session::Interrupted),
     /// `session.given`
     SessionGiven(session::Given),
+    /// `session.instructed`
+    SessionInstructed(session::Instructed),
     /// `run.defined`
     RunDefined(run::Defined),
     /// `session.met`
@@ -927,6 +929,9 @@ pub enum EventError {
     /// A skip of an account that is taken back and has an end. Or a new order that does not hold the
     /// accounts of the one before, each once, or that is the one before.
     Accounts,
+    /// A report of the accepted changes that a session started with that names none, one twice, or more
+    /// than fit.
+    Changes,
     /// A message from an agent to itself.
     Message,
     /// An artifact that says neither where it is nor what it holds, or that names its tasks out of
@@ -1036,6 +1041,9 @@ impl fmt::Display for EventError {
             ),
             Self::Accounts => f.write_str(
                 "only a skip that is not taken back has an end, and a new order holds the accounts of the one before, each once, in another order",
+            ),
+            Self::Changes => f.write_str(
+                "only Hive reports the accepted changes that a session started with, and names at least one proposal, each once, and 32 at most",
             ),
             Self::Step => f.write_str(
                 "a step ends as its kind does: only a script names an exit and an output, and only a gate an answer",
@@ -1182,6 +1190,9 @@ impl EventError {
             ),
             Self::Accounts => Across(
                 "a skip that is taken back has no end, and a new order holds the accounts of the one before, each once, in another order, rules across the fields of the data",
+            ),
+            Self::Changes => Across(
+                "only Hive reports the accepted changes that a session started with, and names each proposal once, whatever was held of its file, a rule across the source and the entries of a list",
             ),
             Self::Message => Across(
                 "an agent sends a message to an agent other than itself, a rule across the envelope and the data",

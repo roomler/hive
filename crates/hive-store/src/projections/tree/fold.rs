@@ -1418,6 +1418,7 @@ fn subject(data: &Data) -> Option<Named> {
         Data::ModelRequestReported(reported) => event(reported.about),
         Data::SessionReported(reported) => event(reported.about),
         Data::SessionGiven(given) => event(given.about),
+        Data::SessionInstructed(instructed) => event(instructed.about),
         // Kept: the parent of a run and the session that a session goes on from, which the tree
         // keeps by themselves, since a group grows by them or is cut at them.
         Data::RunStarted(_)

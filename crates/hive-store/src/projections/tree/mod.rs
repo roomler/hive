@@ -2769,7 +2769,8 @@ const REPORTS: [&str; 6] = [
 ];
 
 /// The kinds that Hive alone writes, by their stored names: no session goes on by one.
-const OF_HIVE_ALONE: [&str; 58] = [
+const OF_HIVE_ALONE: [&str; 59] = [
+    "session.instructed",
     "session.launched",
     "placement.decided",
     "schedule.fired",

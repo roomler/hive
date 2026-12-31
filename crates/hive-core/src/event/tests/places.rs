@@ -73,6 +73,10 @@ pub(in crate::event) const LEFT_OUT: &[(&str, &str)] = &[
         "LossMark",
         "a digest of a store and of what is left of a damaged row, by which a daemon knows the row again, which names nothing",
     ),
+    (
+        "TextHash",
+        "a digest of a text, by which two versions of it are told apart, which names nothing that Hive holds",
+    ),
 ];
 
 use What::{Definition, Join, Label};

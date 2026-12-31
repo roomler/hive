@@ -2483,6 +2483,42 @@
           "type": "null"
         },
         "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/session.instructed"
+        },
+        "kind": {
+          "const": "session.instructed"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent",
+        "session"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
           "type": "null"
         },
         "data": {
@@ -4416,6 +4452,26 @@
         }
       ]
     },
+    "ChangeStands": {
+      "description": "Whether a file stands as before a change or as after it.\n\nOf a text it is judged by the lines of the change alone, so an edit elsewhere in the file does not\nmatter. Each hunk of the diff has two sides: the old one is its lines that stay and those that go,\nthe new one its lines that stay and those that come. A side is found where its lines stand in the\ntext one behind the other, wherever that is, whatever ends each line. Where a change adds or takes\nlines at an end of the file, the shorter side is a part of the longer one, and is not counted where\nit is found within that. Where neither side of a hunk is found, both are looked for again with one\nline less of those that stay at either end, and so on while each side has a line left that is not\nempty. So where a change only takes lines out, a line that stays beside them has to show that they\nare gone, and where a line stands twice in the file, the lines around it tell which of the two is\nmeant.\n\nThe hash beside it stays true should a later build judge by a better rule. Serialised as\n`\"before\"`, `\"after\"` or `\"neither\"`.",
+      "oneOf": [
+        {
+          "description": "The old side of every hunk is found, and the new side of none.",
+          "type": "string",
+          "const": "before"
+        },
+        {
+          "description": "The new side of every hunk is found, and the old side of none.",
+          "type": "string",
+          "const": "after"
+        },
+        {
+          "description": "Anything else, as where somebody rewrote the lines since, or undid a part of the change.",
+          "type": "string",
+          "const": "neither"
+        }
+      ]
+    },
     "Checker": {
       "description": "Who may check an item. A leaf type, part of an item's definition.\n\nThe agent ticking its own box is the weakest of the four, and an item that matters names a\nscript, a verifier or the person (`docs/concepts/task-and-checklist.md`). So the agent's own\ntick comes from the agent that owns the task, a verifier's from another agent, a script's from\nthe node that ran it and from no actor, and the person's from a person.\n\nSerialised with its kind: `{\"kind\":\"agent\"}`, `{\"kind\":\"script\",\"command\":\"sha256:...\"}`,\n`{\"kind\":\"verifier\",\"role\":\"reviewer\"}` or `{\"kind\":\"person\"}`. A kind without fields is an\nempty struct variant, so that it refuses an unknown field as the others do.",
       "oneOf": [
@@ -6079,6 +6135,87 @@
         "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "InstructedChange": {
+      "description": "An accepted proposal and what a checkout held of the file that it changed. Serialised as its\nfields.",
+      "type": "object",
+      "properties": {
+        "held": {
+          "description": "What the checkout held at that path.",
+          "$ref": "#/$defs/InstructionHeld"
+        },
+        "proposal": {
+          "description": "The proposal, whose event names the project and the repository of the file, and whose diff names\nits path.",
+          "$ref": "#/$defs/ProposalId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "proposal",
+        "held"
+      ]
+    },
+    "InstructionHeld": {
+      "description": "What a checkout held at the path of an instruction file. Serialised as\n`{\"kind\":\"text\",\"hash\":\"sha256:...\",\"stands\":\"after\"}`, `{\"kind\":\"absent\",\"stands\":\"neither\"}` or\n`{\"kind\":\"unread\"}`.",
+      "oneOf": [
+        {
+          "description": "A text.",
+          "type": "object",
+          "properties": {
+            "hash": {
+              "description": "The hash that names its version.",
+              "$ref": "#/$defs/TextHash"
+            },
+            "kind": {
+              "type": "string",
+              "const": "text"
+            },
+            "stands": {
+              "description": "Whether it is the text before the change or after it.",
+              "$ref": "#/$defs/ChangeStands"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "hash",
+            "stands"
+          ]
+        },
+        {
+          "description": "No file. It is a version like any other, since a change can take a file away or make one.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "absent"
+            },
+            "stands": {
+              "description": "Where no file is there, that is `before` for a change that makes the file, `after` for one that\ntakes it away, and `neither` for one that changes its lines.",
+              "$ref": "#/$defs/ChangeStands"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "stands"
+          ]
+        },
+        {
+          "description": "Nobody can say, since the file could not be read. It is no version.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unread"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        }
+      ]
     },
     "JobName": {
       "description": "The name of a job of Hive's own, which the scheduler runs at its times, such as `retention`\nor `limits` (`docs/concepts/scheduler.md`). It is unique among the jobs of a build, and a\ntimer names the job that runs when it fires.",
@@ -8411,6 +8548,36 @@
       "minLength": 36,
       "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
     },
+    "SessionInstructedOn": {
+      "description": "The kind of the event of the session family that a report of accepted changes is about, by the\nsecond word of its name, with the changes. A session's start is the one kind reported on.\nSerialised as `{\"kind\":\"started\",\"changes\":[...]}`.",
+      "oneOf": [
+        {
+          "description": "A `session.started`.",
+          "type": "object",
+          "properties": {
+            "changes": {
+              "description": "The accepted proposals, each named once, those that were accepted last first.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/InstructedChange"
+              },
+              "maxItems": 32,
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "kind": {
+              "type": "string",
+              "const": "started"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "changes"
+          ]
+        }
+      ]
+    },
     "SessionReportOn": {
       "description": "The kind of the event of the session family that a report is about, by the second word of its\nname, with the facts that fit it. A session's start is the one kind reported on. Serialised as\n`{\"kind\":\"started\",\"model\":null,\"effort\":null,\"account\":null,\"derived_from\":null}`.",
       "oneOf": [
@@ -8870,6 +9037,13 @@
         "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "TextHash": {
+      "description": "The hash of a text by which two versions of it are told apart: the SHA-256 of its bytes, with\neach end of a line read as one line feed, since git writes one version with other ends of lines on\nanother system.\n\nIt names no body: Hive holds no text for it. Serialised as `sha256:` with 64 lowercase\nhexadecimal digits.",
+      "type": "string",
+      "maxLength": 71,
+      "minLength": 71,
+      "pattern": "^sha256:[0-9a-f]{64}$"
     },
     "Tier": {
       "description": "A named class of capability and price that resolves to a concrete model and effort on each\nharness. The five names are decided (decision D13). Which model and effort each one is on a\nharness is configuration, and it changes when a vendor ships a model.\n\nThe tiers have no order here. Which of two tiers costs less is decided by that mapping, so the\nrouter owns the rule that a downgrade goes to a cheaper tier. One rule holds by the meaning of\nthe names and is kept here: nothing is downgraded to `max`.\n\nSerialised as its name: `\"deep\"`, `\"standard\"`, `\"fast\"`, `\"bulk\"` or `\"max\"`.",
@@ -11923,6 +12097,25 @@
       "required": [
         "body",
         "complete"
+      ]
+    },
+    "session.instructed": {
+      "description": "`session.instructed`: which of the changes that a person accepted in their instruction files the\ncheckout of a session held as the session started. It is a report on the start.\n\nThe daemon writes it, beside its other work, once it takes the start of a session, for the\nproposals that a person accepted not long before, and writes none where there is no such proposal.\nOnly Hive writes the kind, from the source `hive`, which its check holds.\nBy it a reader tells the sessions that ran with the text before a change from those that ran with\nthe text after it. The time of the change does not tell them apart: another checkout, or a session\nthat was running, holds the old text long after.\n\nIt says what the checkout held and not what the session loaded: a file in a folder below, or a\nrule for some paths, is loaded later or never. It names the file by the proposal alone, and holds\nno text of it and no path. A proposal changes one file, so one entry says it all.\n\nIt names at least one proposal, each once, and [`Instructed::MOST`] at most: the writer names those\nfirst that were accepted last, and leaves the older ones out. Of a proposal that it does not name\nit says nothing, so the session is neither one with that change nor one without it. Serialised as\n`{\"about\":\"<id>\",\"on\":{\"kind\":\"started\",\"changes\":[{\"proposal\":\"<id>\",\"held\":{\"kind\":\"text\",\"hash\":\"sha256:...\",\"stands\":\"after\"}}]}}`.",
+      "type": "object",
+      "properties": {
+        "about": {
+          "description": "The id of the start that this report adds to.",
+          "$ref": "#/$defs/EventId"
+        },
+        "on": {
+          "description": "The kind of that event, with the changes.",
+          "$ref": "#/$defs/SessionInstructedOn"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "about",
+        "on"
       ]
     },
     "session.interrupted": {
