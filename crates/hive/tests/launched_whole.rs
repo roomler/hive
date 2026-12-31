@@ -20,7 +20,8 @@
 //! profile. The fake harness that plays a script fires no hook there, so the test runs the hook that
 //! `hive setup claude` wrote in its place, with the input that Claude Code gives it ([`Whole::fires`],
 //! [`Whole::calls`]), and writes the lines of the transcript ([`Whole::writes`]). The rest the fake harness says
-//! itself.
+//! itself. What becomes of a call Claude Code reads of the hook of the launch alone, so a test that asks for that runs
+//! that one ([`Whole::judged`]).
 //!
 //! The daemon runs with a folder of the test as the home folder of its user, and with a path that holds
 //! the fake harness first. No variable of a harness and none of Hive's goes along from the environment of
@@ -37,6 +38,7 @@ use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -50,7 +52,9 @@ use hive::daemon::launched::part::{KEPT, LAUNCHING, SESSIONS};
 use hive::daemon::launched::spawn::KeeperSpawn;
 use hive::daemon::paths::STEER_ON;
 use hive::daemon::sources::{SystemClock, SystemEntropy};
+use hive_claude::launch::rules;
 use hive_claude::launch::spawn::Spawn as _;
+use hive_claude::setup::LAUNCHED_VERSION;
 use hive_core::clock::{Clock as _, draw};
 use hive_core::place::Folder as PlaceFolder;
 use hive_store::ingest::places::{Disk, Resolve as _};
@@ -77,12 +81,60 @@ const INTERRUPTED: &str = "Interrupt";
 /// The point at which Claude Code says that it is about to run a tool, before it asks for the permission.
 const CALLED: &str = "PreToolUse";
 
+/// How each refusal begins of a call about which no rule was asked in time.
+const UNASKED: &str = "Hive could not ask ";
+
 /// The point at which Claude Code says that a tool ran.
 const RAN: &str = "PostToolUse";
 
 /// The starts of the names of the variables that no process of these tests gets from the environment of the
 /// test: those of a harness and those of Hive.
 const NOT_INHERITED: [&str; 3] = ["ANTHROPIC", "CLAUDE", "HIVE"];
+
+/// The first hook at `point` in the settings `settings`: its program and its words.
+fn command_of(settings: &Value, point: &str) -> Vec<String> {
+    let hook = &settings["hooks"][point][0]["hooks"][0];
+    let words = hook["args"].as_array().into_iter().flatten();
+    let hook: Vec<String> = [&hook["command"]]
+        .into_iter()
+        .chain(words)
+        .filter_map(|word| word.as_str().map(str::to_owned))
+        .collect();
+    assert!(hook.len() > 1, "a hook at {point}: {settings}");
+    hook
+}
+
+/// What Claude Code reads of the hook of a launch before a call.
+#[derive(Debug)]
+enum Before {
+    /// Nothing that holds the call back, so it runs: what was read.
+    GoesOn(String),
+    /// A refusal since no rule was asked in time, by the hook itself or by the daemon. This call is over, and the agent
+    /// may make another like it.
+    Unasked,
+    /// A rule refuses the call or has the person asked: what it says for this point.
+    HeldBack(Value),
+}
+
+impl Before {
+    /// What Claude Code reads of `said`, which the hook printed.
+    fn of(said: &str) -> Self {
+        let read = serde_json::from_str::<Value>(said).unwrap_or_default();
+        let read = &read["hookSpecificOutput"];
+        match read["permissionDecision"].as_str() {
+            Some("deny") if reason_of(read).starts_with(UNASKED) => Self::Unasked,
+            Some("deny" | "ask") => Self::HeldBack(read.clone()),
+            _ => Self::GoesOn(said.to_owned()),
+        }
+    }
+}
+
+/// The reason with which what is `said` before a call holds it back.
+fn reason_of(said: &Value) -> &str {
+    said["permissionDecisionReason"]
+        .as_str()
+        .unwrap_or_default()
+}
 
 /// An installation of a person with one project, whose daemon launches.
 struct Whole {
@@ -91,6 +143,8 @@ struct Whole {
     /// The orphans of the sessions, ended with the test.
     orphans: Orphans,
     kit: Installed,
+    /// The version of the harness.
+    version: String,
     /// The connection over which the test reads from the daemon again and again ([`Whole::exchanges`]).
     kept: RefCell<Option<BufReader<TcpStream>>>,
     /// The folder of the test, which goes last.
@@ -124,6 +178,7 @@ impl Whole {
             daemon: None,
             orphans: Orphans::of(kit.folder()),
             kit,
+            version: first,
             kept: RefCell::default(),
             root,
         };
@@ -140,15 +195,7 @@ impl Whole {
         let settings = below(self.root.folder(), "user/.claude/settings.json");
         let settings = std::fs::read(settings).expect("the settings of the profile");
         let settings: Value = serde_json::from_slice(&settings).expect("settings");
-        let hook = &settings["hooks"]["Stop"][0]["hooks"][0];
-        let words = hook["args"].as_array().into_iter().flatten();
-        let hook: Vec<String> = [&hook["command"]]
-            .into_iter()
-            .chain(words)
-            .filter_map(|word| word.as_str().map(str::to_owned))
-            .collect();
-        assert!(hook.len() > 1, "the hook of the setup: {settings}");
-        hook
+        command_of(&settings, STOPPED)
     }
 
     /// The same with the setting steer turned on by the person.
@@ -527,8 +574,50 @@ impl Whole {
     }
 
     /// Runs the hook of the profile at `point` of the turn `turn` of `session`, with `more` beside the keys that
-    /// every hook has, and gives what it answers the harness.
-    fn hooks(&self, session: &str, point: &str, turn: usize, more: Value) -> String {
+    /// every hook has. Claude Code does not wait for it at a call and reads nothing of it there, so what it answers
+    /// says nothing of what becomes of a call: that says the hook of the launch ([`Whole::judged`]).
+    fn hooks(&self, session: &str, point: &str, turn: usize, more: Value) {
+        self.runs(&self.hook(), None, &self.input(session, point, turn, more));
+    }
+
+    /// The hook that the launch of `session` gave it before a call, which Claude Code waits for: the command of the
+    /// settings file that the launch wrote.
+    fn hook_of_the_launch(&self, session: &str) -> Vec<String> {
+        let folder = self.folder(session).expect("the folder of the session");
+        let settings = std::fs::read(rules::file(&folder)).expect("the settings of the launch");
+        let settings: Value = serde_json::from_slice(&settings).expect("settings");
+        command_of(&settings, CALLED)
+    }
+
+    /// What Claude Code reads of the hook of the launch before the call `call` of the turn `turn` of `session`.
+    fn read_before(&self, session: &str, turn: usize, call: &Value) -> Before {
+        let input = self.input(session, CALLED, turn, call.clone());
+        let hook = self.hook_of_the_launch(session);
+        Before::of(&self.runs(&hook, Some(&self.version), &input))
+    }
+
+    /// What a rule says before a call like `call` of the turn `turn` of `session`, which it does not let go on. A
+    /// machine that is busy may bring no answer of the daemon in time, and the hook then refuses the call by itself.
+    /// That is no hole, and the agent may make the call anew, so it is made here until the daemon answers, each time
+    /// with an id of its own ([`anew`]). A call that goes on fails the test at once, with `when`.
+    fn judged(&self, session: &str, turn: usize, call: &Value, when: &str) -> Value {
+        let mut judged = None;
+        self.within(&format!("{when}, a rule answers"), || {
+            match self.read_before(session, turn, &anew(call)) {
+                Before::GoesOn(said) => {
+                    panic!("{when}, the call is let through: {said:?}; {}", self.said())
+                }
+                Before::Unasked => {}
+                Before::HeldBack(said) => judged = Some(said),
+            }
+            judged.is_some()
+        });
+        judged.expect("a rule answered")
+    }
+
+    /// The input of the hook at `point` of the turn `turn` of `session`, with `more` beside the keys that every
+    /// hook has.
+    fn input(&self, session: &str, point: &str, turn: usize, more: Value) -> Value {
         let folder = self.folder(session).expect("the folder of the session");
         let harness_id = folder.file_name().and_then(|name| name.to_str());
         let harness_id = harness_id.expect("the id that the harness gives the session");
@@ -542,10 +631,18 @@ impl Whole {
         });
         let keys = input.as_object_mut().expect("the input of a hook");
         keys.extend(more.as_object().cloned().into_iter().flatten());
-        let hook = self.hook();
+        input
+    }
+
+    /// Runs the command `hook` with `input`, as Claude Code runs a hook, and gives what it prints. A launch states the
+    /// version of its harness to each process of the session, `stated`.
+    fn runs(&self, hook: &[String], stated: Option<&str>, input: &Value) -> String {
         let words: Vec<&str> = hook[1..].iter().map(String::as_str).collect();
-        let mut ran = self
-            .command(&words)
+        let mut command = self.command(&words);
+        if let Some(version) = stated {
+            command.env(LAUNCHED_VERSION, version);
+        }
+        let mut ran = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -1535,6 +1632,76 @@ fn a_pause_that_did_not_reach_its_session_is_told_and_never_comes_late() {
     whole.ends(&session);
 }
 
+/// How the refusal of a call begins that would launch a session: that is the person's alone.
+const PERSONS: &str = "Hive asks the person alone";
+
+/// The call of a session that would launch another.
+fn launches() -> Value {
+    json!({
+        "tool_name": "Bash",
+        "tool_input": { "command": "hive steer launch shop --brief Pick" },
+    })
+}
+
+/// The call `call` as the agent makes it anew: with an id that no call before it had.
+fn anew(call: &Value) -> Value {
+    static MADE: AtomicUsize = AtomicUsize::new(0);
+    let mut call = call.clone();
+    let id = MADE.fetch_add(1, Ordering::Relaxed);
+    call["tool_use_id"] = json!(format!("toolu_{id}"));
+    call
+}
+
+/// A session makes a call while its daemon hangs, and while none runs. No answer comes, however long the hook of the
+/// launch waits, so it refuses the call by itself, also one that no rule would hold back. The hook of the profile says
+/// nothing then: in a session by hand it stands alone, and the person's work goes on. Once the daemon goes on, or the
+/// next one runs, the rules judge the calls as before.
+#[test]
+fn no_call_of_a_launched_session_goes_on_while_its_daemon_gives_no_answer() {
+    let mut whole = Whole::steered("launched-whole-no-answer");
+    let session = whole.launch("Pick the apples.", [turn(), turn()].concat());
+    whole.finishes(&session, 1);
+    let harmless = json!({
+        "tool_name": "Bash",
+        "tool_input": { "command": "just test" },
+    });
+    let unasked = |whole: &Whole, when: &str| {
+        for call in [&harmless, &launches()] {
+            let read = whole.read_before(&session, 1, &anew(call));
+            assert!(matches!(read, Before::Unasked), "{when}: {read:?}");
+            let input = whole.input(&session, CALLED, 1, anew(call));
+            let of_the_profile = whole.runs(&whole.hook(), None, &input);
+            assert_eq!(of_the_profile, "", "{when}, by hand");
+        }
+    };
+    let judges = |whole: &Whole, when: &str| {
+        let said = whole.judged(&session, 1, &launches(), when);
+        assert!(reason_of(&said).starts_with(PERSONS), "{when}: {said}");
+        // A busy machine may bring no answer in time, and nothing else holds this call back.
+        whole.within("the call that no rule holds back goes on", || {
+            match whole.read_before(&session, 1, &anew(&harmless)) {
+                Before::GoesOn(_) => true,
+                Before::Unasked => false,
+                Before::HeldBack(said) => panic!("{when}: {said}"),
+            }
+        });
+    };
+    judges(&whole, "while the daemon answers");
+    #[cfg(unix)]
+    {
+        let daemon = whole.daemon.as_ref().expect("a daemon runs").id();
+        let halted = Halted::new(daemon);
+        unasked(&whole, "while the daemon hangs");
+        halted.goes_on();
+        judges(&whole, "once the daemon goes on");
+    }
+    whole.stops();
+    unasked(&whole, "while no daemon runs");
+    whole.starts();
+    judges(&whole, "once the next daemon runs");
+    whole.ends(&session);
+}
+
 /// The keeper of a session was killed, and what it kept of its harness, which runs on, does not read. The daemon that
 /// starts then cannot tell whether that harness runs, and holds the session as its own: a call that a rule closes is
 /// refused as before, at that start, after a stop of the person and at the start after it. The stop ends nothing by a
@@ -1550,16 +1717,10 @@ fn a_session_whose_harness_nobody_can_name_keeps_the_rules_that_close_its_calls(
     let reach: Reach = serde_json::from_slice(&reach).expect("a reach");
     let harness = whole.harness(&session);
     let is_closed = |whole: &Whole, when: &str| {
-        let call = json!({
-            "tool_name": "Bash",
-            "tool_input": { "command": "hive steer launch shop --brief Pick" },
-            "tool_use_id": "toolu_unnamed",
-        });
-        let said = whole.hooks(&session, CALLED, 1, call);
+        let said = whole.judged(&session, 1, &launches(), when);
         assert!(
-            said.contains("\"deny\"") && said.contains("Hive asks the person alone"),
-            "{when}, a call that a rule closes is let through: {said:?}; {}",
-            whole.said()
+            said["permissionDecision"] == "deny" && reason_of(&said).starts_with(PERSONS),
+            "{when}, another rule holds the call back: {said}"
         );
     };
     is_closed(&whole, "while the keeper runs");
