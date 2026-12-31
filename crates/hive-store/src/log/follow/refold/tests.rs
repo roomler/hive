@@ -2,6 +2,7 @@
 //! page, over the restart of a daemon whose rows a later event left behind, in memory that stays
 //! flat in the days of the log, and through a store that fails in its middle.
 
+mod met;
 mod parts;
 mod quiet;
 

@@ -37,7 +37,8 @@
 //! group that the pass folded comes back with its events before the event. Rows written before the
 //! pass, of a group that stands once the pass has passed their change, go as well, but for a group
 //! that ended before the hold by the hub's clock at the call: it folds later in the pass, and keeps
-//! them where they hold it.
+//! them where they hold it. Each such group is looked at on the page that passes the change of its
+//! rows, and again only where something changed it since (`refold/met.rs`).
 //!
 //! A group whose answers fail, or whose write the store refuses, stands for the rest of the pass
 //! and blocks no other, as in the fold. Where a read fails, or a removal of rows, every projection
@@ -60,8 +61,10 @@ use crate::log::fold::{
     Folded, FoldedAt, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, Narrow, Order, Place, Row,
 };
 use due::Due;
+use met::Met;
 
 mod due;
+mod met;
 
 /// The most groups that a pass gives the store in one call, which one commit keeps. A page rarely
 /// folds more than a few, but the last page folds all that wait for it, and what a call holds stands
@@ -106,7 +109,7 @@ struct Pass<'a> {
     due: Due,
     /// The groups of rows of the mark written before the pass at the change of an event that
     /// the pass gave or after it, which the pass has not folded, each with that change.
-    met: BTreeMap<RunId, u64>,
+    met: Met,
     /// The groups whose answers failed, or whose write the store refused, with the error.
     failed: BTreeMap<RunId, StoreError>,
     /// The groups that the pass wrote or kept, by the run that names each: the rows of the mark
@@ -142,7 +145,7 @@ impl<'a> Pass<'a> {
             waits: BTreeMap::new(),
             wakes: BTreeSet::new(),
             due: Due::until(before),
-            met: BTreeMap::new(),
+            met: Met::default(),
             failed: BTreeMap::new(),
             folded: BTreeSet::new(),
             parts: BTreeMap::new(),
@@ -173,7 +176,7 @@ impl<'a> Pass<'a> {
             self.quiet.remove(&key);
         }
         self.waits.remove(&group.run);
-        self.met.remove(&group.run);
+        self.met.forgets(&group.run);
         self.failed.remove(&group.run);
         self.folded.insert(group.run);
         self.whole.extend(group.agents.iter().copied());
@@ -190,8 +193,12 @@ impl<'a> Pass<'a> {
 
     /// Notes that a group came back, whose events the pass gave before: its agents stand, it is no
     /// part that the pass keeps, and it is looked at again once the hold has passed the latest time
-    /// read.
-    fn back(&mut self, group: &Group) {
+    /// read. The groups that share a key with it are looked at again, and those of the agent `apart`,
+    /// where the group is a part of it: a rest does not end before its parts.
+    fn back(&mut self, group: &Group, apart: Option<AgentId>) {
+        for key in group.keys().into_iter().chain(apart.map(Key::Agent)) {
+            self.met.touches(&key);
+        }
         for agent in &group.agents {
             self.whole.remove(agent);
         }
@@ -230,7 +237,7 @@ impl<'a> Pass<'a> {
         self.store.unfold_under(self.mark, groups)?;
         for run in groups {
             self.waits.remove(run);
-            self.met.remove(run);
+            self.met.forgets(run);
         }
         Ok(())
     }
@@ -419,6 +426,7 @@ impl Followers {
         self.rounds(event, &mut |followers, keys| {
             let mut brought = false;
             for key in keys {
+                pass.met.touches(key);
                 if followers.holds(key) || pass.quiet(key, change) {
                     continue;
                 }
@@ -429,7 +437,7 @@ impl Followers {
                     }
                     until = until.min(found.change.get());
                     if found.change.get() >= change {
-                        (pass.met.entry(found.group)).or_insert(found.change.get());
+                        pass.met.meets(found.group, found.change.get());
                         continue;
                     }
                     // A group with a record that the events of this one name comes back first,
@@ -451,7 +459,7 @@ impl Followers {
                     }
                     for run in &back {
                         if let Some(group) = pass.store.group_under(pass.mark, *run)? {
-                            pass.back(&group);
+                            pass.back(&group, followers.apart(&group));
                         }
                     }
                     pass.unfold(&back)?;
@@ -496,7 +504,7 @@ impl Followers {
         let mut back = Vec::new();
         for run in &all {
             if let Some(group) = pass.store.group_under(pass.mark, *run)? {
-                pass.back(&group);
+                pass.back(&group, self.apart(&group));
                 back.push(group);
             }
         }
@@ -537,9 +545,10 @@ impl Followers {
     /// Every parted projection is then given the end of the fold, whether or not a group folded
     /// (`Parted::folded`). Then the rows met that the pass has passed go, of groups that did not
     /// fold and had not ended before the hold by the hub's clock at the call: a group that had
-    /// folds on a later page, and keeps its rows where they hold it. On the last page nothing
-    /// waits, and the rows of each group that the pass neither wrote nor kept go, met or not: no
-    /// key finds those of a group whose every event left it.
+    /// folds on a later page, and keeps its rows where they hold it. It is looked at again only
+    /// where something changed it ([`Met`]). On the last page nothing waits, and the rows of each
+    /// group that the pass neither wrote nor kept go, met or not: no key finds those of a group
+    /// whose every event left it.
     fn fold_page(
         &mut self,
         reader: &dyn Reader,
@@ -654,19 +663,19 @@ impl Followers {
             }
         }
         self.end_fold();
-        let mut passed = BTreeSet::new();
-        let mut keys = BTreeSet::new();
         if last {
-            passed.extend(pass.of_no_group(&BTreeSet::new())?);
-        } else {
-            for (run, change) in &pass.met {
-                if *change <= until && !pass.waits.contains_key(run) {
-                    passed.insert(*run);
-                    keys.insert(Key::Run(*run));
-                }
-            }
-            for spared in self.ended_among(&keys, pass.before) {
-                passed.remove(&spared.run);
+            let gone = pass.of_no_group(&BTreeSet::new())?;
+            return pass.unfold(&gone);
+        }
+        let mut passed = pass.met.passed(until);
+        debug_assert!(
+            passed.iter().all(|run| !pass.waits.contains_key(run)),
+            "a group waits for the change of its rows, which is the change it was met with"
+        );
+        let keys = passed.iter().copied().map(Key::Run).collect();
+        for spared in self.ended_among(&keys, pass.before) {
+            if passed.remove(&spared.run) {
+                pass.met.spares(&spared);
             }
         }
         pass.unfold(&passed.into_iter().collect::<Vec<_>>())
