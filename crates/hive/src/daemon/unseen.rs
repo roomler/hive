@@ -107,8 +107,9 @@ const MINUTE_MS: i64 = 60 * 1000;
 /// agent, as the watch lets a session go (`done` in `hub.rs`). So an event of an ended session
 /// takes it back in only where it takes the end back by the rule of the tree, which alone says it,
 /// and an end that does not stand, as one that states a time before the session last went on,
-/// takes nothing out. Whether the tree holds an end of a session that stands changes only with an
-/// event of that session, and the ingest writes the start of the agent of a session before the
+/// takes nothing out. An event that does not read is asked about as well: where a disk lost what it said, the
+/// tree may take it that the session went on by it. Whether the tree holds an end of a session that stands changes
+/// only with an event of that session, and the ingest writes the start of the agent of a session before the
 /// start of the session or in the same take, so the answer at the take of the last event of a
 /// session holds until its next event.
 ///
@@ -228,7 +229,7 @@ impl Projection for Unended {
     }
 
     fn version(&self) -> u32 {
-        1
+        2
     }
 
     fn reads(&self) -> Reads {
@@ -236,14 +237,17 @@ impl Projection for Unended {
     }
 
     fn apply(&mut self, stored: &Stored) {
-        let ReadEvent::Read(event) = &stored.event else {
-            if let Some(agent) = stored.stated.agent.filter(|_| starts_agent(stored)) {
-                let starts = self.unread.entry(agent).or_default();
-                starts.insert(stored.event.id());
+        let session = match &stored.event {
+            ReadEvent::Read(event) => event.session,
+            ReadEvent::Unread(unread) => {
+                if let Some(agent) = stored.stated.agent.filter(|_| starts_agent(stored)) {
+                    let starts = self.unread.entry(agent).or_default();
+                    starts.insert(stored.event.id());
+                }
+                unread.session()
             }
-            return;
         };
-        if let Some(session) = event.session {
+        if let Some(session) = session {
             self.index.get_mut().take(session, stored.position.change());
         }
     }
