@@ -169,7 +169,9 @@ impl fmt::Display for NotAllowed {
                 f,
                 "it holds the letter U+{:04X}. Who is asked reads the path, so its letters beyond a to z are those of scripts \
                  of which Hive knows that each is shown and is written in one way alone: Latin with its marks, Greek, Cyrillic, Armenian, Georgian, those of Japan and Korea, and Han. A letter whose mark stands \
-                 behind it as a sign of its own is none of these",
+                 behind it as a sign of its own is none of these, nor is a syllable in its parts, and macOS can give back a name so. \
+                 What helps is to make the file or the folder anew under a name in which each letter is typed as one sign, or \
+                 under one without such a letter",
                 u32::from(*letter)
             ),
             Self::Name => f.write_str(

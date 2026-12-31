@@ -327,8 +327,6 @@ struct Yeses {
     said: BTreeSet<To>,
     /// Those of the log of which nobody found the words yet that the person read. None of them opens anything.
     logged: BTreeSet<Yes>,
-    /// Those that hold by their id alone, until the daemon takes them in with their entries ([`HomeSanitizer::said_to`]).
-    by_id: BTreeSet<Yes>,
     /// Those that hold no more, since the file had their entry no more.
     spent: Spent,
     /// Those of them that the log may not have yet.
@@ -343,8 +341,7 @@ struct Yeses {
 impl Yeses {
     /// Whether the person said yes to `entry` and the yes holds.
     fn holds(&self, entry: &Entry) -> bool {
-        let needs = To::now(entry, &self.spent);
-        self.said.contains(&needs) || self.by_id.contains(&needs.yes)
+        self.said.contains(&To::now(entry, &self.spent))
     }
 
     /// The yeses that the entries of `file` need.
@@ -363,8 +360,7 @@ impl Yeses {
         let ids: BTreeSet<Yes> = stand.iter().map(|to| to.yes).collect();
         let said = self.said.extract_if(.., |to| !stand.contains(to));
         let logged = self.logged.extract_if(.., |yes| !ids.contains(yes));
-        let by_id = self.by_id.extract_if(.., |yes| !ids.contains(yes));
-        let gone = said.map(|to| to.yes).chain(logged).chain(by_id);
+        let gone = said.map(|to| to.yes).chain(logged);
         for yes in gone.collect::<Vec<Yes>>() {
             self.ends(yes);
         }
@@ -917,29 +913,10 @@ impl HomeSanitizer {
         said: impl IntoIterator<Item = Yes>,
         spent: impl IntoIterator<Item = End>,
     ) {
-        self.log_gives(said, spent, |held, those| held.logged.extend(those));
-    }
-
-    /// The same, where each of `said` holds by its id.
-    pub fn log_has(
-        &self,
-        said: impl IntoIterator<Item = Yes>,
-        spent: impl IntoIterator<Item = End>,
-    ) {
-        self.log_gives(said, spent, |held, those| held.by_id.extend(those));
-    }
-
-    /// Hands to `takes` those of `said` that are not spent.
-    fn log_gives(
-        &self,
-        said: impl IntoIterator<Item = Yes>,
-        spent: impl IntoIterator<Item = End>,
-        takes: impl FnOnce(&mut Yeses, Vec<Yes>),
-    ) {
         let mut held = lock(&self.0.yeses);
         held.spent.extend(spent);
         let said: Vec<Yes> = (said.into_iter().filter(|yes| !held.spent.has(*yes))).collect();
-        takes(&mut held, said);
+        held.logged.extend(said);
         let file = lock(&self.0.added).of.clone();
         // A file that came before the log was looked at without knowing what is spent. So no entry of it is one that came
         // into the file since, but each stands there from the start.
@@ -980,19 +957,6 @@ impl HomeSanitizer {
             if !held.spent.has(to.yes) && !held.was_away(to, at) {
                 held.logged.remove(&to.yes);
                 held.said.insert(to);
-            }
-        }
-        self.goes_by(held)
-    }
-
-    /// The same, where each yes holds by its id.
-    pub fn person_said(&self, yeses: impl IntoIterator<Item = (Yes, Timestamp)>) -> bool {
-        let mut held = lock(&self.0.yeses);
-        for (yes, at) in yeses {
-            let to = held.stand.iter().flatten().find(|to| to.yes == yes);
-            let was_away = to.copied().is_some_and(|to| held.was_away(to, at));
-            if !held.spent.has(yes) && !was_away {
-                held.by_id.insert(yes);
             }
         }
         self.goes_by(held)

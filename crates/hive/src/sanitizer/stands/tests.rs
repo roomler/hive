@@ -123,6 +123,19 @@ fn nothing_but_a_plain_file_at_the_path_as_the_system_spells_it_is_itself() {
     }
 }
 
+/// An entry spells a letter with its mark as one sign alone. Where the name on the disk has the mark behind the letter, a Mac
+/// finds the file by the entry all the same, but gives back another spelling, so the file does not stand.
+#[test]
+fn a_file_whose_name_has_a_mark_apart_does_not_stand_by_the_letter_as_one_sign() {
+    let shop = Checkout::new("stands-marks");
+    fs::write(shop.at("app/.env.e\u{301}"), "PORT=1\n").expect("a file");
+    let as_one = shop.at("app/.env.\u{e9}");
+    assert_eq!(as_one.is_file(), cfg!(target_os = "macos"));
+    assert!(!is(&as_one));
+    let allowed = text(&as_one).parse::<AllowedPath>();
+    assert!(allowed.is_ok(), "an entry can spell it so");
+}
+
 /// The file is taken away after the person allowed its path, and something that leads to another file is put there.
 #[test]
 fn a_file_that_was_put_in_the_place_of_the_allowed_one_does_not_stand() {

@@ -4,16 +4,21 @@
 use std::fs;
 
 use hive_core::actor::Actor;
-use hive_core::event::Event;
+use hive_core::clock::Draw;
 use hive_core::event::tool::ToolClass;
+use hive_core::event::{Data, Event, EventFields, EventId, Source, needs};
 use hive_core::id::ExternalId;
+use hive_core::needs::{NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, RaisedItemFields};
 use hive_core::place::Folder;
+use hive_orch::inbox::record::Inbox;
 use hive_registry::kinds::sanitizer::AllowedFile;
 use hive_rules::contract::Subject;
 use hive_rules::sanitizer::denied::{Judged, Refused};
+use hive_store::contract::{Blobs as _, MemoryStore, Store as _, StoreId, Writer as _, catch_up};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::daemon::inbox::allowed::told;
 use crate::sanitizer::consent::{Asking, Entry, OPTIONS, YES, named, opening_of_a_file, question};
 use crate::sanitizer::stands::Runs;
 
@@ -411,6 +416,76 @@ fn the_question_about_a_file_names_the_file_and_the_project() {
     };
     assert!(of_letters(16).ends_with("U+043E, U+043F"));
     assert!(of_letters(17).ends_with("U+043E, U+043F and others"));
+}
+
+/// The person is told that they said yes to the same entry before where any item before the one that asks has their yes, and
+/// opened with the code of the entry. What stands behind that one, or asked about another entry, says nothing.
+#[test]
+fn a_yes_by_any_item_before_the_one_that_asks_is_told() {
+    let shop = Shop::new("files-told");
+    let key = AllowKey::of(shop.home.folder())
+        .expect("it reads")
+        .expect("a key");
+    let mut asking = Asking::of(shop.entry.clone(), &key, &Spent::default());
+    let items: Vec<NeedsYouId> = asking.yes.items().take(3).collect();
+    let own = format!("{} In the words of then.", opening_of_a_file(asking.code));
+    let other = "Did you allow another file?".to_owned();
+    let person = Actor::Person {
+        person: PersonId::new(at(3), [8; 10]),
+    };
+    let event = |id: u8, actor: Option<Actor>, data: Data| {
+        let event = Event::new(EventFields {
+            id: EventId::new(at(10 + i64::from(id)), [id; 10]),
+            at: at(10 + i64::from(id)),
+            node: NodeId::new(at(3), [9; 10]),
+            source: Source::Hive,
+            run: None,
+            agent: None,
+            session: None,
+            turn: None,
+            actor,
+            data,
+        });
+        serde_json::to_string(&event.expect("an event")).expect("JSON")
+    };
+    for (words, asks, is_known) in [
+        ([&own, &other, &other], 2, true),
+        ([&other, &own, &other], 2, true),
+        ([&other, &other, &own], 2, false),
+        ([&other, &own, &own], 1, false),
+        ([&own, &own, &own], 0, false),
+    ] {
+        let mut store = MemoryStore::new(StoreId::new(Draw::given(at(0), [8; 10])));
+        let mut texts = Vec::new();
+        for (nth, (item, words)) in (0_u8..).zip(items.iter().zip(words)) {
+            let mut body = |text: &str| {
+                let passed = Passed::through(&shop.sanitizer, text.as_bytes().to_vec());
+                store.put(passed.expect("it passes")).expect("a reference")
+            };
+            let options = ["Yes", "No"].map(|text| NeedsYouOption {
+                text: body(text),
+                then: body("This follows."),
+            });
+            let raised = RaisedItem::new(RaisedItemFields {
+                id: *item,
+                kind: NeedsYouKind::Question {},
+                question: body(words),
+                options: options.into(),
+                recommended: None,
+                deadline: None,
+            });
+            let raised = Data::NeedsYouRaised(raised.expect("an item"));
+            texts.push(event(2 * nth, None, raised));
+            let answered = Data::NeedsYouAnswered(needs::Answered::new(*item, Some(YES), None));
+            texts.push(event(2 * nth + 1, Some(person.clone()), answered));
+        }
+        store.append(texts).expect("the store takes the events");
+        let mut inbox = Inbox::default();
+        catch_up(&mut inbox, &store.reader(), None).expect("the inbox reads the log");
+        asking.item = items[asks];
+        let is = told(asking.clone(), &inbox, &store).is_known;
+        assert_eq!(is, is_known, "{words:?}, the item {asks} asks");
+    }
 }
 
 /// The event of the yes is of the person, and says the project and the question, and never the path.
