@@ -22,6 +22,8 @@
 //! Answering a permission is a command of the inbox, and a rotation one of its own: neither is
 //! here.
 
+use core::num::NonZeroU32;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -92,6 +94,12 @@ pub struct LaunchBody {
     /// `null` for the tier that the router gives. A budget can lower either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<Tier>,
+    /// How many events of the log that are not known the person was shown before they said yes to this launch, as the
+    /// installation gives their number. Left out or `null` where nobody was asked. While the log holds such events, a
+    /// launch that does not carry their number as it is then is refused `422 command_refused`. A yes counts for this
+    /// launch alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_events: Option<NonZeroU32>,
 }
 
 impl LaunchBody {
@@ -106,6 +114,7 @@ impl LaunchBody {
             brief,
             workspace: None,
             tier: None,
+            unknown_events: None,
         }
     }
 }
@@ -205,10 +214,11 @@ mod tests {
         }
     }
 
-    /// A launch may name its workspace and its tier. One that names neither reads as before, and is written
-    /// without them, so that a server of an earlier revision takes it. A tier is one of the five names.
+    /// A launch may name its workspace, its tier and how many events that are not known its person was shown. One that
+    /// names none of them reads as before, and is written without them, so that a server of an earlier revision takes
+    /// it. A tier is one of the five names, and nobody was shown a number of none.
     #[test]
-    fn a_launch_may_name_its_workspace_and_its_tier() {
+    fn a_launch_may_name_its_workspace_its_tier_and_the_events_that_are_not_known() {
         let bare = serde_json::json!({
             "project": "019af463-8f9b-7001-8203-040506070809",
             "run": null,
@@ -217,6 +227,7 @@ mod tests {
         });
         let launch: LaunchBody = serde_json::from_value(bare.clone()).expect("a launch reads");
         assert_eq!((launch.workspace, launch.tier), (None, None));
+        assert_eq!(launch.unknown_events, None);
         assert_eq!(
             LaunchBody::new(launch.project, launch.brief.clone()),
             launch
@@ -225,14 +236,26 @@ mod tests {
         let mut named = bare.clone();
         named["workspace"] = serde_json::json!("019af463-8f9b-7002-8203-040506070809");
         named["tier"] = serde_json::json!("deep");
+        named["unknown_events"] = serde_json::json!(2);
         let launch: LaunchBody = serde_json::from_value(named.clone()).expect("a launch reads");
         assert_eq!(launch.tier, Some(Tier::Deep));
+        assert_eq!(launch.unknown_events.map(NonZeroU32::get), Some(2));
         assert_eq!(serde_json::to_value(&launch).expect("it writes"), named);
-        named["tier"] = serde_json::json!("cheapest");
-        assert!(
-            serde_json::from_value::<LaunchBody>(named).is_err(),
-            "a tier of another name"
-        );
+        for (name, value, what) in [
+            (
+                "tier",
+                serde_json::json!("cheapest"),
+                "a tier of another name",
+            ),
+            ("unknown_events", serde_json::json!(0), "a number of none"),
+        ] {
+            let mut other = named.clone();
+            other[name] = value;
+            assert!(
+                serde_json::from_value::<LaunchBody>(other).is_err(),
+                "{what}"
+            );
+        }
     }
 
     #[test]
