@@ -4,9 +4,10 @@
 //! (`hive_api::contract::command`), and the daemon answers it as before. What it answered stands in its
 //! memory (`served.rs`, `Ledger`), and that goes with the daemon. For most commands a second run does
 //! no harm: an answer to an item that has one is refused, and a budget is set to what it is. A launch or
-//! a prompt acts anew each time: the same brief would run in a second session. So do a new task and a
-//! message to an agent, which would be there twice. So the commands of [`ACTS`] stand in the file
-//! [`FILE`] of the home as well.
+//! a prompt acts anew each time: the same brief would run in a second session. So do a rotation, which would
+//! end the session that the first one began, and the return to a session that ended, and so do a new task and
+//! a message to an agent, which would be there twice. So the commands of [`ACTS`] stand in the file [`FILE`]
+//! of the home as well.
 //!
 //! # The file
 //!
@@ -63,8 +64,9 @@
 //! may also be the second beginning of a command of which nothing was done at first, so of such a command
 //! nobody knows either from then on.
 //!
-//! Where a start finds no file, or an empty one, beside a log that holds a session that Hive launched, what
-//! the file said is lost: the commands of a session are for those sessions alone. The file is made anew and
+//! Where a start finds no file, or an empty one, beside a log that holds a session that Hive launched or went
+//! on with, what the file said is lost: the commands of a session are for those sessions alone, and a session
+//! that the person started is one of them once Hive went on with it. The file is made anew and
 //! is not whole up to that start. Where the log holds no such session, there was no command to lose. No
 //! daemon takes a new task or a message yet. The one that does looks for a task that Hive made as well, since
 //! one can be there without such a session, and counts the events of both among those by which the log
@@ -114,7 +116,7 @@ use std::time::UNIX_EPOCH;
 
 use hive_api::contract::command::KEPT_HOURS;
 use hive_api::contract::cursor::AnyUuid;
-use hive_core::event::session::{Ended, Interrupted, Launched, Prompted};
+use hive_core::event::session::{Ended, Interrupted, Launched, Prompted, Resumed};
 use hive_core::event::{EventId, KindName, Source};
 use hive_core::id::RANDOM_BYTES;
 use hive_core::time::{Duration, Timestamp};
@@ -129,8 +131,10 @@ use super::served::Sent;
 pub const FILE: &str = "commands.jsonl";
 
 /// The routes whose command acts each time that it runs. A test holds that each other command of the
-/// contract is named as one that does not.
-pub const ACTS: [&str; 6] = [
+/// contract is named as one that does not. A name may stand here before the contract has its command.
+pub const ACTS: [&str; 8] = [
+    "agents.rotate",
+    "sessions.continue",
     "sessions.launch",
     "sessions.prompt",
     "sessions.interrupt",
@@ -579,7 +583,7 @@ impl Held {
 /// What the log says of the commands of [`ACTS`], where the file that names them is lost.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Acted {
-    /// It holds no session that Hive launched, so there was no command.
+    /// It holds no session that Hive launched or went on with, so there was no command.
     Never,
     /// There may have been some, and the newest event by which Hive records one is of this time, where the
     /// log says it.
@@ -594,10 +598,13 @@ pub(crate) fn last_act(reader: &dyn Reader) -> Acted {
         KindName::of::<Interrupted>(),
         KindName::of::<Ended>(),
     ];
-    let (some, mut last) = newest(reader, &launched);
-    if !some {
+    let (some, launched) = newest(reader, &launched);
+    // A harness states that a session was resumed as well, and only one that Hive wrote says of a command.
+    let (_, resumed) = newest(reader, &KindName::of::<Resumed>());
+    if !some && resumed.is_none() {
         return Acted::Never;
     }
+    let mut last = launched.max(resumed);
     for kind in &others {
         last = last.max(newest(reader, kind).1);
     }
