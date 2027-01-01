@@ -22,12 +22,13 @@ mod again;
 mod cut;
 mod given;
 mod share;
+mod stands;
 mod start;
 
 /// The versions of the tree since a daemon folds by it, each with what changed in the rows that a
 /// fold of an earlier build wrote. Two changes that each raise the version by one write two reasons
 /// here at one place, so that they do not merge into one raise.
-const RAISES: [(u32, &str); 5] = [
+const RAISES: [(u32, &str); 6] = [
     (4, "a part shares no event with the rest of its group"),
     (5, "the rows of a part are kept only with those of its rest"),
     (
@@ -41,6 +42,10 @@ const RAISES: [(u32, &str); 5] = [
     (
         8,
         "a session went on by an event after its end of which the content is lost",
+    ),
+    (
+        9,
+        "an agent whose parent was absorbed into it is in the run that took its own in",
     ),
 ];
 

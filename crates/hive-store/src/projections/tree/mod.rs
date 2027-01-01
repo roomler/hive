@@ -2077,9 +2077,7 @@ impl Tree {
             }
         }
         // A run that is absorbed gives no address, and one that stands again gives every address
-        // by the full pass; so what the run kept holds no more either way. An agent that keeps
-        // the run of its start where its parent is absorbed into it (`Tree::agent_record`)
-        // would take the address kept for it otherwise.
+        // by the full pass; so what the run kept holds no more either way.
         self.numbers.keep(around, None);
         for run in self.through(around) {
             dirty.runs.insert(run);
@@ -2150,24 +2148,21 @@ impl Tree {
 
     /// The record of an agent: as its start says it, in the run that its run stands as, under the
     /// agent that its parent stands as, with its standing end. Where that breaks a rule of an
-    /// agent, as a parent absorbed into the agent itself does, the record is as its start says it.
+    /// agent, as a parent absorbed into the agent itself does, the parent is the one that its start
+    /// names, which no run lists, so the agent stands among the roots of its run ([`Tree::agents`]).
+    /// The run is the one that its run stands as in every case, so that a run lists the agent.
     fn agent_record(&self, id: AgentId) -> Option<AgentNode> {
         let ((at, _), fields) = self.agent_starts.get(&id)?;
-        let end = self.agent_end(id);
-        let shown = AgentFields {
+        let as_started = AgentFields {
             run: self.run_as(fields.run),
-            parent: fields.parent.map(|parent| self.joined(parent)),
-            end: end.clone(),
+            end: self.agent_end(id),
             ..fields.clone()
         };
-        let agent = Agent::new(shown)
-            .or_else(|_| {
-                Agent::new(AgentFields {
-                    end,
-                    ..fields.clone()
-                })
-            })
-            .ok()?;
+        let shown = AgentFields {
+            parent: fields.parent.map(|parent| self.joined(parent)),
+            ..as_started.clone()
+        };
+        let agent = Agent::new(shown).or_else(|_| Agent::new(as_started)).ok()?;
         Some(AgentNode {
             agent,
             said_at: *at,
@@ -2953,7 +2948,7 @@ impl Projection for Tree {
     }
 
     fn version(&self) -> u32 {
-        8
+        9
     }
 
     fn reads(&self) -> Reads {
@@ -6405,14 +6400,14 @@ mod tests {
             .unwrap_or_else(|why| panic!("{why}"));
     }
 
-    /// Agents whose parent is absorbed into the agent itself keep the run that their starts name
-    /// ([`Tree::agent_record`]), and that run is then absorbed into the run of a session that it
-    /// continues. Four events that come late, the start of the root agent of that run, the report
-    /// that absorbs it, and the ends of two such agents that state one name, give one tree in each
-    /// of their 24 orders of arrival, with what it keeps of the numbers of each run, and in each the
-    /// two hold the name that they state, as the agents of a run that does not stand do.
+    /// Agents whose parent is absorbed into the agent itself are in the run that the run of their
+    /// starts stands as ([`Tree::agent_record`]), once that run is absorbed into the run of a session
+    /// that it continues. Four events that come late, the start of the root agent of that run, the
+    /// report that absorbs it, and the ends of two such agents that state one name, give one tree in
+    /// each of their 24 orders of arrival, with what it keeps of the numbers of each run, and in each
+    /// the run that stands gives the two an address of their own.
     #[test]
-    fn agents_left_in_an_absorbed_run_hold_their_names_in_every_order_of_arrival() {
+    fn agents_of_an_absorbed_run_take_their_addresses_in_every_order_of_arrival() {
         let mut log = Log::new();
         log.by_hand(0, "sy");
         let continuing = ExternalId::from_reported("sx").expect("an id");
@@ -6466,16 +6461,12 @@ mod tests {
                 run,
                 "order {order}: the run is absorbed"
             );
-            for agent in &left {
+            for (agent, address) in left.iter().zip(["explore", "explore-2"]) {
                 let holds = follower
                     .tree
                     .agent(*agent)
                     .map(|node| node.agent.name.to_string());
-                assert_eq!(
-                    holds.as_deref(),
-                    Some("explore"),
-                    "order {order}: {NUMBERS}"
-                );
+                assert_eq!(holds.as_deref(), Some(address), "order {order}: {NUMBERS}");
             }
             match &first {
                 None => first = Some(follower.tree),
