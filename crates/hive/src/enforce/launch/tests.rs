@@ -1009,15 +1009,15 @@ fn a_list_of_the_project_refuses_a_launch_while_no_account_is_known_or_none_is_a
 }
 
 #[test]
-fn a_placement_on_another_account_than_that_of_the_persons_own_profile_is_refused() {
+fn a_placement_on_an_account_without_a_profile_here_is_refused() {
     for level in LEVELS {
         let desk = |own| Desk {
             listed: 2,
             own,
             ..Desk::new(level)
         };
-        let no = "Hive launches nothing here: the router places this session on the account home, and Hive starts a session on the account of your own profile alone. You can change the accounts of the project, or their order.";
-        // Nobody knows whose the own profile is, or it is that of the second account.
+        let no = "Hive launches nothing here: the router places this session on the account home, and that one has no profile of the harness on this node. You can give it one in the accounts file, or change the accounts of the project, or their order.";
+        // No account has a profile here, or the second one alone has.
         for own in [None, Some(1)] {
             assert_eq!(desk(own).refused(), no_words(no), "{level:?} {own:?}");
         }

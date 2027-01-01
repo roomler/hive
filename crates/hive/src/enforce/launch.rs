@@ -26,7 +26,7 @@
 //!   the file that is to be mended, with its first problem as `hive check` says it and how many more there
 //!   are, and are said before any budget, since a file that does not read may hold one more. So is a launch
 //!   that the router places nowhere.
-//! - **On another account than the person's own** Hive starts no session yet ([`Known::own`]), so a
+//! - **On an account without a profile on this node** Hive starts no session ([`Known::own`]), so a
 //!   placement there is refused, and says so.
 //! - **A budget that nobody could weigh**, as one of an account while nobody knows which one the session
 //!   starts on, refuses a launch at `enforce`, with what helps, since the session could pass it and nobody
@@ -95,7 +95,7 @@ pub struct Known<'a> {
     /// The router of the project's policy, or why its files make a launch wait.
     pub router: Result<&'a Rules, &'a Why>,
     /// The nodes, the harnesses and the accounts of the person's order. With no account the decision
-    /// names none, and the session starts on the person's own profile.
+    /// names none, and the session starts on the person's default profile.
     pub state: &'a State<'a>,
     /// What the work counts against.
     pub work: &'a Work<'a>,
@@ -106,7 +106,7 @@ pub struct Known<'a> {
     /// The projects of runs above the launch of which Hive could read no file. The words with a launch that goes
     /// all the same say them beside [`Launch::unasked`].
     pub uncapped: &'a [Uncapped],
-    /// Whether an account is the one that the person's own profile holds, as far as anybody knows.
+    /// Whether a profile of this node is signed in to an account, as the accounts file says.
     pub own: &'a dyn Fn(&AccountRef) -> bool,
     /// The model whose price [`Limits::price`] says for one that has none of its own.
     pub price_by: &'a dyn Fn(&DialSetting) -> Option<DialSetting>,
@@ -448,7 +448,7 @@ impl Asks<'_> {
         })?;
         if let Some(account) = account_of(&placement).filter(|account| !(known.own)(account)) {
             return Err(NoLaunch::saying(format!(
-                "Hive launches nothing here: the router places this session on {}, and Hive starts a session on the account of your own profile alone. You can change the accounts of the project, or their order.",
+                "Hive launches nothing here: the router places this session on {}, and that one has no profile of the harness on this node. You can give it one in the accounts file, or change the accounts of the project, or their order.",
                 self.named(Some(account))
             )));
         }
