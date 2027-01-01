@@ -1,6 +1,7 @@
 //! What the optimizer looks at on this machine (`docs/concepts/optimizer.md`): the instruction files of
 //! the repositories of the person and their own file, each for its project, and what git says of those
-//! repositories. `hive proposals look` tells what is found in them.
+//! repositories. `hive proposals look` tells what is found in them, and the [`pass`] makes the proposals of
+//! it that a person is asked about.
 //!
 //! - Of a repository, each file that git tracks and that is named as an instruction file, as the working
 //!   copy holds it, since that is what a session loads. A file that lies behind a link out of the
@@ -15,6 +16,16 @@
 //! this gives. Where the sanitizer is closed, no file is read. Nothing is written, and no program is
 //! started but git, which runs nothing that a repository names (`hive_analyse::optimizer::git`).
 
+mod after;
+pub mod desk;
+mod instructed;
+pub mod pass;
+pub mod serve;
+mod sets;
+#[cfg(test)]
+pub(crate) mod testing;
+pub mod weekly;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -22,7 +33,11 @@ use hive_analyse::optimizer::git::Git;
 use hive_analyse::optimizer::stale::Repository;
 use hive_analyse::optimizer::tracked::Tracked;
 use hive_analyse::optimizer::{LONGEST, Layer, LayerSort, NotRead, Opening, Owner};
-use hive_core::id::ProjectId;
+use hive_analyse::proposals::kept::Checkout;
+use hive_analyse::proposals::{accept, own};
+use hive_core::event::workspace::Folder;
+use hive_core::id::{ExternalId, ProjectId};
+use hive_core::place::{Spelling, System};
 use hive_core::spine::{Project, ProjectFields};
 use hive_registry::file::{Disk, Files, Root};
 use hive_registry::kinds::inbox::projects;
@@ -30,6 +45,8 @@ use hive_registry::kinds::project::ProjectKind;
 use hive_registry::problem::printable;
 use hive_registry::registry::{Origin, Snapshot, load};
 use hive_store::contract::Sanitizer;
+
+use crate::daemon::defined::{OfFiles, ProjectFolder};
 
 /// The name of the person's own file in the folder of the harness.
 const OWN: &str = "CLAUDE.md";
@@ -46,6 +63,36 @@ pub struct Around<'a> {
     pub git: &'a dyn Fn(&Path) -> Git,
 }
 
+/// A checkout to look through, by its root, and its project where the caller knows it, or else that of the file in it.
+pub type Given = (PathBuf, Option<ProjectId>);
+
+/// The repositories whose roots the project files of the home list, each with its project. One that may not carry
+/// files of Hive is known by these alone. A folder within a repository is none of them, and what the file of a
+/// repository lists is not either: a session can write that file.
+pub(crate) fn listed_by_the_home(files: &OfFiles) -> Vec<ProjectFolder> {
+    let home = [Root::Home(files.home().to_owned())];
+    let of_the_home = load(&hive_registry::kinds::every(), &home, &Disk);
+    let mut folders = files.folders(&of_the_home);
+    folders.retain(|one| Path::new(one.folder.as_str()).join(".git").exists());
+    folders
+}
+
+/// The key by which two spellings of a folder of this machine are one, `None` for a path that is no text.
+pub(crate) fn key_of(folder: &Path) -> Option<String> {
+    let folder = Folder::new(folder.to_str()?).ok()?;
+    Some(Spelling::of(System::here(), &folder).key().to_owned())
+}
+
+/// A checkout of a project that was given.
+struct At {
+    project: ProjectId,
+    folder: PathBuf,
+    /// The name by which its repository was looked through here, or `None` where it was not.
+    name: Option<String>,
+    /// Its repository, by its first commit, and `None` where nobody can say.
+    repository: Option<ExternalId>,
+}
+
 /// What was looked through, and what could not be.
 #[derive(Default)]
 pub struct Looked {
@@ -53,6 +100,8 @@ pub struct Looked {
     layers: Vec<Layer>,
     /// The repositories, each by its project and its name.
     repositories: BTreeMap<(ProjectId, Option<String>), Tracked>,
+    /// Every checkout, also one that was not looked through.
+    checkouts: Vec<At>,
     /// The layers with ends of lines of both sorts, by their places.
     both_ends: BTreeSet<usize>,
     /// What could not be read, each with why.
@@ -60,10 +109,10 @@ pub struct Looked {
 }
 
 impl Looked {
-    /// Looks through the person's own file and the repositories `checkouts`, each by its root.
-    pub fn of(around: &Around<'_>, checkouts: &[PathBuf]) -> Self {
+    /// Looks through the person's own file and the repositories `checkouts`.
+    pub fn of(around: &Around<'_>, checkouts: &[Given]) -> Self {
         let roots: Vec<Root> = std::iter::once(Root::Home(around.home.to_owned()))
-            .chain(checkouts.iter().cloned().map(Root::Repository))
+            .chain(checkouts.iter().map(|one| Root::Repository(one.0.clone())))
             .collect();
         let snapshot = load(&hive_registry::kinds::every(), &roots, &Disk);
         let mut read = Self {
@@ -71,11 +120,12 @@ impl Looked {
             ..Self::default()
         };
         if let Some(harness) = around.harness {
-            own(around, harness, &mut read);
+            persons(around, harness, &mut read);
         }
-        for checkout in checkouts {
+        for (checkout, project) in checkouts {
             let shown = printable(&checkout.display().to_string());
-            match project_of(&snapshot, checkout, &read.projects) {
+            let project = project.or_else(|| project_of(&snapshot, checkout));
+            match project.filter(|id| read.projects.iter().any(|one| one.id == *id)) {
                 Some(project) => repository(around, checkout, project, &mut read),
                 None => read.not.push(format!(
                     "{shown}: its project file does not read, or disagrees with another one. hive check says why."
@@ -101,6 +151,38 @@ impl Looked {
     /// Whether some lines of a layer end in CR LF and others in LF, so that no change of it is offered.
     pub fn has_both_ends(&self, layer: usize) -> bool {
         self.both_ends.contains(&layer)
+    }
+
+    /// How a file of a project stands at a path, in each checkout of the project that was given, or the
+    /// person's own in its folder. A proposal that waits is held against it.
+    pub fn stands(
+        &self,
+        around: &Around<'_>,
+        project: Option<ProjectId>,
+        path: &str,
+    ) -> Vec<Checkout> {
+        let Some(project) = project else {
+            let own = around.harness.map(|folder| Checkout {
+                repository: None,
+                file: own::now(folder, path),
+            });
+            return own.into_iter().collect();
+        };
+        let all = self.checkouts.iter().filter(|at| at.project == project);
+        all.map(|at| Checkout {
+            repository: at.repository.clone(),
+            file: accept::now(&(around.git)(&at.folder), path),
+        })
+        .collect()
+    }
+
+    /// The checkout in which a layer was read, `None` for the person's own file.
+    fn at(&self, layer: &Layer) -> Option<&At> {
+        let Owner::Project(project) = layer.owner else {
+            return None;
+        };
+        let mut all = self.checkouts.iter();
+        all.find(|at| at.project == project && at.name.is_some() && at.name == layer.repository)
     }
 
     /// Whether git was asked too much or was too slow, so that more may be stale than is found.
@@ -133,16 +215,15 @@ fn placed(snapshot: &Snapshot) -> Vec<Project> {
 }
 
 /// The project whose file stands in a checkout.
-fn project_of(snapshot: &Snapshot, checkout: &Path, projects: &[Project]) -> Option<ProjectId> {
+fn project_of(snapshot: &Snapshot, checkout: &Path) -> Option<ProjectId> {
     let root = Origin::Root(Root::Repository(checkout.to_owned()));
     let files = snapshot.all::<ProjectKind>();
     let file = files.iter().find(|file| file.origin == root)?;
-    let id: ProjectId = file.definition.id;
-    projects.iter().any(|one| one.id == id).then_some(id)
+    Some(file.definition.id)
 }
 
 /// Reads the person's own file, where there is one.
-fn own(around: &Around<'_>, harness: &Path, read: &mut Looked) {
+fn persons(around: &Around<'_>, harness: &Path, read: &mut Looked) {
     let file = harness.join(OWN);
     // Whatever stands there is the person's, so a link of theirs is followed.
     match std::fs::metadata(&file) {
@@ -160,14 +241,28 @@ fn repository(around: &Around<'_>, checkout: &Path, project: ProjectId, read: &m
         Ok(tracked) => tracked,
         Err(error) => {
             read.not.push(format!("{shown}: {error}."));
+            // How a file stands there nobody can say, and a proposal for it is not taken for gone.
+            read.checkouts.push(At {
+                project,
+                folder: checkout.to_owned(),
+                name: None,
+                repository: None,
+            });
             return;
         }
+    };
+    let at = |name: Option<&String>| At {
+        project,
+        folder: checkout.to_owned(),
+        name: name.cloned(),
+        repository: tracked.first_commit(),
     };
     let mut others = read.repositories.iter().filter(|(of, _)| of.0 == project);
     if others.any(|(_, other)| other.is_same(&tracked)) {
         read.not.push(format!(
             "{shown}: another checkout of its repository was looked through."
         ));
+        read.checkouts.push(at(None));
         return;
     }
     // Two that have the name of one folder are told apart by their whole paths.
@@ -178,6 +273,7 @@ fn repository(around: &Around<'_>, checkout: &Path, project: ProjectId, read: &m
         !read.repositories.contains_key(&of)
     });
     let name = name.unwrap_or(shown);
+    read.checkouts.push(at(Some(&name)));
     let root = Disk.canonical(checkout).ok();
     for path in tracked.instructions() {
         let file = checkout.join(path);
@@ -265,6 +361,7 @@ mod tests {
     use hive_store::contract::Checked;
     use hive_testkit::runner::home::Home;
 
+    use super::testing::Desk;
     use super::*;
 
     /// What a vault of the tests guards. It is no secret.
@@ -278,6 +375,58 @@ mod tests {
         } else {
             Checked::Clean
         }
+    }
+
+    /// The home names the project of a repository, and what stands in the repository does not change that: a
+    /// session can write there.
+    #[test]
+    fn the_word_of_the_home_goes_before_that_of_a_file_in_the_repository() {
+        let desk = Desk::new();
+        desk.write("shop/AGENTS.md", "# Shop\n");
+        desk.lists_the_shop();
+        let shop = "id = \"019a3c00-0000-7000-8000-000000000006\"\nname = \"shop\"\n";
+        desk.write("shop/.hive/project.toml", shop);
+        desk.commit();
+        let (home, person) = (desk.at("home"), desk.at("person"));
+        let files = OfFiles::read(&home, desk.ids(), &Disk, Some(person));
+        let listed = listed_by_the_home(&files);
+        let [one] = listed.as_slice() else {
+            panic!("the one repository: {}", listed.len());
+        };
+        let around = Around {
+            home: &home,
+            harness: None,
+            sanitizer: &hive_store::blobs::clean::Clean,
+            git: &|folder| desk.as_hive(folder),
+        };
+        let owner = |project| {
+            let read = Looked::of(&around, &[(desk.at("shop"), project)]);
+            let layers = read.opening().layers;
+            layers.iter().map(|layer| layer.owner).collect::<Vec<_>>()
+        };
+        assert_eq!(owner(Some(one.project)), [Owner::Project(one.project)]);
+        assert_ne!(owner(None), owner(Some(one.project)), "the file says other");
+    }
+
+    /// A folder that a project file of the home lists is a repository only where git has its root there.
+    #[test]
+    fn a_folder_that_the_home_lists_and_that_is_no_repository_is_left_out() {
+        let desk = Desk::new();
+        desk.write("shop/AGENTS.md", "# Shop\n");
+        desk.lists_the_shop();
+        for (id, folder) in [(4, "shop/src"), (5, "plain")] {
+            let at = desk.at(folder);
+            std::fs::create_dir_all(&at).expect("a folder");
+            let at = at.to_str().expect("a text");
+            let text = format!(
+                "id = \"019a3c00-0000-7000-8000-00000000000{id}\"\n\n[[workspace]]\npath = {at:?}\n"
+            );
+            desk.write(&format!("home/projects/other-{id}/project.toml"), &text);
+        }
+        let files = OfFiles::read(&desk.at("home"), desk.ids(), &Disk, None);
+        let listed = listed_by_the_home(&files);
+        let ids: Vec<String> = listed.iter().map(|one| one.project.to_string()).collect();
+        assert_eq!(ids, ["019a3c00-0000-7000-8000-000000000008"]);
     }
 
     #[test]

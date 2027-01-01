@@ -13,7 +13,8 @@
 //!
 //! Each run has an end in time, and so has a whole pass over a repository ([`Git::within`]): git waits
 //! for ever at a settings file that is a pipe, and a long history is read for hours. What did not end
-//! is [`GitError::Late`], and [`Git::was_late`] says afterwards that something was left out.
+//! is [`GitError::Late`], and [`Git::was_late`] says afterwards that something was left out. A program that
+//! stops ends git before its time ([`Git::until`]), which would go on without it otherwise.
 //!
 //! The variables of git's own are taken out of the environment, since those that a hook of git sets
 //! would send the command to another repository or another index.
@@ -35,6 +36,9 @@ use super::objects::MOST;
 
 /// The longest that one run takes, and one answer of a run that gives several.
 const RUN: Duration = Duration::from_secs(10);
+
+/// After how long a wait asks again whether its answer is still wanted.
+const SLICE: Duration = Duration::from_millis(100);
 
 /// The commands that Hive runs, and no other.
 const COMMANDS: &[&str] = &[
@@ -105,7 +109,7 @@ pub enum GitError {
         /// What it said.
         said: String,
     },
-    /// It did not end in its time, by the command.
+    /// It did not end in its time or while its answer was wanted, by the command.
     Late(String),
 }
 
@@ -131,14 +135,33 @@ struct Pass {
     _held: Option<Sender<()>>,
 }
 
+/// Says whether no answer is wanted any more.
+#[derive(Clone)]
+struct Over(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl fmt::Debug for Over {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Over")
+    }
+}
+
+/// Whether something has no answer of git.
+#[derive(Default, Debug)]
+struct Silence {
+    /// It did not end in its time.
+    late: AtomicBool,
+    /// Git could not be started for it.
+    unstarted: AtomicBool,
+}
+
 /// Git in one folder.
 #[derive(Clone, Debug)]
 pub struct Git {
     folder: PathBuf,
     variables: Vec<(OsString, OsString)>,
     pass: Arc<Pass>,
-    /// Whether something did not end in its time.
-    late: Arc<AtomicBool>,
+    over: Over,
+    silence: Arc<Silence>,
     /// The most bytes that one reader of objects gives.
     pub(super) reads: u64,
 }
@@ -150,7 +173,8 @@ impl Git {
             folder: folder.into(),
             variables: Vec::new(),
             pass: Arc::default(),
-            late: Arc::default(),
+            over: Over(Arc::new(|| false)),
+            silence: Arc::default(),
             reads: MOST,
         }
     }
@@ -170,27 +194,42 @@ impl Git {
                 past,
                 _held: Some(held),
             }),
-            late: Arc::default(),
+            silence: Arc::default(),
             ..self.clone()
         })
     }
 
+    /// The same until no answer is wanted any more. A git that somebody waits for then is ended at once, and none
+    /// is started after that: what was asked is [`GitError::Late`].
+    #[must_use]
+    pub fn until(mut self, is_over: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.over = Over(Arc::new(is_over));
+        self
+    }
+
     /// Whether something was left out since it did not end in its time.
     pub fn was_late(&self) -> bool {
-        self.late.load(Ordering::Relaxed)
+        self.silence.late.load(Ordering::Relaxed)
+    }
+
+    /// Whether something has no answer of git: it did not end in its time, or did not start.
+    pub fn was_silent(&self) -> bool {
+        self.was_late() || self.silence.unstarted.load(Ordering::Relaxed)
+    }
+
+    /// Something was left out.
+    fn late(&self, command: &str) -> GitError {
+        self.silence.late.store(true, Ordering::Relaxed);
+        GitError::Late(command.to_owned())
     }
 
     /// Waits for what a command gives, as long as one may take.
     pub(super) fn wait<T>(&self, command: &str, from: &Receiver<T>) -> Result<T, GitError> {
-        let late = || {
-            self.late.store(true, Ordering::Relaxed);
-            GitError::Late(command.to_owned())
-        };
         if self.pass.past.load(Ordering::Relaxed) {
-            return Err(late());
+            return Err(self.late(command));
         }
-        from.recv_timeout(RUN).map_err(|error| match error {
-            RecvTimeoutError::Timeout => late(),
+        came(from, RUN, &*self.over.0).map_err(|error| match error {
+            RecvTimeoutError::Timeout => self.late(command),
             RecvTimeoutError::Disconnected => GitError::NotStarted(ErrorKind::BrokenPipe),
         })
     }
@@ -228,13 +267,20 @@ impl Git {
                 said: "Hive does not run this command".to_owned(),
             });
         }
+        if (self.over.0)() {
+            return Err(self.late(&name.to_string_lossy()));
+        }
         if self.folder.join(".git").symlink_metadata().is_err() {
             return Err(GitError::NoRoot);
         }
         let failed = |error: std::io::Error| GitError::NotStarted(error.kind());
         let around = std::env::vars_os().map(|(name, _)| name);
-        let mut command = self.command(args, around)?;
-        command.stderr(errors).spawn().map_err(failed)
+        let command = self.command(args, around);
+        let started = command.and_then(|mut it| it.stderr(errors).spawn().map_err(failed));
+        if matches!(started, Err(GitError::NotStarted(_))) {
+            self.silence.unstarted.store(true, Ordering::Relaxed);
+        }
+        started
     }
 
     /// The command, where the environment holds the variables `around`. Those of git are not handed on:
@@ -373,6 +419,23 @@ impl Git {
     }
 }
 
+/// Waits for what comes, no longer than `most` and no longer than it is wanted.
+fn came<T>(
+    from: &Receiver<T>,
+    most: Duration,
+    is_over: &dyn Fn() -> bool,
+) -> Result<T, RecvTimeoutError> {
+    let mut left = most;
+    while !left.is_zero() && !is_over() {
+        let slice = left.min(SLICE);
+        match from.recv_timeout(slice) {
+            Err(RecvTimeoutError::Timeout) => left -= slice,
+            came => return came,
+        }
+    }
+    Err(RecvTimeoutError::Timeout)
+}
+
 /// Does something in a thread of its own.
 pub(super) fn beside(what: impl FnOnce() + Send + 'static) -> Result<(), GitError> {
     let started = Builder::new().name("git".to_owned()).spawn(what);
@@ -397,6 +460,8 @@ fn all_of(pipe: Option<impl Read + Send + 'static>) -> Result<Receiver<Vec<u8>>,
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     #[test]
@@ -412,6 +477,30 @@ mod tests {
         assert!(git.was_late());
         let git = git.within(RUN).expect("a pass");
         assert_eq!((git.wait("ls-files", &get), git.was_late()), (Ok(1), false));
+    }
+
+    #[test]
+    fn a_wait_is_over_once_no_answer_is_wanted_or_its_time_is_up() {
+        let (give, get) = channel();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counts = Arc::clone(&asked);
+        let git = Git::new(".").until(move || counts.fetch_add(1, Ordering::Relaxed) == 2);
+        assert_eq!(
+            git.wait("rev-list", &get),
+            Err(GitError::Late("rev-list".into()))
+        );
+        assert_eq!((asked.load(Ordering::Relaxed), git.was_late()), (3, true));
+        // It holds for a pass of the same git as well, which starts none any more: here is no repository.
+        let git = Git::new("no such folder").until(|| true).within(RUN);
+        let git = git.expect("a pass");
+        let ran = git.run(&["rev-list"], b"");
+        assert_eq!(ran, Err(GitError::Late("rev-list".into())));
+        assert!(git.was_late());
+        // Where an answer is wanted still, the wait has its end all the same.
+        let most = SLICE * 2 + Duration::from_millis(1);
+        assert_eq!(came(&get, most, &|| false), Err(RecvTimeoutError::Timeout));
+        give.send(1).expect("sent");
+        assert_eq!(came(&get, most, &|| false), Ok(1));
     }
 
     #[test]

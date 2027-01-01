@@ -51,6 +51,22 @@ pub fn look(folder: &Path, offered: &Offered, sanitizer: &dyn Sanitizer) -> Resu
     changed(folder, offered, sanitizer).map(drop)
 }
 
+/// Whether the file is already the one that a diff makes, as where an acceptance was stopped behind its write, or
+/// where somebody made the same change.
+///
+/// # Errors
+///
+/// Where the file did not read.
+pub fn is_written(folder: &Path, offered: &Offered) -> Result<bool, Refusal> {
+    let diff = offered.diff();
+    let hashes = diff.hashes.as_ref().ok_or(Refusal::NoRepository)?;
+    match held(folder, &diff.path) {
+        Ok((_, text)) => Ok(hashes.is != hashes.was && hash(&text) == hashes.is),
+        Err(Refusal::NotRead(kind)) if kind != ErrorKind::NotFound => Err(Refusal::NotRead(kind)),
+        Err(_) => Ok(false),
+    }
+}
+
 /// The file with its text before and after a diff that was offered, and `None` where the diff was written.
 fn changed(
     folder: &Path,
@@ -84,6 +100,7 @@ pub fn now(folder: &Path, path: &str) -> Result<Option<Now>, Unsaid> {
         Ok((_, text)) => Ok(Some(Now {
             version: hash(&text),
             branch: None,
+            mode: None,
         })),
         Err(Refusal::NotRead(kind)) if kind != ErrorKind::NotFound => Err(Unsaid),
         Err(_) => Ok(None),
@@ -92,7 +109,7 @@ pub fn now(folder: &Path, path: &str) -> Result<Option<Now>, Unsaid> {
 
 /// The file with its text. A link is not followed: what it points to may be anybody's, and to
 /// write beside it would put a file in its place.
-fn held(folder: &Path, path: &str) -> Result<(PathBuf, String), Refusal> {
+pub(super) fn held(folder: &Path, path: &str) -> Result<(PathBuf, String), Refusal> {
     if !is_plain(path) {
         return Err(Refusal::NoPlainFile);
     }

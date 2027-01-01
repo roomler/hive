@@ -312,9 +312,20 @@ impl Diff {
         object.or(self.hashes.as_ref().map(|hashes| &*hashes.was))
     }
 
+    /// The version of the file that it makes, named in the same way.
+    pub fn makes(&self) -> Option<&str> {
+        let object = self.objects.as_ref().map(|objects| &*objects.is);
+        object.or(self.hashes.as_ref().map(|hashes| &*hashes.is))
+    }
+
     /// The branch for which it was shown, as `HEAD` names it, and `None` for a file in no repository.
     pub fn branch(&self) -> Option<&str> {
         self.objects.as_ref().map(|objects| &*objects.branch)
+    }
+
+    /// The mode of the file for which it was shown, as `100644`, and `None` for a file in no repository.
+    pub fn mode(&self) -> Option<&str> {
+        self.objects.as_ref().map(|objects| &*objects.mode)
     }
 
     /// Reads a diff as its [`Display`](fmt::Display) writes it, and nothing else: `None` for any

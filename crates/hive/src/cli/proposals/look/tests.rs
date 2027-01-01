@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -6,79 +6,22 @@ use hive_analyse::optimizer::git::Git;
 use hive_analyse::optimizer::{Owner, find};
 use hive_analyse::proposals::accept::offer;
 use hive_analyse::proposals::plan::plan;
-use hive_testkit::runner::home::Home;
 
-use super::{Around, Places, USAGE, look};
+use super::{Around, Places, USAGE, listed_in, look};
+use crate::daemon::ids::IDS_FILE;
 use crate::daemon::proposals::Looked;
+use crate::daemon::proposals::testing::Desk;
 use crate::daemon::sources::SystemClock;
 use crate::sanitizer::HomeSanitizer;
 
-/// A person with a home, a folder of the harness and one repository, `shop`.
-struct Desk(Home);
-
 impl Desk {
-    fn new() -> Self {
-        let desk = Self(Home::new("look").expect("a folder"));
-        for folder in ["home", "harness", "person", "shop/.hive"] {
-            std::fs::create_dir_all(desk.at(folder)).expect("a folder");
-        }
-        let settings = "[user]\n\tname = Ada\n\temail = ada@example.com\n";
-        std::fs::write(desk.at("settings"), settings).expect("the settings");
-        desk.write(
-            "shop/.hive/project.toml",
-            "id = \"019a3c00-0000-7000-8000-000000000006\"\nname = \"shop\"\n",
-        );
-        desk.git(&["init", "-q", "-b", "main"]);
-        desk
-    }
-
-    fn at(&self, path: &str) -> PathBuf {
-        self.0.folder().join(path)
-    }
-
-    fn write(&self, path: &str, text: &str) {
-        let at = self.at(path);
-        std::fs::create_dir_all(at.parent().expect("a folder")).expect("a folder");
-        std::fs::write(at, text).expect("a file");
-    }
-
-    fn git(&self, args: &[&str]) -> String {
-        self.git_in("shop", args)
-    }
-
-    fn git_in(&self, folder: &str, args: &[&str]) -> String {
-        let mut command = std::process::Command::new("git");
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().to_uppercase().starts_with("GIT_") {
-                command.env_remove(name);
-            }
-        }
-        let ran = command
-            .args(args)
-            .current_dir(self.at(folder))
-            .env("GIT_CONFIG_GLOBAL", self.at("settings"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .expect("git starts");
-        let said = String::from_utf8_lossy(&ran.stderr);
-        assert!(ran.status.success(), "git {args:?}: {said}");
-        String::from_utf8(ran.stdout).expect("git prints text")
-    }
-
-    fn as_hive(&self, folder: &Path) -> Git {
-        Git::new(folder)
-            .with("GIT_CONFIG_GLOBAL", self.at("settings"))
-            .with("GIT_CONFIG_NOSYSTEM", "1")
-    }
-
-    fn commit(&self) {
-        self.git(&["add", "-A"]);
-        self.git(&["commit", "-q", "-m", "As it stands"]);
-    }
-
     /// The command from the folder of the repository: its code, its output and its errors.
     fn looks(&self, words: &[&str]) -> (ExitCode, String, String) {
-        let git = |folder: &Path| self.as_hive(folder);
+        self.looks_by(&|folder| self.as_hive(folder), words)
+    }
+
+    /// The same, asking `git`.
+    fn looks_by(&self, git: &dyn Fn(&Path) -> Git, words: &[&str]) -> (ExitCode, String, String) {
         let (home, person, harness) = (self.at("home"), self.at("person"), self.at("harness"));
         let sanitizer = HomeSanitizer::of(&home, Arc::new(SystemClock));
         sanitizer.ready();
@@ -86,12 +29,14 @@ impl Desk {
             home: &home,
             harness: Some(&harness),
             sanitizer: &sanitizer,
-            git: &git,
+            git,
         };
         let here = self.at("shop");
+        let listed = listed_in(&home, Some(&person));
         let from = Places {
             person: Some(&person),
             here: Some(&here),
+            listed: listed.as_ref().map_err(ToString::to_string),
         };
         let (mut output, mut errors) = (Vec::new(), Vec::new());
         let code = look(&around, &from, words, &mut output, &mut errors);
@@ -252,7 +197,7 @@ fn a_working_copy_with_other_ends_of_lines_is_looked_through_as_git_holds_it() {
             git: &|folder| desk.as_hive(folder),
         };
         let shop = std::fs::canonicalize(desk.at("shop")).expect("a folder");
-        let read = Looked::of(&around, &[shop]);
+        let read = Looked::of(&around, &[(shop, None)]);
         let opening = &read.opening();
         assert_eq!(opening.layers[0].owner, Owner::Project(project));
         let planned = plan(opening, &find(opening));
@@ -389,4 +334,68 @@ fn a_wrong_word_and_a_wrong_folder_end_with_2_and_a_file_that_does_not_read_with
     let (code, _, errors) = desk.looks(&[]);
     assert!(same(code, ExitCode::FAILURE));
     assert!(errors.contains("AGENTS.md: it is no text"), "{errors}");
+}
+
+/// Where git gave less than was asked of it, the person is told that more may be wrong.
+#[test]
+fn a_look_that_git_cut_short_says_so() {
+    let desk = seeded();
+    let said = "Git was asked too much or was too slow";
+    assert!(!desk.looks(&[]).1.contains(said));
+    let short = |folder: &Path| desk.as_hive(folder).reads_at_most(1);
+    let (code, output, errors) = desk.looks_by(&short, &[]);
+    assert!(same(code, ExitCode::SUCCESS), "{errors}");
+    assert!(output.contains(said), "{output}");
+}
+
+/// Ids of the home that do not read say nothing of what the home lists, so nobody is told that it lists nothing.
+#[test]
+fn ids_of_the_home_that_do_not_read_are_said() {
+    let desk = seeded();
+    desk.ids();
+    let ids = format!("home/{IDS_FILE}");
+    let kept = std::fs::read_to_string(desk.at(&ids)).expect("the ids");
+    desk.write(&ids, "{");
+    let says = format!("the ids of the home in its {IDS_FILE} do not read");
+    let (code, output, errors) = desk.looks(&[]);
+    assert!(same(code, ExitCode::FAILURE), "{errors}");
+    assert!(errors.contains(&says), "{errors}");
+    assert!(
+        output.starts_with("Looked through 1 instruction file "),
+        "a repository with a file of its own is looked through: {output}"
+    );
+    desk.write(&ids, &kept);
+    desk.lists_the_shop();
+    desk.write(&ids, "{");
+    let (code, _, errors) = desk.looks(&["."]);
+    assert!(same(code, ExitCode::from(2)), "{errors}");
+    assert!(
+        errors.contains(&says) && errors.contains("nobody can say now"),
+        "{errors}"
+    );
+    assert!(!errors.contains("no project file of the home lists one"));
+}
+
+/// The repository of a client holds no file of Hive. The home lists its folder.
+#[test]
+fn a_repository_that_the_home_lists_is_looked_through_without_a_file_in_it() {
+    let desk = seeded();
+    desk.lists_the_shop();
+    let (code, output, errors) = desk.looks(&["src"]);
+    assert!(same(code, ExitCode::SUCCESS), "{errors}");
+    assert!(
+        output.contains("of AGENTS.md of the project client"),
+        "{output}"
+    );
+    // A repository within it with a file of its own is a project of its own.
+    desk.write("shop/part/AGENTS.md", "# Part\n");
+    desk.write(
+        "shop/part/.hive/project.toml",
+        "id = \"019a3c00-0000-7000-8000-000000000007\"\nname = \"part\"\n",
+    );
+    desk.git_in("shop/part", &["init", "-q", "-b", "main"]);
+    desk.git_in("shop/part", &["add", "-A"]);
+    desk.git_in("shop/part", &["commit", "-q", "-m", "A part"]);
+    let (_, output, errors) = desk.looks(&["part"]);
+    assert!(!output.contains("project client"), "{output}{errors}");
 }
