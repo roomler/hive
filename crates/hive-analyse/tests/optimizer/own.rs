@@ -7,6 +7,7 @@ use std::path::Path;
 use hive_analyse::proposals::accept::{Offered, Refusal};
 use hive_analyse::proposals::diff::Diff;
 use hive_analyse::proposals::draft::{Draft, Edit};
+use hive_analyse::proposals::kept::{Now, Unsaid};
 use hive_analyse::proposals::own;
 use hive_analyse::proposals::rails::Refused;
 use hive_store::blobs::clean::Clean;
@@ -26,8 +27,15 @@ fn accept(folder: &Path, diff: &Offered) -> Result<(), Refusal> {
     let before = (names(folder), whole());
     let looked = own::look(folder, diff, &Clean);
     assert_eq!((names(folder), whole()), before, "the look wrote something");
+    let was_written = own::is_written(folder, diff);
     let accepted = own::accept(folder, diff, &Clean);
     assert_eq!(looked, accepted, "the look says something else");
+    if accepted.is_ok() {
+        assert_eq!(was_written, Ok(before.1 == whole()));
+        assert_eq!(own::is_written(folder, diff), Ok(true));
+    } else {
+        assert_eq!(was_written, Ok(false));
+    }
     accepted
 }
 
@@ -57,6 +65,43 @@ fn names(folder: &Path) -> Vec<String> {
         .collect();
     names.sort_unstable();
     names
+}
+
+/// How the file stands is told by the whole of it, and no file from one that does not read.
+#[test]
+fn how_the_file_stands_is_told_by_all_of_its_text() {
+    let (home, diff) = own("own-stands");
+    let folder = home.folder();
+    let now = |path: &str| own::now(folder, path);
+    let version = |now: Result<Option<Now>, Unsaid>| {
+        let now = now.expect("it reads").expect("it is there");
+        assert_eq!((now.branch, now.mode), (None, None));
+        now.version
+    };
+    let hashes = diff.diff().hashes.clone().expect("the hashes");
+    assert_eq!(version(now("AGENTS.md")), hashes.was);
+    accept(folder, &diff).expect("it is written");
+    assert_eq!(version(now("AGENTS.md")), hashes.is);
+    fs::write(folder.join("AGENTS.md"), TEXT.replace("\r\n", "\n")).expect("the file");
+    let ends = version(now("AGENTS.md"));
+    assert!(
+        ends != hashes.was && ends != hashes.is,
+        "other ends of a line"
+    );
+
+    fs::create_dir(folder.join("docs")).expect("a folder");
+    fs::write(folder.join("picture"), [0xff, 0xfe]).expect("the file");
+    for none in [
+        "CLAUDE.md",
+        "docs",
+        "docs/AGENTS.md",
+        "AGENTS.md/one",
+        "picture",
+    ] {
+        assert_eq!(now(none), Ok(None), "{none}");
+    }
+    // No disk takes a name of this length, so nobody can say that no such file is there.
+    assert_eq!(now(&"a".repeat(300)), Err(Unsaid));
 }
 
 #[test]
@@ -115,6 +160,9 @@ fn what_is_no_plain_file_of_the_folder_is_refused() {
     };
     let gone = accept("OTHER.md");
     assert_eq!(gone, Err(Refusal::NotRead(ErrorKind::NotFound)));
+    // One that is there for all that anybody knows, but gives an error: no system takes this name.
+    let unsaid = own::is_written(Path::new("no\0folder"), &diff);
+    assert_eq!(unsaid, Err(Refusal::NotRead(ErrorKind::InvalidInput)));
     fs::create_dir(home.folder().join("folder")).expect("a folder");
     assert_eq!(accept("folder"), Err(Refusal::NoPlainFile));
     let never = Diff {

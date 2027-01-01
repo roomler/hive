@@ -23,7 +23,8 @@
 //! Where a step fails, those before it are taken back, so a refusal leaves everything as it was. Where
 //! the process is killed, the lock stays, and git tells whoever comes that it is there. The same diff,
 //! accepted again, goes on from that point: it knows its own lock by its bytes, and its own commit by
-//! what it changed and by its message.
+//! what it changed and by its message. Whoever takes a no asks first what such a process left ([`left`]):
+//! else the no would stand beside a change that was made.
 //!
 //! # What is refused
 //!
@@ -291,7 +292,7 @@ pub fn look(
     let (diff, objects) = (offered.diff(), offered.objects()?);
     let held = fits(git, offered, repository)?;
     if held.object == objects.is && objects.is != objects.was {
-        return made_of(git, offered, message, &held).map(drop);
+        return made_of(git, offered, message, &held.head).map(drop);
     }
     let after = passed_through(&held.text, diff, sanitizer).map_err(refused)?;
     let is = git.bytes(&["hash-object", "--stdin"], after.as_bytes())?;
@@ -335,7 +336,7 @@ pub fn accept(
         message.as_bytes(),
     )?;
     let commit = text_of(&commit);
-    if !is_the_diff(git, &held.head, &commit, offered) {
+    if !is_the_diff(git, &held.head, &commit, offered)? {
         return Err(Refusal::NotTheDiff);
     }
 
@@ -377,6 +378,65 @@ pub fn accept(
     })
 }
 
+/// What an acceptance left that was stopped before anybody recorded it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Left {
+    /// Its commit: the last one on the branch of the diff that changed the file.
+    Commit {
+        /// Its whole id.
+        commit: String,
+        /// Its lock of the index, where that is there still. Until the diff is accepted again, git changes
+        /// nothing in this checkout, and so it takes no commit back.
+        lock: Option<PathBuf>,
+    },
+    /// Its lock of the index, by its file. The branch has not moved, and the file may be written.
+    Lock(PathBuf),
+    /// Nobody can say it, and nobody accepts anything here either: git fails at the first question, as where the
+    /// `.git` of a worktree names a folder that is gone, or where its settings do not read.
+    Unread(GitError),
+}
+
+/// What an acceptance of a diff left in a repository, with the message of its commit, and `None` where nothing
+/// stands of it: none was begun, or its commit was taken back. It asks for the branch of the diff, whichever is
+/// checked out now, and goes by nothing else that would refuse the change today. The repository stays as it is,
+/// and so does the lock of another command of git. To tell whose lock stands there, it writes an index of its own
+/// beside, `index.hive`, which goes again, also where git is ended over it.
+///
+/// A commit is not looked for behind a later one that changed the file: nobody can record it by accepting the
+/// diff again, nor say by the file alone whether the change stands. And where the person took the lock away
+/// before the branch moved, nothing is left to know the acceptance by: the change may stand in the file, not
+/// committed, and git shows it.
+///
+/// # Errors
+///
+/// Where nobody can say it now, as where git did not end in time.
+pub fn left(git: &Git, offered: &Offered, message: &str) -> Result<Option<Left>, Refusal> {
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let objects = offered.objects()?;
+    let tip = format!("{}^{{commit}}", objects.branch);
+    let tip = match answer(git, &["rev-parse", "-q", "--verify", &tip]) {
+        // No repository is there any more.
+        Err(GitError::NoRoot) => return Ok(None),
+        Err(error @ GitError::Failed { .. }) => return Ok(Some(Left::Unread(error))),
+        tip => tip?,
+    };
+    let Some(tip) = tip else { return Ok(None) };
+    let is_there = entry_at(git, &tip, &offered.diff().path)?
+        .is_some_and(|(mode, object)| mode == objects.mode && object == objects.is);
+    if is_there && objects.is != objects.was {
+        return match made_of(git, offered, message, &tip) {
+            Ok(commit) => Ok(Some(Left::Commit {
+                commit,
+                lock: lock_of(git, offered)?,
+            })),
+            // Somebody made the same change.
+            Err(Refusal::ChangedSince) => Ok(None),
+            Err(why) => Err(why),
+        };
+    }
+    Ok(lock_of(git, offered)?.map(Left::Lock))
+}
+
 /// What the last commit holds of the file, where a diff that was offered fits it or made it, on its branch, in
 /// its repository, and where the repository asks nothing of a commit that Hive does not do.
 fn fits(git: &Git, offered: &Offered, repository: Option<&ExternalId>) -> Result<Held, Refusal> {
@@ -412,16 +472,16 @@ fn refused(why: Refused) -> Refusal {
 }
 
 /// The commit that an acceptance of this diff made before it was stopped: the last one that changed the file,
-/// by what it changed and by its message.
-fn made_of(git: &Git, offered: &Offered, message: &str, held: &Held) -> Result<String, Refusal> {
+/// by what it changed and by its message. `head` is the commit up to which it is looked for.
+fn made_of(git: &Git, offered: &Offered, message: &str, head: &str) -> Result<String, Refusal> {
     let path = &*offered.diff().path;
     let literal = format!(":(top,literal){path}");
-    let commit = git.line(&["rev-list", "-1", &held.head, "--", &literal])?;
+    let commit = git.line(&["rev-list", "-1", head, "--", &literal])?;
     let parents = git.line(&["rev-list", "-1", "--parents", &commit, "--"])?;
     let parent = parents.split(' ').nth(1).ok_or(Refusal::ChangedSince)?;
     let said = text_of(&git.bytes(&["cat-file", "commit", &commit], b"")?);
     let said = said.split_once("\n\n").map_or("", |(_, said)| said);
-    if said.trim_end() != message.trim_end() || !is_the_diff(git, parent, &commit, offered) {
+    if said.trim_end() != message.trim_end() || !is_the_diff(git, parent, &commit, offered)? {
         return Err(Refusal::ChangedSince);
     }
     Ok(commit)
@@ -430,7 +490,7 @@ fn made_of(git: &Git, offered: &Offered, message: &str, held: &Held) -> Result<S
 /// Goes on where an acceptance was stopped after the branch had moved ([`made_of`]).
 fn finish(git: &Git, offered: &Offered, message: &str, held: Held) -> Result<Accepted, Refusal> {
     let (path, objects) = (&*offered.diff().path, offered.objects()?);
-    let commit = made_of(git, offered, message, &held)?;
+    let commit = made_of(git, offered, message, &held.head)?;
     // Its own lock is made again, byte for byte, and becomes the index. Where there is none, the index
     // was written already, or the person took the lock away.
     let index = match entry_of(git, path)? {
@@ -455,10 +515,8 @@ fn finish(git: &Git, offered: &Offered, message: &str, held: Held) -> Result<Acc
 }
 
 /// Whether a commit changes against another the one file, and that as the diff says.
-fn is_the_diff(git: &Git, was: &str, is: &str, offered: &Offered) -> bool {
-    let Ok(objects) = offered.objects() else {
-        return false;
-    };
+fn is_the_diff(git: &Git, was: &str, is: &str, offered: &Offered) -> Result<bool, Refusal> {
+    let objects = offered.objects()?;
     let version = |object: &str| Entry {
         mode: objects.mode.clone(),
         object: object.to_owned(),
@@ -468,8 +526,12 @@ fn is_the_diff(git: &Git, was: &str, is: &str, offered: &Offered) -> bool {
         was: Some(version(&objects.was)),
         is: Some(version(&objects.is)),
     }];
-    let changes = Objects::open(git).map(|mut all| all.changes(Some(was), is));
-    matches!(changes, Ok(Ok(changes)) if changes == expected)
+    let changes = Objects::open(git)?.changes(Some(was), is);
+    let changes = changes.map_err(|error| GitError::Failed {
+        command: "cat-file".to_owned(),
+        said: error.to_string(),
+    })?;
+    Ok(changes == expected)
 }
 
 /// The entry of the index for a version of the file.
@@ -506,6 +568,115 @@ fn is_as_held(git: &Git, path: &str, held: &Held) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// The index as it is after a diff, whole, in a file of its own beside the one of the repository, which goes at
+/// the drop.
+struct Beside {
+    /// The index of the repository.
+    index: PathBuf,
+    /// Its bytes, of which this one was made.
+    was: Vec<u8>,
+    /// The name of its lock.
+    lock: PathBuf,
+    /// This one.
+    made: PathBuf,
+    /// The lock of this one, which a git leaves that is ended as it writes it.
+    begun: PathBuf,
+    /// The entry of the file in it, as `update-index` takes it.
+    entry: String,
+}
+
+/// The index of a repository, and the name of a file beside it with an ending more.
+fn index_of(git: &Git) -> Result<(PathBuf, impl Fn(&str) -> PathBuf + use<>), Refusal> {
+    let named = git.line(&["rev-parse", "--git-path", "index"])?;
+    let index = std::path::absolute(git.folder().join(named)).map_err(not_written)?;
+    let of = index.clone();
+    Ok((index, move |ending: &str| {
+        let mut name = of.file_name().unwrap_or_default().to_owned();
+        name.push(ending);
+        of.with_file_name(name)
+    }))
+}
+
+fn not_written(error: std::io::Error) -> Refusal {
+    Refusal::NotWritten(error.kind())
+}
+
+impl Beside {
+    fn of(git: &Git, offered: &Offered) -> Result<Self, Refusal> {
+        let (path, objects) = (&*offered.diff().path, offered.objects()?);
+        let (index, beside) = index_of(git)?;
+        let (lock, made, begun) = (beside(".lock"), beside(".hive"), beside(".hive.lock"));
+        for left in [&made, &begun] {
+            match std::fs::remove_file(left) {
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    return Err(not_written(error));
+                }
+                _ => {}
+            }
+        }
+        let was = std::fs::read(&index).map_err(not_written)?;
+        // With the time of the old one: git holds the times of the files against it, to tell those that
+        // were written as it was, and would else take one of them for unchanged.
+        let time = std::fs::metadata(&index).and_then(|is| is.modified());
+        let one = Self {
+            index,
+            was,
+            lock,
+            made,
+            begun,
+            entry: format!("{},{},{path}", objects.mode, objects.is),
+        };
+        let copied = std::fs::File::create(&one.made).and_then(|mut file| {
+            file.write_all(&one.was)?;
+            file.set_modified(time?)
+        });
+        copied.map_err(not_written)?;
+        let other = git.clone().with("GIT_INDEX_FILE", &one.made);
+        let (tag, entry) = entry_of(&other, path)?;
+        if entry != version(objects, false) {
+            return Err(Refusal::Staged);
+        }
+        if tag != "H" {
+            return Err(Refusal::Flagged);
+        }
+        other.bytes(&["update-index", "--cacheinfo", &one.entry], b"")?;
+        Ok(one)
+    }
+
+    /// Whether the lock is one that an acceptance of this diff took: it has the same bytes.
+    fn is_the_lock(&self) -> Result<bool, Refusal> {
+        let lock = std::fs::read(&self.lock).map_err(not_written)?;
+        Ok(lock == std::fs::read(&self.made).map_err(not_written)?)
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.made);
+        let _ = std::fs::remove_file(&self.begun);
+    }
+}
+
+/// The lock of the index that an acceptance of this diff left when it was stopped.
+fn lock_of(git: &Git, offered: &Offered) -> Result<Option<PathBuf>, Refusal> {
+    let (_, beside) = index_of(git)?;
+    let lock = beside(".lock");
+    if lock.symlink_metadata().is_err() {
+        return Ok(None);
+    }
+    let is_its = match Beside::of(git, offered) {
+        Ok(one) => match one.is_the_lock() {
+            // The other command of git has ended in between.
+            Err(Refusal::NotWritten(ErrorKind::NotFound)) => false,
+            is => is?,
+        },
+        // The index holds another version of the file than an acceptance of this diff starts from.
+        Err(Refusal::Staged | Refusal::Flagged) => false,
+        Err(why) => return Err(why),
+    };
+    Ok(is_its.then_some(lock))
+}
+
 /// The lock of the index, which holds the index as it will be. It is taken away where it does not
 /// become the index.
 struct Index {
@@ -520,68 +691,26 @@ struct Index {
 impl Index {
     /// Makes the index with the file as it is after the diff, and takes the lock with it.
     fn with(git: &Git, offered: &Offered) -> Result<Self, Refusal> {
-        let failed = |error: std::io::Error| Refusal::NotWritten(error.kind());
-        let (path, objects) = (&*offered.diff().path, offered.objects()?);
-        let named = git.line(&["rev-parse", "--git-path", "index"])?;
-        let index = std::path::absolute(git.folder().join(named)).map_err(failed)?;
-        let beside = |ending: &str| {
-            let mut name = index.file_name().unwrap_or_default().to_owned();
-            name.push(ending);
-            index.with_file_name(name)
-        };
-        let (lock, made) = (beside(".lock"), beside(".hive"));
-        for left in [&made, &beside(".hive.lock")] {
-            match std::fs::remove_file(left) {
-                Err(error) if error.kind() != ErrorKind::NotFound => return Err(failed(error)),
-                _ => {}
-            }
-        }
-        let was = std::fs::read(&index).map_err(failed)?;
-        // With the time of the old one: git holds the times of the files against it, to tell those that
-        // were written as it was, and would else take one of them for unchanged.
-        let time = std::fs::metadata(&index).and_then(|is| is.modified());
-        let copied = std::fs::File::create(&made).and_then(|mut file| {
-            file.write_all(&was)?;
-            file.set_modified(time?)
-        });
-        copied.map_err(failed)?;
-        let taken = (|| {
-            let other = git.clone().with("GIT_INDEX_FILE", &made);
-            let (tag, entry) = entry_of(&other, path)?;
-            if entry != version(objects, false) {
-                return Err(Refusal::Staged);
-            }
-            if tag != "H" {
-                return Err(Refusal::Flagged);
-            }
-            let info = format!("{},{},{path}", objects.mode, objects.is);
-            other.bytes(&["update-index", "--cacheinfo", &info], b"")?;
-            let is_one = |lock: &Path| -> Result<bool, Refusal> {
-                let lock = std::fs::read(lock).map_err(failed)?;
-                Ok(lock == std::fs::read(&made).map_err(failed)?)
-            };
-            // The lock is there with all of its bytes or not at all.
-            match std::fs::hard_link(&made, &lock) {
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                    // One that a killed acceptance of this diff left has the same bytes.
-                    if !is_one(&lock)? {
-                        return Err(Refusal::Busy);
-                    }
+        let beside = Beside::of(git, offered)?;
+        // The lock is there with all of its bytes or not at all.
+        match std::fs::hard_link(&beside.made, &beside.lock) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                // One that a killed acceptance of this diff left has the same bytes.
+                if !beside.is_the_lock()? {
+                    return Err(Refusal::Busy);
                 }
-                other => other.map_err(failed)?,
             }
-            Ok(Self {
-                git: git.clone(),
-                index: index.clone(),
-                lock,
-                entry: info,
-                is_done: false,
-            })
-        })();
-        let _ = std::fs::remove_file(&made);
-        let taken = taken?;
+            other => other.map_err(not_written)?,
+        }
+        let taken = Self {
+            git: git.clone(),
+            index: beside.index.clone(),
+            lock: beside.lock.clone(),
+            entry: beside.entry.clone(),
+            is_done: false,
+        };
         // Now nobody writes it. Whoever did in between is not undone.
-        if std::fs::read(&index).map_err(failed)? != was {
+        if std::fs::read(&beside.index).map_err(not_written)? != beside.was {
             return Err(Refusal::Busy);
         }
         Ok(taken)
@@ -626,9 +755,10 @@ pub fn now(git: &Git, path: &str) -> Result<Option<Now>, Unsaid> {
             return Ok(None);
         };
         let entry = entry_at(git, &head, path)?;
-        Ok(entry.map(|(_, object)| Now {
+        Ok(entry.map(|(mode, object)| Now {
             version: object,
             branch: Some(branch),
+            mode: Some(mode),
         }))
     };
     read().map_err(|_| Unsaid)

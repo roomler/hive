@@ -10,12 +10,14 @@
 //! read, and the command says so.
 //!
 //! What every session is given and none uses is counted from the log, which this command does not read.
-//! It says so, and `hive check` says what is wrong with a project file.
+//! It says so, and `hive check` says what is wrong with a project file. Where the ids of the home do not read,
+//! nobody can say which repositories the home lists, and the command says that too.
 //!
 //! The code is 0 where it looked, whatever it found, 1 where something was not read, and 2 where the
 //! words are wrong or a folder named is wrong.
 
-use std::io::Write;
+use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -25,11 +27,14 @@ use hive_analyse::optimizer::git::Git;
 use hive_analyse::proposals::plan::plan;
 use hive_analyse::proposals::words;
 use hive_claude::launch::env::CONFIG_DIR;
+use hive_core::id::ProjectId;
 use hive_registry::file::{Disk, Files, Standing, repository_of};
 use hive_registry::problem::printable;
 
 use crate::cli::words::Streams;
-use crate::daemon::proposals::{Around, Looked};
+use crate::daemon::defined::OfFiles;
+use crate::daemon::ids::read_ids;
+use crate::daemon::proposals::{Around, Given, Looked, key_of, listed_by_the_home};
 use crate::daemon::sources::SystemClock;
 use crate::sanitizer::HomeSanitizer;
 
@@ -54,9 +59,11 @@ pub fn command(home: &Path, words: &[&str], streams: &mut Streams<'_>) -> ExitCo
         git: &|folder| Git::new(folder),
     };
     let here = std::env::current_dir().ok();
+    let listed = listed_in(home, person.as_deref());
     let from = Places {
         person: person.as_deref(),
         here: here.as_deref(),
+        listed: listed.as_ref().map_err(ToString::to_string),
     };
     look(&around, &from, words, streams.output, streams.errors)
 }
@@ -67,6 +74,21 @@ struct Places<'a> {
     person: Option<&'a Path>,
     /// The current folder.
     here: Option<&'a Path>,
+    /// The repositories that the project files of the home list, each by the key of its root, or why nobody can
+    /// say which they are.
+    listed: Result<&'a BTreeMap<String, ProjectId>, String>,
+}
+
+/// The repositories that the home lists. A home in which no daemon ever ran has no ids, and lists none here.
+fn listed_in(home: &Path, person: Option<&Path>) -> io::Result<BTreeMap<String, ProjectId>> {
+    let Some(ids) = read_ids(home)? else {
+        return Ok(BTreeMap::new());
+    };
+    let files = OfFiles::read(home, ids, &Disk, person.map(Path::to_path_buf));
+    let listed = listed_by_the_home(&files).into_iter();
+    let listed =
+        listed.filter_map(|one| Some((key_of(Path::new(one.folder.as_str()))?, one.project)));
+    Ok(listed.collect())
 }
 
 fn look(
@@ -83,6 +105,9 @@ fn look(
         let _ = errors.write_all(USAGE.as_bytes());
         return ExitCode::from(2);
     }
+    if let Err(why) = &from.listed {
+        let _ = writeln!(errors, "hive proposals look: {why}");
+    }
     let checkouts = match checkouts(around.home, from, words) {
         Ok(checkouts) => checkouts,
         Err(wrong) => {
@@ -97,7 +122,7 @@ fn look(
     for not in &read.not {
         let _ = writeln!(errors, "hive proposals look: {not}");
     }
-    if read.not.is_empty() {
+    if read.not.is_empty() && from.listed.is_ok() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -106,14 +131,29 @@ fn look(
 
 /// The checkouts that hold the folders named, each once, or the one of the current folder where none is
 /// named and there is one.
-fn checkouts(home: &Path, from: &Places<'_>, words: &[&str]) -> Result<Vec<PathBuf>, Vec<String>> {
-    let of = |folder: &Path| -> Result<PathBuf, &'static str> {
+fn checkouts(home: &Path, from: &Places<'_>, words: &[&str]) -> Result<Vec<Given>, Vec<String>> {
+    let of = |folder: &Path| -> Result<Given, &'static str> {
         let canonical = Disk.canonical(folder).ok();
         let canonical = canonical
             .filter(|at| matches!(Disk.standing(at), Ok(Standing::Folder)))
             .ok_or("is no folder")?;
-        repository_of(&Disk, &canonical, home, from.person)
-            .ok_or("lies in no repository with a project of Hive: no folder above it holds `.hive/project.toml`")
+        let own = repository_of(&Disk, &canonical, home, from.person);
+        let listed = canonical.ancestors().find_map(|above| {
+            let project = from.listed.as_ref().ok()?.get(&key_of(above)?)?;
+            Some((above.to_owned(), Some(*project)))
+        });
+        match (own, listed) {
+            // The nearer of two, and of one that both name the word of the home.
+            (Some(own), Some((at, _))) if own != at && own.starts_with(&at) => Ok((own, None)),
+            (_, Some(listed)) => Ok(listed),
+            (Some(own), None) => Ok((own, None)),
+            (None, None) if from.listed.is_err() => Err(
+                "lies in no repository with a file of Hive: no folder above it holds `.hive/project.toml`, and nobody can say now which ones the project files of the home list",
+            ),
+            (None, None) => Err(
+                "lies in no repository with a project of Hive: no folder above it holds `.hive/project.toml`, and no project file of the home lists one",
+            ),
+        }
     };
     if words.is_empty() {
         let here = from.here.and_then(|here| of(here).ok());

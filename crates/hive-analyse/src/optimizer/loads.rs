@@ -4,7 +4,11 @@
 //! It is a fold of the requests that ended since a point in time. A request that read something from the cache
 //! read the opening block from it. One that read nothing and wrote to the cache wrote the opening block, as the
 //! first of a session does and each that finds the cache cold. One that did neither is left out: nothing says
-//! what it paid the opening block at. So the saving is an estimate, and rather too small than too large.
+//! what it paid the opening block at.
+//!
+//! So the saving is an estimate. What is left out makes it smaller. The mean of a day is rounded to the nearest
+//! for each project, model and price by itself, which can make it larger where the requests are few: four in a
+//! week are told as one a day.
 //!
 //! The price is that of the model today, under no condition, since the saving is one of the days to come. A model
 //! that the table does not price is left out. No price is guessed.
@@ -132,8 +136,12 @@ impl Projection for Requests {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use hive_core::clock::Draw;
-    use hive_store::contract::{MemoryStore, Store as _, StoreId, Writer as _, rebuild};
+    use hive_store::contract::{
+        Entry, MemoryStore, Reader as _, Scope, Store as _, StoreId, Writer as _, rebuild,
+    };
     use serde_json::{Value, json};
 
     use super::*;
@@ -210,22 +218,42 @@ mod tests {
             self.0.push(text);
         }
 
-        /// The loads of the week before the eighth day.
-        fn loads(&self) -> Vec<Of> {
+        /// A store with the log alone.
+        fn stored(&self) -> MemoryStore {
             let mut store = MemoryStore::new(StoreId::new(Draw::given(day(0), [7; 10])));
             store.append(self.0.clone()).expect("the store appends");
-            let mut requests = Requests::since(day(1));
-            rebuild(&mut requests, &store.reader()).expect("the store reads");
-            let loads = requests.loads(WEEK, &prices(), day(8)).into_iter();
-            let shown = loads.map(|one| {
-                (
-                    one.project,
-                    (one.reads, one.read),
-                    (one.writes, one.written),
-                )
-            });
-            shown.collect()
+            store
         }
+
+        /// Gives the fold each event of the log once more, whatever it read before.
+        fn again(&self, requests: &mut Requests) {
+            let page = NonZeroUsize::new(100).expect("it is not zero");
+            let read = self.stored().reader().read(&Scope::All, None, page);
+            let read = read.expect("the store reads");
+            assert!(!read.more, "the log is one page");
+            for event in read.entries.iter().filter_map(Entry::event) {
+                requests.apply(event);
+            }
+        }
+
+        /// The loads of the week before the eighth day.
+        fn loads(&self) -> Vec<Of> {
+            let mut requests = Requests::since(day(1));
+            rebuild(&mut requests, &self.stored().reader()).expect("the store reads");
+            of_the_week(&requests)
+        }
+    }
+
+    fn of_the_week(requests: &Requests) -> Vec<Of> {
+        let loads = requests.loads(WEEK, &prices(), day(8)).into_iter();
+        let shown = loads.map(|one| {
+            (
+                one.project,
+                (one.reads, one.read),
+                (one.writes, one.written),
+            )
+        });
+        shown.collect()
     }
 
     fn dollars(text: &str) -> Money {
@@ -291,6 +319,37 @@ mod tests {
                 (project(2), (1, dollars("0.5")), NONE),
             ]
         );
+    }
+
+    /// The events of the logs have the same ids, so each request comes again, with another text.
+    #[test]
+    fn a_request_that_comes_again_counts_once_and_by_its_last_text() {
+        let of = |tokens: (u64, &[(u64, u64)])| {
+            let mut log = Log::default();
+            log.run(1, 1);
+            log.asked(7, day(2), (1, "deep-model"), tokens);
+            log
+        };
+        let read = of((9_000, &[]));
+        let mut requests = Requests::since(day(1));
+        for _ in 0..2 {
+            read.again(&mut requests);
+            let one_a_day = (project(1), (1, dollars("0.5")), NONE);
+            assert_eq!(of_the_week(&requests), [one_a_day]);
+        }
+        of((0, &[(300_000, 40)])).again(&mut requests);
+        let written = (project(1), NONE, (1, dollars("6.25")));
+        assert_eq!(of_the_week(&requests), [written]);
+        of((0, &[])).again(&mut requests);
+        assert_eq!(of_the_week(&requests), [], "it says no price any more");
+        // A fold that begins anew forgets what it read.
+        read.again(&mut requests);
+        let empty = Log::default().stored();
+        rebuild(&mut requests, &empty.reader()).expect("the store reads");
+        read.again(&mut requests);
+        assert_eq!(of_the_week(&requests).len(), 1);
+        rebuild(&mut requests, &empty.reader()).expect("the store reads");
+        assert_eq!(of_the_week(&requests), []);
     }
 
     #[test]

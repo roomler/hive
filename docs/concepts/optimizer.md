@@ -56,7 +56,7 @@ Hive tells much and proposes little. Every finding is told, with its lines, what
 - **a path to a file that git says was renamed** is written anew, in the form in which the old one stood, where the item is plainly an instruction with that one path in it, as *read* or *see*. Behind the path stands nothing, *first*, what the file is for, or what somebody does before or when it is due, as *before you change* or *when adding*: anything else may say where the old path is still right
 - **an item that stands twice in a row in one list of one file** stands there once, where nothing hangs on it
 
-A proposal is a diff with a saving attached: tokens per request, times requests per day, times the price. What becomes of any other line is the person's to decide, or that of a session that the person asks. Moving is better than deleting:
+A proposal is a diff with a saving attached: tokens per request, times requests per day, times the price. The tokens are estimated from the bytes, the requests are those of the last seven days, and the price is the one of today for reading the cache or for writing it, as each request did. A model without a price counts for nothing, and a proposal for which no request is known names no saving. What becomes of any other line is the person's to decide, or that of a session that the person asks. Moving is better than deleting:
 
 ```mermaid
 flowchart LR
@@ -71,6 +71,21 @@ flowchart LR
 
 Memory gets the same treatment within its size limit: merge near-duplicates, drop entries about things that no longer exist, promote an entry every session needs into the project prompt, demote a rarely relevant one to the knowledge base.
 
+## Decide
+
+The pass that makes the proposals is the job `proposals` of the [scheduler](scheduler.md). It runs once a week where `jobs.toml` in the home switches it on, and `hive jobs run proposals` starts it by hand. It looks through your own file, through every repository with a project file in which a session has started, and through every repository whose root a [project file of your home](project.md#sketch) names in a `[[workspace]]`, and it sends nothing anywhere.
+
+| Command | What it does |
+|---|---|
+| `hive proposals list` | the proposals that wait for you, the greatest saving first, and how many more wait that can be accepted no more, since their file is another one now. With `--all` those that you decided as well |
+| `hive proposals show <id>` | one of them: its diff, what was found, the repository, the branch and the files that accepting changes, and what stands in the way of it now. Of one that you accepted, what became of the sessions since ([more](#after-a-change)) |
+| `hive proposals accept <id>` | shows the same, asks for four digits, and makes the commit |
+| `hive proposals reject <id>` | shows the same, asks for four digits, and changes nothing. The same change is not proposed again |
+| `hive proposals sets` | the servers, skills and tools that each role was given in the last 30 days and never used ([more](#the-largest-lever-is-not-the-file)) |
+| `hive proposals look` | everything that the finders say of a repository, whether it is proposed or not. It asks no daemon and writes nothing |
+
+The proposals and the decision on them are the person's alone. The daemon refuses a decision, and every read of them, that comes from a process of a session. What is sent names the diff that was shown, so a proposal cannot be another one between the look and the yes, and each is decided once. Where the daemon was stopped after it made the commit and before it wrote the decision down, the proposal still waits. A second yes writes down the commit that stands. A no is refused and names that commit, until you have taken it back. It does not look into a checkout that git cannot read, and the log of the daemon names that one.
+
 ## Guard rails
 
 Shortening an instruction file is the riskiest edit in a project. A line that looks redundant may record an incident. Without the history, deleting it looks like tidying.
@@ -84,14 +99,30 @@ Shortening an instruction file is the riskiest edit in a project. A line that lo
 - **Masked text is in no proposal.** A change that touches a line in which the [sanitizer](sanitizer.md) hid something is not proposed.
 - **Moves before deletions.** Text that moves to a skill or a path-scoped rule is still there when it is needed.
 - **Small batches.** One instruction file and at most five changes with forty lines in all, so that an effect can be traced to its cause.
-- **Watched afterwards.** The version of each layer comes with what a session was given, which [no kind holds yet](event.md#what-no-kind-holds-yet). After a change the [analyser](analyser.md) watches failure and escalation rates for the roles that read the file. When they rise, that is told beside the change, and the person takes it back with the diff that the log holds, turned round.
+- **Watched afterwards.** Hive compares the sessions that started with the new text with those that started with the old one. When failures or escalations rise, that is told beside the change ([more](#after-a-change)).
 - **The personal file belongs to the person.** Proposals for it never come from a project's agents or from a detector that a project added, and are never visible to anyone else.
+
+## After a change
+
+When a session starts, the daemon looks at each file for which a change was accepted in the last 90 days before that start: in the checkout of the session, and in your own folder for your own file. It records whether the file stands as before the change, as after it, or neither, in `session.instructed` ([Event](event.md)). It judges by the lines of the change alone, so an edit elsewhere in the file does not matter. It says nothing of a session that started more than a minute before the daemon had read the file, as where no daemon ran, git took long or the store did not answer, since the file may have changed by then. Such a session counts nowhere.
+
+So a session in an old checkout counts with the old text, however late it ran. The sessions of the 30 days before the acceptance count with the old text as well. Hive goes by the time that the log records for the acceptance. Where the file held the change before that, as where the daemon stopped between the commit and its record and you accepted the change again later, the sessions in between count with the old text too. Both count only where they ran in the same project and the same repository as a session with the new text, since another repository of the project can have a file of that name too. Another clone of the repository counts as another one here, until a session in it had the new text. For your own file, which lies in no repository, the project is enough. A session that had neither text counts nowhere, and a run counts only where each of its sessions counts with the same text. Hive also tells how many earlier sessions of the project it does not count because nobody can say in which repository they ran.
+
+`hive proposals show` tells three shares, with the new text and with the old one:
+
+- the calls of tools that failed
+- the runs that failed or were given up, of those that ended so or met their goal
+- the runs in which a rule placed a retry at a higher tier, of those that the [router](router.md) placed itself
+
+It calls a share a rise where at least 20 sessions or runs stand on each side, where it is higher by a quarter at least, and where the difference is more than twice its standard error. Each session or run counts once for that, since the calls of one session fail together. With fewer on a side it says that nobody can say. `hive proposals list --all` names each accepted change with a rise.
+
+A rise is a reason to look and no proof: something else may have changed in the same days. Two changes that you accepted in the same days cannot be told apart: a rise stands beside both. The comparison does not say that a session loaded the file, and a session whose checkout changed while it ran counts by its start. You take a change back with `git revert` and its commit, or, for a file in no repository, with the diff that the log holds, turned round.
 
 ## The largest lever is not the file
 
 The base prompt and the built-in tools cannot be edited. Which MCP servers, skills and tools a role is given can. A reviewer that never publishes does not need the publishing connector's tool definitions in every request. Sets per [role](agent.md) usually save more than any rewording, and they carry no risk of deleting a rule.
 
-Hive counts for each role of a project what its sessions were given and none of them used, over at least 20 sessions that were given it: the servers with the number of their tools, the skills and the tools, each with the requests that carried it. It tells them and proposes nothing. A session that Hive launched says what it was given. One that the person started by hand does not, and counts for nothing here, and neither does one that made no request. A server that did not connect brought no tool, so the sessions in which it did not are not counted for it. The harness may also say what a session was given before its servers are there. Such a session counts for none of them, and what it used of them later counts all the same.
+Hive counts for each role of a project what its sessions were given and none of them used, over at least 20 sessions that were given it: the servers with the number of their tools, the skills and the tools, each with the requests that carried it. A server counts as used with the first use of one of its tools, and which of its tools nobody used is not told. So a role of which nothing is told does not use all that it is given. Hive tells what it finds and proposes nothing. A session that Hive launched says what it was given. One that the person started by hand does not, and counts for nothing here, and neither does one that made no request. A server that did not connect brought no tool, so the sessions in which it did not are not counted for it. The harness may also say what a session was given before its servers are there. Such a session counts for none of them, and what it used of them later counts all the same.
 
 Each doubt counts as a use, since a person takes a server away on the word of this count:
 
@@ -101,6 +132,8 @@ Each doubt counts as a use, since a person takes a server away on the word of th
 - An event of a call or a load that this version of Hive cannot read counts as a use of everything.
 
 One such use in one session can hold back every server and every skill of a role. So with what a role never used comes how many things a doubt held back, and which use it was: where nothing is told, that is not yet to say that nothing is unused.
+
+`hive proposals sets` tells it of the sessions that started in the last 30 days. The count reads the log, so the daemon makes it when someone asks and the last one is older than ten minutes, one at a time and beside its other work. Nobody waits for it: until the first count stands, the answer is that it is being made, and after that the last one is told with its time.
 
 Three things it does not see. Look at them before you take a thing away:
 

@@ -2,9 +2,11 @@
 //! nothing.
 
 use hive_analyse::optimizer::Owner;
-use hive_analyse::proposals::accept::{self, Accepted, Offered, Refusal};
+use hive_analyse::optimizer::git::{Git, GitError};
+use hive_analyse::proposals::accept::{self, Accepted, Left, Offered, Refusal};
 use hive_analyse::proposals::diff::{self, Diff};
 use hive_analyse::proposals::draft::{Draft, Edit};
+use hive_analyse::proposals::kept::{Now, Unsaid};
 use hive_analyse::proposals::rails::Refused;
 use hive_store::blobs::clean::{Clean, Says};
 use hive_store::contract::Checked;
@@ -40,6 +42,11 @@ fn accept(repo: &Repo, diff: &Offered) -> Result<Accepted, Refusal> {
 /// Whether it would be accepted, told without a write.
 fn look(repo: &Repo, diff: &Offered) -> Result<(), Refusal> {
     accept::look(&repo.as_hive(), diff, None, MESSAGE, &Clean)
+}
+
+/// What an acceptance left that was stopped.
+fn left(repo: &Repo, diff: &Offered) -> Result<Option<Left>, Refusal> {
+    accept::left(&repo.as_hive(), diff, MESSAGE)
 }
 
 /// The objects that a diff names, and the diff.
@@ -239,6 +246,47 @@ fn a_file_whose_mode_changed_since_is_refused() {
     repo.git(&["update-index", "--chmod=+x", "web/AGENTS.md"]);
     repo.git(&["commit", "-q", "-m", "It can be run"]);
     refused(&repo, &diff, &Refusal::ChangedSince);
+}
+
+/// How a file stands in the last commit, by which a proposal that waits is told from one that fits no more.
+#[test]
+fn how_a_file_stands_is_what_the_last_commit_holds_on_the_branch_that_is_checked_out() {
+    let repo = shop("stands-now");
+    let now = |path: &str| accept::now(&repo.as_hive(), path);
+    let said = |args: &[&str]| repo.git(args).trim().to_owned();
+    let object = said(&["rev-parse", "HEAD:web/AGENTS.md"]);
+    let of = |branch: &str, mode: &str| {
+        Ok(Some(Now {
+            version: object.clone(),
+            branch: Some(format!("refs/heads/{branch}")),
+            mode: Some(mode.to_owned()),
+        }))
+    };
+    assert_eq!(now("web/AGENTS.md"), of("main", "100644"));
+    assert_eq!(now("AGENTS.md"), Ok(None), "no such file");
+    // What is not committed is not asked for: accepting it says that.
+    repo.write("web/AGENTS.md", "# Another text\n");
+    assert_eq!(now("web/AGENTS.md"), of("main", "100644"));
+    repo.git(&["checkout", "-q", "--", "web/AGENTS.md"]);
+    repo.git(&["checkout", "-q", "-b", "side"]);
+    assert_eq!(now("web/AGENTS.md"), of("side", "100644"));
+    repo.git(&["update-index", "--chmod=+x", "web/AGENTS.md"]);
+    repo.git(&["commit", "-q", "-m", "It runs"]);
+    assert_eq!(now("web/AGENTS.md"), of("side", "100755"));
+    repo.git(&["checkout", "-q", "--detach"]);
+    assert_eq!(now("web/AGENTS.md"), Ok(None), "no branch");
+
+    let empty = Repo::new("stands-now-empty");
+    let of_none = accept::now(&empty.as_hive(), "web/AGENTS.md");
+    assert_eq!(of_none, Ok(None), "no commit");
+    let nowhere = repo.beside("nowhere");
+    std::fs::create_dir(&nowhere).expect("a folder");
+    let git = Git::new(nowhere).with("GIT_CEILING_DIRECTORIES", repo.beside(""));
+    assert_eq!(
+        accept::now(&git, "web/AGENTS.md"),
+        Err(Unsaid),
+        "no repository"
+    );
 }
 
 /// A linked working copy has the hooks of the repository, and a branch and an index of its own.
@@ -569,6 +617,7 @@ fn a_step_that_fails_takes_back_those_before_it() {
     let before = state(&repo);
     let lock = repo.root().join(".git/index.lock");
     std::fs::write(&lock, "").expect("the lock");
+    assert_eq!(left(&repo, &diff), Ok(None), "it is the lock of another");
     assert_eq!(accept(&repo, &diff).err(), Some(Refusal::Busy));
     assert_eq!(std::fs::read(&lock).expect("the lock of another"), b"");
     std::fs::remove_file(&lock).expect("the lock goes");
@@ -588,6 +637,7 @@ fn a_step_that_fails_takes_back_those_before_it() {
 #[test]
 fn a_killed_acceptance_is_finished_by_the_next() {
     let index = |repo: &Repo| repo.root().join(".git/index");
+    let lock = |repo: &Repo| repo.root().join(".git/index.lock");
     let new_file = TEXT.replace("- Two.\n", "");
 
     for steps in 0..4 {
@@ -615,7 +665,20 @@ fn a_killed_acceptance_is_finished_by_the_next() {
             commit_beside(&repo, &new_file);
         }
         assert_eq!(look(&repo, &diff), Ok(()), "{steps}");
+        let before = (state(&repo), std::fs::read(lock(&repo)).ok());
+        let stands = left(&repo, &diff).expect("it is told");
+        assert_eq!((state(&repo), std::fs::read(lock(&repo)).ok()), before);
+        assert!(!repo.root().join(".git/index.hive").exists() || steps == 0);
         let made = accept(&repo, &diff).unwrap_or_else(|why| panic!("{steps}: {why}"));
+        let expected = match steps {
+            0 => None,
+            1 | 2 => Some(Left::Lock(repo.root().join(".git").join("index.lock"))),
+            _ => Some(Left::Commit {
+                commit: made.commit.clone(),
+                lock: Some(repo.root().join(".git").join("index.lock")),
+            }),
+        };
+        assert_eq!(stands, expected, "{steps}");
         assert!(made.whole, "{steps}");
         assert_eq!(repo.git(&["rev-parse", "HEAD"]).trim(), made.commit);
         assert_eq!(
@@ -628,6 +691,139 @@ fn a_killed_acceptance_is_finished_by_the_next() {
         let again = accept(&repo, &diff).expect("it is there");
         assert_eq!(again, made, "accepted once more, it is the same commit");
     }
+}
+
+/// What an acceptance left is asked of the branch of the diff, whatever is checked out and whatever else would
+/// refuse the change today, and only a commit that stands is told.
+#[test]
+fn a_commit_that_nobody_recorded_is_told_until_it_is_taken_back() {
+    let repo = shop("left");
+    let diff = offered(&repo).expect("it is offered");
+    assert_eq!(left(&repo, &diff), Ok(None), "none was begun");
+    let made = accept(&repo, &diff).expect("the commit");
+    let commit = Ok(Some(Left::Commit {
+        commit: made.commit,
+        lock: None,
+    }));
+    assert_eq!(left(&repo, &diff), commit);
+
+    repo.write("notes.txt", "Two\n");
+    repo.commit("Another file");
+    assert_eq!(
+        left(&repo, &diff),
+        commit,
+        "a later commit changed another file"
+    );
+    repo.git(&["checkout", "-q", "-b", "other", "HEAD~2"]);
+    assert_eq!(left(&repo, &diff), commit, "another branch is checked out");
+    repo.git(&["checkout", "-q", "--detach"]);
+    assert_eq!(left(&repo, &diff), commit, "no branch is checked out");
+    repo.git(&["checkout", "-q", "main"]);
+    std::fs::write(
+        repo.root().join(".git/MERGE_HEAD"),
+        repo.git(&["rev-parse", "other"]),
+    )
+    .expect("a merge");
+    std::fs::write(repo.root().join(".git/index.lock"), "").expect("the lock of another");
+    assert_eq!(left(&repo, &diff), commit, "git is at work");
+    std::fs::remove_file(repo.root().join(".git/index.lock")).expect("the lock goes");
+    std::fs::remove_file(repo.root().join(".git/MERGE_HEAD")).expect("it goes");
+
+    repo.git(&["revert", "--no-edit", "HEAD~1"]);
+    assert_eq!(left(&repo, &diff), Ok(None), "it was taken back");
+    repo.git(&["checkout", "-q", "other"]);
+    repo.git(&["branch", "-q", "-D", "main"]);
+    assert_eq!(left(&repo, &diff), Ok(None), "its branch is gone");
+}
+
+/// A repository that git does not read is told apart from a git that gives no answer in its time: nobody accepts
+/// anything in the first, and of the second nobody can say what stands there.
+#[test]
+fn a_repository_that_git_does_not_read_is_told_apart_from_a_git_that_is_late() {
+    let repo = shop("unread");
+    let diff = offered(&repo).expect("it is offered");
+    accept(&repo, &diff).expect("the commit");
+    let late = repo.as_hive().within(std::time::Duration::ZERO);
+    let late = accept::left(&late.expect("a pass"), &diff, MESSAGE);
+    assert!(
+        matches!(late, Err(Refusal::Git(GitError::Late(_)))),
+        "{late:?}"
+    );
+    std::fs::write(repo.root().join(".git/config"), "[core").expect("the settings");
+    let unread = left(&repo, &diff);
+    assert!(
+        matches!(unread, Ok(Some(Left::Unread(GitError::Failed { .. })))),
+        "{unread:?}"
+    );
+    std::fs::rename(repo.root().join(".git"), repo.beside("git")).expect("it goes");
+    assert_eq!(left(&repo, &diff), Ok(None), "no repository is there");
+}
+
+/// The person staged the file and another command of git holds the index: that is no acceptance either, and no
+/// trouble of git.
+#[test]
+fn a_staged_file_behind_the_lock_of_another_is_no_acceptance() {
+    let repo = shop("staged");
+    let diff = offered(&repo).expect("it is offered");
+    repo.write("web/AGENTS.md", &TEXT.replace("Two", "Second"));
+    repo.git(&["add", "web/AGENTS.md"]);
+    let lock = repo.root().join(".git/index.lock");
+    std::fs::write(&lock, "").expect("the lock");
+    assert_eq!(left(&repo, &diff), Ok(None));
+    assert_eq!(std::fs::read(&lock).expect("the lock of another"), b"");
+    assert!(!repo.root().join(".git/index.hive").exists());
+}
+
+/// Git is ended as it writes the index that is held against the lock of another command. What it had begun goes.
+#[test]
+fn a_git_that_is_ended_over_the_index_beside_leaves_nothing_of_it() {
+    let repo = shop("ended");
+    let diff = offered(&repo).expect("it is offered");
+    let of = |name: &str| repo.root().join(".git").join(name);
+    let (lock, made, begun) = (of("index.lock"), of("index.hive"), of("index.hive.lock"));
+    std::fs::write(&lock, "").expect("the lock of another");
+    let (beside, leaves) = (made.clone(), begun.clone());
+    let git = repo.as_hive().until(move || {
+        let is_made = beside.exists();
+        if is_made {
+            std::fs::write(&leaves, "").expect("its lock");
+        }
+        is_made
+    });
+    let answer = accept::left(&git, &diff, MESSAGE);
+    assert!(
+        matches!(answer, Err(Refusal::Git(GitError::Late(_)))),
+        "{answer:?}"
+    );
+    assert_eq!((made.exists(), begun.exists()), (false, false));
+    assert_eq!(std::fs::read(&lock).expect("the lock of another"), b"");
+}
+
+/// Git loses an object while the commit is held against the diff. That is an error of git, and says nothing of
+/// whose commit it is.
+#[cfg(unix)]
+#[test]
+fn an_error_of_git_is_not_the_change_of_somebody_else() {
+    let repo = shop("lost");
+    let diff = offered(&repo).expect("it is offered");
+    let made = accept(&repo, &diff).expect("the commit");
+    let tree = repo.git(&["rev-parse", "HEAD~1^{tree}"]);
+    let (folder, name) = tree.trim().split_at(2);
+    let object = repo.root().join(".git/objects").join(folder).join(name);
+    let kept = repo.beside("kept");
+    let does = format!("mv '{}' '{}'", object.display(), kept.display());
+    // The first one reads the message, and the second one the trees.
+    let git = repo.as_hive_while("cat-file", 2, &does);
+    let answer = accept::left(&git, &diff, MESSAGE);
+    assert!(kept.exists(), "it went in between");
+    assert!(
+        matches!(answer, Err(Refusal::Git(GitError::Failed { .. }))),
+        "{answer:?}"
+    );
+    std::fs::rename(&kept, &object).expect("it comes back");
+    let commit = made.commit;
+    let stands = Some(Left::Commit { commit, lock: None });
+    assert_eq!(left(&repo, &diff), Ok(stands));
 }
 
 /// A commit of the change as an acceptance makes it, with the index and the working copy as they were.
@@ -654,6 +850,7 @@ fn the_same_change_in_another_commit_is_one_of_somebody_else() {
     repo.write("web/AGENTS.md", &TEXT.replace("- Two.\n", ""));
     repo.commit("By hand");
     refused(&repo, &diff, &Refusal::ChangedSince);
+    assert_eq!(left(&repo, &diff), Ok(None));
 }
 
 #[test]

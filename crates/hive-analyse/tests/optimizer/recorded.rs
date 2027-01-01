@@ -199,6 +199,7 @@ fn now(repo: &Repo) -> Now {
     Now {
         version: said(&["rev-parse", "HEAD:AGENTS.md"]),
         branch: Some(said(&["symbolic-ref", "HEAD"])),
+        mode: Some("100644".to_owned()),
     }
 }
 
@@ -752,6 +753,10 @@ fn a_proposal_that_waits_stands_as_its_own_repository_does() {
         branch: Some("refs/heads/side".to_owned()),
         ..was.clone()
     };
+    let [was_runs, is_runs] = [&was, &is].map(|one| Now {
+        mode: Some("100755".to_owned()),
+        ..one.clone()
+    });
     let unsaid = |repository: Option<&ExternalId>| Checkout {
         file: Err(Unsaid),
         ..checkout(repository, None)
@@ -771,6 +776,8 @@ fn a_proposal_that_waits_stands_as_its_own_repository_does() {
         (vec![], unknown, [false, false]),
         (vec![unsaid(our)], unknown, [false, false]),
         (vec![checkout(our, None)], None, [false, false]),
+        (vec![of(our, &was_runs)], None, [false, false]),
+        (vec![of(our, &is_runs)], None, [false, false]),
         (vec![of(None, &was)], open, [true, false]),
         (vec![of(None, &side)], unknown, [false, false]),
         (vec![of(None, &side), of(our, &side)], None, [false, false]),

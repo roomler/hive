@@ -493,6 +493,8 @@ mod tests {
         let planned = plan(&opening, &faults).into_iter();
         let planned = planned.map(|one| {
             assert!(!one.faults.is_empty() && one.faults.is_sorted());
+            let (layer, diff) = (&layers[one.layer], one.draft.diff());
+            assert_eq!((layer.owner, &layer.path), (one.draft.owner(), &diff.path));
             (one.draft.owner(), one.draft.after().to_owned())
         });
         (planned.collect(), faults.len())

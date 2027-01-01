@@ -68,6 +68,8 @@ pub struct Now {
     pub version: String,
     /// The branch that is checked out, as `HEAD` names it, and `None` in no repository.
     pub branch: Option<String>,
+    /// The mode that git keeps of it, as `100644`, and `None` in no repository.
+    pub mode: Option<String>,
 }
 
 /// Nobody can say how a file stands, as where git was too slow.
@@ -96,8 +98,9 @@ pub enum State {
     /// It waits, and its file is the one of which it was made.
     Open,
     /// It waits, and its file is already the one that it makes. An acceptance was stopped behind its
-    /// commit, and goes on when the person accepts it again. Where somebody made the same change by
-    /// hand, accepting it says that the file has changed.
+    /// commit, or behind the write of a file in no repository, and goes on when the person accepts it again.
+    /// Where somebody made the same change by hand, accepting it says that the file has changed, or, of a file
+    /// in no repository, records what stands there.
     Begun,
     /// It waits, and nobody can say whether it can be accepted: its diff or its file does not read, no
     /// checkout of its repository is at hand, or more than one repository may be the one.
@@ -146,12 +149,13 @@ pub fn in_one(diff: &Diff, checkout: &Checkout) -> Option<State> {
         return Some(State::Unknown);
     };
     let now = now.as_ref();
-    let now = now.filter(|now| diff.branch() == now.branch.as_deref())?;
+    let now = now.filter(|now| {
+        diff.branch() == now.branch.as_deref() && diff.mode() == now.mode.as_deref()
+    })?;
     if diff.version() == Some(&*now.version) {
         return Some(State::Open);
     }
-    let is = diff.objects.as_ref().map(|objects| &*objects.is);
-    (is == Some(&*now.version)).then_some(State::Begun)
+    (diff.makes() == Some(&*now.version)).then_some(State::Begun)
 }
 
 /// A change of a file: the project of the file, `None` for the person's own, its path, and the lines.

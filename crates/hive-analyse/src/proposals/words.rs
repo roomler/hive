@@ -243,6 +243,25 @@ mod tests {
         );
     }
 
+    /// By its last line an acceptance that was stopped finds its commit again, and nothing else of the finding
+    /// goes into a repository.
+    #[test]
+    fn the_message_of_a_commit_names_the_file_and_the_proposal_alone() {
+        let changes = [Replaced {
+            start: 1,
+            end: 2,
+            with: Vec::new(),
+        }];
+        let diff = Diff::of("web/AGENTS.md", "One\nTwo\n", &changes);
+        assert_eq!(
+            message(&diff, id(7)),
+            format!(
+                "Mend web/AGENTS.md as a person accepted it in Hive\n\nHive-Proposal: {}\n",
+                id::<ProposalId>(7)
+            )
+        );
+    }
+
     /// Nothing is proposed for such a file, and whoever wonders why reads it here.
     #[test]
     fn a_fault_in_a_file_that_is_pinned_whole_says_why() {

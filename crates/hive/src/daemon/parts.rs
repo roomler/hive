@@ -193,6 +193,7 @@ pub fn parts() -> Vec<Box<dyn Part>> {
         Box::new(super::launching::Launching::default()),
         Box::new(crate::vault::serve::VaultPart::default()),
         Box::new(crate::transcript::serve::TranscriptPart::default()),
+        Box::new(super::proposals::serve::ProposalsPart::default()),
     ]
 }
 
@@ -205,6 +206,7 @@ pub fn serves() -> Vec<Box<dyn Serve>> {
         Box::new(super::placing::setting::BudgetsServe),
         Box::new(super::defined::moves::MovesServe),
         Box::new(super::placing::accepted::UnknownEventsServe),
+        Box::new(super::proposals::serve::ProposalsServe),
     ]
 }
 
