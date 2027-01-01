@@ -193,6 +193,169 @@ fn a_record_of_another_node_is_passed_over_unjudged() {
     fs::remove_dir_all(&config).expect("the folder goes");
 }
 
+/// The sessions of the records of other nodes are named. So is that of a record that names no node, since nobody
+/// knows whose it is. A record of this node that reads says nothing here, since the reader judges it. One that does
+/// not is named with its process, and by its file where it names no session.
+#[test]
+fn a_session_that_is_open_on_another_node_is_named() {
+    let config = config("elsewhere-named");
+    assert_eq!(elsewhere(&config, &names()), Elsewhere::default());
+    let of_another = |domain: &str, session: &str, pid| {
+        put(
+            &config,
+            &format!("{pid}.json"),
+            &invented_of(pid, session, domain),
+        );
+    };
+    of_another(&format!("{OTHER_SYSTEM}:sample-node"), "s-one", 4100);
+    of_another(&format!("{THIS_SYSTEM}:other-node"), "s-two", 4200);
+    put(&config, "4300.json", &invented(4300, "s-here"));
+    put(&config, "4400.json", r#"{"pid":4400,"sessionId":"s-old"}"#);
+    let of_this = format!(r#"{{"pid":4500,"pidDomain":"{THIS_SYSTEM}:sample-node"}}"#);
+    put(&config, "4500.json", &of_this);
+    // As a release that renamed the field of the session would write it.
+    let renamed = invented_of(4510, "s-new", &format!("{THIS_SYSTEM}:sample-node"));
+    let renamed = renamed.replace(r#""sessionId""#, r#""session""#);
+    put(&config, "4510.json", &renamed);
+    let here = format!("{THIS_SYSTEM}:sample-node");
+    for pid in [4600, 4700] {
+        let record = invented_of(pid, "s-odd", &here).replace(&MADE.to_string(), "late");
+        put(&config, &format!("{pid}.json"), &record);
+    }
+    let unjudged = |session: &str, pids: &[u32]| (id(session), pids.iter().copied().collect());
+    let mut expected = Elsewhere {
+        sessions: ["s-old", "s-one", "s-two"].map(id).into(),
+        unnamed: [4500, 4510].into(),
+        unjudged: [unjudged("s-odd", &[4600, 4700])].into(),
+        ..Elsewhere::default()
+    };
+    // On these systems the reader judges no record.
+    if cfg!(not(windows)) {
+        expected.unjudged.extend([unjudged("s-here", &[4300])]);
+    }
+    assert_eq!(elsewhere(&config, &names()), expected);
+    fs::remove_dir_all(&config).expect("the folder goes");
+}
+
+/// A record of which nobody can say whose it is, or that is of another node and names no session, may be of any: it is
+/// named by its file, and never passed over in silence.
+#[test]
+fn a_record_that_names_no_session_is_named_by_its_file() {
+    for (at, record) in [
+        format!(r#"{{"pid":4100,"pidDomain":"{OTHER_SYSTEM}:sample-node"}}"#),
+        format!(r#"{{"pid":4100,"pidDomain":"{OTHER_SYSTEM}:sample-node","sessionId":7}}"#),
+        format!(r#"{{"pid":4100,"pidDomain":"{OTHER_SYSTEM}:sample-node","sessionId":""}}"#),
+        r#"{"pid":4100,"sessionId":"s-on"#.to_owned(),
+        String::new(),
+        "[]".to_owned(),
+        " ".repeat(usize::try_from(RECORD_MOST).expect("a length") + 1),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let config = config(&format!("elsewhere-unnamed-{at}"));
+        put(&config, "4100.json", record);
+        assert_eq!(elsewhere(&config, &names()), one_unnamed(), "{at}");
+        fs::remove_dir_all(&config).expect("the folder goes");
+    }
+    // A folder in the place of a record does not read.
+    let config = config("elsewhere-folder");
+    fs::create_dir_all(config.join(FOLDER).join("4100.json")).expect("a folder");
+    assert_eq!(elsewhere(&config, &names()), one_unnamed());
+    fs::remove_dir_all(&config).expect("the folder goes");
+}
+
+/// The answer where the record of the process 4100 alone names no session.
+fn one_unnamed() -> Elsewhere {
+    Elsewhere {
+        unnamed: [4100].into(),
+        ..Elsewhere::default()
+    }
+}
+
+/// A profile without the folder holds no record. Every other reason for which the system does not list it, or lists
+/// it in part, leaves room for a record that nobody sees.
+#[test]
+fn a_folder_that_does_not_list_is_said() {
+    let config = config("elsewhere-unlisted");
+    let is_unlisted = || {
+        let found = elsewhere(&config, &names());
+        let rest = Elsewhere {
+            is_unlisted: false,
+            ..found.clone()
+        };
+        assert_eq!(rest, Elsewhere::default());
+        found.is_unlisted
+    };
+    assert!(!is_unlisted(), "a folder without a record");
+    let folder = config.join(FOLDER);
+    fs::remove_dir_all(&folder).expect("the folder goes");
+    assert!(!is_unlisted(), "a profile without the folder");
+    fs::write(&folder, "").expect("a file");
+    assert!(is_unlisted(), "a file in its place");
+    fs::remove_file(&folder).expect("the file goes");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(config.join("away"), &folder).expect("a link");
+        assert!(is_unlisted(), "a link whose place is away");
+    }
+    fs::remove_dir_all(&config).expect("the folder goes");
+    assert!(is_unlisted(), "the profile is away");
+
+    // The listing breaks off behind the first entry.
+    let entry = ("4100.json".into(), folder.join("4100.json"));
+    let broke = Err(io::Error::from(io::ErrorKind::TimedOut));
+    let found = vec![(4100, folder.join("4100.json"))];
+    let entries = [Ok(entry), broke];
+    let listed = listed_of(entries.into_iter());
+    assert_eq!(listed, (found, false));
+    let said = told_by(listed, &names());
+    assert!(said.is_unlisted, "what was listed says that there is more");
+}
+
+/// A record went with its process only where the system says that no such file is there. What does not answer, or
+/// refuses, says nothing of the process.
+#[test]
+fn a_record_is_gone_where_the_system_says_so_alone() {
+    let config = config("elsewhere-gone");
+    assert!(is_gone(&fs::symlink_metadata(config.join("4100.json"))));
+    assert!(!is_gone(&fs::symlink_metadata(&config)), "it is there");
+    fs::remove_dir_all(&config).expect("the folder goes");
+    // On Windows: no access, a server and a share that are not found, which the standard library calls not found as
+    // well, one that broke off, a sign-in that failed, and a network that does not answer.
+    for number in [5, 53, 67, 59, 64, 1326, 1231] {
+        let error = io::Error::from_raw_os_error(number);
+        assert!(!is_gone(&Err(error)), "{number}");
+    }
+    let unnumbered = io::Error::from(io::ErrorKind::NotFound);
+    assert!(!is_gone(&Err(unnumbered)), "nobody asked the system");
+}
+
+/// The folder of the records lists, and the system lets nobody into it: what its records say is not known, so each
+/// may be of any session.
+#[cfg(unix)]
+#[test]
+fn a_record_in_a_folder_that_nobody_enters_is_named() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let config = config("elsewhere-unentered");
+    let record =
+        format!(r#"{{"pid":4100,"pidDomain":"{OTHER_SYSTEM}:sample-node","sessionId":"s-one"}}"#);
+    put(&config, "4100.json", &record);
+    let folder = config.join(FOLDER);
+    let mode = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode));
+    mode(0o400).expect("the folder is shut");
+    let enters = fs::symlink_metadata(folder.join("4100.json")).is_ok();
+    let found = elsewhere(&config, &names());
+    mode(0o700).expect("the folder opens");
+    if enters {
+        eprintln!("the system lets this process search past the mode");
+    } else {
+        assert_eq!(found, one_unnamed());
+    }
+    fs::remove_dir_all(&config).expect("the folder goes");
+}
+
 /// Whether a record is of this node is held for each system that the harness names, against the
 /// name of this system written here.
 #[test]
