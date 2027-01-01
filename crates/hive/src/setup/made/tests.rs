@@ -94,6 +94,10 @@ const MADE: &[&str] = &[
     "hive.db-journal",
     "hive.db.before-7-1893",
     "hive.db.before-7-1893.part",
+    "hive.db.anew",
+    "hive.db.anew.kept",
+    "hive.db.damaged-2026-05-04T03-02-01Z-lost-2",
+    "hive.db.damaged-2026-05-04T03-02-01Z-lost-2-wal",
     "hive.db",
     "setup/claude/0123456789abcdef/record.json",
     "setup/claude/0123456789abcdef/before.json",
@@ -120,6 +124,9 @@ const THEIRS: &[&str] = &[
     "hive.db.mine",
     "hive.db.before-the-move",
     "hive.db.before-7-1893.copy",
+    "hive.db.anew.mine",
+    "hive.db.damaged-and-mine",
+    "hive.db.damaged-2026-05-04T03-02-01Z-lost-letter",
     "tui.json.old.new",
     "a.xml",
     "jobs-started/letter.txt",
@@ -876,9 +883,10 @@ fn a_database_in_which_nothing_was_written_yet_goes() {
         }
     }
     // A copy before a migration holds what a database held.
-    let (_test, home) = home_of("setup-made-blank-copy", &["hive.db.before-7-1893"]);
+    let damaged = "hive.db.damaged-2026-05-04T03-02-01Z-lost-2";
+    let (_test, home) = home_of("setup-made-blank-copy", &["hive.db.before-7-1893", damaged]);
     guard::moments::put(&home, &guard::moments::all()[4]);
-    assert_eq!(below(&strangers(&home)), ["hive.db.before-7-1893"]);
+    assert_eq!(below(&strangers(&home)), ["hive.db.before-7-1893", damaged]);
 }
 
 /// A store that was never closed, as one whose daemon was killed, says in its journal alone that it

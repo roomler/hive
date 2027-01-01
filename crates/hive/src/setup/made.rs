@@ -513,8 +513,9 @@ fn is_the_journal(name: &str) -> bool {
 }
 
 /// Whether a name is one of the files of the store: the database, its journals, the lock of its
-/// writer, and the copies that stand before a migration, `hive.db.before-<version>-<change>`, also
-/// the part of one.
+/// writer, the copies that stand before a migration, `hive.db.before-<version>-<change>`, also
+/// the part of one, and what an opening that made a new file of a damaged one left: the damaged one,
+/// `hive.db.damaged-<time>-lost-<events>`, and the parts `hive.db.anew` and `hive.db.anew.kept`.
 fn of_the_database(name: &str) -> bool {
     let bare = ["-wal", "-shm", "-journal"]
         .iter()
@@ -529,13 +530,26 @@ fn of_the_database(name: &str) -> bool {
             .and_then(|rest| rest.split_once('-'))
             .is_some_and(|(version, change)| digits(version) && digits(change))
     };
-    rest.is_empty() || name == sqlite::LOCK || before(rest)
+    let damaged = |rest: &str| {
+        let of_a_time = |at: &str| {
+            at.starts_with(|first: char| first.is_ascii_digit())
+                && at
+                    .chars()
+                    .all(|one| one.is_ascii_digit() || "-TtZz".contains(one))
+        };
+        rest.strip_prefix(".damaged-")
+            .and_then(|rest| rest.split_once("-lost-"))
+            .is_some_and(|(at, lost)| of_a_time(at) && digits(lost))
+    };
+    let of_the_store = rest.is_empty() || name == sqlite::LOCK || before(rest);
+    of_the_store || matches!(rest, ".anew" | ".anew.kept") || damaged(rest)
 }
 
-/// Whether a name of the store is that of a copy before a migration, or of a file beside one.
+/// Whether a name of the store is that of a file that holds the log beside the database: of a copy before a migration, or of
+/// a damaged one, or of a file beside one of them.
 fn is_a_copy(name: &str) -> bool {
     name.strip_prefix(sqlite::FILE)
-        .is_some_and(|rest| rest.starts_with(".before-"))
+        .is_some_and(|rest| rest.starts_with(".before-") || rest.starts_with(".damaged-"))
 }
 
 /// `name` without the ending of a file beside its place.
