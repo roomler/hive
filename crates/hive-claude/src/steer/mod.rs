@@ -296,8 +296,13 @@ mod tests {
         assert_eq!(line["request"]["subtype"], INTERRUPT);
     }
 
+    /// Why an answer holds no other member: with `updatedPermissions` the harness would take a rule or a mode
+    /// with the yes, and go on without asking.
+    const NOTHING_MORE: &str =
+        "an answer decides one call, and changes no rule and no mode: look at `allow` and `deny`";
+
     /// A yes and a no are each a `control_response` `success` under the id of the request: a
-    /// yes with the input as the session asked for it, and a no with its message.
+    /// yes with the input as the session asked for it, and a no with its message. Neither holds anything else.
     #[test]
     fn a_yes_and_a_no_answer_the_request_under_its_id() {
         let input = json!({ "command": "cargo test", "description": "Run the tests" });
@@ -305,13 +310,12 @@ mod tests {
         assert_eq!(yes["type"], "control_response");
         assert_eq!(yes["response"]["subtype"], "success");
         assert_eq!(yes["response"]["request_id"], "req-3");
-        assert_eq!(yes["response"]["response"]["behavior"], "allow");
-        assert_eq!(yes["response"]["response"]["updatedInput"], input);
+        let one_call = json!({ "behavior": "allow", "updatedInput": input });
+        assert_eq!(yes["response"]["response"], one_call, "{NOTHING_MORE}");
         let no = read(&deny("req-4"));
         assert_eq!(no["response"]["request_id"], "req-4");
-        assert_eq!(no["response"]["response"]["behavior"], "deny");
-        assert_eq!(no["response"]["response"]["message"], DENIED);
-        assert_eq!(no["response"]["response"].get("updatedInput"), None);
+        let no_call = json!({ "behavior": "deny", "message": DENIED });
+        assert_eq!(no["response"]["response"], no_call, "{NOTHING_MORE}");
     }
 
     /// A yes sends back each byte of an input that no value of `serde_json` holds as it stands: half
