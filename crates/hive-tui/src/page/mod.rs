@@ -30,8 +30,8 @@ use hive_api::contract::cost::{CostKey, CostTable};
 use hive_api::contract::query::ProjectSet;
 use hive_api::contract::resource::Resource;
 use hive_api::contract::views::{
-    AccountView, AgentView, NodeState, One, RunTree, RunView, SecretsToRotate, SessionState,
-    SessionView,
+    AccountView, AgentTime, AgentView, NodeState, One, RunTree, RunView, SecretsToRotate,
+    SessionState, SessionView,
 };
 use hive_core::account::Share;
 use hive_core::cost::TokenClass;
@@ -239,8 +239,13 @@ pub struct CardRow {
     pub requests: String,
     /// Its cost.
     pub cost: String,
-    /// Its time in its three parts, for its details: `model 30m  tools 10m  waiting 18m`.
+    /// Its time in its three parts, for its details: `model 30m  tools 10m  waiting 18m`. Where the
+    /// time of its tools is not known, `model 30m  tools not known  other 28m`: what is left is then
+    /// neither tools nor waiting.
     pub split: String,
+    /// Whether the time of its tools is not known, and so which tools it called neither, where none is
+    /// listed.
+    pub tools_unknown: bool,
     /// Its tokens by class, for its details: `input 1200  output 300  cache read 5000`.
     pub tokens: String,
     /// Where it stands.
@@ -829,14 +834,22 @@ fn card_row(
         context,
         requests: format!("{} req", view.requests.get()),
         cost: words::money(&view.cost),
-        split: format!(
-            "model {}  tools {}  waiting {}",
-            words::span(time.model),
-            words::span(time.tools),
-            words::span(advanced(time.waiting, elapsed, running(view)))
-        ),
+        split: split(time, advanced(time.waiting, elapsed, running(view))),
+        tools_unknown: time.tools_unknown,
         tokens: tokens.join("  "),
         state,
+    }
+}
+
+/// The parts of the time of an agent, with `left` as what neither its requests nor its calls took
+/// ([`CardRow::split`]).
+fn split(time: &AgentTime, left: Duration) -> String {
+    let (model, left) = (words::span(time.model), words::span(left));
+    if time.tools_unknown {
+        format!("model {model}  tools not known  other {left}")
+    } else {
+        let tools = words::span(time.tools);
+        format!("model {model}  tools {tools}  waiting {left}")
     }
 }
 
@@ -1626,6 +1639,46 @@ mod tests {
             text.contains("chosen $1.23"),
             "the share is marked beside the account:\n{text}"
         );
+    }
+
+    #[test]
+    fn a_tool_time_that_is_not_known_is_never_shown_as_nothing() {
+        let target = format!("/v1/runs/{}/tree", id(930));
+        let split_at = |unknown: Option<bool>, minutes: i64| {
+            let mut tree = Table::new().answers[&target].clone();
+            // The coordinator, which goes on.
+            tree["item"]["agents"][0]["time"] = serde_json::json!({
+                "total": 7_200_000, "model": 1_800_000, "tools": 0, "waiting": 5_400_000,
+            });
+            if let Some(unknown) = unknown {
+                tree["item"]["agents"][0]["time"]["tools_unknown"] = unknown.into();
+            }
+            let page = page_at(&loaded_with(&[(target.as_str(), tree)]), minutes);
+            let card = &page.runs[0].cards[0];
+            assert_eq!(
+                card.tools_unknown,
+                unknown == Some(true),
+                "the card holds what the answer says, for the tools of its details: CardRow::tools_unknown in crates/hive-tui/src/page/mod.rs"
+            );
+            card.split.clone()
+        };
+        assert_eq!(
+            split_at(Some(true), 0),
+            "model 30m  tools not known  other 1h30m",
+            "what is left is neither tools nor waiting: split in crates/hive-tui/src/page/mod.rs"
+        );
+        assert_eq!(
+            split_at(Some(true), 10),
+            "model 30m  tools not known  other 1h40m",
+            "it goes on with the agent"
+        );
+        for known in [None, Some(false)] {
+            assert_eq!(
+                split_at(known, 0),
+                "model 30m  tools <1m  waiting 1h30m",
+                "where the answer leaves the field out, the time is known"
+            );
+        }
     }
 
     #[test]
